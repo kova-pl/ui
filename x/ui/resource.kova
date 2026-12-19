@@ -1,0 +1,927 @@
+//! Typed async UI resources (`U13`): `Resource[T, E]` (`Idle | Loading | Ready | Failed`),
+//! `EventCtx.run_latest(...)` deferred submission queue without borrowing `ResourceHost` in
+//! button closures, host auto-pump & clean shutdown, Owner unmount cancellation, and
+//! non-`Copy` / `@unique` exclusive result handoff via the UI-thread Manager (`ControllerStore`).
+//!
+//! Pure safe Kova: zero raw pointers, zero `unsafe`, zero UI compiler backdoors.
+package x.ui.resource
+
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+import std.sync.{Channel}
+import std.task.{TaskScope, monotonic_now_ns}
+import x.ui.binding.{UiScope, EventCtx, Signal, State}
+import x.ui.controller.{ControllerId}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{DeferredLauncher, VisitOutcome}
+
+pub const RESOURCE_STATUS_IDLE: i64 = 0
+pub const RESOURCE_STATUS_LOADING: i64 = 1
+pub const RESOURCE_STATUS_READY: i64 = 2
+pub const RESOURCE_STATUS_FAILED: i64 = 3
+
+const DEFERRED_ACTION_NONE: i64 = 0
+const DEFERRED_ACTION_CANCEL: i64 = 1
+const DEFERRED_ACTION_RESET: i64 = 2
+
+/// Copyable status projection of a `Resource[T, E]`. Safe to branch on directly
+/// in UI render code without borrowing `ResourceHost` or copying `T`/`E`.
+pub enum ResourceStatus {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+impl ResourceStatus {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_code(self) -> i64 {
+        return match self {
+            .Idle => RESOURCE_STATUS_IDLE,
+            .Loading => RESOURCE_STATUS_LOADING,
+            .Ready => RESOURCE_STATUS_READY,
+            .Failed => RESOURCE_STATUS_FAILED,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_code(code: i64) -> ResourceStatus {
+        if code == RESOURCE_STATUS_LOADING { return ResourceStatus.Loading }
+        if code == RESOURCE_STATUS_READY { return ResourceStatus.Ready }
+        if code == RESOURCE_STATUS_FAILED { return ResourceStatus.Failed }
+        return ResourceStatus.Idle
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_idle(self) -> bool { return self.to_code() == RESOURCE_STATUS_IDLE }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_loading(self) -> bool { return self.to_code() == RESOURCE_STATUS_LOADING }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_ready(self) -> bool { return self.to_code() == RESOURCE_STATUS_READY }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_failed(self) -> bool { return self.to_code() == RESOURCE_STATUS_FAILED }
+}
+
+/// Manager-owned state of a `Resource[T, E]`. Supports non-`Copy` and `@unique`
+/// payloads `T` and errors `E` without cloning or GC.
+pub enum ResourceState[T, E] {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(E),
+}
+
+impl[T, E] ResourceState[T, E] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn status(self) -> ResourceStatus {
+        return match self {
+            .Idle => ResourceStatus.Idle,
+            .Loading => ResourceStatus.Loading,
+            .Ready(_) => ResourceStatus.Ready,
+            .Failed(_) => ResourceStatus.Failed,
+        }
+    }
+}
+
+/// Async worker job producing `Result[Self.Output, Self.Error]` (or `None` if
+/// aborted without publishing). May own `@unique` resources with synchronous cleanup.
+pub trait ResourceJob {
+    type Output
+    type Error
+    @io
+    fn run(move self) -> Option[Result[Self.Output, Self.Error]]
+}
+
+/// Reusable keyed loader for `BoundResource[I, T, E]`.
+/// Runs on a worker thread with the captured input snapshot `I` and returns
+/// `Some(Ok(T))`, `Some(Err(E))`, or `None` if aborted without publishing.
+pub trait ResourceLoader {
+    type Input
+    type Output
+    type Error
+    @io
+    fn load(self, input: Self.Input) -> Option[Result[Self.Output, Self.Error]]
+}
+
+/// Lightweight, copyable UI-thread handle to an async `Resource[T, E]`.
+/// Never crosses worker boundaries; actual owned `T` and `E` storage lives
+/// exclusively inside `ResourceHost[T, E]`'s single-owner Manager.
+@thread_bound
+pub struct Resource[T, E] {
+    scope: UiScope,
+    id: ControllerId,
+    status_state: State[i64],
+    loading_state: State[bool],
+    version_state: State[i64],
+    status_cell: UnsafeCell[ResourceStatus],
+    version_cell: UnsafeCell[i64],
+    pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]],
+    pending_action: UnsafeCell[i64],
+    has_deferred: UnsafeCell[bool],
+    needs_fence: UnsafeCell[bool],
+    host_closing: UnsafeCell[bool],
+    host_queued: UnsafeCell[i64],
+    host_unfenced: UnsafeCell[i64],
+}
+
+/// Copyable UI-thread job trigger bound to a concrete `ResourceJob[Output = T, Error = E]`.
+/// Capture inside `@no_suspend` `UiScope.action` button closures and pass to
+/// `EventCtx.run_latest(...)` without borrowing `ResourceHost`.
+@thread_bound
+pub struct ResourceTrigger[J, T, E] {
+    pub resource: Resource[T, E],
+    arg: UnsafeCell[Option[J]],
+    launcher: DeferredLauncher[ResourceState[T, E]],
+}
+
+/// Copyable UI-thread handle pairing a `Resource[T, E]` with a pre-bound
+/// `ResourceLoader`, allowing `ctx.run_latest_input(users, keyword)` directly
+/// inside `@no_suspend` button closures.
+@thread_bound
+pub struct BoundResource[I, T, E] {
+    pub resource: Resource[T, E],
+    arg: UnsafeCell[Option[I]],
+    launcher: DeferredLauncher[ResourceState[T, E]],
+}
+
+impl[T, E] Resource[T, E] {
+    @no_suspend
+    pub fn id(self) -> ControllerId { return self.id }
+
+    @no_suspend
+    pub fn status(self) -> ResourceStatus { return self.status_cell.get() }
+
+    @no_suspend
+    pub fn version(self) -> i64 { return self.version_cell.get() }
+
+    @no_suspend
+    pub fn is_idle(self) -> bool { return self.status_cell.get().is_idle() }
+
+    @no_suspend
+    pub fn is_loading(self) -> bool { return self.status_cell.get().is_loading() }
+
+    @no_suspend
+    pub fn is_ready(self) -> bool { return self.status_cell.get().is_ready() }
+
+    @no_suspend
+    pub fn is_failed(self) -> bool { return self.status_cell.get().is_failed() }
+
+    @no_suspend
+    @io
+    pub fn is_open(self) -> bool {
+        return !self.host_closing.get() && self.scope.is_open()
+    }
+
+    @no_suspend
+    pub fn has_pending_submit(self) -> bool {
+        return self.pending_launcher.get().is_some()
+    }
+
+    @no_suspend
+    pub fn status_signal(self) -> Signal[i64] { return self.status_state.signal() }
+
+    @no_suspend
+    pub fn is_loading_signal(self) -> Signal[bool] { return self.loading_state.signal() }
+
+    @no_suspend
+    pub fn version_signal(self) -> Signal[i64] { return self.version_state.signal() }
+
+    @no_suspend
+    fn mark_deferred(self) -> void {
+        if !self.has_deferred.get() {
+            self.has_deferred.set(true)
+            self.host_queued.set(self.host_queued.get() + 1)
+        }
+        if !self.needs_fence.get() {
+            self.needs_fence.set(true)
+            self.host_unfenced.set(self.host_unfenced.get() + 1)
+        }
+    }
+}
+
+impl[T: Send, E: Send] Resource[T, E] {
+    @io
+    fn spawn_job[J: ResourceJob[Output = T, Error = E] + Send](
+        tasks: TaskScope,
+        replies: Channel[ResourceState[T, E]],
+        move job: J,
+    ) -> bool {
+        return tasks.spawn(move || {
+            if let Some(move outcome) = job.run() {
+                let next = match move outcome {
+                    Ok(move val) => ResourceState[T, E].Ready(move val),
+                    Err(move err) => ResourceState[T, E].Failed(move err),
+                }
+                let _sent = replies.send(move next).is_ok()
+            }
+        }).is_ok()
+    }
+
+    /// Build a reusable UI-thread trigger for submitting `J` jobs via
+    /// `EventCtx.run_latest(trigger, job)` from `@no_suspend` button closures.
+    /// Multiple triggers of different job types may target the same `Resource[T, E]`.
+    @io
+    pub fn trigger[J: ResourceJob[Output = T, Error = E] + Send](self) -> ResourceTrigger[J, T, E] {
+        let arg = UnsafeCell[Option[J]].new(None)
+        let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
+            let Some(job) = arg.get() else { return false }
+            arg.set(None)
+            return Resource[T, E].spawn_job(tasks, replies, move job)
+        }
+        return ResourceTrigger[J, T, E] {
+            resource: self,
+            arg: arg,
+            launcher: launcher,
+        }
+    }
+}
+
+impl[I: Send, T: Send, E: Send] BoundResource[I, T, E] {
+    @io
+    fn spawn_loader[L: ResourceLoader[Input = I, Output = T, Error = E] + Send](
+        tasks: TaskScope,
+        replies: Channel[ResourceState[T, E]],
+        loader: L,
+        input: I,
+    ) -> bool {
+        return tasks.spawn(move || {
+            if let Some(move outcome) = loader.load(input) {
+                let next = match move outcome {
+                    Ok(move val) => ResourceState[T, E].Ready(move val),
+                    Err(move err) => ResourceState[T, E].Failed(move err),
+                }
+                let _sent = replies.send(move next).is_ok()
+            }
+        }).is_ok()
+    }
+
+    /// Bind a reusable `ResourceLoader` to `resource` outside `@no_suspend` so
+    /// `@no_suspend` event closures can call `ctx.run_latest_input(bound, input)`.
+    @io
+    pub fn from_loader[L: ResourceLoader[Input = I, Output = T, Error = E] + Send](
+        resource: Resource[T, E],
+        loader: L,
+    ) -> BoundResource[I, T, E] {
+        let arg = UnsafeCell[Option[I]].new(None)
+        let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
+            let Some(input) = arg.get() else { return false }
+            arg.set(None)
+            return BoundResource[I, T, E].spawn_loader(tasks, replies, loader, input)
+        }
+        return BoundResource[I, T, E] {
+            resource: resource,
+            arg: arg,
+            launcher: launcher,
+        }
+    }
+
+    @no_suspend
+    pub fn status(self) -> ResourceStatus { return self.resource.status() }
+
+    @no_suspend
+    pub fn is_idle(self) -> bool { return self.resource.is_idle() }
+
+    @no_suspend
+    pub fn is_loading(self) -> bool { return self.resource.is_loading() }
+
+    @no_suspend
+    pub fn is_ready(self) -> bool { return self.resource.is_ready() }
+
+    @no_suspend
+    pub fn is_failed(self) -> bool { return self.resource.is_failed() }
+
+    @no_suspend
+    pub fn status_signal(self) -> Signal[i64] { return self.resource.status_signal() }
+
+    @no_suspend
+    pub fn is_loading_signal(self) -> Signal[bool] { return self.resource.is_loading_signal() }
+
+    @no_suspend
+    pub fn version_signal(self) -> Signal[i64] { return self.resource.version_signal() }
+}
+
+impl EventCtx {
+    /// Enqueue a latest-wins async resource job from an `@no_suspend` button
+    /// closure without borrowing `ResourceHost`. Validates active dispatch,
+    /// open `UiScope`, and scope ownership before queueing. Rapid repeated calls
+    /// before the next host `frame()` coalesce latest-wins on the UI thread.
+    @no_suspend
+    @io
+    pub fn run_latest[J, T, E](self, trigger: ResourceTrigger[J, T, E], job: J) -> bool {
+        if trigger.resource.host_closing.get() { return false }
+        if self.get(trigger.resource.version_state).is_none() { return false }
+        trigger.arg.set(Some(job))
+        trigger.resource.pending_action.set(DEFERRED_ACTION_NONE)
+        trigger.resource.pending_launcher.set(Some(trigger.launcher))
+        trigger.resource.mark_deferred()
+        return true
+    }
+
+    /// Enqueue a latest-wins async resource request by input value on a
+    /// `BoundResource[I, T, E]` from an `@no_suspend` button closure.
+    @no_suspend
+    @io
+    pub fn run_latest_input[I, T, E](self, bound: BoundResource[I, T, E], input: I) -> bool {
+        if bound.resource.host_closing.get() { return false }
+        if self.get(bound.resource.version_state).is_none() { return false }
+        bound.arg.set(Some(input))
+        bound.resource.pending_action.set(DEFERRED_ACTION_NONE)
+        bound.resource.pending_launcher.set(Some(bound.launcher))
+        bound.resource.mark_deferred()
+        return true
+    }
+
+    /// Enqueue cancellation of any in-flight or queued work on `resource` from
+    /// an `@no_suspend` event closure without borrowing `ResourceHost`.
+    @no_suspend
+    @io
+    pub fn cancel_resource[T, E](self, resource: Resource[T, E]) -> bool {
+        if resource.host_closing.get() { return false }
+        if self.get(resource.version_state).is_none() { return false }
+        resource.pending_launcher.set(None)
+        resource.pending_action.set(DEFERRED_ACTION_CANCEL)
+        resource.mark_deferred()
+        return true
+    }
+
+    /// Enqueue cancellation plus reset to `ResourceState.Idle` from an
+    /// `@no_suspend` event closure without borrowing `ResourceHost`.
+    @no_suspend
+    @io
+    pub fn reset_resource[T, E](self, resource: Resource[T, E]) -> bool {
+        if resource.host_closing.get() { return false }
+        if self.get(resource.version_state).is_none() { return false }
+        resource.pending_launcher.set(None)
+        resource.pending_action.set(DEFERRED_ACTION_RESET)
+        resource.mark_deferred()
+        return true
+    }
+}
+
+/// UI-thread single-owner host managing `Resource[T, E]` lifecycles, bounded
+/// worker pools, deferred event submissions, Owner unmount cancellation, and
+/// exclusive non-`Copy` result handoff.
+@thread_bound
+@unique
+pub struct ResourceHost[T, E] {
+    jobs: Latest[ResourceState[T, E]],
+    slots: Vec[Option[Resource[T, E]]],
+    scan_cursor: i64,
+    fence_cursor: i64,
+    drain_cursor: i64,
+    closing: bool,
+    closing_flag: UnsafeCell[bool],
+    queued_count: UnsafeCell[i64],
+    unfenced_count: UnsafeCell[i64],
+}
+
+impl[T: Send, E: Send] ResourceHost[T, E] {
+    @io
+    pub fn new(workers: i64, capacity: i64) -> ResourceHost[T, E] {
+        return ResourceHost[T, E] {
+            jobs: Latest[ResourceState[T, E]].new(workers, capacity),
+            slots: Vec[Option[Resource[T, E]]].new(),
+            scan_cursor: 0,
+            fence_cursor: 0,
+            drain_cursor: 0,
+            closing: false,
+            closing_flag: UnsafeCell[bool].new(false),
+            queued_count: UnsafeCell[i64].new(0),
+            unfenced_count: UnsafeCell[i64].new(0),
+        }
+    }
+
+    /// Bind a new `Resource[T, E]` (initially `Idle`) to `scope`.
+    @io
+    pub fn bind(mut self, scope: UiScope) -> Resource[T, E] {
+        assert_msg(!self.closing && scope.is_open(), "resource requires a live host and scope")
+        let status_state = scope.state(RESOURCE_STATUS_IDLE)
+        let loading_state = scope.state(false)
+        let version_state = scope.state(0)
+        let id = self.jobs.mount(ResourceState[T, E].Idle)
+        let target = Resource[T, E] {
+            scope: scope,
+            id: id,
+            status_state: status_state,
+            loading_state: loading_state,
+            version_state: version_state,
+            status_cell: UnsafeCell[ResourceStatus].new(ResourceStatus.Idle),
+            version_cell: UnsafeCell[i64].new(0),
+            pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
+            pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
+            has_deferred: UnsafeCell[bool].new(false),
+            needs_fence: UnsafeCell[bool].new(false),
+            host_closing: self.closing_flag,
+            host_queued: self.queued_count,
+            host_unfenced: self.unfenced_count,
+        }
+        let index = builtin.lossy_to[i64](id.index())
+        while self.slots.len() <= index { self.slots.push(None) }
+        assert(self.slots.set(index, Some(target)))
+        return target
+    }
+
+    /// Bind a new `Resource[T, E]` initialized to `Ready(initial)`.
+    @io
+    pub fn bind_ready(mut self, scope: UiScope, move initial: T) -> Resource[T, E] {
+        assert_msg(!self.closing && scope.is_open(), "resource requires a live host and scope")
+        let status_state = scope.state(RESOURCE_STATUS_READY)
+        let loading_state = scope.state(false)
+        let version_state = scope.state(1)
+        let id = self.jobs.mount(ResourceState[T, E].Ready(move initial))
+        let target = Resource[T, E] {
+            scope: scope,
+            id: id,
+            status_state: status_state,
+            loading_state: loading_state,
+            version_state: version_state,
+            status_cell: UnsafeCell[ResourceStatus].new(ResourceStatus.Ready),
+            version_cell: UnsafeCell[i64].new(1),
+            pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
+            pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
+            has_deferred: UnsafeCell[bool].new(false),
+            needs_fence: UnsafeCell[bool].new(false),
+            host_closing: self.closing_flag,
+            host_queued: self.queued_count,
+            host_unfenced: self.unfenced_count,
+        }
+        let index = builtin.lossy_to[i64](id.index())
+        while self.slots.len() <= index { self.slots.push(None) }
+        assert(self.slots.set(index, Some(target)))
+        return target
+    }
+
+    @no_suspend
+    fn target(self, index: i64) -> Option[Resource[T, E]] {
+        if index < 0 || index >= self.slots.len() { return None }
+        return self.slots.as_slice()[index]
+    }
+
+    @io
+    @no_suspend
+    fn is_live_handle(self, target: Resource[T, E]) -> bool {
+        if self.closing || !target.scope.is_open() { return false }
+        let index = builtin.lossy_to[i64](target.id.index())
+        let Some(slot) = self.target(index) else { return false }
+        return slot.id.equals(target.id) && self.jobs.is_mounted(target.id)
+    }
+
+    @no_suspend
+    fn clear_fence(self, target: Resource[T, E]) -> void {
+        if target.needs_fence.get() {
+            target.needs_fence.set(false)
+            let u = self.unfenced_count.get()
+            if u > 0 { self.unfenced_count.set(u - 1) }
+        }
+    }
+
+    @no_suspend
+    fn clear_deferred(self, target: Resource[T, E]) -> void {
+        target.pending_launcher.set(None)
+        target.pending_action.set(DEFERRED_ACTION_NONE)
+        self.clear_fence(target)
+        if target.has_deferred.get() {
+            target.has_deferred.set(false)
+            let q = self.queued_count.get()
+            if q > 0 { self.queued_count.set(q - 1) }
+        }
+    }
+
+    @io
+    fn sync_signals(mut self, index: i64, target: Resource[T, E], status: ResourceStatus) -> bool {
+        target.status_cell.set(status)
+        let next_ver = target.version_cell.get() + 1
+        target.version_cell.set(next_ver)
+        let code = status.to_code()
+        let loading = status.is_loading()
+        if target.scope.dispatch(|ctx: EventCtx| {
+            let _ = ctx.set(target.status_state, code)
+            let _ = ctx.set(target.loading_state, loading)
+            let _ = ctx.set(target.version_state, next_ver)
+        }) {
+            return true
+        }
+        if !target.scope.is_open() {
+            self.retire(index, target.id)
+            return false
+        }
+        assert_msg(false, "run resource host updates outside reactive computation")
+        return false
+    }
+
+    @io
+    fn retire(mut self, index: i64, id: ControllerId) -> void {
+        if let Some(target) = self.target(index) {
+            if target.id.equals(id) {
+                self.clear_deferred(target)
+                target.status_cell.set(ResourceStatus.Idle)
+            }
+        }
+        let _ = self.jobs.unmount(id)
+        let _ = self.slots.set(index, None)
+    }
+
+    /// Direct UI-thread submission supporting arbitrary `J` (including `@unique`
+    /// jobs with `Drop`). Consumes `move job` even on rejection. Supersedes and
+    /// cancels prior in-flight work on `target` and transitions status to `Loading`.
+    @io
+    pub fn run_latest[J: ResourceJob[Output = T, Error = E] + Send](
+        mut self,
+        target: Resource[T, E],
+        move job: J,
+    ) -> bool {
+        if self.closing || !target.scope.is_open() || !self.is_live_handle(target) {
+            return false
+        }
+        if self.jobs.pending() >= self.jobs.capacity() {
+            return false
+        }
+        let tasks = self.jobs.new_scope()
+        let replies = Channel[ResourceState[T, E]].new(1)
+        let spawned = tasks.spawn(move || {
+            if let Some(move outcome) = job.run() {
+                let next = match move outcome {
+                    Ok(move val) => ResourceState[T, E].Ready(move val),
+                    Err(move err) => ResourceState[T, E].Failed(move err),
+                }
+                let _sent = replies.send(move next).is_ok()
+            }
+        })
+        if spawned.is_err() {
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        if !self.jobs.register_latest(target.id, tasks, replies) {
+            return false
+        }
+        self.clear_deferred(target)
+        let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Loading).is_ok()
+        let index = builtin.lossy_to[i64](target.id.index())
+        let _ = self.sync_signals(index, target, ResourceStatus.Loading)
+        return true
+    }
+
+    /// Cancel in-flight and queued work on `target`, fencing stale replies.
+    /// If currently `Loading`, transitions back to `Idle`.
+    @io
+    pub fn cancel(mut self, target: Resource[T, E]) -> bool {
+        if !self.is_live_handle(target) { return false }
+        self.clear_deferred(target)
+        if !self.jobs.cancel(target.id) { return false }
+        if target.status_cell.get().is_loading() {
+            let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Idle).is_ok()
+            let index = builtin.lossy_to[i64](target.id.index())
+            let _ = self.sync_signals(index, target, ResourceStatus.Idle)
+        }
+        return true
+    }
+
+    /// Cancel in-flight and queued work on `target` and reset its owned state
+    /// to `ResourceState.Idle`, dropping any stored `Ready(T)` or `Failed(E)`.
+    @io
+    pub fn reset(mut self, target: Resource[T, E]) -> bool {
+        if !self.is_live_handle(target) { return false }
+        self.clear_deferred(target)
+        if !self.jobs.cancel(target.id) { return false }
+        let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Idle).is_ok()
+        let index = builtin.lossy_to[i64](target.id.index())
+        let _ = self.sync_signals(index, target, ResourceStatus.Idle)
+        return true
+    }
+
+    /// Synchronously query the live status from the Manager (`None` if unmounted).
+    @io
+    @no_suspend
+    pub fn status(self, target: Resource[T, E]) -> Option[ResourceStatus] {
+        if !self.is_live_handle(target) { return None }
+        let st = self.jobs.read(target.id, |state: ResourceState[T, E]| -> ResourceStatus {
+            return state.status()
+        }) catch { return None }
+        return Some(st)
+    }
+
+    /// Synchronously borrow the full `ResourceState[T, E]` from the Manager
+    /// without copying `T` or `E`.
+    @io
+    @no_suspend
+    pub fn read_state[R](
+        self,
+        target: Resource[T, E],
+        reader: @no_suspend fn(ResourceState[T, E]) -> R,
+    ) -> Result[R, String] {
+        if !self.is_live_handle(target) { return Err("unmounted") }
+        return self.jobs.read(target.id, reader)
+    }
+
+    /// Synchronously borrow the `Ready(T)` value from the Manager without copying.
+    @io
+    @no_suspend
+    pub fn read_ready[R](
+        self,
+        target: Resource[T, E],
+        reader: @no_suspend fn(T) -> R,
+    ) -> Option[R] {
+        if !self.is_live_handle(target) { return None }
+        let res = self.jobs.read(target.id, |state: ResourceState[T, E]| -> Option[R] {
+            return match state {
+                .Ready(value) => Some(reader(value)),
+                _ => None,
+            }
+        }) catch { return None }
+        return res
+    }
+
+    /// Synchronously borrow the `Failed(E)` error from the Manager without copying.
+    @io
+    @no_suspend
+    pub fn read_error[R](
+        self,
+        target: Resource[T, E],
+        reader: @no_suspend fn(E) -> R,
+    ) -> Option[R] {
+        if !self.is_live_handle(target) { return None }
+        let res = self.jobs.read(target.id, |state: ResourceState[T, E]| -> Option[R] {
+            return match state {
+                .Failed(err) => Some(reader(err)),
+                _ => None,
+            }
+        }) catch { return None }
+        return res
+    }
+
+    /// Exclusive Manager ownership handoff: atomically moves `T` out of a
+    /// `Ready(T)` slot without copying and resets the slot to `Idle`.
+    @io
+    pub fn take_ready(mut self, target: Resource[T, E]) -> Option[T] {
+        if !self.is_live_handle(target) { return None }
+        if !target.status_cell.get().is_ready() { return None }
+        let prev = self.jobs.replace(target.id, ResourceState[T, E].Idle) catch { return None }
+        match move prev {
+            .Ready(move value) => {
+                let index = builtin.lossy_to[i64](target.id.index())
+                let _ = self.sync_signals(index, target, ResourceStatus.Idle)
+                return Some(move value)
+            },
+            move other => {
+                let _restored = self.jobs.replace(target.id, move other).is_ok()
+                return None
+            },
+        }
+    }
+
+    /// Exclusive Manager ownership handoff: atomically moves `E` out of a
+    /// `Failed(E)` slot without copying and resets the slot to `Idle`.
+    @io
+    pub fn take_error(mut self, target: Resource[T, E]) -> Option[E] {
+        if !self.is_live_handle(target) { return None }
+        if !target.status_cell.get().is_failed() { return None }
+        let prev = self.jobs.replace(target.id, ResourceState[T, E].Idle) catch { return None }
+        match move prev {
+            .Failed(move err) => {
+                let index = builtin.lossy_to[i64](target.id.index())
+                let _ = self.sync_signals(index, target, ResourceStatus.Idle)
+                return Some(move err)
+            },
+            move other => {
+                let _restored = self.jobs.replace(target.id, move other).is_ok()
+                return None
+            },
+        }
+    }
+
+    /// Fence superseded or canceled deferred requests (advancing epoch and
+    /// applying CANCEL/RESET) without requiring worker capacity. Bounded by `budget`.
+    @io
+    fn fence_deferred(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        if count == 0 || budget <= 0 || self.unfenced_count.get() <= 0 { return 0 }
+        let mut scanned: i64 = 0
+        let mut processed: i64 = 0
+        while scanned < count && processed < budget && self.unfenced_count.get() > 0 {
+            let index = self.fence_cursor
+            self.fence_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            let Some(target) = self.target(index) else { continue }
+            if !target.needs_fence.get() { continue }
+            if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+                processed += 1
+                continue
+            }
+            let action = target.pending_action.get()
+            if action == DEFERRED_ACTION_CANCEL {
+                let _ = self.cancel(target)
+                processed += 1
+                continue
+            }
+            if action == DEFERRED_ACTION_RESET {
+                let _ = self.reset(target)
+                processed += 1
+                continue
+            }
+            if target.pending_launcher.get().is_none() {
+                self.clear_deferred(target)
+                continue
+            }
+            // Advance epoch and cancel superseded in-flight work immediately,
+            // while preserving the queued launcher until worker capacity frees up.
+            self.clear_fence(target)
+            let _ = self.jobs.cancel(target.id)
+            processed += 1
+        }
+        return processed
+    }
+
+    /// Launch already-fenced deferred launchers while worker capacity is available.
+    @io
+    fn launch_deferred(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        let mut scanned: i64 = 0
+        let mut processed: i64 = 0
+        while scanned < count && processed < budget && self.queued_count.get() > 0 {
+            // Preserve deferred launchers when the worker pool is saturated so
+            // subsequent frames launch automatically without dropping clicks.
+            if self.jobs.pending() >= self.jobs.capacity() {
+                break
+            }
+            let index = self.drain_cursor
+            self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            let Some(target) = self.target(index) else { continue }
+            if !target.has_deferred.get() || target.needs_fence.get() { continue }
+            if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+                processed += 1
+                continue
+            }
+            if target.pending_action.get() != DEFERRED_ACTION_NONE {
+                continue
+            }
+            let Some(launcher) = target.pending_launcher.get() else {
+                self.clear_deferred(target)
+                continue
+            }
+            self.clear_deferred(target)
+            if self.jobs.run_latest_launcher(target.id, launcher) {
+                let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Loading).is_ok()
+                let _ = self.sync_signals(index, target, ResourceStatus.Loading)
+            }
+            processed += 1
+        }
+        return processed
+    }
+
+    /// Drive one bounded host frame:
+    /// 1. Scan up to `budget` slots for closed `UiScope`s and cancel/retire them.
+    /// 2. Fence up to `budget` deferred supersessions, cancels, and resets.
+    ///    If unfenced requests remain after exhausting `budget`, skip worker
+    ///    settlement this frame so stale results cannot commit before fencing.
+    /// 3. Launch up to `budget` fenced deferred launchers when capacity permits.
+    /// 4. Visit up to `budget` worker completions and publish reactive updates.
+    /// Returns the number of newly published resource state transitions.
+    @io
+    pub fn frame(mut self, budget: i64) -> i64 {
+        if budget <= 0 { return 0 }
+        let count = self.slots.len()
+        let mut scanned: i64 = 0
+        while scanned < count && scanned < budget {
+            let index = self.scan_cursor
+            self.scan_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            if let Some(target) = self.target(index) {
+                if !target.scope.is_open() { self.retire(index, target.id) }
+            }
+        }
+        let _ = self.fence_deferred(budget)
+        if self.unfenced_count.get() > 0 {
+            return 0
+        }
+        let launched = self.launch_deferred(budget)
+        let limit = self.jobs.pending()
+        let mut visited: i64 = 0
+        let mut applied: i64 = 0
+        while visited < limit && visited < budget && self.unfenced_count.get() == 0 {
+            visited += 1
+            match self.jobs.visit_outcome() {
+                .Idle => { break },
+                .Busy => {},
+                .Published(id) => {
+                    let index = builtin.lossy_to[i64](id.index())
+                    let Some(target) = self.target(index) else { assert(false) }
+                    assert(target.id.equals(id))
+                    if !target.scope.is_open() {
+                        self.retire(index, id)
+                    } else {
+                        let status = self.jobs.read(id, |s: ResourceState[T, E]| -> ResourceStatus {
+                            return s.status()
+                        }) catch { ResourceStatus.Idle }
+                        if self.sync_signals(index, target, status) {
+                            applied += 1
+                        }
+                    }
+                },
+                .Discarded(id) => {
+                    let index = builtin.lossy_to[i64](id.index())
+                    if let Some(target) = self.target(index) {
+                        if target.id.equals(id) {
+                            if !target.scope.is_open() {
+                                self.retire(index, id)
+                            } else if self.jobs.pending_for(id) == 0 &&
+                                target.status_cell.get().is_loading() &&
+                                !target.has_deferred.get()
+                            {
+                                // Latest job ended without publishing (e.g., returned None).
+                                let _replaced = self.jobs.replace(id, ResourceState[T, E].Idle).is_ok()
+                                let _ = self.sync_signals(index, target, ResourceStatus.Idle)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if self.queued_count.get() > 0 && self.unfenced_count.get() == 0 && launched < budget {
+            let _ = self.launch_deferred(budget - launched)
+        }
+        return applied
+    }
+
+    pub fn pending(self) -> i64 { return self.jobs.pending() }
+    pub fn queued(self) -> i64 { return self.queued_count.get() }
+    pub fn discarded(self) -> i64 { return self.jobs.discarded() }
+    pub fn has_pending_work(self) -> bool {
+        return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
+    }
+
+    /// Host auto-pump helper: runs up to `max_frames` non-blocking frames while
+    /// deferred submissions or in-flight workers remain, returning total applied updates.
+    @io
+    pub fn auto_pump(mut self, max_frames: i64, budget_per_frame: i64) -> i64 {
+        if max_frames <= 0 || budget_per_frame <= 0 { return 0 }
+        let mut total: i64 = 0
+        let mut step: i64 = 0
+        while step < max_frames && self.has_pending_work() {
+            total += self.frame(budget_per_frame)
+            step += 1
+        }
+        return total
+    }
+
+    /// Bounded host-loop drain: pumps frames until all queued and in-flight work
+    /// settles or `timeout_ns` expires. Returns `true` iff completely quiescent.
+    @io
+    pub fn drain_until(mut self, budget_per_frame: i64, timeout_ns: i64) -> bool {
+        if budget_per_frame <= 0 { return !self.has_pending_work() }
+        let deadline = monotonic_now_ns() + timeout_ns
+        while self.has_pending_work() {
+            let _ = self.frame(budget_per_frame)
+            if !self.has_pending_work() { return true }
+            if monotonic_now_ns() >= deadline { return false }
+        }
+        return true
+    }
+
+    /// Stop admission, discard all queued deferred submissions, retire and cancel
+    /// every mounted resource, and drain workers within `timeout_ns`.
+    /// On timeout, the host remains alive so the caller can retry before `destroy()`.
+    @io
+    pub fn shutdown(mut self, timeout_ns: i64) -> bool {
+        if !self.closing {
+            self.closing = true
+            self.closing_flag.set(true)
+            for index in 0..self.slots.len() {
+                if let Some(target) = self.target(index) {
+                    self.retire(index, target.id)
+                }
+            }
+            self.queued_count.set(0)
+            self.unfenced_count.set(0)
+        }
+        return self.jobs.settle(timeout_ns)
+    }
+
+    @io
+    pub fn destroy(move self) {
+        let ResourceHost { jobs: move jobs, slots: move slots, .. } = move self
+        slots.drop()
+        jobs.destroy()
+    }
+}

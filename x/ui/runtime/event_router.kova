@@ -1,0 +1,1594 @@
+//! Unified UI Event Router, Pointer Capture, Tab Focus Traversal & Chord Keymap.
+//!
+//! Provides four pure, deterministic runtime subsystems built on top of
+//! `x.ui.layout.layout_contract.LayoutSnapshot`:
+//! 1. `EventRouter` — hit-test + cycle-guarded ancestor chain resolution,
+//!    ordered `Capture -> Target -> Bubble` `DispatchPlan` construction,
+//!    `stop_propagation()` / `prevent_default()` replay evaluation, and
+//!    automatic per-pointer `HoverEnter` / `HoverLeave` LCA diffing.
+//! 2. `PointerCaptureTable` — explicit pointer capture binding/release,
+//!    out-of-bounds pointer routing while captured, and `LostPointerCapture`
+//!    cleanup emission on node removal or capture transfer.
+//! 3. `FocusTraversalManager` — WAI-ARIA/HTML tab order traversal (positive
+//!    `tab_index` ascending first, then `tab_index == 0` by registration order,
+//!    skipping negative/disabled/invisible nodes, clean wrap-around) returning
+//!    `(prev_focus, new_focus)` for `FocusOut` / `FocusIn` dispatch.
+//! 4. `ChordKeymapRouter` — single-stroke and two-stroke chord shortcut router
+//!    with scope specificity, priority ranking, and pending-chord timeout.
+
+package x.ui.runtime.event_router
+
+import std.collections.{Vec, HashMap, HashSet}
+import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+
+const MAX_ANCESTOR_DEPTH: i64 = 4096
+
+// Modifier mask bits aligned with `x.ui.events.ModMask`.
+pub const KEY_MOD_NONE: u8 = 0
+pub const KEY_MOD_SHIFT: u8 = 1
+pub const KEY_MOD_CTRL: u8 = 2
+pub const KEY_MOD_ALT: u8 = 4
+pub const KEY_MOD_META: u8 = 8
+pub const KEY_MOD_CMD: u8 = 8
+
+// =============================================================================
+// 1. Core Event Types, Phases, Steps & Ancestor Chain Resolution
+// =============================================================================
+
+pub enum UiEventKind {
+    PointerDown,
+    PointerMove,
+    PointerUp,
+    PointerCancel,
+    Wheel,
+    HoverEnter,
+    HoverLeave,
+    LostPointerCapture,
+    KeyDown,
+    KeyUp,
+    ImeCompositionStart,
+    ImeCompositionUpdate,
+    ImeCompositionCommit,
+    FocusIn,
+    FocusOut,
+}
+
+impl UiEventKind {
+    @pure
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .PointerDown => 1,
+            .PointerMove => 2,
+            .PointerUp => 3,
+            .PointerCancel => 4,
+            .Wheel => 5,
+            .HoverEnter => 6,
+            .HoverLeave => 7,
+            .LostPointerCapture => 8,
+            .KeyDown => 9,
+            .KeyUp => 10,
+            .ImeCompositionStart => 11,
+            .ImeCompositionUpdate => 12,
+            .ImeCompositionCommit => 13,
+            .FocusIn => 14,
+            .FocusOut => 15,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn equals(self, other: UiEventKind) -> bool {
+        return self.code() == other.code()
+    }
+
+    /// Returns whether this event kind participates in the Bubble phase.
+    /// `HoverEnter`, `HoverLeave`, and `LostPointerCapture` target directly.
+    @pure
+    @no_suspend
+    pub fn bubbles(self) -> bool {
+        return match self {
+            .HoverEnter => false,
+            .HoverLeave => false,
+            .LostPointerCapture => false,
+            _ => true,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_pointer(self) -> bool {
+        return match self {
+            .PointerDown => true,
+            .PointerMove => true,
+            .PointerUp => true,
+            .PointerCancel => true,
+            .Wheel => true,
+            .HoverEnter => true,
+            .HoverLeave => true,
+            .LostPointerCapture => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_key(self) -> bool {
+        return match self {
+            .KeyDown => true,
+            .KeyUp => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_ime(self) -> bool {
+        return match self {
+            .ImeCompositionStart => true,
+            .ImeCompositionUpdate => true,
+            .ImeCompositionCommit => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_focus(self) -> bool {
+        return match self {
+            .FocusIn => true,
+            .FocusOut => true,
+            _ => false,
+        }
+    }
+}
+
+pub enum EventPhase {
+    Capture,
+    Target,
+    Bubble,
+}
+
+impl EventPhase {
+    @pure
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Capture => 1,
+            .Target => 2,
+            .Bubble => 3,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn equals(self, other: EventPhase) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct EventDispatchStep {
+    pub node_id: u64,
+    pub target_id: u64,
+    pub phase: EventPhase,
+    pub kind: UiEventKind,
+    pub pointer_id: u32 = 0,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub captured: bool = false,
+}
+
+fn clone_step(s: EventDispatchStep) -> EventDispatchStep {
+    return EventDispatchStep {
+        node_id: s.node_id,
+        target_id: s.target_id,
+        phase: s.phase,
+        kind: s.kind,
+        pointer_id: s.pointer_id,
+        x: s.x,
+        y: s.y,
+        captured: s.captured,
+    }
+}
+
+fn node_id_to_u32(node_id: u64) -> Option[u32] {
+    if node_id == 0 || node_id > 4294967295 {
+        return None
+    }
+    return Some(builtin.lossy_to[u32](node_id))
+}
+
+fn reverse_u64_slice(src: []u64) -> Vec[u64] {
+    let mut out = Vec[u64].with_capacity(src.len())
+    let mut i = src.len()
+    while i > 0 {
+        i -= 1
+        out.push(src[i])
+    }
+    return move out
+}
+
+fn clone_step_slice(src: []EventDispatchStep) -> Vec[EventDispatchStep] {
+    let mut out = Vec[EventDispatchStep].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(clone_step(src[i]))
+        i += 1
+    }
+    return move out
+}
+
+/// Resolves the deterministic ancestor chain for `target_id` from a
+/// `LayoutSnapshot` by walking `parent_id` up to the root (`parent_id == 0`).
+///
+/// Returned order is root-to-target: `[root, ..., parent, target]`.
+/// Cycle-guarded via a visited set and a hard depth cap. Returns an empty
+/// `Vec` if `target_id` is 0 or not present in `snapshot`.
+pub fn resolve_ancestor_chain(mut snapshot: LayoutSnapshot, target_id: u64) -> Vec[u64] {
+    let start = node_id_to_u32(target_id) ?? { return Vec[u64].new() }
+    if let None = snapshot.get(start) {
+        return Vec[u64].new()
+    }
+    let mut reversed = Vec[u64].new()
+    let mut visited = HashSet[u32].new()
+    let mut curr: u32 = start
+    let mut depth: i64 = 0
+    while curr != 0 && depth < MAX_ANCESTOR_DEPTH {
+        if visited.contains(curr) {
+            break
+        }
+        let b = snapshot.get(curr) ?? { break }
+        let _ = visited.insert(curr)
+        reversed.push(builtin.to[u64](curr))
+        curr = b.parent_id
+        depth += 1
+    }
+    return reverse_u64_slice(reversed.as_slice())
+}
+
+/// Resolves a cycle-guarded root-to-target ancestor chain from an explicit
+/// `node_id -> parent_id` map (0 denotes root). Useful for arbitrary trees
+/// and direct cycle-guard verification.
+pub fn resolve_ancestor_chain_from_parents(
+    mut parent_map: HashMap[u64, u64],
+    target_id: u64,
+) -> Vec[u64] {
+    if target_id == 0 || !parent_map.contains(target_id) {
+        return Vec[u64].new()
+    }
+    let mut reversed = Vec[u64].new()
+    let mut visited = HashSet[u64].new()
+    let mut curr: u64 = target_id
+    let mut depth: i64 = 0
+    while curr != 0 && depth < MAX_ANCESTOR_DEPTH {
+        if visited.contains(curr) {
+            break
+        }
+        let parent_ref = parent_map.get(curr) ?? { break }
+        let _ = visited.insert(curr)
+        reversed.push(curr)
+        curr = parent_ref[0]
+        depth += 1
+    }
+    return reverse_u64_slice(reversed.as_slice())
+}
+
+/// Builds ordered `Capture -> Target -> Bubble` steps for an already-resolved
+/// root-to-target chain `[root, ..., parent, target]`.
+fn build_phase_steps(
+    chain: []u64,
+    kind: UiEventKind,
+    pointer_id: u32,
+    x: f32,
+    y: f32,
+    captured: bool,
+) -> Vec[EventDispatchStep] {
+    let n = chain.len()
+    if n == 0 {
+        return Vec[EventDispatchStep].new()
+    }
+    let target_id = chain[n - 1]
+    let mut steps = Vec[EventDispatchStep].new()
+
+    if !kind.bubbles() {
+        // Non-bubbling events (HoverEnter / HoverLeave / LostPointerCapture)
+        // deliver directly at Target phase.
+        steps.push(EventDispatchStep {
+            node_id: target_id,
+            target_id: target_id,
+            phase: EventPhase.Target,
+            kind: kind,
+            pointer_id: pointer_id,
+            x: x,
+            y: y,
+            captured: captured,
+        })
+        return move steps
+    }
+
+    // 1. Capture phase: root down to immediate parent.
+    let mut i: i64 = 0
+    while i < n - 1 {
+        steps.push(EventDispatchStep {
+            node_id: chain[i],
+            target_id: target_id,
+            phase: EventPhase.Capture,
+            kind: kind,
+            pointer_id: pointer_id,
+            x: x,
+            y: y,
+            captured: captured,
+        })
+        i += 1
+    }
+
+    // 2. Target phase.
+    steps.push(EventDispatchStep {
+        node_id: target_id,
+        target_id: target_id,
+        phase: EventPhase.Target,
+        kind: kind,
+        pointer_id: pointer_id,
+        x: x,
+        y: y,
+        captured: captured,
+    })
+
+    // 3. Bubble phase: immediate parent back up to root.
+    let mut b = n - 1
+    while b > 0 {
+        b -= 1
+        steps.push(EventDispatchStep {
+            node_id: chain[b],
+            target_id: target_id,
+            phase: EventPhase.Bubble,
+            kind: kind,
+            pointer_id: pointer_id,
+            x: x,
+            y: y,
+            captured: captured,
+        })
+    }
+
+    return move steps
+}
+
+// =============================================================================
+// DispatchPlan, DispatchControl & Replay Evaluation
+// =============================================================================
+
+pub struct DispatchControl {
+    pub propagation_stopped: bool = false,
+    pub default_prevented: bool = false,
+}
+
+impl DispatchControl {
+    @pure
+    @no_suspend
+    pub fn new() -> DispatchControl {
+        return DispatchControl {
+            propagation_stopped: false,
+            default_prevented: false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn stop_propagation(mut self) -> void {
+        self.propagation_stopped = true
+    }
+
+    @pure
+    @no_suspend
+    pub fn prevent_default(mut self) -> void {
+        self.default_prevented = true
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_propagation_stopped(self) -> bool {
+        return self.propagation_stopped
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_default_prevented(self) -> bool {
+        return self.default_prevented
+    }
+}
+
+pub struct DispatchOutcome {
+    pub delivered: Vec[EventDispatchStep],
+    pub skipped_count: i64 = 0,
+    pub propagation_stopped: bool = false,
+    pub default_prevented: bool = false,
+    pub stopped_at_node: Option[u64] = None,
+    pub stopped_at_phase: Option[EventPhase] = None,
+}
+
+pub struct DispatchReplay {
+    steps: Vec[EventDispatchStep],
+    cursor: i64 = 0,
+    delivered: Vec[EventDispatchStep],
+    control: DispatchControl,
+    stopped_at_node: Option[u64] = None,
+    stopped_at_phase: Option[EventPhase] = None,
+}
+
+impl DispatchReplay {
+    /// Advances to the next dispatch step, or returns `None` once all steps
+    /// have run or `stop_propagation()` has been called.
+    pub fn next_step(mut self) -> Option[EventDispatchStep] {
+        if self.control.propagation_stopped || self.cursor >= self.steps.len() {
+            return None
+        }
+        let step = clone_step(self.steps.index_get(self.cursor))
+        self.cursor += 1
+        self.delivered.push(clone_step(step))
+        return Some(step)
+    }
+
+    /// Halts subsequent steps in the current replay.
+    pub fn stop_propagation(mut self) -> void {
+        if !self.control.propagation_stopped {
+            self.control.stop_propagation()
+            if self.delivered.len() > 0 {
+                let last = self.delivered.index_get(self.delivered.len() - 1)
+                self.stopped_at_node = Some(last.node_id)
+                self.stopped_at_phase = Some(last.phase)
+            }
+        }
+    }
+
+    /// Marks the default browser/host action as prevented without halting
+    /// propagation.
+    pub fn prevent_default(mut self) -> void {
+        self.control.prevent_default()
+    }
+
+    pub fn is_propagation_stopped(self) -> bool {
+        return self.control.propagation_stopped
+    }
+
+    pub fn is_default_prevented(self) -> bool {
+        return self.control.default_prevented
+    }
+
+    pub fn finish(self) -> DispatchOutcome {
+        let total = self.steps.len()
+        let deliv = self.delivered.len()
+        let skipped = if total > deliv { total - deliv } else { 0 }
+        return DispatchOutcome {
+            delivered: clone_step_slice(self.delivered.as_slice()),
+            skipped_count: skipped,
+            propagation_stopped: self.control.propagation_stopped,
+            default_prevented: self.control.default_prevented,
+            stopped_at_node: self.stopped_at_node,
+            stopped_at_phase: self.stopped_at_phase,
+        }
+    }
+}
+
+pub struct DispatchPlan {
+    pub target_id: Option[u64] = None,
+    pub captured: bool = false,
+    pub hover_steps: Vec[EventDispatchStep],
+    pub steps: Vec[EventDispatchStep],
+}
+
+impl DispatchPlan {
+    pub fn empty() -> DispatchPlan {
+        return DispatchPlan {
+            target_id: None,
+            captured: false,
+            hover_steps: Vec[EventDispatchStep].new(),
+            steps: Vec[EventDispatchStep].new(),
+        }
+    }
+
+    pub fn step_count(self) -> i64 {
+        return self.steps.len()
+    }
+
+    pub fn hover_step_count(self) -> i64 {
+        return self.hover_steps.len()
+    }
+
+    /// Starts an imperative step-by-step replay over `self.steps` supporting
+    /// `stop_propagation()` and `prevent_default()`.
+    pub fn begin_replay(self) -> DispatchReplay {
+        return DispatchReplay {
+            steps: clone_step_slice(self.steps.as_slice()),
+            cursor: 0,
+            delivered: Vec[EventDispatchStep].new(),
+            control: DispatchControl.new(),
+            stopped_at_node: None,
+            stopped_at_phase: None,
+        }
+    }
+
+    /// Evaluates `self.steps` functionally with a visitor that may call
+    /// `stop_propagation()` and/or `prevent_default()` on `DispatchControl`.
+    pub fn replay(
+        self,
+        visitor: @pure @no_suspend fn(EventDispatchStep, DispatchControl) -> DispatchControl,
+    ) -> DispatchOutcome {
+        let mut delivered = Vec[EventDispatchStep].new()
+        let mut ctrl = DispatchControl.new()
+        let mut stopped_node: Option[u64] = None
+        let mut stopped_phase: Option[EventPhase] = None
+        let n = self.steps.len()
+        let mut i: i64 = 0
+        while i < n {
+            let step = clone_step(self.steps.index_get(i))
+            let step_node = step.node_id
+            let step_phase = step.phase
+            delivered.push(clone_step(step))
+            ctrl = visitor(step, ctrl)
+            if ctrl.propagation_stopped {
+                stopped_node = Some(step_node)
+                stopped_phase = Some(step_phase)
+                break
+            }
+            i += 1
+        }
+        let skipped = n - delivered.len()
+        return DispatchOutcome {
+            delivered: move delivered,
+            skipped_count: skipped,
+            propagation_stopped: ctrl.propagation_stopped,
+            default_prevented: ctrl.default_prevented,
+            stopped_at_node: stopped_node,
+            stopped_at_phase: stopped_phase,
+        }
+    }
+}
+
+// =============================================================================
+// 2. PointerCaptureTable
+// =============================================================================
+
+struct PointerCaptureEntry {
+    pointer_id: u32,
+    node_id: u64,
+}
+
+pub struct PointerCaptureTable {
+    entries: Vec[PointerCaptureEntry],
+}
+
+impl PointerCaptureTable {
+    pub fn new() -> PointerCaptureTable {
+        return PointerCaptureTable {
+            entries: Vec[PointerCaptureEntry].new(),
+        }
+    }
+
+    /// Binds `pointer_id` to `node_id`. If `pointer_id` was previously captured
+    /// by a different node, returns a `LostPointerCapture` cleanup step for the
+    /// prior owner. Rejects `node_id == 0`.
+    pub fn set_capture(mut self, pointer_id: u32, node_id: u64) -> Option[EventDispatchStep] {
+        if node_id == 0 {
+            return None
+        }
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if entry.pointer_id == pointer_id {
+                if entry.node_id == node_id {
+                    return None
+                }
+                let old_node = entry.node_id
+                let _ = self.entries.set(i, PointerCaptureEntry {
+                    pointer_id: pointer_id,
+                    node_id: node_id,
+                })
+                return Some(EventDispatchStep {
+                    node_id: old_node,
+                    target_id: old_node,
+                    phase: EventPhase.Target,
+                    kind: UiEventKind.LostPointerCapture,
+                    pointer_id: pointer_id,
+                    x: 0.0,
+                    y: 0.0,
+                    captured: false,
+                })
+            }
+            i += 1
+        }
+        self.entries.push(PointerCaptureEntry {
+            pointer_id: pointer_id,
+            node_id: node_id,
+        })
+        return None
+    }
+
+    /// Releases capture for `pointer_id`, returning a `LostPointerCapture` step
+    /// if a capture was active.
+    pub fn release_capture(mut self, pointer_id: u32) -> Option[EventDispatchStep] {
+        let mut next = Vec[PointerCaptureEntry].with_capacity(self.entries.len())
+        let mut removed_node: u64 = 0
+        let mut found = false
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if entry.pointer_id == pointer_id {
+                removed_node = entry.node_id
+                found = true
+            } else {
+                next.push(entry)
+            }
+            i += 1
+        }
+        if !found {
+            return None
+        }
+        self.entries = move next
+        return Some(EventDispatchStep {
+            node_id: removed_node,
+            target_id: removed_node,
+            phase: EventPhase.Target,
+            kind: UiEventKind.LostPointerCapture,
+            pointer_id: pointer_id,
+            x: 0.0,
+            y: 0.0,
+            captured: false,
+        })
+    }
+
+    pub fn captured_node(self, pointer_id: u32) -> Option[u64] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if entry.pointer_id == pointer_id {
+                return Some(entry.node_id)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn has_capture(self, pointer_id: u32) -> bool {
+        return match self.captured_node(pointer_id) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn capture_count(self) -> i64 {
+        return self.entries.len()
+    }
+
+    /// Releases all pointer captures owned by `node_id` and emits one
+    /// `LostPointerCapture` cleanup step per affected pointer.
+    pub fn on_node_removed(mut self, node_id: u64) -> Vec[EventDispatchStep] {
+        let mut next = Vec[PointerCaptureEntry].new()
+        let mut cleanup = Vec[EventDispatchStep].new()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if entry.node_id == node_id {
+                cleanup.push(EventDispatchStep {
+                    node_id: node_id,
+                    target_id: node_id,
+                    phase: EventPhase.Target,
+                    kind: UiEventKind.LostPointerCapture,
+                    pointer_id: entry.pointer_id,
+                    x: 0.0,
+                    y: 0.0,
+                    captured: false,
+                })
+            } else {
+                next.push(entry)
+            }
+            i += 1
+        }
+        self.entries = move next
+        return move cleanup
+    }
+}
+
+// =============================================================================
+// EventRouter (Hover Diff + Capture Routing + Unified Dispatch)
+// =============================================================================
+
+struct HoverChainItem {
+    pointer_id: u32,
+    node_id: u64,
+}
+
+pub struct EventRouter {
+    pub captures: PointerCaptureTable,
+    hover_items: Vec[HoverChainItem],
+}
+
+impl EventRouter {
+    pub fn new() -> EventRouter {
+        return EventRouter {
+            captures: PointerCaptureTable.new(),
+            hover_items: Vec[HoverChainItem].new(),
+        }
+    }
+
+    pub fn set_capture(mut self, pointer_id: u32, node_id: u64) -> Option[EventDispatchStep] {
+        return self.captures.set_capture(pointer_id, node_id)
+    }
+
+    pub fn release_capture(mut self, pointer_id: u32) -> Option[EventDispatchStep] {
+        return self.captures.release_capture(pointer_id)
+    }
+
+    pub fn captured_node(self, pointer_id: u32) -> Option[u64] {
+        return self.captures.captured_node(pointer_id)
+    }
+
+    /// Returns the currently hovered root-to-target ancestor chain for `pointer_id`.
+    pub fn hovered_chain(self, pointer_id: u32) -> Vec[u64] {
+        let mut out = Vec[u64].new()
+        let mut i: i64 = 0
+        while i < self.hover_items.len() {
+            let item = self.hover_items.index_get(i)
+            if item.pointer_id == pointer_id {
+                out.push(item.node_id)
+            }
+            i += 1
+        }
+        return move out
+    }
+
+    fn set_hover_chain(mut self, pointer_id: u32, new_chain: []u64) -> void {
+        let mut next = Vec[HoverChainItem].new()
+        let mut i: i64 = 0
+        while i < self.hover_items.len() {
+            let item = self.hover_items.index_get(i)
+            if item.pointer_id != pointer_id {
+                next.push(item)
+            }
+            i += 1
+        }
+        let mut j: i64 = 0
+        while j < new_chain.len() {
+            next.push(HoverChainItem {
+                pointer_id: pointer_id,
+                node_id: new_chain[j],
+            })
+            j += 1
+        }
+        self.hover_items = move next
+    }
+
+    /// Computes minimal `HoverLeave` (innermost-to-outermost) and `HoverEnter`
+    /// (outermost-to-innermost) steps between `old_chain` and `new_chain`.
+    fn compute_hover_diff(
+        old_chain: []u64,
+        new_chain: []u64,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        captured: bool,
+    ) -> Vec[EventDispatchStep] {
+        let old_len = old_chain.len()
+        let new_len = new_chain.len()
+        let mut common: i64 = 0
+        while common < old_len && common < new_len {
+            if old_chain[common] != new_chain[common] {
+                break
+            }
+            common += 1
+        }
+
+        let mut out = Vec[EventDispatchStep].new()
+
+        // Emit HoverLeave from deepest old node up to the LCA boundary.
+        let mut li = old_len
+        while li > common {
+            li -= 1
+            let nid = old_chain[li]
+            out.push(EventDispatchStep {
+                node_id: nid,
+                target_id: nid,
+                phase: EventPhase.Target,
+                kind: UiEventKind.HoverLeave,
+                pointer_id: pointer_id,
+                x: x,
+                y: y,
+                captured: captured,
+            })
+        }
+
+        // Emit HoverEnter from shallowest new node down to the new target.
+        let mut ei = common
+        while ei < new_len {
+            let nid = new_chain[ei]
+            out.push(EventDispatchStep {
+                node_id: nid,
+                target_id: nid,
+                phase: EventPhase.Target,
+                kind: UiEventKind.HoverEnter,
+                pointer_id: pointer_id,
+                x: x,
+                y: y,
+                captured: captured,
+            })
+            ei += 1
+        }
+
+        return move out
+    }
+
+    /// Routes a pointer event against `snapshot`:
+    /// - If `pointer_id` has an active capture in `PointerCaptureTable`, routes
+    ///   directly to the captured `node_id` even when `(x, y)` lies outside its
+    ///   layout bounds.
+    /// - Otherwise hit-tests `snapshot` at `(x, y)`.
+    /// - Computes automatic `HoverLeave` / `HoverEnter` diffs when the hovered
+    ///   ancestor chain changes (or clears hover on `PointerCancel`).
+    /// - Produces exact `Capture -> Target -> Bubble` steps in `DispatchPlan`.
+    pub fn dispatch_pointer(
+        mut self,
+        mut snapshot: LayoutSnapshot,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        kind: UiEventKind,
+    ) -> DispatchPlan {
+        let mut target_opt: Option[u64] = None
+        let mut is_captured = false
+
+        if let Some(cap_id) = self.captures.captured_node(pointer_id) {
+            target_opt = Some(cap_id)
+            is_captured = true
+        } else if let Some(hit_u32) = snapshot.hit_test(x, y) {
+            target_opt = Some(builtin.to[u64](hit_u32))
+        }
+
+        let mut chain = Vec[u64].new()
+        if let Some(tid) = target_opt {
+            let resolved = resolve_ancestor_chain(mut snapshot, tid)
+            if resolved.len() > 0 {
+                chain = move resolved
+            } else if is_captured {
+                // Captured node not present in current snapshot: still route
+                // directly to the captured node at Target phase.
+                chain.push(tid)
+            }
+        }
+
+        // Determine updated hover chain and compute diff.
+        let old_hover = self.hovered_chain(pointer_id)
+        let next_hover = match kind {
+            .PointerCancel => Vec[u64].new(),
+            _ => {
+                let mut copy_c = Vec[u64].with_capacity(chain.len())
+                let mut ci: i64 = 0
+                while ci < chain.len() {
+                    copy_c.push(chain.index_get(ci))
+                    ci += 1
+                }
+                move copy_c
+            },
+        }
+        let hover_steps = EventRouter.compute_hover_diff(
+            old_hover.as_slice(),
+            next_hover.as_slice(),
+            pointer_id,
+            x,
+            y,
+            is_captured,
+        )
+        self.set_hover_chain(pointer_id, next_hover.as_slice())
+
+        let steps = build_phase_steps(
+            chain.as_slice(),
+            kind,
+            pointer_id,
+            x,
+            y,
+            is_captured,
+        )
+
+        return DispatchPlan {
+            target_id: target_opt,
+            captured: is_captured,
+            hover_steps: move hover_steps,
+            steps: move steps,
+        }
+    }
+
+    /// Dispatches a non-pointer targeted event (`KeyDown`, `KeyUp`, IME
+    /// composition, `FocusIn`, `FocusOut`) along `target_id`'s ancestor chain.
+    pub fn dispatch_targeted(
+        self,
+        mut snapshot: LayoutSnapshot,
+        target_id: u64,
+        kind: UiEventKind,
+    ) -> DispatchPlan {
+        let chain = resolve_ancestor_chain(mut snapshot, target_id)
+        if chain.len() == 0 {
+            return DispatchPlan.empty()
+        }
+        let steps = build_phase_steps(chain.as_slice(), kind, 0, 0.0, 0.0, false)
+        return DispatchPlan {
+            target_id: Some(target_id),
+            captured: false,
+            hover_steps: Vec[EventDispatchStep].new(),
+            steps: move steps,
+        }
+    }
+
+    /// Builds ordered `FocusOut` (for `prev_focus`) followed by `FocusIn` (for
+    /// `new_focus`) dispatch steps across `snapshot`.
+    pub fn dispatch_focus_transition(
+        self,
+        mut snapshot: LayoutSnapshot,
+        prev_focus: Option[u64],
+        new_focus: Option[u64],
+    ) -> Vec[EventDispatchStep] {
+        let same = match prev_focus {
+            Some(a) => match new_focus {
+                Some(b) => a == b,
+                None => false,
+            },
+            None => match new_focus {
+                Some(_) => false,
+                None => true,
+            },
+        }
+        if same {
+            return Vec[EventDispatchStep].new()
+        }
+        let mut out = Vec[EventDispatchStep].new()
+        if let Some(old_id) = prev_focus {
+            let out_plan = self.dispatch_targeted(mut snapshot, old_id, UiEventKind.FocusOut)
+            let mut i: i64 = 0
+            while i < out_plan.steps.len() {
+                out.push(clone_step(out_plan.steps.index_get(i)))
+                i += 1
+            }
+        }
+        if let Some(next_id) = new_focus {
+            let in_plan = self.dispatch_targeted(mut snapshot, next_id, UiEventKind.FocusIn)
+            let mut i: i64 = 0
+            while i < in_plan.steps.len() {
+                out.push(clone_step(in_plan.steps.index_get(i)))
+                i += 1
+            }
+        }
+        return move out
+    }
+
+    /// Handles node removal: releases captures owned by `node_id` (emitting
+    /// `LostPointerCapture` cleanup steps) and prunes `node_id` (and any deeper
+    /// descendants) from active hover chains.
+    pub fn on_node_removed(mut self, node_id: u64) -> Vec[EventDispatchStep] {
+        let cleanup = self.captures.on_node_removed(node_id)
+
+        // Collect distinct pointer_ids present in hover_items, truncate each
+        // chain at the first occurrence of `node_id`.
+        let mut next = Vec[HoverChainItem].new()
+        let mut cut_pointers = HashSet[u32].new()
+        let mut i: i64 = 0
+        while i < self.hover_items.len() {
+            let item = self.hover_items.index_get(i)
+            if cut_pointers.contains(item.pointer_id) {
+                i += 1
+                continue
+            }
+            if item.node_id == node_id {
+                let _ = cut_pointers.insert(item.pointer_id)
+                i += 1
+                continue
+            }
+            next.push(item)
+            i += 1
+        }
+        self.hover_items = move next
+
+        return move cleanup
+    }
+}
+
+// =============================================================================
+// 3. FocusTraversalManager
+// =============================================================================
+
+pub struct FocusableNode {
+    pub node_id: u64,
+    pub tab_index: i32,
+    pub order: usize,
+    pub disabled: bool,
+    pub visible: bool,
+}
+
+fn focus_node_comes_before(a: FocusableNode, b: FocusableNode) -> bool {
+    let a_pos = a.tab_index > 0
+    let b_pos = b.tab_index > 0
+    if a_pos && !b_pos {
+        return true
+    }
+    if !a_pos && b_pos {
+        return false
+    }
+    if a_pos && b_pos && a.tab_index != b.tab_index {
+        return a.tab_index < b.tab_index
+    }
+    if a.order != b.order {
+        return a.order < b.order
+    }
+    return a.node_id < b.node_id
+}
+
+pub struct FocusTraversalManager {
+    nodes: Vec[FocusableNode],
+    current: Option[u64] = None,
+}
+
+impl FocusTraversalManager {
+    pub fn new() -> FocusTraversalManager {
+        return FocusTraversalManager {
+            nodes: Vec[FocusableNode].new(),
+            current: None,
+        }
+    }
+
+    /// Registers or updates a focusable node. Rejects `node_id == 0`.
+    pub fn register(
+        mut self,
+        node_id: u64,
+        tab_index: i32,
+        order: usize,
+        disabled: bool,
+        visible: bool,
+    ) -> bool {
+        if node_id == 0 {
+            return false
+        }
+        let rec = FocusableNode {
+            node_id: node_id,
+            tab_index: tab_index,
+            order: order,
+            disabled: disabled,
+            visible: visible,
+        }
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            if self.nodes.index_get(i).node_id == node_id {
+                let _ = self.nodes.set(i, rec)
+                return true
+            }
+            i += 1
+        }
+        self.nodes.push(rec)
+        return true
+    }
+
+    /// Removes `node_id` from the focus table. If it was currently focused,
+    /// clears focus and returns `(Some(node_id), None)`.
+    pub fn unregister(mut self, node_id: u64) -> (Option[u64], Option[u64]) {
+        let prev = self.current
+        let mut next = Vec[FocusableNode].new()
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.index_get(i)
+            if n.node_id != node_id {
+                next.push(n)
+            }
+            i += 1
+        }
+        self.nodes = move next
+        if let Some(curr) = self.current {
+            if curr == node_id {
+                self.current = None
+                return (prev, None)
+            }
+        }
+        return (prev, self.current)
+    }
+
+    pub fn set_disabled(mut self, node_id: u64, disabled: bool) -> bool {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let mut n = self.nodes.index_get(i)
+            if n.node_id == node_id {
+                n.disabled = disabled
+                let _ = self.nodes.set(i, n)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn set_visible(mut self, node_id: u64, visible: bool) -> bool {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let mut n = self.nodes.index_get(i)
+            if n.node_id == node_id {
+                n.visible = visible
+                let _ = self.nodes.set(i, n)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn set_tab_index(mut self, node_id: u64, tab_index: i32) -> bool {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let mut n = self.nodes.index_get(i)
+            if n.node_id == node_id {
+                n.tab_index = tab_index
+                let _ = self.nodes.set(i, n)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Programmatically focuses `node_id` if registered, enabled, and visible.
+    /// Nodes with `tab_index < 0` may be focused programmatically while still
+    /// being skipped by sequential `focus_next()` / `focus_prev()` traversal.
+    pub fn set_focus(mut self, node_id: u64) -> (Option[u64], Option[u64]) {
+        let prev = self.current
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.index_get(i)
+            if n.node_id == node_id {
+                if !n.disabled && n.visible {
+                    self.current = Some(node_id)
+                    return (prev, Some(node_id))
+                }
+                return (prev, prev)
+            }
+            i += 1
+        }
+        return (prev, prev)
+    }
+
+    pub fn clear_focus(mut self) -> (Option[u64], Option[u64]) {
+        let prev = self.current
+        self.current = None
+        return (prev, None)
+    }
+
+    pub fn current_focus(self) -> Option[u64] {
+        return self.current
+    }
+
+    pub fn node_count(self) -> i64 {
+        return self.nodes.len()
+    }
+
+    /// Computes the deterministic ordered sequence of sequential tab stops:
+    /// positive `tab_index` ascending first, then `tab_index == 0` in `order`
+    /// sequence, skipping `tab_index < 0`, `disabled`, and `!visible`.
+    pub fn ordered_tab_stops(self) -> Vec[u64] {
+        let mut eligible = Vec[FocusableNode].new()
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.index_get(i)
+            if n.tab_index >= 0 && !n.disabled && n.visible {
+                eligible.push(n)
+            }
+            i += 1
+        }
+
+        // Stable insertion sort by `(positive_first, tab_index, order, node_id)`.
+        let len = eligible.len()
+        let mut s: i64 = 1
+        while s < len {
+            let key = eligible.index_get(s)
+            let mut j = s
+            while j > 0 {
+                let left = eligible.index_get(j - 1)
+                if focus_node_comes_before(key, left) {
+                    let _ = eligible.set(j, left)
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            let _ = eligible.set(j, key)
+            s += 1
+        }
+
+        let mut out = Vec[u64].with_capacity(len)
+        let mut k: i64 = 0
+        while k < len {
+            out.push(eligible.index_get(k).node_id)
+            k += 1
+        }
+        return move out
+    }
+
+    /// Moves focus forward along the tab order, wrapping from last to first.
+    /// Returns `(prev_focus, new_focus)` for `FocusOut` / `FocusIn` dispatch.
+    pub fn focus_next(mut self) -> (Option[u64], Option[u64]) {
+        let prev = self.current
+        let stops = self.ordered_tab_stops()
+        let len = stops.len()
+        if len == 0 {
+            self.current = None
+            return (prev, None)
+        }
+        if let Some(curr) = prev {
+            let mut idx: i64 = 0
+            while idx < len {
+                if stops.index_get(idx) == curr {
+                    let next_idx = if idx + 1 < len { idx + 1 } else { 0 }
+                    let next_id = stops.index_get(next_idx)
+                    self.current = Some(next_id)
+                    return (prev, Some(next_id))
+                }
+                idx += 1
+            }
+        }
+        let first_id = stops.index_get(0)
+        self.current = Some(first_id)
+        return (prev, Some(first_id))
+    }
+
+    /// Moves focus backward along the tab order, wrapping from first to last.
+    /// Returns `(prev_focus, new_focus)` for `FocusOut` / `FocusIn` dispatch.
+    pub fn focus_prev(mut self) -> (Option[u64], Option[u64]) {
+        let prev = self.current
+        let stops = self.ordered_tab_stops()
+        let len = stops.len()
+        if len == 0 {
+            self.current = None
+            return (prev, None)
+        }
+        if let Some(curr) = prev {
+            let mut idx: i64 = 0
+            while idx < len {
+                if stops.index_get(idx) == curr {
+                    let next_idx = if idx > 0 { idx - 1 } else { len - 1 }
+                    let next_id = stops.index_get(next_idx)
+                    self.current = Some(next_id)
+                    return (prev, Some(next_id))
+                }
+                idx += 1
+            }
+        }
+        let last_id = stops.index_get(len - 1)
+        self.current = Some(last_id)
+        return (prev, Some(last_id))
+    }
+}
+
+// =============================================================================
+// 4. ChordKeymapRouter
+// =============================================================================
+
+pub struct KeyStroke {
+    pub key_code: u32,
+    pub mods: u8,
+}
+
+impl KeyStroke {
+    pub fn new(key_code: u32, mods: u8) -> KeyStroke {
+        return KeyStroke { key_code: key_code, mods: mods }
+    }
+
+    @pure
+    @no_suspend
+    pub fn matches(self, key_code: u32, mods: u8) -> bool {
+        return self.key_code == key_code && self.mods == mods
+    }
+}
+
+pub enum KeymapMatch {
+    None,
+    PendingChord,
+    Matched(String),
+}
+
+impl KeymapMatch {
+    @pure
+    @no_suspend
+    pub fn is_none(self) -> bool {
+        return match self {
+            .None => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn is_pending(self) -> bool {
+        return match self {
+            .PendingChord => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn matched_command(self) -> Option[String] {
+        return match self {
+            .Matched(cmd) => Some(cmd),
+            _ => None,
+        }
+    }
+}
+
+struct KeymapBinding {
+    first: KeyStroke,
+    has_second: bool,
+    second: KeyStroke,
+    scope: String,
+    priority: i32,
+    order: u64,
+    command_id: String,
+}
+
+fn binding_scope_rank(binding_scope: String, active_scope: String) -> i32 {
+    if binding_scope == active_scope {
+        if active_scope != "" {
+            return 2
+        }
+        return 1
+    }
+    if binding_scope == "" {
+        return 1
+    }
+    return 0
+}
+
+fn rank_beats(
+    cand_scope_rank: i32,
+    cand_priority: i32,
+    cand_order: u64,
+    best_scope_rank: i32,
+    best_priority: i32,
+    best_order: u64,
+) -> bool {
+    if cand_scope_rank != best_scope_rank {
+        return cand_scope_rank > best_scope_rank
+    }
+    if cand_priority != best_priority {
+        return cand_priority > best_priority
+    }
+    return cand_order > best_order
+}
+
+pub struct ChordKeymapRouter {
+    bindings: Vec[KeymapBinding],
+    chord_timeout_ms: u64,
+    has_pending: bool = false,
+    pending_first: KeyStroke,
+    pending_since_ms: u64 = 0,
+    next_order: u64 = 1,
+}
+
+impl ChordKeymapRouter {
+    pub fn new(chord_timeout_ms: u64) -> ChordKeymapRouter {
+        return ChordKeymapRouter {
+            bindings: Vec[KeymapBinding].new(),
+            chord_timeout_ms: chord_timeout_ms,
+            has_pending: false,
+            pending_first: KeyStroke { key_code: 0, mods: 0 },
+            pending_since_ms: 0,
+            next_order: 1,
+        }
+    }
+
+    pub fn chord_timeout_ms(self) -> u64 {
+        return self.chord_timeout_ms
+    }
+
+    pub fn set_chord_timeout_ms(mut self, timeout_ms: u64) -> void {
+        self.chord_timeout_ms = timeout_ms
+    }
+
+    pub fn binding_count(self) -> i64 {
+        return self.bindings.len()
+    }
+
+    /// Registers a single-stroke shortcut (`scope == ""` denotes global scope).
+    pub fn bind_single(
+        mut self,
+        stroke: KeyStroke,
+        scope: String,
+        priority: i32,
+        command_id: String,
+    ) -> bool {
+        if command_id == "" {
+            return false
+        }
+        let ord = self.next_order
+        self.next_order += 1
+        self.bindings.push(KeymapBinding {
+            first: stroke,
+            has_second: false,
+            second: KeyStroke { key_code: 0, mods: 0 },
+            scope: scope,
+            priority: priority,
+            order: ord,
+            command_id: command_id,
+        })
+        return true
+    }
+
+    /// Registers a two-stroke chord shortcut (`first` followed by `second`
+    /// within `chord_timeout_ms`). `scope == ""` denotes global scope.
+    pub fn bind_chord(
+        mut self,
+        first: KeyStroke,
+        second: KeyStroke,
+        scope: String,
+        priority: i32,
+        command_id: String,
+    ) -> bool {
+        if command_id == "" {
+            return false
+        }
+        let ord = self.next_order
+        self.next_order += 1
+        self.bindings.push(KeymapBinding {
+            first: first,
+            has_second: true,
+            second: second,
+            scope: scope,
+            priority: priority,
+            order: ord,
+            command_id: command_id,
+        })
+        return true
+    }
+
+    /// Removes all bindings targeting `command_id`, returning the removed count.
+    pub fn unbind_command(mut self, command_id: String) -> i64 {
+        let mut next = Vec[KeymapBinding].new()
+        let mut removed: i64 = 0
+        let mut i: i64 = 0
+        while i < self.bindings.len() {
+            let b = self.bindings.index_get(i)
+            if b.command_id == command_id {
+                removed += 1
+            } else {
+                next.push(b)
+            }
+            i += 1
+        }
+        self.bindings = move next
+        return removed
+    }
+
+    pub fn clear_pending_chord(mut self) -> void {
+        self.has_pending = false
+    }
+
+    fn is_pending_expired(self, now_ms: u64) -> bool {
+        if !self.has_pending {
+            return true
+        }
+        if now_ms < self.pending_since_ms {
+            return true
+        }
+        return (now_ms - self.pending_since_ms) >= self.chord_timeout_ms
+    }
+
+    pub fn is_pending_chord(self, now_ms: u64) -> bool {
+        return self.has_pending && !self.is_pending_expired(now_ms)
+    }
+
+    /// Feeds a key stroke at `now_ms` under `active_scope` and returns
+    /// `KeymapMatch.None`, `KeymapMatch.PendingChord`, or
+    /// `KeymapMatch.Matched(command_id)`.
+    pub fn feed_key(
+        mut self,
+        key_code: u32,
+        mods: u8,
+        now_ms: u64,
+        active_scope: String,
+    ) -> KeymapMatch {
+        // 1. Expire stale pending chord if timeout elapsed (or clock rewound).
+        if self.has_pending && self.is_pending_expired(now_ms) {
+            self.has_pending = false
+        }
+
+        // 2. If a chord prefix is pending, resolve against second strokes.
+        if self.has_pending {
+            let pending_key = self.pending_first.key_code
+            let pending_mods = self.pending_first.mods
+            self.has_pending = false
+
+            let mut best_idx: i64 = -1
+            let mut best_srank: i32 = 0
+            let mut best_prio: i32 = 0
+            let mut best_ord: u64 = 0
+
+            let mut i: i64 = 0
+            while i < self.bindings.len() {
+                let b = self.bindings.index_get(i)
+                if b.has_second &&
+                    b.first.matches(pending_key, pending_mods) &&
+                    b.second.matches(key_code, mods) {
+                    let srank = binding_scope_rank(b.scope, active_scope)
+                    if srank > 0 {
+                        if best_idx < 0 || rank_beats(srank, b.priority, b.order, best_srank, best_prio, best_ord) {
+                            best_idx = i
+                            best_srank = srank
+                            best_prio = b.priority
+                            best_ord = b.order
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            if best_idx >= 0 {
+                return KeymapMatch.Matched(self.bindings.index_get(best_idx).command_id)
+            }
+            return KeymapMatch.None
+        }
+
+        // 3. No pending chord: compare best eligible single-stroke match vs
+        //    best eligible two-stroke chord prefix by `(scope_rank, priority, order)`.
+        let mut best_single_idx: i64 = -1
+        let mut best_single_srank: i32 = 0
+        let mut best_single_prio: i32 = 0
+        let mut best_single_ord: u64 = 0
+
+        let mut best_chord_idx: i64 = -1
+        let mut best_chord_srank: i32 = 0
+        let mut best_chord_prio: i32 = 0
+        let mut best_chord_ord: u64 = 0
+
+        let mut i: i64 = 0
+        while i < self.bindings.len() {
+            let b = self.bindings.index_get(i)
+            if b.first.matches(key_code, mods) {
+                let srank = binding_scope_rank(b.scope, active_scope)
+                if srank > 0 {
+                    if b.has_second {
+                        if best_chord_idx < 0 || rank_beats(srank, b.priority, b.order, best_chord_srank, best_chord_prio, best_chord_ord) {
+                            best_chord_idx = i
+                            best_chord_srank = srank
+                            best_chord_prio = b.priority
+                            best_chord_ord = b.order
+                        }
+                    } else {
+                        if best_single_idx < 0 || rank_beats(srank, b.priority, b.order, best_single_srank, best_single_prio, best_single_ord) {
+                            best_single_idx = i
+                            best_single_srank = srank
+                            best_single_prio = b.priority
+                            best_single_ord = b.order
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+
+        if best_chord_idx >= 0 {
+            let chord_wins = if best_single_idx < 0 {
+                true
+            } else {
+                rank_beats(
+                    best_chord_srank,
+                    best_chord_prio,
+                    best_chord_ord,
+                    best_single_srank,
+                    best_single_prio,
+                    best_single_ord,
+                )
+            }
+            if chord_wins {
+                self.has_pending = true
+                self.pending_first = KeyStroke { key_code: key_code, mods: mods }
+                self.pending_since_ms = now_ms
+                return KeymapMatch.PendingChord
+            }
+        }
+
+        if best_single_idx >= 0 {
+            return KeymapMatch.Matched(self.bindings.index_get(best_single_idx).command_id)
+        }
+
+        return KeymapMatch.None
+    }
+}

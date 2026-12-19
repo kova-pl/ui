@@ -40,6 +40,12 @@ struct MentionRecord {
     target: String,
 }
 
+struct TrackedChip {
+    chip_id: u32,
+    byte_offset: u32,
+    trigger: u8,
+}
+
 fn apc_count_lines(s: String) -> i64 {
     let n = byte_len(s)
     if n == 0 { return 0 }
@@ -62,13 +68,292 @@ fn apc_append_str(move mut buf: Bytes, s: String) -> Bytes {
     return buf
 }
 
-// us layout: [0] paste_fold_min_lines, [1] paste_fold_min_bytes, [2] alive
+const PASTE_FOLD_MIN_LINES: i64 = 5
+const PASTE_FOLD_MIN_BYTES: i64 = 200
+
 struct AgentPromptComposerInner {
     input_s: RichInputSurface,
+    chips: Vec[TrackedChip],
     pastes: Vec[FoldedPasteRecord],
     mentions: Vec[MentionRecord],
-    slash_v: Vec[String],
-    us: Vec[u64],
+    slash_command: String,
+    expected_text_len: i64,
+    metadata_desynced: bool,
+    alive: bool,
+}
+
+impl AgentPromptComposerInner {
+    fn set_command(mut self, command: String) {
+        self.slash_command = command
+    }
+
+    fn clear_metadata(mut self) -> void {
+        self.chips.clear()
+        self.pastes.clear()
+        self.mentions.clear()
+        self.slash_command = ""
+        self.metadata_desynced = false
+    }
+
+    fn mark_desynced(mut self) -> void {
+        self.chips.clear()
+        self.pastes.clear()
+        self.mentions.clear()
+        self.slash_command = ""
+        self.metadata_desynced = true
+    }
+
+    fn reconcile_sync(mut self) -> void {
+        let surface_chips = self.input_s.chip_count()
+        let surface_text_len = byte_len(self.input_s.text())
+        if surface_chips == 0 {
+            self.clear_metadata()
+            self.expected_text_len = surface_text_len
+            return
+        }
+        if self.metadata_desynced {
+            return
+        }
+        if surface_chips != self.chips.len() || surface_text_len != self.expected_text_len {
+            self.mark_desynced()
+        }
+    }
+
+    fn track_chip_insert(mut self, chip_id: u32, byte_offset: u32, trigger: u8) -> void {
+        let chip = TrackedChip {
+            chip_id: chip_id,
+            byte_offset: byte_offset,
+            trigger: trigger,
+        }
+        let mut ins_pos = self.chips.len()
+        let mut i: i64 = 0
+        while i < self.chips.len() {
+            if self.chips.index_get(i).byte_offset > byte_offset {
+                ins_pos = i
+                break
+            }
+            i = i + 1
+        }
+        self.chips.push({ let __cp = chip; __cp })
+        let mut k = self.chips.len() - 1
+        while k > ins_pos {
+            let prev_c = self.chips.index_get(k - 1)
+            let _ = self.chips.set(k, { let __cp = prev_c; __cp })
+            k = k - 1
+        }
+        let _ = self.chips.set(ins_pos, { let __cp = chip; __cp })
+    }
+
+    fn shift_chips_right(mut self, caret_b: u32, delta_u32: u32) -> void {
+        let mut i: i64 = 0
+        while i < self.chips.len() {
+            let mut ch = self.chips.index_get(i)
+            if ch.byte_offset >= caret_b {
+                ch.byte_offset = ch.byte_offset + delta_u32
+                let _ = self.chips.set(i, { let __cp = ch; __cp })
+            }
+            i = i + 1
+        }
+    }
+
+    fn shift_chips_left(mut self, before_caret: u32, removed_bytes: u32) -> void {
+        let mut i: i64 = 0
+        while i < self.chips.len() {
+            let mut ch = self.chips.index_get(i)
+            if ch.byte_offset >= before_caret {
+                ch.byte_offset = ch.byte_offset - removed_bytes
+                let _ = self.chips.set(i, { let __cp = ch; __cp })
+            }
+            i = i + 1
+        }
+    }
+
+    fn has_chip_at(mut self, offset: u32) -> bool {
+        let mut i: i64 = 0
+        while i < self.chips.len() {
+            if self.chips.index_get(i).byte_offset == offset {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn recompute_slash_command(mut self) -> void {
+        let mut i = self.mentions.len() - 1
+        while i >= 0 {
+            let m = self.mentions.index_get(i)
+            if m.trigger == 47 {
+                self.slash_command = m.target
+                return
+            }
+            i = i - 1
+        }
+        self.slash_command = ""
+    }
+
+    fn remove_paste_by_id(mut self, chip_id: u32) -> void {
+        let mut idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.pastes.len() {
+            if self.pastes.index_get(i).chip_id == chip_id {
+                idx = i
+                break
+            }
+            i = i + 1
+        }
+        if idx >= 0 {
+            let last = self.pastes.len() - 1
+            let mut k = idx
+            while k < last {
+                let _ = self.pastes.set(k, self.pastes.index_get(k + 1))
+                k = k + 1
+            }
+            let _ = self.pastes.pop()
+        }
+    }
+
+    fn remove_mention_by_id(mut self, chip_id: u32) -> void {
+        let mut idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.mentions.len() {
+            if self.mentions.index_get(i).chip_id == chip_id {
+                idx = i
+                break
+            }
+            i = i + 1
+        }
+        if idx >= 0 {
+            let last = self.mentions.len() - 1
+            let mut k = idx
+            while k < last {
+                let _ = self.mentions.set(k, self.mentions.index_get(k + 1))
+                k = k + 1
+            }
+            let _ = self.mentions.pop()
+        }
+    }
+
+    fn remove_tracked_chip_at_idx(mut self, idx: i64) -> void {
+        let removed = self.chips.index_get(idx)
+        let last = self.chips.len() - 1
+        let mut k = idx
+        while k < last {
+            let _ = self.chips.set(k, self.chips.index_get(k + 1))
+            k = k + 1
+        }
+        let _ = self.chips.pop()
+        if removed.trigger == 91 {
+            self.remove_paste_by_id(removed.chip_id)
+        } else {
+            self.remove_mention_by_id(removed.chip_id)
+            if removed.trigger == 47 {
+                self.recompute_slash_command()
+            }
+        }
+    }
+
+    @io
+    fn insert_text_and_sync(mut self, s: String) -> void {
+        self.reconcile_sync()
+        let ilen = byte_len(s)
+        if ilen <= 0 { return }
+        let before_caret = self.input_s.caret_byte_offset()
+        self.input_s.insert_text(s)
+        self.expected_text_len = byte_len(self.input_s.text())
+        if !self.metadata_desynced {
+            self.shift_chips_right(before_caret, builtin.lossy_to[u32](ilen))
+        }
+    }
+
+    @io
+    fn accept_ghost_and_sync(mut self) -> bool {
+        self.reconcile_sync()
+        let before_caret = self.input_s.caret_byte_offset()
+        let ghost = self.input_s.ghost_text()
+        let ghost_len = byte_len(ghost)
+        let accepted = self.input_s.accept_ghost_text()
+        self.expected_text_len = byte_len(self.input_s.text())
+        if accepted && ghost_len > 0 && !self.metadata_desynced {
+            self.shift_chips_right(before_caret, builtin.lossy_to[u32](ghost_len))
+        }
+        return accepted
+    }
+
+    @io
+    fn backspace_and_sync(mut self) -> bool {
+        self.reconcile_sync()
+        let before_count = self.input_s.chip_count()
+        let before_caret = self.input_s.caret_byte_offset()
+        let changed = self.input_s.backspace_atomic()
+        let after_count = self.input_s.chip_count()
+        let after_caret = self.input_s.caret_byte_offset()
+        self.expected_text_len = byte_len(self.input_s.text())
+
+        if after_count == 0 {
+            self.clear_metadata()
+            return changed
+        }
+        if !changed {
+            return false
+        }
+        if self.metadata_desynced {
+            return true
+        }
+        if after_count < before_count {
+            if before_count - after_count == 1 && after_caret == before_caret {
+                let mut hit_idx: i64 = -1
+                let mut i = self.chips.len() - 1
+                while i >= 0 {
+                    if self.chips.index_get(i).byte_offset == before_caret {
+                        hit_idx = i
+                        break
+                    }
+                    i = i - 1
+                }
+                if hit_idx >= 0 {
+                    self.remove_tracked_chip_at_idx(hit_idx)
+                    if self.chips.len() != after_count {
+                        self.mark_desynced()
+                    }
+                } else {
+                    self.mark_desynced()
+                }
+            } else {
+                self.mark_desynced()
+            }
+        } else if after_count == before_count {
+            if after_caret < before_caret && !self.has_chip_at(before_caret) {
+                let removed_bytes = before_caret - after_caret
+                self.shift_chips_left(before_caret, removed_bytes)
+            } else {
+                self.mark_desynced()
+            }
+        } else {
+            self.mark_desynced()
+        }
+        return true
+    }
+
+    fn collect_mention_targets(mut self) -> Vec[String] {
+        let mut targets = Vec[String].new()
+        let mut mi: i64 = 0
+        let mention_len = self.mentions.len()
+        while mi < mention_len {
+            let m = self.mentions.index_get(mi)
+            if m.trigger == 64 || m.trigger == 35 {
+                targets.push(m.target)
+            }
+            mi = mi + 1
+        }
+        return targets
+    }
+
+    fn begin_destroy(mut self) -> bool {
+        if !self.alive { return false }
+        self.alive = false
+        return true
+    }
 }
 
 pub struct AgentPromptComposer {
@@ -80,22 +365,19 @@ impl AgentPromptComposer {
     @io
     pub fn create(width_px: f32, min_h_px: f32, max_h_px: f32, backend: PureTextBackend) -> AgentPromptComposer {
         let input = RichInputSurface.create(width_px, min_h_px, max_h_px, 14.0, backend)
-        let mut slash_v = Vec[String].with_capacity(1)
-        slash_v.push("")
-        let mut us = Vec[u64].with_capacity(3)
-        us.push(5)
-        us.push(200)
-        us.push(1)
         let pool = PoolMgr.new(sizeof[AgentPromptComposerInner](), 1)
         let slot = pool.alloc_slot()
         let p = unsafe { ptr.from_addr[*mut AgentPromptComposerInner](builtin.lossy_to[usize](slot)) }
         unsafe {
             *p = AgentPromptComposerInner {
                 input_s: input,
+                chips: Vec[TrackedChip].new(),
                 pastes: Vec[FoldedPasteRecord].new(),
                 mentions: Vec[MentionRecord].new(),
-                slash_v: move slash_v,
-                us: move us,
+                slash_command: "",
+                expected_text_len: 0,
+                metadata_desynced: false,
+                alive: true,
             }
         }
         return AgentPromptComposer { pool: pool, ptr: p }
@@ -104,8 +386,7 @@ impl AgentPromptComposer {
     @io
     pub fn destroy(self) -> void {
         if builtin.addr(self.ptr) != 0 {
-            if unsafe { (*self.ptr).us.len() } >= 3 && unsafe { (*self.ptr).us.index_get(2) } != 0 {
-                let _ = unsafe { (*self.ptr).us.set(2, 0) }
+            if unsafe { (*self.ptr).begin_destroy() } {
                 unsafe { (*self.ptr).input_s.destroy() }
             }
             unsafe { builtin.drop_in_place[AgentPromptComposerInner](*self.ptr) }
@@ -118,33 +399,52 @@ impl AgentPromptComposer {
 
     @io
     pub fn type_text(self, s: String) -> void {
-        unsafe { (*self.ptr).input_s.insert_text(s) }
+        unsafe { (*self.ptr).insert_text_and_sync(s) }
     }
 
     /// Inserts an `@file` context mention `AtomicChip`.
     @io
     pub fn insert_file_mention(self, display_name: String, repo_path: String) -> u32 {
+        unsafe { (*self.ptr).reconcile_sync() }
+        let caret_b = unsafe { (*self.ptr).input_s.caret_byte_offset() }
         let cid = unsafe { (*self.ptr).input_s.insert_atomic_chip(64, "@" + display_name, repo_path, 0.0) }
-        unsafe { (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 64, target: repo_path }) }
+        if unsafe { !(*self.ptr).metadata_desynced } {
+            unsafe {
+                (*self.ptr).track_chip_insert(cid, caret_b, 64)
+                (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 64, target: repo_path })
+            }
+        }
         return cid
     }
 
     /// Inserts a `/slash` workflow command `AtomicChip`.
     @io
     pub fn insert_slash_command(self, cmd_name: String) -> u32 {
-        let cmd_target = cmd_name
-        let cmd_store = cmd_target
+        unsafe { (*self.ptr).reconcile_sync() }
+        let caret_b = unsafe { (*self.ptr).input_s.caret_byte_offset() }
         let cid = unsafe { (*self.ptr).input_s.insert_atomic_chip(47, "/" + cmd_name, cmd_name, 0.0) }
-        let _ = unsafe { (*self.ptr).slash_v.set(0, cmd_store) }
-        unsafe { (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 47, target: cmd_target }) }
+        if unsafe { !(*self.ptr).metadata_desynced } {
+            unsafe {
+                (*self.ptr).track_chip_insert(cid, caret_b, 47)
+                (*self.ptr).set_command(cmd_name)
+                (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 47, target: cmd_name })
+            }
+        }
         return cid
     }
 
     /// Inserts a `#symbol` code/issue reference `AtomicChip`.
     @io
     pub fn insert_symbol_ref(self, sym_label: String, sym_uri: String) -> u32 {
+        unsafe { (*self.ptr).reconcile_sync() }
+        let caret_b = unsafe { (*self.ptr).input_s.caret_byte_offset() }
         let cid = unsafe { (*self.ptr).input_s.insert_atomic_chip(35, "#" + sym_label, sym_uri, 0.0) }
-        unsafe { (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 35, target: sym_uri }) }
+        if unsafe { !(*self.ptr).metadata_desynced } {
+            unsafe {
+                (*self.ptr).track_chip_insert(cid, caret_b, 35)
+                (*self.ptr).mentions.push(MentionRecord { chip_id: cid, trigger: 35, target: sym_uri })
+            }
+        }
         return cid
     }
 
@@ -155,27 +455,30 @@ impl AgentPromptComposer {
         let n_bytes = byte_len(clip_text)
         if n_bytes == 0 { return false }
         let n_lines = apc_count_lines(clip_text)
-        let min_lines = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(0) })
-        let min_bytes = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(1) })
-        if n_lines >= min_lines || n_bytes >= min_bytes {
+        if n_lines >= PASTE_FOLD_MIN_LINES || n_bytes >= PASTE_FOLD_MIN_BYTES {
+            unsafe { (*self.ptr).reconcile_sync() }
+            let caret_b = unsafe { (*self.ptr).input_s.caret_byte_offset() }
             let lbl = "[Pasted " + fmt_i64(n_lines) + " lines]"
             let cid = unsafe { (*self.ptr).input_s.insert_atomic_chip(91, lbl, clip_text, 0.0) }
-            unsafe {
-                (*self.ptr).pastes.push(FoldedPasteRecord {
-                    chip_id: cid,
-                    line_count: n_lines,
-                    raw_content: clip_text,
-                })
+            if unsafe { !(*self.ptr).metadata_desynced } {
+                unsafe {
+                    (*self.ptr).track_chip_insert(cid, caret_b, 91)
+                    (*self.ptr).pastes.push(FoldedPasteRecord {
+                        chip_id: cid,
+                        line_count: n_lines,
+                        raw_content: clip_text,
+                    })
+                }
             }
             return true
         }
-        unsafe { (*self.ptr).input_s.insert_text(clip_text) }
+        unsafe { (*self.ptr).insert_text_and_sync(clip_text) }
         return false
     }
 
     @io
     pub fn backspace(self) -> bool {
-        return unsafe { (*self.ptr).input_s.backspace_atomic() }
+        return unsafe { (*self.ptr).backspace_and_sync() }
     }
 
     pub fn set_ghost_completion(self, ghost: String) -> void {
@@ -184,7 +487,7 @@ impl AgentPromptComposer {
 
     @io
     pub fn accept_ghost_completion(self) -> bool {
-        return unsafe { (*self.ptr).input_s.accept_ghost_text() }
+        return unsafe { (*self.ptr).accept_ghost_and_sync() }
     }
 
     @io
@@ -199,14 +502,15 @@ impl AgentPromptComposer {
 
     /// Compiles the user prompt + attached `@`/`#` context references + expanded folded pastes.
     pub fn compile_submission(self) -> ComposerSubmission {
+        unsafe { (*self.ptr).reconcile_sync() }
         let base_txt = unsafe { (*self.ptr).input_s.text() }
-        let slash_cmd = unsafe { (*self.ptr).slash_v.index_get(0) }
+        let slash_cmd = unsafe { (*self.ptr).slash_command }
         let paste_len = unsafe { (*self.ptr).pastes.len() }
         let mut buf = Bytes.try_with_capacity(byte_len(base_txt) + 128) catch {
             return ComposerSubmission {
                 display_text: base_txt,
                 expanded_prompt: base_txt,
-                mention_targets: Vec[String].new(),
+                mention_targets: unsafe { (*self.ptr).collect_mention_targets() },
                 slash_command: slash_cmd,
                 folded_paste_count: builtin.lossy_to[u32](paste_len),
             }
@@ -225,16 +529,7 @@ impl AgentPromptComposer {
             buf = apc_append_str(move buf, "\n```")
             pi = pi + 1
         }
-        let mut targets = Vec[String].new()
-        let mut mi: i64 = 0
-        let mention_len = unsafe { (*self.ptr).mentions.len() }
-        while mi < mention_len {
-            let m = unsafe { (*self.ptr).mentions.index_get(mi) }
-            if m.trigger == 64 || m.trigger == 35 {
-                targets.push(m.target)
-            }
-            mi = mi + 1
-        }
+        let targets = unsafe { (*self.ptr).collect_mention_targets() }
         let expanded = buf.to_str() catch { base_txt }
         buf.drop()
         return ComposerSubmission {

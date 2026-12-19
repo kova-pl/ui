@@ -1,0 +1,823 @@
+//! Pure-Kova verification suite for PR-05 (R13-06):
+//! `ReactiveTelemetryCollector` identity & anonymous-name indexing.
+//!
+//! Covers:
+//! 1. Exact identity invariants: non-zero `(idx, generation)` separation, same-`idx`
+//!    different-`generation` separation, `(0, 0)` named records, non-mixing of non-zero
+//!    identities with same-named `(0, 0)` records, first-appearance order, first non-empty
+//!    name, last non-zero change ID, max version, max dirty tier, and `signal_record()`
+//!    compatibility for both non-zero and `(0, 0)` handles.
+//! 2. Snapshot independence across subsequent updates, `reset()`, and `snapshot_and_reset()`,
+//!    plus epoch increment and preserved `active_*` graph counts.
+//! 3. Differential verification against a linear-scan reference aggregator across >= 2,000
+//!    distinct identities, >= 10,000 deterministic mixed updates across all four record
+//!    entrypoints (`record_binding_fire`, `record_signal_update`, `record_model_delta`,
+//!    `record_collection_update`), and interleaved `snapshot` / `reset` / `snapshot_and_reset`.
+//! 4. Real wall-clock benchmark (`monotonic_now_ns`) across varying distinct signal counts M
+//!    (M = 64, 512, 2000).
+
+package tests.pure_kova.test_r13_telemetry_index
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.mem.{ArenaMgr}
+import std.task.{monotonic_now_ns}
+import x.ui.{
+    BindingSlot, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
+    ReactiveGraph, SignalHandle, WriteCtx,
+}
+import x.ui.observe.{
+    ReactiveTelemetryCollector, ReactiveTelemetryCounters, ReactiveTelemetrySnapshot,
+    SignalTelemetryRecord,
+}
+
+fn assert_counters_eq(actual: ReactiveTelemetryCounters, expected: ReactiveTelemetryCounters) -> void {
+    assert_eq(actual.affected_bindings, expected.affected_bindings)
+    assert_eq(actual.rebuilt_components, expected.rebuilt_components)
+    assert_eq(actual.layout_passes, expected.layout_passes)
+    assert_eq(actual.repainted_nodes, expected.repainted_nodes)
+    assert_eq(actual.heap_allocations, expected.heap_allocations)
+    assert_eq(actual.composite_updates, expected.composite_updates)
+    assert_eq(actual.paint_updates, expected.paint_updates)
+    assert_eq(actual.layout_updates, expected.layout_updates)
+    assert_eq(actual.tree_updates, expected.tree_updates)
+    assert_eq(actual.dedup_skips, expected.dedup_skips)
+    assert_eq(actual.unobserved_writes, expected.unobserved_writes)
+    assert_eq(actual.lazy_signal_allocations, expected.lazy_signal_allocations)
+    assert_eq(actual.lazy_signal_gcs, expected.lazy_signal_gcs)
+    assert_eq(actual.flush_count, expected.flush_count)
+}
+
+fn assert_record_eq(actual: SignalTelemetryRecord, expected: SignalTelemetryRecord) -> void {
+    assert_eq(actual.signal_idx, expected.signal_idx)
+    assert_eq(actual.signal_generation, expected.signal_generation)
+    assert_eq(actual.signal_name, expected.signal_name)
+    assert_eq(actual.last_change_id, expected.last_change_id)
+    assert_eq(actual.version, expected.version)
+    assert_eq(actual.max_dirty_tier, expected.max_dirty_tier)
+    assert_counters_eq(actual.counters, expected.counters)
+}
+
+fn assert_snapshot_eq(actual: ReactiveTelemetrySnapshot, expected: ReactiveTelemetrySnapshot) -> void {
+    assert_eq(actual.epoch, expected.epoch)
+    assert_eq(actual.active_bindings, expected.active_bindings)
+    assert_eq(actual.active_nodes, expected.active_nodes)
+    assert_eq(actual.active_edges, expected.active_edges)
+    assert_eq(actual.active_owners, expected.active_owners)
+    assert_counters_eq(actual.totals, expected.totals)
+    assert_eq(actual.signals.len(), expected.signals.len())
+    let mut i: i64 = 0
+    while i < actual.signals.len() {
+        assert_record_eq(actual.signals.index_get(i), expected.signals.index_get(i))
+        i = i + 1
+    }
+}
+
+/// Pure linear-scan reference aggregator matching the pre-optimization contract.
+struct RefTelemetryAggregator {
+    epoch: u64 = 0,
+    active_bindings: i64 = 0,
+    active_nodes: i64 = 0,
+    active_edges: i64 = 0,
+    active_owners: i64 = 0,
+    totals: ReactiveTelemetryCounters = ReactiveTelemetryCounters {},
+    signals: Vec[SignalTelemetryRecord],
+}
+
+impl RefTelemetryAggregator {
+    fn create() -> RefTelemetryAggregator {
+        return RefTelemetryAggregator {
+            signals: Vec[SignalTelemetryRecord].new(),
+        }
+    }
+
+    fn record_delta(
+        mut self,
+        signal_idx: u32,
+        signal_generation: u32,
+        signal_name: String,
+        change_id: u64,
+        version: u64,
+        dirty_tier: u8,
+        delta: ReactiveTelemetryCounters,
+    ) -> void {
+        self.totals = self.totals.add(delta)
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            let cur = self.signals.index_get(i)
+            let same_id = cur.signal_idx == signal_idx && cur.signal_generation == signal_generation
+            let same_named = signal_idx == 0 && signal_generation == 0 && cur.signal_idx == 0 &&
+                cur.signal_generation == 0 && cur.signal_name == signal_name
+            if (signal_idx != 0 || signal_generation != 0) && same_id || same_named {
+                let next_name = if cur.signal_name == "" { signal_name } else { cur.signal_name }
+                let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
+                let next_ver = if version > cur.version { version } else { cur.version }
+                let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
+                let _ = self.signals.set(i, SignalTelemetryRecord {
+                    signal_idx: cur.signal_idx,
+                    signal_generation: cur.signal_generation,
+                    signal_name: next_name,
+                    last_change_id: next_cid,
+                    version: next_ver,
+                    max_dirty_tier: next_tier,
+                    counters: cur.counters.add(delta),
+                })
+                return
+            }
+            i = i + 1
+        }
+        self.signals.push(SignalTelemetryRecord {
+            signal_idx: signal_idx,
+            signal_generation: signal_generation,
+            signal_name: signal_name,
+            last_change_id: change_id,
+            version: version,
+            max_dirty_tier: dirty_tier,
+            counters: delta,
+        })
+    }
+
+    fn record_binding_fire(
+        mut self,
+        slot: BindingSlot,
+        change_id: u64,
+        signal_idx: u32,
+        signal_generation: u32,
+        signal_name: String,
+        heap_allocs: u64,
+    ) -> void {
+        let delta = ReactiveTelemetryCounters.for_dirty_tier(slot.dirty_tier, heap_allocs)
+        self.record_delta(
+            signal_idx,
+            signal_generation,
+            signal_name,
+            change_id,
+            slot.last_seen_version,
+            slot.dirty_tier,
+            delta,
+        )
+    }
+
+    fn record_signal_update(
+        mut self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        version: u64,
+        dirty_tier: u8,
+        delta: ReactiveTelemetryCounters,
+    ) -> void {
+        self.record_delta(signal.idx, signal.generation, signal_name, change_id, version, dirty_tier, delta)
+    }
+
+    fn record_model_delta(
+        mut self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        lazy_allocs: u64,
+        lazy_gcs: u64,
+        notifications: u64,
+        dedup_skips: u64,
+        unobserved_writes: u64,
+        heap_allocs: u64,
+    ) -> void {
+        let delta = ReactiveTelemetryCounters {
+            affected_bindings: notifications,
+            heap_allocations: heap_allocs,
+            dedup_skips: dedup_skips,
+            unobserved_writes: unobserved_writes,
+            lazy_signal_allocations: lazy_allocs,
+            lazy_signal_gcs: lazy_gcs,
+        }
+        self.record_delta(signal.idx, signal.generation, signal_name, change_id, 0, DIRTY_COMPOSITE, delta)
+    }
+
+    fn record_collection_update(
+        mut self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        affected_bindings: u64,
+        rebuilt_components: u64,
+        layout_passes: u64,
+        repainted_nodes: u64,
+        heap_allocs: u64,
+        dirty_tier: u8,
+    ) -> void {
+        let delta = ReactiveTelemetryCounters {
+            affected_bindings: affected_bindings,
+            rebuilt_components: rebuilt_components,
+            layout_passes: layout_passes,
+            repainted_nodes: repainted_nodes,
+            heap_allocations: heap_allocs,
+            composite_updates: if dirty_tier == DIRTY_COMPOSITE { 1 } else { 0 },
+            paint_updates: if dirty_tier == DIRTY_PAINT { 1 } else { 0 },
+            layout_updates: if dirty_tier == DIRTY_LAYOUT { 1 } else { 0 },
+            tree_updates: if dirty_tier >= DIRTY_TREE { 1 } else { 0 },
+        }
+        self.record_delta(signal.idx, signal.generation, signal_name, change_id, 0, dirty_tier, delta)
+    }
+
+    fn record_flush(mut self) -> void {
+        self.epoch = self.epoch + 1
+        self.totals.flush_count = self.totals.flush_count + 1
+    }
+
+    fn snapshot(self) -> ReactiveTelemetrySnapshot {
+        let mut copied = Vec[SignalTelemetryRecord].with_capacity(self.signals.len())
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            copied.push(self.signals.index_get(i))
+            i = i + 1
+        }
+        return ReactiveTelemetrySnapshot {
+            epoch: self.epoch,
+            active_bindings: self.active_bindings,
+            active_nodes: self.active_nodes,
+            active_edges: self.active_edges,
+            active_owners: self.active_owners,
+            totals: self.totals,
+            signals: move copied,
+        }
+    }
+
+    fn reset(mut self) -> void {
+        self.epoch = self.epoch + 1
+        self.totals = ReactiveTelemetryCounters.zero()
+        self.signals = Vec[SignalTelemetryRecord].new()
+    }
+
+    fn snapshot_and_reset(mut self) -> ReactiveTelemetrySnapshot {
+        let snap = self.snapshot()
+        self.reset()
+        return snap
+    }
+
+    fn signal_record(self, signal: SignalHandle) -> Option[SignalTelemetryRecord] {
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            let rec = self.signals.index_get(i)
+            if rec.signal_idx == signal.idx && rec.signal_generation == signal.generation {
+                return Some(rec)
+            }
+            i = i + 1
+        }
+        return None
+    }
+}
+
+fn tier_for_step(step: u64) -> u8 {
+    let rem = step % builtin.lossy_to[u64](4)
+    if rem == builtin.lossy_to[u64](0) { return DIRTY_COMPOSITE }
+    if rem == builtin.lossy_to[u64](1) { return DIRTY_PAINT }
+    if rem == builtin.lossy_to[u64](2) { return DIRTY_LAYOUT }
+    return DIRTY_TREE
+}
+
+fn anon_name_for_bucket(bucket: u64) -> String {
+    let rem = bucket % builtin.lossy_to[u64](6)
+    if rem == builtin.lossy_to[u64](0) { return "anon.alpha" }
+    if rem == builtin.lossy_to[u64](1) { return "anon.beta" }
+    if rem == builtin.lossy_to[u64](2) { return "anon.gamma" }
+    if rem == builtin.lossy_to[u64](3) { return "anon.delta" }
+    if rem == builtin.lossy_to[u64](4) { return "anon.epsilon" }
+    return ""
+}
+
+@io
+fn test_identity_separation_and_merge_invariants() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        // 1. Multiple (0, 0) named records + empty-name (0, 0) record.
+        let zero_sig = SignalHandle { idx: 0, generation: 0 }
+        collector.record_model_delta(zero_sig, "anon.alpha", 11, 1, 0, 2, 1, 3, 4)
+        collector.record_model_delta(zero_sig, "anon.beta", 12, 2, 1, 1, 0, 1, 0)
+        collector.record_model_delta(zero_sig, "", 13, 0, 0, 1, 2, 0, 1)
+        // Re-hit "anon.alpha" with change_id = 0 -> must keep last non-zero change_id (11).
+        collector.record_model_delta(zero_sig, "anon.alpha", 0, 0, 1, 3, 0, 2, 1)
+
+        // 2. Non-zero identity with the SAME name "anon.alpha" must NOT mix with (0, 0) "anon.alpha".
+        let sig_nz_same_name = SignalHandle { idx: 7, generation: 1 }
+        collector.record_signal_update(
+            sig_nz_same_name,
+            "anon.alpha",
+            21,
+            5,
+            DIRTY_PAINT,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 2),
+        )
+
+        // 3. Same idx (7), different generations (2 and 3) -> strictly separated.
+        //    Start generation 2 with empty name "", then fill with "late_name", then attempt override.
+        let sig_gen2 = SignalHandle { idx: 7, generation: 2 }
+        let sig_gen3 = SignalHandle { idx: 7, generation: 3 }
+        collector.record_signal_update(
+            sig_gen2,
+            "",
+            31,
+            10,
+            DIRTY_LAYOUT,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_LAYOUT, 1),
+        )
+        collector.record_signal_update(
+            sig_gen2,
+            "late_name",
+            0, // zero change_id -> keep 31
+            4, // smaller version -> keep 10
+            DIRTY_COMPOSITE, // smaller tier -> keep DIRTY_LAYOUT
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 3),
+        )
+        collector.record_signal_update(
+            sig_gen2,
+            "override_attempt", // non-empty already set -> keep "late_name"
+            35, // non-zero -> update to 35
+            14, // larger -> update to 14
+            DIRTY_TREE, // larger -> update to DIRTY_TREE
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_TREE, 5),
+        )
+        collector.record_signal_update(
+            sig_gen3,
+            "gen3_only",
+            41,
+            2,
+            DIRTY_COMPOSITE,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 0),
+        )
+
+        // 4. Non-zero generation with idx == 0 is still a non-zero identity.
+        let sig_idx0_gen9 = SignalHandle { idx: 0, generation: 9 }
+        collector.record_signal_update(
+            sig_idx0_gen9,
+            "anon.alpha",
+            51,
+            1,
+            DIRTY_PAINT,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 0),
+        )
+
+        let snap = collector.snapshot()
+        // Order of first appearance:
+        // 0: (0,0) "anon.alpha"
+        // 1: (0,0) "anon.beta"
+        // 2: (0,0) ""
+        // 3: (7,1) "anon.alpha"
+        // 4: (7,2) "late_name"
+        // 5: (7,3) "gen3_only"
+        // 6: (0,9) "anon.alpha"
+        assert_eq(snap.signals.len(), 7)
+
+        let r0 = snap.signals.index_get(0)
+        assert_eq(r0.signal_idx, builtin.lossy_to[u32](0))
+        assert_eq(r0.signal_generation, builtin.lossy_to[u32](0))
+        assert_eq(r0.signal_name, "anon.alpha")
+        assert_eq(r0.last_change_id, builtin.lossy_to[u64](11))
+        assert_eq(r0.counters.affected_bindings, builtin.lossy_to[u64](5))
+        assert_eq(r0.counters.unobserved_writes, builtin.lossy_to[u64](5))
+
+        let r1 = snap.signals.index_get(1)
+        assert_eq(r1.signal_name, "anon.beta")
+        assert_eq(r1.last_change_id, builtin.lossy_to[u64](12))
+
+        let r2 = snap.signals.index_get(2)
+        assert_eq(r2.signal_name, "")
+        assert_eq(r2.last_change_id, builtin.lossy_to[u64](13))
+
+        let r3 = snap.signals.index_get(3)
+        assert_eq(r3.signal_idx, builtin.lossy_to[u32](7))
+        assert_eq(r3.signal_generation, builtin.lossy_to[u32](1))
+        assert_eq(r3.signal_name, "anon.alpha")
+        assert_eq(r3.counters.paint_updates, builtin.lossy_to[u64](1))
+
+        let r4 = snap.signals.index_get(4)
+        assert_eq(r4.signal_idx, builtin.lossy_to[u32](7))
+        assert_eq(r4.signal_generation, builtin.lossy_to[u32](2))
+        assert_eq(r4.signal_name, "late_name")
+        assert_eq(r4.last_change_id, builtin.lossy_to[u64](35))
+        assert_eq(r4.version, builtin.lossy_to[u64](14))
+        assert_eq(r4.max_dirty_tier, DIRTY_TREE)
+        assert_eq(r4.counters.affected_bindings, builtin.lossy_to[u64](3))
+        assert_eq(r4.counters.heap_allocations, builtin.lossy_to[u64](9))
+
+        let r5 = snap.signals.index_get(5)
+        assert_eq(r5.signal_idx, builtin.lossy_to[u32](7))
+        assert_eq(r5.signal_generation, builtin.lossy_to[u32](3))
+        assert_eq(r5.signal_name, "gen3_only")
+
+        let r6 = snap.signals.index_get(6)
+        assert_eq(r6.signal_idx, builtin.lossy_to[u32](0))
+        assert_eq(r6.signal_generation, builtin.lossy_to[u32](9))
+        assert_eq(r6.signal_name, "anon.alpha")
+
+        // Verify signal_record() indexed lookup for non-zero and fallback compatibility for (0,0).
+        let Some(sr_gen2) = collector.signal_record(sig_gen2) else { assert(false); return }
+        assert_record_eq(sr_gen2, r4)
+        let Some(sr_idx0_gen9) = collector.signal_record(sig_idx0_gen9) else { assert(false); return }
+        assert_record_eq(sr_idx0_gen9, r6)
+        let Some(sr_zero) = collector.signal_record(zero_sig) else { assert(false); return }
+        assert_record_eq(sr_zero, r0)
+        assert(collector.signal_record(SignalHandle { idx: 7, generation: 99 }).is_none())
+
+        // Snapshot independence after further updates and reset.
+        collector.record_signal_update(
+            sig_gen2,
+            "after_snap",
+            999,
+            100,
+            DIRTY_TREE,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_TREE, 50),
+        )
+        collector.reset()
+        assert_eq(snap.signals.len(), 7)
+        assert_eq(snap.signals.index_get(4).last_change_id, builtin.lossy_to[u64](35))
+        assert_eq(snap.signals.index_get(4).counters.heap_allocations, builtin.lossy_to[u64](9))
+        snap.destroy()
+
+        // After reset, all lookups return None and indices accept fresh inserts cleanly.
+        assert(collector.signal_record(sig_gen2).is_none())
+        assert(collector.signal_record(zero_sig).is_none())
+        let empty_snap = collector.snapshot()
+        assert_eq(empty_snap.epoch, builtin.lossy_to[u64](1))
+        assert_eq(empty_snap.signals.len(), 0)
+        empty_snap.destroy()
+    }
+}
+
+@io
+fn test_reset_preserves_epoch_and_active_counts() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        graph.with_write(|write: WriteCtx| {
+            let mut mw = write
+            let s1 = mw.create_i64(1)
+            let s2 = mw.create_i64(2)
+            collector.sync_graph_counts(mw)
+            collector.record_signal_update(
+                s1,
+                "s1",
+                1,
+                1,
+                DIRTY_COMPOSITE,
+                ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 0),
+            )
+            collector.record_signal_update(
+                s2,
+                "s2",
+                2,
+                1,
+                DIRTY_PAINT,
+                ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 0),
+            )
+            collector.record_flush()
+        })
+
+        let pre = collector.snapshot_and_reset()
+        assert_eq(pre.epoch, builtin.lossy_to[u64](1))
+        assert_msg(pre.active_nodes >= 2, "active_nodes synced from graph")
+        let saved_nodes = pre.active_nodes
+        let saved_owners = pre.active_owners
+        pre.destroy()
+
+        let post1 = collector.snapshot()
+        assert_eq(post1.epoch, builtin.lossy_to[u64](2))
+        assert_eq(post1.active_nodes, saved_nodes)
+        assert_eq(post1.active_owners, saved_owners)
+        assert_eq(post1.signals.len(), 0)
+        assert_eq(post1.totals.affected_bindings, builtin.lossy_to[u64](0))
+        post1.destroy()
+
+        collector.reset()
+        let post2 = collector.snapshot()
+        assert_eq(post2.epoch, builtin.lossy_to[u64](3))
+        assert_eq(post2.active_nodes, saved_nodes)
+        assert_eq(post2.active_owners, saved_owners)
+        post2.destroy()
+
+        graph.destroy()
+    }
+}
+
+@io
+fn test_differential_2000_identities_10000_updates() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(33554432))
+    defer arena.destroy()
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+        let mut reference = RefTelemetryAggregator.create()
+
+        // Phase A: Register 2,000 distinct non-zero identities + 6 anonymous (0,0) identities
+        // and execute 10,000 deterministic mixed updates across all 4 record entrypoints.
+        let distinct_non_zero: u64 = 2000
+        let total_updates: u64 = 10000
+        let mut step: u64 = 0
+        while step < total_updates {
+            let mode = step % builtin.lossy_to[u64](4)
+            let tier = tier_for_step(step)
+            let is_anon = (step % builtin.lossy_to[u64](19)) == builtin.lossy_to[u64](0)
+
+            let mut sig_idx: u32 = 0
+            let mut sig_gen: u32 = 0
+            let mut sig_name: String = ""
+
+            if is_anon {
+                sig_name = anon_name_for_bucket(step / builtin.lossy_to[u64](19))
+            } else {
+                // Guarantee every identity 0..1999 is hit at least once in first 2,200 steps,
+                // and exercise repeated same-idx / different-generation pairs.
+                let slot_id = if step < distinct_non_zero {
+                    step
+                } else {
+                    (step * builtin.lossy_to[u64](73) + builtin.lossy_to[u64](17)) % distinct_non_zero
+                }
+                sig_idx = builtin.lossy_to[u32]((slot_id % builtin.lossy_to[u64](500)) + builtin.lossy_to[u64](1))
+                sig_gen = builtin.lossy_to[u32]((slot_id / builtin.lossy_to[u64](500)) + builtin.lossy_to[u64](1))
+                // First touch for even slot_id starts with empty name "", later touch supplies name.
+                if step < distinct_non_zero && (slot_id % builtin.lossy_to[u64](2)) == builtin.lossy_to[u64](0) {
+                    sig_name = ""
+                } else if (slot_id % builtin.lossy_to[u64](31)) == builtin.lossy_to[u64](0) {
+                    // Deliberately reuse an anonymous name on a non-zero identity.
+                    sig_name = "anon.alpha"
+                } else {
+                    sig_name = "sig_" + fmt_u64(slot_id)
+                }
+            }
+
+            let change_id = if (step % builtin.lossy_to[u64](5)) == builtin.lossy_to[u64](0) {
+                builtin.lossy_to[u64](0)
+            } else {
+                step + builtin.lossy_to[u64](100)
+            }
+            let version = ((step * builtin.lossy_to[u64](13)) % builtin.lossy_to[u64](97)) + builtin.lossy_to[u64](1)
+            let sig = SignalHandle { idx: sig_idx, generation: sig_gen }
+
+            if mode == builtin.lossy_to[u64](0) {
+                let slot = BindingSlot {
+                    node_id: sig_idx,
+                    target_ui_node: builtin.lossy_to[u32](10),
+                    prop_id: builtin.lossy_to[u32](1),
+                    dirty_tier: tier,
+                    last_seen_version: version,
+                }
+                let allocs = step % builtin.lossy_to[u64](3)
+                collector.record_binding_fire(slot, change_id, sig_idx, sig_gen, sig_name, allocs)
+                reference.record_binding_fire(slot, change_id, sig_idx, sig_gen, sig_name, allocs)
+            } else if mode == builtin.lossy_to[u64](1) {
+                let delta = ReactiveTelemetryCounters {
+                    affected_bindings: builtin.lossy_to[u64](1),
+                    rebuilt_components: if tier == DIRTY_TREE { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    layout_passes: if tier >= DIRTY_LAYOUT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    repainted_nodes: if tier >= DIRTY_PAINT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    heap_allocations: step % builtin.lossy_to[u64](4),
+                    composite_updates: if tier == DIRTY_COMPOSITE { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    paint_updates: if tier == DIRTY_PAINT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    layout_updates: if tier == DIRTY_LAYOUT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    tree_updates: if tier >= DIRTY_TREE { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    dedup_skips: step % builtin.lossy_to[u64](2),
+                    unobserved_writes: builtin.lossy_to[u64](0),
+                    lazy_signal_allocations: builtin.lossy_to[u64](0),
+                    lazy_signal_gcs: builtin.lossy_to[u64](0),
+                    flush_count: builtin.lossy_to[u64](0),
+                }
+                collector.record_signal_update(sig, sig_name, change_id, version, tier, delta)
+                reference.record_signal_update(sig, sig_name, change_id, version, tier, delta)
+            } else if mode == builtin.lossy_to[u64](2) {
+                collector.record_model_delta(
+                    sig,
+                    sig_name,
+                    change_id,
+                    step % builtin.lossy_to[u64](2),
+                    step % builtin.lossy_to[u64](3),
+                    builtin.lossy_to[u64](1),
+                    step % builtin.lossy_to[u64](2),
+                    step % builtin.lossy_to[u64](4),
+                    step % builtin.lossy_to[u64](2),
+                )
+                reference.record_model_delta(
+                    sig,
+                    sig_name,
+                    change_id,
+                    step % builtin.lossy_to[u64](2),
+                    step % builtin.lossy_to[u64](3),
+                    builtin.lossy_to[u64](1),
+                    step % builtin.lossy_to[u64](2),
+                    step % builtin.lossy_to[u64](4),
+                    step % builtin.lossy_to[u64](2),
+                )
+            } else {
+                collector.record_collection_update(
+                    sig,
+                    sig_name,
+                    change_id,
+                    builtin.lossy_to[u64](2),
+                    if tier >= DIRTY_TREE { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    if tier >= DIRTY_LAYOUT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    if tier >= DIRTY_PAINT { builtin.lossy_to[u64](2) } else { builtin.lossy_to[u64](0) },
+                    step % builtin.lossy_to[u64](3),
+                    tier,
+                )
+                reference.record_collection_update(
+                    sig,
+                    sig_name,
+                    change_id,
+                    builtin.lossy_to[u64](2),
+                    if tier >= DIRTY_TREE { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    if tier >= DIRTY_LAYOUT { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) },
+                    if tier >= DIRTY_PAINT { builtin.lossy_to[u64](2) } else { builtin.lossy_to[u64](0) },
+                    step % builtin.lossy_to[u64](3),
+                    tier,
+                )
+            }
+
+            if (step % builtin.lossy_to[u64](2500)) == builtin.lossy_to[u64](2499) {
+                collector.record_flush()
+                reference.record_flush()
+                let mid_actual = collector.snapshot()
+                let mid_ref = reference.snapshot()
+                assert_snapshot_eq(mid_actual, mid_ref)
+                mid_actual.destroy()
+                mid_ref.destroy()
+            }
+            step = step + builtin.lossy_to[u64](1)
+        }
+
+        let snap_full = collector.snapshot()
+        let ref_full = reference.snapshot()
+        assert_msg(snap_full.signals.len() >= 2000, "must track at least 2,000 distinct signal records")
+        assert_snapshot_eq(snap_full, ref_full)
+
+        // Compare signal_record() across sampled non-zero identities + (0,0) + missing handle.
+        let mut probe: u64 = 0
+        while probe < builtin.lossy_to[u64](2000) {
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32]((probe % builtin.lossy_to[u64](500)) + builtin.lossy_to[u64](1)),
+                generation: builtin.lossy_to[u32]((probe / builtin.lossy_to[u64](500)) + builtin.lossy_to[u64](1)),
+            }
+            let a_rec = collector.signal_record(sig)
+            let r_rec = reference.signal_record(sig)
+            match (a_rec, r_rec) {
+                (Some(ar), Some(rr)) => assert_record_eq(ar, rr),
+                (None, None) => {},
+                _ => assert_msg(false, "signal_record mismatch for non-zero identity"),
+            }
+            probe = probe + builtin.lossy_to[u64](37)
+        }
+        let zero_sig = SignalHandle { idx: 0, generation: 0 }
+        match (collector.signal_record(zero_sig), reference.signal_record(zero_sig)) {
+            (Some(ar), Some(rr)) => assert_record_eq(ar, rr),
+            (None, None) => {},
+            _ => assert_msg(false, "signal_record mismatch for (0,0)"),
+        }
+        assert(collector.signal_record(SignalHandle { idx: 9999, generation: 99 }).is_none())
+
+        // Phase B: Interleave snapshot_and_reset, updates, reset, and fresh updates.
+        let sar_actual = collector.snapshot_and_reset()
+        let sar_ref = reference.snapshot_and_reset()
+        assert_snapshot_eq(sar_actual, sar_ref)
+        sar_actual.destroy()
+        sar_ref.destroy()
+
+        // Confirm earlier snap_full stayed intact after snapshot_and_reset.
+        assert_snapshot_eq(snap_full, ref_full)
+        snap_full.destroy()
+        ref_full.destroy()
+
+        let mut wave: u64 = 0
+        while wave < builtin.lossy_to[u64](300) {
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32]((wave % builtin.lossy_to[u64](40)) + builtin.lossy_to[u64](1)),
+                generation: builtin.lossy_to[u32]((wave / builtin.lossy_to[u64](40)) + builtin.lossy_to[u64](1)),
+            }
+            let tier = tier_for_step(wave)
+            collector.record_signal_update(
+                sig,
+                "wave_" + fmt_u64(wave % builtin.lossy_to[u64](40)),
+                wave + builtin.lossy_to[u64](1),
+                wave + builtin.lossy_to[u64](1),
+                tier,
+                ReactiveTelemetryCounters.for_dirty_tier(tier, 1),
+            )
+            reference.record_signal_update(
+                sig,
+                "wave_" + fmt_u64(wave % builtin.lossy_to[u64](40)),
+                wave + builtin.lossy_to[u64](1),
+                wave + builtin.lossy_to[u64](1),
+                tier,
+                ReactiveTelemetryCounters.for_dirty_tier(tier, 1),
+            )
+            if wave == builtin.lossy_to[u64](99) {
+                collector.reset()
+                reference.reset()
+            } else if wave == builtin.lossy_to[u64](199) {
+                let s1 = collector.snapshot_and_reset()
+                let s2 = reference.snapshot_and_reset()
+                assert_snapshot_eq(s1, s2)
+                s1.destroy()
+                s2.destroy()
+            }
+            wave = wave + builtin.lossy_to[u64](1)
+        }
+
+        let final_actual = collector.snapshot()
+        let final_ref = reference.snapshot()
+        assert_snapshot_eq(final_actual, final_ref)
+        final_actual.destroy()
+        final_ref.destroy()
+    }
+}
+
+@io
+fn run_update_benchmark_for_m(distinct_m: u64, total_updates: u64) -> i64 {
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer arena.destroy()
+    let mut elapsed_ns: i64 = 0
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        // Warm up the M distinct identities so the timed loop measures indexed update cost.
+        let mut init_i: u64 = 0
+        while init_i < distinct_m {
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32]((init_i % builtin.lossy_to[u64](1024)) + builtin.lossy_to[u64](1)),
+                generation: builtin.lossy_to[u32]((init_i / builtin.lossy_to[u64](1024)) + builtin.lossy_to[u64](1)),
+            }
+            collector.record_signal_update(
+                sig,
+                "bench",
+                init_i + builtin.lossy_to[u64](1),
+                builtin.lossy_to[u64](1),
+                DIRTY_COMPOSITE,
+                ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 0),
+            )
+            init_i = init_i + builtin.lossy_to[u64](1)
+        }
+
+        let delta = ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 0)
+        let start_ns = monotonic_now_ns()
+        let mut k: u64 = 0
+        while k < total_updates {
+            let id = (k * builtin.lossy_to[u64](131) + builtin.lossy_to[u64](7)) % distinct_m
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32]((id % builtin.lossy_to[u64](1024)) + builtin.lossy_to[u64](1)),
+                generation: builtin.lossy_to[u32]((id / builtin.lossy_to[u64](1024)) + builtin.lossy_to[u64](1)),
+            }
+            collector.record_signal_update(
+                sig,
+                "bench",
+                k + builtin.lossy_to[u64](1),
+                k + builtin.lossy_to[u64](2),
+                DIRTY_PAINT,
+                delta,
+            )
+            k = k + builtin.lossy_to[u64](1)
+        }
+        let end_ns = monotonic_now_ns()
+        elapsed_ns = end_ns - start_ns
+
+        let snap = collector.snapshot()
+        assert_eq(snap.signals.len(), builtin.lossy_to[i64](distinct_m))
+        assert_eq(snap.totals.affected_bindings, distinct_m + total_updates)
+        snap.destroy()
+    }
+    return elapsed_ns
+}
+
+@io
+fn test_real_timing_benchmark_across_m() -> void {
+    let updates: u64 = 10000
+    let ns_64 = run_update_benchmark_for_m(builtin.lossy_to[u64](64), updates)
+    let ns_512 = run_update_benchmark_for_m(builtin.lossy_to[u64](512), updates)
+    let ns_2000 = run_update_benchmark_for_m(builtin.lossy_to[u64](2000), updates)
+    assert_msg(ns_64 >= 0 && ns_512 >= 0 && ns_2000 >= 0, "monotonic_now_ns elapsed must be non-negative")
+    println(
+        "BENCH_TELEMETRY_INDEX updates=" + fmt_u64(updates) +
+        " M64_ns=" + fmt_i64(ns_64) +
+        " M512_ns=" + fmt_i64(ns_512) +
+        " M2000_ns=" + fmt_i64(ns_2000)
+    )
+}
+
+@test
+@io
+fn test_r13_telemetry_index_suite() -> void {
+    test_identity_separation_and_merge_invariants()
+    test_reset_preserves_epoch_and_active_counts()
+    test_differential_2000_identities_10000_updates()
+    test_real_timing_benchmark_across_m()
+}
+
+fn main() -> void {
+    test_r13_telemetry_index_suite()
+    println("PASS: test_r13_telemetry_index (identity index + differential oracle + real M-scaling benchmark)")
+}

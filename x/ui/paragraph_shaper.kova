@@ -119,6 +119,25 @@ pub fn fnv1a_para_hash(s: String) -> u64 {
     return h
 }
 
+/// Returns the largest valid UTF-8 character boundary `<= max_bytes` in `s`.
+@pure
+@no_alloc
+@no_suspend
+pub fn utf8_probe_end(s: String, max_bytes: i64) -> i64 {
+    let n = s.len()
+    if max_bytes <= 0 || n <= 0 {
+        return 0
+    }
+    if n <= max_bytes {
+        return n
+    }
+    let mut end = max_bytes
+    while end > 0 && (builtin.to[i64](s[end]) & 0xc0) == 0x80 {
+        end = end - 1
+    }
+    return end
+}
+
 /// Converts a UTF-16 code-unit offset inside a valid UTF-8 `String` into a byte offset,
 /// clamping mid-surrogate targets cleanly to the leading scalar boundary.
 @pure
@@ -263,39 +282,33 @@ struct PositionedShapedRun {
     run: ShapedRun,
 }
 
-// fs layout: [0] max_width, [1] actual_width, [2] total_height
-// us layout: [0] byte_len, [1] utf16_len, [2] span_count, [3] alive
 struct PureParagraphInner {
     lines: Vec[PureParagraphLine],
     items: Vec[PlacedParagraphItem],
     box_rects: Vec[SurfaceRect],
     runs: Vec[PositionedShapedRun],
-    fs: Vec[f32],
-    us: Vec[u64],
+    spans: Vec[ParaTextSpan],
+    inline_boxes: Vec[ParaInlineBoxSpec],
+    strut: ParaStrutMetrics,
+    utf16_len: u32,
+}
+
+struct ParagraphMetrics {
+    width: f32,
+    actual_width: f32,
+    height: f32,
+    bytes: u32,
+    utf16: u32,
+    spans: u32,
+    line_count: u32,
+    inline_box_count: i64,
 }
 
 pub struct PureParagraph {
     text: String,
+    metrics: ParagraphMetrics,
     pool: PoolMgr,
     ptr: *mut PureParagraphInner,
-}
-
-@io
-fn ps_draw_positioned_runs(
-    runs: Vec[PositionedShapedRun],
-    painter: Painter,
-    origin_x: f32,
-    origin_y: f32,
-    default_fg_rgba: u32,
-) -> void {
-    let mut ri: i64 = 0
-    while ri < runs.len() {
-        if let Some(s) = runs.get(ri) {
-            let fg = if s[0].fg_rgba != 0 { s[0].fg_rgba } else { default_fg_rgba }
-            painter.draw_shaped_run(s[0].run, origin_x + s[0].x, origin_y + s[0].y, fg)
-        }
-        ri = ri + 1
-    }
 }
 
 fn ps_resolve_span_for_byte(spans: []ParaTextSpan, b_off: u32) -> (i32, ParaTextSpan) {
@@ -316,26 +329,15 @@ fn ps_resolve_span_for_byte(spans: []ParaTextSpan, b_off: u32) -> (i32, ParaText
 impl PureParagraph {
     /// Shapes multi-line UTF-8 `text` with `spans` and `inline_boxes` within `max_width` using
     /// `KOV-1611` `FontInstance` / `TextShaper` cluster metrics.
+    /// Own the input vectors across the optional host shaping hook. Only
+    /// borrow their slices while resolving a span.
     @io
     pub fn shape(
         base_font: FontInstance,
         shaper: TextShaper,
         text: String,
-        spans: Vec[ParaTextSpan],
-        inline_boxes: Vec[ParaInlineBoxSpec],
-        max_width: f32,
-        strut: ParaStrutMetrics,
-    ) -> Result[PureParagraph, ParagraphShapeError] {
-        return PureParagraph.shape_slices(base_font, shaper, text, spans.as_slice(), inline_boxes.as_slice(), max_width, strut)
-    }
-
-    @io
-    fn shape_slices(
-        base_font: FontInstance,
-        shaper: TextShaper,
-        text: String,
-        spans: []ParaTextSpan,
-        inline_boxes: []ParaInlineBoxSpec,
+        move spans: Vec[ParaTextSpan],
+        move inline_boxes: Vec[ParaInlineBoxSpec],
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
@@ -347,15 +349,17 @@ impl PureParagraph {
         let base_size = if base_gm.cell_h_px > 4.0 { base_gm.cell_h_px / 1.35 } else { 14.0 }
 
         // Keep probe call through TextShaper so KOV-1611 fast/slow telemetry & classification stay engaged
-        if byte_len(text) > 0 {
-            let probe_runs = shaper.shape_line(if byte_len(text) <= 64 { text } else { text[0..64] + "" })
+        let probe_end = utf8_probe_end(text, 64)
+        if probe_end > 0 {
+            let probe_text = if probe_end == byte_len(text) { text } else { text[0..probe_end] + "" }
+            let probe_runs = shaper.shape_line(probe_text)
             probe_runs.drop()
         }
 
         let mut box_rects = Vec[SurfaceRect].with_capacity(inline_boxes.len())
         let mut bi_init: i64 = 0
         while bi_init < inline_boxes.len() {
-            let ib = inline_boxes[bi_init]
+            let ib = inline_boxes.index_get(bi_init)
             box_rects.push(SurfaceRect { x: 0.0, y: 0.0, w: ib.width, h: ib.ascent + ib.descent })
             bi_init = bi_init + 1
         }
@@ -373,8 +377,8 @@ impl PureParagraph {
 
         let mut si: i64 = 0
         while si < segs.len() {
-            while next_box < n_boxes && inline_boxes[next_box].byte_offset <= cur_byte {
-                let bx = inline_boxes[next_box]
+            while next_box < n_boxes && inline_boxes.index_get(next_box).byte_offset <= cur_byte {
+                let bx = inline_boxes.index_get(next_box)
                 tokens.push(ParaToken {
                     is_box: true,
                     is_newline: false,
@@ -411,7 +415,7 @@ impl PureParagraph {
                 continue
             }
 
-            let (sp_idx, sp) = ps_resolve_span_for_byte(spans, cur_byte)
+            let (sp_idx, sp) = ps_resolve_span_for_byte(spans.as_slice(), cur_byte)
             let sp_size = if sp.font_size > 4.0 { sp.font_size } else { 14.0 }
             let scale = sp_size / base_size
             let weight_boost: f32 = if sp.weight >= 600 { 1.04 } else { 1.0 }
@@ -472,7 +476,7 @@ impl PureParagraph {
 
         // Flush any trailing inline boxes anchored at `byte_offset >= total_bytes_u32`
         while next_box < n_boxes {
-            let bx = inline_boxes[next_box]
+            let bx = inline_boxes.index_get(next_box)
             tokens.push(ParaToken {
                 is_box: true,
                 is_newline: false,
@@ -827,33 +831,37 @@ impl PureParagraph {
             li = li + 1
         }
 
-        let mut fs = Vec[f32].with_capacity(3)
-        fs.push(wrap_w)
-        fs.push(actual_w)
-        fs.push(total_h)
-
-        let mut us = Vec[u64].with_capacity(4)
-        us.push(builtin.to[u64](total_bytes_u32))
-        us.push(builtin.to[u64](cur_u16))
-        us.push(builtin.lossy_to[u64](if spans.len() > 0 { spans.len() } else { 1 }))
-        us.push(1)
+        let metrics = ParagraphMetrics {
+            width: wrap_w,
+            actual_width: actual_w,
+            height: total_h,
+            bytes: total_bytes_u32,
+            utf16: cur_u16,
+            spans: builtin.lossy_to[u32](if spans.len() > 0 { spans.len() } else { 1 }),
+            line_count: builtin.lossy_to[u32](lines.len()),
+            inline_box_count: box_rects.len(),
+        }
 
         let pool = PoolMgr.new(sizeof[PureParagraphInner](), 1)
         let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut PureParagraphInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = PureParagraphInner {
+        let p = unsafe {
+            let ptr_inner = ptr.from_addr[*mut PureParagraphInner](builtin.lossy_to[usize](slot))
+            *ptr_inner = PureParagraphInner {
                 lines: move lines,
                 items: move items,
                 box_rects: move box_rects,
                 runs: move runs,
-                fs: move fs,
-                us: move us,
+                spans: move spans,
+                inline_boxes: move inline_boxes,
+                strut: strut,
+                utf16_len: cur_u16,
             }
+            ptr_inner
         }
 
         return Ok(PureParagraph {
             text: text,
+            metrics: metrics,
             pool: pool,
             ptr: p,
         })
@@ -861,45 +869,109 @@ impl PureParagraph {
 
     @io
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[PureParagraphInner](*self.ptr) }
+        unsafe {
+            if builtin.addr(self.ptr) != 0 {
+                builtin.drop_in_place[PureParagraphInner](*self.ptr)
+            }
+            self.pool.destroy()
         }
-        unsafe { self.pool.destroy() }
     }
 
     pub fn bounds(self) -> SurfaceRect {
-        return SurfaceRect {
-            x: 0.0,
-            y: 0.0,
-            w: (unsafe { (*self.ptr).fs }).index_get(0),
-            h: (unsafe { (*self.ptr).fs }).index_get(2),
-        }
+        return SurfaceRect { x: 0.0, y: 0.0, w: self.metrics.width, h: self.metrics.height }
     }
 
-    pub fn max_intrinsic_line_width(self) -> f32 { return (unsafe { (*self.ptr).fs }).index_get(1) }
-    pub fn line_count(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).lines }).len()) }
-    pub fn byte_length(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(0)) }
-    pub fn utf16_length(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(1)) }
-    pub fn span_count(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(2)) }
-    pub fn inline_box_count(self) -> i64 { return (unsafe { (*self.ptr).box_rects }).len() }
+    pub fn max_intrinsic_line_width(self) -> f32 { return self.metrics.actual_width }
+    pub fn line_count(self) -> u32 { return self.metrics.line_count }
+    pub fn byte_length(self) -> u32 { return self.metrics.bytes }
+    pub fn utf16_length(self) -> u32 { return self.metrics.utf16 }
+    pub fn span_count(self) -> u32 { return self.metrics.spans }
+    pub fn inline_box_count(self) -> i64 { return self.metrics.inline_box_count }
 
     pub fn inline_box_rect(self, index: usize) -> SurfaceRect {
-        let idx = builtin.lossy_to[i64](index)
-        if idx >= 0 && idx < (unsafe { (*self.ptr).box_rects }).len() {
-            return (unsafe { (*self.ptr).box_rects }).index_get(idx)
-        }
-        return SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        return unsafe { (*self.ptr).inline_box_rect(index) }
     }
 
     /// Draws all shaped runs of this paragraph into `painter` at `(origin_x, origin_y)`.
     @io
     pub fn draw(self, painter: Painter, origin_x: f32, origin_y: f32, default_fg_rgba: u32) -> void {
-        ps_draw_positioned_runs(unsafe { (*self.ptr).runs }, painter, origin_x, origin_y, default_fg_rgba)
+        unsafe { (*self.ptr).draw(painter, origin_x, origin_y, default_fg_rgba) }
     }
 
     /// Midpoint-affinity hit-test at local paragraph coordinates `(local_x, local_y)`.
     pub fn hit_test(self, local_x: f32, local_y: f32) -> ParagraphHitResult {
-        let n_lines = (unsafe { (*self.ptr).lines }).len()
+        return unsafe { (*self.ptr).hit_test(local_x, local_y) }
+    }
+
+    /// Convenience UTF-8 byte-offset hit-test at `(local_x, local_y)`.
+    pub fn hit_test_point(self, local_x: f32, local_y: f32) -> u32 {
+        return self.hit_test(local_x, local_y).byte_offset
+    }
+
+    /// Computes caret rectangle & baseline for `target_utf16` (`trailing_affinity == true` places caret
+    /// to the right of any zero-width `ParaInlineBoxSpec` / `AtomicChip` anchored at `target_utf16`).
+    pub fn caret_metrics(self, target_utf16: u32, trailing_affinity: bool) -> ParaCaretMetrics {
+        return unsafe { (*self.ptr).caret_metrics(target_utf16, trailing_affinity) }
+    }
+
+    /// Computes selection highlight rectangles across UTF-16 `[utf16_start, utf16_end)`.
+    pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[SurfaceRect] {
+        return unsafe { (*self.ptr).selection_rects(utf16_start, utf16_end) }
+    }
+
+    /// Computes selection highlight rectangles across UTF-8 byte offsets `[byte_start, byte_end)`.
+    pub fn selection_rects_for_range(self, byte_start: u32, byte_end: u32) -> Vec[SurfaceRect] {
+        let u0 = utf8_byte_to_utf16_offset(self.text, byte_start)
+        let u1 = utf8_byte_to_utf16_offset(self.text, byte_end)
+        return self.selection_rects(u0, u1)
+    }
+
+    fn matches_cache_identity(
+        self,
+        text: String,
+        spans: []ParaTextSpan,
+        inline_boxes: []ParaInlineBoxSpec,
+        strut: ParaStrutMetrics,
+    ) -> bool {
+        if self.text != text {
+            return false
+        }
+        let addr = unsafe { builtin.addr(self.ptr) }
+        if addr == 0 {
+            return false
+        }
+        return unsafe { (*self.ptr).matches_cache_identity(spans, inline_boxes, strut) }
+    }
+}
+
+impl PureParagraphInner {
+    @io
+    fn draw(self, painter: Painter, origin_x: f32, origin_y: f32, default_fg_rgba: u32) -> void {
+        let mut ri: i64 = 0
+        while ri < self.runs.len() {
+            if let Some(s) = self.runs.get(ri) {
+                let fg = if s[0].fg_rgba != 0 { s[0].fg_rgba } else { default_fg_rgba }
+                // The cached paragraph owns every run across repeated paints.
+                painter.draw_shaped_run_parts(
+                    "", false, s[0].run.glyphs(), s[0].run.baseline_px, s[0].run.line_height_px,
+                    s[0].run.advance_px, s[0].run.direction, s[0].run.resolved_family,
+                    origin_x + s[0].x, origin_y + s[0].y, fg,
+                )
+            }
+            ri = ri + 1
+        }
+    }
+
+    fn inline_box_rect(self, index: usize) -> SurfaceRect {
+        let idx = builtin.lossy_to[i64](index)
+        if idx >= 0 && idx < self.box_rects.len() {
+            return self.box_rects.index_get(idx)
+        }
+        return SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+
+    fn hit_test(self, local_x: f32, local_y: f32) -> ParagraphHitResult {
+        let n_lines = self.lines.len()
         if n_lines == 0 {
             return ParagraphHitResult {}
         }
@@ -909,7 +981,7 @@ impl PureParagraph {
         } else {
             let mut li: i64 = 0
             while li < n_lines {
-                let ln = (unsafe { (*self.ptr).lines }).index_get(li)
+                let ln = self.lines.index_get(li)
                 if local_y < ln.top_y + ln.height_px {
                     chosen = li
                     break
@@ -917,7 +989,7 @@ impl PureParagraph {
                 li = li + 1
             }
         }
-        let ln = (unsafe { (*self.ptr).lines }).index_get(chosen)
+        let ln = self.lines.index_get(chosen)
         if local_x <= 0.0 || ln.item_begin >= ln.item_end {
             return ParagraphHitResult {
                 byte_offset: ln.byte_start,
@@ -929,7 +1001,7 @@ impl PureParagraph {
         let half: f32 = 0.5
         let mut ii = ln.item_begin
         while ii < ln.item_end {
-            let it = (unsafe { (*self.ptr).items }).index_get(ii)
+            let it = self.items.index_get(ii)
             if local_x < it.x + it.w {
                 let rel = local_x - it.x
                 let right_half = rel >= it.w * half
@@ -950,32 +1022,25 @@ impl PureParagraph {
         }
     }
 
-    /// Convenience UTF-8 byte-offset hit-test at `(local_x, local_y)`.
-    pub fn hit_test_point(self, local_x: f32, local_y: f32) -> u32 {
-        return self.hit_test(local_x, local_y).byte_offset
-    }
-
-    /// Computes caret rectangle & baseline for `target_utf16` (`trailing_affinity == true` places caret
-    /// to the right of any zero-width `ParaInlineBoxSpec` / `AtomicChip` anchored at `target_utf16`).
-    pub fn caret_metrics(self, target_utf16: u32, trailing_affinity: bool) -> ParaCaretMetrics {
-        let n_lines = (unsafe { (*self.ptr).lines }).len()
+    fn caret_metrics(self, target_utf16: u32, trailing_affinity: bool) -> ParaCaretMetrics {
+        let n_lines = self.lines.len()
         if n_lines == 0 {
             return ParaCaretMetrics {}
         }
-        let max_u16 = self.utf16_length()
+        let max_u16 = self.utf16_len
         let clamped_u16 = if target_utf16 > max_u16 { max_u16 } else { target_utf16 }
 
         let mut chosen: i64 = n_lines - 1
         let mut li: i64 = 0
         while li < n_lines {
-            let ln = (unsafe { (*self.ptr).lines }).index_get(li)
+            let ln = self.lines.index_get(li)
             if clamped_u16 < ln.utf16_end || (clamped_u16 == ln.utf16_end && li == n_lines - 1) {
                 chosen = li
                 break
             }
             if clamped_u16 == ln.utf16_end && !trailing_affinity {
                 // Check if next line starts at a strictly greater offset (hard newline)
-                if li + 1 < n_lines && (unsafe { (*self.ptr).lines }).index_get(li + 1).utf16_start > clamped_u16 {
+                if li + 1 < n_lines && self.lines.index_get(li + 1).utf16_start > clamped_u16 {
                     chosen = li
                     break
                 }
@@ -983,11 +1048,11 @@ impl PureParagraph {
             li = li + 1
         }
 
-        let ln = (unsafe { (*self.ptr).lines }).index_get(chosen)
+        let ln = self.lines.index_get(chosen)
         let mut cx: f32 = 0.0
         let mut ii = ln.item_begin
         while ii < ln.item_end {
-            let it = (unsafe { (*self.ptr).items }).index_get(ii)
+            let it = self.items.index_get(ii)
             if it.is_box {
                 if it.utf16_start < clamped_u16 || (trailing_affinity && it.utf16_start == clamped_u16) {
                     cx = it.x + it.w
@@ -1023,18 +1088,17 @@ impl PureParagraph {
         }
     }
 
-    /// Computes selection highlight rectangles across UTF-16 `[utf16_start, utf16_end)`.
-    pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[SurfaceRect] {
+    fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[SurfaceRect] {
         let mut out = Vec[SurfaceRect].new()
-        if utf16_start == utf16_end || (unsafe { (*self.ptr).lines }).len() == 0 {
+        if utf16_start == utf16_end || self.lines.len() == 0 {
             return out
         }
         let s = if utf16_start < utf16_end { utf16_start } else { utf16_end }
         let e = if utf16_start < utf16_end { utf16_end } else { utf16_start }
 
         let mut li: i64 = 0
-        while li < (unsafe { (*self.ptr).lines }).len() {
-            let ln = (unsafe { (*self.ptr).lines }).index_get(li)
+        while li < self.lines.len() {
+            let ln = self.lines.index_get(li)
             if e <= ln.utf16_start && !(ln.utf16_start == ln.utf16_end && s <= ln.utf16_start && e > ln.utf16_start) {
                 li = li + 1
                 continue
@@ -1048,7 +1112,7 @@ impl PureParagraph {
             let mut max_x: f32 = 0.0
             let mut ii = ln.item_begin
             while ii < ln.item_end {
-                let it = (unsafe { (*self.ptr).items }).index_get(ii)
+                let it = self.items.index_get(ii)
                 let overlaps = if it.is_box {
                     it.utf16_start >= s && it.utf16_start < e
                 } else {
@@ -1086,11 +1150,15 @@ impl PureParagraph {
         return out
     }
 
-    /// Computes selection highlight rectangles across UTF-8 byte offsets `[byte_start, byte_end)`.
-    pub fn selection_rects_for_range(self, byte_start: u32, byte_end: u32) -> Vec[SurfaceRect] {
-        let u0 = utf8_byte_to_utf16_offset(self.text, byte_start)
-        let u1 = utf8_byte_to_utf16_offset(self.text, byte_end)
-        return self.selection_rects(u0, u1)
+    fn matches_cache_identity(
+        self,
+        spans: []ParaTextSpan,
+        inline_boxes: []ParaInlineBoxSpec,
+        strut: ParaStrutMetrics,
+    ) -> bool {
+        return ps_strut_equal(self.strut, strut) &&
+               ps_spans_equal(self.spans.as_slice(), spans) &&
+               ps_boxes_equal(self.inline_boxes.as_slice(), inline_boxes)
     }
 }
 
@@ -1137,33 +1205,120 @@ pub fn compute_pure_box_aware_ime_geometry(
     }
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ps_fnv_mix(h: u64, v: u64) -> u64 {
+    let prime: u64 = 0x100000001b3
+    return (h ^ v).wrapping_mul(prime)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        return 0
+    }
+    return builtin.bitcast[u32](v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_spans_equal(a: []ParaTextSpan, b: []ParaTextSpan) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        let sa = a[i]
+        let sb = b[i]
+        if sa.byte_range.start != sb.byte_range.start ||
+           sa.byte_range.end != sb.byte_range.end ||
+           sa.font_token != sb.font_token ||
+           ps_f32_bits(sa.font_size) != ps_f32_bits(sb.font_size) ||
+           sa.weight != sb.weight ||
+           sa.italic != sb.italic ||
+           sa.monospace != sb.monospace ||
+           sa.tabular_nums != sb.tabular_nums ||
+           sa.fg_rgba != sb.fg_rgba {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_boxes_equal(a: []ParaInlineBoxSpec, b: []ParaInlineBoxSpec) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        let ba = a[i]
+        let bb = b[i]
+        if ba.byte_offset != bb.byte_offset ||
+           ps_f32_bits(ba.width) != ps_f32_bits(bb.width) ||
+           ps_f32_bits(ba.ascent) != ps_f32_bits(bb.ascent) ||
+           ps_f32_bits(ba.descent) != ps_f32_bits(bb.descent) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_strut_equal(a: ParaStrutMetrics, b: ParaStrutMetrics) -> bool {
+    if a.enabled != b.enabled {
+        return false
+    }
+    if !a.enabled {
+        return true
+    }
+    return ps_f32_bits(a.min_ascent) == ps_f32_bits(b.min_ascent) &&
+           ps_f32_bits(a.min_descent) == ps_f32_bits(b.min_descent)
+}
+
+@pure
+@no_alloc
+@no_suspend
 fn ps_hash_style_and_boxes(spans: []ParaTextSpan, boxes: []ParaInlineBoxSpec, strut: ParaStrutMetrics) -> u64 {
     let mut h: u64 = 0x9e3779b97f4a7c15
-    let prime: u64 = 0x100000001b3
+    h = ps_fnv_mix(h, builtin.lossy_to[u64](spans.len()))
     let mut i: i64 = 0
     while i < spans.len() {
         let sp = spans[i]
-        let packed = (builtin.to[u64](sp.byte_range.start) << 32) |
-                     builtin.to[u64](sp.byte_range.end) ^
-                     (builtin.to[u64](builtin.lossy_to[u32](sp.font_size * 16.0)) << 16) ^
-                     builtin.to[u64](sp.weight) ^
-                     (builtin.to[u64](sp.fg_rgba) << 1)
-        h = (h ^ packed).wrapping_mul(prime)
+        let mut flags: u64 = builtin.to[u64](sp.font_token)
+        if sp.italic { flags = flags | 256 }
+        if sp.monospace { flags = flags | 512 }
+        if sp.tabular_nums { flags = flags | 1024 }
+        h = ps_fnv_mix(h, (builtin.to[u64](sp.byte_range.start) << 32) | builtin.to[u64](sp.byte_range.end))
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(sp.font_size)) << 32) | builtin.to[u64](sp.weight))
+        h = ps_fnv_mix(h, (builtin.to[u64](sp.fg_rgba) << 32) | flags)
         i = i + 1
     }
+    h = ps_fnv_mix(h, 0x517cc1b727220a95)
+    h = ps_fnv_mix(h, builtin.lossy_to[u64](boxes.len()))
     let mut bi: i64 = 0
     while bi < boxes.len() {
         let bx = boxes[bi]
-        let bpack = (builtin.to[u64](bx.byte_offset) << 32) ^
-                    (builtin.to[u64](builtin.lossy_to[u32](bx.width * 16.0)) << 12) ^
-                    builtin.to[u64](builtin.lossy_to[u32]((bx.ascent + bx.descent) * 16.0))
-        h = (h ^ bpack).wrapping_mul(prime)
+        h = ps_fnv_mix(h, (builtin.to[u64](bx.byte_offset) << 32) | builtin.to[u64](ps_f32_bits(bx.width)))
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(bx.ascent)) << 32) | builtin.to[u64](ps_f32_bits(bx.descent)))
         bi = bi + 1
     }
+    h = ps_fnv_mix(h, 0x2545f4914f6cdd1d)
     if strut.enabled {
-        let spack = (builtin.to[u64](builtin.lossy_to[u32](strut.min_ascent * 16.0)) << 16) ^
-                    builtin.to[u64](builtin.lossy_to[u32](strut.min_descent * 16.0))
-        h = (h ^ spack).wrapping_mul(prime)
+        h = ps_fnv_mix(h, 1)
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(strut.min_ascent)) << 32) | builtin.to[u64](ps_f32_bits(strut.min_descent)))
+    } else {
+        h = ps_fnv_mix(h, 0)
     }
     return h
 }
@@ -1171,7 +1326,7 @@ fn ps_hash_style_and_boxes(spans: []ParaTextSpan, boxes: []ParaInlineBoxSpec, st
 struct PureRetainedCacheEntry {
     text_hash: u64,
     style_hash: u64,
-    width_q4: u32,
+    width_bits: u32,
     last_used_tick: u64,
     para: PureParagraph,
 }
@@ -1181,46 +1336,39 @@ struct PureTransientCacheSlot {
     revision: u32,
     text_hash: u64,
     style_hash: u64,
-    width_q4: u32,
+    width_bits: u32,
     para: Option[PureParagraph],
 }
 
-// stats us layout:
-// [0] retained_cap, [1] retained_hits, [2] retained_misses, [3] retained_evictions,
-// [4] transient_shapes, [5] transient_hits, [6] lru_clock, [7] alive
+struct ParagraphCacheStats {
+    capacity: i64,
+    retained_len: i64 = 0,
+    retained_hits: u64 = 0,
+    retained_misses: u64 = 0,
+    retained_evictions: u64 = 0,
+    transient_shapes: u64 = 0,
+    transient_hits: u64 = 0,
+}
+
 struct PureParagraphCacheInner {
     font: FontInstance,
     shaper: TextShaper,
     retained: Vec[PureRetainedCacheEntry],
     transient: Vec[PureTransientCacheSlot],
     retired: Vec[PureParagraph],
-    us: Vec[u64],
+    stats: ParagraphCacheStats,
+    clock: u64,
+    alive: bool,
 }
 
 pub struct PureParagraphCache {
+    capacity: i64,
+    shaper_handle: TextShaper,
     pool: PoolMgr,
     ptr: *mut PureParagraphCacheInner,
 }
 
 impl PureParagraphCache {
-    @io
-    fn retire_gracefully(self, old_para: PureParagraph) -> void {
-        if unsafe { (*self.ptr).retired.len() } >= RETIRED_PARAGRAPH_GRACE_CAP {
-            let victim = unsafe { (*self.ptr).retired.index_get(0) }
-            victim.destroy()
-            let last = unsafe { (*self.ptr).retired.len() } - 1
-            let mut k: i64 = 0
-            while k < last {
-                let next_p = unsafe { (*self.ptr).retired.index_get(k + 1) }
-                let _ = unsafe { (*self.ptr).retired.set(k, next_p) }
-                k = k + 1
-            }
-            let _ = unsafe { (*self.ptr).retired.set(last, old_para) }
-        } else {
-            unsafe { (*self.ptr).retired.push(old_para) }
-        }
-    }
-
     @io
     pub fn create(retained_cap: i64, _backend: PureTextBackend) -> PureParagraphCache {
         let cap = if retained_cap > 4 { retained_cap } else { PURE_RETAINED_PARAGRAPH_CACHE_CAP }
@@ -1243,77 +1391,53 @@ impl PureParagraphCache {
                 revision: 0,
                 text_hash: 0,
                 style_hash: 0,
-                width_q4: 0,
+                width_bits: 0,
                 para: None,
             })
             ti = ti + 1
         }
-        let mut us = Vec[u64].with_capacity(8)
-        us.push(builtin.lossy_to[u64](cap))
-        us.push(0)
-        us.push(0)
-        us.push(0)
-        us.push(0)
-        us.push(0)
-        us.push(1)
-        us.push(1)
         let pool = PoolMgr.new(sizeof[PureParagraphCacheInner](), 1)
         let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut PureParagraphCacheInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = PureParagraphCacheInner {
+        let p = unsafe {
+            let ptr_inner = ptr.from_addr[*mut PureParagraphCacheInner](builtin.lossy_to[usize](slot))
+            *ptr_inner = PureParagraphCacheInner {
                 font: font,
                 shaper: shaper,
                 retained: Vec[PureRetainedCacheEntry].new(),
                 transient: move transient,
                 retired: Vec[PureParagraph].new(),
-                us: move us,
+                stats: ParagraphCacheStats { capacity: cap },
+                clock: 1,
+                alive: true,
             }
+            ptr_inner
         }
-        return PureParagraphCache { pool: pool, ptr: p }
+        return PureParagraphCache { capacity: cap, shaper_handle: shaper, pool: pool, ptr: p }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            if unsafe { (*self.ptr).us.len() } >= 8 && unsafe { (*self.ptr).us.index_get(7) } != 0 {
-                let _ = unsafe { (*self.ptr).us.set(7, 0) }
-                let mut i: i64 = 0
-                let ret_len = unsafe { (*self.ptr).retained.len() }
-                while i < ret_len {
-                    unsafe { (*self.ptr).retained.index_get(i).para.destroy() }
-                    i = i + 1
-                }
-                let mut ti: i64 = 0
-                let tr_len = unsafe { (*self.ptr).transient.len() }
-                while ti < tr_len {
-                    if let Some(p) = unsafe { (*self.ptr).transient.index_get(ti).para } {
-                        p.destroy()
-                    }
-                    ti = ti + 1
-                }
-                let mut oi: i64 = 0
-                let old_len = unsafe { (*self.ptr).retired.len() }
-                while oi < old_len {
-                    unsafe { (*self.ptr).retired.index_get(oi).destroy() }
-                    oi = oi + 1
-                }
-                unsafe { (*self.ptr).shaper.destroy() }
-                unsafe { (*self.ptr).font.destroy() }
+        unsafe {
+            if builtin.addr(self.ptr) != 0 {
+                (*self.ptr).clear()
+                builtin.drop_in_place[PureParagraphCacheInner](*self.ptr)
             }
-            unsafe { builtin.drop_in_place[PureParagraphCacheInner](*self.ptr) }
+            self.pool.destroy()
         }
-        unsafe { self.pool.destroy() }
     }
 
-    pub fn retained_cap(self) -> i64 { return builtin.lossy_to[i64]((unsafe { (*self.ptr).us }).index_get(0)) }
-    pub fn retained_len(self) -> i64 { return (unsafe { (*self.ptr).retained }).len() }
-    pub fn retained_hits(self) -> u64 { return (unsafe { (*self.ptr).us }).index_get(1) }
-    pub fn retained_misses(self) -> u64 { return (unsafe { (*self.ptr).us }).index_get(2) }
-    pub fn retained_evictions(self) -> u64 { return (unsafe { (*self.ptr).us }).index_get(3) }
-    pub fn transient_shapes(self) -> u64 { return (unsafe { (*self.ptr).us }).index_get(4) }
-    pub fn transient_hits(self) -> u64 { return (unsafe { (*self.ptr).us }).index_get(5) }
-    pub fn shaper(self) -> TextShaper { return (unsafe { (*self.ptr).shaper }) }
+    fn stats(self) -> ParagraphCacheStats {
+        return unsafe { (*self.ptr).stats }
+    }
+
+    pub fn retained_cap(self) -> i64 { return self.capacity }
+    pub fn retained_len(self) -> i64 { return self.stats().retained_len }
+    pub fn retained_hits(self) -> u64 { return self.stats().retained_hits }
+    pub fn retained_misses(self) -> u64 { return self.stats().retained_misses }
+    pub fn retained_evictions(self) -> u64 { return self.stats().retained_evictions }
+    pub fn transient_shapes(self) -> u64 { return self.stats().transient_shapes }
+    pub fn transient_hits(self) -> u64 { return self.stats().transient_hits }
+    pub fn shaper(self) -> TextShaper { return self.shaper_handle }
 
 
 
@@ -1324,98 +1448,165 @@ impl PureParagraphCache {
         self,
         tier: PureParagraphCacheTier,
         text: String,
-        spans: Vec[ParaTextSpan],
-        inline_boxes: Vec[ParaInlineBoxSpec],
+        move spans: Vec[ParaTextSpan],
+        move inline_boxes: Vec[ParaInlineBoxSpec],
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
-        let width_q4 = builtin.lossy_to[u32](ps_max_f32(1.0, max_width) * 16.0)
+        return unsafe { (*self.ptr).shape_tiered(tier, text, move spans, move inline_boxes, max_width, strut) }
+    }
+}
+
+impl PureParagraphCacheInner {
+    @io
+    fn retire_gracefully(mut self, old_para: PureParagraph) -> void {
+        if self.retired.len() >= RETIRED_PARAGRAPH_GRACE_CAP {
+            let victim = self.retired.index_get(0)
+            victim.destroy()
+            let last = self.retired.len() - 1
+            let mut k: i64 = 0
+            while k < last {
+                let next_p = self.retired.index_get(k + 1)
+                let _ = self.retired.set(k, next_p)
+                k = k + 1
+            }
+            let _ = self.retired.set(last, old_para)
+        } else {
+            self.retired.push(old_para)
+        }
+    }
+
+    @io
+    fn clear(mut self) -> void {
+        if self.alive {
+            self.alive = false
+            let mut i: i64 = 0
+            let ret_len = self.retained.len()
+            while i < ret_len {
+                self.retained.index_get(i).para.destroy()
+                i = i + 1
+            }
+            let mut ti: i64 = 0
+            let tr_len = self.transient.len()
+            while ti < tr_len {
+                if let Some(p) = self.transient.index_get(ti).para {
+                    p.destroy()
+                }
+                ti = ti + 1
+            }
+            let mut oi: i64 = 0
+            let old_len = self.retired.len()
+            while oi < old_len {
+                self.retired.index_get(oi).destroy()
+                oi = oi + 1
+            }
+            self.shaper.destroy()
+            self.font.destroy()
+        }
+    }
+
+    @io
+    fn shape_tiered(
+        mut self,
+        tier: PureParagraphCacheTier,
+        text: String,
+        move spans: Vec[ParaTextSpan],
+        move inline_boxes: Vec[ParaInlineBoxSpec],
+        max_width: f32,
+        strut: ParaStrutMetrics,
+    ) -> Result[PureParagraph, ParagraphShapeError] {
+        if max_width <= 0.0 || max_width != max_width {
+            return Err(ParagraphShapeError.InvalidWidth)
+        }
+        let wrap_w = if max_width >= 8.0 { max_width } else { 8.0 }
+        let width_bits = ps_f32_bits(wrap_w)
         let style_h = ps_hash_style_and_boxes(spans.as_slice(), inline_boxes.as_slice(), strut)
 
         match tier {
             .RetainedImmutable(pre_hash) => {
                 let th = if pre_hash != 0 { pre_hash } else { fnv1a_para_hash(text) }
-                let tick = (unsafe { (*self.ptr).us }).index_get(6) + 1
-                let tick_store = tick
-                let _ = (unsafe { (*self.ptr).us }).set(6, tick_store)
+                self.clock += 1
+                let tick = self.clock
 
                 let mut i: i64 = 0
-                while i < (unsafe { (*self.ptr).retained }).len() {
-                    let mut e = (unsafe { (*self.ptr).retained }).index_get(i)
-                    if e.text_hash == th && e.style_hash == style_h && e.width_q4 == width_q4 {
+                while i < self.retained.len() {
+                    let mut e = self.retained.index_get(i)
+                    if e.text_hash == th && e.style_hash == style_h && e.width_bits == width_bits &&
+                       e.para.matches_cache_identity(text, spans.as_slice(), inline_boxes.as_slice(), strut) {
                         let hit_para = e.para
                         e.last_used_tick = tick
-                        let _ = (unsafe { (*self.ptr).retained }).set(i, e)
-                        let _ = (unsafe { (*self.ptr).us }).set(1, (unsafe { (*self.ptr).us }).index_get(1) + 1)
+                        let _ = self.retained.set(i, e)
+                        self.stats.retained_hits += 1
                         return Ok(hit_para)
                     }
                     i = i + 1
                 }
 
-                let _ = (unsafe { (*self.ptr).us }).set(2, (unsafe { (*self.ptr).us }).index_get(2) + 1)
-                let shaped = PureParagraph.shape_slices((unsafe { (*self.ptr).font }), (unsafe { (*self.ptr).shaper }), text, spans.as_slice(), inline_boxes.as_slice(), max_width, strut)?
-                let cap = builtin.lossy_to[i64]((unsafe { (*self.ptr).us }).index_get(0))
-                if (unsafe { (*self.ptr).retained }).len() >= cap && (unsafe { (*self.ptr).retained }).len() > 0 {
+                self.stats.retained_misses += 1
+                let shaped = PureParagraph.shape(self.font, self.shaper, text, move spans, move inline_boxes, max_width, strut)?
+                let cap = self.stats.capacity
+                if self.retained.len() >= cap && self.retained.len() > 0 {
                     let mut victim_idx: i64 = 0
-                    let mut min_tick = (unsafe { (*self.ptr).retained }).index_get(0).last_used_tick
+                    let mut min_tick = self.retained.index_get(0).last_used_tick
                     let mut j: i64 = 1
-                    while j < (unsafe { (*self.ptr).retained }).len() {
-                        let jt = (unsafe { (*self.ptr).retained }).index_get(j).last_used_tick
+                    while j < self.retained.len() {
+                        let jt = self.retained.index_get(j).last_used_tick
                         if jt < min_tick {
                             min_tick = jt
                             victim_idx = j
                         }
                         j = j + 1
                     }
-                    self.retire_gracefully((unsafe { (*self.ptr).retained }).index_get(victim_idx).para)
+                    self.retire_gracefully(self.retained.index_get(victim_idx).para)
                     let shaped_keep = shaped
-                    let _ = (unsafe { (*self.ptr).retained }).set(victim_idx, PureRetainedCacheEntry {
+                    let _ = self.retained.set(victim_idx, PureRetainedCacheEntry {
                         text_hash: th,
                         style_hash: style_h,
-                        width_q4: width_q4,
+                        width_bits: width_bits,
                         last_used_tick: tick,
                         para: shaped_keep,
                     })
-                    let _ = (unsafe { (*self.ptr).us }).set(3, (unsafe { (*self.ptr).us }).index_get(3) + 1)
+                    self.stats.retained_evictions += 1
                 } else {
                     let shaped_keep = shaped
-                    unsafe {
-                        (*self.ptr).retained.push(PureRetainedCacheEntry {
-                            text_hash: th,
-                            style_hash: style_h,
-                            width_q4: width_q4,
-                            last_used_tick: tick,
-                            para: shaped_keep,
-                        })
-                    }
+                    self.retained.push(PureRetainedCacheEntry {
+                        text_hash: th,
+                        style_hash: style_h,
+                        width_bits: width_bits,
+                        last_used_tick: tick,
+                        para: shaped_keep,
+                    })
+                    self.stats.retained_len = self.retained.len()
                 }
                 return Ok(shaped)
             },
             .TransientStream(rev, slot_hint) => {
                 let slot_idx = builtin.to[i64](slot_hint) & (TRANSIENT_STREAM_CACHE_CAP - 1)
                 let th = fnv1a_para_hash(text)
-                let cur = (unsafe { (*self.ptr).transient }).index_get(slot_idx)
+                let cur = self.transient.index_get(slot_idx)
                 if cur.occupied && cur.revision == rev && cur.text_hash == th &&
-                   cur.style_hash == style_h && cur.width_q4 == width_q4 {
+                   cur.style_hash == style_h && cur.width_bits == width_bits {
                     if let Some(p) = cur.para {
-                        let _ = (unsafe { (*self.ptr).us }).set(5, (unsafe { (*self.ptr).us }).index_get(5) + 1)
-                        return Ok(p)
+                        if p.matches_cache_identity(text, spans.as_slice(), inline_boxes.as_slice(), strut) {
+                            self.stats.transient_hits += 1
+                            return Ok(p)
+                        }
                     }
                 }
-                let shaped = PureParagraph.shape_slices((unsafe { (*self.ptr).font }), (unsafe { (*self.ptr).shaper }), text, spans.as_slice(), inline_boxes.as_slice(), max_width, strut)?
+                let shaped = PureParagraph.shape(self.font, self.shaper, text, move spans, move inline_boxes, max_width, strut)?
                 if let Some(old_p) = cur.para {
                     self.retire_gracefully(old_p)
                 }
                 let shaped_ret = shaped
-                let _ = (unsafe { (*self.ptr).transient }).set(slot_idx, PureTransientCacheSlot {
+                let _ = self.transient.set(slot_idx, PureTransientCacheSlot {
                     occupied: true,
                     revision: rev,
                     text_hash: th,
                     style_hash: style_h,
-                    width_q4: width_q4,
+                    width_bits: width_bits,
                     para: Some(shaped),
                 })
-                let _ = (unsafe { (*self.ptr).us }).set(4, (unsafe { (*self.ptr).us }).index_get(4) + 1)
+                self.stats.transient_shapes += 1
                 return Ok(shaped_ret)
             },
         }

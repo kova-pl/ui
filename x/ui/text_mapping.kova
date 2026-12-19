@@ -7,8 +7,10 @@
 
 package x.ui.text_mapping
 
-import std.collections.{BoundedVec, Vec}
-import std.mem.{PoolMgr}
+import std.collections.{Vec}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
+import std.mem.shared_handle.{LocalHandle}
 import std.text.{byte_at, byte_len}
 import x.infra.text.unicode_grapheme.{
     Uax29State,
@@ -84,6 +86,7 @@ fn tm_slice_owned(s: String, lo: i64, hi: i64) -> String {
     return s[a..b] + ""
 }
 
+@no_suspend
 fn tm_u64_to_str(val: u64) -> String {
     if val == 0 { return "0" }
     let digits = "0123456789"
@@ -91,7 +94,7 @@ fn tm_u64_to_str(val: u64) -> String {
     let mut out = ""
     while v > 0 {
         let d = builtin.lossy_to[i64](v % 10)
-        out = tm_slice_owned(digits, d, d + 1) + out
+        out = digits[d..d + 1] + out
         v = v / 10
     }
     return out
@@ -100,6 +103,7 @@ fn tm_u64_to_str(val: u64) -> String {
 fn tm_u32_min(a: u32, b: u32) -> u32 { return if a < b { a } else { b } }
 fn tm_u32_max(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
 fn tm_f32_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+@no_suspend
 fn tm_f32_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
 
 struct TmClusterBoundary {
@@ -284,90 +288,81 @@ pub fn resolve_text_coord_from_grapheme(text: String, target_grapheme: u32) -> T
 // VersionedOffsetMapping (`Upstream` / `Downstream` affinity + epoch guard)
 // ---------------------------------------------------------------------------
 
-// hdr layout: [0] version, [1] raw_byte_len, [2] display_byte_len, [3] alive
-struct VersionedOffsetMappingInner {
-    segments: Vec[OffsetMapSegment],
-    hdr: Vec[u64],
-}
-
 pub struct VersionedOffsetMapping {
-    pool: PoolMgr,
-    ptr: *mut VersionedOffsetMappingInner,
+    revision: u64,
+    segments: LocalHandle[Vec[OffsetMapSegment]],
 }
 
 impl VersionedOffsetMapping {
     pub fn create(version: u64) -> VersionedOffsetMapping {
-        let mut hdr = Vec[u64].with_capacity(4)
-        hdr.push(version)
-        hdr.push(0)
-        hdr.push(0)
-        hdr.push(1)
-        let pool = PoolMgr.new(sizeof[VersionedOffsetMappingInner](), 1)
-        let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut VersionedOffsetMappingInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = VersionedOffsetMappingInner {
-                segments: Vec[OffsetMapSegment].new(),
-                hdr: move hdr,
-            }
+        return VersionedOffsetMapping {
+            revision: version,
+            segments: LocalHandle[Vec[OffsetMapSegment]].new(Vec[OffsetMapSegment].new()),
         }
-        return VersionedOffsetMapping { pool: pool, ptr: p }
     }
 
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[VersionedOffsetMappingInner](*self.ptr) }
-        }
-        unsafe { self.pool.destroy() }
+        self.segments.close() catch {}
     }
 
-    pub fn version(self) -> u64 { return (unsafe { (*self.ptr).hdr }).index_get(0) }
-    pub fn raw_byte_len(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).hdr }).index_get(1)) }
-    pub fn display_byte_len(self) -> u32 { return builtin.lossy_to[u32]((unsafe { (*self.ptr).hdr }).index_get(2)) }
-    pub fn segment_count(self) -> i64 { return (unsafe { (*self.ptr).segments }).len() }
+    pub fn version(self) -> u64 { return self.revision }
+
+    pub fn segment_count(self) -> i64 {
+        return self.segments.with_ref[i64](|items: Vec[OffsetMapSegment]| { return items.len() }) catch { 0 }
+    }
+
+    fn segment(self, index: i64) -> OffsetMapSegment {
+        return self.segments.with_ref[OffsetMapSegment](|items: Vec[OffsetMapSegment]| {
+            return if index < 0 { OffsetMapSegment {} } else { items.index_get(index) }
+        }) catch { OffsetMapSegment {} }
+    }
+
+    pub fn raw_byte_len(self) -> u32 { return self.segment(self.segment_count() - 1).raw_end }
+    pub fn display_byte_len(self) -> u32 { return self.segment(self.segment_count() - 1).display_end }
+
+    fn append(self, segment: OffsetMapSegment) -> void {
+        self.segments.with_mut[void](|mut items: Vec[OffsetMapSegment]| {
+            items.push(segment)
+        }) catch { assert(false) }
+    }
 
     pub fn push_identity(self, byte_len_val: u32) -> void {
         if byte_len_val == 0 { return }
         let r0 = self.raw_byte_len()
         let d0 = self.display_byte_len()
-        (unsafe { (*self.ptr).segments }).push(OffsetMapSegment {
+        self.append(OffsetMapSegment {
             kind: OffsetSegmentKind.Identity,
             raw_start: r0,
             raw_end: r0 + byte_len_val,
             display_start: d0,
             display_end: d0 + byte_len_val,
         })
-        let _ = (unsafe { (*self.ptr).hdr }).set(1, builtin.to[u64](r0 + byte_len_val))
-        let _ = (unsafe { (*self.ptr).hdr }).set(2, builtin.to[u64](d0 + byte_len_val))
     }
 
     pub fn push_folded_hidden(self, raw_len_val: u32) -> void {
         if raw_len_val == 0 { return }
         let r0 = self.raw_byte_len()
         let d0 = self.display_byte_len()
-        (unsafe { (*self.ptr).segments }).push(OffsetMapSegment {
+        self.append(OffsetMapSegment {
             kind: OffsetSegmentKind.FoldedHidden,
             raw_start: r0,
             raw_end: r0 + raw_len_val,
             display_start: d0,
             display_end: d0,
         })
-        let _ = (unsafe { (*self.ptr).hdr }).set(1, builtin.to[u64](r0 + raw_len_val))
     }
 
     pub fn push_atomic_replacement(self, raw_len_val: u32, display_len_val: u32) -> void {
         if raw_len_val == 0 && display_len_val == 0 { return }
         let r0 = self.raw_byte_len()
         let d0 = self.display_byte_len()
-        (unsafe { (*self.ptr).segments }).push(OffsetMapSegment {
+        self.append(OffsetMapSegment {
             kind: OffsetSegmentKind.AtomicReplacement,
             raw_start: r0,
             raw_end: r0 + raw_len_val,
             display_start: d0,
             display_end: d0 + display_len_val,
         })
-        let _ = (unsafe { (*self.ptr).hdr }).set(1, builtin.to[u64](r0 + raw_len_val))
-        let _ = (unsafe { (*self.ptr).hdr }).set(2, builtin.to[u64](d0 + display_len_val))
     }
 
     /// Projects a raw byte offset into a display byte offset, enforcing `expected_version`.
@@ -383,16 +378,16 @@ impl VersionedOffsetMapping {
         }
         let r_max = self.raw_byte_len()
         let d_max = self.display_byte_len()
-        if (unsafe { (*self.ptr).segments }).len() == 0 {
+        if self.segment_count() == 0 {
             return Ok(0)
         }
         let r = tm_u32_min(raw_byte, r_max)
         let mut i: i64 = 0
-        while i < (unsafe { (*self.ptr).segments }).len() {
-            let seg = (unsafe { (*self.ptr).segments }).index_get(i)
+        while i < self.segment_count() {
+            let seg = self.segment(i)
             if r >= seg.raw_start && r <= seg.raw_end {
                 // If at exact boundary between two segments and Downstream is requested, advance if next starts at `r`.
-                if r == seg.raw_end && i + 1 < (unsafe { (*self.ptr).segments }).len() {
+                if r == seg.raw_end && i + 1 < self.segment_count() {
                     if let .Downstream = affinity {
                         i = i + 1
                         continue
@@ -436,7 +431,7 @@ impl VersionedOffsetMapping {
         }
         let r_max = self.raw_byte_len()
         let d_max = self.display_byte_len()
-        if (unsafe { (*self.ptr).segments }).len() == 0 {
+        if self.segment_count() == 0 {
             return Ok(0)
         }
         let d = tm_u32_min(display_byte, d_max)
@@ -446,8 +441,8 @@ impl VersionedOffsetMapping {
         let mut fold_last_raw_end: u32 = 0
         let mut found_fold_at_d = false
         let mut fi: i64 = 0
-        while fi < (unsafe { (*self.ptr).segments }).len() {
-            let seg = (unsafe { (*self.ptr).segments }).index_get(fi)
+        while fi < self.segment_count() {
+            let seg = self.segment(fi)
             if let .FoldedHidden = seg.kind {
                 if seg.display_start == d {
                     if !found_fold_at_d {
@@ -467,13 +462,13 @@ impl VersionedOffsetMapping {
         }
 
         let mut i: i64 = 0
-        while i < (unsafe { (*self.ptr).segments }).len() {
-            let seg = (unsafe { (*self.ptr).segments }).index_get(i)
+        while i < self.segment_count() {
+            let seg = self.segment(i)
             match seg.kind {
                 .FoldedHidden => {},
                 .Identity => {
                     if d >= seg.display_start && d <= seg.display_end {
-                        if d == seg.display_end && i + 1 < (unsafe { (*self.ptr).segments }).len() {
+                        if d == seg.display_end && i + 1 < self.segment_count() {
                             if let .Downstream = affinity {
                                 i = i + 1
                                 continue
@@ -491,7 +486,7 @@ impl VersionedOffsetMapping {
                             }
                         }
                         if d == seg.display_end {
-                            if i + 1 < (unsafe { (*self.ptr).segments }).len() {
+                            if i + 1 < self.segment_count() {
                                 if let .Downstream = affinity {
                                     i = i + 1
                                     continue
@@ -550,7 +545,7 @@ pub fn project_markdown_bold_folds(version: u64, raw_text: String) -> (String, V
         mapping.push_identity(builtin.lossy_to[u32](n - cursor))
     }
     markers.drop()
-    return (disp, mapping)
+    return (disp, move mapping)
 }
 
 // ---------------------------------------------------------------------------
@@ -721,56 +716,112 @@ fn tm_is_word_scalar(cp: u32) -> bool {
     return false
 }
 
-struct FullTextSemanticDocInner {
+// ListItems.at is repeatable and cannot capture a unique owner. Keep its
+// read-only view valid until destroy, including across vector growth.
+struct SemanticBlockSlot {
     blocks: Vec[SemanticDocBlock],
 }
 
+struct SemanticBlockCell {
+    available: UnsafeCell[Option[*mut SemanticBlockSlot]],
+}
+
+@unique
+struct SemanticBlockLease {
+    cell: SemanticBlockCell,
+    slot: *mut SemanticBlockSlot,
+    blocks: Vec[SemanticDocBlock],
+}
+
+impl Drop for SemanticBlockLease {
+    fn drop(move self) -> void {
+        let SemanticBlockLease { cell: cell, slot: slot, blocks: move blocks } = move self
+        unsafe { *slot = SemanticBlockSlot { blocks: move blocks } }
+        cell.available.set(Some(slot))
+    }
+}
+
+impl SemanticBlockCell {
+    fn new(arena: ArenaMgr) -> SemanticBlockCell {
+        let available = with (mem: arena) { UnsafeCell[Option[*mut SemanticBlockSlot]].new(None) }
+        let slot = ArenaRef[SemanticBlockSlot].new(arena) ?? {
+            assert(false)
+            return SemanticBlockCell { available: available }
+        }
+        unsafe {
+            let p = ptr.from_addr[*mut SemanticBlockSlot](slot.address())
+            *p = SemanticBlockSlot { blocks: Vec[SemanticDocBlock].new() }
+            available.set(Some(p))
+        }
+        return SemanticBlockCell { available: available }
+    }
+
+    @no_suspend
+    fn borrow(self) -> SemanticBlockLease {
+        let p = self.available.get() ?? {
+            assert_msg(false, "semantic doc blocks already borrowed or destroyed")
+            unsafe { ptr.from_addr[*mut SemanticBlockSlot](0) }
+        }
+        self.available.set(None)
+        let SemanticBlockSlot { blocks: move blocks } = unsafe { *p }
+        return SemanticBlockLease { cell: self, slot: p, blocks: move blocks }
+    }
+
+    fn destroy(self) -> void {
+        let p = self.available.get() ?? { return }
+        self.available.set(None)
+        unsafe { builtin.drop_in_place[SemanticBlockSlot](*p) }
+    }
+}
+
 pub struct FullTextSemanticDoc {
-    pool: PoolMgr,
-    ptr: *mut FullTextSemanticDocInner,
+    arena: ArenaMgr,
+    blocks: SemanticBlockCell,
     surface_width: f32,
 }
 
 impl FullTextSemanticDoc {
     pub fn create(surface_width: f32) -> FullTextSemanticDoc {
-        let pool = PoolMgr.new(sizeof[FullTextSemanticDocInner](), 1)
-        let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut FullTextSemanticDocInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = FullTextSemanticDocInner {
-                blocks: Vec[SemanticDocBlock].new(),
-            }
-        }
+        let arena = ArenaMgr.new(ByteSize.b(1024))
+        let blocks = SemanticBlockCell.new(arena)
         return FullTextSemanticDoc {
-            pool: pool,
-            ptr: p,
+            arena: arena,
+            blocks: blocks,
             surface_width: if surface_width > 16.0 { surface_width } else { 640.0 },
         }
     }
 
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[FullTextSemanticDocInner](*self.ptr) }
-        }
-        unsafe { self.pool.destroy() }
+        self.blocks.destroy()
+        self.arena.destroy()
     }
 
-    pub fn block_count(self) -> i64 { return (unsafe { (*self.ptr).blocks }).len() }
+    pub fn block_count(self) -> i64 {
+        let lease = self.blocks.borrow()
+        return lease.blocks.len()
+    }
+
+    @no_suspend
+    fn block(self, index: i64) -> SemanticDocBlock {
+        let lease = self.blocks.borrow()
+        return lease.blocks.index_get(index)
+    }
 
     pub fn push_block(self, block: SemanticDocBlock) -> void {
-        (unsafe { (*self.ptr).blocks }).push(block)
+        let mut lease = self.blocks.borrow()
+        lease.blocks.push(block)
     }
 
     /// Extracts logical text across mounted and off-screen blocks with ZERO shaping calls.
     pub fn read_logical_range(self, range: SemanticDocRange) -> String {
-        let total = (unsafe { (*self.ptr).blocks }).len()
+        let total = self.block_count()
         if total == 0 || range.end_block < range.start_block {
             return ""
         }
         let b0 = if range.start_block < 0 { 0 } else if range.start_block >= total { total - 1 } else { range.start_block }
         let b1 = if range.end_block < b0 { b0 } else if range.end_block >= total { total - 1 } else { range.end_block }
         if b0 == b1 {
-            let txt = (unsafe { (*self.ptr).blocks }).index_get(b0).logical_text
+            let txt = self.block(b0).logical_text
             let s = resolve_text_coord_from_utf8(txt, range.start_utf8).utf8_byte
             let e = resolve_text_coord_from_utf8(txt, range.end_utf8).utf8_byte
             return tm_slice_owned(txt, builtin.to[i64](s), builtin.to[i64](e))
@@ -778,7 +829,7 @@ impl FullTextSemanticDoc {
         let mut acc = ""
         let mut bi = b0
         while bi <= b1 {
-            let txt = (unsafe { (*self.ptr).blocks }).index_get(bi).logical_text
+            let txt = self.block(bi).logical_text
             let n = builtin.lossy_to[u32](byte_len(txt))
             let seg = if bi == b0 {
                 let s = resolve_text_coord_from_utf8(txt, range.start_utf8).utf8_byte
@@ -801,8 +852,8 @@ impl FullTextSemanticDoc {
     /// Structural screen-reader heading jump (`H1`..`H6`) across off-screen blocks with ZERO shaping calls.
     pub fn next_heading(self, after_block_idx: i64, min_level: u8, max_level: u8) -> Option[i64] {
         let mut i = if after_block_idx < -1 { 0 } else { after_block_idx + 1 }
-        while i < (unsafe { (*self.ptr).blocks }).len() {
-            let blk = (unsafe { (*self.ptr).blocks }).index_get(i)
+        while i < self.block_count() {
+            let blk = self.block(i)
             if blk.role == Role.Heading {
                 let lvl = blk.heading_level ?? 1
                 if lvl >= min_level && lvl <= max_level {
@@ -815,9 +866,9 @@ impl FullTextSemanticDoc {
     }
 
     pub fn prev_heading(self, before_block_idx: i64, min_level: u8, max_level: u8) -> Option[i64] {
-        let mut i = if before_block_idx > (unsafe { (*self.ptr).blocks }).len() { (unsafe { (*self.ptr).blocks }).len() - 1 } else { before_block_idx - 1 }
+        let mut i = if before_block_idx > self.block_count() { self.block_count() - 1 } else { before_block_idx - 1 }
         while i >= 0 {
-            let blk = (unsafe { (*self.ptr).blocks }).index_get(i)
+            let blk = self.block(i)
             if blk.role == Role.Heading {
                 let lvl = blk.heading_level ?? 1
                 if lvl >= min_level && lvl <= max_level {
@@ -832,10 +883,10 @@ impl FullTextSemanticDoc {
     /// Finds the next word byte range `[start, end)` inside `block_idx` starting at `from_utf8`
     /// with ZERO shaping calls (CJK scalars form discrete word units; Latin/Arabic contiguous word scalars group).
     pub fn next_word_in_block(self, block_idx: i64, from_utf8: u32) -> Option[ParaByteRange] {
-        if block_idx < 0 || block_idx >= (unsafe { (*self.ptr).blocks }).len() {
+        if block_idx < 0 || block_idx >= self.block_count() {
             return None
         }
-        let txt = (unsafe { (*self.ptr).blocks }).index_get(block_idx).logical_text
+        let txt = self.block(block_idx).logical_text
         let n = byte_len(txt)
         let mut i = builtin.to[i64](resolve_text_coord_from_utf8(txt, from_utf8).utf8_byte)
         while i < n {
@@ -874,10 +925,10 @@ impl FullTextSemanticDoc {
         utf8_start: u32,
         utf8_end: u32,
     ) -> Option[AccessibilityBounds] {
-        if block_idx < 0 || block_idx >= (unsafe { (*self.ptr).blocks }).len() {
+        if block_idx < 0 || block_idx >= self.block_count() {
             return None
         }
-        let blk = (unsafe { (*self.ptr).blocks }).index_get(block_idx)
+        let blk = self.block(block_idx)
         let shaped_res = cache.shape_tiered(
             PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
             blk.logical_text,
@@ -946,11 +997,11 @@ impl FullTextSemanticDoc {
         let doc = self
         let width_val = self.surface_width
         return ax.project_on_demand(write, || {
-            let n = unsafe { (*doc.ptr).blocks.len() }
+            let n = doc.block_count()
             return ListItems[VirtualAccessNode] {
                 len: n,
                 at: |idx: i64| {
-                    let b = unsafe { (*doc.ptr).blocks.index_get(idx) }
+                    let b = doc.block(idx)
                     let no_lvl: Option[u8] = None
                     let h_lvl: Option[u8] = if b.role == Role.Heading { b.heading_level } else { no_lvl }
                     return VirtualAccessNode {
@@ -990,10 +1041,49 @@ struct MappedImeState {
     wrap_width: f32,
 }
 
+fn tm_utf16_len(s: String) -> u32 {
+    return utf8_byte_to_utf16_offset(s, builtin.lossy_to[u32](byte_len(s)))
+}
+
+fn tm_normalize_range(r: TextRange) -> TextRange {
+    if r.start <= r.end {
+        return r
+    }
+    return TextRange { start: r.end, end: r.start }
+}
+
+fn tm_project_active_u16_to_base_u16(st: MappedImeState, active_u16: u32) -> u32 {
+    let base_u16_len = tm_utf16_len(st.display_base)
+    if !st.has_preedit {
+        return tm_u32_min(active_u16, base_u16_len)
+    }
+    let anchor = tm_u32_min(st.preedit_base_display_u16, base_u16_len)
+    let pre_u16 = tm_utf16_len(st.preedit_text)
+    let pre_end = anchor + pre_u16
+    if active_u16 <= anchor {
+        return active_u16
+    }
+    if active_u16 <= pre_end {
+        return anchor
+    }
+    return tm_u32_min(active_u16 - pre_u16, base_u16_len)
+}
+
+fn tm_project_active_range_to_base(st: MappedImeState, range: TextRange) -> TextRange {
+    let norm = tm_normalize_range(range)
+    return TextRange {
+        start: tm_project_active_u16_to_base_u16(st, norm.start),
+        end: tm_project_active_u16_to_base_u16(st, norm.end),
+    }
+}
+
 /// Pure-Kova IME buffer adapter bridging `TextInputSurface` / `TextInputClient` directly over
 /// Live-Preview `VersionedOffsetMapping` (`**bold**` hidden markers) and `PureParagraphCache`.
+/// UI-thread aliases share the state arena. Destroy once after the last use.
+@thread_bound
 pub struct MappedImeEditorBuffer {
-    slot: BoundedVec[MappedImeState],
+    arena: ArenaMgr,
+    slot: UnsafeCell[MappedImeState],
     cache: PureParagraphCache,
 }
 
@@ -1001,8 +1091,7 @@ impl MappedImeEditorBuffer {
     pub fn create(cache: PureParagraphCache, initial_raw_markdown: String, wrap_width: f32) -> MappedImeEditorBuffer {
         let (disp, mapping) = project_markdown_bold_folds(1, initial_raw_markdown)
         mapping.destroy()
-        let slot = BoundedVec[MappedImeState].new(1)
-        let _ = slot.try_push(MappedImeState {
+        let initial = MappedImeState {
             version: 1,
             raw_text: initial_raw_markdown,
             display_base: disp,
@@ -1013,28 +1102,31 @@ impl MappedImeEditorBuffer {
             preedit_selected: TextRange { start: 0, end: 0 },
             has_preedit: false,
             wrap_width: if wrap_width > 32.0 { wrap_width } else { 480.0 },
-        })
+        }
+        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[MappedImeState]() + 512)))
+        let slot = with (mem: arena) { UnsafeCell[MappedImeState].new(initial) }
         return MappedImeEditorBuffer {
+            arena: arena,
             slot: slot,
             cache: cache,
         }
     }
 
     pub fn destroy(self) -> void {
-        self.slot.destroy()
+        self.arena.destroy()
     }
 
-    pub fn version(self) -> u64 { return self.slot.iter_get(0).version }
-    pub fn raw_text(self) -> String { return self.slot.iter_get(0).raw_text }
-    pub fn display_base_text(self) -> String { return self.slot.iter_get(0).display_base }
+    pub fn version(self) -> u64 { return self.slot.get().version }
+    pub fn raw_text(self) -> String { return self.slot.get().raw_text }
+    pub fn display_base_text(self) -> String { return self.slot.get().display_base }
     pub fn current_mapping(self) -> VersionedOffsetMapping {
-        let st = self.slot.iter_get(0)
+        let st = self.slot.get()
         let (_d, m) = project_markdown_bold_folds(st.version, st.raw_text)
         return m
     }
 
     pub fn active_display_text(self) -> String {
-        let st = self.slot.iter_get(0)
+        let st = self.slot.get()
         if !st.has_preedit {
             return st.display_base
         }
@@ -1044,10 +1136,10 @@ impl MappedImeEditorBuffer {
     }
 
     pub fn set_caret_display(self, display_utf16: u32, affinity: MappingAffinity) -> void {
-        let mut st = self.slot.iter_get(0)
-        st.caret_display_u16 = display_utf16
+        let mut st = self.slot.get()
+        st.caret_display_u16 = tm_u32_min(display_utf16, tm_utf16_len(st.display_base))
         st.caret_affinity = affinity
-        if let Ok(_) = self.slot.replace(0, st) {}
+        self.slot.set(st)
     }
 
     @io
@@ -1055,14 +1147,19 @@ impl MappedImeEditorBuffer {
         let buf = self
         return TextInputSurface {
             replace_text: |opt_range: Option[TextRange], committed: String| {
-                let mut st = buf.slot.iter_get(0)
-                let (disp_start_u16, disp_end_u16) = if let Some(r) = opt_range {
-                    (r.start, r.end)
+                let mut st = buf.slot.get()
+                let base_u16_len = tm_utf16_len(st.display_base)
+                let base_range = if let Some(r) = opt_range {
+                    tm_project_active_range_to_base(st, r)
                 } else if st.has_preedit {
-                    (st.preedit_base_display_u16, st.preedit_base_display_u16)
+                    let anchor = tm_u32_min(st.preedit_base_display_u16, base_u16_len)
+                    TextRange { start: anchor, end: anchor }
                 } else {
-                    (st.caret_display_u16, st.caret_display_u16)
+                    let caret = tm_u32_min(st.caret_display_u16, base_u16_len)
+                    TextRange { start: caret, end: caret }
                 }
+                let disp_start_u16 = base_range.start
+                let disp_end_u16 = base_range.end
                 let d_start_b = builtin.lossy_to[u32](utf16_offset_to_utf8_byte(st.display_base, disp_start_u16))
                 let d_end_b = builtin.lossy_to[u32](utf16_offset_to_utf8_byte(st.display_base, disp_end_u16))
                 let (_d_ignored, mapping) = project_markdown_bold_folds(st.version, st.raw_text)
@@ -1070,7 +1167,8 @@ impl MappedImeEditorBuffer {
                 let raw_e = if d_end_b == d_start_b {
                     raw_s
                 } else {
-                    mapping.display_to_raw(st.version, d_end_b, MappingAffinity.Upstream) catch { raw_s }
+                    let mapped_e = mapping.display_to_raw(st.version, d_end_b, MappingAffinity.Upstream) catch { raw_s }
+                    tm_u32_max(raw_s, mapped_e)
                 }
                 mapping.destroy()
 
@@ -1091,41 +1189,50 @@ impl MappedImeEditorBuffer {
                 st.preedit_text = ""
                 st.has_preedit = false
                 st.preedit_selected = TextRange { start: 0, end: 0 }
-                if let Ok(_) = buf.slot.replace(0, st) {}
+                buf.slot.set(st)
             },
             set_marked_text: |opt_range: Option[TextRange], preedit: String, selected: TextRange| {
-                let mut st = buf.slot.iter_get(0)
+                let mut st = buf.slot.get()
+                let base_u16_len = tm_utf16_len(st.display_base)
                 if byte_len(preedit) == 0 {
-                    let restored = if st.has_preedit { st.preedit_base_display_u16 } else { st.caret_display_u16 }
+                    let restored = tm_u32_min(
+                        if st.has_preedit { st.preedit_base_display_u16 } else { st.caret_display_u16 },
+                        base_u16_len,
+                    )
                     st.preedit_text = ""
                     st.has_preedit = false
                     st.caret_display_u16 = restored
                     st.preedit_selected = TextRange { start: 0, end: 0 }
-                    if let Ok(_) = buf.slot.replace(0, st) {}
+                    buf.slot.set(st)
                     return
                 }
                 let anchor_u16 = if let Some(r) = opt_range {
-                    r.start
+                    tm_project_active_range_to_base(st, r).start
                 } else if st.has_preedit {
-                    st.preedit_base_display_u16
+                    tm_u32_min(st.preedit_base_display_u16, base_u16_len)
                 } else {
-                    st.caret_display_u16
+                    tm_u32_min(st.caret_display_u16, base_u16_len)
                 }
+                let pre_u16 = tm_utf16_len(preedit)
                 st.preedit_base_display_u16 = anchor_u16
                 st.preedit_text = preedit
-                st.preedit_selected = selected
+                st.preedit_selected = TextRange {
+                    start: tm_u32_min(selected.start, pre_u16),
+                    end: tm_u32_min(selected.end, pre_u16),
+                }
                 st.has_preedit = true
-                if let Ok(_) = buf.slot.replace(0, st) {}
+                buf.slot.set(st)
             },
             unmark_text: || {
-                let st = buf.slot.iter_get(0)
+                let st = buf.slot.get()
                 if !st.has_preedit { return }
                 let committed = st.preedit_text
                 let mut s_clear = st
-                s_clear.caret_display_u16 = st.preedit_base_display_u16
+                s_clear.caret_display_u16 = tm_u32_min(st.preedit_base_display_u16, tm_utf16_len(st.display_base))
                 s_clear.preedit_text = ""
+                s_clear.preedit_selected = TextRange { start: 0, end: 0 }
                 s_clear.has_preedit = false
-                if let Ok(_) = buf.slot.replace(0, s_clear) {}
+                buf.slot.set(s_clear)
                 buf.as_text_input_surface().replace_text(None, committed)
             },
             insert_newline: || {
@@ -1134,7 +1241,7 @@ impl MappedImeEditorBuffer {
             delete_backward: || {},
             delete_forward: || {},
             selection: || {
-                let st = buf.slot.iter_get(0)
+                let st = buf.slot.get()
                 if st.has_preedit {
                     return TextSelection {
                         anchor: st.preedit_base_display_u16 + st.preedit_selected.start,
@@ -1147,7 +1254,7 @@ impl MappedImeEditorBuffer {
                 }
             },
             marked_range: || {
-                let st = buf.slot.iter_get(0)
+                let st = buf.slot.get()
                 if !st.has_preedit { return None }
                 let pre_u16 = utf8_byte_to_utf16_offset(st.preedit_text, builtin.lossy_to[u32](byte_len(st.preedit_text)))
                 if pre_u16 == 0 { return None }
@@ -1158,13 +1265,15 @@ impl MappedImeEditorBuffer {
             },
             text_for_range: |r: TextRange| {
                 let active = buf.active_display_text()
-                let b0 = utf16_offset_to_utf8_byte(active, r.start)
-                let b1 = utf16_offset_to_utf8_byte(active, r.end)
+                let norm = tm_normalize_range(r)
+                let b0 = utf16_offset_to_utf8_byte(active, norm.start)
+                let b1 = utf16_offset_to_utf8_byte(active, norm.end)
                 return tm_slice_owned(active, b0, b1)
             },
             bounds_for_range: |r: TextRange| {
-                let st = buf.slot.iter_get(0)
+                let st = buf.slot.get()
                 let active = buf.active_display_text()
+                let norm = tm_normalize_range(r)
                 let shaped = buf.cache.shape_tiered(
                     PureParagraphCacheTier.TransientStream { revision: builtin.lossy_to[u32](st.version), slot_hint: 0 },
                     active,
@@ -1174,8 +1283,8 @@ impl MappedImeEditorBuffer {
                     ParaStrutMetrics {},
                 )
                 let para = shaped catch { return None }
-                if r.start >= r.end {
-                    let cm = para.caret_metrics(r.start, false)
+                if norm.start >= norm.end {
+                    let cm = para.caret_metrics(norm.start, false)
                     return Some(TextRect {
                         x: cm.rect.x,
                         y: cm.rect.y,
@@ -1183,10 +1292,10 @@ impl MappedImeEditorBuffer {
                         height: tm_f32_max(1.0, cm.rect.h),
                     })
                 }
-                let rects = para.selection_rects(r.start, r.end)
+                let rects = para.selection_rects(norm.start, norm.end)
                 if rects.len() == 0 {
                     rects.drop()
-                    let cm = para.caret_metrics(r.start, false)
+                    let cm = para.caret_metrics(norm.start, false)
                     return Some(TextRect {
                         x: cm.rect.x,
                         y: cm.rect.y,
@@ -1204,7 +1313,7 @@ impl MappedImeEditorBuffer {
                 })
             },
             character_index_at: |pt: TextPoint| {
-                let st = buf.slot.iter_get(0)
+                let st = buf.slot.get()
                 let active = buf.active_display_text()
                 let shaped = buf.cache.shape_tiered(
                     PureParagraphCacheTier.TransientStream { revision: builtin.lossy_to[u32](st.version), slot_hint: 0 },

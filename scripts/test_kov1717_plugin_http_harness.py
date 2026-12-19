@@ -46,7 +46,7 @@ import x.app.plugin.types.{
 import x.app.plugin.view_model.{DeclarativeViewModel, ViewNode}
 
 fn vec2(a: String, b: String) -> Vec[String] {
-    let v = Vec[String].new()
+    let mut v = Vec[String].new()
     v.push(a)
     v.push(b)
     return v
@@ -57,7 +57,7 @@ fn main() -> void {
     let mut reg = ContributionRegistry.create(
         SemVer { major: 0, minor: 4, patch: 5 },
         1,
-        policy,
+        policy.clone(),
         Vec[String].new(),
     )
     let budget = UpdateBudget {
@@ -80,12 +80,12 @@ fn main() -> void {
         runtime_kind: RuntimeKind.Native,
         isolation_mode: IsolationMode.Isolated,
         fate_shared: false,
-        declared_permissions: policy,
+        declared_permissions: policy.clone(),
         declared_mcp_tools: Vec[String].new(),
         budget: budget,
     }
-    let _ = reg.register_plugin(m_native) catch { return }
-    let _ = reg.activate_plugin("acme.notes", policy, Vec[String].new()) catch { return }
+    let _ = reg.register_plugin(move m_native) catch { return }
+    let _ = reg.activate_plugin("acme.notes", policy.clone(), Vec[String].new()) catch { return }
     let _ = reg.register_contribution(ContributionSpec {
         id: "acme.notes.create",
         plugin_id: "acme.notes",
@@ -110,13 +110,13 @@ fn main() -> void {
         runtime_kind: RuntimeKind.JsScript,
         isolation_mode: IsolationMode.Isolated,
         fate_shared: false,
-        declared_permissions: policy,
+        declared_permissions: policy.clone(),
         declared_mcp_tools: Vec[String].new(),
         budget: budget,
     }
-    let _ = reg.register_plugin(m_js) catch { return }
-    let _ = reg.activate_plugin("acme.metrics", policy, Vec[String].new()) catch { return }
-    let nodes = Vec[ViewNode].new()
+    let _ = reg.register_plugin(move m_js) catch { return }
+    let _ = reg.activate_plugin("acme.metrics", policy.clone(), Vec[String].new()) catch { return }
+    let mut nodes = Vec[ViewNode].new()
     nodes.push(ViewNode {
         node_id: "n1",
         role: "metric",
@@ -134,7 +134,7 @@ fn main() -> void {
         surface_kind: RenderSurfaceKind.NativeDeep,
         web_fallback: "declarative.metrics_table",
         unsupported_reason: "Native GPU timeline unavailable in browser",
-        nodes: nodes,
+        nodes: move nodes,
         payload_bytes: 128,
     }
     let _ = reg.register_contribution(ContributionSpec {
@@ -150,17 +150,17 @@ fn main() -> void {
         unsupported_reason: "Native GPU timeline unavailable in browser",
         keybinding: "",
         menu_group: "inspectors",
-        view_model: Some(vm),
+        view_model: Some(move vm),
     }) catch { return }
 
-    let web_user = Principal { id: "web:browser_client", scopes: policy }
+    let web_user = Principal { id: "web:browser_client", scopes: move policy }
     let resp = handle_http_projection(
-        reg,
+        mut reg,
         "GET",
         "/api/v1/plugins/contributions",
         "",
         ClientTarget.WebBrowser,
-        web_user,
+        move web_user,
         "",
         0,
     ) catch { return }

@@ -1,0 +1,326 @@
+import std.text.{byte_at, byte_len}
+import x.dev.ws_http.{
+    HTTP_MAX_HEADER_BYTES, RawBuf, WsFrameStatus, append_ws_close_code_frame,
+    append_ws_frame_header, append_ws_masked_frame, decode_websocket_frame_raw, jdoc_parse,
+    parse_i64_str, rawbuf_append_ptr, rawbuf_append_str, rawbuf_consume_front, rawbuf_free,
+    rawbuf_new, rawbuf_push_u8, rawbuf_u8_at, try_parse_http_from_rawbuf,
+}
+
+fn assert_i64_some(opt: Option[i64], expected: i64) -> void {
+    let ok = match opt {
+        Some(v) => v == expected,
+        None => false,
+    }
+    assert(ok)
+}
+
+@io
+fn assert_jdoc_str(raw: String, expected: String) -> void {
+    let parsed = match jdoc_parse(raw) {
+        Ok(move d) => d.str_val(d.root),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(parsed == expected)
+}
+
+@io
+fn assert_jdoc_err(raw: String) -> void {
+    let is_err = match jdoc_parse(raw) {
+        Ok(move _d) => false,
+        Err(e) => byte_len(e) > 0,
+    }
+    assert(is_err)
+}
+
+@io
+fn build_padded_http_header(total_len: usize, terminate: bool) -> RawBuf {
+    let prefix = "GET /ws HTTP/1.1\r\nHost: local\r\nX-Pad: "
+    let prefix_len = builtin.lossy_to[usize](byte_len(prefix))
+    let suffix_len: usize = if terminate { 4 } else { 0 }
+    assert(total_len >= prefix_len + suffix_len)
+    let mut buf = rawbuf_new(total_len + 16)
+    buf = rawbuf_append_str(buf, prefix)
+    let pad_len = total_len - prefix_len - suffix_len
+    let mut i: usize = 0
+    while i < pad_len {
+        buf = rawbuf_push_u8(buf, 97)
+        i = i.wrapping_add(1)
+    }
+    if terminate {
+        buf = rawbuf_append_str(buf, "\r\n\r\n")
+    }
+    return buf
+}
+
+@test("buffer rejects out of range internal source and rebases valid source")
+fn test_buffer() -> void {
+    let mut buf = rawbuf_new(2)
+    buf = rawbuf_push_u8(buf, 65)
+    buf = rawbuf_push_u8(buf, 66)
+    let before = buf.ptr
+    buf = rawbuf_append_ptr(buf, buf.ptr + 1, 2)
+    assert(buf.ptr == before && buf.len == 2)
+    buf = rawbuf_append_ptr(buf, buf.ptr, 2)
+    assert(buf.len == 4 && rawbuf_u8_at(buf, 2) == 65 && rawbuf_u8_at(buf, 3) == 66)
+    rawbuf_free(buf)
+}
+
+@test("json decodes valid unicode surrogate pairs into utf-8 scalars")
+@io
+fn test_json_valid_surrogate_pairs() -> void {
+    // U+1F600 (😀): F0 9F 98 80
+    let emoji = match jdoc_parse("\"\\uD83D\\uDE00\"") {
+        Ok(move d) => d.str_val(d.root),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(byte_len(emoji) == 4)
+    assert(byte_at(emoji, 0) == 0xF0 && byte_at(emoji, 1) == 0x9F &&
+        byte_at(emoji, 2) == 0x98 && byte_at(emoji, 3) == 0x80)
+    assert(emoji == "😀")
+
+    // Minimum supplementary scalar U+10000: F0 90 80 80
+    let min_supp = match jdoc_parse("\"\\uD800\\uDC00\"") {
+        Ok(move d) => d.str_val(d.root),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(byte_len(min_supp) == 4)
+    assert(byte_at(min_supp, 0) == 0xF0 && byte_at(min_supp, 1) == 0x90 &&
+        byte_at(min_supp, 2) == 0x80 && byte_at(min_supp, 3) == 0x80)
+
+    // Maximum Unicode scalar U+10FFFF: F4 8F BF BF
+    let max_supp = match jdoc_parse("\"\\uDBFF\\uDFFF\"") {
+        Ok(move d) => d.str_val(d.root),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(byte_len(max_supp) == 4)
+    assert(byte_at(max_supp, 0) == 0xF4 && byte_at(max_supp, 1) == 0x8F &&
+        byte_at(max_supp, 2) == 0xBF && byte_at(max_supp, 3) == 0xBF)
+
+    // Mixed BMP and surrogate pair escapes preserve surrounding text
+    assert_jdoc_str("\"a\\u00E9\\uD83D\\uDE00z\"", "aé😀z")
+}
+
+@test("json rejects lone and malformed unicode surrogates")
+@io
+fn test_json_lone_surrogates_error() -> void {
+    // Lone high surrogates
+    assert_jdoc_err("\"\\uD800\"")
+    assert_jdoc_err("\"\\uD83D\"")
+    assert_jdoc_err("\"\\uDBFF\"")
+    assert_jdoc_err("\"\\uD83D!\"")
+    assert_jdoc_err("\"\\uD83D\\n\"")
+    assert_jdoc_err("\"\\uD83D\\u0041\"")
+    assert_jdoc_err("\"\\uD83D\\uD83D\"")
+    assert_jdoc_err("\"\\uD83D\\uDE0\"")
+    assert_jdoc_err("\"\\uD83D\\uDE0G\"")
+
+    // Lone low surrogates
+    assert_jdoc_err("\"\\uDC00\"")
+    assert_jdoc_err("\"\\uDE00\"")
+    assert_jdoc_err("\"\\uDFFF\"")
+
+    // Lone surrogate in object key
+    assert_jdoc_err("{\"\\uD83D\":1}")
+}
+
+@test("parse_i64_str enforces bounds before arithmetic and preserves valid boundaries")
+fn test_parse_i64_str_boundaries() -> void {
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+
+    // Valid signed inputs and boundaries
+    assert_i64_some(parse_i64_str("0"), 0)
+    assert_i64_some(parse_i64_str("+0"), 0)
+    assert_i64_some(parse_i64_str("-0"), 0)
+    assert_i64_some(parse_i64_str("  +42  "), 42)
+    assert_i64_some(parse_i64_str("\t-42\n"), -42)
+    assert_i64_some(parse_i64_str("9223372036854775807"), i64_max)
+    assert_i64_some(parse_i64_str("+9223372036854775807"), i64_max)
+    assert_i64_some(parse_i64_str("-9223372036854775808"), i64_min)
+    assert_i64_some(parse_i64_str("-9223372036854775807"), -9223372036854775807)
+    assert_i64_some(parse_i64_str("000000000000000000009223372036854775807"), i64_max)
+    assert_i64_some(parse_i64_str("-000000000000000000009223372036854775808"), i64_min)
+
+    // Out-of-range and malformed inputs must return None
+    assert(parse_i64_str("").is_none())
+    assert(parse_i64_str("   ").is_none())
+    assert(parse_i64_str("+").is_none())
+    assert(parse_i64_str("-").is_none())
+    assert(parse_i64_str("+-1").is_none())
+    assert(parse_i64_str("12a").is_none())
+    assert(parse_i64_str("9223372036854775808").is_none())
+    assert(parse_i64_str("+9223372036854775808").is_none())
+    assert(parse_i64_str("-9223372036854775809").is_none())
+    assert(parse_i64_str("18446744073709551616").is_none())
+    assert(parse_i64_str("99999999999999999999999999").is_none())
+    assert(parse_i64_str("-99999999999999999999999999").is_none())
+}
+
+@test("http header limit covers complete and incomplete headers and preserves trailing bytes")
+@io
+fn test_http_header_limits_and_segmentation() -> void {
+    // Exact limit complete header succeeds
+    let exact_ok = build_padded_http_header(HTTP_MAX_HEADER_BYTES, true)
+    let p_exact = try_parse_http_from_rawbuf(exact_ok)
+    assert(p_exact.found && !p_exact.header_too_large)
+    assert(p_exact.consumed_bytes == HTTP_MAX_HEADER_BYTES)
+    assert(p_exact.method == "GET" && p_exact.path == "/ws")
+    rawbuf_free(exact_ok)
+
+    // Exact limit complete header followed by trailing bytes succeeds and preserves trailing data
+    let mut with_tail = build_padded_http_header(HTTP_MAX_HEADER_BYTES, true)
+    let mut t: usize = 0
+    while t < 1024 {
+        with_tail = rawbuf_push_u8(with_tail, builtin.lossy_to[u8]((t & 0x7F) + 1))
+        t = t.wrapping_add(1)
+    }
+    let p_tail = try_parse_http_from_rawbuf(with_tail)
+    assert(p_tail.found && !p_tail.header_too_large)
+    assert(p_tail.consumed_bytes == HTTP_MAX_HEADER_BYTES)
+    with_tail = rawbuf_consume_front(with_tail, p_tail.consumed_bytes)
+    assert(with_tail.len == 1024 && rawbuf_u8_at(with_tail, 0) == 1 && rawbuf_u8_at(with_tail, 1023) == 128)
+    rawbuf_free(with_tail)
+
+    // Complete header exceeding limit by 1 byte is rejected
+    let over_complete = build_padded_http_header(HTTP_MAX_HEADER_BYTES + 1, true)
+    let p_over_complete = try_parse_http_from_rawbuf(over_complete)
+    assert(!p_over_complete.found && p_over_complete.header_too_large && p_over_complete.consumed_bytes == 0)
+    rawbuf_free(over_complete)
+
+    // Incomplete header at exact limit is still incomplete (not yet too large)
+    let incomplete_exact = build_padded_http_header(HTTP_MAX_HEADER_BYTES, false)
+    let p_inc_exact = try_parse_http_from_rawbuf(incomplete_exact)
+    assert(!p_inc_exact.found && !p_inc_exact.header_too_large && p_inc_exact.consumed_bytes == 0)
+    rawbuf_free(incomplete_exact)
+
+    // Incomplete header exceeding limit by 1 byte is rejected
+    let incomplete_over = build_padded_http_header(HTTP_MAX_HEADER_BYTES + 1, false)
+    let p_inc_over = try_parse_http_from_rawbuf(incomplete_over)
+    assert(!p_inc_over.found && p_inc_over.header_too_large && p_inc_over.consumed_bytes == 0)
+    rawbuf_free(incomplete_over)
+
+    // Segmented HTTP header delivery preserves trailing bytes after header end
+    let mut seg = rawbuf_new(256)
+    seg = rawbuf_append_str(seg, "GET /cdp HTTP/1.1\r\nHost: localhost\r\n")
+    let p_seg1 = try_parse_http_from_rawbuf(seg)
+    assert(!p_seg1.found && !p_seg1.header_too_large && p_seg1.consumed_bytes == 0)
+    seg = rawbuf_append_str(seg, "Upgrade: WebSocket\r\n\r\nNEXT")
+    let p_seg2 = try_parse_http_from_rawbuf(seg)
+    assert(p_seg2.found && !p_seg2.header_too_large && p_seg2.upgrade_lower == "websocket")
+    seg = rawbuf_consume_front(seg, p_seg2.consumed_bytes)
+    assert(seg.len == 4 && rawbuf_u8_at(seg, 0) == 78 && rawbuf_u8_at(seg, 3) == 84)
+    rawbuf_free(seg)
+}
+
+@test("websocket rejects reserved opcodes and 1-byte close frames and supports segmented decode")
+@io
+fn test_websocket_protocol_contracts_and_segmentation() -> void {
+    // Reserved non-control opcodes 0x3..=0x7
+    let mut op: u8 = 0x3
+    while op <= 0x7 {
+        let mut frame = rawbuf_new(16)
+        frame = append_ws_frame_header(frame, op, 0, true, 0x11223344)
+        let dec = decode_websocket_frame_raw(frame, true)
+        assert(dec.status == WsFrameStatus.ProtocolError && dec.error_reason == "reserved_opcode")
+        rawbuf_free(frame)
+        op = op + 1
+    }
+
+    // Reserved control opcodes 0xB..=0xF
+    op = 0xB
+    while op <= 0xF {
+        let mut frame = rawbuf_new(16)
+        frame = append_ws_frame_header(frame, op, 0, true, 0x11223344)
+        let dec = decode_websocket_frame_raw(frame, true)
+        assert(dec.status == WsFrameStatus.ProtocolError && dec.error_reason == "reserved_opcode")
+        rawbuf_free(frame)
+        op = op + 1
+    }
+
+    // Close frame with 1-byte payload is a protocol error (unmasked and masked)
+    let mut bad_close_unmasked = rawbuf_new(16)
+    bad_close_unmasked = append_ws_frame_header(bad_close_unmasked, 0x8, 1, false, 0)
+    bad_close_unmasked = rawbuf_push_u8(bad_close_unmasked, 0x03)
+    let dec_bad_u = decode_websocket_frame_raw(bad_close_unmasked, false)
+    assert(dec_bad_u.status == WsFrameStatus.ProtocolError &&
+        dec_bad_u.error_reason == "invalid_close_payload_length")
+    rawbuf_free(bad_close_unmasked)
+
+    let mut bad_close_masked = rawbuf_new(16)
+    bad_close_masked = append_ws_masked_frame(bad_close_masked, 0x8, "x", 0xAABBCCDD)
+    let dec_bad_m = decode_websocket_frame_raw(bad_close_masked, true)
+    assert(dec_bad_m.status == WsFrameStatus.ProtocolError &&
+        dec_bad_m.error_reason == "invalid_close_payload_length")
+    rawbuf_free(bad_close_masked)
+
+    // Valid 0-byte Close frame succeeds
+    let mut empty_close = rawbuf_new(16)
+    empty_close = append_ws_close_code_frame(empty_close, 0, 0, 0)
+    let dec_empty_close = decode_websocket_frame_raw(empty_close, false)
+    assert(dec_empty_close.status == WsFrameStatus.Ok && dec_empty_close.opcode == 0x8 &&
+        dec_empty_close.close_reply_len == 0 && dec_empty_close.consumed_bytes == 2)
+    rawbuf_free(empty_close)
+
+    // Valid 2-byte Close frame (1000 = 0x03E8) succeeds
+    let mut code_close = rawbuf_new(16)
+    code_close = append_ws_close_code_frame(code_close, 0x03, 0xE8, 2)
+    let dec_code_close = decode_websocket_frame_raw(code_close, false)
+    assert(dec_code_close.status == WsFrameStatus.Ok && dec_code_close.opcode == 0x8 &&
+        dec_code_close.close_reply_len == 2 && dec_code_close.close_reply_b0 == 0x03 &&
+        dec_code_close.close_reply_b1 == 0xE8 && dec_code_close.consumed_bytes == 4)
+    rawbuf_free(code_close)
+
+    // Valid Ping (0x9) and Pong (0xA) control frames succeed
+    let mut ping = rawbuf_new(16)
+    ping = append_ws_masked_frame(ping, 0x9, "hi", 0x01020304)
+    let dec_ping = decode_websocket_frame_raw(ping, true)
+    assert(dec_ping.status == WsFrameStatus.Ok && dec_ping.opcode == 0x9 && dec_ping.payload_text == "hi")
+    rawbuf_free(ping)
+
+    let mut pong = rawbuf_new(16)
+    pong = append_ws_masked_frame(pong, 0xA, "ok", 0x05060708)
+    let dec_pong = decode_websocket_frame_raw(pong, true)
+    assert(dec_pong.status == WsFrameStatus.Ok && dec_pong.opcode == 0xA && dec_pong.payload_text == "ok")
+    rawbuf_free(pong)
+
+    // Segmented masked text frame parsing preserves subsequent bytes
+    let mut wire = rawbuf_new(32)
+    wire = append_ws_masked_frame(wire, 0x1, "hello", 0x12345678)
+    assert(wire.len == 11)
+    let mut rx = rawbuf_new(32)
+    rx = rawbuf_push_u8(rx, rawbuf_u8_at(wire, 0))
+    assert(decode_websocket_frame_raw(rx, true).status == WsFrameStatus.Incomplete)
+    rx = rawbuf_push_u8(rx, rawbuf_u8_at(wire, 1))
+    assert(decode_websocket_frame_raw(rx, true).status == WsFrameStatus.Incomplete)
+    let mut i: usize = 2
+    while i < 8 {
+        rx = rawbuf_push_u8(rx, rawbuf_u8_at(wire, i))
+        i = i.wrapping_add(1)
+    }
+    assert(decode_websocket_frame_raw(rx, true).status == WsFrameStatus.Incomplete)
+    while i < wire.len {
+        rx = rawbuf_push_u8(rx, rawbuf_u8_at(wire, i))
+        i = i.wrapping_add(1)
+    }
+    // Append one byte of a following frame to verify exact consumption
+    rx = rawbuf_push_u8(rx, 0x7F)
+    let dec_seg = decode_websocket_frame_raw(rx, true)
+    assert(dec_seg.status == WsFrameStatus.Ok && dec_seg.fin && dec_seg.opcode == 0x1 &&
+        dec_seg.payload_text == "hello" && dec_seg.consumed_bytes == 11)
+    rx = rawbuf_consume_front(rx, dec_seg.consumed_bytes)
+    assert(rx.len == 1 && rawbuf_u8_at(rx, 0) == 0x7F)
+    rawbuf_free(rx)
+    rawbuf_free(wire)
+}

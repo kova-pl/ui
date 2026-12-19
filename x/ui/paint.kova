@@ -18,8 +18,9 @@ import paint_primitives
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef}
-import std.text.{byte_at, byte_len}
+import std.mem.{ArenaMgr, ArenaRef, BitwiseCopy, ByteSize, UnsafeCell}
+import std.mem.pinned_buffer.{PinnedBuffer}
+import std.text.{byte_len}
 import x.infra.render.tape.{
     OP_ARC_TO, OP_BEGIN_PATH, OP_CLIP, OP_CLOSE_PATH, OP_COLOR_STOP, OP_CUBIC_TO,
     OP_DRAW_BITMAP, OP_DRAW_TEXT, OP_FILL, OP_FILL_COLOR, OP_LINEAR_GRADIENT, OP_LINE_TO,
@@ -44,178 +45,133 @@ const PI_F32: f32 = 3.14159265
 const HALF_PI_F32: f32 = 1.57079633
 const TWO_PI_F32: f32 = 6.28318531
 
-struct PaintFlagCell {
-    ptr: *mut u64,
+// Painter and Path are copyable facades. Their arena owns a single Bytes
+// or pinned buffer per cell. A lease restores ownership on early returns,
+// including failed tape writes. Never hold a lease across a user callback.
+struct PaintCell[C] {
+    available: UnsafeCell[Option[*mut PaintValue[C]]],
 }
 
-impl PaintFlagCell {
-    fn alloc_in(arena: ArenaMgr, init: u64) -> PaintFlagCell {
-        let r = ArenaRef[u64].new(arena) ?? {
+struct PaintValue[C] {
+    items: C,
+}
+
+@unique
+struct PaintLease[C] {
+    cell: PaintCell[C],
+    slot: *mut PaintValue[C],
+    items: C,
+}
+
+impl[C] Drop for PaintLease[C] {
+    fn drop(move self) -> void {
+        let PaintLease { cell: cell, slot: slot, items: move items } = move self
+        unsafe { *slot = PaintValue[C] { items: move items } }
+        cell.available.set(Some(slot))
+    }
+}
+
+impl[C] PaintCell[C] {
+    fn new(arena: ArenaMgr, move value: C) -> PaintCell[C] {
+        let available = with (mem: arena) { UnsafeCell[Option[*mut PaintValue[C]]].new(None) }
+        let slot = ArenaRef[PaintValue[C]].new(arena) ?? {
             assert(false)
-            return PaintFlagCell { ptr: unsafe { ptr.from_addr[*mut u64](0) } }
+            return PaintCell[C] { available: available }
         }
-        let p = unsafe { ptr.from_addr[*mut u64](r.address()) }
-        unsafe { *p = init }
-        return PaintFlagCell { ptr: p }
-    }
-
-    fn get(self) -> u64 {
-        if builtin.addr(self.ptr) == 0 { return 0 }
-        return unsafe { *self.ptr }
-    }
-
-    fn set(self, v: u64) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { *self.ptr = v }
+        unsafe {
+            let p = ptr.from_addr[*mut PaintValue[C]](slot.address())
+            *p = PaintValue[C] { items: move value }
+            available.set(Some(p))
         }
+        return PaintCell[C] { available: available }
     }
-}
 
-struct PaintBytesHolder {
-    buf: Bytes,
-}
-
-impl PaintBytesHolder {
-    @io
-    fn append_from(mut self, src: *const PaintBytesHolder) -> Result[void, TapeError] {
-        let n = unsafe { (*src).buf.len() }
-        let mut i: i64 = 0
-        while i < n {
-            let b = unsafe { (*src).buf.at(i) } ?? 0
-            self.buf.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
-            i = i + 1
+    @no_suspend
+    fn take_slot(self) -> (*mut PaintValue[C], C) {
+        let p = self.available.get() ?? {
+            assert_msg(false, "paint storage already taken")
+            unsafe { ptr.from_addr[*mut PaintValue[C]](0) }
         }
-        return Ok(void)
+        self.available.set(None)
+        let PaintValue { items: move value } = unsafe { *p }
+        return (p, move value)
     }
 
-    @io
-    fn append_into(self, mut dst: Bytes) -> Result[void, TapeError] {
-        let s = self.buf.as_slice()
-        let mut i: i64 = 0
-        while i < s.len() {
-            dst.push_byte(s[i]) catch { return Err(TapeError.OutOfMemory) }
-            i = i + 1
-        }
-        return Ok(void)
+    @no_suspend
+    fn borrow(self) -> PaintLease[C] {
+        let (p, move value) = self.take_slot()
+        return PaintLease[C] { cell: self, slot: p, items: move value }
     }
 
-    @io
-    fn emit_op(mut self, opcode: u32, args: []u64) -> Result[void, TapeError] {
-        return tape_emit_op(mut self.buf, opcode, args)
-    }
-
-    @io
-    fn emit_op_flags(mut self, opcode: u32, flags: u32, args: []u64) -> Result[void, TapeError] {
-        return tape_emit_op_flags(mut self.buf, opcode, flags, args)
-    }
-
-    @io
-    fn push_u32(mut self, v: u32) -> Result[void, TapeError] {
-        return tape_push_u32(mut self.buf, v)
-    }
-
-    fn read_u32(self, pos: i64) -> Result[u32, TapeError] {
-        return tape_read_u32_slice(self.buf.as_slice(), pos)
-    }
-
-    @io
-    fn emit_draw_text(mut self, text: String, word_x: u64, word_y: u64, word_size: u64, family: String, tabular_nums: bool) -> Result[void, TapeError] {
-        return emit_draw_text_to_tape(mut self.buf, text, word_x, word_y, word_size, family, tabular_nums)
-    }
-
-    @io
-    fn emit_rrect_contour(mut self, rrect: RRect, emit_begin: bool, extra_begin_flags: u32) -> Result[void, TapeError] {
-        return emit_rrect_contour_to_tape(mut self.buf, rrect, emit_begin, extra_begin_flags)
-    }
-
-    @io
-    fn emit_paint_finish(mut self, paint: Paint, rule: PathFillRule) -> Result[void, TapeError] {
-        return emit_paint_finish_to_tape(mut self.buf, paint, rule)
+    fn destroy(self) -> void {
+        let p = self.available.get() ?? { return }
+        self.available.set(None)
+        unsafe { builtin.drop_in_place[PaintValue[C]](*p) }
     }
 }
 
 struct PaintBytesCell {
-    ptr: *mut PaintBytesHolder,
+    storage: PaintCell[Bytes],
 }
 
 impl PaintBytesCell {
     fn from_bytes_in(arena: ArenaMgr, move b: Bytes) -> PaintBytesCell {
-        let r = ArenaRef[PaintBytesHolder].new(arena) ?? {
-            assert(false)
-            return PaintBytesCell { ptr: unsafe { ptr.from_addr[*mut PaintBytesHolder](0) } }
-        }
-        let p = unsafe { ptr.from_addr[*mut PaintBytesHolder](r.address()) }
-        unsafe { *p = PaintBytesHolder { buf: move b } }
-        return PaintBytesCell { ptr: p }
+        return PaintBytesCell { storage: PaintCell[Bytes].new(arena, move b) }
     }
 
     fn len(self) -> i64 {
-        return unsafe { (*self.ptr).buf.len() }
-    }
-
-    fn at(self, index: i64) -> Option[u8] {
-        return unsafe { (*self.ptr).buf.at(index) }
+        let tape = self.storage.borrow()
+        return tape.items.len()
     }
 
     @io
     fn push_byte(self, b: u8) -> Result[void, TapeError] {
-        unsafe { (*self.ptr).buf.push_byte(b) } catch { return Err(TapeError.OutOfMemory) }
+        let mut tape = self.storage.borrow()
+        tape.items.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
         return Ok(void)
     }
 
     fn take_bytes(self) -> Bytes {
-        let PaintBytesHolder { buf: move prev } = unsafe { *self.ptr }
-        unsafe { *self.ptr = PaintBytesHolder { buf: Bytes.new() } }
-        return prev
+        let (_p, move bytes) = self.storage.take_slot()
+        return bytes
     }
 
     fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[PaintBytesHolder](*self.ptr) }
-        }
+        self.storage.destroy()
     }
 }
 
-struct PaintVecCell[T] {
-    ptr: *mut Vec[T],
+struct PaintBuffer[T] {
+    storage: PaintCell[PinnedBuffer[T]],
 }
 
-impl[T] PaintVecCell[T] {
-    fn from_vec_in(arena: ArenaMgr, move v: Vec[T]) -> PaintVecCell[T] {
-        let r = ArenaRef[Vec[T]].new(arena) ?? {
-            assert(false)
-            return PaintVecCell[T] { ptr: unsafe { ptr.from_addr[*mut Vec[T]](0) } }
-        }
-        let p = unsafe { ptr.from_addr[*mut Vec[T]](r.address()) }
-        unsafe { *p = move v }
-        return PaintVecCell[T] { ptr: p }
+impl[T: BitwiseCopy] PaintBuffer[T] {
+    fn new(arena: ArenaMgr, move values: PinnedBuffer[T]) -> PaintBuffer[T] {
+        return PaintBuffer[T] { storage: PaintCell[PinnedBuffer[T]].new(arena, move values) }
     }
 
     fn len(self) -> i64 {
-        return unsafe { (*self.ptr).len() }
+        let lease = self.storage.borrow()
+        return lease.items.len()
     }
 
     fn index_get(self, index: i64) -> T {
-        return unsafe { (*self.ptr).index_get(index) }
+        let lease = self.storage.borrow()
+        return lease.items.as_slice()[index]
     }
 
-    fn set(self, index: i64, val: T) -> bool {
-        return unsafe { (*self.ptr).set(index, val) }
+    fn set(self, index: i64, value: T) -> bool {
+        let mut lease = self.storage.borrow()
+        return lease.items.set(index, value).is_ok()
     }
 
-    @io
-    fn push(self, val: T) -> void {
-        unsafe { (*self.ptr).push(val) }
-    }
-
-    fn pop(self) -> Option[T] {
-        return unsafe { (*self.ptr).pop() }
+    fn push(self, value: T) -> void {
+        let mut lease = self.storage.borrow()
+        lease.items.push(value)
     }
 
     fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[Vec[T]](*self.ptr) }
-        }
+        self.storage.destroy()
     }
 }
 
@@ -258,6 +214,7 @@ impl GradientStopList {
 
 pub enum Brush {
     Solid { rgba8: u32 },
+    Token { token: ColorToken },
     LinearGradient { x0: f32, y0: f32, x1: f32, y1: f32, stops: GradientStopList },
     RadialGradient { cx: f32, cy: f32, radius: f32, stops: GradientStopList },
 }
@@ -357,7 +314,6 @@ impl Paint {
         }
     }
 
-    @pure
     @no_alloc
     @no_suspend
     pub fn radial_fill(cx: f32, cy: f32, radius: f32, stops: Vec[GradientStop]) -> Paint {
@@ -382,27 +338,28 @@ pub fn append_tape_bytes(mut dst: Bytes, src: Bytes) -> Result[void, TapeError] 
 
 @io
 fn append_tape_cells(dst: PaintBytesCell, src: PaintBytesCell) -> Result[void, TapeError] {
-    let sp = unsafe { ptr.from_addr[*const PaintBytesHolder](builtin.addr(src.ptr)) }
-    return unsafe { (*dst.ptr).append_from(sp) }
+    let source = src.storage.borrow()
+    let mut target = dst.storage.borrow()
+    target.items.append(source.items.as_slice()) catch { return Err(TapeError.OutOfMemory) }
+    return Ok(void)
 }
 
 @io
 fn tape_emit_op_cell(tape: PaintBytesCell, opcode: u32, args: []u64) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).emit_op(opcode, args) }
+    let mut lease = tape.storage.borrow()
+    return tape_emit_op(mut lease.items, opcode, args)
 }
 
 @io
 fn tape_emit_op_flags_cell(tape: PaintBytesCell, opcode: u32, flags: u32, args: []u64) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).emit_op_flags(opcode, flags, args) }
+    let mut lease = tape.storage.borrow()
+    return tape_emit_op_flags(mut lease.items, opcode, flags, args)
 }
 
 @io
 fn tape_push_u32_cell(tape: PaintBytesCell, v: u32) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).push_u32(v) }
-}
-
-fn tape_read_u32_cell(tape: PaintBytesCell, pos: i64) -> Result[u32, TapeError] {
-    return unsafe { (*tape.ptr).read_u32(pos) }
+    let mut lease = tape.storage.borrow()
+    return tape_push_u32(mut lease.items, v)
 }
 
 @io
@@ -415,39 +372,58 @@ pub fn emit_draw_text_to_tape(
     family: String,
     tabular_nums: bool,
 ) -> Result[void, TapeError] {
-    let args: [3]u64 = [word_x, word_y, word_size]
-    let one_u32: u32 = 1
-    let zero_u32: u32 = 0
-    let fl: u32 = if tabular_nums { one_u32 } else { zero_u32 }
-    try tape_emit_op_flags(mut tape, OP_DRAW_TEXT, fl, args[0..3])
-    let tlen = byte_len(text)
-    let flen = byte_len(family)
-    try tape_push_u32(mut tape, builtin.lossy_to[u32](tlen))
-    try tape_push_u32(mut tape, builtin.lossy_to[u32](flen))
-    let mut i: i64 = 0
-    while i < tlen {
-        tape.push_byte(builtin.lossy_to[u8](byte_at(text, i))) catch { return Err(TapeError.OutOfMemory) }
-        i = i + 1
-    }
-    i = 0
-    while i < flen {
-        tape.push_byte(builtin.lossy_to[u8](byte_at(family, i))) catch { return Err(TapeError.OutOfMemory) }
-        i = i + 1
-    }
-    return Ok(void)
+    return emit_text_bytes(mut tape, text.as_bytes(), word_x, word_y, word_size, family, tabular_nums)
 }
 
 @io
-fn emit_draw_text_cell(
-    tape: PaintBytesCell,
-    text: String,
+fn emit_text_bytes(
+    mut tape: Bytes,
+    text: []u8,
     word_x: u64,
     word_y: u64,
     word_size: u64,
     family: String,
     tabular_nums: bool,
 ) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).emit_draw_text(text, word_x, word_y, word_size, family, tabular_nums) }
+    // One fixed-size little-endian header and two byte slices. Avoid a
+    // capacity check and length update for every byte of every glyph.
+    let mut flags: u32 = 0
+    if tabular_nums { flags = 1 }
+    let mut mask: u32 = 0
+    if (word_x >> 32) != 0 { mask = mask | 1 }
+    if (word_y >> 32) != 0 { mask = mask | 2 }
+    if (word_size >> 32) != 0 { mask = mask | 4 }
+    let words: [6]u32 = [
+        OP_DRAW_TEXT | (3 << 8) | (mask << 16) | (flags << 24),
+        builtin.truncate[u32](word_x), builtin.truncate[u32](word_y), builtin.truncate[u32](word_size),
+        builtin.lossy_to[u32](text.len()), builtin.lossy_to[u32](byte_len(family)),
+    ]
+    let mut header: [24]u8 = [0; 24]
+    for i in 0..6 {
+        let word = words[i]
+        header[4 * i] = builtin.truncate[u8](word)
+        header[4 * i + 1] = builtin.truncate[u8](word >> 8)
+        header[4 * i + 2] = builtin.truncate[u8](word >> 16)
+        header[4 * i + 3] = builtin.truncate[u8](word >> 24)
+    }
+    tape.append(header[0..24]) catch { return Err(TapeError.OutOfMemory) }
+    tape.append(text) catch { return Err(TapeError.OutOfMemory) }
+    tape.append_str(family) catch { return Err(TapeError.OutOfMemory) }
+    return Ok(void)
+}
+
+@io
+fn emit_draw_text_cell(
+    tape: PaintBytesCell,
+    text: []u8,
+    word_x: u64,
+    word_y: u64,
+    word_size: u64,
+    family: String,
+    tabular_nums: bool,
+) -> Result[void, TapeError] {
+    let mut lease = tape.storage.borrow()
+    return emit_text_bytes(mut lease.items, text, word_x, word_y, word_size, family, tabular_nums)
 }
 
 @io
@@ -460,7 +436,7 @@ pub fn emit_rrect_contour_to_tape(
     let nr = rrect.normalized()
     let empty: [0]u64 = []
     if nr.radii.is_zero() {
-        if emit_begin { try tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]) }
+        if emit_begin { tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_PRIMITIVE, empty[0..0])? }
         let a4: [4]u64 = [
             encode_literal_word(nr.rect.x), encode_literal_word(nr.rect.y),
             encode_literal_word(nr.rect.w), encode_literal_word(nr.rect.h),
@@ -468,7 +444,7 @@ pub fn emit_rrect_contour_to_tape(
         return tape_emit_op(mut tape, OP_RECT, a4[0..4])
     }
     if nr.radii.is_uniform() {
-        if emit_begin { try tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]) }
+        if emit_begin { tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_PRIMITIVE, empty[0..0])? }
         let a5: [5]u64 = [
             encode_literal_word(nr.rect.x), encode_literal_word(nr.rect.y),
             encode_literal_word(nr.rect.w), encode_literal_word(nr.rect.h),
@@ -476,7 +452,7 @@ pub fn emit_rrect_contour_to_tape(
         ]
         return tape_emit_op(mut tape, OP_ROUNDED_RECT, a5[0..5])
     }
-    if emit_begin { try tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_RRECT4, empty[0..0]) }
+    if emit_begin { tape_emit_op_flags(mut tape, OP_BEGIN_PATH, extra_begin_flags | TAPE_FLAG_FAST_RRECT4, empty[0..0])? }
     let x = nr.rect.x
     let y = nr.rect.y
     let x1 = x + nr.rect.w
@@ -488,46 +464,46 @@ pub fn emit_rrect_contour_to_tape(
     let k = KAPPA_CIRCLE
     let eps: f32 = 1e-5
     let m0: [2]u64 = [encode_literal_word(x + tl), encode_literal_word(y)]
-    try tape_emit_op(mut tape, OP_MOVE_TO, m0[0..2])
+    tape_emit_op(mut tape, OP_MOVE_TO, m0[0..2])?
     let l_top: [2]u64 = [encode_literal_word(x1 - tr), encode_literal_word(y)]
-    try tape_emit_op(mut tape, OP_LINE_TO, l_top[0..2])
+    tape_emit_op(mut tape, OP_LINE_TO, l_top[0..2])?
     if tr > eps {
         let c_tr: [6]u64 = [
             encode_literal_word(x1 - tr + k * tr), encode_literal_word(y),
             encode_literal_word(x1), encode_literal_word(y + tr - k * tr),
             encode_literal_word(x1), encode_literal_word(y + tr),
         ]
-        try tape_emit_op(mut tape, OP_CUBIC_TO, c_tr[0..6])
+        tape_emit_op(mut tape, OP_CUBIC_TO, c_tr[0..6])?
     }
     let l_right: [2]u64 = [encode_literal_word(x1), encode_literal_word(y1 - br)]
-    try tape_emit_op(mut tape, OP_LINE_TO, l_right[0..2])
+    tape_emit_op(mut tape, OP_LINE_TO, l_right[0..2])?
     if br > eps {
         let c_br: [6]u64 = [
             encode_literal_word(x1), encode_literal_word(y1 - br + k * br),
             encode_literal_word(x1 - br + k * br), encode_literal_word(y1),
             encode_literal_word(x1 - br), encode_literal_word(y1),
         ]
-        try tape_emit_op(mut tape, OP_CUBIC_TO, c_br[0..6])
+        tape_emit_op(mut tape, OP_CUBIC_TO, c_br[0..6])?
     }
     let l_bot: [2]u64 = [encode_literal_word(x + bl), encode_literal_word(y1)]
-    try tape_emit_op(mut tape, OP_LINE_TO, l_bot[0..2])
+    tape_emit_op(mut tape, OP_LINE_TO, l_bot[0..2])?
     if bl > eps {
         let c_bl: [6]u64 = [
             encode_literal_word(x + bl - k * bl), encode_literal_word(y1),
             encode_literal_word(x), encode_literal_word(y1 - bl + k * bl),
             encode_literal_word(x), encode_literal_word(y1 - bl),
         ]
-        try tape_emit_op(mut tape, OP_CUBIC_TO, c_bl[0..6])
+        tape_emit_op(mut tape, OP_CUBIC_TO, c_bl[0..6])?
     }
     let l_left: [2]u64 = [encode_literal_word(x), encode_literal_word(y + tl)]
-    try tape_emit_op(mut tape, OP_LINE_TO, l_left[0..2])
+    tape_emit_op(mut tape, OP_LINE_TO, l_left[0..2])?
     if tl > eps {
         let c_tl: [6]u64 = [
             encode_literal_word(x), encode_literal_word(y + tl - k * tl),
             encode_literal_word(x + tl - k * tl), encode_literal_word(y),
             encode_literal_word(x + tl), encode_literal_word(y),
         ]
-        try tape_emit_op(mut tape, OP_CUBIC_TO, c_tl[0..6])
+        tape_emit_op(mut tape, OP_CUBIC_TO, c_tl[0..6])?
     }
     return tape_emit_op(mut tape, OP_CLOSE_PATH, empty[0..0])
 }
@@ -539,7 +515,8 @@ fn emit_rrect_contour_cell(
     emit_begin: bool,
     extra_begin_flags: u32,
 ) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).emit_rrect_contour(rrect, emit_begin, extra_begin_flags) }
+    let mut lease = tape.storage.borrow()
+    return emit_rrect_contour_to_tape(mut lease.items, rrect, emit_begin, extra_begin_flags)
 }
 
 @io
@@ -552,7 +529,7 @@ fn emit_gradient_stops_to_tape(mut tape: Bytes, stops: GradientStopList) -> Resu
             encode_literal_word(pt_clamp(s.offset, 0.0, 1.0)),
             encode_literal_word(r), encode_literal_word(g), encode_literal_word(b), encode_literal_word(a),
         ]
-        try tape_emit_op(mut tape, OP_COLOR_STOP, s5[0..5])
+        tape_emit_op(mut tape, OP_COLOR_STOP, s5[0..5])?
         i = i + 1
     }
     return Ok(void)
@@ -572,9 +549,9 @@ fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[
         },
         Brush.Token(token) => {
             return if is_stroke {
-                tape_emit_stroke_color_slot(tape, token.slot())
+                tape_emit_stroke_color_slot(mut tape, token.slot())
             } else {
-                tape_emit_fill_color_slot(tape, token.slot())
+                tape_emit_fill_color_slot(mut tape, token.slot())
             }
         },
         Brush.LinearGradient(x0, y0, x1, y1, stops) => {
@@ -582,7 +559,7 @@ fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[
                 encode_literal_word(target_flag),
                 encode_literal_word(x0), encode_literal_word(y0), encode_literal_word(x1), encode_literal_word(y1),
             ]
-            try tape_emit_op(mut tape, OP_LINEAR_GRADIENT, g5[0..5])
+            tape_emit_op(mut tape, OP_LINEAR_GRADIENT, g5[0..5])?
             return emit_gradient_stops_to_tape(mut tape, stops)
         },
         Brush.RadialGradient(cx, cy, radius, stops) => {
@@ -592,7 +569,7 @@ fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[
                 encode_literal_word(cx), encode_literal_word(cy), encode_literal_word(zero_f),
                 encode_literal_word(cx), encode_literal_word(cy), encode_literal_word(rad),
             ]
-            try tape_emit_op(mut tape, OP_RADIAL_GRADIENT, g7[0..7])
+            tape_emit_op(mut tape, OP_RADIAL_GRADIENT, g7[0..7])?
             return emit_gradient_stops_to_tape(mut tape, stops)
         },
     }
@@ -603,7 +580,7 @@ fn emit_paint_finish_to_tape(mut tape: Bytes, paint: Paint, rule: PathFillRule) 
     let empty: [0]u64 = []
     match paint.style {
         PaintStyle.Fill => {
-            try emit_brush_to_tape(mut tape, paint.brush, false)
+            emit_brush_to_tape(mut tape, paint.brush, false)?
             let rf = fill_rule_flag(rule)
             let a1: [1]u64 = [encode_literal_word(builtin.lossy_to[f32](rf))]
             return tape_emit_op_flags(mut tape, OP_FILL, rf, a1[0..1])
@@ -611,9 +588,9 @@ fn emit_paint_finish_to_tape(mut tape: Bytes, paint: Paint, rule: PathFillRule) 
         PaintStyle.Stroke => {
             let w = pt_max(0.0, paint.stroke_width)
             if w <= 0.0 { return Ok(void) }
-            try emit_brush_to_tape(mut tape, paint.brush, true)
+            emit_brush_to_tape(mut tape, paint.brush, true)?
             let w1: [1]u64 = [encode_literal_word(w)]
-            try tape_emit_op(mut tape, OP_STROKE_WIDTH, w1[0..1])
+            tape_emit_op(mut tape, OP_STROKE_WIDTH, w1[0..1])?
             return tape_emit_op(mut tape, OP_STROKE, empty[0..0])
         },
     }
@@ -621,7 +598,8 @@ fn emit_paint_finish_to_tape(mut tape: Bytes, paint: Paint, rule: PathFillRule) 
 
 @io
 fn emit_paint_finish_cell(tape: PaintBytesCell, paint: Paint, rule: PathFillRule) -> Result[void, TapeError] {
-    return unsafe { (*tape.ptr).emit_paint_finish(paint, rule) }
+    let mut lease = tape.storage.borrow()
+    return emit_paint_finish_to_tape(mut lease.items, paint, rule)
 }
 
 struct PathBoundsAcc {
@@ -806,7 +784,7 @@ impl Path {
         let (bounds, verbs) = compute_subpath_tape_bounds(tape.as_slice()) catch err {
             return Err(err)
         }
-        let arena = ArenaMgr.new(1024)
+        let arena = ArenaMgr.new(ByteSize.b(1024))
         let cell = PaintBytesCell.from_bytes_in(arena, move tape)
         return Ok(Path {
             arena: arena,
@@ -853,36 +831,35 @@ impl Path {
     }
 }
 
-// Zero-SlotMap PathBuilder: reuses Vec[f32] (16 slots) + Vec[u64] (6 slots) + Bytes
 pub struct PathBuilder {
     arena: ArenaMgr,
-    done: PaintFlagCell,
+    done: UnsafeCell[u64],
     tape: PaintBytesCell,
-    fs: PaintVecCell[f32],
-    us: PaintVecCell[u64],
+    fs: PaintBuffer[f32],
+    us: PaintBuffer[u64],
 }
 
 impl PathBuilder {
     @io
     pub fn create() -> Result[PathBuilder, PaintError] {
         let tape = Bytes.try_with_capacity(128) catch { return Err(PaintError.OutOfMemory) }
-        let mut fs = Vec[f32].with_capacity(16)
+        let mut fs = PinnedBuffer[f32].with_capacity(16)
         let mut i: i64 = 0
         while i < 16 { fs.push(0.0); i = i + 1 }
-        let mut us = Vec[u64].with_capacity(6)
+        let mut us = PinnedBuffer[u64].with_capacity(6)
         us.push(0) // 0: has_cur
         us.push(1) // 1: bounds_empty
         us.push(0) // 2: verbs
         us.push(3) // 3: fast_kind (3=fresh, 0=Arbitrary, 1=Rect, 2=RRect)
         us.push(0) // 4: failed
         us.push(0) // 5: built
-        let arena = ArenaMgr.new(2048)
+        let arena = ArenaMgr.new(ByteSize.b(2048))
         return Ok(PathBuilder {
             arena: arena,
-            done: PaintFlagCell.alloc_in(arena, 0),
+            done: with (mem: arena) { UnsafeCell[u64].new(0) },
             tape: PaintBytesCell.from_bytes_in(arena, move tape),
-            fs: PaintVecCell[f32].from_vec_in(arena, move fs),
-            us: PaintVecCell[u64].from_vec_in(arena, move us),
+            fs: PaintBuffer[f32].new(arena, move fs),
+            us: PaintBuffer[u64].new(arena, move us),
         })
     }
 
@@ -1147,8 +1124,7 @@ impl PathBuilder {
         fs.destroy()
         us.destroy()
         let taken_tape = tape.take_bytes()
-        tape.destroy()
-        let path_arena = ArenaMgr.new(1024)
+        let path_arena = ArenaMgr.new(ByteSize.b(1024))
         let path_tape = PaintBytesCell.from_bytes_in(path_arena, move taken_tape)
         return Ok(Path {
             arena: path_arena,
@@ -1189,14 +1165,13 @@ impl PaintSlot {
     pub fn is_valid(self) -> bool { return self.slot_id > 0 }
 }
 
-// Zero-SlotMap PaintRecording: reuses Bytes + Vec[f32] + Vec[u64]
 pub struct PaintRecording {
     arena: ArenaMgr,
-    done: PaintFlagCell,
+    done: UnsafeCell[u64],
     tape: PaintBytesCell,
-    slots: PaintVecCell[f32],
-    fm: PaintVecCell[f32],
-    um: PaintVecCell[u64],
+    slots: PaintBuffer[f32],
+    fm: PaintBuffer[f32],
+    um: PaintBuffer[u64],
 }
 
 impl PaintRecording {
@@ -1249,7 +1224,7 @@ impl PaintRecording {
     ) -> Result[void, TapeError] {
         if self.done.get() != 0 || self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
         let empty: [0]u64 = []
-        try tape_emit_op(mut dst, OP_SAVE, empty[0..0])
+        tape_emit_op(mut dst, OP_SAVE, empty[0..0])?
         if let Some(cr) = clip_rect {
             let a4: [4]u64 = [
                 encode_literal_word(cr.x), encode_literal_word(cr.y),
@@ -1257,18 +1232,19 @@ impl PaintRecording {
             ]
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
-            try tape_emit_op_flags(mut dst, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0])
-            try tape_emit_op(mut dst, OP_RECT, a4[0..4])
-            try tape_emit_op_flags(mut dst, OP_CLIP, zero_u32, c1[0..1])
+            tape_emit_op_flags(mut dst, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0])?
+            tape_emit_op(mut dst, OP_RECT, a4[0..4])?
+            tape_emit_op_flags(mut dst, OP_CLIP, zero_u32, c1[0..1])?
         }
         if offset_x != 0.0 || offset_y != 0.0 {
             let t2: [2]u64 = [encode_literal_word(offset_x), encode_literal_word(offset_y)]
-            try tape_emit_op(mut dst, OP_TRANSLATE, t2[0..2])
+            tape_emit_op(mut dst, OP_TRANSLATE, t2[0..2])?
         }
-        let n = self.tape.len()
+        let tape = self.tape.storage.borrow()
+        let n = tape.items.len()
         let mut pos: i64 = 0
         while pos + 4 <= n {
-            let hdr = try tape_read_u32_cell(self.tape, pos)
+            let hdr = tape_read_u32_slice(tape.items.as_slice(), pos)?
             let opcode = hdr & 255
             let argc = (hdr >> 8) & 255
             let anim_mask = (hdr >> 16) & 255
@@ -1278,7 +1254,7 @@ impl PaintRecording {
             let mut ai: u32 = 0
             let one_u32: u32 = 1
             while ai < argc && ai < 7 {
-                raw_words[builtin.to[i64](ai)] = try tape_read_u32_cell(self.tape, pos)
+                raw_words[builtin.to[i64](ai)] = tape_read_u32_slice(tape.items.as_slice(), pos)?
                 pos = pos + 4
                 ai = ai + 1
             }
@@ -1291,7 +1267,7 @@ impl PaintRecording {
                     encode_literal_word(b), encode_literal_word(a),
                 ]
                 let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
-                try tape_emit_op_flags(mut dst, opcode, cleared_flags, c4[0..4])
+                tape_emit_op_flags(mut dst, opcode, cleared_flags, c4[0..4])?
             } else if tape_has_color_token_flag(flags) && opcode == OP_COLOR_STOP {
                 if argc != 2 { return Err(TapeError.InvalidTape) }
                 let off_is_anim = (anim_mask & one_u32) != 0
@@ -1310,7 +1286,7 @@ impl PaintRecording {
                     encode_literal_word(b), encode_literal_word(a),
                 ]
                 let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
-                try tape_emit_op_flags(mut dst, opcode, cleared_flags, s5[0..5])
+                tape_emit_op_flags(mut dst, opcode, cleared_flags, s5[0..5])?
             } else if tape_has_color_token_flag(flags) && opcode == OP_SHADOW {
                 if argc != 4 { return Err(TapeError.InvalidTape) }
                 let Some(rgba8) = resolve_slot(raw_words[0], palette) else { return Err(TapeError.InvalidSlot) }
@@ -1335,7 +1311,7 @@ impl PaintRecording {
                     encode_literal_word(svals[0]), encode_literal_word(svals[1]), encode_literal_word(svals[2]),
                 ]
                 let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
-                try tape_emit_op_flags(mut dst, opcode, cleared_flags, sh7[0..7])
+                tape_emit_op_flags(mut dst, opcode, cleared_flags, sh7[0..7])?
             } else {
                 let mut resolved_args: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
                 ai = 0
@@ -1352,41 +1328,41 @@ impl PaintRecording {
                     resolved_args[builtin.to[i64](ai)] = encode_literal_word(fval)
                     ai = ai + 1
                 }
-                try tape_emit_op_flags(mut dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])
+                tape_emit_op_flags(mut dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
             }
             if opcode == OP_DRAW_TEXT {
-                let tlen = try tape_read_u32_cell(self.tape, pos)
-                let flen = try tape_read_u32_cell(self.tape, pos + 4)
+                let tlen = tape_read_u32_slice(tape.items.as_slice(), pos)?
+                let flen = tape_read_u32_slice(tape.items.as_slice(), pos + 4)?
                 pos = pos + 8
-                try tape_push_u32(mut dst, tlen)
-                try tape_push_u32(mut dst, flen)
+                tape_push_u32(mut dst, tlen)?
+                tape_push_u32(mut dst, flen)?
                 let payload_n = builtin.to[i64](tlen) + builtin.to[i64](flen)
                 if pos + payload_n > n { return Err(TapeError.InvalidTape) }
                 let mut bi: i64 = 0
                 while bi < payload_n {
-                    let b = self.tape.at(pos + bi) ?? 0
+                    let b = tape.items.at(pos + bi) ?? 0
                     dst.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
                     bi = bi + 1
                 }
                 pos = pos + payload_n
             } else if opcode == OP_DRAW_BITMAP {
-                let bw = try tape_read_u32_cell(self.tape, pos)
-                let bh = try tape_read_u32_cell(self.tape, pos + 4)
+                let bw = tape_read_u32_slice(tape.items.as_slice(), pos)?
+                let bh = tape_read_u32_slice(tape.items.as_slice(), pos + 4)?
                 pos = pos + 8
-                try tape_push_u32(mut dst, bw)
-                try tape_push_u32(mut dst, bh)
+                tape_push_u32(mut dst, bw)?
+                tape_push_u32(mut dst, bh)?
                 let payload_n = builtin.to[i64](bw) * builtin.to[i64](bh) * 4
                 if pos + payload_n > n { return Err(TapeError.InvalidTape) }
                 let mut bi: i64 = 0
                 while bi < payload_n {
-                    let b = self.tape.at(pos + bi) ?? 0
+                    let b = tape.items.at(pos + bi) ?? 0
                     dst.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
                     bi = bi + 1
                 }
                 pos = pos + payload_n
             }
         }
-        try tape_emit_op(mut dst, OP_RESTORE, empty[0..0])
+        tape_emit_op(mut dst, OP_RESTORE, empty[0..0])?
         return Ok(void)
     }
 
@@ -1408,9 +1384,10 @@ impl PaintRecording {
     @io
     pub fn clone_tape_bytes(self) -> Result[Bytes, TapeError] {
         if self.done.get() != 0 || self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
-        let n = self.tape.len()
+        let tape = self.tape.storage.borrow()
+        let n = tape.items.len()
         let mut out = Bytes.try_with_capacity(if n > 0 { n } else { 16 }) catch { return Err(TapeError.OutOfMemory) }
-        try unsafe { (*self.tape.ptr).append_into(mut out) }
+        out.append(tape.items.as_slice()) catch { return Err(TapeError.OutOfMemory) }
         return Ok(out)
     }
 
@@ -1428,7 +1405,6 @@ impl PaintRecording {
         let _ = self.um.set(4, 1)
         self.done.set(1)
         let taken = self.tape.take_bytes()
-        self.tape.destroy()
         self.slots.destroy()
         self.fm.destroy()
         self.um.destroy()
@@ -1458,15 +1434,14 @@ fn intersect_surface_rect(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
     return SurfaceRect { x: x0, y: y0, w: pt_max(0.0, x1 - x0), h: pt_max(0.0, y1 - y0) }
 }
 
-// Zero-SlotMap Painter: reuses Bytes + Vec[f32] + Vec[u64] (zero extra SlotMap/Vec monomorphizations)
 pub struct Painter {
     arena: ArenaMgr,
-    done: PaintFlagCell,
+    done: UnsafeCell[u64],
     tape: PaintBytesCell,
-    slots: PaintVecCell[f32],
-    stack: PaintVecCell[f32],
-    fs: PaintVecCell[f32],
-    us: PaintVecCell[u64],
+    slots: PaintBuffer[f32],
+    stack: PaintBuffer[f32],
+    fs: PaintBuffer[f32],
+    us: PaintBuffer[u64],
 }
 
 impl Painter {
@@ -1476,15 +1451,15 @@ impl Painter {
             return Err(PaintError.InvalidSize)
         }
         let tape = Bytes.try_with_capacity(256) catch { return Err(PaintError.OutOfMemory) }
-        let slots = Vec[f32].new()
-        let stack = Vec[f32].new()
-        let mut fs = Vec[f32].with_capacity(16)
+        let slots = PinnedBuffer[f32].new()
+        let stack = PinnedBuffer[f32].new()
+        let mut fs = PinnedBuffer[f32].with_capacity(16)
         let vw2 = viewport_w; let vh2 = viewport_h
         fs.push(viewport_w); fs.push(viewport_h) // 0,1: vp_w, vp_h
         fs.push(1.0); fs.push(0.0); fs.push(0.0); fs.push(1.0); fs.push(0.0); fs.push(0.0) // 2..8: ctm
         fs.push(0.0); fs.push(0.0); fs.push(vw2); fs.push(vh2) // 8..12: clip
         fs.push(0.0); fs.push(0.0); fs.push(0.0); fs.push(0.0) // 12..16: dmg min/max
-        let mut us = Vec[u64].with_capacity(7)
+        let mut us = PinnedBuffer[u64].with_capacity(7)
         us.push(1) // 0: dmg_empty
         us.push(0) // 1: save_depth
         us.push(0) // 2: layer_depth
@@ -1492,15 +1467,15 @@ impl Painter {
         us.push(0) // 4: slow_ops
         us.push(0) // 5: glyphs
         us.push(0) // 6: flags (1=failed, 2=finished)
-        let arena = ArenaMgr.new(4096)
+        let arena = ArenaMgr.new(ByteSize.b(4096))
         return Ok(Painter {
             arena: arena,
-            done: PaintFlagCell.alloc_in(arena, 0),
+            done: with (mem: arena) { UnsafeCell[u64].new(0) },
             tape: PaintBytesCell.from_bytes_in(arena, move tape),
-            slots: PaintVecCell[f32].from_vec_in(arena, move slots),
-            stack: PaintVecCell[f32].from_vec_in(arena, move stack),
-            fs: PaintVecCell[f32].from_vec_in(arena, move fs),
-            us: PaintVecCell[u64].from_vec_in(arena, move us),
+            slots: PaintBuffer[f32].new(arena, move slots),
+            stack: PaintBuffer[f32].new(arena, move stack),
+            fs: PaintBuffer[f32].new(arena, move fs),
+            us: PaintBuffer[u64].new(arena, move us),
         })
     }
 
@@ -1641,12 +1616,14 @@ impl Painter {
             self.mark_failed()
             return Err(PaintError.OutOfMemory)
         }
-        let mut i: i64 = 11
-        while i >= 2 {
-            let v = self.stack.pop() ?? 0.0
-            let _ = self.fs.set(i, v)
-            i = i - 1
+        let mut stack = self.stack.storage.borrow()
+        let base = stack.items.len() - 10
+        let mut i: i64 = 0
+        while i < 10 {
+            let _ = self.fs.set(i + 2, stack.items.as_slice()[base + i])
+            i += 1
         }
+        stack.items.resize(base, 0.0) catch { return Err(PaintError.UnbalancedStack) }
         let _ = self.us.set(1, depth - 1)
         return Ok(void)
     }
@@ -1919,8 +1896,8 @@ impl Painter {
         let spread_rr = RRect { rect: spread_rect, radii: spread_radii }.normalized()
         let empty: [0]u64 = []
         let sh7: [7]u64 = [
-            encode_literal_word(blur), encode_literal_word(shadow.offset_x), encode_literal_word(shadow.offset_y),
             encode_literal_word(sr), encode_literal_word(sg), encode_literal_word(sb), encode_literal_word(sa),
+            encode_literal_word(shadow.offset_x), encode_literal_word(shadow.offset_y), encode_literal_word(blur),
         ]
         let sh_clear: [7]u64 = [
             encode_literal_word(0.0), encode_literal_word(0.0), encode_literal_word(0.0),
@@ -1986,7 +1963,7 @@ impl Painter {
     }
 
     @io
-    pub fn draw_shaped_run(self, run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
+    pub fn draw_shaped_run(self, move run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
         self.draw_shaped_run_parts(
             "", false, run.clusters.as_slice(), run.baseline_px, run.line_height_px,
             run.advance_px, run.direction, run.resolved_family, x, y, fg_rgba8,
@@ -2002,40 +1979,20 @@ impl Painter {
     }
 
     @io
-    pub fn draw_shaped_runs(self, runs: Vec[ShapedRun], x: f32, y: f32, fg_rgba8: u32) -> void {
+    pub fn draw_shaped_runs(self, move runs: Vec[ShapedRun], x: f32, y: f32, fg_rgba8: u32) -> void {
+        let mut pending = move runs
+        pending.reverse()
         let mut pen_x = x
-        let mut i: i64 = 0
-        while i < runs.len() {
-            if let Some(rs) = runs.get(i) {
-                let rp = unsafe { ptr.from_addr[*const ShapedRun](builtin.addr(rs.as_ptr())) }
-                let adv = unsafe { (*rp).advance_px }
-                self.draw_shaped_run_ptr(rp, pen_x, y, fg_rgba8)
-                pen_x = pen_x + adv
-            }
-            i = i + 1
+        while let Some(move run) = pending.pop() {
+            let advance = run.advance_px
+            self.draw_shaped_run(move run, pen_x, y, fg_rgba8)
+            pen_x += advance
         }
     }
 
+    /// Borrows the glyph clusters for one draw. The caller retains the run.
     @io
-    fn draw_shaped_run_ptr(self, rp: *const ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
-        let count = unsafe { (*rp).clusters.len() }
-        if count <= 0 || self.is_finished() { return }
-        let mut tmp = Vec[ShapedGlyphCluster].with_capacity(count)
-        let mut i: i64 = 0
-        while i < count {
-            tmp.push(unsafe { (*rp).clusters.index_get(i) })
-            i = i + 1
-        }
-        self.draw_shaped_run_parts(
-            "", false, tmp.as_slice(),
-            unsafe { (*rp).baseline_px }, unsafe { (*rp).line_height_px },
-            unsafe { (*rp).advance_px }, unsafe { (*rp).direction },
-            unsafe { (*rp).resolved_family }, x, y, fg_rgba8,
-        )
-    }
-
-    @io
-    fn draw_shaped_run_parts(
+    pub fn draw_shaped_run_parts(
         self,
         source_text: String,
         use_source: bool,
@@ -2072,16 +2029,27 @@ impl Painter {
             let draw_x = if is_rtl { pen_x - adv } else { pen_x }
             let b0 = builtin.to[i64](cl.byte_start)
             let b1 = builtin.to[i64](cl.byte_end)
-            let glyph_str = if use_source && b0 >= 0 && b1 > b0 && b1 <= src_len {
-                source_text[b0..b1] + ""
-            } else {
-                encode_scalar_utf8(cl.first_scalar)
-            }
-            if byte_len(glyph_str) > 0 {
-                if emit_draw_text_cell(self.tape, glyph_str, encode_literal_word(draw_x), wy, wsz, run_resolved_family, true).is_err() {
+            let wx = encode_literal_word(draw_x)
+            let from_source = use_source && b0 >= 0 && b1 > b0 && b1 <= src_len
+            if !from_source && cl.first_scalar > 0 && cl.first_scalar < 128 {
+                // Single-byte scalar. Keep the one-byte payload on the stack.
+                let glyph: [1]u8 = [builtin.truncate[u8](cl.first_scalar)]
+                if emit_draw_text_cell(self.tape, glyph[0..1], wx, wy, wsz, run_resolved_family, true).is_err() {
                     self.mark_failed(); return
                 }
-                drawn = drawn + 1
+                drawn += 1
+            } else {
+                let glyph_str = if from_source {
+                    source_text[b0..b1] + ""
+                } else {
+                    encode_scalar_utf8(cl.first_scalar)
+                }
+                if byte_len(glyph_str) > 0 {
+                    if emit_draw_text_cell(self.tape, glyph_str.as_bytes(), wx, wy, wsz, run_resolved_family, true).is_err() {
+                        self.mark_failed(); return
+                    }
+                    drawn += 1
+                }
             }
             pen_x = if is_rtl { pen_x - adv } else { pen_x + adv }
             i = i + 1
@@ -2162,18 +2130,18 @@ impl Painter {
             return Err(PaintError.OutOfMemory)
         }
         self.done.set(1)
-        let mut fm = Vec[f32].with_capacity(6)
+        let mut fm = PinnedBuffer[f32].with_capacity(6)
         let dx = dmg.x; let dy = dmg.y; let dw = dmg.w; let dh = dmg.h
         fm.push(vp_w); fm.push(vp_h); fm.push(dx); fm.push(dy); fm.push(dw); fm.push(dh)
-        let mut um = Vec[u64].with_capacity(5)
+        let mut um = PinnedBuffer[u64].with_capacity(5)
         um.push(fast_ops); um.push(slow_ops); um.push(glyphs); um.push(0); um.push(0)
         return Ok(PaintRecording {
             arena: self.arena,
-            done: PaintFlagCell.alloc_in(self.arena, 0),
+            done: with (mem: self.arena) { UnsafeCell[u64].new(0) },
             tape: tape,
             slots: slots,
-            fm: PaintVecCell[f32].from_vec_in(self.arena, move fm),
-            um: PaintVecCell[u64].from_vec_in(self.arena, move um),
+            fm: PaintBuffer[f32].new(self.arena, move fm),
+            um: PaintBuffer[u64].new(self.arena, move um),
         })
     }
 

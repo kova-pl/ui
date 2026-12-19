@@ -1,0 +1,1155 @@
+//! Single-owner generational `ModelManager[T]` with on-demand (lazy) field
+//! subscription allocation, automatic zero-subscriber GC, nested field
+//! invalidation rules, small-value dedup, batching, and synchronous `@unique`
+//! field read/replace (`U9-U11`).
+//!
+//! Pure safe Kova: zero raw pointers, zero `unsafe` blocks, zero single-element
+//! container workarounds.
+//!
+//! Core invariants:
+//! - Model values `T` live once inside `SlotMap[Option[T]]` separated from per-model
+//!   subscription metadata (`SlotMap[ModelMeta[T]]`), keeping handles (`ModelId`,
+//!   `FieldPathId`) free of raw pointers and generation-checked.
+//! - Creating a model or mutating unobserved fields allocates zero `ReactiveGraph`
+//!   nodes and schedules zero reactive work.
+//! - Field signals are allocated lazily on first observation with `auto_gc = true`
+//!   and reclaimed deterministically when the last subscriber leaves.
+//! - Leaf mutations notify the leaf and subscribed ancestors only; parent or root
+//!   replacements notify the replaced path, subscribed ancestors, and subscribed
+//!   descendants without touching sibling subtrees, with zero temporary heap
+//!   allocations on the hot notification path.
+
+package x.ui.model_manager
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import x.ui.{
+    FieldPathId,
+    ModelId,
+    OwnerHandle,
+    SignalHandle,
+    WriteCtx,
+}
+import x.ui.binding.{Bindable, SignalValue}
+import x.ui.effects.{io}
+
+/// Errors returned by `ModelManager[T]` operations.
+pub enum ModelError {
+    InvalidOrStaleModel,
+    ModelRetiring,
+    ForeignGraph,
+    ComputePhaseForbidden,
+    ReentrancyForbidden,
+    OwnerDead,
+    SignalTypeMismatch,
+    SubscriptionRegistrationFailed,
+}
+
+/// Kind of lazily allocated `ReactiveGraph` signal backing a subscribed field path.
+pub enum FieldSignalKind {
+    /// Monotonic `i64` revision signal used for composite structs, `@unique` fields, or root.
+    Version,
+    /// Native typed `i64` signal with small-value dedup.
+    Int,
+    /// Native typed `f64` signal with small-value dedup.
+    Float,
+    /// Native typed `bool` signal with small-value dedup.
+    Bool,
+    /// Native typed `String` signal with small-value dedup.
+    Str,
+}
+
+/// Diagnostic counters for lazy allocation, GC, dedup, and unobserved writes.
+pub struct ModelStats {
+    pub live_models: i64 = 0,
+    pub pending_reclaims: i64 = 0,
+    pub total_lazy_allocations: u64 = 0,
+    pub total_lazy_gcs: u64 = 0,
+    pub total_notifications: u64 = 0,
+    pub total_dedup_skips: u64 = 0,
+    pub total_unobserved_writes: u64 = 0,
+}
+
+/// Single-slot ownership handoff cell for transferring `@unique` / non-`Copy`
+/// field values into `replace_owned` without copying, cloning, or `unsafe`.
+@unique
+pub struct FieldHandoff[F] {
+    storage: SlotMap[F],
+    key: Option[SlotKey],
+}
+
+impl[F] FieldHandoff[F] {
+    @io
+    pub fn with_value(move value: F) -> FieldHandoff[F] {
+        let mut storage = SlotMap[F].new()
+        let key = storage.insert(move value)
+        return FieldHandoff[F] { storage: move storage, key: Some(key) }
+    }
+
+    @no_suspend
+    pub fn take(mut self) -> Option[F] {
+        let Some(k) = self.key else { return None }
+        self.key = None
+        return self.storage.remove(k)
+    }
+
+    @no_suspend
+    pub fn put(mut self, move value: F) -> void {
+        if let Some(prev) = self.key {
+            let dropped = self.storage.remove(prev)
+            let _ = move dropped
+        }
+        let next = self.storage.insert(move value)
+        self.key = Some(next)
+    }
+
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.key.is_none()
+    }
+}
+
+impl[F] Drop for FieldHandoff[F] {
+    fn drop(move self) -> void {
+        let FieldHandoff { storage: move storage, key: _ } = move self
+        let _ = move storage
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn signal_value_kind(v: SignalValue) -> FieldSignalKind {
+    return match v {
+        .Int(_) => FieldSignalKind.Int,
+        .Real(_) => FieldSignalKind.Float,
+        .Flag(_) => FieldSignalKind.Bool,
+        .Text(_) => FieldSignalKind.Str,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn signal_value_eq(a: SignalValue, b: SignalValue) -> bool {
+    return match a {
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Real(x) => match b { .Real(y) => x == y, _ => false },
+        .Flag(x) => match b { .Flag(y) => x == y, _ => false },
+        .Text(x) => match b { .Text(y) => x == y, _ => false },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn field_kind_eq(a: FieldSignalKind, b: FieldSignalKind) -> bool {
+    return match a {
+        .Version => match b { .Version => true, _ => false },
+        .Int => match b { .Int => true, _ => false },
+        .Float => match b { .Float => true, _ => false },
+        .Bool => match b { .Bool => true, _ => false },
+        .Str => match b { .Str => true, _ => false },
+    }
+}
+
+struct FieldSubSlot[T] {
+    path: FieldPathId,
+    kind: FieldSignalKind,
+    signal: SignalHandle,
+    version: i64,
+    manual_refs: u32 = 0,
+    sync: Option[@no_suspend fn(T, WriteCtx, SignalHandle) -> bool] = None,
+}
+
+struct ModelMeta[T] {
+    owner: OwnerHandle,
+    retiring: bool = false,
+    active_borrows: u32 = 0,
+    revision: u64 = 1,
+    subs: Vec[FieldSubSlot[T]],
+}
+
+/// UI-thread single-owner store for typed models `T` (including `@unique` / non-`Copy` types)
+/// and their on-demand field subscription indices.
+@unique
+pub struct ModelManager[T] {
+    values: SlotMap[Option[T]],
+    metas: SlotMap[ModelMeta[T]],
+    meta_by_slot: Vec[Option[SlotKey]],
+    epoch_val: u64,
+    graph_inst: u64,
+    root_owner_handle: OwnerHandle,
+    busy_depth: i64,
+    reclaim_queue: Vec[SlotKey],
+    total_lazy_allocations: u64,
+    total_lazy_gcs: u64,
+    total_notifications: u64,
+    total_dedup_skips: u64,
+    total_unobserved_writes: u64,
+}
+
+@no_suspend
+fn to_slot_key(id: ModelId) -> SlotKey {
+    return SlotKey {
+        index: id.index as i64,
+        generation: id.generation,
+        instance: id.manager_id,
+    }
+}
+
+impl[T] ModelManager[T] {
+    /// Creates a `ModelManager[T]` whose lazy field signals are owned under `parent_owner`.
+    /// Disposing `parent_owner` (or closing the owning `UiScope`) automatically disposes all
+    /// lazy field signals created by this manager.
+    @io
+    pub fn new(
+        write: WriteCtx,
+        parent_owner: OwnerHandle,
+        manager_epoch: u64,
+    ) -> Result[ModelManager[T], ModelError] {
+        assert_msg(manager_epoch > 0, "manager_epoch must be nonzero")
+        let mut graph = write
+        if !graph.graph_is_live() { return Err(ModelError.ForeignGraph) }
+        if graph.is_in_compute_phase() { return Err(ModelError.ComputePhaseForbidden) }
+        if !graph.owner_is_live(parent_owner) { return Err(ModelError.OwnerDead) }
+        let prev = graph.current_owner()
+        let root_owner = graph.push_owner_under(parent_owner) ?? {
+            graph.restore_owner(prev)
+            return Err(ModelError.OwnerDead)
+        }
+        graph.restore_owner(prev)
+        return Ok(ModelManager[T] {
+            values: SlotMap[Option[T]].new(),
+            metas: SlotMap[ModelMeta[T]].new(),
+            meta_by_slot: Vec[Option[SlotKey]].new(),
+            epoch_val: manager_epoch,
+            graph_inst: graph.graph_instance(),
+            root_owner_handle: root_owner,
+            busy_depth: 0,
+            reclaim_queue: Vec[SlotKey].new(),
+            total_lazy_allocations: 0,
+            total_lazy_gcs: 0,
+            total_notifications: 0,
+            total_dedup_skips: 0,
+            total_unobserved_writes: 0,
+        })
+    }
+
+    /// Creates a standalone `ModelManager[T]` with its own top-level `OwnerHandle`.
+    @io
+    pub fn new_standalone(
+        write: WriteCtx,
+        manager_epoch: u64,
+    ) -> Result[ModelManager[T], ModelError] {
+        assert_msg(manager_epoch > 0, "manager_epoch must be nonzero")
+        let mut graph = write
+        if !graph.graph_is_live() { return Err(ModelError.ForeignGraph) }
+        if graph.is_in_compute_phase() { return Err(ModelError.ComputePhaseForbidden) }
+        let prev = graph.current_owner()
+        let root_owner = graph.push_owner()
+        graph.restore_owner(prev)
+        return Ok(ModelManager[T] {
+            values: SlotMap[Option[T]].new(),
+            metas: SlotMap[ModelMeta[T]].new(),
+            meta_by_slot: Vec[Option[SlotKey]].new(),
+            epoch_val: manager_epoch,
+            graph_inst: graph.graph_instance(),
+            root_owner_handle: root_owner,
+            busy_depth: 0,
+            reclaim_queue: Vec[SlotKey].new(),
+            total_lazy_allocations: 0,
+            total_lazy_gcs: 0,
+            total_notifications: 0,
+            total_dedup_skips: 0,
+            total_unobserved_writes: 0,
+        })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn manager_epoch(self) -> u64 { return self.epoch_val }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn graph_instance(self) -> u64 { return self.graph_inst }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn root_owner(self) -> OwnerHandle { return self.root_owner_handle }
+
+    pub fn len(self) -> i64 { return self.values.len() }
+
+    pub fn is_empty(self) -> bool { return self.values.is_empty() }
+
+    @no_suspend
+    pub fn pending_reclaim_len(self) -> i64 { return self.reclaim_queue.len() }
+
+    @no_suspend
+    pub fn is_busy(self) -> bool { return self.busy_depth > 0 }
+
+    @no_suspend
+    pub fn enter_busy(mut self) -> void {
+        self.busy_depth += 1
+    }
+
+    @io
+    pub fn leave_busy(mut self, write: WriteCtx) -> i64 {
+        assert_msg(self.busy_depth > 0, "unbalanced leave_busy")
+        self.busy_depth -= 1
+        if self.busy_depth == 0 {
+            return self.flush_reclaim(write)
+        }
+        return 0
+    }
+
+    pub fn stats(self) -> ModelStats {
+        return ModelStats {
+            live_models: self.values.len(),
+            pending_reclaims: self.reclaim_queue.len(),
+            total_lazy_allocations: self.total_lazy_allocations,
+            total_lazy_gcs: self.total_lazy_gcs,
+            total_notifications: self.total_notifications,
+            total_dedup_skips: self.total_dedup_skips,
+            total_unobserved_writes: self.total_unobserved_writes,
+        }
+    }
+
+    @no_suspend
+    @io
+    fn check_write(self, write: WriteCtx) -> Result[void, ModelError] {
+        if !write.graph_is_live() || write.graph_instance() != self.graph_inst {
+            return Err(ModelError.ForeignGraph)
+        }
+        if write.is_in_compute_phase() {
+            return Err(ModelError.ComputePhaseForbidden)
+        }
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn validate_slot(self, id: ModelId) -> Result[(SlotKey, SlotKey), ModelError] {
+        if !id.is_valid_handle() || id.manager_epoch != self.epoch_val {
+            return Err(ModelError.InvalidOrStaleModel)
+        }
+        let val_key = to_slot_key(id)
+        if !self.values.contains(val_key) {
+            return Err(ModelError.InvalidOrStaleModel)
+        }
+        if val_key.index < 0 || val_key.index >= self.meta_by_slot.len() {
+            return Err(ModelError.InvalidOrStaleModel)
+        }
+        let Some(meta_key) = self.meta_by_slot.index_get(val_key.index) else {
+            return Err(ModelError.InvalidOrStaleModel)
+        }
+        return Ok((val_key, meta_key))
+    }
+
+    @no_suspend
+    fn checkout_value(mut self, val_key: SlotKey) -> Result[T, ModelError] {
+        let none_val: Option[T] = None
+        let taken = match self.values.replace(val_key, move none_val) {
+            Ok(move prev) => move prev,
+            Err(move rejected) => {
+                let _ = move rejected
+                return Err(ModelError.InvalidOrStaleModel)
+            },
+        }
+        return match move taken {
+            Some(move v) => Ok(move v),
+            None => Err(ModelError.ReentrancyForbidden),
+        }
+    }
+
+    @no_suspend
+    fn checkin_value(mut self, val_key: SlotKey, move value: T) -> void {
+        match self.values.replace(val_key, Some(move value)) {
+            Ok(move prev) => { let _ = move prev },
+            Err(move rejected) => { let _ = move rejected },
+        }
+    }
+
+    /// Returns `true` iff `id` points to a live, non-retiring model owned by this manager.
+    @no_suspend
+    pub fn is_alive(self, id: ModelId) -> bool {
+        let (_, meta_key) = self.validate_slot(id) catch { return false }
+        let Some(mview) = self.metas.get(meta_key) else { return false }
+        return !mview[0].retiring
+    }
+
+    /// Returns the per-model `OwnerHandle` for a live model.
+    @no_suspend
+    pub fn model_owner(self, id: ModelId) -> Result[OwnerHandle, ModelError] {
+        let (_, meta_key) = self.validate_slot(id)?
+        let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+        if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+        return Ok(mview[0].owner)
+    }
+
+    /// Returns the monotonic mutation revision of a live model.
+    @no_suspend
+    pub fn revision(self, id: ModelId) -> Result[u64, ModelError] {
+        let (_, meta_key) = self.validate_slot(id)?
+        let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+        if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+        return Ok(mview[0].revision)
+    }
+
+    /// Inserts a model into single-owner storage without allocating any field signals.
+    @io
+    pub fn create(mut self, write: WriteCtx, move initial: T) -> Result[ModelId, ModelError] {
+        self.check_write(write)?
+        let mut graph = write
+        if !graph.owner_is_live(self.root_owner_handle) { return Err(ModelError.OwnerDead) }
+        let prev = graph.current_owner()
+        let model_owner = graph.push_owner_under(self.root_owner_handle) ?? {
+            graph.restore_owner(prev)
+            return Err(ModelError.OwnerDead)
+        }
+        graph.restore_owner(prev)
+        let val_key = self.values.insert(Some(move initial))
+        let meta_key = self.metas.insert(ModelMeta[T] {
+            owner: model_owner,
+            subs: Vec[FieldSubSlot[T]].new(),
+        })
+        while self.meta_by_slot.len() <= val_key.index {
+            let empty_key: Option[SlotKey] = None
+            self.meta_by_slot.push(empty_key)
+        }
+        let _ = self.meta_by_slot.set(val_key.index, Some(meta_key))
+        return Ok(ModelId {
+            manager_id: val_key.instance,
+            manager_epoch: self.epoch_val,
+            index: builtin.lossy_to[u32](val_key.index),
+            generation: val_key.generation,
+        })
+    }
+
+    @no_suspend
+    fn enqueue_reclaim(mut self, key: SlotKey) -> void {
+        let mut i: i64 = 0
+        while i < self.reclaim_queue.len() {
+            let existing = { let __s = self.reclaim_queue.as_slice(); __s[i] }
+            if existing.instance == key.instance &&
+                existing.index == key.index &&
+                existing.generation == key.generation
+            {
+                return
+            }
+            i += 1
+        }
+        self.reclaim_queue.push(key)
+    }
+
+    /// Retires and destroys a model. Disposes all its lazy field signals immediately and
+    /// drops `T` deterministically (or defers slot reclamation until `busy_depth == 0`
+    /// if a synchronous borrow window is currently active).
+    ///
+    /// Returns `Err(ModelError.ForeignGraph)` if `write` does not belong to this manager's
+    /// live graph, or `Err(ModelError.ComputePhaseForbidden)` if called during a reactive
+    /// compute phase (leaving model metadata, value, owner, signals, and reclaim queue intact).
+    @io
+    @no_suspend
+    pub fn destroy(mut self, write: WriteCtx, id: ModelId) -> Result[bool, ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id) catch { return Ok(false) }
+        let mut owner = OwnerHandle { idx: 0, generation: 0 }
+        let mut borrows: u32 = 0
+        {
+            let Some(mut mview) = self.metas.get_mut(meta_key) else { return Ok(false) }
+            if mview[0].retiring { return Ok(false) }
+            mview[0].retiring = true
+            owner = mview[0].owner
+            borrows = mview[0].active_borrows
+        }
+        let mut graph = write
+        let _ = graph.dispose_owner(owner)
+        if self.busy_depth > 0 || borrows > 0 {
+            self.enqueue_reclaim(val_key)
+            return Ok(true)
+        }
+        let _ = self.reclaim_slot_now(val_key)
+        return Ok(true)
+    }
+
+    @no_suspend
+    fn reclaim_slot_now(mut self, val_key: SlotKey) -> bool {
+        if val_key.index >= 0 && val_key.index < self.meta_by_slot.len() {
+            if let Some(meta_key) = self.meta_by_slot.index_get(val_key.index) {
+                let no_key: Option[SlotKey] = None
+                let _ = self.meta_by_slot.set(val_key.index, no_key)
+                let removed_meta = self.metas.remove(meta_key)
+                let _ = move removed_meta
+            }
+        }
+        if let Some(move removed_opt) = self.values.remove(val_key) {
+            let _ = move removed_opt
+            return true
+        }
+        return false
+    }
+
+    /// Reclaims any models retired during a busy window once `busy_depth == 0`.
+    @io
+    pub fn flush_reclaim(mut self, write: WriteCtx) -> i64 {
+        if self.busy_depth > 0 { return 0 }
+        let mut graph = write
+        let can_dispose_owner = graph.graph_is_live() &&
+            graph.graph_instance() == self.graph_inst &&
+            !graph.is_in_compute_phase()
+        let mut drained = Vec[SlotKey].new()
+        let mut i: i64 = 0
+        while i < self.reclaim_queue.len() {
+            let e = { let __s = self.reclaim_queue.as_slice(); __s[i] }
+            drained.push(e)
+            i += 1
+        }
+        while !self.reclaim_queue.is_empty() { let _ = self.reclaim_queue.pop() }
+        let mut reclaimed: i64 = 0
+        i = 0
+        while i < drained.len() {
+            let val_key = { let __s = drained.as_slice(); __s[i] }
+            if can_dispose_owner && val_key.index >= 0 && val_key.index < self.meta_by_slot.len() {
+                if let Some(meta_key) = self.meta_by_slot.index_get(val_key.index) {
+                    let mut opt_owner: Option[OwnerHandle] = None
+                    if let Some(mview) = self.metas.get(meta_key) {
+                        opt_owner = Some(mview[0].owner)
+                    }
+                    if let Some(owner) = opt_owner {
+                        let _ = graph.dispose_owner(owner)
+                    }
+                }
+            }
+            if self.reclaim_slot_now(val_key) {
+                reclaimed += 1
+            }
+            i += 1
+        }
+        return reclaimed
+    }
+
+    /// Synchronously borrows the model value `T` without copying or cloning (works for `@unique` `T`).
+    @io
+    @no_suspend
+    pub fn read[R](mut self, id: ModelId, reader: @no_suspend fn(T) -> R) -> Result[R, ModelError] {
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mut mview) = self.metas.get_mut(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            mview[0].active_borrows += 1
+        }
+        let owned = match self.checkout_value(val_key) {
+            Ok(move v) => move v,
+            Err(err) => {
+                if let Some(mut mview) = self.metas.get_mut(meta_key) {
+                    if mview[0].active_borrows > 0 { mview[0].active_borrows -= 1 }
+                }
+                return Err(err)
+            },
+        }
+        self.busy_depth += 1
+        let out = reader(owned)
+        self.busy_depth -= 1
+        self.checkin_value(val_key, move owned)
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            if mview[0].active_borrows > 0 { mview[0].active_borrows -= 1 }
+        }
+        return Ok(move out)
+    }
+
+    /// Reads a `Bindable` field value synchronously without allocating a signal or subscription.
+    @io
+    @no_suspend
+    pub fn get_field[F: Bindable](
+        mut self,
+        id: ModelId,
+        getter: @no_suspend fn(T) -> F,
+    ) -> Result[F, ModelError] {
+        return self.read[F](id, getter)
+    }
+
+    @io
+    @no_suspend
+    fn sweep_meta_slots(
+        mut self,
+        meta_key: SlotKey,
+        write: WriteCtx,
+        reclaim_zero_subs: bool,
+    ) -> i64 {
+        let Some(mut mview) = self.metas.get_mut(meta_key) else { return 0 }
+        let mut graph = write
+        let mut swept: i64 = 0
+        let mut i: i64 = 0
+        while i < mview[0].subs.len() {
+            let slot = mview[0].subs.index_get(i)
+            let sig = slot.signal
+            let live = graph.signal_is_live(sig)
+            let should_remove = !live || (
+                reclaim_zero_subs &&
+                slot.manual_refs == 0 &&
+                graph.signal_subscriber_count(sig) == 0
+            )
+            if should_remove {
+                if live && !graph.is_in_compute_phase() {
+                    let _ = graph.dispose_signal(sig)
+                }
+                let last_idx = mview[0].subs.len() - 1
+                if i != last_idx {
+                    let last = mview[0].subs.index_get(last_idx)
+                    let _ = mview[0].subs.set(i, last)
+                }
+                let _ = mview[0].subs.pop()
+                swept += 1
+                continue
+            }
+            i += 1
+        }
+        return swept
+    }
+
+    /// Removes dead or zero-subscriber lazy field subscription entries for `id`.
+    @io
+    @no_suspend
+    pub fn gc_field_subscriptions(mut self, write: WriteCtx, id: ModelId) -> Result[i64, ModelError] {
+        self.check_write(write)?
+        let (_, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+        }
+        let swept = self.sweep_meta_slots(meta_key, write, true)
+        if swept > 0 {
+            self.total_lazy_gcs += builtin.lossy_to[u64](swept)
+        }
+        return Ok(swept)
+    }
+
+    /// Returns the number of live field subscriptions currently allocated for `id`
+    /// after pruning any auto-GC'd signals.
+    @io
+    @no_suspend
+    pub fn active_field_subscriptions(mut self, write: WriteCtx, id: ModelId) -> Result[i64, ModelError] {
+        if !write.graph_is_live() || write.graph_instance() != self.graph_inst {
+            return Err(ModelError.ForeignGraph)
+        }
+        let (_, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+        }
+        let swept = self.sweep_meta_slots(meta_key, write, false)
+        if swept > 0 {
+            self.total_lazy_gcs += builtin.lossy_to[u64](swept)
+        }
+        let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+        return Ok(mview[0].subs.len())
+    }
+
+    /// Returns `true` iff `path` currently has a live lazily allocated signal in `id`.
+    @no_suspend
+    pub fn field_signal_is_allocated(self, write: WriteCtx, id: ModelId, path: FieldPathId) -> bool {
+        if write.graph_instance() != self.graph_inst { return false }
+        let (_, meta_key) = self.validate_slot(id) catch { return false }
+        let Some(mview) = self.metas.get(meta_key) else { return false }
+        if mview[0].retiring { return false }
+        let mut i: i64 = 0
+        while i < mview[0].subs.len() {
+            let slot = mview[0].subs.index_get(i)
+            if slot.path.equals(path) {
+                return write.signal_is_live(slot.signal)
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Lazily allocates (or reuses) a typed `Bindable` signal for `path` on `id`.
+    /// The signal is created with `auto_gc = true` under the model's `OwnerHandle`.
+    @io
+    @no_suspend
+    pub fn ensure_bindable_signal[F: Bindable](
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+        getter: @no_suspend fn(T) -> F,
+    ) -> Result[(SignalHandle, F), ModelError] {
+        self.check_write(write)?
+        let (_, meta_key) = self.validate_slot(id)?
+        let mut graph = write
+        if !graph.owner_is_live(self.root_owner_handle) { return Err(ModelError.OwnerDead) }
+
+        let cur = self.read[F](id, getter)?
+        let encoded = cur.encode_signal()
+        let desired_kind = signal_value_kind(encoded)
+
+        let swept = self.sweep_meta_slots(meta_key, graph, false)
+        if swept > 0 { self.total_lazy_gcs += builtin.lossy_to[u64](swept) }
+
+        let mut existing: Option[SignalHandle] = None
+        let mut mismatch = false
+        let mut owner = OwnerHandle { idx: 0, generation: 0 }
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            owner = mview[0].owner
+            if !graph.owner_is_live(owner) { return Err(ModelError.OwnerDead) }
+            let mut i: i64 = 0
+            while i < mview[0].subs.len() {
+                let slot = mview[0].subs.index_get(i)
+                if slot.path.equals(path) {
+                    if !field_kind_eq(slot.kind, desired_kind) {
+                        mismatch = true
+                    } else {
+                        existing = Some(slot.signal)
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        if mismatch { return Err(ModelError.SignalTypeMismatch) }
+        if let Some(sig) = existing { return Ok((sig, cur)) }
+
+        let prev = graph.current_owner()
+        graph.restore_owner(Some(owner))
+        let sig = match encoded {
+            .Int(v) => graph.create_lazy_i64(v),
+            .Real(v) => graph.create_lazy_f64(v),
+            .Flag(v) => graph.create_lazy_bool(v),
+            .Text(v) => graph.create_lazy_str(v),
+        }
+        graph.restore_owner(prev)
+
+        let sync_fn: @no_suspend fn(T, WriteCtx, SignalHandle) -> bool =
+            |root: T, w: WriteCtx, s: SignalHandle| -> bool {
+                let mut wm = w
+                let next = getter(root)
+                return match next.encode_signal() {
+                    .Int(v) => wm.set_i64(s, v),
+                    .Real(v) => wm.set_f64(s, v),
+                    .Flag(v) => wm.set_bool(s, v),
+                    .Text(v) => wm.set_str(s, v),
+                }
+            }
+
+        {
+            let Some(mut mview) = self.metas.get_mut(meta_key) else {
+                let _ = graph.dispose_signal(sig)
+                return Err(ModelError.InvalidOrStaleModel)
+            }
+            mview[0].subs.push(FieldSubSlot[T] {
+                path: path,
+                kind: desired_kind,
+                signal: sig,
+                version: 1,
+                manual_refs: 0,
+                sync: Some(sync_fn),
+            })
+        }
+        self.total_lazy_allocations += 1
+        return Ok((sig, cur))
+    }
+
+    /// Lazily allocates (or reuses) a monotonic `i64` version signal for `path` on `id`
+    /// (used for composite structs, `@unique` fields, or the root model).
+    @io
+    @no_suspend
+    pub fn ensure_version_signal(
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+    ) -> Result[(SignalHandle, i64), ModelError] {
+        self.check_write(write)?
+        let (_, meta_key) = self.validate_slot(id)?
+        let mut graph = write
+        if !graph.owner_is_live(self.root_owner_handle) { return Err(ModelError.OwnerDead) }
+
+        let swept = self.sweep_meta_slots(meta_key, graph, false)
+        if swept > 0 { self.total_lazy_gcs += builtin.lossy_to[u64](swept) }
+
+        let mut existing: Option[(SignalHandle, i64)] = None
+        let mut mismatch = false
+        let mut owner = OwnerHandle { idx: 0, generation: 0 }
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            owner = mview[0].owner
+            if !graph.owner_is_live(owner) { return Err(ModelError.OwnerDead) }
+            let mut i: i64 = 0
+            while i < mview[0].subs.len() {
+                let slot = mview[0].subs.index_get(i)
+                if slot.path.equals(path) {
+                    if !field_kind_eq(slot.kind, FieldSignalKind.Version) {
+                        mismatch = true
+                    } else {
+                        existing = Some((slot.signal, slot.version))
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        if mismatch { return Err(ModelError.SignalTypeMismatch) }
+        if let Some(found) = existing { return Ok(found) }
+
+        let prev = graph.current_owner()
+        graph.restore_owner(Some(owner))
+        let sig = graph.create_lazy_i64(1)
+        graph.restore_owner(prev)
+
+        {
+            let Some(mut mview) = self.metas.get_mut(meta_key) else {
+                let _ = graph.dispose_signal(sig)
+                return Err(ModelError.InvalidOrStaleModel)
+            }
+            mview[0].subs.push(FieldSubSlot[T] {
+                path: path,
+                kind: FieldSignalKind.Version,
+                signal: sig,
+                version: 1,
+                manual_refs: 0,
+                sync: None,
+            })
+        }
+        self.total_lazy_allocations += 1
+        return Ok((sig, 1))
+    }
+
+    /// Increments the explicit subscription reference count for `path`.
+    @io
+    @no_suspend
+    pub fn retain_field_ref(
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+    ) -> Result[void, ModelError] {
+        self.check_write(write)?
+        let (_, meta_key) = self.validate_slot(id)?
+        let Some(mut mview) = self.metas.get_mut(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+        if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+        let mut i: i64 = 0
+        while i < mview[0].subs.len() {
+            let mut slot = mview[0].subs.index_get(i)
+            if slot.path.equals(path) {
+                slot.manual_refs += 1
+                let _ = mview[0].subs.set(i, slot)
+                return Ok(void)
+            }
+            i += 1
+        }
+        return Err(ModelError.SubscriptionRegistrationFailed)
+    }
+
+    /// Decrements the explicit subscription reference count for `path` and immediately GCs
+    /// the backing signal + index slot if zero subscribers remain.
+    @io
+    @no_suspend
+    pub fn release_field_ref(
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+    ) -> Result[bool, ModelError] {
+        if !write.graph_is_live() || write.graph_instance() != self.graph_inst {
+            return Err(ModelError.ForeignGraph)
+        }
+        let (_, meta_key) = self.validate_slot(id) catch { return Ok(false) }
+        let mut graph = write
+        let mut collected = false
+        {
+            let Some(mut mview) = self.metas.get_mut(meta_key) else { return Ok(false) }
+            let mut i: i64 = 0
+            while i < mview[0].subs.len() {
+                let mut slot = mview[0].subs.index_get(i)
+                if slot.path.equals(path) {
+                    if slot.manual_refs > 0 { slot.manual_refs -= 1 }
+                    let _ = mview[0].subs.set(i, slot)
+                    let sig = slot.signal
+                    let live = graph.signal_is_live(sig)
+                    let subs = if live { graph.signal_subscriber_count(sig) } else { 0 }
+                    if slot.manual_refs == 0 && (!live || subs == 0) {
+                        if live && !graph.is_in_compute_phase() {
+                            let _ = graph.dispose_signal(sig)
+                        }
+                        let last_idx = mview[0].subs.len() - 1
+                        if i != last_idx {
+                            let last = mview[0].subs.index_get(last_idx)
+                            let _ = mview[0].subs.set(i, last)
+                        }
+                        let _ = mview[0].subs.pop()
+                        collected = true
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        if collected { self.total_lazy_gcs += 1 }
+        return Ok(collected)
+    }
+
+    @io
+    @no_suspend
+    fn run_notifications(
+        mut self,
+        val_key: SlotKey,
+        meta_key: SlotKey,
+        write: WriteCtx,
+        changed: FieldPathId,
+    ) -> void {
+        let swept = self.sweep_meta_slots(meta_key, write, false)
+        if swept > 0 { self.total_lazy_gcs += builtin.lossy_to[u64](swept) }
+
+        let mut graph = write
+        let mut notified: u64 = 0
+        let mut matched_any = false
+        let sub_len = match self.metas.get(meta_key) {
+            Some(mview) => mview[0].subs.len(),
+            None => 0,
+        }
+        if sub_len == 0 {
+            self.total_unobserved_writes += 1
+            return
+        }
+        let owned = self.checkout_value(val_key) catch { return }
+        let mut i: i64 = 0
+        while i < sub_len {
+            let mut opt_sync: Option[(SignalHandle, @no_suspend fn(T, WriteCtx, SignalHandle) -> bool)] = None
+            {
+                let Some(mut mview) = self.metas.get_mut(meta_key) else { break }
+                if i >= mview[0].subs.len() { break }
+                let mut slot = mview[0].subs.index_get(i)
+                let relevant = slot.path.equals(changed) ||
+                    slot.path.is_ancestor_of(changed) ||
+                    slot.path.is_descendant_of(changed)
+                if relevant {
+                    matched_any = true
+                    let sig = slot.signal
+                    if field_kind_eq(slot.kind, FieldSignalKind.Version) {
+                        slot.version += 1
+                        let next_ver = slot.version
+                        let _ = mview[0].subs.set(i, slot)
+                        if graph.set_i64(sig, next_ver) {
+                            notified += 1
+                        }
+                    } else if let Some(sync_fn) = slot.sync {
+                        opt_sync = Some((sig, sync_fn))
+                    }
+                }
+            }
+            if let Some(pair) = opt_sync {
+                let sync_fn: @no_suspend fn(T, WriteCtx, SignalHandle) -> bool = pair.1
+                if sync_fn(owned, write, pair.0) {
+                    notified += 1
+                }
+            }
+            i += 1
+        }
+        self.checkin_value(val_key, move owned)
+        self.total_notifications += notified
+        if !matched_any { self.total_unobserved_writes += 1 }
+    }
+
+    /// Writes a `Bindable` leaf field with small-value dedup.
+    /// Returns `Ok(true)` iff the value changed; `Ok(false)` on equal-value dedup.
+    /// Notifies `path` and any subscribed ancestors (never sibling fields).
+    @io
+    @no_suspend
+    pub fn set_field[F: Bindable](
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+        value: F,
+        getter: @no_suspend fn(T) -> F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[bool, ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            if mview[0].active_borrows > 0 { return Err(ModelError.ReentrancyForbidden) }
+        }
+        let mut owned = self.checkout_value(val_key)?
+        let old_val = getter(owned)
+        if signal_value_eq(old_val.encode_signal(), value.encode_signal()) {
+            self.checkin_value(val_key, move owned)
+            self.total_dedup_skips += 1
+            return Ok(false)
+        }
+        setter(mut owned, value)
+        self.checkin_value(val_key, move owned)
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            mview[0].revision += 1
+        }
+        self.run_notifications(val_key, meta_key, write, path)
+        return Ok(true)
+    }
+
+    /// Replaces a non-`@unique` composite subtree field `F` in place and notifies
+    /// `path`, subscribed ancestors, and subscribed descendants (siblings untouched).
+    @io
+    @no_suspend
+    pub fn replace_subtree[F](
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+        next: F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[void, ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            if mview[0].active_borrows > 0 { return Err(ModelError.ReentrancyForbidden) }
+        }
+        let mut owned = self.checkout_value(val_key)?
+        setter(mut owned, next)
+        self.checkin_value(val_key, move owned)
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            mview[0].revision += 1
+        }
+        self.run_notifications(val_key, meta_key, write, path)
+        return Ok(void)
+    }
+
+    /// Transfers ownership of a `@unique` / non-`Copy` field value `next` into `T`
+    /// via `FieldHandoff[F]` without copying or cloning, deterministically dropping or
+    /// returning the replaced value, and notifying `path`, ancestors, and descendants.
+    @io
+    pub fn replace_owned[F](
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+        move next: F,
+        swapper: fn(mut T, mut FieldHandoff[F]) -> void,
+    ) -> Result[Option[F], ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            if mview[0].active_borrows > 0 { return Err(ModelError.ReentrancyForbidden) }
+        }
+        let mut handoff = FieldHandoff[F].with_value(move next)
+        let mut owned = self.checkout_value(val_key)?
+        swapper(mut owned, mut handoff)
+        self.checkin_value(val_key, move owned)
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            mview[0].revision += 1
+        }
+        self.run_notifications(val_key, meta_key, write, path)
+        return Ok(handoff.take())
+    }
+
+    /// Mutates a field or subtree in place (ideal for `@unique` containers like `Vec[Paragraph]`)
+    /// and notifies `path`, subscribed ancestors, and subscribed descendants.
+    @io
+    pub fn modify_field[R](
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        path: FieldPathId,
+        modifier: fn(mut T) -> R,
+    ) -> Result[R, ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            if mview[0].active_borrows > 0 { return Err(ModelError.ReentrancyForbidden) }
+        }
+        let mut owned = self.checkout_value(val_key)?
+        let out = modifier(mut owned)
+        self.checkin_value(val_key, move owned)
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            mview[0].revision += 1
+        }
+        self.run_notifications(val_key, meta_key, write, path)
+        return Ok(move out)
+    }
+
+    /// Replaces the entire root model `T`, returning the previous `T` deterministically
+    /// and notifying root plus all currently subscribed fields of `id`.
+    @io
+    @no_suspend
+    pub fn replace_model(
+        mut self,
+        write: WriteCtx,
+        id: ModelId,
+        move next: T,
+    ) -> Result[T, ModelError] {
+        self.check_write(write)?
+        let (val_key, meta_key) = self.validate_slot(id)?
+        {
+            let Some(mview) = self.metas.get(meta_key) else { return Err(ModelError.InvalidOrStaleModel) }
+            if mview[0].retiring { return Err(ModelError.ModelRetiring) }
+            if mview[0].active_borrows > 0 { return Err(ModelError.ReentrancyForbidden) }
+        }
+        let old_opt = match self.values.replace(val_key, Some(move next)) {
+            Ok(move prev) => move prev,
+            Err(move rejected) => {
+                let _ = move rejected
+                return Err(ModelError.InvalidOrStaleModel)
+            },
+        }
+        if let Some(mut mview) = self.metas.get_mut(meta_key) {
+            mview[0].revision += 1
+        }
+        self.run_notifications(val_key, meta_key, write, FieldPathId.root())
+        return match move old_opt {
+            Some(move old_val) => Ok(move old_val),
+            None => Err(ModelError.ReentrancyForbidden),
+        }
+    }
+
+    /// Joins or opens a reactive batch; nested batches coalesce and flush once at the outermost exit.
+    @io
+    pub fn batch(
+        mut self,
+        write: WriteCtx,
+        action: fn(mut ModelManager[T], WriteCtx) -> void,
+    ) -> Result[bool, ModelError] {
+        self.check_write(write)?
+        let mut graph = write
+        graph.begin_batch()
+        action(mut self, write)
+        return Ok(graph.end_batch())
+    }
+
+    /// Disposes the manager's `root_owner` (cleaning up all model child owners and lazy signals)
+    /// and clears any deferred reclaims.
+    @io
+    pub fn dispose_all(mut self, write: WriteCtx) -> void {
+        let mut graph = write
+        if graph.graph_is_live() && graph.graph_instance() == self.graph_inst && !graph.is_in_compute_phase() {
+            let _ = graph.dispose_owner(self.root_owner_handle)
+        }
+        let _ = self.flush_reclaim(write)
+    }
+}
+
+impl[T] Drop for ModelManager[T] {
+    fn drop(move self) -> void {
+        let ModelManager {
+            values: move values,
+            metas: move metas,
+            meta_by_slot: move meta_by_slot,
+            reclaim_queue: move rq,
+            ..
+        } = move self
+        let _ = move values
+        let _ = move metas
+        let _ = move meta_by_slot
+        let _ = move rq
+    }
+}

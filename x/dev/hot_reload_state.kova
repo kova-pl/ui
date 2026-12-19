@@ -1,0 +1,378 @@
+//! Deterministic hot-reload state preservation for `kova dev` / KLHP.
+//!
+//! A vault is created before a module unload and encoded into plain text. The
+//! replacement module decodes the same bytes, restores only slots whose schema
+//! hash still matches, and reports mismatches instead of loading stale state.
+package x.dev.hot_reload_state
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, parse_i64, parse_u64, split_vec}
+import std.url.{percent_decode, percent_encode}
+
+pub const VAULT_FORMAT: String = "KLHP1"
+
+pub enum RestoreOutcome {
+    Restored(String),
+    /// `claimed_generation` identifies the reload cycle that consumed the
+    /// slot. It distinguishes schema drift from a stale prior-generation slot.
+    SchemaMismatch { old_hash: u64, new_hash: u64, claimed_generation: u64 },
+    Missing,
+}
+
+pub enum VaultError {
+    BadFormat,
+    BadEntry,
+    DuplicateKey,
+    InvalidNumber,
+    InvalidPayload,
+    UnknownField,
+}
+
+pub struct VaultStats {
+    pub generation: u64,
+    pub entries: i64,
+    pub claimed: i64,
+    pub unclaimed: i64,
+    pub restores: i64,
+    pub mismatches: i64,
+    pub missing: i64,
+    pub pruned: i64,
+}
+
+struct VaultSlot {
+    schema_hash: u64,
+    payload: String,
+    generation: u64,
+    restored_generation: u64 = 0,
+    claimed: bool = false,
+}
+
+pub struct HotReloadVault {
+    generation: u64,
+    entries: HashMap[String, VaultSlot],
+    claimed: i64,
+    claimed_mismatches: i64,
+    restores: i64,
+    mismatches: i64,
+    missing: i64,
+    pruned: i64,
+}
+
+impl HotReloadVault {
+    pub fn new() -> HotReloadVault {
+        return HotReloadVault {
+            generation: 0,
+            entries: HashMap[String, VaultSlot].new(),
+            claimed: 0,
+            claimed_mismatches: 0,
+            restores: 0,
+            mismatches: 0,
+            missing: 0,
+            pruned: 0,
+        }
+    }
+
+    pub fn generation(self) -> u64 { return self.generation }
+
+    /// Advance to a new reload generation. Generations must be monotonic so a
+    /// stale module cannot restore state written for an older build.
+    pub fn begin_reload(mut self, generation: u64) -> bool {
+        if generation <= self.generation { return false }
+        self.generation = generation
+        if self.claimed > 0 { self.claimed_mismatches += self.claimed }
+        self.claimed = 0
+        return true
+    }
+
+    /// Capture a slot under the current generation. A replacement starts a
+    /// fresh claim cycle regardless of whether the old value was claimed.
+    pub fn preserve(mut self, key: String, schema_hash: u64, payload: String) -> bool {
+        if self.generation == 0 || byte_len(key) == 0 { return false }
+        if self.entries.contains(key) {
+            let old = self.entries.remove(key) ?? { return false }
+            if old.claimed && old.generation == self.generation { self.claimed -= 1 }
+        }
+        let _ = self.entries.insert(key, VaultSlot {
+            schema_hash: schema_hash,
+            payload: payload,
+            generation: self.generation,
+            restored_generation: 0,
+            claimed: false,
+        })
+        return true
+    }
+
+    /// Restore a slot only when its schema hash still matches. The first
+    /// successful restore claims the slot; a schema mismatch or repeat read
+    /// returns `SchemaMismatch` without exposing stale payload data.
+    pub fn restore(mut self, key: String, expected_schema_hash: u64) -> RestoreOutcome {
+        if !self.entries.contains(key) {
+            self.missing += 1
+            return RestoreOutcome.Missing
+        }
+        let mut slot = self.entries.remove(key) ?? {
+            self.missing += 1
+            return RestoreOutcome.Missing
+        }
+        if slot.generation != self.generation {
+            self.mismatches += 1
+            let old_hash = slot.schema_hash
+            let _ = self.entries.insert(key, VaultSlot {
+                schema_hash: old_hash,
+                payload: slot.payload,
+                generation: slot.generation,
+                restored_generation: slot.restored_generation,
+                claimed: slot.claimed,
+            })
+            return RestoreOutcome.SchemaMismatch {
+                old_hash: old_hash,
+                new_hash: expected_schema_hash,
+                claimed_generation: slot.generation,
+            }
+        }
+        if slot.claimed && slot.restored_generation == self.generation {
+            self.mismatches += 1
+            let restored = slot.payload
+            let _ = self.entries.insert(key, VaultSlot {
+                schema_hash: slot.schema_hash,
+                payload: restored,
+                generation: slot.generation,
+                restored_generation: slot.restored_generation,
+                claimed: true,
+            })
+            return RestoreOutcome.SchemaMismatch {
+                old_hash: slot.schema_hash,
+                new_hash: expected_schema_hash,
+                claimed_generation: slot.restored_generation,
+            }
+        }
+        if slot.schema_hash != expected_schema_hash {
+            self.mismatches += 1
+            let old_hash = slot.schema_hash
+            let new_hash = expected_schema_hash
+            let _ = self.entries.insert(key, VaultSlot {
+                schema_hash: old_hash,
+                payload: slot.payload,
+                generation: slot.generation,
+                restored_generation: slot.restored_generation,
+                claimed: slot.claimed,
+            })
+            return RestoreOutcome.SchemaMismatch {
+                old_hash: old_hash,
+                new_hash: new_hash,
+                claimed_generation: slot.generation,
+            }
+        }
+        slot.claimed = true
+        slot.restored_generation = self.generation
+        self.claimed += 1
+        self.restores += 1
+        let payload = slot.payload
+        let _ = self.entries.insert(key, VaultSlot {
+            schema_hash: expected_schema_hash,
+            payload: payload,
+            generation: slot.generation,
+            restored_generation: self.generation,
+            claimed: true,
+        })
+        return RestoreOutcome.Restored(payload)
+    }
+
+    /// Drop every entry not claimed by the replacement module.
+    pub fn prune_unclaimed(mut self) -> i64 {
+        let mut keys = Vec[String].new()
+        let mut index: i64 = 0
+        while index < self.entries.iter_len() {
+            let entry = self.entries.iter_get(index)
+            if !entry.value.claimed {
+                keys.push(entry.key)
+            }
+            index += 1
+        }
+        let mut removed: i64 = 0
+        let mut i: i64 = 0
+        while i < keys.len() {
+            let key = keys.index_get(i)
+            if self.entries.contains(key) {
+                let slot = self.entries.remove(key) ?? { continue }
+                if slot.claimed { self.claimed -= 1 }
+                removed += 1
+            }
+            i += 1
+        }
+        self.pruned += removed
+        return removed
+    }
+
+    pub fn stats(self) -> VaultStats {
+        return VaultStats {
+            generation: self.generation,
+            entries: self.entries.len(),
+            claimed: self.claimed,
+            unclaimed: self.entries.len() - self.claimed,
+            restores: self.restores,
+            mismatches: self.mismatches,
+            missing: self.missing,
+            pruned: self.pruned,
+        }
+    }
+
+    pub fn clear(mut self) -> void {
+        let mut keys = Vec[String].new()
+        let mut index: i64 = 0
+        while index < self.entries.iter_len() {
+            keys.push(self.entries.iter_get(index).key)
+            index += 1
+        }
+        let mut i: i64 = 0
+        while i < keys.len() {
+            let key = keys.index_get(i)
+            let removed = self.entries.remove(key) ?? { continue }
+            if removed.claimed { self.claimed -= 1 }
+            i += 1
+        }
+        if self.claimed < 0 { self.claimed = 0 }
+    }
+
+    @io
+    pub fn destroy(move self) -> void {
+        let entries = move self.entries
+        entries.destroy_with(|key: String, slot: VaultSlot| {
+            let _ = key
+            let _ = slot.payload
+        })
+    }
+
+    /// Deterministic KLHP text: header, then one `V` record per slot sorted
+    /// lexicographically by percent-encoded key. Every field is escaped.
+    pub fn encode_vault(self) -> String {
+        if self.generation == 0 { return VAULT_FORMAT + "\nG 0\nS 0 0 0 0 0\n" }
+        let mut keys = Vec[String].new()
+        let mut index: i64 = 0
+        while index < self.entries.iter_len() {
+            keys.push(self.entries.iter_get(index).key)
+            index += 1
+        }
+        keys.sort_by(|a: String, b: String| percentage_less(a, b))
+        let mut out = VAULT_FORMAT + "\n"
+        out = out + "G " + fmt_u64(self.generation) + "\n"
+        out = out + "S " + fmt_i64(self.claimed) + " "
+        out = out + fmt_i64(self.restores) + " " + fmt_i64(self.mismatches + self.claimed_mismatches) + " "
+        out = out + fmt_i64(self.missing) + " " + fmt_i64(self.pruned) + "\n"
+        let mut i: i64 = 0
+        while i < keys.len() {
+            let key = keys.index_get(i)
+            if self.entries.contains(key) {
+                let slot = self.entries.get(key) ?? { continue }
+                let value = slot[0]
+                out = out + "V " + percent_encode(key) + " "
+                out = out + fmt_u64(value.schema_hash) + " " + fmt_u64(value.generation) + " "
+                out = out + "R " + fmt_u64(value.restored_generation) + " "
+                out = out + (if value.claimed { "1" } else { "0" }) + " "
+                out = out + percent_encode(value.payload) + "\n"
+            }
+            i += 1
+        }
+        return out
+    }
+}
+
+fn percentage_less(a: String, b: String) -> bool {
+    let left = percent_encode(a)
+    let right = percent_encode(b)
+    let limit = if byte_len(left) < byte_len(right) { byte_len(left) } else { byte_len(right) }
+    let mut index: i64 = 0
+    while index < limit {
+        if byte_at(left, index) != byte_at(right, index) {
+            return byte_at(left, index) < byte_at(right, index)
+        }
+        index += 1
+    }
+    return byte_len(left) < byte_len(right)
+}
+
+fn field_count(fields: []String, expected: i64) -> bool {
+    return fields.len() == expected
+}
+
+fn parse_u64_field(text: String) -> Option[u64] {
+    return parse_u64(text)
+}
+
+fn parse_i64_field(text: String) -> Option[i64] {
+    let signed = parse_i64(text) ?? { return None }
+    if signed < 0 { return None }
+    return Some(signed)
+}
+
+/// Decode a vault snapshot produced by `encode_vault`. Unknown or malformed
+/// records reject the whole snapshot so a reload never starts half-migrated.
+pub fn decode_vault(text: String) -> Result[HotReloadVault, VaultError] {
+    let lines = split_vec(text, "\n")
+    if lines.len() < 3 || lines.index_get(0) != VAULT_FORMAT {
+        return Err(VaultError.BadFormat)
+    }
+    let mut vault = HotReloadVault.new()
+    let mut index: i64 = 1
+    let mut saw_generation = false
+    let mut saw_stats = false
+    while index < lines.len() {
+        let line = lines.index_get(index)
+        index += 1
+        if byte_len(line) == 0 { continue }
+        let fields = split_vec(line, " ")
+        let tag = fields.index_get(0)
+        if tag == "G" {
+            if saw_generation || !field_count(fields.as_slice(), 2) { return Err(VaultError.BadFormat) }
+            vault.generation = parse_u64_field(fields.index_get(1)) ?? { return Err(VaultError.InvalidNumber) }
+            saw_generation = true
+        } else if tag == "S" {
+            if saw_stats || !field_count(fields.as_slice(), 6) { return Err(VaultError.BadFormat) }
+            vault.claimed = parse_i64_field(fields.index_get(1)) ?? { return Err(VaultError.InvalidNumber) }
+            vault.restores = parse_i64_field(fields.index_get(2)) ?? { return Err(VaultError.InvalidNumber) }
+            vault.mismatches = parse_i64_field(fields.index_get(3)) ?? { return Err(VaultError.InvalidNumber) }
+            vault.missing = parse_i64_field(fields.index_get(4)) ?? { return Err(VaultError.InvalidNumber) }
+            vault.pruned = parse_i64_field(fields.index_get(5)) ?? { return Err(VaultError.InvalidNumber) }
+            saw_stats = true
+        } else if tag == "V" {
+            if !saw_generation || !field_count(fields.as_slice(), 8) { return Err(VaultError.BadEntry) }
+            let key = percent_decode(fields.index_get(1)) catch { return Err(VaultError.InvalidPayload) }
+            if byte_len(key) == 0 { return Err(VaultError.InvalidPayload) }
+            if vault.entries.contains(key) { return Err(VaultError.DuplicateKey) }
+            let schema_hash = parse_u64_field(fields.index_get(2)) ?? { return Err(VaultError.InvalidNumber) }
+            let generation = parse_u64_field(fields.index_get(3)) ?? { return Err(VaultError.InvalidNumber) }
+            if generation > vault.generation { return Err(VaultError.BadEntry) }
+            if fields.index_get(4) != "R" { return Err(VaultError.BadEntry) }
+            let restored_generation = parse_u64_field(fields.index_get(5)) ?? { return Err(VaultError.InvalidNumber) }
+            if restored_generation != 0 && restored_generation != generation { return Err(VaultError.BadEntry) }
+            let claimed_field = fields.index_get(6)
+            let claimed = if claimed_field == "1" { true } else if claimed_field == "0" { false } else {
+                return Err(VaultError.BadEntry)
+            }
+            if !claimed && restored_generation != 0 { return Err(VaultError.BadEntry) }
+            let payload = percent_decode(fields.index_get(7)) catch { return Err(VaultError.InvalidPayload) }
+            let _ = vault.entries.insert(key, VaultSlot {
+                schema_hash: schema_hash,
+                payload: payload,
+                generation: generation,
+                restored_generation: restored_generation,
+                claimed: claimed,
+            })
+        } else {
+            return Err(VaultError.UnknownField)
+        }
+    }
+    if !saw_generation || !saw_stats { return Err(VaultError.BadFormat) }
+    let mut actual_claimed: i64 = 0
+    let mut claimed_index: i64 = 0
+    while claimed_index < vault.entries.iter_len() {
+        let entry = vault.entries.iter_get(claimed_index)
+        if entry.value.claimed && entry.value.generation == vault.generation { actual_claimed += 1 }
+        claimed_index += 1
+    }
+    if vault.claimed > vault.entries.len() || actual_claimed != vault.claimed {
+        return Err(VaultError.BadEntry)
+    }
+    return Ok(vault)
+}

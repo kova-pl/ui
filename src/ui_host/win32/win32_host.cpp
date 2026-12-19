@@ -499,25 +499,23 @@ uint64_t Win32NativeHost::coalesced_resize_count() const noexcept { return impl_
 uint64_t Win32NativeHost::stale_callback_drops() const noexcept { return impl_->stale_drops.load(); }
 bool Win32NativeHost::pointer_captured() const noexcept { return impl_->captured; }
 uint32_t Win32NativeHost::active_interactive_windows() noexcept { return g_win32_interactive_cnt.load(); }
-bool Win32NativeHost::quit_posted() noexcept { return g_win32_quit_posted.load(); }
-extern "C" {
-void* kova_win32_desktop_new(uint32_t w, uint32_t h, uint32_t d, bool acc) { return new Win32NativeHost({.width = w, .height = h, .dpi = d, .window_mode = acc ? Win32WindowMode::Accessory : Win32WindowMode::Interactive}); }
-void kova_win32_desktop_free(void* h) { delete static_cast<Win32NativeHost*>(h); }
-bool kova_win32_desktop_open(void* h) { return static_cast<Win32NativeHost*>(h)->open_lifecycle_session(); }
-void kova_win32_desktop_close(void* h) { static_cast<Win32NativeHost*>(h)->close_lifecycle_session(); }
-uint64_t kova_win32_desktop_gen(const void* h) { return static_cast<const Win32NativeHost*>(h)->window_generation(); }
-bool kova_win32_desktop_wake(void* h, uint64_t g) { return static_cast<Win32NativeHost*>(h)->wake_window(g); }
-void kova_win32_desktop_resize_px(void* h, uint32_t pw, uint32_t ph, bool m) { static_cast<Win32NativeHost*>(h)->handle_client_resize_px(pw, ph, m); }
-void kova_win32_desktop_dpi(void* h, uint32_t nd, uint32_t pw, uint32_t ph) { static_cast<Win32NativeHost*>(h)->handle_dpi_changed(nd, pw, ph); }
-void kova_win32_desktop_focus(void* h, bool f) { static_cast<Win32NativeHost*>(h)->inject_focus(f); }
-void kova_win32_desktop_key(void* h, uint32_t vk, bool dn) { static_cast<Win32NativeHost*>(h)->inject_key(vk, dn); }
-void kova_win32_desktop_ptr_px(void* h, float px, float py, bool dn, bool up) { static_cast<Win32NativeHost*>(h)->inject_pointer_px(px, py, dn, up); }
-int32_t kova_win32_desktop_next(void* h, float* lx, float* ly, int32_t* lw, int32_t* lh, uint32_t* pw, uint32_t* ph, float* sc) { auto e = static_cast<Win32NativeHost*>(h)->next_desktop_event(); if (!e) return -1; if (lx) *lx = e->logical_x; if (ly) *ly = e->logical_y; if (lw) *lw = e->logical_w; if (lh) *lh = e->logical_h; if (pw) *pw = e->physical_w; if (ph) *ph = e->physical_h; if (sc) *sc = e->scale; return int32_t(e->kind); }
-void kova_win32_desktop_surface(const void* h, uint32_t* pw, uint32_t* ph, float* sc) { auto v = static_cast<const Win32NativeHost*>(h)->surface_viewport(); if (pw) *pw = v.pixel_width; if (ph) *ph = v.pixel_height; if (sc) *sc = v.scale; }
-uint64_t kova_win32_desktop_coalesced(const void* h) { return static_cast<const Win32NativeHost*>(h)->coalesced_resize_count(); }
-uint64_t kova_win32_desktop_stale_drops(const void* h) { return static_cast<const Win32NativeHost*>(h)->stale_callback_drops(); }
-bool kova_win32_desktop_captured(const void* h) { return static_cast<const Win32NativeHost*>(h)->pointer_captured(); }
-uint32_t kova_win32_desktop_active_cnt(void) { return Win32NativeHost::active_interactive_windows(); }
-bool kova_win32_desktop_quit_posted(void) { return Win32NativeHost::quit_posted(); }
-}
-}
+bool Win32NativeHost::quit_posted() noexcept { return g_win32_quit_posted.load(); } namespace { constexpr bool valid_win32_dpi(uint32_t dpi) noexcept { return dpi >= 48u && dpi <= 960u; }
+template <class R, class Fn> R win32_abi_guard(R fallback, Fn&& fn) noexcept { try { return std::forward<Fn>(fn)(); } catch (...) { return fallback; } } template <class Fn> void win32_abi_guard_void(Fn&& fn) noexcept { try { std::forward<Fn>(fn)(); } catch (...) {} }
+template <class R, class Fn> R win32_abi_host_call(void* h, R fallback, Fn&& fn) noexcept { return h ? win32_abi_guard(fallback, [&]() -> R { return std::forward<Fn>(fn)(*static_cast<Win32NativeHost*>(h)); }) : fallback; }
+template <class R, class Fn> R win32_abi_host_call(const void* h, R fallback, Fn&& fn) noexcept { return h ? win32_abi_guard(fallback, [&]() -> R { return std::forward<Fn>(fn)(*static_cast<const Win32NativeHost*>(h)); }) : fallback; }
+template <class Fn> void win32_abi_host_void(void* h, Fn&& fn) noexcept { if (h) win32_abi_guard_void([&]() { std::forward<Fn>(fn)(*static_cast<Win32NativeHost*>(h)); }); } } extern "C" {
+void* kova_win32_desktop_new(uint32_t w, uint32_t h, uint32_t d, bool acc) { return win32_abi_guard<void*>(nullptr, [&]() -> void* { return valid_win32_dpi(d) ? new Win32NativeHost({.width = w, .height = h, .dpi = d, .window_mode = acc ? Win32WindowMode::Accessory : Win32WindowMode::Interactive}) : nullptr; }); }
+void kova_win32_desktop_free(void* h) { if (!h) return; win32_abi_guard_void([&]() { delete static_cast<Win32NativeHost*>(h); }); }
+bool kova_win32_desktop_open(void* h) { return win32_abi_host_call<bool>(h, false, [](Win32NativeHost& host) { return host.open_lifecycle_session(); }); } void kova_win32_desktop_close(void* h) { win32_abi_host_void(h, [](Win32NativeHost& host) { host.close_lifecycle_session(); }); }
+uint64_t kova_win32_desktop_gen(const void* h) { return win32_abi_host_call<uint64_t>(h, 0u, [](const Win32NativeHost& host) { return host.window_generation(); }); }
+bool kova_win32_desktop_wake(void* h, uint64_t g) { return win32_abi_host_call<bool>(h, false, [g](Win32NativeHost& host) { return host.wake_window(g); }); }
+void kova_win32_desktop_resize_px(void* h, uint32_t pw, uint32_t ph, bool m) { win32_abi_host_void(h, [=](Win32NativeHost& host) { host.handle_client_resize_px(pw, ph, m); }); }
+void kova_win32_desktop_dpi(void* h, uint32_t nd, uint32_t pw, uint32_t ph) { if (!valid_win32_dpi(nd)) return; win32_abi_host_void(h, [=](Win32NativeHost& host) { host.handle_dpi_changed(nd, pw, ph); }); }
+void kova_win32_desktop_focus(void* h, bool f) { win32_abi_host_void(h, [f](Win32NativeHost& host) { host.inject_focus(f); }); } void kova_win32_desktop_key(void* h, uint32_t vk, bool dn) { win32_abi_host_void(h, [=](Win32NativeHost& host) { host.inject_key(vk, dn); }); }
+void kova_win32_desktop_ptr_px(void* h, float px, float py, bool dn, bool up) { win32_abi_host_void(h, [=](Win32NativeHost& host) { host.inject_pointer_px(px, py, dn, up); }); }
+int32_t kova_win32_desktop_next(void* h, float* lx, float* ly, int32_t* lw, int32_t* lh, uint32_t* pw, uint32_t* ph, float* sc) { return win32_abi_host_call<int32_t>(h, -1, [=](Win32NativeHost& host) -> int32_t { auto e = host.next_desktop_event(); if (!e) return -1; if (lx) *lx = e->logical_x; if (ly) *ly = e->logical_y; if (lw) *lw = e->logical_w; if (lh) *lh = e->logical_h; if (pw) *pw = e->physical_w; if (ph) *ph = e->physical_h; if (sc) *sc = e->scale; return int32_t(e->kind); }); }
+void kova_win32_desktop_surface(const void* h, uint32_t* pw, uint32_t* ph, float* sc) { const auto v = win32_abi_host_call<ui::GpuViewport>(h, ui::GpuViewport{}, [](const Win32NativeHost& host) { return host.surface_viewport(); }); if (pw) *pw = v.pixel_width; if (ph) *ph = v.pixel_height; if (sc) *sc = v.scale; }
+uint64_t kova_win32_desktop_coalesced(const void* h) { return win32_abi_host_call<uint64_t>(h, 0u, [](const Win32NativeHost& host) { return host.coalesced_resize_count(); }); }
+uint64_t kova_win32_desktop_stale_drops(const void* h) { return win32_abi_host_call<uint64_t>(h, 0u, [](const Win32NativeHost& host) { return host.stale_callback_drops(); }); }
+bool kova_win32_desktop_captured(const void* h) { return win32_abi_host_call<bool>(h, false, [](const Win32NativeHost& host) { return host.pointer_captured(); }); } uint32_t kova_win32_desktop_active_cnt(void) { return win32_abi_guard<uint32_t>(0u, []() { return Win32NativeHost::active_interactive_windows(); }); }
+bool kova_win32_desktop_quit_posted(void) { return win32_abi_guard<bool>(false, []() { return Win32NativeHost::quit_posted(); }); } } }

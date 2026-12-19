@@ -12,7 +12,7 @@ import scene_layout
 import scene_wire
 import scene_spring
 import scene_json_agent
-import std.collections.{Vec}
+import std.mem.pinned_buffer.{PinnedBuffer}
 import std.fmt.{fmt_u64}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{
@@ -21,14 +21,59 @@ import x.pal.sys.{
     sb_byte, sb_finish, sb_i64, sb_new, sb_str,
 }
 
-// Intrusive pooled Copyable vector for C11 ABI scene state (0 externs)
-// Header layout: 6 * 8 = 48 bytes:
-//   [0]: data_ptr (usize)
-//   [8]: len (usize)
-//  [16]: cap (usize)
-//  [24]: pool_ptr (usize)
-//  [32]: prev_hdr (usize)
-//  [40]: next_hdr (usize)
+// SceneCoreRaw must stay first: scene_spring also reads and writes that
+// header through the C handle. Only the owning allocation drops the buffers.
+// Fixed-size buffers never grow. The pass pointer is published after traversal.
+struct SceneStorage {
+    header: SceneCoreRaw,
+    pages: PinnedBuffer[usize],
+    offsets: PinnedBuffer[u32],
+    cursors: PinnedBuffer[u32],
+    scratch: PinnedBuffer[u64],
+    ops: PinnedBuffer[RenderPassOpC],
+}
+
+// Exported entry points check for null. The host owns a live scene until
+// destroy and serializes changes to its copyable header.
+fn scene_storage(scene: usize) -> *mut SceneStorage {
+    return unsafe { ptr.from_addr[*mut SceneStorage](scene) }
+}
+
+fn scene_header(scene: usize) -> SceneCoreRaw {
+    return unsafe { (*scene_storage(scene)).header }
+}
+
+fn publish_header(scene: usize, st: SceneCoreRaw) -> void {
+    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+}
+
+fn free_pal_buf(ptr_val: usize) -> void {
+    if ptr_val != 0 {
+        unsafe { kova_pal_free(ptr_val) }
+    }
+}
+
+// C callers may omit individual results. A non-null destination must
+// point to writable storage for the declared result type.
+fn write_scene_output[T](out: usize, value: T) -> void {
+    if out != 0 {
+        unsafe { ptr_store[T](builtin.lossy_to[i64](out), 0, value) }
+    }
+}
+
+// Return the required count even when the caller requested only a prefix.
+fn copy_scene_ids(ids: ScVec[u32], out_ids: usize, cap: u32) -> u32 {
+    let total = builtin.lossy_to[u32](ids.len())
+    if out_ids == 0 { return total }
+    let mut i: u32 = 0
+    while i < total && i < cap {
+        let id = ids.get(i as i64) ?? 0
+        let dst = out_ids.wrapping_add((i as usize).wrapping_mul(4))
+        write_scene_output[u32](dst, id)
+        i += 1
+    }
+    return total
+}
 
 // ---------------------------------------------------------------------------
 // Staged sparse overlay helpers for Phase 1 atomic validation
@@ -241,248 +286,301 @@ fn ordered_children_ids(st: SceneCoreRaw, kids: ScVec[u32]) -> ScVec[u32] {
     return out
 }
 
-fn ensure_pass_capacity(mut st: SceneCoreRaw, needed: u32) -> SceneCoreRaw {
-    if needed <= st.pass_ops_cap { return st }
-    let mut next_cap: u32 = if st.pass_ops_cap == 0 { 64 } else { st.pass_ops_cap * 2 }
-    while next_cap < needed {
-        next_cap = next_cap * 2
-    }
-    let stride = builtin.lossy_to[usize](sizeof[RenderPassOpC]())
-    let new_ptr = unsafe { kova_pal_calloc(next_cap as usize, stride) }
-    if st.pass_ops_ptr != 0 {
-        let copy_bytes = (st.pass_ops_len as usize).wrapping_mul(stride)
-        let mut i: usize = 0
-        while i < copy_bytes {
-            let b = read_u8(st.pass_ops_ptr, i)
-            unsafe { ptr_store[u8](builtin.lossy_to[i64](new_ptr.wrapping_add(i)), 0, b) }
-            i = i.wrapping_add(1)
-        }
-        unsafe { kova_pal_free(st.pass_ops_ptr) }
-    }
-    st.pass_ops_ptr = new_ptr
-    st.pass_ops_cap = next_cap
-    return st
-}
-
 struct TraverseFrame {
     node_id: u32,
     origin: SceneCompositeC,
     clip: SceneRectC,
 }
 
-fn rebuild_render_pass_and_grid(mut st: SceneCoreRaw, vp: SceneRectC) -> SceneCoreRaw {
-    if !st.geometry_dirty && rect_eq(vp, st.indexed_vp) {
+impl SceneStorage {
+    fn pass_op(self, index: u32) -> RenderPassOpC {
+        return self.ops.as_slice()[index as i64]
+    }
+
+    fn invalidate_render_pass(mut self, invalidate_geometry: bool) -> void {
+        let mut st = self.header
+        self.ops.clear()
+        st.pass_ops_ptr = 0
+        st.pass_ops_cap = 0
+        st.pass_ops_len = 0
+        st.pass_node_ids.clear()
+        st.pass_dirty = true
+        st.grid_ready = false
+        st.grid_entries.clear()
+        if invalidate_geometry {
+            st.geometry_dirty = true
+        }
+        self.header = st
+    }
+
+    fn rebuild_render_pass_and_grid(mut self, vp: SceneRectC) -> SceneCoreRaw {
+        let mut st = self.header
+        if !st.geometry_dirty && !st.pass_dirty && rect_eq(vp, st.indexed_vp) {
+            return st
+        }
+        self.ops.clear()
+        st.pass_ops_len = 0
+        st.pass_node_ids.clear()
+        st.indexed_vp = vp
+        st.grid_ready = false
+
+        let init_origin = SceneCompositeC {
+            a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: vp.x, ty: vp.y,
+            opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
+        }
+
+        // Explicit DFS stack pushing roots in reverse so pop visits in pre-order
+        let stack = ScVec[TraverseFrame].new_in(st.vec_pool_ptr)
+        let mut ri: i64 = st.roots.len() - 1
+        while ri >= 0 {
+            let rid = st.roots.get(ri) ?? 0
+            if rid != 0 {
+                stack.push(TraverseFrame { node_id: rid, origin: init_origin, clip: vp })
+            }
+            ri = ri - 1
+        }
+
+        while stack.len() > 0 {
+            let fr = (stack.pop() ?? TraverseFrame { node_id: 0, origin: init_origin, clip: vp })
+            let slot = map_lookup_slot(st, fr.node_id)
+            if slot == 0 { continue }
+            let node = node_at(st.nodes, (slot - 1) as i64)
+            let mut local = node.presented_comp
+            local.tx = local.tx + node.bounds.x
+            local.ty = local.ty + node.bounds.y
+            local.opacity = clamp_f32(local.opacity, 0.0, 1.0)
+            let world = combine_composite(fr.origin, local)
+            let area = SceneRectC { x: 0.0, y: 0.0, w: node.bounds.w, h: node.bounds.h }
+            let rect = transform_rect(area, world)
+            if !valid_rect_impl(rect) || world.opacity <= 0.0 || fr.clip.w <= 0.0 || fr.clip.h <= 0.0 {
+                continue
+            }
+            let vis = intersect_rect(fr.clip, rect)
+            let is_vis: u8 = if vis.w > 0.0 && vis.h > 0.0 { 1 } else { 0 }
+
+            let op = RenderPassOpC {
+                node_id: node.id,
+                parent_id: node.parent,
+                primitive: node.primitive,
+                role: node.role,
+                repaint_layer: if node.repaint_layer { 1 } else { 0 },
+                visible: is_vis,
+                border_width: node.border_width,
+                world_bounds: rect,
+                clip_rect: fr.clip,
+                local_bounds: area,
+                world_transform: world,
+                paint: node.paint,
+                font_token: node.font_token,
+                font_size: node.font_size,
+                text_len: node.text_len,
+                text_utf8: node.text_ptr,
+                spans: node.spans_ptr,
+                span_count: node.span_count,
+                pad0: 0,
+            }
+            self.ops.push(op)
+            st.pass_node_ids.push(node.id)
+            st.pass_ops_len = st.pass_ops_len + 1
+
+            if node.children.len() > 0 {
+                let child_clip = if clips_children(node.primitive) { vis } else { fr.clip }
+                let scroll_comp = SceneCompositeC {
+                    a: 1.0, b: 0.0, c: 0.0, d: 1.0,
+                    tx: -local.scroll_x, ty: -local.scroll_y,
+                    opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
+                }
+                let scrolled = combine_composite(world, scroll_comp)
+                let ord = ordered_children_ids(st, node.children)
+
+                // Push overlays first onto LIFO stack so they run AFTER non-overlay siblings!
+                let mut ci: i64 = ord.len() - 1
+                while ci >= 0 {
+                    let cid = ord.get(ci) ?? 0
+                    let cslot = map_lookup_slot(st, cid)
+                    if cslot != 0 {
+                        let cn = node_at(st.nodes, (cslot - 1) as i64)
+                        if cn.primitive == PRIM_OVERLAY {
+                            stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                        }
+                    }
+                    ci = ci - 1
+                }
+                ci = ord.len() - 1
+                while ci >= 0 {
+                    let cid = ord.get(ci) ?? 0
+                    let cslot = map_lookup_slot(st, cid)
+                    if cslot != 0 {
+                        let cn = node_at(st.nodes, (cslot - 1) as i64)
+                        if cn.primitive != PRIM_OVERLAY {
+                            stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                        }
+                    }
+                    ci = ci - 1
+                }
+                ord.free()
+            }
+        }
+        stack.free()
+
+        st.pass_ops_ptr = self.ops.ptr_addr()
+        st.pass_ops_cap = builtin.lossy_to[u32](self.ops.capacity())
+
+        // Build 16x16 CSR spatial grid
+        let cells = builtin.lossy_to[i64](GRID_CELLS)
+        let mut gi: i64 = 0
+        while gi <= cells {
+            self.offsets.set(gi, 0) catch { assert_msg(false, "scene buffer index out of bounds") }
+            gi += 1
+        }
+        st.grid_entries.clear()
+
+        if vp.w > 0.0 && vp.h > 0.0 && st.pass_ops_len > 0 {
+            let inv_w: f32 = (builtin.lossy_to[f32](GRID_DIM)) / vp.w
+            let inv_h: f32 = (builtin.lossy_to[f32](GRID_DIM)) / vp.h
+
+            // Pass 1: count cell occupancies
+            let mut idx: u32 = 0
+            while idx < st.pass_ops_len {
+                let op = self.ops.as_slice()[idx as i64]
+                if op.visible != 0 {
+                    let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
+                    if vis.w > 0.0 && vis.h > 0.0 {
+                        let gx0 = clamp_i32(builtin.lossy_to[i32]((vis.x - vp.x) * inv_w), 0, GRID_DIM - 1)
+                        let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
+                        let gx1 = clamp_i32(builtin.lossy_to[i32](rx * inv_w), gx0, GRID_DIM - 1)
+                        let gy0 = clamp_i32(builtin.lossy_to[i32]((vis.y - vp.y) * inv_h), 0, GRID_DIM - 1)
+                        let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
+                        let gy1 = clamp_i32(builtin.lossy_to[i32](ry * inv_h), gy0, GRID_DIM - 1)
+                        let mut gy = gy0
+                        while gy <= gy1 {
+                            let mut gx = gx0
+                            while gx <= gx1 {
+                                let cell_p1 = builtin.to[i64](gy * GRID_DIM + gx) + 1
+                                let count = self.offsets.as_slice()[cell_p1]
+                                self.offsets.set(cell_p1, count + 1) catch { assert_msg(false, "scene buffer index out of bounds") }
+                                gx = gx + 1
+                            }
+                            gy = gy + 1
+                        }
+                    }
+                }
+                idx = idx + 1
+            }
+
+            // Prefix sum
+            let mut c: i64 = 0
+            while c < cells {
+                let start = self.offsets.as_slice()[c]
+                let count = self.offsets.as_slice()[c + 1]
+                self.offsets.set(c + 1, start + count) catch { assert_msg(false, "scene buffer index out of bounds") }
+                self.cursors.set(c, start) catch { assert_msg(false, "scene buffer index out of bounds") }
+                c += 1
+            }
+
+            let total_entries = self.offsets.as_slice()[cells]
+            let entries = st.grid_entries
+            let mut ei: u32 = 0
+            while ei < total_entries {
+                entries.push(0)
+                ei = ei + 1
+            }
+
+            // Pass 2: scatter region indices
+            idx = 0
+            while idx < st.pass_ops_len {
+                let op = self.ops.as_slice()[idx as i64]
+                if op.visible != 0 {
+                    let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
+                    if vis.w > 0.0 && vis.h > 0.0 {
+                        let gx0 = clamp_i32(builtin.lossy_to[i32]((vis.x - vp.x) * inv_w), 0, GRID_DIM - 1)
+                        let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
+                        let gx1 = clamp_i32(builtin.lossy_to[i32](rx * inv_w), gx0, GRID_DIM - 1)
+                        let gy0 = clamp_i32(builtin.lossy_to[i32]((vis.y - vp.y) * inv_h), 0, GRID_DIM - 1)
+                        let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
+                        let gy1 = clamp_i32(builtin.lossy_to[i32](ry * inv_h), gy0, GRID_DIM - 1)
+                        let mut gy = gy0
+                        while gy <= gy1 {
+                            let mut gx = gx0
+                            while gx <= gx1 {
+                                let cell = builtin.to[i64](gy * GRID_DIM + gx)
+                                let write_pos = self.cursors.as_slice()[cell]
+                                let _ = entries.set(write_pos as i64, idx)
+                                self.cursors.set(cell, write_pos + 1) catch { assert_msg(false, "scene buffer index out of bounds") }
+                                gx = gx + 1
+                            }
+                            gy = gy + 1
+                        }
+                    }
+                }
+                idx = idx + 1
+            }
+            st.grid_entries = entries
+            st.grid_ready = true
+        }
+
+        st.geometry_dirty = false
+        st.pass_dirty = false
+        self.header = st
         return st
     }
-    st.pass_ops_len = 0
-    st.pass_node_ids.clear()
-    st.indexed_vp = vp
-    st.grid_ready = false
 
-    let init_origin = SceneCompositeC {
-        a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: vp.x, ty: vp.y,
-        opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
-    }
-
-    // Explicit DFS stack pushing roots in reverse so pop visits in pre-order
-    let stack = ScVec[TraverseFrame].new_in(st.vec_pool_ptr)
-    let mut ri: i64 = st.roots.len() - 1
-    while ri >= 0 {
-        let rid = st.roots.get(ri) ?? 0
-        if rid != 0 {
-            stack.push(TraverseFrame { node_id: rid, origin: init_origin, clip: vp })
+    fn find_pass_op_self(self, node_id: u32, out_op: usize) -> bool {
+        let st = self.header
+        if st.geometry_dirty || st.pass_dirty {
+            return false
         }
-        ri = ri - 1
-    }
-
-    let stride = builtin.lossy_to[usize](sizeof[RenderPassOpC]())
-    while stack.len() > 0 {
-        let fr = (stack.pop() ?? TraverseFrame { node_id: 0, origin: init_origin, clip: vp })
-        let slot = map_lookup_slot(st, fr.node_id)
-        if slot == 0 { continue }
-        let node = node_at(st.nodes, (slot - 1) as i64)
-        let mut local = node.presented_comp
-        local.tx = local.tx + node.bounds.x
-        local.ty = local.ty + node.bounds.y
-        local.opacity = clamp_f32(local.opacity, 0.0, 1.0)
-        let world = combine_composite(fr.origin, local)
-        let area = SceneRectC { x: 0.0, y: 0.0, w: node.bounds.w, h: node.bounds.h }
-        let rect = transform_rect(area, world)
-        if !valid_rect_impl(rect) || world.opacity <= 0.0 || fr.clip.w <= 0.0 || fr.clip.h <= 0.0 {
-            continue
-        }
-        let vis = intersect_rect(fr.clip, rect)
-        let is_vis: u8 = if vis.w > 0.0 && vis.h > 0.0 { 1 } else { 0 }
-
-        st = ensure_pass_capacity(st, st.pass_ops_len + 1)
-        let op = RenderPassOpC {
-            node_id: node.id,
-            parent_id: node.parent,
-            primitive: node.primitive,
-            role: node.role,
-            repaint_layer: if node.repaint_layer { 1 } else { 0 },
-            visible: is_vis,
-            border_width: node.border_width,
-            world_bounds: rect,
-            clip_rect: fr.clip,
-            local_bounds: area,
-            world_transform: world,
-            paint: node.paint,
-            font_token: node.font_token,
-            font_size: node.font_size,
-            text_len: node.text_len,
-            text_utf8: node.text_ptr,
-            spans: node.spans_ptr,
-            span_count: node.span_count,
-            pad0: 0,
-        }
-        let dst = st.pass_ops_ptr.wrapping_add((st.pass_ops_len as usize).wrapping_mul(stride))
-        unsafe { ptr_store[RenderPassOpC](builtin.lossy_to[i64](dst), 0, op) }
-        st.pass_node_ids.push(node.id)
-        st.pass_ops_len = st.pass_ops_len + 1
-
-        if node.children.len() > 0 {
-            let child_clip = if clips_children(node.primitive) { vis } else { fr.clip }
-            let scroll_comp = SceneCompositeC {
-                a: 1.0, b: 0.0, c: 0.0, d: 1.0,
-                tx: -local.scroll_x, ty: -local.scroll_y,
-                opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
-            }
-            let scrolled = combine_composite(world, scroll_comp)
-            let ord = ordered_children_ids(st, node.children)
-
-            // Push overlays first onto LIFO stack so they run AFTER non-overlay siblings!
-            let mut ci: i64 = ord.len() - 1
-            while ci >= 0 {
-                let cid = ord.get(ci) ?? 0
-                let cslot = map_lookup_slot(st, cid)
-                if cslot != 0 {
-                    let cn = node_at(st.nodes, (cslot - 1) as i64)
-                    if cn.primitive == PRIM_OVERLAY {
-                        stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
-                    }
+        let mut i: u32 = 0
+        while i < st.pass_ops_len {
+            if (st.pass_node_ids.get(i as i64) ?? 0) == node_id {
+                if out_op != 0 {
+                    write_scene_output[RenderPassOpC](out_op, self.pass_op(i))
                 }
-                ci = ci - 1
+                return true
             }
-            ci = ord.len() - 1
-            while ci >= 0 {
-                let cid = ord.get(ci) ?? 0
-                let cslot = map_lookup_slot(st, cid)
-                if cslot != 0 {
-                    let cn = node_at(st.nodes, (cslot - 1) as i64)
-                    if cn.primitive != PRIM_OVERLAY {
-                        stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
-                    }
-                }
-                ci = ci - 1
-            }
-            ord.free()
+            i = i + 1
         }
-    }
-    stack.free()
-
-    // Build 16x16 CSR spatial grid
-    let mut gi: usize = 0
-    while gi <= GRID_CELLS {
-        unsafe { ptr_store[u32](builtin.lossy_to[i64](st.grid_offsets_ptr.wrapping_add(gi.wrapping_mul(4))), 0, 0) }
-        gi = gi.wrapping_add(1)
-    }
-    st.grid_entries.clear()
-
-    if vp.w > 0.0 && vp.h > 0.0 && st.pass_ops_len > 0 {
-        let inv_w: f32 = (builtin.lossy_to[f32](GRID_DIM)) / vp.w
-        let inv_h: f32 = (builtin.lossy_to[f32](GRID_DIM)) / vp.h
-
-        // Pass 1: count cell occupancies
-        let mut idx: u32 = 0
-        while idx < st.pass_ops_len {
-            let op_addr = st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))
-            let op = unsafe { ptr_load[RenderPassOpC](builtin.lossy_to[i64](op_addr), 0) }
-            if op.visible != 0 {
-                let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
-                if vis.w > 0.0 && vis.h > 0.0 {
-                    let gx0 = clamp_i32(builtin.lossy_to[i32]((vis.x - vp.x) * inv_w), 0, GRID_DIM - 1)
-                    let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
-                    let gx1 = clamp_i32(builtin.lossy_to[i32](rx * inv_w), gx0, GRID_DIM - 1)
-                    let gy0 = clamp_i32(builtin.lossy_to[i32]((vis.y - vp.y) * inv_h), 0, GRID_DIM - 1)
-                    let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
-                    let gy1 = clamp_i32(builtin.lossy_to[i32](ry * inv_h), gy0, GRID_DIM - 1)
-                    let mut gy = gy0
-                    while gy <= gy1 {
-                        let mut gx = gx0
-                        while gx <= gx1 {
-                            let cell_p1 = (builtin.lossy_to[usize](gy * GRID_DIM + gx)).wrapping_add(1)
-                            let off_addr = st.grid_offsets_ptr.wrapping_add(cell_p1.wrapping_mul(4))
-                            let cur_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](off_addr), 0) }
-                            unsafe { ptr_store[u32](builtin.lossy_to[i64](off_addr), 0, cur_cnt + 1) }
-                            gx = gx + 1
-                        }
-                        gy = gy + 1
-                    }
-                }
-            }
-            idx = idx + 1
-        }
-
-        // Prefix sum
-        let mut c: usize = 0
-        while c < GRID_CELLS {
-            let a0 = st.grid_offsets_ptr.wrapping_add(c.wrapping_mul(4))
-            let a1 = st.grid_offsets_ptr.wrapping_add((c.wrapping_add(1)).wrapping_mul(4))
-            let v0 = unsafe { ptr_load[u32](builtin.lossy_to[i64](a0), 0) }
-            let v1 = unsafe { ptr_load[u32](builtin.lossy_to[i64](a1), 0) }
-            unsafe {
-                ptr_store[u32](builtin.lossy_to[i64](a1), 0, v0 + v1)
-                ptr_store[u32](builtin.lossy_to[i64](st.grid_cursors_ptr.wrapping_add(c.wrapping_mul(4))), 0, v0)
-            }
-            c = c.wrapping_add(1)
-        }
-
-        let total_entries = unsafe { ptr_load[u32](builtin.lossy_to[i64](st.grid_offsets_ptr.wrapping_add(GRID_CELLS.wrapping_mul(4))), 0) }
-        let entries = st.grid_entries
-        let mut ei: u32 = 0
-        while ei < total_entries {
-            entries.push(0)
-            ei = ei + 1
-        }
-
-        // Pass 2: scatter region indices
-        idx = 0
-        while idx < st.pass_ops_len {
-            let op_addr = st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))
-            let op = unsafe { ptr_load[RenderPassOpC](builtin.lossy_to[i64](op_addr), 0) }
-            if op.visible != 0 {
-                let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
-                if vis.w > 0.0 && vis.h > 0.0 {
-                    let gx0 = clamp_i32(builtin.lossy_to[i32]((vis.x - vp.x) * inv_w), 0, GRID_DIM - 1)
-                    let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
-                    let gx1 = clamp_i32(builtin.lossy_to[i32](rx * inv_w), gx0, GRID_DIM - 1)
-                    let gy0 = clamp_i32(builtin.lossy_to[i32]((vis.y - vp.y) * inv_h), 0, GRID_DIM - 1)
-                    let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
-                    let gy1 = clamp_i32(builtin.lossy_to[i32](ry * inv_h), gy0, GRID_DIM - 1)
-                    let mut gy = gy0
-                    while gy <= gy1 {
-                        let mut gx = gx0
-                        while gx <= gx1 {
-                            let cell = builtin.lossy_to[usize](gy * GRID_DIM + gx)
-                            let cur_addr = st.grid_cursors_ptr.wrapping_add(cell.wrapping_mul(4))
-                            let write_pos = unsafe { ptr_load[u32](builtin.lossy_to[i64](cur_addr), 0) }
-                            let _ = entries.set(write_pos as i64, idx)
-                            unsafe { ptr_store[u32](builtin.lossy_to[i64](cur_addr), 0, write_pos + 1) }
-                            gx = gx + 1
-                        }
-                        gy = gy + 1
-                    }
-                }
-            }
-            idx = idx + 1
-        }
-        st.grid_entries = entries
-        st.grid_ready = true
+        return false
     }
 
-    st.geometry_dirty = false
-    return st
+    fn hit_test_self(
+        mut self,
+        vp: SceneRectC,
+        x: f32, y: f32,
+        out_op: usize, out_local_x: usize, out_local_y: usize,
+    ) -> u32 {
+        let st = self.rebuild_render_pass_and_grid(vp)
+
+        let mut begin: u32 = 0
+        let mut k = st.pass_ops_len
+        if st.grid_ready {
+            if !rect_contains(st.indexed_vp, x, y) { return 0 }
+            let gx = clamp_i32(builtin.lossy_to[i32]((x - st.indexed_vp.x) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.w)), 0, GRID_DIM - 1)
+            let gy = clamp_i32(builtin.lossy_to[i32]((y - st.indexed_vp.y) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.h)), 0, GRID_DIM - 1)
+            let cell = builtin.to[i64](gy * GRID_DIM + gx)
+            let offsets = self.offsets.as_slice()
+            begin = offsets[cell]
+            k = offsets[cell + 1]
+        }
+
+        // Both the grid and the fallback visit candidates in reverse paint order.
+        while k > begin {
+            k = k - 1
+            let idx = if st.grid_ready { st.grid_entries.get(k as i64) ?? 0 } else { k }
+            let op = self.pass_op(idx)
+            if op.visible == 0 || !rect_contains(op.clip_rect, x, y) || !rect_contains(op.world_bounds, x, y) {
+                continue
+            }
+            let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
+            if ok && rect_contains(op.local_bounds, lx, ly) {
+                write_scene_output[RenderPassOpC](out_op, op)
+                write_scene_output[f32](out_local_x, lx)
+                write_scene_output[f32](out_local_y, ly)
+                return op.node_id
+            }
+        }
+        return 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -492,12 +590,13 @@ fn rebuild_render_pass_and_grid(mut st: SceneCoreRaw, vp: SceneRectC) -> SceneCo
 @io
 @export
 pub fn kova_scene_create(flags: u32) -> usize {
-    let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneCoreRaw]())) }
+    let pages = PinnedBuffer[usize].try_zeroed(builtin.lossy_to[i64](PAGE_COUNT), 0) catch { return 0 }
+    let cells = builtin.lossy_to[i64](GRID_CELLS)
+    let offsets = PinnedBuffer[u32].try_zeroed(cells + 1, 0) catch { return 0 }
+    let cursors = PinnedBuffer[u32].try_zeroed(cells, 0) catch { return 0 }
+    let scratch = PinnedBuffer[u64].try_zeroed(2, 0) catch { return 0 }
+    let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneStorage]())) }
     if raw_ptr == 0 { return 0 }
-    let pages_dir = unsafe { kova_pal_calloc(PAGE_COUNT, 8) }
-    let grid_offs = unsafe { kova_pal_calloc(GRID_CELLS + 1, 4) }
-    let grid_curs = unsafe { kova_pal_calloc(GRID_CELLS, 4) }
-    let scratch = unsafe { kova_pal_calloc(2, 8) }
     let vpool = sc_pool_new()
     let st = SceneCoreRaw {
         flags: flags,
@@ -509,11 +608,12 @@ pub fn kova_scene_create(flags: u32) -> usize {
         roots: ScVec[u32].new_in(vpool),
         nodes: ScVec[SceneNode].new_in(vpool),
         free_slots: ScVec[u32].new_in(vpool),
-        pages_dir_ptr: pages_dir,
+        pages_dir_ptr: pages.ptr_addr(),
         sparse_ids: ScVec[u32].new_in(vpool),
         sparse_slots: ScVec[u32].new_in(vpool),
         retired_last: ScVec[u32].new_in(vpool),
         geometry_dirty: true,
+        pass_dirty: true,
         indexed_vp: zero_rect(),
         pass_ops_ptr: 0,
         pass_ops_cap: 0,
@@ -521,83 +621,91 @@ pub fn kova_scene_create(flags: u32) -> usize {
         pass_dense_ptr: 0,
         pass_node_ids: ScVec[u32].new_in(vpool),
         grid_ready: false,
-        grid_offsets_ptr: grid_offs,
-        grid_cursors_ptr: grid_curs,
+        grid_offsets_ptr: offsets.ptr_addr(),
+        grid_cursors_ptr: cursors.ptr_addr(),
         grid_entries: ScVec[u32].new_in(vpool),
-        scratch_ptr: scratch,
+        scratch_ptr: scratch.ptr_addr(),
         vec_pool_ptr: vpool,
     }
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](raw_ptr), 0, st) }
+    let storage = scene_storage(raw_ptr)
+    unsafe {
+        *storage = SceneStorage {
+            header: st,
+            pages: move pages,
+            offsets: move offsets,
+            cursors: move cursors,
+            scratch: move scratch,
+            ops: PinnedBuffer[RenderPassOpC].new(),
+        }
+    }
     return raw_ptr
 }
 
-fn clear_scene_state(mut st: SceneCoreRaw) -> SceneCoreRaw {
-    let mut i: i64 = 0
-    while i < st.nodes.len() {
-        match st.nodes.get(i) {
-            Some(n) => {
-                if n.alive { free_node_buffers(n) }
-            }
-            None => {}
-        }
-        i = i + 1
-    }
-    if st.pages_dir_ptr != 0 {
-        let mut p: usize = 0
-        while p < PAGE_COUNT {
-            let off = p.wrapping_mul(8)
-            let page_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](st.pages_dir_ptr.wrapping_add(off)), 0) }
-            if page_ptr != 0 {
-                unsafe {
-                    kova_pal_free(page_ptr)
-                    ptr_store[usize](builtin.lossy_to[i64](st.pages_dir_ptr.wrapping_add(off)), 0, 0)
+impl SceneStorage {
+    fn clear_scene_state(mut self) -> void {
+        let mut st = self.header
+        let mut i: i64 = 0
+        while i < st.nodes.len() {
+            match st.nodes.get(i) {
+                Some(n) => {
+                    if n.alive { free_node_buffers(n) }
                 }
+                None => {}
             }
-            p = p.wrapping_add(1)
+            i = i + 1
         }
+        let mut p: i64 = 0
+        while p < self.pages.len() {
+            let page = self.pages.as_slice()[p]
+            if page != 0 {
+                free_pal_buf(page)
+                self.pages.set(p, 0) catch { assert_msg(false, "scene buffer index out of bounds") }
+            }
+            p += 1
+        }
+        self.ops.clear()
+        sc_pool_free_all(st.vec_pool_ptr)
+        let vpool = st.vec_pool_ptr
+        st.live_count = 0
+        st.next_generation = 1
+        st.batch_epoch = 0
+        st.focused_id = 0
+        st.roots = ScVec[u32].new_in(vpool)
+        st.nodes = ScVec[SceneNode].new_in(vpool)
+        st.free_slots = ScVec[u32].new_in(vpool)
+        st.sparse_ids = ScVec[u32].new_in(vpool)
+        st.sparse_slots = ScVec[u32].new_in(vpool)
+        st.retired_last = ScVec[u32].new_in(vpool)
+        st.geometry_dirty = true
+        st.pass_dirty = true
+        st.indexed_vp = zero_rect()
+        st.pass_ops_ptr = 0
+        st.pass_ops_cap = 0
+        st.pass_ops_len = 0
+        st.pass_node_ids = ScVec[u32].new_in(vpool)
+        st.grid_ready = false
+        st.grid_entries = ScVec[u32].new_in(vpool)
+        self.header = st
     }
-    sc_pool_free_all(st.vec_pool_ptr)
-    let vpool = st.vec_pool_ptr
-    st.live_count = 0
-    st.next_generation = 1
-    st.batch_epoch = 0
-    st.focused_id = 0
-    st.roots = ScVec[u32].new_in(vpool)
-    st.nodes = ScVec[SceneNode].new_in(vpool)
-    st.free_slots = ScVec[u32].new_in(vpool)
-    st.sparse_ids = ScVec[u32].new_in(vpool)
-    st.sparse_slots = ScVec[u32].new_in(vpool)
-    st.retired_last = ScVec[u32].new_in(vpool)
-    st.geometry_dirty = true
-    st.indexed_vp = zero_rect()
-    st.pass_ops_len = 0
-    st.pass_node_ids = ScVec[u32].new_in(vpool)
-    st.grid_ready = false
-    st.grid_entries = ScVec[u32].new_in(vpool)
-    return st
 }
 
 @io
 @export
 pub fn kova_scene_clear(scene: usize) -> void {
     if scene == 0 { return }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    let next = clear_scene_state(st)
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, next) }
+    unsafe { (*scene_storage(scene)).clear_scene_state() }
 }
 
 @io
 @export
 pub fn kova_scene_destroy(scene: usize) -> void {
     if scene == 0 { return }
-    let st = clear_scene_state(unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) })
-    if st.pages_dir_ptr != 0 { unsafe { kova_pal_free(st.pages_dir_ptr) } }
-    if st.pass_ops_ptr != 0 { unsafe { kova_pal_free(st.pass_ops_ptr) } }
-    if st.grid_offsets_ptr != 0 { unsafe { kova_pal_free(st.grid_offsets_ptr) } }
-    if st.grid_cursors_ptr != 0 { unsafe { kova_pal_free(st.grid_cursors_ptr) } }
-    if st.scratch_ptr != 0 { unsafe { kova_pal_free(st.scratch_ptr) } }
-    sc_pool_destroy(st.vec_pool_ptr)
-    unsafe { kova_pal_free(scene) }
+    kova_scene_clear(scene)
+    sc_pool_destroy(scene_header(scene).vec_pool_ptr)
+    unsafe {
+        builtin.drop_in_place[SceneStorage](*scene_storage(scene))
+        kova_pal_free(scene)
+    }
 }
 
 @export
@@ -792,7 +900,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
                 creates: 0, removes: 0, moves: 0, bounds_ops: 0, text_ops: 0, paint_ops: 0,
                 repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
             }
-            unsafe { ptr_store[SceneApplyStatsC](builtin.lossy_to[i64](out_stats), 0, zero_st) }
+            write_scene_output[SceneApplyStatsC](out_stats, zero_st)
         }
         return SCENE_OK
     }
@@ -811,17 +919,17 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
     }
     let table_off = MOUNT_HEADER_BYTES.wrapping_add((op_count as usize).wrapping_mul(MOUNT_OP_BYTES))
 
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     if op_count == 0 {
         st.retired_last.clear()
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        publish_header(scene, st)
         if out_stats != 0 {
             let zero_st = SceneApplyStatsC {
                 op_count: 0, dirty_composite: 0, dirty_paint: 0, dirty_layout: 0, dirty_tree: 0,
                 creates: 0, removes: 0, moves: 0, bounds_ops: 0, text_ops: 0, paint_ops: 0,
                 repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
             }
-            unsafe { ptr_store[SceneApplyStatsC](builtin.lossy_to[i64](out_stats), 0, zero_st) }
+            write_scene_output[SceneApplyStatsC](out_stats, zero_st)
         }
         return SCENE_OK
     }
@@ -849,6 +957,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
         repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
     }
 
+    let mut pass_changed = false
     let mut i: u32 = 0
     while i < op_count {
         let op_off = MOUNT_HEADER_BYTES.wrapping_add((i as usize).wrapping_mul(MOUNT_OP_BYTES))
@@ -989,6 +1098,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
         } else if opcode == OP_SET_PAINT {
             stats.dirty_paint = stats.dirty_paint + 1
             stats.paint_ops = stats.paint_ops + 1
+            pass_changed = true
             let slot = map_lookup_slot(st, id)
             let mut node = node_at(st.nodes, (slot - 1) as i64)
             node.paint = ScenePaintC {
@@ -1032,7 +1142,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
             let copied_ptr = alloc_copy_bytes_nul(t_src, t_len)
 
             if node_is_editing(st, node) {
-                if node.deferred.text_ptr != 0 { unsafe { kova_pal_free(node.deferred.text_ptr) } }
+                free_pal_buf(node.deferred.text_ptr)
                 node.deferred = DeferredText {
                     pending: true,
                     text_ptr: copied_ptr,
@@ -1045,12 +1155,10 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
                     tabular_nums: tab,
                 }
             } else {
-                if node.deferred.text_ptr != 0 {
-                    unsafe { kova_pal_free(node.deferred.text_ptr) }
-                    node.deferred.text_ptr = 0
-                }
+                free_pal_buf(node.deferred.text_ptr)
+                node.deferred.text_ptr = 0
                 node.deferred.pending = false
-                if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+                free_pal_buf(node.text_ptr)
                 node.text_ptr = copied_ptr
                 node.text_len = t_len
                 node.font_token = ftok
@@ -1059,11 +1167,13 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
                 node.text_origin_x = ox
                 node.text_origin_y = oy
                 node.tabular_nums = tab
+                pass_changed = true
             }
             let _ = st.nodes.set((slot - 1) as i64, node)
         } else if opcode == OP_SET_REPAINT_LAYER {
             stats.dirty_paint = stats.dirty_paint + 1
             stats.repaint_layer_ops = stats.repaint_layer_ops + 1
+            pass_changed = true
             let slot = map_lookup_slot(st, id)
             let mut node = node_at(st.nodes, (slot - 1) as i64)
             node.repaint_layer = read_le32(bytes, op_off.wrapping_add(8)) != 0
@@ -1080,18 +1190,19 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
             let n_end = read_le32(bytes, op_off.wrapping_add(8))
             let n_len = read_le32(bytes, op_off.wrapping_add(12))
             let n_src = if n_len > 0 { bytes.wrapping_add(len.wrapping_sub(n_end as usize)) } else { 0 }
-            if node.name_ptr != 0 { unsafe { kova_pal_free(node.name_ptr) } }
+            free_pal_buf(node.name_ptr)
             node.name_ptr = alloc_copy_bytes_nul(n_src, n_len)
             node.name_len = n_len
             let _ = st.nodes.set((slot - 1) as i64, node)
         } else if opcode == OP_SET_TEXT_SPANS {
             stats.dirty_paint = stats.dirty_paint + 1
+            pass_changed = true
             let slot = map_lookup_slot(st, id)
             let mut node = node_at(st.nodes, (slot - 1) as i64)
             let s_end = read_le32(bytes, op_off.wrapping_add(8))
             let s_cnt = read_le32(bytes, op_off.wrapping_add(12))
             let s_src = if s_cnt > 0 { bytes.wrapping_add(len.wrapping_sub(s_end as usize)) } else { 0 }
-            if node.spans_ptr != 0 { unsafe { kova_pal_free(node.spans_ptr) } }
+            free_pal_buf(node.spans_ptr)
             node.spans_ptr = alloc_copy_spans(s_src, s_cnt)
             node.span_count = s_cnt
             let _ = st.nodes.set((slot - 1) as i64, node)
@@ -1100,13 +1211,13 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
     }
 
     stats.retired_count = builtin.lossy_to[u32](st.retired_last.len())
+    publish_header(scene, st)
     if stats.geometry_changed != 0 {
-        st.geometry_dirty = true
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
+    } else if pass_changed {
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(false) }
     }
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
-    if out_stats != 0 {
-        unsafe { ptr_store[SceneApplyStatsC](builtin.lossy_to[i64](out_stats), 0, stats) }
-    }
+    write_scene_output[SceneApplyStatsC](out_stats, stats)
     return SCENE_OK
 }
 
@@ -1117,15 +1228,15 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
 @export
 pub fn kova_scene_set_global_editing(scene: usize, editing: bool) -> void {
     if scene == 0 { return }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     st.global_editing = editing
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
 }
 
 @export
 pub fn kova_scene_set_node_editing(scene: usize, node_id: u32, focused: bool, composing: bool) -> bool {
     if scene == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return false }
     let mut node = node_at(st.nodes, (slot - 1) as i64)
@@ -1133,14 +1244,14 @@ pub fn kova_scene_set_node_editing(scene: usize, node_id: u32, focused: bool, co
     node.edit_focused = focused
     node.edit_composing = composing
     let _ = st.nodes.set((slot - 1) as i64, node)
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
     return true
 }
 
 @export
 pub fn kova_scene_is_node_editing(scene: usize, node_id: u32) -> bool {
     if scene == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return false }
     let node = node_at(st.nodes, (slot - 1) as i64)
@@ -1150,7 +1261,7 @@ pub fn kova_scene_is_node_editing(scene: usize, node_id: u32) -> bool {
 @export
 pub fn kova_scene_deferred_text_count(scene: usize) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let mut cnt: u32 = 0
     let mut i: i64 = 0
     while i < st.nodes.len() {
@@ -1167,14 +1278,14 @@ pub fn kova_scene_deferred_text_count(scene: usize) -> u32 {
 @export
 pub fn kova_scene_flush_deferred_text(scene: usize) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let mut flushed: u32 = 0
     let mut i: i64 = 0
     while i < st.nodes.len() {
         match st.nodes.get(i) {
             Some(mut n) => {
                 if n.alive && n.deferred.pending && !node_is_editing(st, n) {
-                    if n.text_ptr != 0 { unsafe { kova_pal_free(n.text_ptr) } }
+                    free_pal_buf(n.text_ptr)
                     n.text_ptr = n.deferred.text_ptr
                     n.text_len = n.deferred.text_len
                     n.font_token = n.deferred.font_token
@@ -1193,7 +1304,10 @@ pub fn kova_scene_flush_deferred_text(scene: usize) -> u32 {
         }
         i = i + 1
     }
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
+    if flushed > 0 {
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(false) }
+    }
     return flushed
 }
 
@@ -1204,14 +1318,14 @@ pub fn kova_scene_flush_deferred_text(scene: usize) -> u32 {
 @export
 pub fn kova_scene_node_count(scene: usize) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     return st.live_count
 }
 
 @export
 pub fn kova_scene_root(scene: usize) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     if st.roots.len() == 0 { return 0 }
     return st.roots.get(0) ?? 0
 }
@@ -1219,31 +1333,21 @@ pub fn kova_scene_root(scene: usize) -> u32 {
 @export
 pub fn kova_scene_roots(scene: usize, out_ids: usize, cap: u32) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    let total = builtin.lossy_to[u32](st.roots.len())
-    if out_ids != 0 && cap > 0 {
-        let n = if total < cap { total } else { cap }
-        let mut i: u32 = 0
-        while i < n {
-            let v = st.roots.get(i as i64) ?? 0
-            unsafe { ptr_store[u32](builtin.lossy_to[i64](out_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, v) }
-            i = i + 1
-        }
-    }
-    return total
+    let st = scene_header(scene)
+    return copy_scene_ids(st.roots, out_ids, cap)
 }
 
 @export
 pub fn kova_scene_contains(scene: usize, node_id: u32) -> bool {
     if scene == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     return map_lookup_slot(st, node_id) != 0
 }
 
 @export
 pub fn kova_scene_get_node(scene: usize, node_id: u32, out_node: usize) -> bool {
     if scene == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return false }
     if out_node != 0 {
@@ -1279,7 +1383,7 @@ pub fn kova_scene_get_node(scene: usize, node_id: u32, out_node: usize) -> bool 
             text_len: n.text_len,
             span_count: n.span_count,
         }
-        unsafe { ptr_store[SceneNodeSnapshotC](builtin.lossy_to[i64](out_node), 0, snap) }
+        write_scene_output[SceneNodeSnapshotC](out_node, snap)
     }
     return true
 }
@@ -1287,131 +1391,91 @@ pub fn kova_scene_get_node(scene: usize, node_id: u32, out_node: usize) -> bool 
 @export
 pub fn kova_scene_children(scene: usize, node_id: u32, out_ids: usize, cap: u32) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
-    let total = builtin.lossy_to[u32](n.children.len())
-    if out_ids != 0 && cap > 0 {
-        let cnt = if total < cap { total } else { cap }
-        let mut i: u32 = 0
-        while i < cnt {
-            let cid = n.children.get(i as i64) ?? 0
-            unsafe { ptr_store[u32](builtin.lossy_to[i64](out_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, cid) }
-            i = i + 1
-        }
-    }
-    return total
+    return copy_scene_ids(n.children, out_ids, cap)
 }
 
 @io
 @export
 pub fn kova_scene_paint_children(scene: usize, node_id: u32, out_ids: usize, cap: u32) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
     let ord = ordered_children_ids(st, n.children)
-    let total = builtin.lossy_to[u32](ord.len())
-    if out_ids != 0 && cap > 0 {
-        let cnt = if total < cap { total } else { cap }
-        let mut i: u32 = 0
-        while i < cnt {
-            let cid = ord.get(i as i64) ?? 0
-            unsafe { ptr_store[u32](builtin.lossy_to[i64](out_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, cid) }
-            i = i + 1
-        }
-    }
-    ord.free()
-    return total
+    defer ord.free()
+    return copy_scene_ids(ord, out_ids, cap)
 }
 
 @io
 @export
 pub fn kova_scene_preorder(scene: usize, out_ids: usize, cap: u32) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let order = collect_preorder_ids(st)
-    let total = builtin.lossy_to[u32](order.len())
-    if out_ids != 0 && cap > 0 {
-        let cnt = if total < cap { total } else { cap }
-        let mut i: u32 = 0
-        while i < cnt {
-            let id = order.get(i as i64) ?? 0
-            unsafe { ptr_store[u32](builtin.lossy_to[i64](out_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, id) }
-            i = i + 1
-        }
-    }
-    order.free()
-    return total
+    defer order.free()
+    return copy_scene_ids(order, out_ids, cap)
 }
 
 @export
 pub fn kova_scene_retired_nodes(scene: usize, out_ids: usize, cap: u32) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    let total = builtin.lossy_to[u32](st.retired_last.len())
-    if out_ids != 0 && cap > 0 {
-        let cnt = if total < cap { total } else { cap }
-        let mut i: u32 = 0
-        while i < cnt {
-            let id = st.retired_last.get(i as i64) ?? 0
-            unsafe { ptr_store[u32](builtin.lossy_to[i64](out_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, id) }
-            i = i + 1
-        }
-    }
-    return total
+    let st = scene_header(scene)
+    return copy_scene_ids(st.retired_last, out_ids, cap)
 }
 
 @export
 pub fn kova_scene_node_name(scene: usize, node_id: u32, out_len: usize) -> usize {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
-    if out_len != 0 { unsafe { ptr_store[u32](builtin.lossy_to[i64](out_len), 0, n.name_len) } }
+    write_scene_output[u32](out_len, n.name_len)
     return n.name_ptr
 }
 
 @export
 pub fn kova_scene_node_role_desc(scene: usize, node_id: u32, out_len: usize) -> usize {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
-    if out_len != 0 { unsafe { ptr_store[u32](builtin.lossy_to[i64](out_len), 0, n.role_desc_len) } }
+    write_scene_output[u32](out_len, n.role_desc_len)
     return n.role_desc_ptr
 }
 
 @export
 pub fn kova_scene_node_text(scene: usize, node_id: u32, out_len: usize) -> usize {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
-    if out_len != 0 { unsafe { ptr_store[u32](builtin.lossy_to[i64](out_len), 0, n.text_len) } }
+    write_scene_output[u32](out_len, n.text_len)
     return n.text_ptr
 }
 
 @export
 pub fn kova_scene_node_text_spans(scene: usize, node_id: u32, out_count: usize) -> usize {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
-    if out_count != 0 { unsafe { ptr_store[u32](builtin.lossy_to[i64](out_count), 0, n.span_count) } }
+    write_scene_output[u32](out_count, n.span_count)
     return n.spans_ptr
 }
 
 @export
 pub fn kova_scene_set_scroll_offset(scene: usize, node_id: u32, scroll_x: f32, scroll_y: f32) -> bool {
     if scene == 0 || !is_finite_f32(scroll_x) || !is_finite_f32(scroll_y) { return false }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return false }
     let mut n = node_at(st.nodes, (slot - 1) as i64)
@@ -1420,15 +1484,15 @@ pub fn kova_scene_set_scroll_offset(scene: usize, node_id: u32, scroll_x: f32, s
     n.presented_comp.scroll_x = scroll_x
     n.presented_comp.scroll_y = scroll_y
     let _ = st.nodes.set((slot - 1) as i64, n)
-    st.geometry_dirty = true
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
+    unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
     return true
 }
 
 @export
 pub fn kova_scene_set_node_composite_prop(scene: usize, node_id: u32, prop_kind: u32, value: f32) -> bool {
     if scene == 0 || !is_finite_f32(value) || prop_kind > 2 { return false }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     let slot = map_lookup_slot(st, node_id)
     if slot == 0 { return false }
     let mut n = node_at(st.nodes, (slot - 1) as i64)
@@ -1443,8 +1507,8 @@ pub fn kova_scene_set_node_composite_prop(scene: usize, node_id: u32, prop_kind:
         n.presented_comp.scroll_y = value
     }
     let _ = st.nodes.set((slot - 1) as i64, n)
-    st.geometry_dirty = true
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
+    unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
     return true
 }
 
@@ -1455,9 +1519,7 @@ pub fn kova_scene_set_node_composite_prop(scene: usize, node_id: u32, prop_kind:
 @export
 pub fn kova_scene_mark_geometry_dirty(scene: usize) -> void {
     if scene == 0 { return }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    st.geometry_dirty = true
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
 }
 
 @io
@@ -1466,9 +1528,7 @@ pub fn kova_scene_build_render_pass(scene: usize, vx: f32, vy: f32, vw: f32, vh:
     if scene == 0 { return false }
     let vp = SceneRectC { x: vx, y: vy, w: vw, h: vh }
     if !valid_rect_impl(vp) { return false }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    st = rebuild_render_pass_and_grid(st, vp)
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    let st = unsafe { (*scene_storage(scene)).rebuild_render_pass_and_grid(vp) }
     if out_batch != 0 {
         let batch = RenderPassBatchC {
             ops: st.pass_ops_ptr,
@@ -1476,7 +1536,7 @@ pub fn kova_scene_build_render_pass(scene: usize, vx: f32, vy: f32, vw: f32, vh:
             pad0: 0,
             viewport: vp,
         }
-        unsafe { ptr_store[RenderPassBatchC](builtin.lossy_to[i64](out_batch), 0, batch) }
+        write_scene_output[RenderPassBatchC](out_batch, batch)
     }
     return true
 }
@@ -1484,20 +1544,7 @@ pub fn kova_scene_build_render_pass(scene: usize, vx: f32, vy: f32, vw: f32, vh:
 @export
 pub fn kova_scene_find_pass_op(scene: usize, node_id: u32, out_op: usize) -> bool {
     if scene == 0 || node_id == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    let stride = builtin.lossy_to[usize](sizeof[RenderPassOpC]())
-    let mut i: u32 = 0
-    while i < st.pass_ops_len {
-        if (st.pass_node_ids.get(i as i64) ?? 0) == node_id {
-            if out_op != 0 {
-                let op = unsafe { ptr_load[RenderPassOpC](builtin.lossy_to[i64](st.pass_ops_ptr.wrapping_add((i as usize).wrapping_mul(stride))), 0) }
-                unsafe { ptr_store[RenderPassOpC](builtin.lossy_to[i64](out_op), 0, op) }
-            }
-            return true
-        }
-        i = i + 1
-    }
-    return false
+    return unsafe { (*scene_storage(scene)).find_pass_op_self(node_id, out_op) }
 }
 
 @io
@@ -1511,53 +1558,7 @@ pub fn kova_scene_hit_test(
     if scene == 0 || !is_finite_f32(x) || !is_finite_f32(y) { return 0 }
     let vp = SceneRectC { x: vx, y: vy, w: vw, h: vh }
     if !valid_rect_impl(vp) { return 0 }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    st = rebuild_render_pass_and_grid(st, vp)
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
-
-    let stride = builtin.lossy_to[usize](sizeof[RenderPassOpC]())
-    if st.grid_ready {
-        if !scene_rect_contains(st.indexed_vp, x, y) { return 0 }
-        let gx = clamp_i32(builtin.lossy_to[i32]((x - st.indexed_vp.x) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.w)), 0, GRID_DIM - 1)
-        let gy = clamp_i32(builtin.lossy_to[i32]((y - st.indexed_vp.y) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.h)), 0, GRID_DIM - 1)
-        let cell = builtin.lossy_to[usize](gy * GRID_DIM + gx)
-        let begin = unsafe { ptr_load[u32](builtin.lossy_to[i64](st.grid_offsets_ptr.wrapping_add(cell.wrapping_mul(4))), 0) }
-        let end = unsafe { ptr_load[u32](builtin.lossy_to[i64](st.grid_offsets_ptr.wrapping_add((cell.wrapping_add(1)).wrapping_mul(4))), 0) }
-        let mut k = end
-        while k > begin {
-            k = k - 1
-            let idx = st.grid_entries.get(k as i64) ?? 0
-            let op = unsafe { ptr_load[RenderPassOpC](builtin.lossy_to[i64](st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))), 0) }
-            if !scene_rect_contains(op.clip_rect, x, y) || !scene_rect_contains(op.world_bounds, x, y) {
-                continue
-            }
-            let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
-            if ok && scene_rect_contains(op.local_bounds, lx, ly) {
-                if out_op != 0 { unsafe { ptr_store[RenderPassOpC](builtin.lossy_to[i64](out_op), 0, op) } }
-                if out_local_x != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_x), 0, lx) } }
-                if out_local_y != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_y), 0, ly) } }
-                return op.node_id
-            }
-        }
-        return 0
-    }
-
-    let mut k = st.pass_ops_len
-    while k > 0 {
-        k = k - 1
-        let op = unsafe { ptr_load[RenderPassOpC](builtin.lossy_to[i64](st.pass_ops_ptr.wrapping_add((k as usize).wrapping_mul(stride))), 0) }
-        if op.visible == 0 || !scene_rect_contains(op.clip_rect, x, y) || !scene_rect_contains(op.world_bounds, x, y) {
-            continue
-        }
-        let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
-        if ok && scene_rect_contains(op.local_bounds, lx, ly) {
-            if out_op != 0 { unsafe { ptr_store[RenderPassOpC](builtin.lossy_to[i64](out_op), 0, op) } }
-            if out_local_x != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_x), 0, lx) } }
-            if out_local_y != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_y), 0, ly) } }
-            return op.node_id
-        }
-    }
-    return 0
+    return unsafe { (*scene_storage(scene)).hit_test_self(vp, x, y, out_op, out_local_x, out_local_y) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,12 +1586,20 @@ pub fn kova_scene_configure_node_spring(
     damping: f32,
     omega_rad_s: f32,
 ) -> bool {
-    return scene_spring_configure_node_spring(scene, node_id, stiffness, damping, omega_rad_s)
+    let ok = scene_spring_configure_node_spring(scene, node_id, stiffness, damping, omega_rad_s)
+    if ok && scene != 0 && scene_header(scene).geometry_dirty {
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
+    }
+    return ok
 }
 
 @export
 pub fn kova_scene_step_springs(scene: usize, dt_sec: f32) -> u32 {
-    return scene_spring_step_springs(scene, dt_sec)
+    let active = scene_spring_step_springs(scene, dt_sec)
+    if scene != 0 && scene_header(scene).geometry_dirty {
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(true) }
+    }
+    return active
 }
 
 @export
@@ -1605,24 +1614,24 @@ pub fn kova_scene_springs_active(scene: usize) -> bool {
 @export
 pub fn kova_scene_focus(scene: usize, node_id: u32) -> bool {
     if scene == 0 { return false }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     if node_id != 0 && map_lookup_slot(st, node_id) == 0 { return false }
     st.focused_id = node_id
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
     return true
 }
 
 @export
 pub fn kova_scene_focused_node(scene: usize) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     return st.focused_id
 }
 
 @export
 pub fn kova_scene_focus_ancestor(scene: usize, hit_node_id: u32) -> u32 {
     if scene == 0 { return 0 }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     let mut cur = hit_node_id
     while cur != 0 {
         let slot = map_lookup_slot(st, cur)
@@ -1630,7 +1639,7 @@ pub fn kova_scene_focus_ancestor(scene: usize, hit_node_id: u32) -> u32 {
         let n = node_at(st.nodes, (slot - 1) as i64)
         if is_focusable(n.primitive, n.role) {
             st.focused_id = cur
-            unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+            publish_header(scene, st)
             return cur
         }
         cur = n.parent
@@ -1641,59 +1650,18 @@ pub fn kova_scene_focus_ancestor(scene: usize, hit_node_id: u32) -> u32 {
 @io
 @export
 pub fn kova_scene_tab_step(scene: usize, backward: bool) -> u32 {
-    if scene == 0 { return 0 }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
-    let order = collect_preorder_ids(st)
-    let ring = ScVec[u32].new_in(st.vec_pool_ptr)
-    let mut i: i64 = 0
-    while i < order.len() {
-        let id = order.get(i) ?? 0
-        let slot = map_lookup_slot(st, id)
-        if slot != 0 {
-            let n = node_at(st.nodes, (slot - 1) as i64)
-            if is_focusable(n.primitive, n.role) {
-                ring.push(id)
-            }
-        }
-        i = i + 1
-    }
-    order.free()
-    let m = ring.len()
-    if m == 0 {
-        ring.free()
-        st.focused_id = 0
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
-        return 0
-    }
-    let mut cur_idx: i64 = -1
-    i = 0
-    while i < m {
-        if (ring.get(i) ?? 0) == st.focused_id {
-            cur_idx = i
-            break
-        }
-        i = i + 1
-    }
-    let next_idx: i64 = if cur_idx < 0 {
-        if backward { m - 1 } else { 0 }
-    } else if backward {
-        (cur_idx + m - 1) % m
-    } else {
-        (cur_idx + 1) % m
-    }
-    let next_id = ring.get(next_idx) ?? 0
-    ring.free()
-    st.focused_id = next_id
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
-    return next_id
+    return kova_scene_tab_step_web(scene, backward, true)
 }
 
+@io
 @export
 pub fn kova_scene_tab_step_web(scene: usize, backward: bool, wrap: bool) -> u32 {
     if scene == 0 { return 0 }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     let order = collect_preorder_ids(st)
-    let ring = Vec[u32].new()
+    defer order.free()
+    let ring = ScVec[u32].new_in(st.vec_pool_ptr)
+    defer ring.free()
     let mut i: i64 = 0
     while i < order.len() {
         let id = order.get(i) ?? 0
@@ -1709,7 +1677,7 @@ pub fn kova_scene_tab_step_web(scene: usize, backward: bool, wrap: bool) -> u32 
     let m = ring.len()
     if m == 0 {
         st.focused_id = 0
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        publish_header(scene, st)
         return 0
     }
     let mut cur_idx: i64 = -1
@@ -1725,12 +1693,12 @@ pub fn kova_scene_tab_step_web(scene: usize, backward: bool, wrap: bool) -> u32 
         if cur_idx < 0 {
             let entry_id = ring.get(if backward { m - 1 } else { 0 }) ?? 0
             st.focused_id = entry_id
-            unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+            publish_header(scene, st)
             return entry_id
         }
         if (!backward && cur_idx + 1 >= m) || (backward && cur_idx == 0) {
             st.focused_id = 0
-            unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+            publish_header(scene, st)
             return 0
         }
     }
@@ -1743,14 +1711,14 @@ pub fn kova_scene_tab_step_web(scene: usize, backward: bool, wrap: bool) -> u32 
     }
     let next_id = ring.get(next_idx) ?? 0
     st.focused_id = next_id
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
     return next_id
 }
 
 @export
 pub fn kova_scene_accessibility_json(scene: usize, apple_ax_format: bool, out_buf: usize, buf_cap: usize) -> usize {
     if scene == 0 { return write_out_cstr("null", out_buf, buf_cap) }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     if apple_ax_format {
         let b = sb_new()
         sb_str(b, "{\"role\":\"AXGroup\",\"label\":\"\",\"children\":[")
@@ -1786,8 +1754,9 @@ pub fn kova_scene_accessibility_json(scene: usize, apple_ax_format: bool, out_bu
 @export
 pub fn kova_scene_agent_snapshot_json(scene: usize, out_buf: usize, buf_cap: usize) -> usize {
     if scene == 0 { return write_out_cstr("[]", out_buf, buf_cap) }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let order = collect_preorder_ids(st)
+    defer order.free()
     let b = sb_new()
     sb_byte(b, 91)
     let mut emitted: i64 = 0
@@ -1813,7 +1782,6 @@ pub fn kova_scene_agent_snapshot_json(scene: usize, out_buf: usize, buf_cap: usi
         }
         i = i + 1
     }
-    order.free()
     sb_byte(b, 93)
     return write_out_cstr(sb_finish(b), out_buf, buf_cap)
 }
@@ -1828,11 +1796,12 @@ pub fn kova_scene_agent_query_json(
     buf_cap: usize,
 ) -> usize {
     if scene == 0 { return write_out_cstr("{\"ok\":true,\"entries\":[]}", out_buf, buf_cap) }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let qraw = ptr_to_string_len(query_utf8, query_len)
     let needle_text = extract_json_field(qraw, "text")
     let needle_kind = extract_json_field(qraw, "kind")
     let order = collect_preorder_ids(st)
+    defer order.free()
     let b = sb_new()
     sb_str(b, "{\"ok\":true,\"entries\":[")
     let mut emitted: i64 = 0
@@ -1877,7 +1846,6 @@ pub fn kova_scene_agent_query_json(
         }
         i = i + 1
     }
-    order.free()
     sb_str(b, "]}")
     return write_out_cstr(sb_finish(b), out_buf, buf_cap)
 }
@@ -1910,6 +1878,7 @@ fn parse_ref_node_id(st: SceneCoreRaw, ref_s: String) -> u32 {
     }
     // Fallback: match by exact node name
     let order = collect_preorder_ids(st)
+    defer order.free()
     let mut i: i64 = 0
     while i < order.len() {
         let id = order.get(i) ?? 0
@@ -1936,7 +1905,7 @@ pub fn kova_scene_agent_act_json(
     if scene == 0 {
         return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"invalid_scene\"}}", out_buf, buf_cap)
     }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     if st.global_editing {
         return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"human_editing\"}}", out_buf, buf_cap)
     }
@@ -2013,7 +1982,7 @@ pub fn kova_scene_agent_act_json(
         }
         st.last_vax_target = (builtin.to[u64](hid) << 32) | builtin.to[u64](vid)
         st.focused_id = hid
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        publish_header(scene, st)
         let vb = sb_new()
         sb_str(vb, "{\"ok\":true,\"steps\":[{\"ref\":")
         sb_json_str(vb, ref_s)
@@ -2036,15 +2005,16 @@ pub fn kova_scene_agent_act_json(
         if is_focusable(node.primitive, node.role) {
             st.focused_id = target_id
         }
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        publish_header(scene, st)
     } else if action_s == "set_value" || action_s == "set_text" {
         let arg_val = extract_json_field(raw, "args")
         let new_ptr = alloc_cstr(arg_val)
-        if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+        free_pal_buf(node.text_ptr)
         node.text_ptr = new_ptr
         node.text_len = builtin.lossy_to[u32](byte_len(arg_val))
         let _ = st.nodes.set((slot - 1) as i64, node)
-        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        publish_header(scene, st)
+        unsafe { (*scene_storage(scene)).invalidate_render_pass(false) }
     } else {
         return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"unknown_action\"}}", out_buf, buf_cap)
     }
@@ -2073,7 +2043,7 @@ pub fn kova_scene_set_virtual_ax_subtree(
     if scene == 0 || count > MAX_VIRTUAL_AX_ITEMS || (count > 0 && items_ptr == 0) {
         return false
     }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, host_node_id)
     if slot == 0 { return false }
     let mut n = node_at(st.nodes, (slot - 1) as i64)
@@ -2122,7 +2092,7 @@ pub fn kova_scene_set_virtual_ax_subtree(
     n.vax_count = count
     n.vax_gen = n.vax_gen + 1
     let _ = st.nodes.set((slot - 1) as i64, n)
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
     return true
 }
 
@@ -2134,7 +2104,7 @@ pub fn kova_scene_virtual_ax_children(
     cap: u32,
 ) -> u32 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, host_node_id)
     if slot == 0 { return 0 }
     let n = node_at(st.nodes, (slot - 1) as i64)
@@ -2143,9 +2113,8 @@ pub fn kova_scene_virtual_ax_children(
         let mut i: u32 = 0
         while i < lim {
             let vid = vax_item_at(n.vax_ptr, i).virtual_id
-            unsafe {
-                ptr_store[u32](builtin.lossy_to[i64](out_virtual_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, vid)
-            }
+            let dst = out_virtual_ids.wrapping_add((i as usize).wrapping_mul(4))
+            write_scene_output[u32](dst, vid)
             i = i + 1
         }
     }
@@ -2160,7 +2129,7 @@ pub fn kova_scene_get_virtual_ax_item(
     out_item: usize,
 ) -> bool {
     if scene == 0 || out_item == 0 { return false }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, host_node_id)
     if slot == 0 { return false }
     let n = node_at(st.nodes, (slot - 1) as i64)
@@ -2181,7 +2150,7 @@ pub fn kova_scene_get_virtual_ax_item(
                 value_utf8: it.value_ptr,
                 value_len: it.value_len,
             }
-            unsafe { ptr_store[VirtualAxItemC](builtin.lossy_to[i64](out_item), 0, out_c) }
+            write_scene_output[VirtualAxItemC](out_item, out_c)
             return true
         }
         i = i + 1
@@ -2198,18 +2167,17 @@ pub fn kova_scene_hit_test_virtual_ax(
     out_local_x: usize, out_local_y: usize,
 ) -> u64 {
     if scene == 0 { return 0 }
-    let lx_box = unsafe { kova_pal_calloc(2, 4) }
-    if lx_box == 0 { return 0 }
-    defer unsafe { kova_pal_free(lx_box) }
+    let local = PinnedBuffer[f32].try_zeroed(2, 0) catch { return 0 }
+    let lx_box = local.ptr_addr()
     let ly_box = lx_box.wrapping_add(4)
     let hit_host = kova_scene_hit_test(scene, vx, vy, vw, vh, x, y, 0, lx_box, ly_box)
     if hit_host == 0 { return 0 }
-    let lx = unsafe { ptr_load[f32](builtin.lossy_to[i64](lx_box), 0) }
-    let ly = unsafe { ptr_load[f32](builtin.lossy_to[i64](ly_box), 0) }
-    if out_local_x != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_x), 0, lx) } }
-    if out_local_y != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_y), 0, ly) } }
+    let lx = local.as_slice()[0]
+    let ly = local.as_slice()[1]
+    write_scene_output[f32](out_local_x, lx)
+    write_scene_output[f32](out_local_y, ly)
 
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let slot = map_lookup_slot(st, hit_host)
     if slot != 0 {
         let n = node_at(st.nodes, (slot - 1) as i64)
@@ -2217,7 +2185,7 @@ pub fn kova_scene_hit_test_virtual_ax(
         while k > 0 && n.vax_ptr != 0 {
             k = k - 1
             let it = vax_item_at(n.vax_ptr, k)
-            if scene_rect_contains(it.local_bounds, lx, ly) {
+            if rect_contains(it.local_bounds, lx, ly) {
                 return ((hit_host as u64) << 32) | (it.virtual_id as u64)
             }
         }
@@ -2234,7 +2202,7 @@ pub fn kova_scene_dispatch_virtual_ax_action(
     action_len: usize,
 ) -> bool {
     if scene == 0 || backend_node_id == 0 { return false }
-    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let mut st = scene_header(scene)
     if st.global_editing { return false }
     let act = ptr_to_string_len(action_utf8, action_len)
     if act != "click" && act != "press" && act != "focus" && act != "scrollIntoView" && act != "scroll_into_view" { return false }
@@ -2254,14 +2222,14 @@ pub fn kova_scene_dispatch_virtual_ax_action(
     }
     st.last_vax_target = backend_node_id
     st.focused_id = hid
-    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    publish_header(scene, st)
     return true
 }
 
 @export
 pub fn kova_scene_last_virtual_ax_target(scene: usize) -> u64 {
     if scene == 0 { return 0 }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     return st.last_vax_target
 }
 
@@ -2269,6 +2237,7 @@ pub fn kova_scene_last_virtual_ax_target(scene: usize) -> u64 {
 // W2-2 (KOV-1617): Viewport-windowed Web VirtualAxSubtree JSON export (<= 256)
 // ---------------------------------------------------------------------------
 
+@io
 @export
 pub fn kova_scene_web_virtual_ax_json(
     scene: usize,
@@ -2280,8 +2249,9 @@ pub fn kova_scene_web_virtual_ax_json(
     buf_cap: usize,
 ) -> usize {
     if scene == 0 { return write_out_cstr("[]", out_buf, buf_cap) }
-    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let st = scene_header(scene)
     let order = collect_preorder_ids(st)
+    defer order.free()
     let b = sb_new()
     sb_byte(b, 91)
     let mut emitted: u32 = 0

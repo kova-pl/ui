@@ -15,7 +15,6 @@ SDK_TESTS = {
     "kova_app_scopes_tests",
     "kova_hybrid_sdk_tests",
     "kova_hybrid_component_tests",
-    "kova_kview_runtime_link",
     "kova_pure_cdp_dev_host_tests",
     "kova_pure_scene_core_tests",
     "kova_pure_tooling_cli_tests",
@@ -32,7 +31,6 @@ SDK_TESTS = {
     "kova_ui_clock_controller_tests",
     "kova_ui_fmt_lint_tests",
     "kova_ui_gpu_view",
-    "kova_ui_hatch_check",
     "kova_ui_reactive_10k_bench",
     "kova_ui_workbench",
     "kova_ui_workbench_table",
@@ -40,10 +38,12 @@ SDK_TESTS = {
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    required = set(SDK_TESTS)
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "ctest.xml"
         result = subprocess.run([
-            "ctest", *sys.argv[1:], "--no-tests=error",
+            "ctest", *args, "--no-tests=error",
             "--output-on-failure", "--output-junit", str(report),
         ], check=False)
         if not report.is_file():
@@ -51,9 +51,9 @@ def main() -> int:
             return 1
         cases = {case.attrib["name"]: case for case in ET.parse(report).iter("testcase")}
 
-    missing = SDK_TESTS - cases.keys()
+    missing = required - cases.keys()
     unsuccessful = {
-        name for name in SDK_TESTS & cases.keys()
+        name for name in required & cases.keys()
         if cases[name].get("status") != "run"
         or any(cases[name].find(tag) is not None for tag in ("skipped", "failure", "error"))
     }
@@ -62,7 +62,7 @@ def main() -> int:
     if unsuccessful:
         print("SDK CTests without a passing run: " + ", ".join(sorted(unsuccessful)), file=sys.stderr)
     if not missing and not unsuccessful:
-        print(f"All {len(SDK_TESTS)} required SDK CTests ran and passed")
+        print(f"All {len(required)} required SDK CTests ran and passed")
     return result.returncode or int(bool(missing or unsuccessful))
 
 

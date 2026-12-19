@@ -747,3 +747,505 @@ test('ShaderView custom WGSL layer shares single GPUDevice and composites zero-c
   assert.equal(mockGpu.stats.shaderDraws, 1, 'ShaderView custom draw(3) must execute inside same render pass')
   mgr.dispose()
 })
+
+// ---------------------------------------------------------------------------
+// Helpers for Deferred WebGPU Recovery, Single-Context Canvas & Image Tickets
+// ---------------------------------------------------------------------------
+
+function createDeferred() {
+  let resolve, reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function createControllableWebGpuEnv() {
+  const pendingDevices = []
+  const pendingPipelines = []
+  const stats = {
+    devicesCreated: 0,
+    buffersCreated: 0,
+    buffersDestroyed: 0,
+    shaderBuffersCreated: 0,
+    shaderBuffersDestroyed: 0,
+    submits: 0,
+    activeDevice: null,
+  }
+
+  function makeDevice() {
+    stats.devicesCreated++
+    let resolveLost
+    const lost = new Promise(r => { resolveLost = r })
+    let destroyed = false
+    const device = {
+      id: stats.devicesCreated,
+      limits: { maxTextureDimension2D: 8192 },
+      lost,
+      destroy() {
+        if (destroyed) return
+        destroyed = true
+        resolveLost({ reason: 'destroyed', message: 'simulated device.destroy()' })
+      },
+      createShaderModule({ code }) { return { code } },
+      createBindGroupLayout({ entries }) { return { entries } },
+      createPipelineLayout({ bindGroupLayouts }) { return { bindGroupLayouts } },
+      createRenderPipelineAsync(desc) {
+        const d = createDeferred()
+        const entryPoint = desc.vertex?.entryPoint
+        pendingPipelines.push({
+          entryPoint,
+          resolve: () => d.resolve({ desc, entryPoint }),
+          reject: (e) => d.reject(e),
+        })
+        return d.promise
+      },
+      createSampler(desc) { return { desc } },
+      createTexture(desc) {
+        return { desc, createView: () => ({ textureDesc: desc }), destroy() {} }
+      },
+      createBuffer(desc) {
+        const isShaderUniform = desc.size === 16
+        stats.buffersCreated++
+        if (isShaderUniform) stats.shaderBuffersCreated++
+        let bufDestroyed = false
+        return {
+          size: desc.size,
+          usage: desc.usage,
+          destroy() {
+            if (bufDestroyed) return
+            bufDestroyed = true
+            stats.buffersDestroyed++
+            if (isShaderUniform) stats.shaderBuffersDestroyed++
+          },
+        }
+      },
+      createBindGroup(desc) { return { desc } },
+      createCommandEncoder() {
+        if (destroyed) throw new Error('GPUDevice is lost')
+        return {
+          beginRenderPass(desc) {
+            return {
+              desc,
+              setPipeline() {},
+              setBindGroup() {},
+              setScissorRect() {},
+              draw() {},
+              end() {},
+            }
+          },
+          finish() { return { ok: true } },
+        }
+      },
+      queue: {
+        writeBuffer() {},
+        writeTexture() {},
+        copyExternalImageToTexture() {},
+        submit() {
+          if (destroyed) throw new Error('GPUDevice is lost')
+          stats.submits++
+        },
+      },
+    }
+    stats.activeDevice = device
+    return device
+  }
+
+  const env = {
+    navigator: {
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice() {
+            const d = createDeferred()
+            pendingDevices.push({ resolve: () => d.resolve(makeDevice()), reject: d.reject })
+            return d.promise
+          },
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    },
+    GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
+    GPUBufferUsage: { UNIFORM: 64, STORAGE: 128, COPY_DST: 8 },
+    GPUTextureUsage: { COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 },
+    window: { devicePixelRatio: 1 },
+  }
+
+  return { env, stats, pendingDevices, pendingPipelines }
+}
+
+function makeSingleContextCanvas() {
+  let lockedKind = null
+  const contextRequests = []
+  return {
+    width: 0,
+    height: 0,
+    contextRequests,
+    get lockedKind() { return lockedKind },
+    getContext(kind) {
+      contextRequests.push(kind)
+      if (lockedKind && lockedKind !== kind) return null
+      if (kind === 'webgpu') {
+        lockedKind = 'webgpu'
+        return {
+          configure() {},
+          unconfigure() {},
+          getCurrentTexture: () => ({ createView: () => ({}) }),
+        }
+      }
+      if (kind === '2d') {
+        lockedKind = '2d'
+        return createSoftwareCanvas2d(320, 240).getContext('2d')
+      }
+      return null
+    },
+  }
+}
+
+async function flushMicrotasks(turns = 6) {
+  for (let i = 0; i < turns; i++) {
+    await new Promise(r => setImmediate(r))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Synchronous web_pal_surface_recover_device bumps generation & stats once
+// ---------------------------------------------------------------------------
+
+test('web_pal_surface_recover_device shares recovery generation/stats with async path and rejects stale handles', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, autoRecover: false })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(),
+    logicalW: 320,
+    logicalH: 240,
+    dpr: 1,
+  })
+  const oldHandle = created.handle
+  const surface = created.surface
+  assert.equal(surface.generation, 1)
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_FILL_COLOR, [0.3, 0.7, 0.9, 1.0])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [0, 0, 100, 50])
+  tb.emit(OP_FILL, [0], 0)
+  mgr.submitDecodedTape(oldHandle, 1n, decodeRenderTape(tb.toUint8Array()).ops)
+  assert.equal(mgr.presentFrame(oldHandle, 1n).status, FramePresentStatus.Presented)
+  assert.equal(mockGpu.stats.submits, 1)
+
+  // Trigger device loss
+  mockGpu.stats.activeDevice.destroy()
+  await flushMicrotasks()
+  assert.equal(surface.phase, SurfaceSlotPhase.DeviceLost)
+
+  // Synchronous Web PAL v1 import call
+  const nextHandle = mgr.webPalImports.web_pal_surface_recover_device(oldHandle)
+  assert.ok(nextHandle > 0n)
+  assert.notEqual(nextHandle, oldHandle)
+  assert.equal(surface.generation, 2, 'generation must increment exactly once')
+  assert.equal(surface.handle, nextHandle)
+  assert.equal(surface.phase, SurfaceSlotPhase.DeviceLost, 'phase must stay DeviceLost until async recovery completes')
+  assert.equal(surface.stats.recoveries, 0, 'recovery count must not increment before success')
+  assert.equal(mgr.getSurface(oldHandle), null, 'old handle must immediately become stale')
+  assert.equal(mgr.getSurface(nextHandle), surface)
+
+  // Stale handle recovery call must fail with WEB_PAL_ERR_STALE_HANDLE (-4n) without side effects
+  assert.equal(mgr.webPalImports.web_pal_surface_recover_device(oldHandle), -4n)
+  assert.equal(surface.generation, 2)
+
+  // Wait for async recovery to finish
+  await flushMicrotasks()
+  assert.equal(surface.generation, 2, 'async completion must not double-increment generation')
+  assert.equal(surface.handle, nextHandle)
+  assert.equal(surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(surface.stats.recoveries, 1, 'recovery count must increment exactly once on success')
+  assert.equal(mockGpu.stats.submits, 2, 'retained tape must replay with full damage on recovery')
+  assert.equal(mgr.webPalImports.web_pal_surface_present(oldHandle, 2n), -4)
+  assert.equal(mgr.webPalImports.web_pal_surface_present(nextHandle, 2n), 0)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 8: Destroy during async recovery fences device, pipeline, and shader completions
+// ---------------------------------------------------------------------------
+
+test('destroySurface during async recovery fences device, pipeline, and shader completions and recycles GPU resources', async () => {
+  for (const stage of ['device', 'pipeline', 'shader']) {
+    resetSharedGpuDevice()
+    const ctrl = createControllableWebGpuEnv()
+    const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+    // Create initial surface
+    const createPromise = mgr.createSurfaceAsync({
+      canvas: makeMockWebGpuCanvas(),
+      logicalW: 200,
+      logicalH: 150,
+      dpr: 1,
+    })
+    await flushMicrotasks(2)
+    ctrl.pendingDevices.shift().resolve()
+    await flushMicrotasks(2)
+    ctrl.pendingPipelines.shift().resolve()
+    const created = await createPromise
+    assert.equal(created.ok, true)
+
+    // Attach custom shader layer for the shader-stage test
+    if (stage === 'shader') {
+      const attachPromise = mgr.attachCustomShaderLayer(created.handle, {
+        source: '@fragment fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.2, 1.0); }',
+      })
+      await flushMicrotasks(2)
+      ctrl.pendingPipelines.shift().resolve()
+      const attached = await attachPromise
+      assert.equal(attached.ok, true)
+    }
+
+    const s = created.surface
+    const recPromise = mgr.recoverSurfaceAsync(created.handle)
+    const activeHandle = s.handle
+    assert.equal(s.generation, 2)
+    await flushMicrotasks(2)
+
+    if (stage === 'device') {
+      assert.equal(mgr.destroySurface(activeHandle), 0)
+      ctrl.pendingDevices.shift().resolve()
+    } else if (stage === 'pipeline') {
+      ctrl.pendingDevices.shift().resolve()
+      await flushMicrotasks(2)
+      assert.equal(mgr.destroySurface(activeHandle), 0)
+      ctrl.pendingPipelines.shift().resolve()
+    } else {
+      ctrl.pendingDevices.shift().resolve()
+      await flushMicrotasks(2)
+      ctrl.pendingPipelines.shift().resolve()
+      await flushMicrotasks(2)
+      const shaderBufsDestroyedBefore = ctrl.stats.shaderBuffersDestroyed
+      assert.equal(mgr.destroySurface(activeHandle), 0)
+      ctrl.pendingPipelines.shift().resolve()
+      const rec = await recPromise
+      assert.equal(rec.ok, false)
+      assert.equal(rec.code, -4)
+      assert.ok(
+        ctrl.stats.shaderBuffersDestroyed > shaderBufsDestroyedBefore,
+        'stale custom shader layer temporary GPU buffers must be destroyed'
+      )
+      assert.equal(s.phase, SurfaceSlotPhase.Destroyed)
+      assert.equal(s.gpu, null)
+      assert.equal(s.stats.recoveries, 0)
+      mgr.dispose()
+      continue
+    }
+
+    const rec = await recPromise
+    assert.equal(rec.ok, false, `stage=${stage} must reject stale recovery`)
+    assert.equal(rec.code, -4, `stage=${stage} must return WEB_PAL_ERR_STALE_HANDLE`)
+    assert.equal(s.phase, SurfaceSlotPhase.Destroyed, `stage=${stage} must not resurrect destroyed surface`)
+    assert.equal(s.gpu, null)
+    assert.equal(s.stats.recoveries, 0)
+    mgr.dispose()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Test 9: Duplicate / overlapping recovery fences older task and recycles temp GPU resources
+// ---------------------------------------------------------------------------
+
+test('overlapping recovery fences stale recovery task, recycles its shader resources, and commits only the latest generation', async () => {
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+  const createPromise = mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(),
+    logicalW: 256,
+    logicalH: 256,
+    dpr: 1,
+  })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const created = await createPromise
+  assert.equal(created.ok, true)
+
+  const attachPromise = mgr.attachCustomShaderLayer(created.handle, {
+    source: '@fragment fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.8, 1.0); }',
+  })
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  assert.equal((await attachPromise).ok, true)
+
+  const s = created.surface
+  const h1 = created.handle
+
+  // Start recovery #1 (gen 2) and pause it at custom shader compilation
+  const rec1 = mgr.recoverSurfaceAsync(h1)
+  const h2 = s.handle
+  assert.equal(s.generation, 2)
+
+  // Stale handle h1 cannot start another recovery
+  const staleRes = await mgr.recoverSurfaceAsync(h1)
+  assert.equal(staleRes.ok, false)
+  assert.equal(staleRes.code, -4)
+  assert.equal(s.generation, 2)
+
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(2)
+  assert.equal(ctrl.pendingPipelines.length, 1, 'recovery #1 should be awaiting custom shader pipeline')
+  const rec1ShaderPipe = ctrl.pendingPipelines.shift()
+
+  // Start overlapping recovery #2 (gen 3) before recovery #1 completes
+  const rec2 = mgr.recoverSurfaceAsync(h2)
+  const h3 = s.handle
+  assert.equal(s.generation, 3)
+
+  // Now complete recovery #1's shader pipeline first -> must be fenced and recycled!
+  const shaderDestroyedBefore = ctrl.stats.shaderBuffersDestroyed
+  rec1ShaderPipe.resolve()
+  const r1 = await rec1
+  assert.equal(r1.ok, false)
+  assert.equal(r1.code, -4)
+  assert.ok(ctrl.stats.shaderBuffersDestroyed > shaderDestroyedBefore, 'stale recovery #1 shader buffers must be destroyed')
+  assert.equal(s.generation, 3)
+  assert.equal(s.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(s.stats.recoveries, 0)
+
+  // Now complete recovery #2 -> must succeed cleanly
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const r2 = await rec2
+  assert.equal(r2.ok, true)
+  assert.equal(r2.handle, h3)
+  assert.equal(s.generation, 3)
+  assert.equal(s.phase, SurfaceSlotPhase.Active)
+  assert.equal(s.stats.recoveries, 1)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 10: Single-context Canvas sync creation (prewarmed vs unprewarmed vs explicit 2D)
+// ---------------------------------------------------------------------------
+
+test('web_pal_surface_create respects single-context Canvas semantics for unprewarmed, prewarmed, and explicit 2D fallback', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const cUnprewarmed = makeSingleContextCanvas()
+  const cPrewarmed = makeSingleContextCanvas()
+  const cExplicit2d = makeSingleContextCanvas()
+  const canvases = new Map([
+    [1, cUnprewarmed],
+    [2, cPrewarmed],
+    [3, cExplicit2d],
+  ])
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, canvases, prewarm: false })
+
+  // 1. Before WebGPU prewarm finishes: synchronously commits to Canvas 2D and NEVER upgrades same canvas to WebGPU
+  const h1 = mgr.webPalImports.web_pal_surface_create(1, 320, 240, 1, 0)
+  assert.ok(h1 > 0n)
+  assert.equal(mgr.getSurface(h1).backend, RenderBackendKind.Canvas2dFallback)
+  assert.deepEqual(cUnprewarmed.contextRequests, ['2d'])
+
+  // Prewarm WebGPU now and flush microtasks -> cUnprewarmed must NOT attempt getContext('webgpu')
+  await mgr.prewarm()
+  await flushMicrotasks()
+  assert.deepEqual(cUnprewarmed.contextRequests, ['2d'])
+  assert.equal(mgr.getSurface(h1).backend, RenderBackendKind.Canvas2dFallback)
+  assert.equal(mgr.getSurface(h1).gpu, null)
+
+  // 2. After WebGPU prewarm completed: synchronously binds WebGPU directly without touching '2d'
+  const h2 = mgr.webPalImports.web_pal_surface_create(2, 320, 240, 1, 0)
+  assert.ok(h2 > 0n)
+  assert.equal(mgr.getSurface(h2).backend, RenderBackendKind.WebGpuSdfPrimary)
+  assert.deepEqual(cPrewarmed.contextRequests, ['webgpu'])
+  assert.equal(cPrewarmed.lockedKind, 'webgpu')
+
+  // 3. Explicit Canvas2D fallback after prewarm: binds '2d' directly without touching 'webgpu'
+  const h3 = mgr.webPalImports.web_pal_surface_create(3, 320, 240, 1, RenderBackendKind.Canvas2dFallback)
+  assert.ok(h3 > 0n)
+  assert.equal(mgr.getSurface(h3).backend, RenderBackendKind.Canvas2dFallback)
+  assert.deepEqual(cExplicit2d.contextRequests, ['2d'])
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 11: Image ticket deleted during async decode releases late ImageBitmap
+// ---------------------------------------------------------------------------
+
+test('web_pal_image_destroy during pending createImageBitmap closes late decoded ImageBitmap and keeps ticket retired', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  new Uint8Array(mem.buffer, 16, 8).set([137, 80, 78, 71, 13, 10, 26, 10])
+  const decodeDeferred = createDeferred()
+  const mockEnv = {
+    Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+    createImageBitmap: () => decodeDeferred.promise,
+  }
+  const mgr = createWebSurfaceManager({ env: mockEnv, memory: mem, prewarm: false })
+
+  const ticket = mgr.webPalImports.web_pal_image_decode_async(16, 8, 0)
+  assert.ok(ticket > 0)
+  assert.equal(mgr.webPalImports.web_pal_image_poll(ticket, 64, 12), -1, 'pending ticket must return WEB_PAL_PENDING')
+
+  // Destroy ticket before decode resolves
+  assert.equal(mgr.webPalImports.web_pal_image_destroy(ticket), 0)
+  assert.equal(mgr.webPalImports.web_pal_image_poll(ticket, 64, 12), -4, 'destroyed ticket must return STALE_HANDLE')
+
+  // Late decode completes -> bitmap must be closed immediately
+  const lateBitmap = { width: 128, height: 64, closed: 0, close() { this.closed++ } }
+  decodeDeferred.resolve(lateBitmap)
+  await flushMicrotasks()
+
+  assert.equal(lateBitmap.closed, 1, 'late decoded ImageBitmap for destroyed ticket must be closed')
+  assert.equal(mgr.webPalImports.web_pal_image_poll(ticket, 64, 12), -4, 'deleted ticket must stay retired')
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 12: Manager dispose() cleans up all live & in-flight image resources
+// ---------------------------------------------------------------------------
+
+test('manager dispose() closes all existing ImageBitmaps and retires in-flight decode results', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  new Uint8Array(mem.buffer, 16, 8).set([137, 80, 78, 71, 13, 10, 26, 10])
+  const d1 = createDeferred()
+  const d2 = createDeferred()
+  const queue = [d1, d2]
+  const mockEnv = {
+    Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+    createImageBitmap: () => queue.shift().promise,
+  }
+  const mgr = createWebSurfaceManager({ env: mockEnv, memory: mem, prewarm: false })
+
+  const t1 = mgr.webPalImports.web_pal_image_decode_async(16, 8, 0)
+  const t2 = mgr.webPalImports.web_pal_image_decode_async(16, 8, 0)
+
+  const bmp1 = { width: 40, height: 30, closed: 0, close() { this.closed++ } }
+  const bmp2 = { width: 80, height: 60, closed: 0, close() { this.closed++ } }
+
+  // t1 completes before dispose
+  d1.resolve(bmp1)
+  await flushMicrotasks()
+  assert.equal(mgr.webPalImports.web_pal_image_poll(t1, 64, 12), 0)
+  const meta = new DataView(mem.buffer, 64, 12)
+  assert.equal(meta.getUint32(0, true), 40)
+  assert.equal(meta.getUint32(4, true), 30)
+  assert.equal(meta.getUint32(8, true), t1)
+  assert.equal(bmp1.closed, 0)
+
+  // Dispose manager while t2 is still in flight
+  mgr.dispose()
+  assert.equal(bmp1.closed, 1, 'dispose() must close all live decoded ImageBitmaps')
+  assert.equal(mgr.webPalImports.web_pal_image_poll(t1, 64, 12), -4)
+  assert.equal(mgr.webPalImports.web_pal_image_poll(t2, 64, 12), -4)
+
+  // t2 resolves after dispose() -> must be closed immediately
+  d2.resolve(bmp2)
+  await flushMicrotasks()
+  assert.equal(bmp2.closed, 1, 'late ImageBitmap resolving after dispose() must be closed')
+  assert.equal(mgr.webPalImports.web_pal_image_poll(t2, 64, 12), -4)
+})

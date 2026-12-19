@@ -1,0 +1,907 @@
+//! Keyed reactive collection (`Collection[K, V]`) with generation-checked item handles,
+//! per-item `OwnerHandle` isolation, per-item field updates without list-wide
+//! invalidation, and sparse `Selection[K]` sugar.
+//!
+//! Pure safe Kova: zero raw pointers, zero `unsafe` blocks.
+
+package x.ui.collection
+
+import std.collections.{HashKey, HashMap, Vec}
+import std.mem.{UnsafeCell}
+import std.sync.{Mutex}
+import x.ui.{
+    BindingHandle, BindingSlot, BindingSource, OwnerHandle, ReadCtx, Rx,
+    SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx,
+}
+import x.ui.effects.{io}
+import x.ui.store.{StoreGraphIdentity}
+
+/// Generation-checked identity for one live item inside a specific `Collection[K, V]`.
+/// Becomes permanently stale on `remove`, `replace`, `clear`, or collection disposal,
+/// even if the same business key `K` is later re-inserted.
+pub struct ItemHandle[K] {
+    pub key: K,
+    pub generation: u64,
+    collection_owner: OwnerHandle,
+    item_owner: OwnerHandle,
+    graph: StoreGraphIdentity,
+}
+
+impl[K] ItemHandle[K] {
+    @no_suspend
+    pub fn owner(self) -> OwnerHandle { return self.item_owner }
+
+    @io
+    @no_suspend
+    pub fn is_live(self, write: WriteCtx) -> bool {
+        return write.graph_is_live() && self.graph.matches_write(write) &&
+            write.owner_is_live(self.collection_owner) &&
+            write.owner_is_live(self.item_owner)
+    }
+}
+
+pub struct CollectionItem[K, V] {
+    pub key: K,
+    pub generation: u64,
+    pub fields: V,
+    handle: ItemHandle[K],
+}
+
+impl[K, V] CollectionItem[K, V] {
+    @no_suspend
+    pub fn handle(self) -> ItemHandle[K] { return self.handle }
+
+    @no_suspend
+    pub fn owner(self) -> OwnerHandle { return self.handle.item_owner }
+
+    @io
+    @no_suspend
+    pub fn is_live(self, write: WriteCtx) -> bool {
+        return self.handle.is_live(write)
+    }
+}
+
+struct CollectionEntry[K, V] {
+    key: K,
+    generation: u64,
+    index: i64,
+    owner: OwnerHandle,
+    fields: V,
+}
+
+struct CollectionInner[K, V] {
+    entries: HashMap[K, CollectionEntry[K, V]],
+    order: Vec[K],
+    next_generation: u64,
+    sel_tokens: HashMap[K, i64],
+    sel_keys: HashMap[i64, K],
+    next_sel_token: i64,
+}
+
+impl[K: HashKey, V] CollectionInner[K, V] {
+    fn lookup_entry(self, key: K) -> Option[CollectionEntry[K, V]] {
+        let entry = self.entries.get(key) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn alloc_generation(mut self) -> Option[u64] {
+        let cur = self.next_generation
+        let next = cur.checked_add(1) ?? { return None }
+        self.next_generation = next
+        return Some(cur)
+    }
+
+    fn lookup_sel_token(self, key: K) -> Option[i64] {
+        let entry = self.sel_tokens.get(key) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn ensure_sel_token(mut self, key: K) -> Option[i64] {
+        if let Some(existing) = self.sel_tokens.get(key) {
+            return Some(existing[0])
+        }
+        let token = self.next_sel_token
+        let next = token.checked_add(1) ?? { return None }
+        self.next_sel_token = next
+        let _ = self.sel_tokens.insert(key, { let __cp = token; __cp })
+        let _ = self.sel_keys.insert(token, key)
+        return Some(token)
+    }
+
+    fn set_entry_index(mut self, key: K, index: i64) -> void {
+        if let Some(mut view) = self.entries.get_mut(key) {
+            view[0].index = index
+        }
+    }
+
+    fn sync_indices_from(mut self, start: i64) -> void {
+        let count = self.order.len()
+        let mut i = if start < 0 { 0 } else { start }
+        while i < count {
+            let k = self.order.index_get(i)
+            self.set_entry_index(k, i)
+            i += 1
+        }
+    }
+
+    fn key_at_idx(self, index: i64) -> Option[K] {
+        if index < 0 || index >= self.order.len() { return None }
+        return Some(self.order.index_get(index))
+    }
+
+    fn can_insert_at(self, index: i64, key: K) -> bool {
+        let cur_len = self.order.len()
+        if index < 0 || index > cur_len { return false }
+        return !self.entries.contains(key)
+    }
+
+    fn commit_insert(mut self, index: i64, key: K, item_owner: OwnerHandle, fields: V) -> Option[CollectionEntry[K, V]] {
+        if self.entries.contains(key) { return None }
+        let post_len = self.order.len()
+        let clamped_index = if index <= post_len { index } else { post_len }
+        let item_gen = self.alloc_generation() ?? { return None }
+        let entry = CollectionEntry[K, V] {
+            key: key,
+            generation: item_gen,
+            index: clamped_index,
+            owner: item_owner,
+            fields: fields,
+        }
+        let _ = self.entries.insert(key, entry)
+        if clamped_index == post_len {
+            self.order.push(key)
+        } else {
+            assert(self.order.insert(clamped_index, key).is_ok())
+            self.sync_indices_from(clamped_index + 1)
+        }
+        let inserted_key = self.order.index_get(clamped_index)
+        return self.lookup_entry(inserted_key)
+    }
+
+    fn commit_replace(mut self, key: K, item_owner: OwnerHandle, fields: V) -> Option[(CollectionEntry[K, V], OwnerHandle)] {
+        let existing = self.lookup_entry(key) ?? { return None }
+        let item_gen = self.alloc_generation() ?? { return None }
+        let next_entry = CollectionEntry[K, V] {
+            key: key,
+            generation: item_gen,
+            index: existing.index,
+            owner: item_owner,
+            fields: fields,
+        }
+        let _ = self.entries.insert(key, next_entry)
+        let stored = self.lookup_entry(key) ?? { return None }
+        return Some((stored, existing.owner))
+    }
+
+    fn remove_key(mut self, key: K) -> Option[(OwnerHandle, i64)] {
+        let entry = self.entries.remove(key) ?? { return None }
+        let idx = entry.index
+        let count = self.order.len()
+        if idx >= 0 && idx < count {
+            let _ = self.order.remove(idx)
+            self.sync_indices_from(idx)
+        }
+        let mut removed_tok: i64 = 0
+        if let Some(tok) = self.sel_tokens.remove(key) {
+            let _ = self.sel_keys.remove(tok)
+            removed_tok = tok
+        }
+        return Some((entry.owner, removed_tok))
+    }
+
+    fn move_key(mut self, key: K, index: i64) -> bool {
+        let count = self.order.len()
+        if index < 0 || index >= count { return false }
+        let entry = self.lookup_entry(key) ?? { return false }
+        let from = entry.index
+        if from == index { return false }
+        let moved_key = self.order.index_get(from)
+        let step = if from < index { 1 } else { -1 }
+        let mut cursor = from
+        while cursor != index {
+            let next_val = self.order.index_get(cursor + step)
+            let _ = self.order.set(cursor, next_val)
+            cursor += step
+        }
+        let _ = self.order.set(index, moved_key)
+        let lo = if from < index { from } else { index }
+        self.sync_indices_from(lo)
+        return true
+    }
+
+    fn reorder_keys(mut self, keys: []K) -> bool {
+        let count = self.order.len()
+        if keys.len() != count || count == 0 { return false }
+        let mut seen = HashMap[K, bool].new()
+        let mut changed = false
+        let mut i: i64 = 0
+        while i < count {
+            let k = keys[i]
+            let entry = self.lookup_entry(k) ?? { return false }
+            if seen.contains(k) { return false }
+            let _ = seen.insert(k, true)
+            if entry.index != i {
+                changed = true
+            }
+            i += 1
+        }
+        if !changed { return false }
+        i = 0
+        while i < count {
+            let _ = self.order.set(i, keys[i])
+            self.set_entry_index(keys[i], i)
+            i += 1
+        }
+        return true
+    }
+
+    fn drain_all_owners(mut self) -> Vec[OwnerHandle] {
+        let count = self.order.len()
+        let mut out = Vec[OwnerHandle].with_capacity(count)
+        let mut i: i64 = 0
+        while i < count {
+            let k = self.order.index_get(i)
+            if let Some(entry) = self.entries.remove(k) {
+                out.push(entry.owner)
+            }
+            i += 1
+        }
+        self.entries.clear()
+        self.order.clear()
+        self.sel_tokens.clear()
+        self.sel_keys.clear()
+        return out
+    }
+
+    fn snapshot_order(self) -> Vec[K] {
+        let n = self.order.len()
+        let mut out = Vec[K].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            out.push(self.order.index_get(i))
+            i += 1
+        }
+        return out
+    }
+}
+
+@thread_bound
+pub struct Collection[K, V] {
+    graph: StoreGraphIdentity,
+    alive: UnsafeCell[bool],
+    len_cell: UnsafeCell[i64],
+    selected_token_cell: UnsafeCell[i64],
+    selected_key_cell: UnsafeCell[Option[K]],
+    inner: Mutex[Option[CollectionInner[K, V]]],
+    owner: OwnerHandle,
+    revision: SignalHandle,
+    selected: SignalHandle,
+    selector: SelectorHandle,
+}
+
+impl[K: HashKey, V] Collection[K, V] {
+    @io
+    @no_suspend
+    fn live(self) -> bool {
+        return self.alive.get()
+    }
+
+    @io
+    @no_suspend
+    fn accepts(self, write: WriteCtx) -> bool {
+        return self.live() && write.graph_is_live() && self.graph.matches_write(write) &&
+            write.owner_is_live(self.owner)
+    }
+
+    @no_suspend
+    fn sync_selected_cache(self, token: i64, key: Option[K]) -> void {
+        self.selected_token_cell.set(token)
+        self.selected_key_cell.set(if token > 0 { key } else { None })
+    }
+
+    @no_suspend
+    fn lookup_selected_key_cached(self, token: i64) -> Option[K] {
+        if token <= 0 || !self.live() { return None }
+        if token != self.selected_token_cell.get() { return None }
+        return self.selected_key_cell.get()
+    }
+
+    fn take_inner(self) -> Option[CollectionInner[K, V]] {
+        let none_val: Option[CollectionInner[K, V]] = None
+        return self.inner.replace(move none_val)
+    }
+
+    fn put_inner(self, move state: CollectionInner[K, V]) -> void {
+        let prev = self.inner.replace(Some(move state))
+        let _ = move prev
+    }
+
+    fn lookup_entry(self, key: K) -> Option[CollectionEntry[K, V]] {
+        if !self.live() { return None }
+        let state = self.take_inner() ?? { return None }
+        let out = state.lookup_entry(key)
+        self.put_inner(move state)
+        return out
+    }
+
+    fn make_item(self, entry: CollectionEntry[K, V]) -> CollectionItem[K, V] {
+        let h = ItemHandle[K] {
+            key: entry.key,
+            generation: entry.generation,
+            collection_owner: self.owner,
+            item_owner: entry.owner,
+            graph: self.graph,
+        }
+        return CollectionItem[K, V] {
+            key: entry.key,
+            generation: entry.generation,
+            fields: entry.fields,
+            handle: h,
+        }
+    }
+
+    fn next_revision(self, write: WriteCtx) -> Option[i64] {
+        if write.is_in_compute_phase() { return None }
+        let cur = write.peek_i64(self.revision) ?? { return None }
+        return cur.checked_add(1)
+    }
+
+    @io
+    pub fn create(write: WriteCtx) -> Collection[K, V] {
+        let mut graph = write
+        assert_msg(graph.graph_is_live() && !graph.is_in_compute_phase(), "collection requires a live graph outside compute")
+        let previous = graph.current_owner()
+        let owner = graph.push_owner()
+        defer { graph.restore_owner(previous) }
+        let identity = StoreGraphIdentity.capture(graph)
+        let revision = graph.create_i64(0)
+        let selected = graph.create_i64(0)
+        let selector = graph.create_selector(selected)
+        let state = CollectionInner[K, V] {
+            entries: HashMap[K, CollectionEntry[K, V]].new(),
+            order: Vec[K].new(),
+            next_generation: 1,
+            sel_tokens: HashMap[K, i64].new(),
+            sel_keys: HashMap[i64, K].new(),
+            next_sel_token: 1,
+        }
+        return Collection[K, V] {
+            graph: identity,
+            alive: UnsafeCell[bool].new(true),
+            len_cell: UnsafeCell[i64].new(0),
+            selected_token_cell: UnsafeCell[i64].new(0),
+            selected_key_cell: UnsafeCell[Option[K]].new(None),
+            inner: Mutex[Option[CollectionInner[K, V]]].new(Some(move state)),
+            owner: owner,
+            revision: revision,
+            selected: selected,
+            selector: selector,
+        }
+    }
+
+    @io
+    pub fn create_under(write: WriteCtx, parent: OwnerHandle) -> Option[Collection[K, V]] {
+        let mut graph = write
+        if !graph.graph_is_live() || graph.is_in_compute_phase() || !graph.owner_is_live(parent) {
+            return None
+        }
+        let previous = graph.current_owner()
+        let owner = graph.push_owner_under(parent) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        let identity = StoreGraphIdentity.capture(graph)
+        let revision = graph.create_i64(0)
+        let selected = graph.create_i64(0)
+        let selector = graph.create_selector(selected)
+        let state = CollectionInner[K, V] {
+            entries: HashMap[K, CollectionEntry[K, V]].new(),
+            order: Vec[K].new(),
+            next_generation: 1,
+            sel_tokens: HashMap[K, i64].new(),
+            sel_keys: HashMap[i64, K].new(),
+            next_sel_token: 1,
+        }
+        return Some(Collection[K, V] {
+            graph: identity,
+            alive: UnsafeCell[bool].new(true),
+            len_cell: UnsafeCell[i64].new(0),
+            selected_token_cell: UnsafeCell[i64].new(0),
+            selected_key_cell: UnsafeCell[Option[K]].new(None),
+            inner: Mutex[Option[CollectionInner[K, V]]].new(Some(move state)),
+            owner: owner,
+            revision: revision,
+            selected: selected,
+            selector: selector,
+        })
+    }
+
+    @io
+    pub fn destroy(self, write: WriteCtx) -> void {
+        let mut graph = write
+        if !self.live() || !graph.graph_is_live() || !self.graph.matches_write(graph) { return }
+        assert(!graph.is_in_compute_phase())
+        self.alive.set(false)
+        self.len_cell.set(0)
+        self.sync_selected_cache(0, None)
+        let _ = graph.dispose_owner(self.owner)
+        self.inner.destroy()
+    }
+
+    @io
+    @no_suspend
+    pub fn is_live(self, write: WriteCtx) -> bool {
+        return self.accepts(write)
+    }
+
+    @no_suspend
+    pub fn owner(self) -> OwnerHandle { return self.owner }
+
+    @no_suspend
+    pub fn selection_signal(self) -> SignalHandle { return self.selected }
+
+    @no_suspend
+    pub fn selector_handle(self) -> SelectorHandle { return self.selector }
+
+    /// Tracked read of the structural order/membership revision.
+    /// Per-item field updates and selection changes NEVER bump this signal.
+    @io
+    @no_suspend
+    pub fn order_revision(self, track: TrackCtx) -> Option[i64] {
+        if !self.live() || !self.graph.matches_track(track) { return None }
+        return track.get_i64(self.revision)
+    }
+
+    @io
+    pub fn len(self) -> i64 {
+        if !self.live() { return 0 }
+        return self.len_cell.get()
+    }
+
+    @io
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    @io
+    @no_suspend
+    pub fn tracked_len(self, track: TrackCtx) -> Option[i64] {
+        let _ = self.order_revision(track) ?? { return None }
+        return Some(self.len_cell.get())
+    }
+
+    @io
+    pub fn contains(self, key: K) -> bool {
+        if !self.live() { return false }
+        let state = self.take_inner() ?? { return false }
+        let has = state.entries.contains(key)
+        self.put_inner(move state)
+        return has
+    }
+
+    @io
+    pub fn key_at(self, index: i64) -> Option[K] {
+        if !self.live() { return None }
+        let state = self.take_inner() ?? { return None }
+        let out = state.key_at_idx(index)
+        self.put_inner(move state)
+        return out
+    }
+
+    @io
+    pub fn index_of(self, key: K) -> Option[i64] {
+        let entry = self.lookup_entry(key) ?? { return None }
+        return Some(entry.index)
+    }
+
+    @io
+    pub fn index_of_handle(self, handle: ItemHandle[K]) -> Option[i64] {
+        let _ = self.resolve(handle) ?? { return None }
+        return self.index_of(handle.key)
+    }
+
+    @io
+    pub fn generation_of(self, key: K) -> Option[u64] {
+        let entry = self.lookup_entry(key) ?? { return None }
+        return Some(entry.generation)
+    }
+
+    @io
+    pub fn item(self, key: K) -> Option[CollectionItem[K, V]] {
+        let entry = self.lookup_entry(key) ?? { return None }
+        return Some(self.make_item(entry))
+    }
+
+    @io
+    pub fn item_at(self, index: i64) -> Option[CollectionItem[K, V]] {
+        let key = self.key_at(index) ?? { return None }
+        return self.item(key)
+    }
+
+    @io
+    pub fn resolve(self, handle: ItemHandle[K]) -> Option[CollectionItem[K, V]] {
+        if !self.live() || !self.graph.matches_identity(handle.graph) { return None }
+        if handle.collection_owner.idx != self.owner.idx ||
+            handle.collection_owner.generation != self.owner.generation {
+            return None
+        }
+        let entry = self.lookup_entry(handle.key) ?? { return None }
+        if entry.generation != handle.generation { return None }
+        if entry.owner.idx != handle.item_owner.idx ||
+            entry.owner.generation != handle.item_owner.generation {
+            return None
+        }
+        return Some(self.make_item(entry))
+    }
+
+    @io
+    pub fn resolve_live(self, write: WriteCtx, handle: ItemHandle[K]) -> Option[CollectionItem[K, V]] {
+        if !self.accepts(write) || !handle.is_live(write) { return None }
+        return self.resolve(handle)
+    }
+
+    @io
+    pub fn is_handle_live(self, write: WriteCtx, handle: ItemHandle[K]) -> bool {
+        return self.resolve_live(write, handle).is_some()
+    }
+
+    @io
+    pub fn fields_of(self, key: K) -> Option[V] {
+        let entry = self.lookup_entry(key) ?? { return None }
+        return Some(entry.fields)
+    }
+
+    @io
+    pub fn fields_for_handle(self, handle: ItemHandle[K]) -> Option[V] {
+        let item = self.resolve(handle) ?? { return None }
+        return Some(item.fields)
+    }
+
+    @io
+    pub fn insert_at(self, write: WriteCtx, index: i64, key: K, project: fn(WriteCtx) -> V) -> Option[CollectionItem[K, V]] {
+        if !self.accepts(write) || write.is_in_compute_phase() { return None }
+        let pre_state = self.take_inner() ?? { return None }
+        let pre_ok = pre_state.can_insert_at(index, key)
+        self.put_inner(move pre_state)
+        if !pre_ok { return None }
+
+        let mut graph = write
+        let previous = graph.current_owner()
+        let item_owner = graph.push_owner_under(self.owner) ?? { return None }
+        let fields = project(graph)
+        graph.restore_owner(previous)
+        if !self.accepts(graph) || !graph.owner_is_live(item_owner) { return None }
+
+        let revision = self.next_revision(graph) ?? {
+            let _ = graph.dispose_owner(item_owner)
+            return None
+        }
+        let mut state = self.take_inner() ?? {
+            let _ = graph.dispose_owner(item_owner)
+            return None
+        }
+        let inserted = state.commit_insert(index, key, item_owner, fields)
+        let new_len = state.order.len()
+        self.put_inner(move state)
+        let entry = inserted ?? {
+            let _ = graph.dispose_owner(item_owner)
+            return None
+        }
+        self.len_cell.set(new_len)
+        let _ = graph.set_i64(self.revision, revision)
+        return Some(self.make_item(entry))
+    }
+
+    @io
+    pub fn insert(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> V) -> Option[CollectionItem[K, V]] {
+        if !self.accepts(write) { return None }
+        return self.insert_at(write, self.len(), key, project)
+    }
+
+    @io
+    pub fn append(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> V) -> Option[CollectionItem[K, V]] {
+        return self.insert(write, key, project)
+    }
+
+    @io
+    pub fn prepend(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> V) -> Option[CollectionItem[K, V]] {
+        return self.insert_at(write, 0, key, project)
+    }
+
+    /// Inserts `key` if absent (bumping `order_revision`), or invokes `on_existing`
+    /// in-place if present (preserving `generation`, `owner`, and `order_revision`).
+    @io
+    pub fn upsert(
+        self,
+        write: WriteCtx,
+        key: K,
+        project: fn(WriteCtx) -> V,
+        on_existing: fn(WriteCtx, CollectionItem[K, V]) -> void,
+    ) -> Option[CollectionItem[K, V]] {
+        if !self.accepts(write) || write.is_in_compute_phase() { return None }
+        if let Some(existing) = self.lookup_entry(key) {
+            let item = self.make_item(existing)
+            on_existing(write, item)
+            return self.item(key)
+        }
+        return self.insert(write, key, project)
+    }
+
+    /// Replaces an existing item's projected fields and owner under `key`, assigning a
+    /// fresh `generation` so all prior `ItemHandle[K]` references become invalid.
+    /// Does not modify membership order or bump `order_revision`.
+    @io
+    pub fn replace(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> V) -> Option[CollectionItem[K, V]] {
+        if !self.accepts(write) || write.is_in_compute_phase() { return None }
+        if !self.contains(key) { return None }
+
+        let mut graph = write
+        let previous = graph.current_owner()
+        let item_owner = graph.push_owner_under(self.owner) ?? { return None }
+        let fields = project(graph)
+        graph.restore_owner(previous)
+        if !self.accepts(graph) || !graph.owner_is_live(item_owner) { return None }
+
+        let mut state = self.take_inner() ?? {
+            let _ = graph.dispose_owner(item_owner)
+            return None
+        }
+        let replaced = state.commit_replace(key, item_owner, fields)
+        self.put_inner(move state)
+        let (next_entry, old_owner) = replaced ?? {
+            let _ = graph.dispose_owner(item_owner)
+            return None
+        }
+        let _ = graph.dispose_owner(old_owner)
+        return Some(self.make_item(next_entry))
+    }
+
+    @io
+    pub fn update_item(self, write: WriteCtx, handle: ItemHandle[K], updater: fn(WriteCtx, V) -> void) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let item = self.resolve_live(write, handle) ?? { return false }
+        updater(write, item.fields)
+        return true
+    }
+
+    @io
+    pub fn update_by_key(self, write: WriteCtx, key: K, updater: fn(WriteCtx, V) -> void) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let item = self.item(key) ?? { return false }
+        if !item.is_live(write) { return false }
+        updater(write, item.fields)
+        return true
+    }
+
+    @io
+    pub fn remove(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let revision = self.next_revision(write) ?? { return false }
+        let mut state = self.take_inner() ?? { return false }
+        let removed = state.remove_key(key)
+        let new_len = state.order.len()
+        self.put_inner(move state)
+        let (entry_owner, removed_tok) = removed ?? { return false }
+        self.len_cell.set(new_len)
+        let mut graph = write
+        if removed_tok > 0 && (graph.peek_i64(self.selected) ?? 0) == removed_tok {
+            let _ = graph.set_i64(self.selected, 0)
+            self.sync_selected_cache(0, None)
+        }
+        let _ = graph.dispose_owner(entry_owner)
+        return graph.set_i64(self.revision, revision)
+    }
+
+    @io
+    pub fn remove_handle(self, write: WriteCtx, handle: ItemHandle[K]) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let _ = self.resolve_live(write, handle) ?? { return false }
+        return self.remove(write, handle.key)
+    }
+
+    @io
+    pub fn move_to(self, write: WriteCtx, key: K, index: i64) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let revision = self.next_revision(write) ?? { return false }
+        let mut state = self.take_inner() ?? { return false }
+        let moved = state.move_key(key, index)
+        self.put_inner(move state)
+        if !moved { return false }
+        let mut graph = write
+        return graph.set_i64(self.revision, revision)
+    }
+
+    @io
+    pub fn move_handle(self, write: WriteCtx, handle: ItemHandle[K], index: i64) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let _ = self.resolve_live(write, handle) ?? { return false }
+        return self.move_to(write, handle.key, index)
+    }
+
+    @io
+    pub fn reorder(self, write: WriteCtx, keys: []K) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let revision = self.next_revision(write) ?? { return false }
+        let mut owned_keys = Vec[K].with_capacity(keys.len())
+        let mut i: i64 = 0
+        while i < keys.len() {
+            owned_keys.push(keys[i])
+            i += 1
+        }
+        let mut state = self.take_inner() ?? { return false }
+        let reordered = state.reorder_keys(owned_keys.as_slice())
+        self.put_inner(move state)
+        if !reordered { return false }
+        let mut graph = write
+        return graph.set_i64(self.revision, revision)
+    }
+
+    @io
+    pub fn clear(self, write: WriteCtx) -> i64 {
+        if !self.accepts(write) || write.is_in_compute_phase() { return 0 }
+        let revision = self.next_revision(write) ?? { return 0 }
+        let mut state = self.take_inner() ?? { return 0 }
+        let owners = state.drain_all_owners()
+        self.put_inner(move state)
+        self.len_cell.set(0)
+        let count = owners.len()
+        if count == 0 { return 0 }
+        let mut graph = write
+        let mut i: i64 = 0
+        while i < count {
+            let _ = graph.dispose_owner(owners.index_get(i))
+            i += 1
+        }
+        if (graph.peek_i64(self.selected) ?? 0) != 0 {
+            let _ = graph.set_i64(self.selected, 0)
+        }
+        self.sync_selected_cache(0, None)
+        let _ = graph.set_i64(self.revision, revision)
+        return count
+    }
+
+    fn lookup_sel_token(self, key: K) -> Option[i64] {
+        if !self.live() { return None }
+        let state = self.take_inner() ?? { return None }
+        let out = state.lookup_sel_token(key)
+        self.put_inner(move state)
+        return out
+    }
+
+    fn ensure_sel_token(self, key: K) -> Option[i64] {
+        if !self.live() { return None }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.ensure_sel_token(key)
+        self.put_inner(move state)
+        return out
+    }
+
+    @io
+    pub fn select(self, write: WriteCtx, key: Option[K]) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let token = match key {
+            Some(k) => {
+                if !self.contains(k) { return false }
+                self.ensure_sel_token(k) ?? { return false }
+            },
+            None => 0,
+        }
+        let mut graph = write
+        let changed = graph.set_i64(self.selected, token)
+        if (graph.peek_i64(self.selected) ?? 0) == token {
+            self.sync_selected_cache(token, key)
+        }
+        return changed
+    }
+
+    @io
+    pub fn select_handle(self, write: WriteCtx, handle: ItemHandle[K]) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let _ = self.resolve_live(write, handle) ?? { return false }
+        return self.select(write, Some(handle.key))
+    }
+
+    @io
+    pub fn clear_selection(self, write: WriteCtx) -> bool {
+        return self.select(write, None)
+    }
+
+    @io
+    pub fn toggle_selection(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() || !self.contains(key) { return false }
+        let cur = write.peek_i64(self.selected) ?? 0
+        if let Some(tok) = self.lookup_sel_token(key) {
+            if cur == tok {
+                let mut graph = write
+                let changed = graph.set_i64(self.selected, 0)
+                if (graph.peek_i64(self.selected) ?? 0) == 0 {
+                    self.sync_selected_cache(0, None)
+                }
+                return changed
+            }
+        }
+        return self.select(write, Some(key))
+    }
+
+    @io
+    @no_suspend
+    pub fn selected_key(self, track: TrackCtx) -> Option[K] {
+        if !self.live() || !self.graph.matches_track(track) { return None }
+        let tok = track.get_i64(self.selected) ?? { return None }
+        return self.lookup_selected_key_cached(tok)
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_selected_key(self, read: ReadCtx) -> Option[K] {
+        if !self.live() || !self.graph.matches_read(read) { return None }
+        let tok = read.peek_i64(self.selected) ?? { return None }
+        return self.lookup_selected_key_cached(tok)
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_selected_write(self, write: WriteCtx) -> Option[K] {
+        if !self.accepts(write) { return None }
+        let tok = write.peek_i64(self.selected) ?? { return None }
+        return self.lookup_selected_key_cached(tok)
+    }
+
+    @io
+    @no_suspend
+    pub fn is_selected(self, track: TrackCtx, key: K) -> bool {
+        if !self.live() || !self.graph.matches_track(track) { return false }
+        let tok = track.get_i64(self.selected) ?? { return false }
+        let cur = self.lookup_selected_key_cached(tok) ?? { return false }
+        return cur == key
+    }
+
+    @io
+    pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
+        if !self.accepts(write) || !self.contains(key) { return None }
+        let cur = write.peek_i64(self.selected) ?? { return None }
+        let tok = self.ensure_sel_token(key) ?? { return None }
+        return Some(Rx[bool].selected(self.selector, UiKey.Signed(tok), cur == tok))
+    }
+
+    @io
+    pub fn selected_rx_handle(self, write: WriteCtx, handle: ItemHandle[K]) -> Option[Rx[bool]] {
+        if !self.accepts(write) { return None }
+        let _ = self.resolve_live(write, handle) ?? { return None }
+        return self.selected_rx(write, handle.key)
+    }
+
+    @io
+    pub fn bind_selected(
+        self,
+        write: WriteCtx,
+        key: K,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        callback: fn(BindingSlot, bool, i64) -> void,
+        ctx: i64,
+    ) -> Option[BindingHandle] {
+        let rx = self.selected_rx(write, key) ?? { return None }
+        let mut graph = write
+        return match rx.binding {
+            .Selected(sel, ui_key) => graph.bind_bool(
+                BindingSource.Selected(sel, ui_key),
+                target_ui_node,
+                prop_id,
+                dirty_tier,
+                callback,
+                ctx,
+            ),
+            _ => None,
+        }
+    }
+
+    /// Capture order before invoking user code, so callbacks can access the collection.
+    @io
+    pub fn ordered_keys(self) -> Option[Vec[K]] {
+        if !self.live() { return None }
+        let state = self.take_inner() ?? { return None }
+        let keys = state.snapshot_order()
+        self.put_inner(move state)
+        return Some(move keys)
+    }
+}

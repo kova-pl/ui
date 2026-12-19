@@ -1,0 +1,2052 @@
+//! Cross-platform reactive KitMenuBar for M0 UI Kit.
+//!
+//! Provides:
+//! 1. Unified reactive menu model (`MenuBarSpec`, `MenuEntry` covering Action,
+//!    Checkbox, RadioGroup, Separator, and Submenu) with dynamic `enabled` and
+//!    `checked` signal bindings (`x.ui.state.signal`), shortcut badge formatting,
+//!    shortcut key dispatch, and bidirectional `CommandRouter` action ID mapping.
+//! 2. Self-drawn desktop/web mode (Win/Linux/Web) built on `LayoutStyleC`
+//!    horizontal main bar + M0 `OverlayPortalStack` (`OverlayLayer.Menu`)
+//!    cascading submenus, hover auto-switch between adjacent top-level menus,
+//!    arrow-key traversal across nested submenus, `Alt` mnemonic activation,
+//!    and safe-triangle (aim-cone) anti-misclick delay.
+//! 3. Native macOS `NSMenu` sync snapshot export (`NativeMenuEntryRecord`) and
+//!    unified action-ID callback dispatch matching `src/ui_host/macos/menu_bar_macos.mm`.
+
+package x.ui.kit.menu_bar
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, to_lower}
+import x.ui.kit.v2_components.{
+    KitMount,
+    KitThemeTokens,
+    column_style,
+    fixed_box_style,
+    row_style,
+}
+import x.ui.layout.layout_contract.{
+    LayoutAlign,
+    LayoutDimC,
+    LayoutDimensionKind,
+    LayoutDisplay,
+    LayoutFlexDir,
+    LayoutStyleC,
+}
+import x.ui.platform_services.{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER}
+import x.ui.runtime.overlay_portal.{
+    OverlayLayer,
+    OverlayPortalStack,
+    OverlayRect,
+    OverlaySpec,
+    solve_portal_anchor,
+}
+import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode}
+import x.ui.state.signal.{SignalId, StateError, StateRuntime}
+
+pub const DEFAULT_MENU_BAR_HEIGHT: f32 = 28.0
+pub const DEFAULT_MENU_POPUP_WIDTH: f32 = 220.0
+pub const DEFAULT_MENU_ITEM_HEIGHT: f32 = 28.0
+pub const DEFAULT_MENU_SEPARATOR_HEIGHT: f32 = 9.0
+pub const DEFAULT_SAFE_TRIANGLE_DELAY_MS: u64 = 250
+
+const MB_ASCII_UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const MB_MOD_MASK: u8 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER
+
+// =============================================================================
+// Helpers (ASCII, Numeric Safety & 2D Safe-Triangle Geometry)
+// =============================================================================
+
+@pure
+@no_suspend
+fn mb_finite_f32(v: f32) -> bool {
+    return (builtin.bitcast[u32](v) & 2139095040) != 2139095040
+}
+
+@pure
+@no_suspend
+fn mb_clamp_min_f32(v: f32, fallback: f32, min_v: f32) -> f32 {
+    if !mb_finite_f32(v) || v <= 0.0 {
+        return fallback
+    }
+    if v < min_v {
+        return min_v
+    }
+    return v
+}
+
+@pure
+@no_suspend
+fn mb_ascii_to_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+@pure
+@no_suspend
+fn mb_is_ascii_alnum(b: u8) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    return false
+}
+
+fn mb_ascii_upper_string(s: String) -> String {
+    let n = byte_len(s)
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b >= 97 && b <= 122 {
+            if i > seg_start {
+                out = out + byte_slice(s, seg_start, i)
+            }
+            let idx = b - 97
+            out = out + byte_slice(MB_ASCII_UPPER, idx, idx + 1)
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n {
+        out = out + byte_slice(s, seg_start, n)
+    }
+    return out
+}
+
+fn mb_is_macos_system_shortcut(key_lower: String, modifiers: u8) -> bool {
+    if (modifiers & MOD_SUPER) == 0 {
+        return false
+    }
+    let nm = modifiers & MB_MOD_MASK
+    let mut code: i64 = -1
+    if key_lower == "tab" {
+        code = 9
+    } else if key_lower == "space" {
+        code = 32
+    } else if byte_len(key_lower) == 1 {
+        code = byte_at(key_lower, 0)
+    }
+    if code < 0 {
+        return false
+    }
+    if nm == MOD_SUPER && (code == 113 || code == 104 || code == 109 ||
+        code == 9 || code == 32 || code == 96) {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_ALT) && code == 104 {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_CTRL) && code == 102 {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_SHIFT) && (code == 51 || code == 52 || code == 53) {
+        return true
+    }
+    return false
+}
+
+/// Extracts the first `&<alnum>` mnemonic byte (lowercased ASCII) from a label.
+/// Escaped `&&` is skipped.
+pub fn extract_mnemonic(label: String) -> u8 {
+    let n = byte_len(label)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(label, i)
+        if b == 38 { // '&'
+            if i + 1 < n {
+                let next = byte_at(label, i + 1)
+                if next == 38 {
+                    i += 2
+                    continue
+                }
+                if next >= 0 && next <= 127 {
+                    let next_u8 = builtin.lossy_to[u8](next)
+                    if mb_is_ascii_alnum(next_u8) {
+                        return mb_ascii_to_lower_byte(next_u8)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+/// Strips the first `&<alnum>` mnemonic marker for display (converting `&&`
+/// into a literal `&`), while preserving literal ampersands (e.g. `R & D`) and
+/// multi-byte UTF-8 sequences intact.
+pub fn strip_mnemonic_markers(label: String) -> String {
+    let n = byte_len(label)
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    let mut stripped_mnemonic = false
+    while i < n {
+        let b = byte_at(label, i)
+        if b == 38 { // '&'
+            if i + 1 < n {
+                let next = byte_at(label, i + 1)
+                if next == 38 {
+                    if i > seg_start {
+                        out = out + byte_slice(label, seg_start, i)
+                    }
+                    out = out + "&"
+                    i += 2
+                    seg_start = i
+                    continue
+                }
+                if !stripped_mnemonic && next >= 0 && next <= 127 {
+                    let next_u8 = builtin.lossy_to[u8](next)
+                    if mb_is_ascii_alnum(next_u8) {
+                        if i > seg_start {
+                            out = out + byte_slice(label, seg_start, i)
+                        }
+                        stripped_mnemonic = true
+                        i += 1
+                        seg_start = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if seg_start < n {
+        out = out + byte_slice(label, seg_start, n)
+    }
+    return out
+}
+
+@pure
+@no_suspend
+fn mb_tri_cross(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    return (px - bx) * (ay - by) - (ax - bx) * (py - by)
+}
+
+/// Returns true if `(px, py)` lies inside or on the boundary of triangle `(a, b, c)`.
+/// Non-finite (NaN / Inf) inputs or intermediate values always return false.
+@pure
+@no_suspend
+pub fn point_in_triangle(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+) -> bool {
+    if !mb_finite_f32(px) || !mb_finite_f32(py) ||
+        !mb_finite_f32(ax) || !mb_finite_f32(ay) ||
+        !mb_finite_f32(bx) || !mb_finite_f32(by) ||
+        !mb_finite_f32(cx) || !mb_finite_f32(cy) {
+        return false
+    }
+    let d1 = mb_tri_cross(px, py, ax, ay, bx, by)
+    let d2 = mb_tri_cross(px, py, bx, by, cx, cy)
+    let d3 = mb_tri_cross(px, py, cx, cy, ax, ay)
+    if !mb_finite_f32(d1) || !mb_finite_f32(d2) || !mb_finite_f32(d3) {
+        return false
+    }
+    let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0)
+    let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0)
+    return !(has_neg && has_pos)
+}
+
+// =============================================================================
+// 1. Unified Reactive Menu Model
+// =============================================================================
+
+@repr(.c)
+pub enum MenuPlatformMode {
+    NativeMacOs,
+    SelfDrawn,
+}
+
+@repr(.c)
+pub enum MenuEntryKind {
+    Action,
+    Checkbox,
+    RadioGroup,
+    Separator,
+    Submenu,
+}
+
+impl MenuEntryKind {
+    @pure
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Action => 0,
+            .Checkbox => 1,
+            .RadioGroup => 2,
+            .Separator => 3,
+            .Submenu => 4,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn equals(self, other: MenuEntryKind) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct MenuShortcut {
+    pub key: String = "",
+    pub modifiers: u8 = 0,
+}
+
+impl MenuShortcut {
+    pub fn none() -> MenuShortcut {
+        return MenuShortcut { key: "", modifiers: 0 }
+    }
+
+    pub fn new(key: String, modifiers: u8) -> MenuShortcut {
+        return MenuShortcut { key: key, modifiers: modifiers }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return byte_len(self.key) == 0
+    }
+
+    /// Case-insensitive key + masked modifier matching against an incoming key press.
+    pub fn matches(self, key: String, modifiers: u8) -> bool {
+        if byte_len(self.key) == 0 || byte_len(key) == 0 {
+            return false
+        }
+        if (self.modifiers & MB_MOD_MASK) != (modifiers & MB_MOD_MASK) {
+            return false
+        }
+        return to_lower(self.key) == to_lower(key)
+    }
+
+    /// Formats a platform-appropriate shortcut badge string (e.g. `⇧⌘P` on macOS,
+    /// `Ctrl+Shift+P` on Windows/Linux/Web).
+    pub fn format_badge(self, macos: bool) -> String {
+        if byte_len(self.key) == 0 {
+            return ""
+        }
+        let key_upper = mb_ascii_upper_string(self.key)
+        if macos {
+            let mut out = ""
+            if (self.modifiers & MOD_CTRL) != 0 { out = out + "⌃" }
+            if (self.modifiers & MOD_ALT) != 0 { out = out + "⌥" }
+            if (self.modifiers & MOD_SHIFT) != 0 { out = out + "⇧" }
+            if (self.modifiers & MOD_SUPER) != 0 { out = out + "⌘" }
+            return out + key_upper
+        }
+        let mut out = ""
+        if (self.modifiers & MOD_CTRL) != 0 { out = out + "Ctrl+" }
+        if (self.modifiers & MOD_ALT) != 0 { out = out + "Alt+" }
+        if (self.modifiers & MOD_SHIFT) != 0 { out = out + "Shift+" }
+        if (self.modifiers & MOD_SUPER) != 0 { out = out + "Super+" }
+        return out + key_upper
+    }
+
+    /// Returns the single-scalar key string for macOS `NSMenuItem.keyEquivalent`,
+    /// filtering out reserved macOS system shortcuts and unmapped multi-char names.
+    pub fn key_equivalent_macos(self) -> String {
+        if byte_len(self.key) == 0 {
+            return ""
+        }
+        let low = to_lower(self.key)
+        if mb_is_macos_system_shortcut(low, self.modifiers) {
+            return ""
+        }
+        if low == "enter" || low == "return" {
+            return "\r"
+        }
+        if low == "tab" {
+            return "\t"
+        }
+        if low == "backspace" {
+            return "\u{0008}"
+        }
+        if low == "escape" || low == "esc" {
+            return "\u{001b}"
+        }
+        if low == "space" {
+            return " "
+        }
+        if byte_len(low) == 1 {
+            return low
+        }
+        return ""
+    }
+}
+
+pub struct MenuEntry {
+    pub id: u64,
+    pub parent_id: u64 = 0,
+    pub kind: MenuEntryKind,
+    pub label: String = "",
+    pub action_id: u32 = 0,
+    pub command_id: String = "",
+    pub radio_group_id: String = "",
+    pub mnemonic: u8 = 0,
+    pub enabled: bool = true,
+    pub checked: bool = false,
+    pub enabled_sig: Option[SignalId] = None,
+    pub checked_sig: Option[SignalId] = None,
+    pub shortcut: MenuShortcut = MenuShortcut {},
+}
+
+impl MenuEntry {
+    pub fn action(
+        id: u64,
+        parent_id: u64,
+        label: String,
+        action_id: u32,
+        command_id: String,
+    ) -> MenuEntry {
+        let mn = extract_mnemonic(label)
+        return MenuEntry {
+            id: id,
+            parent_id: parent_id,
+            kind: MenuEntryKind.Action,
+            label: label,
+            action_id: action_id,
+            command_id: command_id,
+            radio_group_id: "",
+            mnemonic: mn,
+            enabled: true,
+            checked: false,
+            enabled_sig: None,
+            checked_sig: None,
+            shortcut: MenuShortcut.none(),
+        }
+    }
+
+    pub fn checkbox(
+        id: u64,
+        parent_id: u64,
+        label: String,
+        action_id: u32,
+        command_id: String,
+        checked: bool,
+    ) -> MenuEntry {
+        let mn = extract_mnemonic(label)
+        return MenuEntry {
+            id: id,
+            parent_id: parent_id,
+            kind: MenuEntryKind.Checkbox,
+            label: label,
+            action_id: action_id,
+            command_id: command_id,
+            radio_group_id: "",
+            mnemonic: mn,
+            enabled: true,
+            checked: checked,
+            enabled_sig: None,
+            checked_sig: None,
+            shortcut: MenuShortcut.none(),
+        }
+    }
+
+    pub fn radio(
+        id: u64,
+        parent_id: u64,
+        label: String,
+        action_id: u32,
+        command_id: String,
+        radio_group_id: String,
+        checked: bool,
+    ) -> MenuEntry {
+        let mn = extract_mnemonic(label)
+        return MenuEntry {
+            id: id,
+            parent_id: parent_id,
+            kind: MenuEntryKind.RadioGroup,
+            label: label,
+            action_id: action_id,
+            command_id: command_id,
+            radio_group_id: radio_group_id,
+            mnemonic: mn,
+            enabled: true,
+            checked: checked,
+            enabled_sig: None,
+            checked_sig: None,
+            shortcut: MenuShortcut.none(),
+        }
+    }
+
+    pub fn separator(id: u64, parent_id: u64) -> MenuEntry {
+        return MenuEntry {
+            id: id,
+            parent_id: parent_id,
+            kind: MenuEntryKind.Separator,
+            label: "",
+            action_id: 0,
+            command_id: "",
+            radio_group_id: "",
+            mnemonic: 0,
+            enabled: false,
+            checked: false,
+            enabled_sig: None,
+            checked_sig: None,
+            shortcut: MenuShortcut.none(),
+        }
+    }
+
+    pub fn submenu(id: u64, parent_id: u64, label: String) -> MenuEntry {
+        let mn = extract_mnemonic(label)
+        return MenuEntry {
+            id: id,
+            parent_id: parent_id,
+            kind: MenuEntryKind.Submenu,
+            label: label,
+            action_id: 0,
+            command_id: "",
+            radio_group_id: "",
+            mnemonic: mn,
+            enabled: true,
+            checked: false,
+            enabled_sig: None,
+            checked_sig: None,
+            shortcut: MenuShortcut.none(),
+        }
+    }
+
+    pub fn with_shortcut(self, key: String, modifiers: u8) -> MenuEntry {
+        return MenuEntry {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            action_id: self.action_id,
+            command_id: self.command_id,
+            radio_group_id: self.radio_group_id,
+            mnemonic: self.mnemonic,
+            enabled: self.enabled,
+            checked: self.checked,
+            enabled_sig: self.enabled_sig,
+            checked_sig: self.checked_sig,
+            shortcut: MenuShortcut.new(key, modifiers),
+        }
+    }
+
+    pub fn with_mnemonic(self, ch_ascii: u8) -> MenuEntry {
+        return MenuEntry {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            action_id: self.action_id,
+            command_id: self.command_id,
+            radio_group_id: self.radio_group_id,
+            mnemonic: mb_ascii_to_lower_byte(ch_ascii),
+            enabled: self.enabled,
+            checked: self.checked,
+            enabled_sig: self.enabled_sig,
+            checked_sig: self.checked_sig,
+            shortcut: self.shortcut,
+        }
+    }
+
+    pub fn with_enabled(self, enabled: bool) -> MenuEntry {
+        return MenuEntry {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            action_id: self.action_id,
+            command_id: self.command_id,
+            radio_group_id: self.radio_group_id,
+            mnemonic: self.mnemonic,
+            enabled: enabled,
+            checked: self.checked,
+            enabled_sig: self.enabled_sig,
+            checked_sig: self.checked_sig,
+            shortcut: self.shortcut,
+        }
+    }
+
+    pub fn with_enabled_signal(self, sig: SignalId) -> MenuEntry {
+        return MenuEntry {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            action_id: self.action_id,
+            command_id: self.command_id,
+            radio_group_id: self.radio_group_id,
+            mnemonic: self.mnemonic,
+            enabled: self.enabled,
+            checked: self.checked,
+            enabled_sig: Some(sig),
+            checked_sig: self.checked_sig,
+            shortcut: self.shortcut,
+        }
+    }
+
+    pub fn with_checked_signal(self, sig: SignalId) -> MenuEntry {
+        return MenuEntry {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            action_id: self.action_id,
+            command_id: self.command_id,
+            radio_group_id: self.radio_group_id,
+            mnemonic: self.mnemonic,
+            enabled: self.enabled,
+            checked: self.checked,
+            enabled_sig: self.enabled_sig,
+            checked_sig: Some(sig),
+            shortcut: self.shortcut,
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        return strip_mnemonic_markers(self.label)
+    }
+}
+
+// =============================================================================
+// 2. CommandRouter (Action ID <-> Command ID Mapping & Dispatch Log)
+// =============================================================================
+
+pub struct CommandRoute {
+    pub action_id: u32,
+    pub command_id: String,
+}
+
+pub struct CommandRouter {
+    routes: Vec[CommandRoute],
+    dispatched_actions: Vec[u32],
+    pub last_action_id: u32 = 0,
+    pub last_command_id: String = "",
+    pub dispatch_count: u64 = 0,
+}
+
+impl CommandRouter {
+    pub fn new() -> CommandRouter {
+        return CommandRouter {
+            routes: Vec[CommandRoute].new(),
+            dispatched_actions: Vec[u32].new(),
+            last_action_id: 0,
+            last_command_id: "",
+            dispatch_count: 0,
+        }
+    }
+
+    pub fn register(mut self, action_id: u32, command_id: String) -> bool {
+        if action_id == 0 || byte_len(command_id) == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < self.routes.len() {
+            let r = self.routes.index_get(i)
+            if r.action_id == action_id {
+                let _ = self.routes.set(i, CommandRoute {
+                    action_id: action_id,
+                    command_id: command_id,
+                })
+                return true
+            }
+            i += 1
+        }
+        self.routes.push(CommandRoute {
+            action_id: action_id,
+            command_id: command_id,
+        })
+        return true
+    }
+
+    pub fn command_for_action(self, action_id: u32) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.routes.len() {
+            let r = self.routes.index_get(i)
+            if r.action_id == action_id {
+                return Some(r.command_id)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn action_for_command(self, command_id: String) -> Option[u32] {
+        let mut i: i64 = 0
+        while i < self.routes.len() {
+            let r = self.routes.index_get(i)
+            if r.command_id == command_id {
+                return Some(r.action_id)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn dispatch_action(mut self, action_id: u32) -> Option[String] {
+        let cmd = self.command_for_action(action_id) ?? { return None }
+        self.last_action_id = action_id
+        self.last_command_id = cmd
+        self.dispatch_count += 1
+        self.dispatched_actions.push(action_id)
+        return Some(cmd)
+    }
+
+    pub fn dispatch_command(mut self, command_id: String) -> Option[u32] {
+        let aid = self.action_for_command(command_id) ?? { return None }
+        self.last_action_id = aid
+        self.last_command_id = command_id
+        self.dispatch_count += 1
+        self.dispatched_actions.push(aid)
+        return Some(aid)
+    }
+
+    pub fn route_count(self) -> i64 {
+        return self.routes.len()
+    }
+
+    pub fn dispatched_count(self) -> i64 {
+        return self.dispatched_actions.len()
+    }
+
+    pub fn dispatched_at(self, index: i64) -> Option[u32] {
+        if index < 0 || index >= self.dispatched_actions.len() {
+            return None
+        }
+        return Some(self.dispatched_actions.index_get(index))
+    }
+}
+
+// =============================================================================
+// 3. MenuBarSpec (Flat Tree + Signal Resolution)
+// =============================================================================
+
+pub struct NativeMenuEntryRecord {
+    pub id: u64,
+    pub parent_id: u64,
+    pub kind_code: u8,
+    pub modifiers: u8,
+    pub enabled: bool,
+    pub checked: bool,
+    pub action_id: u32,
+    pub label: String,
+    pub key_equivalent: String,
+    pub shortcut_badge: String,
+}
+
+pub struct MenuBarSpec {
+    pub entries: Vec[MenuEntry],
+}
+
+impl MenuBarSpec {
+    pub fn new() -> MenuBarSpec {
+        return MenuBarSpec { entries: Vec[MenuEntry].new() }
+    }
+
+    fn find_index(self, id: u64) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries.index_get(i).id == id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn add_entry(mut self, entry: MenuEntry) -> bool {
+        if entry.id == 0 {
+            return false
+        }
+        if self.find_index(entry.id).is_some() {
+            return false
+        }
+        if entry.parent_id != 0 {
+            let pidx = self.find_index(entry.parent_id) ?? { return false }
+            let parent = self.entries.index_get(pidx)
+            if !parent.kind.equals(MenuEntryKind.Submenu) {
+                return false
+            }
+        }
+        self.entries.push(entry)
+        return true
+    }
+
+    pub fn entry_count(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn find_entry(self, id: u64) -> Option[MenuEntry] {
+        let idx = self.find_index(id) ?? { return None }
+        return Some(self.entries.index_get(idx))
+    }
+
+    pub fn find_by_action_id(self, action_id: u32) -> Option[MenuEntry] {
+        if action_id == 0 {
+            return None
+        }
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.action_id == action_id {
+                return Some(e)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn top_level_entries(self) -> Vec[MenuEntry] {
+        return self.children_of(0)
+    }
+
+    pub fn children_of(self, parent_id: u64) -> Vec[MenuEntry] {
+        let mut out = Vec[MenuEntry].new()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.parent_id == parent_id {
+                out.push(e)
+            }
+            i += 1
+        }
+        return out
+    }
+
+    pub fn is_entry_enabled(self, rt: StateRuntime, id: u64) -> Result[bool, StateError] {
+        let mut cur_id = id
+        let mut steps: i64 = 0
+        while cur_id != 0 && steps < 64 {
+            let entry = self.find_entry(cur_id) ?? { return Ok(false) }
+            if entry.kind.equals(MenuEntryKind.Separator) {
+                return Ok(false)
+            }
+            let mut own_enabled = entry.enabled
+            if let Some(sig) = entry.enabled_sig {
+                let val = rt.get_signal(sig)?
+                if let Some(b) = val.as_bool() {
+                    own_enabled = b
+                }
+            }
+            if !own_enabled {
+                return Ok(false)
+            }
+            cur_id = entry.parent_id
+            steps += 1
+        }
+        if cur_id != 0 {
+            return Ok(false)
+        }
+        return Ok(steps > 0)
+    }
+
+    pub fn is_entry_checked(self, rt: StateRuntime, id: u64) -> Result[bool, StateError] {
+        let entry = self.find_entry(id) ?? { return Ok(false) }
+        if let Some(sig) = entry.checked_sig {
+            let val = rt.get_signal(sig)?
+            if let Some(b) = val.as_bool() {
+                return Ok(b)
+            }
+        }
+        return Ok(entry.checked)
+    }
+
+    pub fn toggle_checkbox(mut self, mut rt: StateRuntime, id: u64) -> Result[bool, StateError] {
+        let idx = self.find_index(id) ?? { return Ok(false) }
+        let mut entry = self.entries.index_get(idx)
+        if !entry.kind.equals(MenuEntryKind.Checkbox) {
+            return Ok(false)
+        }
+        let cur = self.is_entry_checked(rt, id)?
+        let next = !cur
+        entry.checked = next
+        if let Some(sig) = entry.checked_sig {
+            let _ = rt.set_signal_bool(sig, next)?
+        }
+        let _ = self.entries.set(idx, entry)
+        return Ok(next)
+    }
+
+    pub fn select_radio(mut self, mut rt: StateRuntime, id: u64) -> Result[bool, StateError] {
+        let idx = self.find_index(id) ?? { return Ok(false) }
+        let target = self.entries.index_get(idx)
+        if !target.kind.equals(MenuEntryKind.RadioGroup) {
+            return Ok(false)
+        }
+        let group = target.radio_group_id
+        let parent_id = target.parent_id
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let mut item = self.entries.index_get(i)
+            let same_group = item.kind.equals(MenuEntryKind.RadioGroup) &&
+                item.parent_id == parent_id &&
+                item.radio_group_id == group
+            if same_group {
+                let next_checked = item.id == id
+                item.checked = next_checked
+                if let Some(sig) = item.checked_sig {
+                    let _ = rt.set_signal_bool(sig, next_checked)?
+                }
+                let _ = self.entries.set(i, item)
+            }
+            i += 1
+        }
+        return Ok(true)
+    }
+
+    pub fn sync_command_router(self, mut router: CommandRouter) -> i64 {
+        let mut registered: i64 = 0
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.action_id != 0 && byte_len(e.command_id) > 0 {
+                if router.register(e.action_id, e.command_id) {
+                    registered += 1
+                }
+            }
+            i += 1
+        }
+        return registered
+    }
+
+    /// Exports a flat resolved snapshot suitable for `kova_macos_menu_bar_sync`.
+    pub fn export_native_snapshot(
+        self,
+        rt: StateRuntime,
+        macos: bool,
+    ) -> Result[Vec[NativeMenuEntryRecord], StateError] {
+        let mut out = Vec[NativeMenuEntryRecord].with_capacity(self.entries.len())
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            let enabled = self.is_entry_enabled(rt, e.id)?
+            let checked = self.is_entry_checked(rt, e.id)?
+            out.push(NativeMenuEntryRecord {
+                id: e.id,
+                parent_id: e.parent_id,
+                kind_code: e.kind.code(),
+                modifiers: e.shortcut.modifiers,
+                enabled: enabled,
+                checked: checked,
+                action_id: e.action_id,
+                label: e.display_label(),
+                key_equivalent: e.shortcut.key_equivalent_macos(),
+                shortcut_badge: e.shortcut.format_badge(macos),
+            })
+            i += 1
+        }
+        return Ok(out)
+    }
+}
+
+// =============================================================================
+// 4. LayoutStyleC Builders & Self-Drawn Scene Mounting
+// =============================================================================
+
+fn mb_dim_points(v: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Points.code(), value: v }
+}
+
+pub fn menu_bar_layout_style(height: f32) -> LayoutStyleC {
+    let mut style = row_style(4.0, 0.0)
+    style.display = LayoutDisplay.Flex.code()
+    style.flex_dir = LayoutFlexDir.Row.code()
+    style.align_items = LayoutAlign.Center.code()
+    style.height = mb_dim_points(height)
+    style.padding = [0.0, 8.0, 0.0, 8.0]
+    return style
+}
+
+pub fn menu_popup_layout_style(width: f32) -> LayoutStyleC {
+    let mut style = column_style(2.0, 4.0)
+    style.display = LayoutDisplay.Flex.code()
+    style.flex_dir = LayoutFlexDir.Column.code()
+    style.width = mb_dim_points(width)
+    return style
+}
+
+pub fn menu_item_layout_style(height: f32) -> LayoutStyleC {
+    let mut style = row_style(8.0, 0.0)
+    style.height = mb_dim_points(height)
+    style.padding = [0.0, 10.0, 0.0, 10.0]
+    return style
+}
+
+// =============================================================================
+// 5. KitMenuBar Interactive Controller (Self-Drawn + macOS Native Bridge)
+// =============================================================================
+
+@repr(.c)
+pub enum MenuNavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Space,
+    Escape,
+    Home,
+    End,
+    Alt,
+}
+
+pub struct TopBarItemRect {
+    pub entry_id: u64,
+    pub rect: OverlayRect,
+}
+
+pub struct MenuPopupRect {
+    pub submenu_id: u64,
+    pub overlay_id: u64,
+    pub rect: OverlayRect,
+}
+
+pub struct SafeTriangleState {
+    pub active: bool = false,
+    pub origin_x: f32 = 0.0,
+    pub origin_y: f32 = 0.0,
+    pub sub_x0: f32 = 0.0,
+    pub sub_y0: f32 = 0.0,
+    pub sub_x1: f32 = 0.0,
+    pub sub_y1: f32 = 0.0,
+    pub pending_entry_id: u64 = 0,
+    pub pending_since_ms: u64 = 0,
+    pub delay_ms: u64 = 250,
+}
+
+impl SafeTriangleState {
+    pub fn inactive(delay_ms: u64) -> SafeTriangleState {
+        return SafeTriangleState {
+            active: false,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            sub_x0: 0.0,
+            sub_y0: 0.0,
+            sub_x1: 0.0,
+            sub_y1: 0.0,
+            pending_entry_id: 0,
+            pending_since_ms: 0,
+            delay_ms: delay_ms,
+        }
+    }
+
+    pub fn contains_point(self, px: f32, py: f32) -> bool {
+        if !self.active {
+            return false
+        }
+        return point_in_triangle(
+            px,
+            py,
+            self.origin_x,
+            self.origin_y,
+            self.sub_x0,
+            self.sub_y0,
+            self.sub_x1,
+            self.sub_y1,
+        )
+    }
+
+    pub fn clear(mut self) -> void {
+        self.active = false
+        self.pending_entry_id = 0
+        self.pending_since_ms = 0
+    }
+}
+
+pub struct KitMenuBar {
+    pub mode: MenuPlatformMode,
+    pub spec: MenuBarSpec,
+    pub bar_node_id: u64,
+    pub bar_height: f32 = 28.0,
+    pub popup_width: f32 = 220.0,
+    pub viewport_w: f32 = 1280.0,
+    pub viewport_h: f32 = 800.0,
+    pub open_path: Vec[u64],
+    pub open_overlay_ids: Vec[u64],
+    pub popup_rects: Vec[MenuPopupRect],
+    pub top_bar_rects: Vec[TopBarItemRect],
+    pub active_entry_id: u64 = 0,
+    pub hovered_top_id: u64 = 0,
+    pub alt_mnemonic_active: bool = false,
+    pub safe_triangle: SafeTriangleState,
+    next_overlay_id: u64 = 9000,
+    last_pointer_x: f32 = 0.0,
+    last_pointer_y: f32 = 0.0,
+    has_pointer: bool = false,
+}
+
+impl KitMenuBar {
+    pub fn new(
+        mode: MenuPlatformMode,
+        move spec: MenuBarSpec,
+        bar_node_id: u64,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> KitMenuBar {
+        let safe_vw = mb_clamp_min_f32(viewport_w, 1280.0, 1.0)
+        let safe_vh = mb_clamp_min_f32(viewport_h, 800.0, 1.0)
+        return KitMenuBar {
+            mode: mode,
+            spec: move spec,
+            bar_node_id: bar_node_id,
+            bar_height: DEFAULT_MENU_BAR_HEIGHT,
+            popup_width: DEFAULT_MENU_POPUP_WIDTH,
+            viewport_w: safe_vw,
+            viewport_h: safe_vh,
+            open_path: Vec[u64].new(),
+            open_overlay_ids: Vec[u64].new(),
+            popup_rects: Vec[MenuPopupRect].new(),
+            top_bar_rects: Vec[TopBarItemRect].new(),
+            active_entry_id: 0,
+            hovered_top_id: 0,
+            alt_mnemonic_active: false,
+            safe_triangle: SafeTriangleState.inactive(DEFAULT_SAFE_TRIANGLE_DELAY_MS),
+            next_overlay_id: 9000,
+            last_pointer_x: 0.0,
+            last_pointer_y: 0.0,
+            has_pointer: false,
+        }
+    }
+
+    pub fn entry_scene_node_id(self, entry_id: u64) -> Option[u64] {
+        if self.bar_node_id == 0 || self.bar_node_id > 4294967295 || entry_id == 0 {
+            return None
+        }
+        if self.bar_node_id <= 4294967 {
+            let base = self.bar_node_id * 1000
+            if entry_id <= 4294967295 - base {
+                let nid = base + entry_id
+                if nid != 0 && nid <= 4294967295 && nid != self.bar_node_id {
+                    return Some(nid)
+                }
+            }
+        }
+        return None
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.open_path.len() > 0
+    }
+
+    pub fn open_depth(self) -> i64 {
+        return self.open_path.len()
+    }
+
+    pub fn open_submenu_at(self, depth: i64) -> Option[u64] {
+        if depth < 0 || depth >= self.open_path.len() {
+            return None
+        }
+        return Some(self.open_path.index_get(depth))
+    }
+
+    pub fn set_top_bar_rect(mut self, entry_id: u64, rect: OverlayRect) -> void {
+        let mut i: i64 = 0
+        while i < self.top_bar_rects.len() {
+            if self.top_bar_rects.index_get(i).entry_id == entry_id {
+                let _ = self.top_bar_rects.set(i, TopBarItemRect {
+                    entry_id: entry_id,
+                    rect: rect,
+                })
+                return
+            }
+            i += 1
+        }
+        self.top_bar_rects.push(TopBarItemRect {
+            entry_id: entry_id,
+            rect: rect,
+        })
+    }
+
+    fn find_top_bar_rect(self, entry_id: u64) -> OverlayRect {
+        let bar_h = mb_clamp_min_f32(self.bar_height, DEFAULT_MENU_BAR_HEIGHT, 16.0)
+        let mut i: i64 = 0
+        while i < self.top_bar_rects.len() {
+            let item = self.top_bar_rects.index_get(i)
+            if item.entry_id == entry_id {
+                return item.rect
+            }
+            i += 1
+        }
+        // Fallback deterministic horizontal slot when caller has not registered explicit rects.
+        let tops = self.spec.top_level_entries()
+        let mut idx: i64 = 0
+        while idx < tops.len() {
+            if tops.index_get(idx).id == entry_id {
+                let x = 8.0 + builtin.lossy_to[f32](idx) * 84.0
+                return OverlayRect(x, 0.0, 80.0, bar_h)
+            }
+            idx += 1
+        }
+        return OverlayRect(8.0, 0.0, 80.0, bar_h)
+    }
+
+    fn estimate_popup_height(self, submenu_id: u64) -> f32 {
+        let children = self.spec.children_of(submenu_id)
+        let mut h: f32 = 8.0
+        let mut i: i64 = 0
+        while i < children.len() {
+            if children.index_get(i).kind.equals(MenuEntryKind.Separator) {
+                h = h + DEFAULT_MENU_SEPARATOR_HEIGHT
+            } else {
+                h = h + DEFAULT_MENU_ITEM_HEIGHT
+            }
+            i += 1
+        }
+        if h < DEFAULT_MENU_ITEM_HEIGHT {
+            return DEFAULT_MENU_ITEM_HEIGHT
+        }
+        return h
+    }
+
+    fn entry_row_y_offset(self, parent_submenu_id: u64, entry_id: u64) -> f32 {
+        let children = self.spec.children_of(parent_submenu_id)
+        let mut y: f32 = 4.0
+        let mut i: i64 = 0
+        while i < children.len() {
+            let child = children.index_get(i)
+            if child.id == entry_id {
+                return y
+            }
+            if child.kind.equals(MenuEntryKind.Separator) {
+                y = y + DEFAULT_MENU_SEPARATOR_HEIGHT
+            } else {
+                y = y + DEFAULT_MENU_ITEM_HEIGHT
+            }
+            i += 1
+        }
+        return y
+    }
+
+    fn first_enabled_child(self, rt: StateRuntime, submenu_id: u64) -> Result[u64, StateError] {
+        let children = self.spec.children_of(submenu_id)
+        let mut i: i64 = 0
+        while i < children.len() {
+            let child = children.index_get(i)
+            if !child.kind.equals(MenuEntryKind.Separator) &&
+                self.spec.is_entry_enabled(rt, child.id)? {
+                return Ok(child.id)
+            }
+            i += 1
+        }
+        return Ok(0)
+    }
+
+    fn collect_focusable_children(
+        self,
+        rt: StateRuntime,
+        submenu_id: u64,
+    ) -> Result[Vec[u64], StateError] {
+        let children = self.spec.children_of(submenu_id)
+        let mut focusables = Vec[u64].new()
+        let mut i: i64 = 0
+        while i < children.len() {
+            let child = children.index_get(i)
+            if !child.kind.equals(MenuEntryKind.Separator) &&
+                self.spec.is_entry_enabled(rt, child.id)? {
+                if let Some(nid) = self.entry_scene_node_id(child.id) {
+                    focusables.push(nid)
+                }
+            }
+            i += 1
+        }
+        return Ok(focusables)
+    }
+
+    /// Mounts the self-drawn horizontal menu bar and top-level buttons into `SceneGraph`.
+    /// In `MenuPlatformMode.NativeMacOs`, returns an empty mount list without mutating `scene`.
+    pub fn mount_bar(
+        mut self,
+        mut scene: SceneGraph,
+        parent_id: u64,
+        theme: KitThemeTokens,
+    ) -> Result[Vec[KitMount], String] {
+        let is_macos = match self.mode {
+            .NativeMacOs => true,
+            .SelfDrawn => false,
+        }
+        if is_macos {
+            return Ok(Vec[KitMount].new())
+        }
+        if self.bar_node_id == 0 || self.bar_node_id > 4294967295 {
+            return Err("menu bar node id must be in u32 range 1..=4294967295")
+        }
+        if scene.contains(self.bar_node_id) {
+            return Err("menu bar node id already mounted")
+        }
+        if parent_id != 0 && !scene.contains(parent_id) {
+            return Err("menu bar parent is not mounted")
+        }
+        let bar_h = mb_clamp_min_f32(self.bar_height, DEFAULT_MENU_BAR_HEIGHT, 16.0)
+        self.bar_height = bar_h
+        let min_item_h: f32 = 1.0
+        let raw_item_h: f32 = bar_h - 4.0
+        let item_h: f32 = if raw_item_h < min_item_h { min_item_h } else { raw_item_h }
+
+        let mut mounts = Vec[KitMount].new()
+        let mut bar_node = SceneNode.new(self.bar_node_id, parent_id)
+        bar_node.style = NodePaintStyle {
+            background_rgba: theme.surface_rgba,
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 0.0,
+        }
+        if !scene.insert_node(bar_node) {
+            return Err("scene rejected menu bar container")
+        }
+        mounts.push(KitMount {
+            node_id: self.bar_node_id,
+            style: menu_bar_layout_style(bar_h),
+        })
+
+        let tops = self.spec.top_level_entries()
+        let mut x: f32 = 8.0
+        let mut i: i64 = 0
+        while i < tops.len() {
+            let item = tops.index_get(i)
+            let item_node_id = self.entry_scene_node_id(item.id) ?? {
+                return Err("menu bar item node id out of u32 range")
+            }
+            let label = item.display_label()
+            let est_w: f32 = 24.0 + builtin.lossy_to[f32](byte_len(label)) * 8.0
+            let min_w: f32 = 56.0
+            let w: f32 = if est_w < min_w { min_w } else { est_w }
+            let active = self.open_path.len() > 0 && self.open_path.index_get(0) == item.id
+            let mut item_node = SceneNode.new(item_node_id, self.bar_node_id)
+            item_node.style = NodePaintStyle {
+                background_rgba: if active { theme.selected_rgba } else { theme.surface_rgba },
+                border_rgba: if active { theme.focus_ring_rgba } else { 0 },
+                border_width: if active { 1.0 } else { 0.0 },
+                corner_radius: 4.0,
+                text: label,
+                text_color_rgba: theme.text_rgba,
+                font_size: 13.0,
+                text_offset_x: 10.0,
+                text_offset_y: 6.0,
+            }
+            if !scene.insert_node(item_node) {
+                return Err("scene rejected menu bar item")
+            }
+            self.set_top_bar_rect(item.id, OverlayRect(x, 0.0, w, bar_h))
+            mounts.push(KitMount {
+                node_id: item_node_id,
+                style: fixed_box_style(w, item_h),
+            })
+            x = x + w + 4.0
+            i += 1
+        }
+        return Ok(mounts)
+    }
+
+    /// Closes all open menu overlays from `OverlayPortalStack`.
+    pub fn close_all(mut self, mut portals: OverlayPortalStack) -> void {
+        while self.open_overlay_ids.len() > 0 {
+            let oid = self.open_overlay_ids.pop() ?? { break }
+            let _ = portals.dismiss_overlay(oid)
+        }
+        self.open_path.clear()
+        self.popup_rects.clear()
+        self.active_entry_id = 0
+        self.alt_mnemonic_active = false
+        self.safe_triangle.clear()
+    }
+
+    fn close_from_depth(mut self, mut portals: OverlayPortalStack, keep_depth: i64) -> void {
+        while self.open_overlay_ids.len() > keep_depth {
+            let oid = self.open_overlay_ids.pop() ?? { break }
+            let _ = portals.dismiss_overlay(oid)
+        }
+        while self.open_path.len() > keep_depth {
+            let _ = self.open_path.pop()
+        }
+        while self.popup_rects.len() > keep_depth {
+            let _ = self.popup_rects.pop()
+        }
+        if keep_depth <= 1 {
+            self.safe_triangle.clear()
+        }
+    }
+
+    /// Opens a top-level menu in `OverlayPortalStack` (`OverlayLayer.Menu`).
+    pub fn open_top_menu(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        top_id: u64,
+    ) -> Result[bool, StateError] {
+        let entry = self.spec.find_entry(top_id) ?? { return Ok(false) }
+        if entry.parent_id != 0 || !entry.kind.equals(MenuEntryKind.Submenu) {
+            return Ok(false)
+        }
+        if !self.spec.is_entry_enabled(rt, top_id)? {
+            return Ok(false)
+        }
+        let root_nid = self.entry_scene_node_id(top_id) ?? { return Ok(false) }
+        self.close_all(mut portals)
+
+        let vp_w = mb_clamp_min_f32(self.viewport_w, 1280.0, 1.0)
+        let vp_h = mb_clamp_min_f32(self.viewport_h, 800.0, 1.0)
+        let pop_w = mb_clamp_min_f32(self.popup_width, DEFAULT_MENU_POPUP_WIDTH, 32.0)
+        let anchor = self.find_top_bar_rect(top_id)
+        let popup_h = self.estimate_popup_height(top_id)
+        let bounds = solve_portal_anchor(
+            anchor,
+            pop_w,
+            popup_h,
+            vp_w,
+            vp_h,
+            true,
+            2.0,
+        )
+        let overlay_id = self.next_overlay_id
+        self.next_overlay_id += 1
+        let focusables = self.collect_focusable_children(rt, top_id)?
+        let spec = OverlaySpec {
+            overlay_id: overlay_id,
+            root_node_id: root_nid,
+            layer: OverlayLayer.Menu,
+            bounds: bounds,
+            modal_backdrop: false,
+            dismiss_on_outside_click: true,
+            dismiss_on_esc: true,
+            trap_focus: true,
+            restore_focus_node_id: Some(self.bar_node_id),
+            focusable_nodes: move focusables,
+        }
+        if !portals.push_overlay(move spec) {
+            return Ok(false)
+        }
+        self.open_path.push(top_id)
+        self.open_overlay_ids.push(overlay_id)
+        self.popup_rects.push(MenuPopupRect {
+            submenu_id: top_id,
+            overlay_id: overlay_id,
+            rect: bounds,
+        })
+        self.hovered_top_id = top_id
+        self.active_entry_id = self.first_enabled_child(rt, top_id)?
+        return Ok(true)
+    }
+
+    /// Opens a cascading submenu at the next depth inside `OverlayPortalStack`.
+    pub fn open_submenu(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        submenu_id: u64,
+    ) -> Result[bool, StateError] {
+        let entry = self.spec.find_entry(submenu_id) ?? { return Ok(false) }
+        if !entry.kind.equals(MenuEntryKind.Submenu) || entry.parent_id == 0 {
+            return Ok(false)
+        }
+        if !self.spec.is_entry_enabled(rt, submenu_id)? {
+            return Ok(false)
+        }
+        let root_nid = self.entry_scene_node_id(submenu_id) ?? { return Ok(false) }
+        // Locate parent submenu depth in open_path.
+        let mut parent_depth: i64 = -1
+        let mut d: i64 = 0
+        while d < self.open_path.len() {
+            if self.open_path.index_get(d) == entry.parent_id {
+                parent_depth = d
+                break
+            }
+            d += 1
+        }
+        if parent_depth < 0 {
+            return Ok(false)
+        }
+        // If already open at parent_depth + 1, keep it open.
+        if self.open_path.len() > parent_depth + 1 &&
+            self.open_path.index_get(parent_depth + 1) == submenu_id {
+            return Ok(true)
+        }
+        self.close_from_depth(mut portals, parent_depth + 1)
+
+        let vp_w = mb_clamp_min_f32(self.viewport_w, 1280.0, 1.0)
+        let vp_h = mb_clamp_min_f32(self.viewport_h, 800.0, 1.0)
+        let pop_w = mb_clamp_min_f32(self.popup_width, DEFAULT_MENU_POPUP_WIDTH, 32.0)
+        let max_w: f32 = if vp_w > 8.0 { vp_w - 8.0 } else { vp_w }
+        let eff_w: f32 = if pop_w > max_w { max_w } else { pop_w }
+
+        let parent_rect = self.popup_rects.index_get(parent_depth).rect
+        let row_y = parent_rect.y + self.entry_row_y_offset(entry.parent_id, submenu_id)
+        let raw_h = self.estimate_popup_height(submenu_id)
+        let max_h: f32 = if vp_h > 8.0 { vp_h - 8.0 } else { vp_h }
+        let eff_h: f32 = if raw_h > max_h { max_h } else { raw_h }
+        let pad_x: f32 = if vp_w > 8.0 { 4.0 } else { 0.0 }
+        let pad_y: f32 = if vp_h > 8.0 { 4.0 } else { 0.0 }
+
+        // Prefer placing to the right of parent popup; flip left if overflowing viewport.
+        let mut sub_x: f32 = parent_rect.x + parent_rect.w - 2.0
+        if sub_x + eff_w > vp_w - pad_x {
+            sub_x = parent_rect.x - eff_w + 2.0
+            if sub_x < pad_x {
+                sub_x = pad_x
+            }
+        }
+        if sub_x + eff_w > vp_w - pad_x {
+            sub_x = vp_w - pad_x - eff_w
+            if sub_x < 0.0 {
+                sub_x = 0.0
+            }
+        }
+        let mut sub_y: f32 = row_y
+        if sub_y + eff_h > vp_h - pad_y {
+            sub_y = vp_h - pad_y - eff_h
+            if sub_y < pad_y {
+                sub_y = pad_y
+            }
+        }
+        if sub_y < 0.0 {
+            sub_y = 0.0
+        }
+        let bounds = OverlayRect(sub_x, sub_y, eff_w, eff_h)
+        let overlay_id = self.next_overlay_id
+        self.next_overlay_id += 1
+        let focusables = self.collect_focusable_children(rt, submenu_id)?
+        let spec = OverlaySpec {
+            overlay_id: overlay_id,
+            root_node_id: root_nid,
+            layer: OverlayLayer.Menu,
+            bounds: bounds,
+            modal_backdrop: false,
+            dismiss_on_outside_click: true,
+            dismiss_on_esc: true,
+            trap_focus: true,
+            restore_focus_node_id: self.entry_scene_node_id(entry.parent_id),
+            focusable_nodes: move focusables,
+        }
+        if !portals.push_overlay(move spec) {
+            return Ok(false)
+        }
+        self.open_path.push(submenu_id)
+        self.open_overlay_ids.push(overlay_id)
+        self.popup_rects.push(MenuPopupRect {
+            submenu_id: submenu_id,
+            overlay_id: overlay_id,
+            rect: bounds,
+        })
+        self.active_entry_id = self.first_enabled_child(rt, submenu_id)?
+        return Ok(true)
+    }
+
+    /// Hovering a top-level menu bar item auto-switches when any menu is already open.
+    pub fn on_hover_top_item(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        top_id: u64,
+    ) -> Result[bool, StateError] {
+        self.hovered_top_id = top_id
+        if self.open_path.len() == 0 {
+            return Ok(false)
+        }
+        if self.open_path.index_get(0) == top_id {
+            return Ok(false)
+        }
+        return self.open_top_menu(rt, mut portals, top_id)
+    }
+
+    fn arm_safe_triangle_for_child_popup(
+        mut self,
+        origin_x: f32,
+        origin_y: f32,
+        child_rect: OverlayRect,
+        pending_entry_id: u64,
+        now_ms: u64,
+    ) -> void {
+        // Choose the near vertical edge of the open submenu relative to origin_x.
+        let near_x = if origin_x <= child_rect.x {
+            child_rect.x
+        } else {
+            child_rect.x + child_rect.w
+        }
+        self.safe_triangle = SafeTriangleState {
+            active: true,
+            origin_x: origin_x,
+            origin_y: origin_y,
+            sub_x0: near_x,
+            sub_y0: child_rect.y,
+            sub_x1: near_x,
+            sub_y1: child_rect.y + child_rect.h,
+            pending_entry_id: pending_entry_id,
+            pending_since_ms: now_ms,
+            delay_ms: self.safe_triangle.delay_ms,
+        }
+    }
+
+    /// Handles pointer hover over an item inside an open popup with safe-triangle
+    /// anti-misclick delay when a deeper cascading submenu is currently open.
+    pub fn on_hover_menu_item(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        entry_id: u64,
+        px: f32,
+        py: f32,
+        now_ms: u64,
+    ) -> Result[bool, StateError] {
+        if !mb_finite_f32(px) || !mb_finite_f32(py) {
+            return Ok(false)
+        }
+        let prev_x = if self.has_pointer { self.last_pointer_x } else { px }
+        let prev_y = if self.has_pointer { self.last_pointer_y } else { py }
+        self.last_pointer_x = px
+        self.last_pointer_y = py
+        self.has_pointer = true
+
+        let entry = self.spec.find_entry(entry_id) ?? { return Ok(false) }
+
+        // Find the open depth of this item's parent submenu.
+        let mut depth: i64 = -1
+        let mut d: i64 = 0
+        while d < self.open_path.len() {
+            if self.open_path.index_get(d) == entry.parent_id {
+                depth = d
+                break
+            }
+            d += 1
+        }
+        if depth < 0 {
+            return Ok(false)
+        }
+
+        if entry.kind.equals(MenuEntryKind.Separator) ||
+            !self.spec.is_entry_enabled(rt, entry_id)? {
+            if self.safe_triangle.active && !self.safe_triangle.contains_point(px, py) {
+                self.safe_triangle.clear()
+            }
+            return Ok(false)
+        }
+
+        // If a deeper cascading submenu is open from a sibling of `entry_id`,
+        // check safe-triangle aim-cone before closing the submenu.
+        if depth + 1 < self.open_path.len() &&
+            self.open_path.index_get(depth + 1) != entry_id {
+            let child_rect = self.popup_rects.index_get(depth + 1).rect
+            let near_x = if prev_x <= child_rect.x {
+                child_rect.x
+            } else {
+                child_rect.x + child_rect.w
+            }
+            let in_existing = self.safe_triangle.contains_point(px, py)
+            let in_new = point_in_triangle(
+                px,
+                py,
+                prev_x,
+                prev_y,
+                near_x,
+                child_rect.y,
+                near_x,
+                child_rect.y + child_rect.h,
+            )
+            if in_existing || in_new {
+                if !self.safe_triangle.active {
+                    self.arm_safe_triangle_for_child_popup(
+                        prev_x,
+                        prev_y,
+                        child_rect,
+                        entry_id,
+                        now_ms,
+                    )
+                } else {
+                    self.safe_triangle.pending_entry_id = entry_id
+                }
+                return Ok(false)
+            }
+        }
+
+        return self.commit_hover_menu_item(rt, mut portals, entry, depth)
+    }
+
+    fn commit_hover_menu_item(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        entry: MenuEntry,
+        depth: i64,
+    ) -> Result[bool, StateError] {
+        self.safe_triangle.clear()
+        self.close_from_depth(mut portals, depth + 1)
+        self.active_entry_id = entry.id
+        if entry.kind.equals(MenuEntryKind.Submenu) {
+            return self.open_submenu(rt, mut portals, entry.id)
+        }
+        return Ok(true)
+    }
+
+    /// Advances the safe-triangle hover delay timer. Once `delay_ms` elapses,
+    /// commits the deferred sibling hover switch.
+    pub fn tick_hover_delay(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        now_ms: u64,
+    ) -> Result[bool, StateError] {
+        if !self.safe_triangle.active || self.safe_triangle.pending_entry_id == 0 {
+            return Ok(false)
+        }
+        if now_ms < self.safe_triangle.pending_since_ms {
+            return Ok(false)
+        }
+        if now_ms - self.safe_triangle.pending_since_ms < self.safe_triangle.delay_ms {
+            return Ok(false)
+        }
+        let target_id = self.safe_triangle.pending_entry_id
+        let entry = self.spec.find_entry(target_id) ?? {
+            self.safe_triangle.clear()
+            return Ok(false)
+        }
+        let mut depth: i64 = -1
+        let mut d: i64 = 0
+        while d < self.open_path.len() {
+            if self.open_path.index_get(d) == entry.parent_id {
+                depth = d
+                break
+            }
+            d += 1
+        }
+        if depth < 0 {
+            self.safe_triangle.clear()
+            return Ok(false)
+        }
+        return self.commit_hover_menu_item(rt, mut portals, entry, depth)
+    }
+
+    fn step_top_menu(
+        mut self,
+        rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        delta: i64,
+    ) -> Result[bool, StateError] {
+        let tops = self.spec.top_level_entries()
+        let count = tops.len()
+        if count <= 0 {
+            return Ok(false)
+        }
+        let cur_top = if self.open_path.len() > 0 {
+            self.open_path.index_get(0)
+        } else {
+            0
+        }
+        let mut cur_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < count {
+            if tops.index_get(i).id == cur_top {
+                cur_idx = i
+                break
+            }
+            i += 1
+        }
+        let mut start = if cur_idx < 0 {
+            if delta >= 0 { 0 } else { count - 1 }
+        } else {
+            cur_idx + delta
+        }
+        let mut seen: i64 = 0
+        while seen < count {
+            while start < 0 { start += count }
+            while start >= count { start -= count }
+            let candidate = tops.index_get(start)
+            if candidate.kind.equals(MenuEntryKind.Submenu) &&
+                self.spec.is_entry_enabled(rt, candidate.id)? {
+                return self.open_top_menu(rt, mut portals, candidate.id)
+            }
+            start += delta
+            seen += 1
+        }
+        return Ok(false)
+    }
+
+    fn step_active_in_current_menu(
+        mut self,
+        rt: StateRuntime,
+        delta: i64,
+    ) -> Result[u64, StateError] {
+        if self.open_path.len() == 0 {
+            return Ok(0)
+        }
+        let cur_submenu = self.open_path.index_get(self.open_path.len() - 1)
+        let children = self.spec.children_of(cur_submenu)
+        let count = children.len()
+        if count <= 0 {
+            return Ok(0)
+        }
+        let mut cur_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < count {
+            if children.index_get(i).id == self.active_entry_id {
+                cur_idx = i
+                break
+            }
+            i += 1
+        }
+        let mut start = if cur_idx < 0 {
+            if delta >= 0 { 0 } else { count - 1 }
+        } else {
+            cur_idx + delta
+        }
+        let mut seen: i64 = 0
+        while seen < count {
+            while start < 0 { start += count }
+            while start >= count { start -= count }
+            let cand = children.index_get(start)
+            if !cand.kind.equals(MenuEntryKind.Separator) &&
+                self.spec.is_entry_enabled(rt, cand.id)? {
+                self.active_entry_id = cand.id
+                return Ok(cand.id)
+            }
+            start += delta
+            seen += 1
+        }
+        return Ok(self.active_entry_id)
+    }
+
+    fn activate_entry(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        mut router: CommandRouter,
+        entry_id: u64,
+    ) -> Result[Option[u32], StateError] {
+        let entry = self.spec.find_entry(entry_id) ?? { return Ok(None) }
+        if !self.spec.is_entry_enabled(rt, entry_id)? {
+            return Ok(None)
+        }
+        if entry.kind.equals(MenuEntryKind.Submenu) {
+            let _ = self.open_submenu(rt, mut portals, entry_id)?
+            return Ok(None)
+        }
+        if entry.kind.equals(MenuEntryKind.Separator) {
+            return Ok(None)
+        }
+        if entry.kind.equals(MenuEntryKind.Checkbox) {
+            let _ = self.spec.toggle_checkbox(mut rt, entry_id)?
+        } else if entry.kind.equals(MenuEntryKind.RadioGroup) {
+            let _ = self.spec.select_radio(mut rt, entry_id)?
+        }
+        if entry.action_id != 0 {
+            let _ = router.dispatch_action(entry.action_id)
+        }
+        self.close_all(mut portals)
+        return Ok(Some(entry.action_id))
+    }
+
+    /// Processes keyboard navigation across top-level menus and cascading submenus.
+    /// Returns `Some(action_id)` when a leaf entry is activated.
+    pub fn on_key(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        mut router: CommandRouter,
+        key: MenuNavKey,
+    ) -> Result[Option[u32], StateError] {
+        match key {
+            .Alt => {
+                self.alt_mnemonic_active = !self.alt_mnemonic_active
+                return Ok(None)
+            },
+            .Down => {
+                if !self.is_open() {
+                    let _ = self.step_top_menu(rt, mut portals, 1)?
+                    return Ok(None)
+                }
+                let _ = self.step_active_in_current_menu(rt, 1)?
+                return Ok(None)
+            },
+            .Up => {
+                if !self.is_open() {
+                    let _ = self.step_top_menu(rt, mut portals, -1)?
+                    return Ok(None)
+                }
+                let _ = self.step_active_in_current_menu(rt, -1)?
+                return Ok(None)
+            },
+            .Home => {
+                if self.is_open() {
+                    let cur_sub = self.open_path.index_get(self.open_path.len() - 1)
+                    self.active_entry_id = self.first_enabled_child(rt, cur_sub)?
+                }
+                return Ok(None)
+            },
+            .End => {
+                if self.is_open() {
+                    self.active_entry_id = 0
+                    let _ = self.step_active_in_current_menu(rt, -1)?
+                }
+                return Ok(None)
+            },
+            .Right => {
+                if !self.is_open() {
+                    let _ = self.step_top_menu(rt, mut portals, 1)?
+                    return Ok(None)
+                }
+                if let Some(active) = self.spec.find_entry(self.active_entry_id) {
+                    if active.kind.equals(MenuEntryKind.Submenu) &&
+                        self.spec.is_entry_enabled(rt, active.id)? {
+                        let _ = self.open_submenu(rt, mut portals, active.id)?
+                        return Ok(None)
+                    }
+                }
+                let _ = self.step_top_menu(rt, mut portals, 1)?
+                return Ok(None)
+            },
+            .Left => {
+                if !self.is_open() {
+                    let _ = self.step_top_menu(rt, mut portals, -1)?
+                    return Ok(None)
+                }
+                if self.open_path.len() > 1 {
+                    let closed_sub = self.open_path.index_get(self.open_path.len() - 1)
+                    self.close_from_depth(mut portals, self.open_path.len() - 1)
+                    self.active_entry_id = closed_sub
+                    return Ok(None)
+                }
+                let _ = self.step_top_menu(rt, mut portals, -1)?
+                return Ok(None)
+            },
+            .Enter => {
+                if !self.is_open() {
+                    return Ok(None)
+                }
+                return self.activate_entry(mut rt, mut portals, mut router, self.active_entry_id)
+            },
+            .Space => {
+                if !self.is_open() {
+                    return Ok(None)
+                }
+                return self.activate_entry(mut rt, mut portals, mut router, self.active_entry_id)
+            },
+            .Escape => {
+                if !self.is_open() {
+                    self.alt_mnemonic_active = false
+                    return Ok(None)
+                }
+                if let Some(oid) = self.open_overlay_ids.pop() {
+                    let _ = portals.dismiss_overlay(oid)
+                }
+                let closed_sub = self.open_path.pop() ?? { return Ok(None) }
+                let _ = self.popup_rects.pop()
+                self.safe_triangle.clear()
+                if self.open_path.len() == 0 {
+                    self.active_entry_id = 0
+                    self.alt_mnemonic_active = false
+                } else {
+                    self.active_entry_id = closed_sub
+                }
+                return Ok(None)
+            },
+        }
+    }
+
+    /// Activates a top-level menu or an entry inside the deepest open menu via
+    /// its `Alt` mnemonic character (case-insensitive ASCII).
+    pub fn on_mnemonic_key(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        mut router: CommandRouter,
+        ch_ascii: u8,
+        alt_held: bool,
+    ) -> Result[Option[u32], StateError] {
+        let needle = mb_ascii_to_lower_byte(ch_ascii)
+        if needle == 0 {
+            return Ok(None)
+        }
+        if !self.is_open() {
+            if !alt_held && !self.alt_mnemonic_active {
+                return Ok(None)
+            }
+            let tops = self.spec.top_level_entries()
+            let mut i: i64 = 0
+            while i < tops.len() {
+                let top = tops.index_get(i)
+                if top.mnemonic == needle && self.spec.is_entry_enabled(rt, top.id)? {
+                    self.alt_mnemonic_active = true
+                    let _ = self.open_top_menu(rt, mut portals, top.id)?
+                    return Ok(None)
+                }
+                i += 1
+            }
+            return Ok(None)
+        }
+
+        let cur_sub = self.open_path.index_get(self.open_path.len() - 1)
+        let children = self.spec.children_of(cur_sub)
+        let mut i: i64 = 0
+        while i < children.len() {
+            let child = children.index_get(i)
+            if child.mnemonic == needle && self.spec.is_entry_enabled(rt, child.id)? {
+                return self.activate_entry(mut rt, mut portals, mut router, child.id)
+            }
+            i += 1
+        }
+        return Ok(None)
+    }
+
+    /// Dispatches a keyboard shortcut against enabled leaf menu entries, toggling
+    /// Checkbox / Radio state, routing to `CommandRouter`, and closing open menus.
+    pub fn on_shortcut_key(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        mut router: CommandRouter,
+        key: String,
+        modifiers: u8,
+    ) -> Result[Option[u32], StateError] {
+        if byte_len(key) == 0 {
+            return Ok(None)
+        }
+        let is_macos = match self.mode {
+            .NativeMacOs => true,
+            .SelfDrawn => false,
+        }
+        if is_macos && mb_is_macos_system_shortcut(to_lower(key), modifiers) {
+            return Ok(None)
+        }
+        let mut i: i64 = 0
+        while i < self.spec.entries.len() {
+            let e = self.spec.entries.index_get(i)
+            if !e.kind.equals(MenuEntryKind.Separator) &&
+                !e.kind.equals(MenuEntryKind.Submenu) &&
+                e.shortcut.matches(key, modifiers) {
+                if self.spec.is_entry_enabled(rt, e.id)? {
+                    return self.activate_entry(mut rt, mut portals, mut router, e.id)
+                }
+            }
+            i += 1
+        }
+        return Ok(None)
+    }
+
+    /// Exports the current resolved menu tree for the macOS native `NSMenu` bridge.
+    pub fn export_native_snapshot(
+        self,
+        rt: StateRuntime,
+    ) -> Result[Vec[NativeMenuEntryRecord], StateError] {
+        let is_macos = match self.mode {
+            .NativeMacOs => true,
+            .SelfDrawn => false,
+        }
+        return self.spec.export_native_snapshot(rt, is_macos)
+    }
+
+    /// Unified callback entry point invoked when macOS `NSMenuItem` clicks return
+    /// an `action_id` back to Kova.
+    pub fn dispatch_native_action(
+        mut self,
+        mut rt: StateRuntime,
+        mut router: CommandRouter,
+        action_id: u32,
+    ) -> Result[bool, StateError] {
+        let entry = self.spec.find_by_action_id(action_id) ?? { return Ok(false) }
+        if !self.spec.is_entry_enabled(rt, entry.id)? {
+            return Ok(false)
+        }
+        if entry.kind.equals(MenuEntryKind.Checkbox) {
+            let _ = self.spec.toggle_checkbox(mut rt, entry.id)?
+        } else if entry.kind.equals(MenuEntryKind.RadioGroup) {
+            let _ = self.spec.select_radio(mut rt, entry.id)?
+        }
+        let dispatched = router.dispatch_action(action_id)
+        return Ok(dispatched.is_some())
+    }
+}

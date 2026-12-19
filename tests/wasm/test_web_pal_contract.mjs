@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import {createHash} from "node:crypto"
-import {existsSync, readdirSync, readFileSync} from "node:fs"
+import {execFileSync} from "node:child_process"
+import {existsSync, readFileSync} from "node:fs"
 import {join} from "node:path"
 import test from "node:test"
 import {fileURLToPath} from "node:url"
@@ -250,7 +251,7 @@ const FROZEN_V1_CONSISTENCY_MATRIX = Object.freeze({
     name: "Clipboard/Transfer",
     owner: "browser_host_pal",
     tier: "protocol_fenced_host_delegated",
-    modules: ["src/view_backend/web_transfer.mjs"],
+    modules: ["web/runtime/web_transfer.mjs"],
     kovaTokens: ["AsyncClipboardService", "64 KiB", "EmptySelectionCopyPolicy.NoOp"],
     hostTokens: ["navigator.clipboard", "KVT1"],
   },
@@ -640,7 +641,7 @@ test("memory.grow fresh-buffer lookup survives buffer detachment across caller_a
   assert.equal(copyOutSafe(memory.buffer.byteLength - 4, payload.length), -3)
 })
 
-test("live web/runtime/*.mjs and web_transfer.mjs gzip sizes fit within frozen 27 KiB JS loader sub-budget", () => {
+test("first-paint JS loader and its static dependencies fit the frozen 27 KiB gzip budget", () => {
   const budget = contract.first_paint_budget
   const jsLoaderCap = Math.min(
     budget.byte_components.find(c => c.component_id === "web_pal_js_host_loader").max_compressed_bytes,
@@ -648,25 +649,35 @@ test("live web/runtime/*.mjs and web_transfer.mjs gzip sizes fit within frozen 2
   )
 
   const runtimeDir = join(rootDir, "web/runtime")
-  const runtimeMjsFiles = readdirSync(runtimeDir).filter(name => name.endsWith(".mjs")).sort()
-  assert.ok(runtimeMjsFiles.length >= 5)
-
-  let shippedRuntimeGzip = 0
-  let allRuntimeMjsGzip = 0
-  for (const file of runtimeMjsFiles) {
-    const gz = gzipSync(readFileSync(join(runtimeDir, file)), {level: 9}).length
-    allRuntimeMjsGzip += gz
-    if (!file.endsWith(".src.mjs")) shippedRuntimeGzip += gz
+  const pkg = JSON.parse(readFileSync(join(runtimeDir, "package.json"), "utf8"))
+  const entries = ["boot", "wasm-mem", "input", "ime", "canvas", "shader"]
+  const measured = budget.js_runtime_measured_files
+  const files = measured.map(rel => join(rootDir, rel))
+  for (const entry of entries) {
+    const file = pkg.exports["./" + entry]
+    assert.ok(pkg.files.includes(file.slice(2)), file + " must ship")
+    assert.ok(files.includes(join(runtimeDir, file)), file + " missing from loader budget")
   }
 
-  let listedRuntimePlusTransferGzip = 0
-  for (const rel of budget.js_runtime_measured_files) {
-    listedRuntimePlusTransferGzip += gzipSync(readFileSync(join(rootDir, rel)), {level: 9}).length
-  }
+  // Use Node's ESM parser so minified imports and re-exports count, but import() stays lazy.
+  // VM modules require a startup flag even when the test runner has none.
+  execFileSync(process.execPath, ["--experimental-vm-modules", "--input-type=module", "-e", `
+    import {SourceTextModule} from "node:vm"
+    import {readFileSync} from "node:fs"
+    import {pathToFileURL} from "node:url"
+    const urls = new Set(process.argv.slice(1).map(file => pathToFileURL(file).href))
+    for (const url of urls) {
+      const mod = new SourceTextModule(readFileSync(new URL(url), "utf8"))
+      for (const spec of mod.dependencySpecifiers) {
+        if (!urls.has(new URL(spec, url).href)) {
+          throw new Error(spec + " imported by " + url + " missing from loader budget")
+        }
+      }
+    }
+  `, ...files], {stdio: "pipe"})
 
-  assert.ok(shippedRuntimeGzip <= jsLoaderCap)
-  assert.ok(listedRuntimePlusTransferGzip <= jsLoaderCap)
-  assert.ok(allRuntimeMjsGzip <= jsLoaderCap)
+  const gzipBytes = files.reduce((sum, file) => sum + gzipSync(readFileSync(file), {level: 9}).length, 0)
+  assert.ok(gzipBytes <= jsLoaderCap, `loader gzip ${gzipBytes} B exceeds ${jsLoaderCap} B`)
 })
 
 test("negative contract mutations fail closed across ABI pins, V8 linkage, sub-budgets, profiles, AX ownership, and < boundaries", () => {

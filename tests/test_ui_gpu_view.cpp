@@ -164,41 +164,13 @@ void test_hatch() {
 
 void test_win32_layer_plan() {
     using namespace kova::ui_host;
-    Win32ContractNode scroll;
-    scroll.id = 1;
-    scroll.surface = Win32Surface::Scroll;
-    scroll.bounds = {10, 15, 100, 50};
-    scroll.composite.opacity = .5f;
-    scroll.composite.scroll_x = 5;
-
-    Win32ContractNode gpu;
-    gpu.id = 2;
-    gpu.parent = 1;
-    gpu.bounds = {12, 7, 90, 30};
-    gpu.composite.opacity = .5f;
-    gpu.paint.radius = 4;
-
-    Win32ContractNode popup;
-    popup.id = 3;
-    popup.parent = 1;
-    popup.surface = Win32Surface::Overlay;
-    popup.bounds = {5, 5, 20, 20};
-    Win32ContractNode web;
-    web.id = 4;
-    web.parent = 1;
-    web.bounds = {0, 0, 100, 30};
-    Win32ContractNode approval;
-    approval.id = 5;
-    approval.surface = Win32Surface::Overlay;
-    Win32ContractNode foreground;
-    foreground.id = 6;
-    foreground.parent = 1;
-    foreground.bounds = {0, 0, 50, 50};
-    foreground.composite.opacity = .75f;
-    Win32ContractNode gpu_child;
-    gpu_child.id = 7;
-    gpu_child.parent = 2;
-    gpu_child.bounds = {0, 0, 30, 20};
+    Win32ContractNode scroll; scroll.id = 1; scroll.surface = Win32Surface::Scroll; scroll.bounds = {10, 15, 100, 50}; scroll.composite.opacity = .5f; scroll.composite.scroll_x = 5;
+    Win32ContractNode gpu; gpu.id = 2; gpu.parent = 1; gpu.bounds = {12, 7, 90, 30}; gpu.composite.opacity = .5f; gpu.paint.radius = 4;
+    Win32ContractNode popup; popup.id = 3; popup.parent = 1; popup.surface = Win32Surface::Overlay; popup.bounds = {5, 5, 20, 20};
+    Win32ContractNode web; web.id = 4; web.parent = 1; web.bounds = {0, 0, 100, 30};
+    Win32ContractNode approval; approval.id = 5; approval.surface = Win32Surface::Overlay;
+    Win32ContractNode foreground; foreground.id = 6; foreground.parent = 1; foreground.bounds = {0, 0, 50, 50}; foreground.composite.opacity = .75f;
+    Win32ContractNode gpu_child; gpu_child.id = 7; gpu_child.parent = 2; gpu_child.bounds = {0, 0, 30, 20};
     const Win32ContractNode tree[]{scroll, gpu, gpu_child, popup, web, foreground, approval};
     const Win32SurfaceBinding surfaces[]{{2, Win32LayerKind::GpuView}, {4, Win32LayerKind::WebView2}};
 
@@ -234,23 +206,12 @@ void test_win32_layer_plan() {
     Win32NativeHost host;
     FrameArena arena;
     for (const auto& node : tree) {
-        KovaMountOp create{};
-        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
-        create.node_id = node.id;
+        KovaMountOp create{}; create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode); create.node_id = node.id;
         create.payload.create.placement.parent = node.parent;
-        create.payload.create.primitive = static_cast<uint8_t>(
-            node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
+        create.payload.create.primitive = static_cast<uint8_t>(node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
         arena.push(create);
-        KovaMountOp bounds{};
-        bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
-        bounds.node_id = node.id;
-        bounds.payload.bounds.rect = node.bounds;
-        arena.push(bounds);
-        KovaMountOp composite{};
-        composite.opcode = KOVA_MOUNT_SET_COMPOSITE;
-        composite.node_id = node.id;
-        composite.payload.composite = node.composite;
-        arena.push(composite);
+        KovaMountOp bounds{}; bounds.opcode = KOVA_MOUNT_SET_BOUNDS; bounds.node_id = node.id; bounds.payload.bounds.rect = node.bounds; arena.push(bounds);
+        KovaMountOp composite{}; composite.opcode = KOVA_MOUNT_SET_COMPOSITE; composite.node_id = node.id; composite.payload.composite = node.composite; arena.push(composite);
     }
     host.apply(arena.seal());
     RenderProbe probe;
@@ -306,16 +267,10 @@ void test_macos_composition() {
     MacOsNativeHost mac;
     FrameArena arena;
     const auto make_node = [&](NodeId id, NodeId parent) {
-        KovaMountOp create{};
-        create.node_id = id;
-        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
-        create.payload.create.placement.parent = parent;
-        arena.push(create);
-        KovaMountOp bounds{};
-        bounds.node_id = id;
-        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
-        bounds.payload.bounds.rect = {0, 0, 24, 12};
-        arena.push(bounds);
+        KovaMountOp create{}; create.node_id = id; create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.payload.create.placement.parent = parent; arena.push(create);
+        KovaMountOp bounds{}; bounds.node_id = id; bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12}; arena.push(bounds);
     };
     make_node(1, kNoNode);
     make_node(2, 1);
@@ -356,6 +311,52 @@ void test_macos_composition() {
               mac.present_gpu_frames() == 0 && gpu_view.layer.contents == nil,
           "unmount left an AppKit hatch or GPU surface attached");
 }
+
+void test_macos_wake_lifecycle() {
+    using namespace kova::ui_host;
+    auto drain = [] { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); };
+    auto take_wakes = [](MacOsNativeHost& h, uint64_t expected_gen) {
+        size_t wakes = 0;
+        while (auto ev = h.next_desktop_event()) {
+            if (ev->kind == MacOsEventKind::Wake) {
+                check(ev->generation == expected_gen, "wake delivered with unexpected generation");
+                ++wakes;
+            }
+        }
+        return wakes;
+    };
+    {
+        MacOsNativeHost doomed;
+        doomed.create_window();
+        check(doomed.wake_async(doomed.window_generation()), "wake_async failed before destruction");
+    }
+    drain();
+    MacOsNativeHost host;
+    host.create_window();
+    const uint64_t g1 = host.window_generation();
+    check(host.wake_async(g1), "wake_async failed on open window");
+    host.close_window();
+    drain();
+    check(!host.window_open() && !host.next_desktop_event() && host.stale_wake_drops() == 1,
+          "closed-window queued wake must count as stale without delivering an event");
+    host.create_window();
+    const uint64_t g2 = host.window_generation();
+    check(g2 > g1 && host.wake_async(g2), "wake_async failed on reopened window");
+    host.close_window();
+    host.create_window();
+    const uint64_t g3 = host.window_generation();
+    check(g3 > g2 && !host.wake_async(g2) && host.stale_wake_drops() == 2, "stale generation was not dropped");
+    MacOsNativeHost* hp = &host;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ check(hp->wake_async(g3), "re-coalesce failed"); });
+    check(host.wake_async(g3), "wake_async failed on new generation");
+    drain();
+    drain();
+    check(take_wakes(host, g3) == 1 && host.stale_wake_drops() == 3, "stale wake leaked or broke wake_queued");
+    check(host.wake_async(g3) && host.wake_async(g3) && host.wake_async(0), "duplicate wake_async failed");
+    drain();
+    check(take_wakes(host, g3) == 1, "duplicate wakes did not coalesce");
+    host.close_window();
+}
 #endif
 
 #if defined(KOVA_HAVE_GTK4)
@@ -384,18 +385,13 @@ void test_gtk4_composition() {
     }
     FrameArena arena;
     for (const NodeId id : {1u, 2u, 3u}) {
-        KovaMountOp create{};
-        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
-        create.node_id = id;
+        KovaMountOp create{}; create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode); create.node_id = id;
         create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
         if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(kova::ui_host::PrimitiveKind::Canvas);
         if (id == 3) create.payload.create.primitive = static_cast<uint8_t>(kova::ui_host::PrimitiveKind::Input);
         arena.push(create);
-        KovaMountOp bounds{};
-        bounds.node_id = id;
-        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
-        bounds.payload.bounds.rect = {0, 0, 24, 12};
-        arena.push(bounds);
+        KovaMountOp bounds{}; bounds.node_id = id; bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12}; arena.push(bounds);
     }
     gtk.apply(arena.seal());
     auto renderer = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
@@ -439,7 +435,7 @@ int main() {
     test_hatch();
     test_win32_layer_plan();
 #ifdef __APPLE__
-    @autoreleasepool { test_macos_composition(); }
+    @autoreleasepool { test_macos_composition(); test_macos_wake_lifecycle(); }
 #endif
 #if defined(KOVA_HAVE_GTK4)
     test_gtk4_composition();

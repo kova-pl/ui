@@ -1,0 +1,101 @@
+package tests.pure_kova.test_refresh
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr}
+import std.task.{monotonic_now_ns, is_canceled}
+import std.sync.{Completion}
+import std.time.{Deadline}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.refresh.{RefreshHost}
+import x.ui.task_owner.{OwnerJob}
+
+struct Count { number: i64 }
+impl OwnerJob for Count {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] { return Some(self.number) }
+}
+
+@io
+fn exercise(write: WriteCtx) {
+    let mut jobs = RefreshHost[i64].new(2, 8)
+    defer jobs.destroy()
+    let old = UiScope.mount(write)
+    let stale = jobs.bind(old, 0)
+    assert(jobs.run_latest(stale, Count { number: 77 }))
+    old.close()
+    assert(!jobs.run_latest(stale, Count { number: 99 }))
+    let page = UiScope.mount(write)
+    defer page.close()
+    let unread = jobs.bind(page, 1)
+    let online = jobs.bind(page, 2)
+    assert(jobs.run_latest(unread, Count { number: 5 }))
+    assert(jobs.run_latest(online, Count { number: 8 }))
+    assert(jobs.run_latest(unread, Count { number: 7 }))
+    assert_eq(jobs.frame(0), 0)
+    assert_eq(jobs.pending(), 4)
+    let limit = monotonic_now_ns() + 5000000000
+    let mut applied = 0
+    while jobs.pending() > 0 {
+        assert(monotonic_now_ns() < limit)
+        applied += jobs.frame(1)
+    }
+    assert_eq(applied, 2)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(unread.state) ?? -1, 7)
+        assert_eq(ctx.get(online.state) ?? -1, 8)
+    }))
+    assert(jobs.run_latest(unread, Count { number: 101 }))
+    assert(jobs.shutdown(5000000000))
+    assert(!jobs.run_latest(online, Count { number: 10 }))
+    assert(page.dispatch(|ctx: EventCtx| { assert_eq(ctx.get(unread.state) ?? -1, 7) }))
+}
+
+struct Suspended { entered: Completion, gate: Completion }
+impl OwnerJob for Suspended {
+    type Output = bool
+    @io
+    fn run(move self) -> Option[bool] {
+        self.entered.complete()
+        assert(self.gate.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_err())
+        assert(is_canceled())
+        return Some(true)
+    }
+}
+
+@io
+fn close_cancels(write: WriteCtx) {
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let mut jobs = RefreshHost[bool].new(1, 2)
+    defer jobs.destroy()
+    let page = UiScope.mount(write)
+    let flag = jobs.bind(page, false)
+    assert(jobs.run_latest(flag, Suspended { entered: entered, gate: gate }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(entered.wait_deadline(deadline).is_ok())
+    page.close()
+    while jobs.pending() > 0 {
+        assert(!deadline.expired())
+        assert_eq(jobs.frame(1), 0)
+    }
+    assert(jobs.shutdown(5000000000))
+}
+
+fn main() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            exercise(write)
+            close_cancels(write)
+            assert_eq(write.active_nodes(), 0)
+            assert_eq(write.active_owners(), 0)
+        })
+        graph.destroy()
+    }
+}

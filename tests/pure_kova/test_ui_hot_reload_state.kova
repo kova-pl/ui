@@ -1,0 +1,244 @@
+//! Lifecycle-scope tickets and KLHP hot-reload state preservation, headless.
+package tests.pure_kova.test_ui_hot_reload_state
+
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+import x.dev.hot_reload_state.{
+    HotReloadVault, RestoreOutcome, VaultError, decode_vault,
+}
+import x.ui.lifecycle_scope.{
+    AppScopes, ScopeError, ScopeKind, ScopePhase, WorkTicket,
+}
+
+@test("lifecycle scope cancellation and drain")
+@io
+fn test_lifecycle_scope_cancellation() -> void {
+    let scopes = AppScopes.create(8, 4) catch { assert_msg(false, "scope init"); return }
+    let root = scopes.root()
+    let session = scopes.open(root, ScopeKind.Session) catch { assert_msg(false, "session"); return }
+    let component = scopes.open(session, ScopeKind.Component) catch { assert_msg(false, "component"); return }
+    let ticket = scopes.admit_latest(component) catch { assert_msg(false, "admit"); return }
+    assert(scopes.claim(component, ticket).is_ok())
+    assert(scopes.is_open(component))
+    assert(scopes.close(session))
+    assert(!scopes.is_open(component))
+    assert(scopes.admit(component).is_err())
+    let snapshot = scopes.snapshot(component) ?? { assert_msg(false, "snapshot"); return }
+    assert(snapshot.phase == ScopePhase.Draining)
+    assert(scopes.finish(ticket))
+    assert(scopes.retire(component).is_ok())
+    assert(scopes.retire(session).is_ok())
+    assert(scopes.close(root))
+    assert(scopes.retire(root).is_ok())
+    scopes.destroy()
+}
+
+@test("lifecycle scope task link cancellation")
+@io
+fn test_lifecycle_scope_task_link() -> void {
+    let scopes = AppScopes.create(4, 2) catch { assert_msg(false, "scope init"); return }
+    let tasks = TaskMgr.isolated(1, 2)
+    defer tasks.destroy()
+    let group = TaskScope.new(tasks, Deadline.none())
+    let root = scopes.root()
+    let operation = scopes.open(root, ScopeKind.Operation) catch { assert_msg(false, "operation"); return }
+    let link = scopes.link_tasks(operation, group) catch { assert_msg(false, "link"); return }
+    assert(!scopes.canceled(link))
+    assert(scopes.close(operation))
+    assert(scopes.canceled(link))
+    assert(scopes.unlink_tasks(link))
+    assert(scopes.retire(operation).is_ok())
+    assert(scopes.close(root))
+    assert(scopes.retire(root).is_ok())
+    scopes.destroy()
+}
+
+@test("vault capture restore mismatch and prune")
+@io
+fn test_vault_capture_restore() -> void {
+    let mut vault = HotReloadVault.new()
+    assert(vault.begin_reload(7))
+    assert(vault.preserve("editor:a", 11, "hello"))
+    assert(vault.preserve("editor:b", 12, "world"))
+    let restored = vault.restore("editor:a", 11)
+    match restored {
+        .Restored(value) => { assert(value == "hello") },
+        .SchemaMismatch => { assert_msg(false, "unexpected mismatch") },
+        .Missing => { assert_msg(false, "unexpected missing") },
+    }
+    let mismatch = vault.restore("editor:b", 99)
+    match mismatch {
+        .Restored(_) => { assert_msg(false, "stale payload restored") },
+        .SchemaMismatch => {
+            let mismatch_stats = vault.stats()
+            let _ = mismatch_stats
+        },
+        .Missing => { assert_msg(false, "unexpected missing") },
+    }
+    let missing = vault.restore("editor:c", 11)
+    match missing {
+        .Missing => {},
+        _ => { assert_msg(false, "missing slot reported as restored") },
+    }
+    assert_eq(vault.prune_unclaimed(), 1)
+    let stats = vault.stats()
+    assert_eq(stats.entries, 1)
+    assert_eq(stats.claimed, 1)
+    assert_eq(stats.restores, 1)
+    assert_eq(stats.mismatches, 1)
+    assert_eq(stats.missing, 1)
+    assert_eq(stats.pruned, 1)
+    vault.destroy()
+}
+
+@test("vault wire 8-field round trip")
+@io
+fn test_vault_wire_round_trip() -> void {
+    let mut first = HotReloadVault.new()
+    assert(first.begin_reload(3))
+    assert(first.preserve("beta", 3, "two words"))
+    assert(first.preserve("alpha", 2, "one word"))
+    assert(first.preserve("gamma", 4, "three words"))
+    let first_payload = first.encode_vault()
+    let canonical_head = "KLHP1\nG 3\nS 0 0 0 0 0\n"
+    let canonical_rows = "V alpha 2 3 R 0 0 one%20word\nV beta 3 3 R 0 0 two%20words\nV gamma 4 3 R 0 0 three%20words\n"
+    assert(first_payload == canonical_head + canonical_rows)
+    let mut second = decode_vault(first_payload) catch { assert_msg(false, "decode"); return }
+    assert_eq(second.generation(), 3)
+    let value = second.restore("beta", 3)
+    match value {
+        .Restored(text) => { assert(text == "two words") },
+        _ => { assert_msg(false, "round trip restore failed") },
+    }
+    let encoded_again = second.encode_vault()
+    let canonical_after = "KLHP1\nG 3\nS 1 1 0 0 0\n"
+    let canonical_after_rows = "V alpha 2 3 R 0 0 one%20word\nV beta 3 3 R 3 1 two%20words\nV gamma 4 3 R 0 0 three%20words\n"
+    assert(encoded_again == canonical_after + canonical_after_rows)
+    let mut third = decode_vault(encoded_again) catch { assert_msg(false, "decode second"); return }
+    let repeat = third.restore("beta", 3)
+    match repeat {
+        .SchemaMismatch => {},
+        _ => { assert_msg(false, "repeat read should be fenced") },
+    }
+    first.destroy()
+    second.destroy()
+    third.destroy()
+}
+
+@test("vault schema fallback and monotonic generation")
+@io
+fn test_vault_schema_fallback_and_generation() -> void {
+    let mut vault = HotReloadVault.new()
+    assert(!vault.begin_reload(0))
+    assert(vault.begin_reload(1))
+    assert(!vault.begin_reload(1))
+    assert(!vault.begin_reload(0))
+    assert(vault.preserve("only", 10, "old"))
+    assert(vault.begin_reload(2))
+    assert(vault.preserve("other", 20, "new"))
+    let stale = vault.restore("only", 10)
+    match stale {
+        .SchemaMismatch => {
+            let stale_stats = vault.stats()
+            let _ = stale_stats
+        },
+        _ => { assert_msg(false, "prior-generation state accepted") },
+    }
+    let fresh = vault.restore("other", 20)
+    match fresh {
+        .Restored(text) => { assert(text == "new") },
+        _ => { assert_msg(false, "current-generation restore failed") },
+    }
+    let stats = vault.stats()
+    assert_eq(stats.generation, 2)
+    assert_eq(stats.entries, 2)
+    assert_eq(stats.claimed, 1)
+    assert_eq(stats.mismatches, 1)
+    vault.destroy()
+}
+
+@test("vault rejects malformed wire records")
+@io
+fn test_vault_rejects_bad_wire() -> void {
+    assert(decode_vault("not-a-vault").is_err())
+    let bad_record = decode_vault("KLHP1\nG 1\nS 0 0 0 0 0\nV key 1 1 R 0 0\n")
+    match bad_record {
+        .Err(VaultError.BadEntry) => {},
+        .Err(_) => { assert_msg(false, "bad record error") },
+        .Ok(_) => { assert_msg(false, "bad record accepted") },
+    }
+    let extra_field = decode_vault("KLHP1\nG 1\nS 0 0 0 0 0\nV key 1 1 R 0 0 a extra\n")
+    match extra_field {
+        .Err(VaultError.BadEntry) => {},
+        .Err(_) => { assert_msg(false, "extra field error") },
+        .Ok(_) => { assert_msg(false, "extra field accepted") },
+    }
+    let duplicate = decode_vault("KLHP1\nG 1\nS 0 0 0 0 0\nV key 1 1 R 0 0 x\nV key 2 1 R 0 0 y\n")
+    match duplicate {
+        .Err(VaultError.DuplicateKey) => {},
+        .Err(_) => { assert_msg(false, "duplicate key error") },
+        .Ok(_) => { assert_msg(false, "duplicate key accepted") },
+    }
+}
+
+@test("vault strict encode_vault decode_vault 8-field round trip regression")
+@io
+fn test_vault_strict_encode_decode_8field_round_trip() -> void {
+    let mut vault = HotReloadVault.new()
+    assert(vault.begin_reload(12))
+    assert(vault.preserve("panel/editor:main", 1001, "cursor=42&text=hello world\nline2"))
+    assert(vault.preserve("panel/search", 2002, ""))
+    assert(vault.preserve("panel/theme", 3003, "dark|compact|100%"))
+
+    // Claim one slot, trigger one mismatch, and record one missing lookup before encoding.
+    match vault.restore("panel/theme", 3003) {
+        .Restored(v) => { assert(v == "dark|compact|100%") },
+        _ => { assert_msg(false, "theme restore failed") },
+    }
+    match vault.restore("panel/search", 9999) {
+        .SchemaMismatch => {},
+        _ => { assert_msg(false, "expected schema mismatch") },
+    }
+    match vault.restore("panel/missing", 1) {
+        .Missing => {},
+        _ => { assert_msg(false, "expected missing") },
+    }
+
+    let wire1 = vault.encode_vault()
+    let mut decoded = decode_vault(wire1) catch { assert_msg(false, "decode 8-field vault failed"); return }
+
+    // Canonical re-encode MUST be byte-for-byte identical.
+    let wire2 = decoded.encode_vault()
+    assert(wire1 == wire2)
+
+    let stats1 = vault.stats()
+    let stats2 = decoded.stats()
+    assert_eq(stats2.generation, stats1.generation)
+    assert_eq(stats2.entries, stats1.entries)
+    assert_eq(stats2.claimed, stats1.claimed)
+    assert_eq(stats2.unclaimed, stats1.unclaimed)
+    assert_eq(stats2.restores, stats1.restores)
+    assert_eq(stats2.mismatches, stats1.mismatches)
+    assert_eq(stats2.missing, stats1.missing)
+    assert_eq(stats2.pruned, stats1.pruned)
+
+    // Unclaimed slots must still restore exact escaped & empty payloads.
+    match decoded.restore("panel/editor:main", 1001) {
+        .Restored(v) => { assert(v == "cursor=42&text=hello world\nline2") },
+        _ => { assert_msg(false, "escaped payload round-trip failed") },
+    }
+    match decoded.restore("panel/search", 2002) {
+        .Restored(v) => { assert(v == "") },
+        _ => { assert_msg(false, "empty payload round-trip failed") },
+    }
+    // Already-claimed slot must remain fenced after round-trip.
+    match decoded.restore("panel/theme", 3003) {
+        .SchemaMismatch => {},
+        _ => { assert_msg(false, "claimed slot was not fenced after decode") },
+    }
+
+    vault.destroy()
+    decoded.destroy()
+}
+
+

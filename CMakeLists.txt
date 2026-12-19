@@ -22,6 +22,12 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" ${_kova_gtk4_default})
 option(KOVA_UI_ENABLE_WEBP "Enable WebP image encode/decode support via libwebp" ON)
+find_program(KOVA_UI_CARGO_BIN NAMES cargo DOC "Path to Cargo for building third_party/taffy_c_abi")
+set(_kova_taffy_default OFF)
+if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.toml")
+    set(_kova_taffy_default ON)
+endif()
+option(KOVA_UI_ENABLE_TAFFY "Build and expose the Rust Taffy C ABI static library (kova_taffy_c_abi)" ${_kova_taffy_default})
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -58,8 +64,14 @@ if(APPLE)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
         set(command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/inspect_public_api.py"
             --sdk "${sdk}" "$<TARGET_FILE:kova_apple_common>" "$<TARGET_FILE:${host}>")
-        add_custom_target(inspect-public-api COMMAND ${command}
-            DEPENDS kova_apple_common "${host}" VERBATIM)
+        set(dependencies kova_apple_common "${host}")
+        if(TARGET kova_ui)
+            list(APPEND command --engine-archive "$<TARGET_FILE:kova_ui>")
+            list(APPEND dependencies kova_ui)
+        endif()
+        add_custom_target(inspect-public-api
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/test_inspect_public_api.py"
+            COMMAND ${command} DEPENDS ${dependencies} VERBATIM)
         if(BUILD_TESTING)
             add_test(NAME inspect-public-api COMMAND ${command})
         endif()
@@ -171,72 +183,43 @@ if(WIN32)
     target_link_libraries(kova_pal_sys INTERFACE ws2_32)
 endif()
 
-# Pure-Kova KView VM + Ed25519 signature verifier archive.
-kova_import_object(KOVA_KVIEW_RT_OBJ "kova_kview_rt_pure.o")
-add_library(kova_kview_rt STATIC
-    "${KOVA_KVIEW_RT_OBJ}"
-    src/runtime/rt_ed25519.c
-    third_party/monocypher/monocypher.c
-    third_party/monocypher/monocypher-ed25519.c
-)
-target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/monocypher)
-target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
-set_target_properties(kova_kview_rt PROPERTIES
-    OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
-if(MSVC)
-    set_property(TARGET kova_kview_rt PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-endif()
-if(UNIX)
-    target_link_libraries(kova_kview_rt PRIVATE m)
-elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(kova_kview_rt PRIVATE /experimental:c11atomics)
-endif()
-
-set(KOVA_UI_RUNTIME_TARGET "" CACHE STRING "Override the target triple of the KView runtime archive")
-if(KOVA_UI_RUNTIME_TARGET)
-    set(kova_runtime_targets "${KOVA_UI_RUNTIME_TARGET}")
-elseif(CMAKE_C_COMPILER_TARGET)
-    set(kova_runtime_targets "${CMAKE_C_COMPILER_TARGET}")
-else()
-    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-        set(kova_runtime_archs ${CMAKE_OSX_ARCHITECTURES})
-    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID)
-        set(kova_runtime_archs "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+# Optional/auto Rust Taffy C ABI static library (third_party/taffy_c_abi -> kova_taffy_c_abi).
+if(KOVA_UI_ENABLE_TAFFY)
+    if(NOT KOVA_UI_CARGO_BIN)
+        message(FATAL_ERROR "KOVA_UI_ENABLE_TAFFY is ON, but cargo was not found on PATH.")
+    endif()
+    set(KOVA_TAFFY_MANIFEST "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.toml")
+    if(MSVC)
+        set(KOVA_TAFFY_LIB_PATH "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/target/release/kova_taffy_c_abi.lib")
     else()
-        set(kova_runtime_archs "${CMAKE_SYSTEM_PROCESSOR}")
+        set(KOVA_TAFFY_LIB_PATH "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/target/release/libkova_taffy_c_abi.a")
     endif()
-    if(APPLE)
-        set(kova_runtime_platform apple-darwin)
-    elseif(MINGW)
-        set(kova_runtime_platform pc-windows-gnu)
-    elseif(WIN32)
-        set(kova_runtime_platform pc-windows-msvc)
-    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        set(kova_runtime_platform unknown-linux-gnu)
-    else()
-        string(TOLOWER "unknown-${CMAKE_SYSTEM_NAME}" kova_runtime_platform)
+    add_custom_command(
+        OUTPUT "${KOVA_TAFFY_LIB_PATH}"
+        COMMAND "${KOVA_UI_CARGO_BIN}" build --release --manifest-path "${KOVA_TAFFY_MANIFEST}"
+        DEPENDS
+            "${KOVA_TAFFY_MANIFEST}"
+            "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.lock"
+            "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/src/lib.rs"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Building Rust Taffy C ABI static library (kova_taffy_c_abi)"
+        VERBATIM)
+    add_custom_target(kova_taffy_c_abi_build DEPENDS "${KOVA_TAFFY_LIB_PATH}")
+    add_library(kova_taffy_c_abi STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_taffy_c_abi PROPERTIES
+        IMPORTED_LOCATION "${KOVA_TAFFY_LIB_PATH}")
+    add_dependencies(kova_taffy_c_abi kova_taffy_c_abi_build)
+    if(WIN32)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
+    elseif(APPLE)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread")
+    elseif(UNIX)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread;dl")
     endif()
-    foreach(arch IN LISTS kova_runtime_archs)
-        string(TOLOWER "${arch}" arch)
-        if(arch MATCHES "^(amd64|x64)$")
-            set(arch x86_64)
-        elseif(arch STREQUAL "x86")
-            set(arch i686)
-        endif()
-        list(APPEND kova_runtime_targets "${arch}-${kova_runtime_platform}")
-    endforeach()
 endif()
-if(NOT kova_runtime_targets)
-    message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
-endif()
-list(TRANSFORM kova_runtime_targets REPLACE "^arm64-" "aarch64-")
-list(REMOVE_DUPLICATES kova_runtime_targets)
-foreach(triple IN LISTS kova_runtime_targets)
-    if(NOT triple MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$" OR NOT triple MATCHES "-")
-        message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
-    endif()
-    install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
-endforeach()
 
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
 set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cg cairo)
@@ -294,6 +277,20 @@ add_library(kova_ui STATIC
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)
+if(NOT WIN32)
+    find_package(PNG 1.6 REQUIRED)
+    target_link_libraries(kova_ui PRIVATE "$<BUILD_INTERFACE:PNG::PNG>" "$<INSTALL_INTERFACE:png>")
+endif()
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_compile_definitions(kova_ui PRIVATE KOVA_PAL_ZLIB=1)
+    if(WIN32)
+        target_link_libraries(kova_ui PRIVATE ${ZLIB_LIBRARIES})
+        target_include_directories(kova_ui PRIVATE ${ZLIB_INCLUDE_DIRS})
+    else()
+        target_link_libraries(kova_ui PRIVATE "$<BUILD_INTERFACE:ZLIB::ZLIB>" "$<INSTALL_INTERFACE:z>")
+    endif()
+endif()
 if(_kova_canvas_backend STREQUAL "d2d")
     target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
@@ -330,12 +327,8 @@ install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" "${KOVA_UI_DEV_HOST_EXE}"
 add_subdirectory(benchmarks)
 
 install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
-install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
-    web/runtime/kova-ui-agent.mjs web/runtime/kova-ui-agent.src.mjs
-    web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
-    web/runtime/kova-ui-hatch.c
-    DESTINATION web/runtime)
-install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/tooling x/dev DESTINATION x)
+install(DIRECTORY web/runtime/ DESTINATION web/runtime FILES_MATCHING PATTERN "*.mjs" PATTERN "kova-ui-pal.c")
+install(DIRECTORY x/ui x/pal x/infra x/view_backend x/app DESTINATION x)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

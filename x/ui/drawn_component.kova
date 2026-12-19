@@ -28,15 +28,20 @@
 
 package x.ui.drawn_component
 
-import std.collections.{BoundedVec, Vec}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.collections.entity_store.{EntityId, EntityStore}
-import x.app.scope.{AppScopes, ScopeId, ScopePhase, WorkTicket}
+import x.ui.lifecycle_scope.{AppScopes, ScopeId, ScopePhase, WorkTicket}
 import x.ui.{
     AccessibilityBounds,
     BindingSlot,
     BindingSource,
     Canvas,
     CanvasProps,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
     ListItems,
     OwnerHandle,
     ReadCtx,
@@ -58,6 +63,7 @@ import x.ui.hybrid.{
 import x.ui.paint.{
     PaintRecording,
     Painter,
+    rgba8_to_channels,
 }
 import x.ui.store.snapshot_signal.{
     SnapshotConsumerId,
@@ -155,6 +161,10 @@ pub struct DrawnComponentStats {
     pub paint_runs: u64 = 0,
     pub semantics_runs: u64 = 0,
     pub ime_runs: u64 = 0,
+    pub measure_cache_hits: u64 = 0,
+    pub layout_cache_hits: u64 = 0,
+    pub paint_cache_hits: u64 = 0,
+    pub slot_fast_runs: u64 = 0,
     pub stage_failures: u64 = 0,
     pub stale_callbacks_dropped: u64 = 0,
     pub retained_tape_bytes: i64 = 0,
@@ -186,14 +196,24 @@ pub struct DrawnStageDeps {
     recorded: Vec[RecordedStageDep],
 }
 
-impl DrawnStageDeps {
-    fn create(write: WriteCtx) -> DrawnStageDeps {
+/// Callback input exposes only a dependency recorder, not the writable graph.
+/// Each stage returns its recorder alongside either outcome. The store installs
+/// subscriptions only after success and drops the recorder on failure.
+pub struct DrawnStage {
+    write: WriteCtx,
+}
+
+impl DrawnStage {
+    pub fn record(self) -> DrawnStageDeps {
         return DrawnStageDeps {
-            write: write,
+            write: self.write,
             recorded: Vec[RecordedStageDep].new(),
         }
     }
 
+}
+
+impl DrawnStageDeps {
     @io
     pub fn read_i64(mut self, sig: SignalHandle) -> Option[i64] {
         let v = self.write.peek_i64(sig)?
@@ -257,11 +277,11 @@ pub struct DrawnComponentSpec[Props, DomainState, LayoutCache] {
     pub init_domain: fn(Props) -> DomainState,
     pub init_layout_cache: fn() -> LayoutCache,
     pub on_props_updated: fn(Props, Props, DomainState) -> (DomainState, u32),
-    pub measure_external: fn(mut DrawnStageDeps, Props, DomainState, Extent) -> Result[Extent, String],
-    pub layout_internal: fn(mut DrawnStageDeps, Props, DomainState, Extent, LayoutCache) -> Result[LayoutCache, String],
-    pub paint_stage: fn(mut DrawnStageDeps, Props, DomainState, LayoutCache, Extent, Painter) -> Result[void, String],
-    pub project_semantics: fn(mut DrawnStageDeps, Props, DomainState, LayoutCache, Extent) -> Result[Vec[VirtualAccessNode], String],
-    pub compute_ime_geometry: fn(mut DrawnStageDeps, Props, DomainState, LayoutCache, Extent) -> Result[SurfaceRect, String],
+    pub measure_external: fn(DrawnStage, Props, DomainState, Extent) -> (DrawnStageDeps, Result[Extent, String]),
+    pub layout_internal: fn(DrawnStage, Props, DomainState, Extent, LayoutCache) -> (DrawnStageDeps, Result[LayoutCache, String]),
+    pub paint_stage: fn(DrawnStage, Props, DomainState, LayoutCache, Extent, Painter) -> (DrawnStageDeps, Result[void, String]),
+    pub project_semantics: fn(DrawnStage, Props, DomainState, LayoutCache, Extent) -> (DrawnStageDeps, Result[Vec[VirtualAccessNode], String]),
+    pub compute_ime_geometry: fn(DrawnStage, Props, DomainState, LayoutCache, Extent) -> (DrawnStageDeps, Result[SurfaceRect, String]),
     pub on_unmount: Option[fn(DomainState, LayoutCache) -> void] = None,
 }
 
@@ -311,6 +331,68 @@ fn dc_dirty_for_stage(stage_idx: i64, sizing: ViewportSizingMode) -> u32 {
         return DRAWN_DIRTY_SEMANTICS
     }
     return DRAWN_DIRTY_IME_GEOMETRY
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_dirty_tier_bits(
+    dirty_tier: u8,
+    sizing_mode: ViewportSizingMode,
+) -> u32 {
+    if dirty_tier == DIRTY_COMPOSITE {
+        return DRAWN_DIRTY_SLOT_FAST
+    }
+    if dirty_tier == DIRTY_PAINT {
+        return DRAWN_DIRTY_PAINT
+    }
+    if dirty_tier == DIRTY_LAYOUT {
+        return match sizing_mode {
+            .FixedExternalViewport =>
+                DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+                DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY,
+            .IntrinsicContent =>
+                DRAWN_DIRTY_LAYOUT_EXTERNAL | DRAWN_DIRTY_LAYOUT_INTERNAL |
+                DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SEMANTICS |
+                DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY,
+        }
+    }
+    let _ = DIRTY_TREE
+    return DRAWN_DIRTY_TREE | DRAWN_DIRTY_LAYOUT_EXTERNAL |
+           DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+           DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_is_finite(v: f32) -> bool {
+    if v != v { return false }
+    let lim: f32 = 3.4e38
+    return v <= lim && v >= (0.0 - lim)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_union_rects(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
+    if a.w <= 0.0 || a.h <= 0.0 { return b }
+    if b.w <= 0.0 || b.h <= 0.0 { return a }
+    let x0 = dc_f32_min(a.x, b.x)
+    let y0 = dc_f32_min(a.y, b.y)
+    let x1 = dc_f32_max(a.x + a.w, b.x + b.w)
+    let y1 = dc_f32_max(a.y + a.h, b.y + b.h)
+    return SurfaceRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
 @pure
@@ -369,6 +451,7 @@ struct DrawnComponentEntry[Props, DomainState, LayoutCache] {
     pending_dirty_mask: u32,
     latched_dirty_mask: u32,
     has_measured_once: bool,
+    measured_limit: Extent,
     measured_extent: Extent,
     placed_extent: Extent,
     revisions: Revisions,
@@ -377,6 +460,10 @@ struct DrawnComponentEntry[Props, DomainState, LayoutCache] {
     paint_runs: u64,
     semantics_runs: u64,
     ime_runs: u64,
+    measure_cache_hits: u64,
+    layout_cache_hits: u64,
+    paint_cache_hits: u64,
+    slot_fast_runs: u64,
     stage_failures: u64,
     stale_callbacks_dropped: u64,
     last_error: String,
@@ -385,7 +472,7 @@ struct DrawnComponentEntry[Props, DomainState, LayoutCache] {
     domain: DomainState,
     layout_cache: LayoutCache,
     ime_rect: SurfaceRect,
-    retained_regs: Vec[PaintRecording],
+    retained: Option[PaintRecording],
     ax_nodes: Vec[VirtualAccessNode],
 
     stage_owners: [5]Option[OwnerHandle],
@@ -396,23 +483,71 @@ struct DrawnComponentEntry[Props, DomainState, LayoutCache] {
 impl[Props, DomainState, LayoutCache] Drop for DrawnComponentEntry[Props, DomainState, LayoutCache] {
     fn drop(move self) -> void {
         let DrawnComponentEntry {
-            retained_regs: move mut retained_regs,
+            retained: retained,
             ax_nodes: move ax_nodes,
             ..
         } = move self
-        while let Some(rec) = retained_regs.pop() {
+        ax_nodes.drop()
+        if let Some(rec) = retained {
             rec.destroy()
         }
-        retained_regs.drop()
-        ax_nodes.drop()
     }
 }
 
-fn dc_entry_retained_tape_len(regs: Vec[PaintRecording]) -> i64 {
-    if let Some(s) = regs.get(0) {
-        return s[0].tape_len()
+fn dc_entry_retained_tape_len(retained: Option[PaintRecording]) -> i64 {
+    if let Some(s) = retained {
+        return s.tape_len()
     }
     return 0
+}
+
+fn dc_build_ax_list_items(
+    move nodes: Vec[VirtualAccessNode],
+    empty_ax: VirtualAccessNode,
+) -> ListItems[VirtualAccessNode] {
+    let total = nodes.len()
+    if total <= 0 {
+        nodes.drop()
+        return ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    }
+    let mut chunk_start = ((total - 1) / 8) * 8
+    let mut acc = ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    while chunk_start >= 0 {
+        let rem = total - chunk_start
+        let chunk_n: i64 = if rem > 8 { 8 } else { rem }
+        let mut chunk: [8]VirtualAccessNode = [
+            empty_ax, empty_ax, empty_ax, empty_ax,
+            empty_ax, empty_ax, empty_ax, empty_ax,
+        ]
+        let mut i: i64 = 0
+        while i < chunk_n {
+            chunk[i] = nodes.index_get(chunk_start + i)
+            i = i + 1
+        }
+        let prev = acc
+        if prev.len == 0 {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < chunk_n { return chunk[idx] }
+                    return empty_ax
+                },
+            }
+        } else {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n + prev.len,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < 8 { return chunk[idx] }
+                    if idx >= 8 { return (prev.at)(idx - 8) }
+                    return empty_ax
+                },
+            }
+        }
+        if chunk_start == 0 { break }
+        chunk_start = chunk_start - 8
+    }
+    nodes.drop()
+    return acc
 }
 
 @io
@@ -424,7 +559,7 @@ fn dc_replace_stage_subscriptions(
     sizing_mode: ViewportSizingMode,
     old_stage_owner: Option[OwnerHandle],
     stage_idx: i64,
-    recorded: Vec[RecordedStageDep],
+    move recorded: Vec[RecordedStageDep],
 ) -> Option[OwnerHandle] {
     let mut graph = write
     if let Some(old_o) = old_stage_owner {
@@ -552,6 +687,10 @@ fn dc_cleanup_snapshot_sub(write: WriteCtx, sub: ActiveSnapshotSub) -> void {
 /// family (e.g. one store for code editors, a separate store for preview cards). UI-thread code
 /// dispatches all events, frame barriers, pipeline stages, cache evictions, and unmounts using
 /// copyable `DrawnComponentId` handles.
+///
+/// Copy callback inputs before setting the reentrancy fence. No entry view survives user code.
+/// Reacquire by the original generation before publishing. If the entry is stale, unmount takes
+/// precedence over the callback result, and the caller disposes any unpublished resources.
 @unique
 pub struct DrawnComponentStore[Props, DomainState, LayoutCache] {
     entries: EntityStore[DrawnComponentEntry[Props, DomainState, LayoutCache]],
@@ -563,6 +702,7 @@ pub struct DrawnComponentStore[Props, DomainState, LayoutCache] {
 }
 
 impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, LayoutCache] {
+    @io
     pub fn new() -> DrawnComponentStore[Props, DomainState, LayoutCache] {
         return DrawnComponentStore[Props, DomainState, LayoutCache] {
             entries: EntityStore[DrawnComponentEntry[Props, DomainState, LayoutCache]].new(),
@@ -640,6 +780,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             pending_dirty_mask: initial_dirty,
             latched_dirty_mask: initial_dirty,
             has_measured_once: false,
+            measured_limit: Extent { width: 0, height: 0 },
             measured_extent: Extent { width: 1, height: 1 },
             placed_extent: Extent { width: 1, height: 1 },
             revisions: Revisions { layout: 1, paint: 1, semantics: 1 },
@@ -648,6 +789,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             paint_runs: 0,
             semantics_runs: 0,
             ime_runs: 0,
+            measure_cache_hits: 0,
+            layout_cache_hits: 0,
+            paint_cache_hits: 0,
+            slot_fast_runs: 0,
             stage_failures: 0,
             stale_callbacks_dropped: 0,
             last_error: "",
@@ -655,7 +800,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             domain: init_dom,
             layout_cache: init_lc,
             ime_rect: SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 },
-            retained_regs: Vec[PaintRecording].new(),
+            retained: None,
             ax_nodes: Vec[VirtualAccessNode].new(),
             stage_owners: [no_owner, no_owner, no_owner, no_owner, no_owner],
             snapshot_sub_epoch: 0,
@@ -726,7 +871,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
 
     pub fn stats(self, id: DrawnComponentId) -> Option[DrawnComponentStats] {
         let Some(slot) = self.entries.get(id.entity) else { return None }
-        let tape_b = if let Some(r0) = slot[0].retained_regs.get(0) { r0[0].tape_len() } else { 0 }
+        let tape_b = dc_entry_retained_tape_len(slot[0].retained)
         return Some(DrawnComponentStats {
             mount_generation: slot[0].mount_generation,
             last_frame_id: slot[0].last_frame_id,
@@ -737,6 +882,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             paint_runs: slot[0].paint_runs,
             semantics_runs: slot[0].semantics_runs,
             ime_runs: slot[0].ime_runs,
+            measure_cache_hits: slot[0].measure_cache_hits,
+            layout_cache_hits: slot[0].layout_cache_hits,
+            paint_cache_hits: slot[0].paint_cache_hits,
+            slot_fast_runs: slot[0].slot_fast_runs,
             stage_failures: slot[0].stage_failures,
             stale_callbacks_dropped: slot[0].stale_callbacks_dropped,
             retained_tape_bytes: tape_b,
@@ -808,13 +957,13 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
                 ..base_props
             })
         } else {
-            // Read-only snapshot of >= 2 projected accessibility nodes (never a 1-element cell).
-            let ax_snap = BoundedVec[VirtualAccessNode].new(ax_len)
+            let mut ax_copy = Vec[VirtualAccessNode].with_capacity(ax_len)
             let mut ai: i64 = 0
             while ai < ax_len {
-                let _ = ax_snap.try_push(slot[0].ax_nodes.index_get(ai))
+                ax_copy.push(slot[0].ax_nodes.index_get(ai))
                 ai = ai + 1
             }
+            let ax_items = dc_build_ax_list_items(move ax_copy, empty_ax)
             Canvas(CanvasProps {
                 style: style,
                 virtual_accessibility: Some(|| {
@@ -824,10 +973,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
                             at: |_| empty_ax,
                         }
                     }
-                    return ListItems[VirtualAccessNode] {
-                        len: ax_snap.len(),
-                        at: |idx: i64| ax_snap.iter_get(idx),
-                    }
+                    return ax_items
                 }),
                 ..base_props
             })
@@ -870,41 +1016,27 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if write.is_in_compute_phase() {
             return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[bool, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() ||
-               !dc_component_ids_equal(id, token.component_id) ||
-               e.mount_generation != token.mount_generation ||
-               e.instance_nonce != token.instance_nonce ||
-               !dc_keys_equal(e.key, token.key) {
-                e.stale_callbacks_dropped = e.stale_callbacks_dropped + 1
-                return Ok(false)
-            }
-            let (next_dom, dirty_bits) = handler(e.domain)
-            e.domain = next_dom
-            e.pending_dirty_mask = e.pending_dirty_mask | dirty_bits
-            e.latched_dirty_mask = e.latched_dirty_mask | dirty_bits
-            return Ok(true)
-        })
-        return match res {
-            Ok(inner) => {
-                match inner {
-                    Ok(applied) => {
-                        if !applied {
-                            self.stale_callbacks_dropped = self.stale_callbacks_dropped + 1
-                        }
-                        Ok(applied)
-                    },
-                    Err(err) => Err(err),
-                }
-            },
-            Err(_) => {
-                self.stale_callbacks_dropped = self.stale_callbacks_dropped + 1
-                Ok(false)
-            },
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            self.stale_callbacks_dropped += 1
+            return Ok(false)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        let stale = !before[0].mounted || !before[0].hybrid_mount.active() ||
+           !dc_component_ids_equal(id, token.component_id) ||
+           before[0].mount_generation != token.mount_generation ||
+           before[0].instance_nonce != token.instance_nonce ||
+           !dc_keys_equal(before[0].key, token.key)
+        if stale {
+            before[0].stale_callbacks_dropped = before[0].stale_callbacks_dropped + 1
+        }
+        if stale {
+            self.stale_callbacks_dropped += 1
+            return Ok(false)
+        }
+        let _ = self.mutate_domain(id, write, handler)?
+        return Ok(true)
     }
 
     /// Mutates domain state explicitly outside compute/stage phases; strictly rejected during
@@ -919,50 +1051,243 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if write.is_in_compute_phase() {
             return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[u32, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            let (next_dom, dirty_bits) = mutator(e.domain)
-            e.domain = next_dom
-            e.pending_dirty_mask = e.pending_dirty_mask | dirty_bits
-            e.latched_dirty_mask = e.latched_dirty_mask | dirty_bits
-            return Ok(e.latched_dirty_mask)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let domain = before[0].domain
+        before[0].in_stage = true
+        let (next_dom, dirty_bits) = mutator(domain)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+        slot[0].domain = next_dom
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | dirty_bits
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | dirty_bits
+        return Ok(slot[0].latched_dirty_mask)
+    }
+
+    /// Propagates a reactive `x.ui` dirty tier (`DIRTY_COMPOSITE`, `DIRTY_PAINT`, `DIRTY_LAYOUT`,
+    /// `DIRTY_TREE`) onto `id` without invoking any stage eagerly.
+    @io
+    pub fn mark_dirty_tier(
+        mut self,
+        id: DrawnComponentId,
+        dirty_tier: u8,
+    ) -> Result[u32, DrawnLifecycleError] {
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let bits = classify_dirty_tier_bits(dirty_tier, slot[0].sizing_mode)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | bits
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | bits
+        return Ok(slot[0].latched_dirty_mask)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` scalar `PaintSlot` mutation directly on `id`'s
+    /// retained `PaintRecording` with zero layout or paint re-recording.
+    @io
+    pub fn apply_scalar_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        slot_id: u32,
+        next_val: f32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        if !dc_f32_is_finite(next_val) {
+            return Err(DrawnLifecycleError.InvalidBounds)
+        }
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        rec.set_slot_by_id(slot_id, next_val) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        return Ok(bounds)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` RGBA `PaintSlot` mutation on `id`'s retained
+    /// `PaintRecording` with zero layout or paint re-recording.
+    @io
+    pub fn apply_rgba_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        sr: u32,
+        sg: u32,
+        sb: u32,
+        sa: u32,
+        next_rgba8: u32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        let (r, g, b, a) = rgba8_to_channels(next_rgba8)
+        rec.set_slot_by_id(sr, r) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sg, g) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sb, b) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sa, a) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        return Ok(bounds)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` translate `(dx, dy)` `PaintSlot` mutation on `id`'s
+    /// retained `PaintRecording`, returning the exact tight union `SurfaceRect` of old and new bounds.
+    @io
+    pub fn apply_translate_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        sx: u32,
+        sy: u32,
+        next_dx: f32,
+        next_dy: f32,
+        base_bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        if !dc_f32_is_finite(next_dx) || !dc_f32_is_finite(next_dy) {
+            return Err(DrawnLifecycleError.InvalidBounds)
+        }
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        let prev_dx = rec.slot_by_id(sx) ?? 0.0
+        let prev_dy = rec.slot_by_id(sy) ?? 0.0
+        rec.set_slot_by_id(sx, next_dx) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sy, next_dy) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        let old_r = SurfaceRect {
+            x: base_bounds.x + prev_dx,
+            y: base_bounds.y + prev_dy,
+            w: base_bounds.w,
+            h: base_bounds.h,
+        }
+        let new_r = SurfaceRect {
+            x: base_bounds.x + next_dx,
+            y: base_bounds.y + next_dy,
+            w: base_bounds.w,
+            h: base_bounds.h,
+        }
+        return Ok(dc_union_rects(old_r, new_r))
+    }
+
+    /// Bakes `id`'s retained `PaintRecording` (resolving live `PaintSlot` values in place) into
+    /// a shared-surface `RenderTape` (`Bytes`) without re-running `paint_stage`.
+    @io
+    pub fn bake_retained_tape_into(
+        self,
+        id: DrawnComponentId,
+        mut out: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+    ) -> Result[void, DrawnLifecycleError] {
+        let Some(slot) = self.entries.get(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "bake_tape", reason: "no_retained_recording" })
+        }
+        rec.bake_resolved_tape_into(mut out, offset_x, offset_y, clip_rect) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "bake_tape", reason: "tape_bake_failed" })
+        }
+        return Ok(void)
+    }
+
+    pub fn retained_damage_bounds(self, id: DrawnComponentId) -> Option[SurfaceRect] {
+        let Some(slot) = self.entries.get(id.entity) else { return None }
+        if let Some(rec) = slot[0].retained {
+            return Some(rec.damage_bounds())
+        }
+        return None
     }
 
     /// Purges all render caches (`PaintRecording`, AX projection) on theme/DPI/device reset while
     /// keeping `Props` and `DomainState` 100% isolated and intact.
     @io
     pub fn evict_render_caches(mut self, id: DrawnComponentId) -> Result[void, DrawnLifecycleError] {
-        let res = self.entries.modify(id.entity, |mut e| -> Result[void, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            while let Some(rec) = e.retained_regs.pop() {
-                rec.destroy()
-            }
-            e.ax_nodes.clear()
-            let mask = DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
-                       DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
-            e.pending_dirty_mask = e.pending_dirty_mask | mask
-            e.latched_dirty_mask = e.latched_dirty_mask | mask
-            return Ok(void)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if let Some(rec) = slot[0].retained {
+            slot[0].retained = None
+            rec.destroy()
+        }
+        slot[0].ax_nodes.clear()
+        let base_mask = DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+                        DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
+        let mask = match slot[0].sizing_mode {
+            .IntrinsicContent => base_mask | DRAWN_DIRTY_LAYOUT_EXTERNAL,
+            .FixedExternalViewport => base_mask,
+        }
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | mask
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | mask
+        return Ok(void)
     }
 
     /// Updates `Props` on an existing mounted component without remounting; invoked stage re-runs
@@ -977,28 +1302,33 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if write.is_in_compute_phase() {
             return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[u32, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            let (next_dom, dirty_from_props) = (e.spec.on_props_updated)(e.props, next_props, e.domain)
-            e.props = next_props
-            e.domain = next_dom
-            let effective_dirty = match e.sizing_mode {
-                .FixedExternalViewport => dirty_from_props & (~DRAWN_DIRTY_LAYOUT_EXTERNAL),
-                .IntrinsicContent => dirty_from_props,
-            }
-            e.pending_dirty_mask = e.pending_dirty_mask | effective_dirty
-            e.latched_dirty_mask = e.latched_dirty_mask | effective_dirty
-            return Ok(e.latched_dirty_mask)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let callback = before[0].spec.on_props_updated
+        let props = before[0].props
+        let domain = before[0].domain
+        before[0].in_stage = true
+        let (next_dom, dirty_from_props) = callback(props, next_props, domain)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+        slot[0].props = next_props
+        slot[0].domain = next_dom
+        let effective_dirty = match slot[0].sizing_mode {
+            .FixedExternalViewport => dirty_from_props & (~DRAWN_DIRTY_LAYOUT_EXTERNAL),
+            .IntrinsicContent => dirty_from_props,
+        }
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | effective_dirty
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | effective_dirty
+        return Ok(slot[0].latched_dirty_mask)
     }
 
     /// Binds (or hot-swaps) a `SnapshotSignal[Snap, Delta]` adapter onto `id` using the rollback-safe
@@ -1021,122 +1351,131 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if graph.is_in_compute_phase() {
             return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[SnapshotConsumerId, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
+        let Some(before) = self.entries.get(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
 
-            // Phase 1: Prepare candidate subscription without touching `e.active_snapshot_sub`.
-            let cid = snap.register_consumer(reset_chunk_units) catch {
-                return Err(DrawnLifecycleError.SnapshotBindFailed)
-            }
-            let prev_active_owner = graph.current_owner()
-            let child_owner = graph.push_owner_under(e.root_owner) ?? {
-                graph.restore_owner(prev_active_owner)
-                let _ = snap.unregister_consumer(cid)
-                return Err(DrawnLifecycleError.SnapshotBindFailed)
-            }
-            let armed_sig = graph.create_bool(false)
-            let fenced_sig = graph.create_bool(false)
-            let boot_dirty_sig = graph.create_i64(0)
-            let valid_sig = graph.create_bool(false)
+        let root_owner = before[0].root_owner
+        let sizing = before[0].sizing_mode
+        let mounted_sig = before[0].mounted_sig
+        let pending_dirty_sig = before[0].pending_dirty_sig
+        let snapshot_sub_epoch = before[0].snapshot_sub_epoch
+        // Phase 1: Prepare candidate subscription without touching `active_snapshot_sub`.
+        let cid = snap.register_consumer(reset_chunk_units) catch {
+            return Err(DrawnLifecycleError.SnapshotBindFailed)
+        }
+        let prev_active_owner = graph.current_owner()
+        let child_owner = graph.push_owner_under(root_owner) ?? {
+            graph.restore_owner(prev_active_owner)
+            let _ = snap.unregister_consumer(cid)
+            return Err(DrawnLifecycleError.SnapshotBindFailed)
+        }
+        let armed_sig = graph.create_bool(false)
+        let fenced_sig = graph.create_bool(false)
+        let boot_dirty_sig = graph.create_i64(0)
+        let valid_sig = graph.create_bool(false)
 
-            let sizing = e.sizing_mode
-            let graph_for_boot = graph
-            graph.with_read(|r: ReadCtx| {
-                let mut w_inner = graph_for_boot
-                if snap.peek_epoch(r).is_ok() {
-                    let _ = w_inner.set_bool(valid_sig, true)
-                    if let Ok(move initial_pull) = snap.pull(r, cid) {
-                        let impact = classify(move initial_pull)
-                        let bits = builtin.to[i64](classify_snapshot_dirty_bits(impact, sizing))
-                        let _ = w_inner.set_i64(boot_dirty_sig, bits)
-                    }
+        let graph_for_boot = graph
+        graph.with_read(|r: ReadCtx| {
+            let mut w_inner = graph_for_boot
+            if snap.peek_epoch(r).is_ok() {
+                let _ = w_inner.set_bool(valid_sig, true)
+                if let Ok(move initial_pull) = snap.pull(r, cid) {
+                    let impact = classify(initial_pull)
+                    let bits = builtin.to[i64](classify_snapshot_dirty_bits(impact, sizing))
+                    let _ = w_inner.set_i64(boot_dirty_sig, bits)
                 }
-            })
-            if !(graph.peek_bool(valid_sig) ?? false) {
-                graph.restore_owner(prev_active_owner)
-                let _ = snap.unregister_consumer(cid)
-                let _ = graph.dispose_owner(child_owner)
-                return Err(DrawnLifecycleError.SnapshotBindFailed)
             }
-            let boot_dirty = builtin.lossy_to[u32](graph.peek_i64(boot_dirty_sig) ?? 0)
+        })
+        if !(graph.peek_bool(valid_sig) ?? false) {
+            graph.restore_owner(prev_active_owner)
+            let _ = snap.unregister_consumer(cid)
+            let _ = graph.dispose_owner(child_owner)
+            return Err(DrawnLifecycleError.SnapshotBindFailed)
+        }
+        let boot_dirty = builtin.lossy_to[u32](graph.peek_i64(boot_dirty_sig) ?? 0)
 
-            let epoch_sig = snap.epoch_signal()
-            let init_word = graph.peek_i64(epoch_sig) ?? {
-                graph.restore_owner(prev_active_owner)
-                let _ = snap.unregister_consumer(cid)
-                let _ = graph.dispose_owner(child_owner)
-                return Err(DrawnLifecycleError.SnapshotBindFailed)
-            }
+        let epoch_sig = snap.epoch_signal()
+        let init_word = graph.peek_i64(epoch_sig) ?? {
+            graph.restore_owner(prev_active_owner)
+            let _ = snap.unregister_consumer(cid)
+            let _ = graph.dispose_owner(child_owner)
+            return Err(DrawnLifecycleError.SnapshotBindFailed)
+        }
 
-            let mounted_sig = e.mounted_sig
-            let pending_dirty_sig = e.pending_dirty_sig
-            let graph_for_cb = graph
-            let binding_opt = graph.bind_i64(
-                BindingSource.Signal(epoch_sig),
-                0,
-                0,
-                1,
-                |_slot: BindingSlot, new_word: i64, _ctx: i64| {
-                    let mut w_cb = graph_for_cb
-                    if !(w_cb.peek_bool(mounted_sig) ?? false) || (w_cb.peek_bool(fenced_sig) ?? true) {
+        let graph_for_cb = graph
+        let binding_opt = graph.bind_i64(
+            BindingSource.Signal(epoch_sig),
+            0,
+            0,
+            1,
+            |_slot: BindingSlot, new_word: i64, _ctx: i64| {
+                let mut w_cb = graph_for_cb
+                if !(w_cb.peek_bool(mounted_sig) ?? false) || (w_cb.peek_bool(fenced_sig) ?? true) {
+                    return
+                }
+                if !(w_cb.peek_bool(armed_sig) ?? true) {
+                    let _ = w_cb.set_bool(armed_sig, true)
+                    if new_word == init_word {
                         return
                     }
-                    if !(w_cb.peek_bool(armed_sig) ?? true) {
-                        let _ = w_cb.set_bool(armed_sig, true)
-                        if new_word == init_word {
-                            return
-                        }
+                }
+                w_cb.with_read(|r: ReadCtx| {
+                    let mut w_inner = graph_for_cb
+                    if let Ok(move pulled) = snap.pull(r, cid) {
+                        let imp = classify(pulled)
+                        let add_bits = builtin.to[i64](classify_snapshot_dirty_bits(imp, sizing))
+                        let cur_bits = w_inner.peek_i64(pending_dirty_sig) ?? 0
+                        let _ = w_inner.set_i64(pending_dirty_sig, cur_bits | add_bits)
                     }
-                    w_cb.with_read(|r: ReadCtx| {
-                        let mut w_inner = graph_for_cb
-                        if let Ok(move pulled) = snap.pull(r, cid) {
-                            let imp = classify(move pulled)
-                            let add_bits = builtin.to[i64](classify_snapshot_dirty_bits(imp, sizing))
-                            let cur_bits = w_inner.peek_i64(pending_dirty_sig) ?? 0
-                            let _ = w_inner.set_i64(pending_dirty_sig, cur_bits | add_bits)
-                        }
-                    })
-                },
-                0,
-            )
-            graph.restore_owner(prev_active_owner)
+                })
+            },
+            0,
+        )
+        graph.restore_owner(prev_active_owner)
 
-            if binding_opt.is_none() {
-                let _ = snap.unregister_consumer(cid)
-                let _ = graph.dispose_owner(child_owner)
-                return Err(DrawnLifecycleError.SnapshotBindFailed)
-            }
-
-            // Phase 2: Commit candidate subscription.
-            let next_sub_ep = e.snapshot_sub_epoch + 1
-            let prev_sub = e.active_snapshot_sub
-            e.snapshot_sub_epoch = next_sub_ep
-            e.active_snapshot_sub = Some(ActiveSnapshotSub {
-                child_owner: child_owner,
-                fenced_sig: fenced_sig,
-                generation: next_sub_ep,
-                cleanup: || {
-                    let _ = snap.unregister_consumer(cid)
-                },
-            })
-            e.pending_dirty_mask = e.pending_dirty_mask | boot_dirty
-            e.latched_dirty_mask = e.latched_dirty_mask | boot_dirty
-
-            // Phase 3: Cleanup previous active subscription strictly after commit.
-            if let Some(old_sub) = prev_sub {
-                dc_cleanup_snapshot_sub(graph, old_sub)
-            }
-            return Ok(cid)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        if binding_opt.is_none() {
+            let _ = snap.unregister_consumer(cid)
+            let _ = graph.dispose_owner(child_owner)
+            return Err(DrawnLifecycleError.SnapshotBindFailed)
         }
+
+        // Phase 2: Commit candidate subscription.
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            let _ = snap.unregister_consumer(cid)
+            let _ = graph.dispose_owner(child_owner)
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage || slot[0].snapshot_sub_epoch != snapshot_sub_epoch {
+            let _ = snap.unregister_consumer(cid)
+            let _ = graph.dispose_owner(child_owner)
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        let next_sub_ep = slot[0].snapshot_sub_epoch + 1
+        let prev_sub = slot[0].active_snapshot_sub
+        slot[0].snapshot_sub_epoch = next_sub_ep
+        slot[0].active_snapshot_sub = Some(ActiveSnapshotSub {
+            child_owner: child_owner,
+            fenced_sig: fenced_sig,
+            generation: next_sub_ep,
+            cleanup: || {
+                let _ = snap.unregister_consumer(cid)
+            },
+        })
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | boot_dirty
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | boot_dirty
+
+        // Phase 3: Cleanup previous active subscription strictly after commit.
+        if let Some(old_sub) = prev_sub {
+            dc_cleanup_snapshot_sub(graph, old_sub)
+        }
+        return Ok(cid)
     }
 
     /// Monotonic frame version barrier: flushes pending `ReactiveGraph` signal updates, drains
@@ -1150,46 +1489,40 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
     ) -> Result[u32, DrawnLifecycleError] {
         let mut graph = write
         // Pre-validate frame barrier before flushing graph.
-        let pre = self.entries.modify(id.entity, |mut e| -> Result[void, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            if frame_id <= e.last_frame_id {
-                return Err(DrawnLifecycleError.NonMonotonicFrameBarrier {
-                    last_frame: e.last_frame_id,
-                    requested_frame: frame_id,
-                })
-            }
-            return Ok(void)
-        })
-        match pre {
-            Ok(Ok(_)) => {},
-            Ok(Err(err)) => { return Err(err) },
-            Err(_) => { return Err(DrawnLifecycleError.Unmounted) },
+        let Some(before) = self.entries.get(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        let pending = before[0].pending_dirty_sig
+        let last = before[0].last_frame_id
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if frame_id <= last {
+            return Err(DrawnLifecycleError.NonMonotonicFrameBarrier {
+                last_frame: last,
+                requested_frame: frame_id,
+            })
         }
 
         let _ = graph.flush_frame()
 
-        let post = self.entries.modify(id.entity, |mut e| -> Result[u32, DrawnLifecycleError] {
-            let reactive_bits = builtin.lossy_to[u32](graph.peek_i64(e.pending_dirty_sig) ?? 0)
-            let _ = graph.set_i64(e.pending_dirty_sig, 0)
-            e.last_frame_id = frame_id
-            e.latched_dirty_mask = e.latched_dirty_mask | e.pending_dirty_mask | reactive_bits
-            e.pending_dirty_mask = DRAWN_DIRTY_NONE
-            return Ok(e.latched_dirty_mask)
-        })
-        return match post {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let reactive_bits = builtin.lossy_to[u32](graph.peek_i64(pending) ?? 0)
+        let _ = graph.set_i64(pending, 0)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        slot[0].last_frame_id = frame_id
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | slot[0].pending_dirty_mask | reactive_bits
+        slot[0].pending_dirty_mask = DRAWN_DIRTY_NONE
+        return Ok(slot[0].latched_dirty_mask)
     }
 
-    /// Runs external `measure` when `DRAWN_DIRTY_LAYOUT_EXTERNAL` is set (or on first mount).
-    /// Under `FixedExternalViewport`, internal edits never set `DRAWN_DIRTY_LAYOUT_EXTERNAL`,
-    /// so external `measure` short-circuits cleanly in `O(1)`.
+    /// Runs external `measure` when `DRAWN_DIRTY_LAYOUT_EXTERNAL` is set, on first mount, or when
+    /// measurement `limit` changes. Under `FixedExternalViewport`, internal edits never set
+    /// `DRAWN_DIRTY_LAYOUT_EXTERNAL`, so same-limit external `measure` short-circuits cleanly in `O(1)`.
     @io
     pub fn run_measure(
         mut self,
@@ -1200,71 +1533,82 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if limit.width <= 0 || limit.height <= 0 {
             return Err(DrawnLifecycleError.InvalidBounds)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[Extent, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            if e.has_measured_once && (e.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0 {
-                return Ok(e.measured_extent)
-            }
-
-            e.in_stage = true
-            let mut deps = DrawnStageDeps.create(write)
-            let stage_res = (e.spec.measure_external)(mut deps, e.props, e.domain, limit)
-            e.in_stage = false
-
-            let raw_ext = match stage_res {
-                Ok(v) => v,
-                Err(reason) => {
-                    deps.drop()
-                    e.stage_failures = e.stage_failures + 1
-                    e.last_error = reason
-                    return Err(DrawnLifecycleError.StageFailed { stage: "measure", reason: reason })
-                },
-            }
-
-            let clamped = Extent {
-                width: if raw_ext.width <= 0 { 1 } else if raw_ext.width > limit.width { limit.width } else { raw_ext.width },
-                height: if raw_ext.height <= 0 { 1 } else if raw_ext.height > limit.height { limit.height } else { raw_ext.height },
-            }
-            let recorded = deps.into_recorded()
-            e.stage_owners[STAGE_IDX_MEASURE] = dc_replace_stage_subscriptions(
-                write,
-                e.root_owner,
-                e.mounted_sig,
-                e.pending_dirty_sig,
-                e.sizing_mode,
-                e.stage_owners[STAGE_IDX_MEASURE],
-                STAGE_IDX_MEASURE,
-                move recorded,
-            )
-
-            let changed = !e.has_measured_once ||
-                          e.measured_extent.width != clamped.width ||
-                          e.measured_extent.height != clamped.height
-            e.has_measured_once = true
-            e.measured_extent = clamped
-            e.measure_runs = e.measure_runs + 1
-            e.latched_dirty_mask = e.latched_dirty_mask & (~(DRAWN_DIRTY_TREE | DRAWN_DIRTY_LAYOUT_EXTERNAL))
-            if changed {
-                e.revisions = Revisions {
-                    layout: e.revisions.layout + 1,
-                    paint: e.revisions.paint,
-                    semantics: e.revisions.semantics,
-                }
-                e.latched_dirty_mask = e.latched_dirty_mask |
-                    DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
-                    DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
-            }
-            return Ok(clamped)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if before[0].has_measured_once &&
+           (before[0].latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0 &&
+           before[0].measured_limit.width == limit.width &&
+           before[0].measured_limit.height == limit.height {
+            before[0].measure_cache_hits = before[0].measure_cache_hits + 1
+            return Ok(before[0].measured_extent)
+        }
+
+        let callback = before[0].spec.measure_external
+        let props = before[0].props
+        let domain = before[0].domain
+        before[0].in_stage = true
+        let (move deps, stage_res) = callback(DrawnStage { write: write }, props, domain, limit)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            let _ = stage_res.is_ok()
+            deps.drop()
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+
+        let raw_ext = match stage_res {
+            Ok(v) => v,
+            Err(reason) => {
+                deps.drop()
+                slot[0].stage_failures = slot[0].stage_failures + 1
+                slot[0].last_error = reason
+                return Err(DrawnLifecycleError.StageFailed { stage: "measure", reason: reason })
+            },
+        }
+
+        let clamped = Extent {
+            width: if raw_ext.width <= 0 { 1 } else if raw_ext.width > limit.width { limit.width } else { raw_ext.width },
+            height: if raw_ext.height <= 0 { 1 } else if raw_ext.height > limit.height { limit.height } else { raw_ext.height },
+        }
+        let recorded = deps.into_recorded()
+        let mut owners = slot[0].stage_owners
+        owners[STAGE_IDX_MEASURE] = dc_replace_stage_subscriptions(
+            write,
+            slot[0].root_owner,
+            slot[0].mounted_sig,
+            slot[0].pending_dirty_sig,
+            slot[0].sizing_mode,
+            owners[STAGE_IDX_MEASURE],
+            STAGE_IDX_MEASURE,
+            move recorded,
+        )
+        slot[0].stage_owners = owners
+
+        let changed = !slot[0].has_measured_once ||
+                      slot[0].measured_extent.width != clamped.width ||
+                      slot[0].measured_extent.height != clamped.height
+        slot[0].has_measured_once = true
+        slot[0].measured_limit = limit
+        slot[0].measured_extent = clamped
+        slot[0].measure_runs = slot[0].measure_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~(DRAWN_DIRTY_TREE | DRAWN_DIRTY_LAYOUT_EXTERNAL))
+        if changed {
+            slot[0].revisions = Revisions {
+                layout: slot[0].revisions.layout + 1,
+                paint: slot[0].revisions.paint,
+                semantics: slot[0].revisions.semantics,
+            }
+            slot[0].latched_dirty_mask = slot[0].latched_dirty_mask |
+                DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+                DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
+        }
+        return Ok(clamped)
     }
 
     /// Runs `place` and internal layout (`layout_internal`) when `bounds` change or
@@ -1279,67 +1623,75 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         if bounds.width <= 0 || bounds.height <= 0 {
             return Err(DrawnLifecycleError.InvalidBounds)
         }
-        let res = self.entries.modify(id.entity, |mut e| -> Result[void, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            let bounds_changed = e.placed_extent.width != bounds.width || e.placed_extent.height != bounds.height
-            if !bounds_changed && (e.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) == 0 && e.internal_layout_runs > 0 {
-                return Ok(void)
-            }
-
-            e.in_stage = true
-            let mut deps = DrawnStageDeps.create(write)
-            let stage_res = (e.spec.layout_internal)(mut deps, e.props, e.domain, bounds, e.layout_cache)
-            e.in_stage = false
-
-            let next_lc = match stage_res {
-                Ok(v) => v,
-                Err(reason) => {
-                    deps.drop()
-                    e.stage_failures = e.stage_failures + 1
-                    e.last_error = reason
-                    return Err(DrawnLifecycleError.StageFailed { stage: "layout_internal", reason: reason })
-                },
-            }
-
-            let recorded = deps.into_recorded()
-            e.stage_owners[STAGE_IDX_INTERNAL_LAYOUT] = dc_replace_stage_subscriptions(
-                write,
-                e.root_owner,
-                e.mounted_sig,
-                e.pending_dirty_sig,
-                e.sizing_mode,
-                e.stage_owners[STAGE_IDX_INTERNAL_LAYOUT],
-                STAGE_IDX_INTERNAL_LAYOUT,
-                move recorded,
-            )
-
-            e.layout_cache = next_lc
-            e.placed_extent = bounds
-            e.internal_layout_runs = e.internal_layout_runs + 1
-            e.latched_dirty_mask = (e.latched_dirty_mask & (~(DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_HIT_TEST))) |
-                (if bounds_changed {
-                    DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_IME_GEOMETRY
-                } else {
-                    DRAWN_DIRTY_NONE
-                })
-            if bounds_changed {
-                e.revisions = Revisions {
-                    layout: e.revisions.layout + 1,
-                    paint: e.revisions.paint,
-                    semantics: e.revisions.semantics,
-                }
-            }
-            return Ok(void)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let bounds_changed = before[0].placed_extent.width != bounds.width || before[0].placed_extent.height != bounds.height
+        if !bounds_changed && (before[0].latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) == 0 && before[0].internal_layout_runs > 0 {
+            before[0].layout_cache_hits = before[0].layout_cache_hits + 1
+            return Ok(void)
+        }
+
+        let callback = before[0].spec.layout_internal
+        let props = before[0].props
+        let domain = before[0].domain
+        let layout_cache = before[0].layout_cache
+        before[0].in_stage = true
+        let (move deps, stage_res) = callback(DrawnStage { write: write }, props, domain, bounds, layout_cache)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            let _ = stage_res.is_ok()
+            deps.drop()
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+
+        let next_lc = match stage_res {
+            Ok(v) => v,
+            Err(reason) => {
+                deps.drop()
+                slot[0].stage_failures = slot[0].stage_failures + 1
+                slot[0].last_error = reason
+                return Err(DrawnLifecycleError.StageFailed { stage: "layout_internal", reason: reason })
+            },
+        }
+
+        let recorded = deps.into_recorded()
+        let mut owners = slot[0].stage_owners
+        owners[STAGE_IDX_INTERNAL_LAYOUT] = dc_replace_stage_subscriptions(
+            write,
+            slot[0].root_owner,
+            slot[0].mounted_sig,
+            slot[0].pending_dirty_sig,
+            slot[0].sizing_mode,
+            owners[STAGE_IDX_INTERNAL_LAYOUT],
+            STAGE_IDX_INTERNAL_LAYOUT,
+            move recorded,
+        )
+        slot[0].stage_owners = owners
+
+        slot[0].layout_cache = next_lc
+        slot[0].placed_extent = bounds
+        slot[0].internal_layout_runs = slot[0].internal_layout_runs + 1
+        slot[0].latched_dirty_mask = (slot[0].latched_dirty_mask & (~(DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_HIT_TEST))) |
+            (if bounds_changed {
+                DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_IME_GEOMETRY
+            } else {
+                DRAWN_DIRTY_NONE
+            })
+        if bounds_changed {
+            slot[0].revisions = Revisions {
+                layout: slot[0].revisions.layout + 1,
+                paint: slot[0].revisions.paint,
+                semantics: slot[0].revisions.semantics,
+            }
+        }
+        return Ok(void)
     }
 
     /// Runs `paint_stage` when `DRAWN_DIRTY_PAINT` is set (or no `PaintRecording` is retained yet).
@@ -1350,78 +1702,87 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         id: DrawnComponentId,
         write: WriteCtx,
     ) -> Result[i64, DrawnLifecycleError] {
-        let res = self.entries.modify(id.entity, |mut e| -> Result[i64, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            let has_retained = e.retained_regs.len() > 0
-            if has_retained && (e.latched_dirty_mask & DRAWN_DIRTY_PAINT) == 0 {
-                let tape_b = if let Some(r0) = e.retained_regs.get(0) { r0[0].tape_len() } else { 0 }
-                return Ok(tape_b)
-            }
-
-            let ext = e.placed_extent
-            let painter = Painter.create(
-                builtin.lossy_to[f32](if ext.width > 0 { ext.width } else { 1 }),
-                builtin.lossy_to[f32](if ext.height > 0 { ext.height } else { 1 }),
-            ) catch {
-                return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: "painter_alloc_failed" })
-            }
-
-            e.in_stage = true
-            let mut deps = DrawnStageDeps.create(write)
-            let stage_res = (e.spec.paint_stage)(mut deps, e.props, e.domain, e.layout_cache, ext, painter)
-            e.in_stage = false
-
-            if let Err(reason) = stage_res {
-                deps.drop()
-                painter.destroy()
-                e.stage_failures = e.stage_failures + 1
-                e.last_error = reason
-                return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: reason })
-            }
-
-            let new_rec = painter.finish() catch {
-                deps.drop()
-                painter.destroy()
-                e.stage_failures = e.stage_failures + 1
-                e.last_error = "painter_finish_failed"
-                return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: "painter_finish_failed" })
-            }
-            let tape_len = new_rec.tape_len()
-            let recorded = deps.into_recorded()
-            e.stage_owners[STAGE_IDX_PAINT] = dc_replace_stage_subscriptions(
-                write,
-                e.root_owner,
-                e.mounted_sig,
-                e.pending_dirty_sig,
-                e.sizing_mode,
-                e.stage_owners[STAGE_IDX_PAINT],
-                STAGE_IDX_PAINT,
-                move recorded,
-            )
-
-            while let Some(prev_rec) = e.retained_regs.pop() {
-                prev_rec.destroy()
-            }
-            e.retained_regs.push(new_rec)
-
-            e.paint_runs = e.paint_runs + 1
-            e.latched_dirty_mask = e.latched_dirty_mask & (~(DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SLOT_FAST))
-            e.revisions = Revisions {
-                layout: e.revisions.layout,
-                paint: e.revisions.paint + 1,
-                semantics: e.revisions.semantics,
-            }
-            return Ok(tape_len)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let has_retained = before[0].retained.is_some()
+        if has_retained && (before[0].latched_dirty_mask & DRAWN_DIRTY_PAINT) == 0 {
+            before[0].paint_cache_hits = before[0].paint_cache_hits + 1
+            let tape_b = dc_entry_retained_tape_len(before[0].retained)
+            return Ok(tape_b)
+        }
+
+        let ext = before[0].placed_extent
+        let painter = Painter.create(
+            builtin.lossy_to[f32](if ext.width > 0 { ext.width } else { 1 }),
+            builtin.lossy_to[f32](if ext.height > 0 { ext.height } else { 1 }),
+        ) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: "painter_alloc_failed" })
+        }
+
+        let callback = before[0].spec.paint_stage
+        let props = before[0].props
+        let domain = before[0].domain
+        let layout_cache = before[0].layout_cache
+        before[0].in_stage = true
+        let (move deps, stage_res) = callback(DrawnStage { write: write }, props, domain, layout_cache, ext, painter)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            let _ = stage_res.is_ok()
+            deps.drop()
+            painter.destroy()
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+
+        if let Err(reason) = stage_res {
+            deps.drop()
+            painter.destroy()
+            slot[0].stage_failures = slot[0].stage_failures + 1
+            slot[0].last_error = reason
+            return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: reason })
+        }
+
+        let new_rec = painter.finish() catch {
+            deps.drop()
+            painter.destroy()
+            slot[0].stage_failures = slot[0].stage_failures + 1
+            slot[0].last_error = "painter_finish_failed"
+            return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: "painter_finish_failed" })
+        }
+        let tape_len = new_rec.tape_len()
+        let recorded = deps.into_recorded()
+        let mut owners = slot[0].stage_owners
+        owners[STAGE_IDX_PAINT] = dc_replace_stage_subscriptions(
+            write,
+            slot[0].root_owner,
+            slot[0].mounted_sig,
+            slot[0].pending_dirty_sig,
+            slot[0].sizing_mode,
+            owners[STAGE_IDX_PAINT],
+            STAGE_IDX_PAINT,
+            move recorded,
+        )
+        slot[0].stage_owners = owners
+
+        if let Some(prev_rec) = slot[0].retained {
+            prev_rec.destroy()
+        }
+        slot[0].retained = Some(new_rec)
+
+        slot[0].paint_runs = slot[0].paint_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~(DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SLOT_FAST))
+        slot[0].revisions = Revisions {
+            layout: slot[0].revisions.layout,
+            paint: slot[0].revisions.paint + 1,
+            semantics: slot[0].revisions.semantics,
+        }
+        return Ok(tape_len)
     }
 
     /// Runs orthogonal `project_semantics` independently when `DRAWN_DIRTY_SEMANTICS` is set
@@ -1432,66 +1793,74 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         id: DrawnComponentId,
         write: WriteCtx,
     ) -> Result[i64, DrawnLifecycleError] {
-        let res = self.entries.modify(id.entity, |mut e| -> Result[i64, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            if e.semantics_runs > 0 && (e.latched_dirty_mask & DRAWN_DIRTY_SEMANTICS) == 0 {
-                return Ok(e.ax_nodes.len())
-            }
-
-            e.in_stage = true
-            let mut deps = DrawnStageDeps.create(write)
-            let stage_res = (e.spec.project_semantics)(mut deps, e.props, e.domain, e.layout_cache, e.placed_extent)
-            e.in_stage = false
-
-            let next_nodes = match stage_res {
-                Ok(move nodes) => nodes,
-                Err(reason) => {
-                    deps.drop()
-                    e.stage_failures = e.stage_failures + 1
-                    e.last_error = reason
-                    return Err(DrawnLifecycleError.StageFailed { stage: "semantics", reason: reason })
-                },
-            }
-
-            let cnt = next_nodes.len()
-            e.ax_nodes.clear()
-            let mut ni: i64 = 0
-            while ni < cnt {
-                e.ax_nodes.push(next_nodes.index_get(ni))
-                ni = ni + 1
-            }
-            next_nodes.drop()
-
-            let recorded = deps.into_recorded()
-            e.stage_owners[STAGE_IDX_SEMANTICS] = dc_replace_stage_subscriptions(
-                write,
-                e.root_owner,
-                e.mounted_sig,
-                e.pending_dirty_sig,
-                e.sizing_mode,
-                e.stage_owners[STAGE_IDX_SEMANTICS],
-                STAGE_IDX_SEMANTICS,
-                move recorded,
-            )
-
-            e.semantics_runs = e.semantics_runs + 1
-            e.latched_dirty_mask = e.latched_dirty_mask & (~DRAWN_DIRTY_SEMANTICS)
-            e.revisions = Revisions {
-                layout: e.revisions.layout,
-                paint: e.revisions.paint,
-                semantics: e.revisions.semantics + 1,
-            }
-            return Ok(cnt)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if before[0].semantics_runs > 0 && (before[0].latched_dirty_mask & DRAWN_DIRTY_SEMANTICS) == 0 {
+            return Ok(before[0].ax_nodes.len())
+        }
+
+        let callback = before[0].spec.project_semantics
+        let props = before[0].props
+        let domain = before[0].domain
+        let layout_cache = before[0].layout_cache
+        let placed_extent = before[0].placed_extent
+        before[0].in_stage = true
+        let (move deps, move stage_res) = callback(DrawnStage { write: write }, props, domain, layout_cache, placed_extent)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            if let Ok(move unpublished) = stage_res { unpublished.drop() }
+            deps.drop()
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+
+        let next_nodes = match stage_res {
+            Ok(move nodes) => nodes,
+            Err(reason) => {
+                deps.drop()
+                slot[0].stage_failures = slot[0].stage_failures + 1
+                slot[0].last_error = reason
+                return Err(DrawnLifecycleError.StageFailed { stage: "semantics", reason: reason })
+            },
+        }
+
+        let cnt = next_nodes.len()
+        slot[0].ax_nodes.clear()
+        let mut ni: i64 = 0
+        while ni < cnt {
+            slot[0].ax_nodes.push(next_nodes.index_get(ni))
+            ni = ni + 1
+        }
+        next_nodes.drop()
+
+        let recorded = deps.into_recorded()
+        let mut owners = slot[0].stage_owners
+        owners[STAGE_IDX_SEMANTICS] = dc_replace_stage_subscriptions(
+            write,
+            slot[0].root_owner,
+            slot[0].mounted_sig,
+            slot[0].pending_dirty_sig,
+            slot[0].sizing_mode,
+            owners[STAGE_IDX_SEMANTICS],
+            STAGE_IDX_SEMANTICS,
+            move recorded,
+        )
+        slot[0].stage_owners = owners
+
+        slot[0].semantics_runs = slot[0].semantics_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SEMANTICS)
+        slot[0].revisions = Revisions {
+            layout: slot[0].revisions.layout,
+            paint: slot[0].revisions.paint,
+            semantics: slot[0].revisions.semantics + 1,
+        }
+        return Ok(cnt)
     }
 
     /// Runs orthogonal `compute_ime_geometry` independently when `DRAWN_DIRTY_IME_GEOMETRY` is set
@@ -1502,53 +1871,61 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         id: DrawnComponentId,
         write: WriteCtx,
     ) -> Result[SurfaceRect, DrawnLifecycleError] {
-        let res = self.entries.modify(id.entity, |mut e| -> Result[SurfaceRect, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted || !e.hybrid_mount.active() {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            if e.ime_runs > 0 && (e.latched_dirty_mask & DRAWN_DIRTY_IME_GEOMETRY) == 0 {
-                return Ok(e.ime_rect)
-            }
-
-            e.in_stage = true
-            let mut deps = DrawnStageDeps.create(write)
-            let stage_res = (e.spec.compute_ime_geometry)(mut deps, e.props, e.domain, e.layout_cache, e.placed_extent)
-            e.in_stage = false
-
-            let rect = match stage_res {
-                Ok(v) => v,
-                Err(reason) => {
-                    deps.drop()
-                    e.stage_failures = e.stage_failures + 1
-                    e.last_error = reason
-                    return Err(DrawnLifecycleError.StageFailed { stage: "ime_geometry", reason: reason })
-                },
-            }
-
-            let recorded = deps.into_recorded()
-            e.stage_owners[STAGE_IDX_IME] = dc_replace_stage_subscriptions(
-                write,
-                e.root_owner,
-                e.mounted_sig,
-                e.pending_dirty_sig,
-                e.sizing_mode,
-                e.stage_owners[STAGE_IDX_IME],
-                STAGE_IDX_IME,
-                move recorded,
-            )
-
-            e.ime_rect = rect
-            e.ime_runs = e.ime_runs + 1
-            e.latched_dirty_mask = e.latched_dirty_mask & (~DRAWN_DIRTY_IME_GEOMETRY)
-            return Ok(rect)
-        })
-        return match res {
-            Ok(inner) => inner,
-            Err(_) => Err(DrawnLifecycleError.Unmounted),
+        let Some(mut before) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if before[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !before[0].mounted || !before[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if before[0].ime_runs > 0 && (before[0].latched_dirty_mask & DRAWN_DIRTY_IME_GEOMETRY) == 0 {
+            return Ok(before[0].ime_rect)
+        }
+
+        let callback = before[0].spec.compute_ime_geometry
+        let props = before[0].props
+        let domain = before[0].domain
+        let layout_cache = before[0].layout_cache
+        let placed_extent = before[0].placed_extent
+        before[0].in_stage = true
+        let (move deps, stage_res) = callback(DrawnStage { write: write }, props, domain, layout_cache, placed_extent)
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            let _ = stage_res.is_ok()
+            deps.drop()
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        slot[0].in_stage = false
+
+        let rect = match stage_res {
+            Ok(v) => v,
+            Err(reason) => {
+                deps.drop()
+                slot[0].stage_failures = slot[0].stage_failures + 1
+                slot[0].last_error = reason
+                return Err(DrawnLifecycleError.StageFailed { stage: "ime_geometry", reason: reason })
+            },
+        }
+
+        let recorded = deps.into_recorded()
+        let mut owners = slot[0].stage_owners
+        owners[STAGE_IDX_IME] = dc_replace_stage_subscriptions(
+            write,
+            slot[0].root_owner,
+            slot[0].mounted_sig,
+            slot[0].pending_dirty_sig,
+            slot[0].sizing_mode,
+            owners[STAGE_IDX_IME],
+            STAGE_IDX_IME,
+            move recorded,
+        )
+        slot[0].stage_owners = owners
+
+        slot[0].ime_rect = rect
+        slot[0].ime_runs = slot[0].ime_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_IME_GEOMETRY)
+        return Ok(rect)
     }
 
     /// Unmounts `id` deterministically:
@@ -1574,44 +1951,30 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
         }
         // Check reentrancy before removing from EntityStore.
-        let check = self.entries.modify(id.entity, |mut e| -> Result[void, DrawnLifecycleError] {
-            if e.in_stage {
-                return Err(DrawnLifecycleError.ReentrancyForbidden)
-            }
-            if !e.mounted {
-                return Err(DrawnLifecycleError.Unmounted)
-            }
-            // Step 1: Reject new events & reactive dirty callbacks immediately.
-            e.mounted = false
-            let _ = graph.set_bool(e.mounted_sig, false)
-            return Ok(void)
-        })
-        match check {
-            Ok(Ok(_)) => {},
-            Ok(Err(err)) => { return Err(err) },
-            Err(_) => { return Err(DrawnLifecycleError.Unmounted) },
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
         }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        // Step 1: Reject new events & reactive dirty callbacks immediately.
+        slot[0].mounted = false
+        let _ = graph.set_bool(slot[0].mounted_sig, false)
 
         let Some(move entry) = self.entries.remove(id.entity) else {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let DrawnComponentEntry {
-            hybrid_mount: hybrid_mount,
-            root_owner: root_owner,
-            spec: spec,
-            key: key,
-            mount_generation: mount_generation,
-            domain: domain,
-            layout_cache: layout_cache,
-            retained_regs: move mut retained_regs,
-            ax_nodes: move ax_nodes,
-            stage_owners: stage_owners,
-            active_snapshot_sub: active_snapshot_sub,
-            ..
-        } = move entry
+        let hybrid_mount = entry.hybrid_mount
+        let key = entry.key
+        let mount_generation = entry.mount_generation
+        let stage_owners = entry.stage_owners
+        let root_owner = entry.root_owner
 
         // Step 2: Cancel subscriptions & dispose reactive owners.
-        if let Some(sub) = active_snapshot_sub {
+        if let Some(sub) = entry.active_snapshot_sub {
             dc_cleanup_snapshot_sub(graph, sub)
         }
         let mut si: i64 = 0
@@ -1628,14 +1991,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         }
 
         // Run unmount hook & release retained recordings strictly once.
-        if let Some(hook) = spec.on_unmount {
-            hook(domain, layout_cache)
+        if let Some(hook) = entry.spec.on_unmount {
+            hook(entry.domain, entry.layout_cache)
         }
-        while let Some(rec) = retained_regs.pop() {
-            rec.destroy()
-        }
-        retained_regs.drop()
-        ax_nodes.drop()
+        // Entry.Drop retires its rendering arena after the mount has detached or been queued.
         self.total_unmounts = self.total_unmounts + 1
 
         // Step 3: Close & detach `HybridMount` with `viewport_session.kova`-style deferred reclaim.
@@ -1855,6 +2214,69 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         if let Some(d) = self.store.domain_state(self.id) { self.cached_domain = d }
         if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
         return out
+    }
+
+    @io
+    pub fn mark_dirty_tier(mut self, dirty_tier: u8) -> Result[u32, DrawnLifecycleError] {
+        let out = self.store.mark_dirty_tier(self.id, dirty_tier)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_scalar_slot_fast(
+        mut self,
+        slot_id: u32,
+        next_val: f32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_scalar_slot_fast(self.id, slot_id, next_val, bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_rgba_slot_fast(
+        mut self,
+        sr: u32,
+        sg: u32,
+        sb: u32,
+        sa: u32,
+        next_rgba8: u32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_rgba_slot_fast(self.id, sr, sg, sb, sa, next_rgba8, bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_translate_slot_fast(
+        mut self,
+        sx: u32,
+        sy: u32,
+        next_dx: f32,
+        next_dy: f32,
+        base_bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_translate_slot_fast(self.id, sx, sy, next_dx, next_dy, base_bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn bake_retained_tape_into(
+        self,
+        mut out: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+    ) -> Result[void, DrawnLifecycleError] {
+        return self.store.bake_retained_tape_into(self.id, mut out, offset_x, offset_y, clip_rect)
+    }
+
+    pub fn retained_damage_bounds(self) -> Option[SurfaceRect] {
+        return self.store.retained_damage_bounds(self.id)
     }
 
     @io

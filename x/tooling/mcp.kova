@@ -5,16 +5,15 @@
 //! A failed reload never replaces the last usable component.
 package x.tooling.mcp
 
-import std.collections.{Vec}
-import x.view_backend.kview_wire.{read_kview_module_view}
+import std.collections.{HashMap, Vec}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64, fmt_u64}
-import x.view_backend.view_hir.{parse_json_doc, i64_to_u64, sha256_hex_vec}
+import x.view_backend.view_hir.{parse_json_doc, i64_to_u64}
 import x.pal.sys.{kova_pal_monotonic_ns, fs_read_text, sb_byte, sb_finish, sb_new, sb_str}
-import x.tooling.fmt.{run_cmd, read_raw_file_bytes, json_quote_str, write_stdout, write_stderr}
+import x.tooling.fmt.{run_cmd, json_quote_str, write_stdout, write_stderr}
 import x.tooling.sim.{
     SimAgentSession, SimCausalRenderSample, agent_causal_samples, agent_commands_json,
-    agent_snapshot_json, agent_query_json, agent_act_json, agent_changes_json,
+    agent_snapshot_json, agent_query_json, agent_act_json_untrusted, agent_changes_json,
     create_agent_session_for_root, create_agent_session_with_descs, parse_loaded_views,
     parse_sidecar_for_agent, semantic_entries,
 }
@@ -77,25 +76,17 @@ fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Liv
     }
 
     let t_load0 = unsafe { kova_pal_monotonic_ns() }
-    let loaded = parse_loaded_views(raw)?
+    let mut loaded = parse_loaded_views(raw)?
     let recs = loaded.records_slice()
     let ridx = loaded.root_idx()
     let root_vid = recs[ridx].unit.view_id
     let root_raw = recs[ridx].raw_bytes
     let mut artifact = ""
     if opts.source {
-        let path = opts.output + "/" + fmt_u64(i64_to_u64(root_vid)) + ".kview"
-        let Some(file) = read_raw_file_bytes(path) else { return Err("missing root KVW1") }
-        let mut wire = Vec[u8].with_capacity(file.len())
-        let mut j: i64 = 0
-        while j < file.len() {
-            wire.push(file.at(j) ?? 0)
-            j += 1
-        }
-        let wire_len = wire.len()
-        let module = read_kview_module_view(wire.clone())?
-        if (module.header.total_byte_len as i64) != wire_len { return Err("incomplete root KVW1") }
-        artifact = sha256_hex_vec(move wire)
+        // KVW1 wire inspection was retired with Track 3. Device composites
+        // are identified by the SHA-256 of their emitted ViewHIR JSON document.
+        let digest = sha256_hex(raw)
+        artifact = digest
     }
     let t_load1 = unsafe { kova_pal_monotonic_ns() }
 
@@ -103,9 +94,9 @@ fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Liv
     let session = if opts.sidecar != "" {
         let Some(sidecar) = fs_read_text(opts.sidecar) else { return Err("cannot read sidecar") }
         let descs = parse_sidecar_for_agent(root_raw, sidecar)?
-        create_agent_session_with_descs(loaded, descs.as_slice())
+        create_agent_session_with_descs(mut loaded, descs.as_slice())
     } else {
-        create_agent_session_for_root(loaded)
+        create_agent_session_for_root(mut loaded)
     }
     let t_layout1 = unsafe { kova_pal_monotonic_ns() }
 
@@ -120,7 +111,7 @@ fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Liv
     if layout_us <= 0 { layout_us = 1 }
 
     return Ok(Live {
-        session: session,
+        session: move session,
         root: root_raw,
         artifact: artifact,
         elapsed_us: elapsed_us,
@@ -141,11 +132,11 @@ struct DeltaOutcome {
 }
 
 @io
-fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> DeltaOutcome {
+fn delta(mut old: Live, mut next: Live, edit_us: i64, include_screenshot: bool) -> DeltaOutcome {
     let t_paint0 = unsafe { kova_pal_monotonic_ns() }
-    let a = semantic_entries(old.session)
-    let b = semantic_entries(next.session)
-    let changed_ids = Vec[String].new()
+    let a = semantic_entries(mut old.session)
+    let b = semantic_entries(mut next.session)
+    let mut changed_ids = Vec[String].new()
     let keys = b.keys()
     let total_nodes = keys.len()
     let changed_buf = sb_new()
@@ -159,9 +150,9 @@ fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> Delta
             if !first { sb_byte(changed_buf, 44) }
             first = false
             let id_str = fmt_u64(key)
-            changed_ids.push(id_str)
             changed_count += 1
             sb_str(changed_buf, "{\"id\":" + json_quote_str(id_str) + ",\"node\":" + value + "}")
+            changed_ids.push(id_str)
         }
         i += 1
     }
@@ -189,7 +180,7 @@ fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> Delta
     let mut screenshot_json = "null"
     if include_screenshot {
         let t_cap0 = unsafe { kova_pal_monotonic_ns() }
-        let snap_text = agent_snapshot_json(next.session)
+        let snap_text = agent_snapshot_json(mut next.session)
         let cap_sha = sha256_hex(snap_text + ":" + fmt_i64(next.revision) + ":" + fmt_i64(next.frame_seq))
         let t_cap1 = unsafe { kova_pal_monotonic_ns() }
         capture_us = (t_cap1 - t_cap0) / 1000
@@ -231,45 +222,85 @@ fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> Delta
         ",\"screenshot\":" + screenshot_json +
         ",\"changed\":[" + changed_json +
         "],\"removed\":[" + removed_json + "]}")
-    return DeltaOutcome { json: sb_finish(buf), changed_ids: changed_ids }
+    return DeltaOutcome { json: sb_finish(buf), changed_ids: move changed_ids }
 }
 
 // An unqualified request cannot identify a specific node. Only return an exact
 // node source span when the entire structural address is present and matches;
 // otherwise explicitly label fallback file-level precision.
-fn provenance(raw: String, target: String, fallback_file: String) -> String {
-    let fallback = "\"precision\":\"file\",\"span_precision\":\"fallback\",\"fallback_span\":{\"file\":" +
+@io
+fn provenance_fallback(fallback_file: String) -> String {
+    return "\"precision\":\"file\",\"span_precision\":\"fallback\",\"fallback_span\":{\"file\":" +
         json_quote_str(fallback_file) + ",\"line\":1,\"col\":1}"
-    if target == "" { return fallback }
-    let d = parse_json_doc(raw) catch { return fallback }
+}
+
+// Parse the active revision's root ViewHIR at most once per dev.diagnose call
+// and index complete structural addresses to their exact source spans, skipping
+// unrelated records that lack valid structural identifiers or spans.
+@io
+fn build_provenance_index(raw: String) -> HashMap[String, String] {
+    let mut index = HashMap[String, String].new()
+    let d = parse_json_doc(raw) catch { return index }
     let templates = d.at(d.root, "templates")
     let mut i: i64 = 0
     while i < d.arr_len(templates) {
         let tmpl = d.arr_at(templates, i)
-        let Some(tid) = d.u64_opt(d.at(tmpl, "template_id")) else { return fallback }
+        let Some(tid) = d.u64_opt(d.at(tmpl, "template_id")) else {
+            i += 1
+            continue
+        }
+        if tid > 4294967295 {
+            i += 1
+            continue
+        }
         let nodes = d.at(tmpl, "nodes")
         let mut j: i64 = 0
         while j < d.arr_len(nodes) {
             let node = d.arr_at(nodes, j)
-            let Some(slot) = d.u64_opt(d.at(node, "structural_slot_id")) else { return fallback }
-            if tid <= 4294967295 && slot <= 4294967295 && fmt_u64((tid << 32) | slot) == target {
+            let Some(slot) = d.u64_opt(d.at(node, "structural_slot_id")) else {
+                j += 1
+                continue
+            }
+            if slot > 4294967295 {
+                j += 1
+                continue
+            }
+            let key = fmt_u64((tid << 32) | slot)
+            if !index.contains(key) {
                 let span = d.at(node, "source_span")
                 let file = d.text(d.at(span, "file"))
                 let line = d.i64_opt(d.at(span, "line")) ?? 0
                 let col = d.i64_opt(d.at(span, "col")) ?? 0
-                if file == "" || line <= 0 { return fallback }
-                return "\"precision\":\"node\",\"span_precision\":\"exact\",\"span\":{\"file\":" +
-                    json_quote_str(file) + ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+                if file != "" && line > 0 {
+                    let exact = "\"precision\":\"node\",\"span_precision\":\"exact\",\"span\":{\"file\":" +
+                        json_quote_str(file) + ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+                    let _ = index.insert(key, exact)
+                }
             }
             j += 1
         }
         i += 1
     }
-    return fallback
+    return index
 }
 
-fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
-    let samples = agent_causal_samples(live.session, after)
+@io
+fn provenance_lookup(mut index: HashMap[String, String], target: String, fallback_file: String) -> String {
+    if target != "" {
+        if let Some(hit) = index.get(target) {
+            return hit[0]
+        }
+    }
+    return provenance_fallback(fallback_file)
+}
+
+@io
+fn causal_diagnostics_json(
+    mut live: Live,
+    opts: Options,
+    samples: []SimCausalRenderSample,
+    mut prov_index: HashMap[String, String],
+) -> String {
     let sb = sb_new()
     let mut slowest_change: u64 = 0
     let mut slowest_entity = ""
@@ -279,7 +310,7 @@ fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
     let items = sb_new()
     let mut i: i64 = 0
     while i < samples.len() {
-        let s = samples.index_get(i)
+        let s = samples[i]
         let tot = s.cpu_layout_us + s.cpu_raster_us + s.gpu_pass_us
         if count == 0 || tot >= slowest_us {
             slowest_us = tot
@@ -296,7 +327,7 @@ fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
             ",\"cpu_layout_us\":" + fmt_u64(s.cpu_layout_us) +
             ",\"cpu_raster_us\":" + fmt_u64(s.cpu_raster_us) +
             ",\"gpu_pass_us\":" + fmt_u64(s.gpu_pass_us) + "," +
-            provenance(live.root, s.entity_id, opts.path) + "}")
+            provenance_lookup(mut prov_index, s.entity_id, opts.path) + "}")
         count += 1
         i += 1
     }
@@ -313,7 +344,7 @@ fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
         sb_str(items, "{\"last_change_id\":0,\"entity_id\":" + json_quote_str(eid) +
             ",\"ref_id\":\"\",\"signal\":\"source_edit.refresh\",\"reason\":\"SourceEditRefresh\",\"dirty\":true," +
             "\"cpu_layout_us\":" + fmt_i64(live.layout_us) + ",\"cpu_raster_us\":0,\"gpu_pass_us\":0," +
-            provenance(live.root, eid, opts.path) + "}")
+            provenance_lookup(mut prov_index, eid, opts.path) + "}")
         count += 1
         j += 1
     }
@@ -375,7 +406,8 @@ fn content(id: String, msg: String, failed: bool) -> void {
 }
 
 @io
-fn serve(opts: Options, mut live: Live) -> i32 {
+fn serve(opts: Options, move first: Live) -> i32 {
+    let mut live = move first
     while true {
         let b = sb_new()
         let mut count: i64 = 0
@@ -412,21 +444,21 @@ fn serve(opts: Options, mut live: Live) -> i32 {
             let input = doc.text(doc.at(args, "request"))
             let after = doc.i64_opt(doc.at(args, "after")) ?? 0
             if name == "ui.commands" {
-                content(id, agent_commands_json(live.session), false)
+                content(id, agent_commands_json(mut live.session), false)
             } else if name == "ui.snapshot" {
-                content(id, agent_snapshot_json(live.session), false)
+                content(id, agent_snapshot_json(mut live.session), false)
             } else if name == "ui.query" {
-                content(id, agent_query_json(live.session, input), false)
+                content(id, agent_query_json(mut live.session, input), false)
             } else if name == "ui.act" || name == "dev.replay" {
-                let mut session = live.session
-                if name == "dev.replay" {
-                    let replay = mount(opts, live.revision, live.frame_seq, live.code_epoch) catch err {
+                let receipt = if name == "dev.replay" {
+                    let mut replay = mount(opts, live.revision, live.frame_seq, live.code_epoch) catch err {
                         content(id, err, true)
                         continue
                     }
-                    session = replay.session
+                    agent_act_json_untrusted(mut replay.session, input)
+                } else {
+                    agent_act_json_untrusted(mut live.session, input)
                 }
-                let receipt = agent_act_json(session, input)
                 let parsed = parse_json_doc(receipt) catch {
                     content(id, "invalid action receipt", true)
                     continue
@@ -438,7 +470,7 @@ fn serve(opts: Options, mut live: Live) -> i32 {
                 }
                 content(id, receipt, !ok)
             } else if name == "observe" {
-                content(id, agent_changes_json(live.session, after, false), false)
+                content(id, agent_changes_json(mut live.session, after, false), false)
             } else if name == "dev.refresh" {
                 let include_screenshot = doc.flag(doc.at(args, "include_screenshot"))
                 let edit_us = doc.i64_opt(doc.at(args, "edit_us")) ?? 0
@@ -446,21 +478,28 @@ fn serve(opts: Options, mut live: Live) -> i32 {
                     content(id, err, true)
                     continue
                 }
-                let diff = delta(live, next, edit_us, include_screenshot)
-                next.last_refresh_dirty = diff.changed_ids
-                live = next
-                content(id, diff.json, false)
+                let diff = delta(mut live, mut next, edit_us, include_screenshot)
+                let DeltaOutcome { json, changed_ids: move dirty } = move diff
+                next.last_refresh_dirty = move dirty
+                live = move next
+                content(id, json, false)
             } else if name == "dev.diagnose" {
                 let target_eid = doc.text(doc.at(args, "entity_id"))
+                let samples = agent_causal_samples(mut live.session, after)
+                let mut prov_index = if target_eid != "" || samples.len() > 0 || live.last_refresh_dirty.len() > 0 {
+                    build_provenance_index(live.root)
+                } else {
+                    HashMap[String, String].new()
+                }
                 content(id, "{\"source\":" + json_quote_str(opts.path) + "," +
-                    provenance(live.root, target_eid, opts.path) +
+                    provenance_lookup(mut prov_index, target_eid, opts.path) +
                     ",\"full_browser_compatible\":false" +
                     ",\"artifact_sha256\":" + json_quote_str(live.artifact) +
                     ",\"state_revision\":" + fmt_i64(live.revision) +
                     ",\"frame_seq\":" + fmt_i64(live.frame_seq) +
                     ",\"digest\":" + json_quote_str(live.digest) +
-                    ",\"causal_diagnostics\":" + causal_diagnostics_json(live, opts, after) +
-                    ",\"changes\":" + agent_changes_json(live.session, after, false) + "}", false)
+                    ",\"causal_diagnostics\":" + causal_diagnostics_json(mut live, opts, samples.as_slice(), mut prov_index) +
+                    ",\"changes\":" + agent_changes_json(mut live.session, after, false) + "}", false)
             } else {
                 reply(id, "\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}")
             }
@@ -495,5 +534,5 @@ pub fn run_mcp(move args: Vec[String], executable: String) -> i32 {
         write_stderr(err + "\n")
         return 1
     }
-    return serve(opts, first)
+    return serve(opts, move first)
 }

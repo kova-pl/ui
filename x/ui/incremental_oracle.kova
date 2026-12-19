@@ -9,7 +9,9 @@
 package x.ui.incremental_oracle
 
 import std.bytes.{Bytes}
-import std.collections.{BoundedVec, Vec}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
 import x.infra.render.tape.{
     OP_BEGIN_PATH,
     OP_CLIP,
@@ -27,6 +29,12 @@ import x.infra.render.tape.{
     OP_TRANSLATE,
     tape_read_u32,
 }
+import x.ui.{
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
+}
 import x.ui.effects.{io}
 import x.ui.hybrid.{
     BoundedSurfacePresenter,
@@ -35,11 +43,13 @@ import x.ui.hybrid.{
     HybridError,
     ScrollBlitDesc,
     SurfaceBackendCaps,
+    damage_rect_px_from_surface_rect,
 }
 import x.ui.scroll_domain.{
     ScrollFramePlan,
     ScrollPlanMode,
 }
+import x.ui.surfaces.types.{SurfaceRect}
 
 pub struct FrameDiffVerdict {
     pub frame_index: u64 = 0,
@@ -196,6 +206,30 @@ fn io_read_u32_le(slice: []u8, pos: i64) -> Option[u32] {
     return Some(b0 | b1 | b2 | b3)
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn io_checked_bitmap_payload_bytes(bw_u32: u32, bh_u32: u32, rem_payload: i64) -> Option[i64] {
+    if rem_payload < 0 {
+        return None
+    }
+    let bw = builtin.to[i64](bw_u32)
+    let bh = builtin.to[i64](bh_u32)
+    if bw == 0 || bh == 0 {
+        let zero: i64 = 0
+        return Some(zero)
+    }
+    let max_pixels = rem_payload / 4
+    if bw > max_pixels / bh {
+        return None
+    }
+    let payload_bytes = bw * bh * 4
+    if payload_bytes < 0 || payload_bytes > rem_payload {
+        return None
+    }
+    return Some(payload_bytes)
+}
+
 fn io_fill_rrect_in_region(
     buf: []mut u32,
     buf_offset: i64,
@@ -257,7 +291,7 @@ pub fn rasterize_resolved_tape_rects_rgba8(
     return rasterize_tape_slice_rects_rgba8(tape.as_slice(), surface_w_px, surface_h_px, bg_rgba8, rects)
 }
 
-fn rasterize_tape_slice_rects_rgba8(
+pub fn rasterize_tape_slice_rects_rgba8(
     tape_bytes: []u8,
     surface_w_px: u32,
     surface_h_px: u32,
@@ -305,17 +339,32 @@ fn rasterize_tape_slice_rects_rgba8(
 
             let mut pos: i64 = 0
             while pos + 4 <= n {
+                let cmd_start = pos
                 let hdr = io_read_u32_le(tape_bytes, pos) ?? { break }
                 let opcode = hdr & 255
                 let argc = (hdr >> 8) & 255
+                if argc > 7 {
+                    break
+                }
                 pos = pos + 4
+                let arg_bytes = builtin.to[i64](argc) * 4
+                if arg_bytes > n - pos {
+                    break
+                }
                 let mut args_f: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
                 let mut ai: u32 = 0
-                while ai < argc && ai < 7 {
-                    let w_u32 = io_read_u32_le(tape_bytes, pos) ?? 0
+                let mut args_ok = true
+                while ai < argc {
+                    let w_u32 = io_read_u32_le(tape_bytes, pos) ?? {
+                        args_ok = false
+                        break
+                    }
                     pos = pos + 4
                     args_f[builtin.to[i64](ai)] = builtin.bitcast[f32](w_u32)
                     ai = ai + 1
+                }
+                if !args_ok {
+                    break
                 }
 
                 if opcode == OP_SAVE {
@@ -375,10 +424,18 @@ fn rasterize_tape_slice_rects_rgba8(
                         io_fill_rrect_in_region(out.as_mut_slice(), rect_base, reg, st, path_x - hw, path_y + hw, st.stroke_w, path_h - st.stroke_w, 0.0, st.stroke_rgba8)
                         io_fill_rrect_in_region(out.as_mut_slice(), rect_base, reg, st, path_x + path_w - hw, path_y + hw, st.stroke_w, path_h - st.stroke_w, 0.0, st.stroke_rgba8)
                     }
-                } else if opcode == OP_DRAW_TEXT && argc >= 3 {
-                    let tlen = io_read_u32_le(tape_bytes, pos) ?? 0
-                    let flen = io_read_u32_le(tape_bytes, pos + 4) ?? 0
-                    pos = pos + 8 + builtin.to[i64](tlen) + builtin.to[i64](flen)
+                } else if opcode == OP_DRAW_TEXT {
+                    if argc < 3 || n - pos < 8 {
+                        break
+                    }
+                    let tlen = io_read_u32_le(tape_bytes, pos) ?? { break }
+                    let flen = io_read_u32_le(tape_bytes, pos + 4) ?? { break }
+                    let payload_start = pos + 8
+                    let text_payload = builtin.to[i64](tlen) + builtin.to[i64](flen)
+                    if text_payload > n - payload_start {
+                        break
+                    }
+                    pos = payload_start + text_payload
                     let gx = args_f[0]
                     let baseline_y = args_f[1]
                     let fsz = if args_f[2] > 2.0 { args_f[2] } else { 10.0 }
@@ -386,9 +443,18 @@ fn rasterize_tape_slice_rects_rgba8(
                     let gh = fsz * 0.75
                     io_fill_rrect_in_region(out.as_mut_slice(), rect_base, reg, st, gx, baseline_y - gh, gw, gh, 0.0, st.fill_rgba8)
                 } else if opcode == OP_DRAW_BITMAP {
-                    let bw = io_read_u32_le(tape_bytes, pos) ?? 0
-                    let bh = io_read_u32_le(tape_bytes, pos + 4) ?? 0
-                    pos = pos + 8 + builtin.to[i64](bw) * builtin.to[i64](bh) * 4
+                    if n - pos < 8 {
+                        break
+                    }
+                    let bw_u32 = io_read_u32_le(tape_bytes, pos) ?? { break }
+                    let bh_u32 = io_read_u32_le(tape_bytes, pos + 4) ?? { break }
+                    let payload_start = pos + 8
+                    let rem_payload = n - payload_start
+                    let payload_bytes = io_checked_bitmap_payload_bytes(bw_u32, bh_u32, rem_payload) ?? { break }
+                    pos = payload_start + payload_bytes
+                }
+                if pos <= cmd_start || pos > n {
+                    break
                 }
             }
             stack.drop()
@@ -416,9 +482,12 @@ struct OraclePerfState {
 
 /// Differential rendering oracle driving an incremental `BoundedSurfacePresenter` against a
 /// full-surface reference rasterizer on every frame (`KOV-1688`).
+/// UI-thread aliases share the state arena. Destroy once after the last use.
+@thread_bound
 pub struct IncrementalDifferentialOracle {
     presenter: BoundedSurfacePresenter,
-    state: BoundedVec[OraclePerfState],
+    arena: ArenaMgr,
+    state: UnsafeCell[OraclePerfState],
 }
 
 impl IncrementalDifferentialOracle {
@@ -430,8 +499,7 @@ impl IncrementalDifferentialOracle {
         caps: SurfaceBackendCaps,
     ) -> Result[IncrementalDifferentialOracle, HybridError] {
         let pres = BoundedSurfacePresenter.create(width_px, height_px, scale, caps)?
-        let st = BoundedVec[OraclePerfState].new(1)
-        let _ = st.try_push(OraclePerfState {
+        let initial = OraclePerfState {
             surface_w_px: width_px,
             surface_h_px: height_px,
             frames_verified: 0,
@@ -444,9 +512,12 @@ impl IncrementalDifferentialOracle {
             total_copy_bytes: 0,
             total_mismatched_pixels: 0,
             max_channel_error: 0,
-        })
+        }
+        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[OraclePerfState]() + 512)))
+        let st = with (mem: arena) { UnsafeCell[OraclePerfState].new(initial) }
         return Ok(IncrementalDifferentialOracle {
             presenter: pres,
+            arena: arena,
             state: st,
         })
     }
@@ -454,7 +525,7 @@ impl IncrementalDifferentialOracle {
     @io
     pub fn destroy(self) -> void {
         self.presenter.destroy()
-        self.state.destroy()
+        self.arena.destroy()
     }
 
     pub fn presenter_handle(self) -> BoundedSurfacePresenter { return self.presenter }
@@ -466,15 +537,15 @@ impl IncrementalDifferentialOracle {
     @io
     pub fn notify_resize_or_scale(self, width_px: u32, height_px: u32, scale: f32) -> Result[u64, HybridError] {
         let g = self.presenter.notify_resize_or_scale(width_px, height_px, scale)?
-        let mut st = self.state.iter_get(0)
+        let mut st = self.state.get()
         st.surface_w_px = width_px
         st.surface_h_px = height_px
-        if let Ok(_) = self.state.replace(0, st) {}
+        self.state.set(st)
         return Ok(g)
     }
 
     pub fn summary(self) -> OraclePerfSummary {
-        let st = self.state.iter_get(0)
+        let st = self.state.get()
         let savings: u32 = if st.total_full_pixels == 0 || st.total_incremental_pixels >= st.total_full_pixels {
             0
         } else {
@@ -502,13 +573,13 @@ impl IncrementalDifferentialOracle {
     @io
     pub fn verify_frame(
         self,
-        incremental_resolved_tape: Bytes,
-        oracle_full_resolved_tape: Bytes,
-        plan: ScrollFramePlan,
+        move incremental_resolved_tape: Bytes,
+        move oracle_full_resolved_tape: Bytes,
+        move plan: ScrollFramePlan,
         is_slot_fast_only: bool,
         bg_rgba8: u32,
     ) -> Result[FrameDiffVerdict, HybridError] {
-        let mut st = self.state.iter_get(0)
+        let mut st = self.state.get()
         let w = st.surface_w_px
         let h = st.surface_h_px
         let full_area = builtin.to[u64](w) * builtin.to[u64](h)
@@ -546,7 +617,7 @@ impl IncrementalDifferentialOracle {
             (st.frames_verified + 1) * 16666667,
             plan.scroll_blit,
             r_buf[0..clamped_n],
-            Some(partial_px),
+            Some(move partial_px),
             empty_solids[0..0],
         )
         match sub_receipt {
@@ -610,7 +681,7 @@ impl IncrementalDifferentialOracle {
                 if max_err > st.max_channel_error {
                     st.max_channel_error = max_err
                 }
-                if let Ok(_) = self.state.replace(0, st) {}
+                self.state.set(st)
 
                 return Ok(FrameDiffVerdict {
                     frame_index: frame_idx,
@@ -628,6 +699,338 @@ impl IncrementalDifferentialOracle {
                 
                 return Err(err)
             },
+        }
+    }
+}
+
+pub const CHAIN_INV_OK: u32 = 0
+pub const CHAIN_INV_PIXEL_MISMATCH: u32 = 1
+pub const CHAIN_INV_UNEXPECTED_TREE_REBUILD: u32 = 2
+pub const CHAIN_INV_UNEXPECTED_LAYOUT: u32 = 4
+pub const CHAIN_INV_UNEXPECTED_PAINT_RERECORD: u32 = 8
+pub const CHAIN_INV_MISSING_LAYOUT_CACHE_HIT: u32 = 16
+pub const CHAIN_INV_MISSING_PAINT_CACHE_HIT: u32 = 32
+pub const CHAIN_INV_MISSING_SLOT_FAST: u32 = 64
+pub const CHAIN_INV_MISSING_LAYOUT_RUN: u32 = 128
+pub const CHAIN_INV_FULL_DAMAGE_REGRESSION: u32 = 256
+
+/// Projects a local `SurfaceRect` shifted by `(offset_x, offset_y)` into a pixel-snapped
+/// `DamageRectPx` clamped to the outer surface bounds.
+@pure
+@no_alloc
+@no_suspend
+pub fn damage_rect_from_surface_rect_offset(
+    rect: SurfaceRect,
+    offset_x: f32,
+    offset_y: f32,
+    surface_w_px: u32,
+    surface_h_px: u32,
+) -> Option[DamageRectPx] {
+    let shifted = SurfaceRect {
+        x: rect.x + offset_x,
+        y: rect.y + offset_y,
+        w: rect.w,
+        h: rect.h,
+    }
+    return damage_rect_px_from_surface_rect(shifted, surface_w_px, surface_h_px)
+}
+
+/// Per-frame observed stage counters across the full reactive -> dirty-tier -> layout cache ->
+/// retained paint / GPU damage incremental chain (`U14`).
+pub struct IncrementalChainStep {
+    pub expected_tier: u8 = DIRTY_COMPOSITE,
+    pub reactive_writes: u64 = 0,
+    pub tree_rebuilds: u64 = 0,
+    pub external_measure_runs: u64 = 0,
+    pub internal_layout_runs: u64 = 0,
+    pub layout_cache_hits: u64 = 0,
+    pub paint_rerecords: u64 = 0,
+    pub paint_cache_hits: u64 = 0,
+    pub slot_fast_updates: u64 = 0,
+    pub sibling_subtrees_untouched: u64 = 0,
+    pub list_rebinds: u64 = 0,
+}
+
+pub struct IncrementalChainVerdict {
+    pub frame: FrameDiffVerdict = FrameDiffVerdict {},
+    pub expected_tier: u8 = DIRTY_COMPOSITE,
+    pub tier_invariants_ok: bool = true,
+    pub invariant_violation_mask: u32 = CHAIN_INV_OK,
+}
+
+pub struct IncrementalChainSummary {
+    pub oracle_perf: OraclePerfSummary = OraclePerfSummary {},
+    pub composite_frames: u64 = 0,
+    pub paint_frames: u64 = 0,
+    pub layout_frames: u64 = 0,
+    pub tree_frames: u64 = 0,
+    pub total_reactive_writes: u64 = 0,
+    pub total_tree_rebuilds: u64 = 0,
+    pub total_external_measure_runs: u64 = 0,
+    pub total_internal_layout_runs: u64 = 0,
+    pub total_layout_cache_hits: u64 = 0,
+    pub total_paint_rerecords: u64 = 0,
+    pub total_paint_cache_hits: u64 = 0,
+    pub total_slot_fast_updates: u64 = 0,
+    pub total_sibling_untouched: u64 = 0,
+    pub total_list_rebinds: u64 = 0,
+    pub total_invariant_failures: u64 = 0,
+    pub composite_damage_permille: u32 = 0,
+    pub paint_damage_permille: u32 = 0,
+    pub layout_damage_permille: u32 = 0,
+}
+
+/// Pure deterministic invariant verifier for one frame of the incremental reactive chain.
+/// Returns `CHAIN_INV_OK` (`0`) when every tier invariant and 0-pixel differential match hold,
+/// or a non-zero bitmask of `CHAIN_INV_*` violations otherwise.
+@pure
+@no_alloc
+@no_suspend
+pub fn check_chain_tier_invariants(
+    step: IncrementalChainStep,
+    frame: FrameDiffVerdict,
+    require_partial_damage: bool,
+) -> u32 {
+    let mut mask: u32 = CHAIN_INV_OK
+    if !frame.matched || frame.mismatched_pixels > 0 {
+        mask = mask | CHAIN_INV_PIXEL_MISMATCH
+    }
+    let full_damage_regressed = require_partial_damage &&
+        frame.full_surface_area_px > 0 &&
+        frame.incremental_damage_area_px >= frame.full_surface_area_px
+
+    if step.expected_tier == DIRTY_COMPOSITE {
+        if step.tree_rebuilds > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_TREE_REBUILD
+        }
+        if step.external_measure_runs > 0 || step.internal_layout_runs > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_LAYOUT
+        }
+        if step.paint_rerecords > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_PAINT_RERECORD
+        }
+        if step.layout_cache_hits == 0 {
+            mask = mask | CHAIN_INV_MISSING_LAYOUT_CACHE_HIT
+        }
+        if step.paint_cache_hits == 0 {
+            mask = mask | CHAIN_INV_MISSING_PAINT_CACHE_HIT
+        }
+        if step.slot_fast_updates == 0 {
+            mask = mask | CHAIN_INV_MISSING_SLOT_FAST
+        }
+        if full_damage_regressed {
+            mask = mask | CHAIN_INV_FULL_DAMAGE_REGRESSION
+        }
+    } else if step.expected_tier == DIRTY_PAINT {
+        if step.tree_rebuilds > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_TREE_REBUILD
+        }
+        if step.external_measure_runs > 0 || step.internal_layout_runs > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_LAYOUT
+        }
+        if step.layout_cache_hits == 0 {
+            mask = mask | CHAIN_INV_MISSING_LAYOUT_CACHE_HIT
+        }
+        if full_damage_regressed {
+            mask = mask | CHAIN_INV_FULL_DAMAGE_REGRESSION
+        }
+    } else if step.expected_tier == DIRTY_LAYOUT {
+        if step.tree_rebuilds > 0 {
+            mask = mask | CHAIN_INV_UNEXPECTED_TREE_REBUILD
+        }
+        if step.external_measure_runs == 0 && step.internal_layout_runs == 0 {
+            mask = mask | CHAIN_INV_MISSING_LAYOUT_RUN
+        }
+        if full_damage_regressed {
+            mask = mask | CHAIN_INV_FULL_DAMAGE_REGRESSION
+        }
+    } else {
+        let _ = DIRTY_TREE
+    }
+    return mask
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn io_ratio_permille(num: u64, den: u64) -> u32 {
+    if den == 0 { return 0 }
+    if num >= den { return 1000 }
+    return builtin.lossy_to[u32]((num * 1000) / den)
+}
+
+struct ChainTrackerState {
+    composite_frames: u64,
+    paint_frames: u64,
+    layout_frames: u64,
+    tree_frames: u64,
+    total_reactive_writes: u64,
+    total_tree_rebuilds: u64,
+    total_external_measure_runs: u64,
+    total_internal_layout_runs: u64,
+    total_layout_cache_hits: u64,
+    total_paint_rerecords: u64,
+    total_paint_cache_hits: u64,
+    total_slot_fast_updates: u64,
+    total_sibling_untouched: u64,
+    total_list_rebinds: u64,
+    total_invariant_failures: u64,
+    composite_damage_px: u64,
+    composite_full_px: u64,
+    paint_damage_px: u64,
+    paint_full_px: u64,
+    layout_damage_px: u64,
+    layout_full_px: u64,
+}
+
+/// End-to-end incremental chain differential oracle (`U14`), pairing pixel-exact RGBA8 verification
+/// (`IncrementalDifferentialOracle`) with strict per-dirty-tier stage invariant enforcement across
+/// `DIRTY_COMPOSITE`, `DIRTY_PAINT`, `DIRTY_LAYOUT`, and `DIRTY_TREE`.
+@thread_bound
+pub struct IncrementalChainOracle {
+    diff_oracle: IncrementalDifferentialOracle,
+    chain_arena: ArenaMgr,
+    chain_state: UnsafeCell[ChainTrackerState],
+}
+
+impl IncrementalChainOracle {
+    @io
+    pub fn create(
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        caps: SurfaceBackendCaps,
+    ) -> Result[IncrementalChainOracle, HybridError] {
+        let diff_oracle = IncrementalDifferentialOracle.create(width_px, height_px, scale, caps)?
+        let initial = ChainTrackerState {
+            composite_frames: 0,
+            paint_frames: 0,
+            layout_frames: 0,
+            tree_frames: 0,
+            total_reactive_writes: 0,
+            total_tree_rebuilds: 0,
+            total_external_measure_runs: 0,
+            total_internal_layout_runs: 0,
+            total_layout_cache_hits: 0,
+            total_paint_rerecords: 0,
+            total_paint_cache_hits: 0,
+            total_slot_fast_updates: 0,
+            total_sibling_untouched: 0,
+            total_list_rebinds: 0,
+            total_invariant_failures: 0,
+            composite_damage_px: 0,
+            composite_full_px: 0,
+            paint_damage_px: 0,
+            paint_full_px: 0,
+            layout_damage_px: 0,
+            layout_full_px: 0,
+        }
+        let chain_arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[ChainTrackerState]() + 512)))
+        let chain_state = with (mem: chain_arena) { UnsafeCell[ChainTrackerState].new(initial) }
+        return Ok(IncrementalChainOracle {
+            diff_oracle: diff_oracle,
+            chain_arena: chain_arena,
+            chain_state: chain_state,
+        })
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.diff_oracle.destroy()
+        self.chain_arena.destroy()
+    }
+
+    pub fn pending_full_repaint_reason(self) -> FullRepaintReason {
+        return self.diff_oracle.pending_full_repaint_reason()
+    }
+
+    @io
+    pub fn notify_resize_or_scale(self, width_px: u32, height_px: u32, scale: f32) -> Result[u64, HybridError] {
+        return self.diff_oracle.notify_resize_or_scale(width_px, height_px, scale)
+    }
+
+    @io
+    pub fn verify_chain_frame(
+        self,
+        move incremental_resolved_tape: Bytes,
+        move oracle_full_resolved_tape: Bytes,
+        move plan: ScrollFramePlan,
+        step: IncrementalChainStep,
+        require_partial_damage: bool,
+        bg_rgba8: u32,
+    ) -> Result[IncrementalChainVerdict, HybridError] {
+        let is_slot_fast = step.expected_tier == DIRTY_COMPOSITE && step.slot_fast_updates > 0
+        let frame = self.diff_oracle.verify_frame(
+            move incremental_resolved_tape,
+            move oracle_full_resolved_tape,
+            move plan,
+            is_slot_fast,
+            bg_rgba8,
+        )?
+        let violation_mask = check_chain_tier_invariants(step, frame, require_partial_damage)
+        let ok = violation_mask == CHAIN_INV_OK
+
+        let mut st = self.chain_state.get()
+        if step.expected_tier == DIRTY_COMPOSITE {
+            st.composite_frames = st.composite_frames + 1
+            st.composite_damage_px = st.composite_damage_px + frame.incremental_damage_area_px
+            st.composite_full_px = st.composite_full_px + frame.full_surface_area_px
+        } else if step.expected_tier == DIRTY_PAINT {
+            st.paint_frames = st.paint_frames + 1
+            st.paint_damage_px = st.paint_damage_px + frame.incremental_damage_area_px
+            st.paint_full_px = st.paint_full_px + frame.full_surface_area_px
+        } else if step.expected_tier == DIRTY_LAYOUT {
+            st.layout_frames = st.layout_frames + 1
+            st.layout_damage_px = st.layout_damage_px + frame.incremental_damage_area_px
+            st.layout_full_px = st.layout_full_px + frame.full_surface_area_px
+        } else {
+            st.tree_frames = st.tree_frames + 1
+        }
+        st.total_reactive_writes = st.total_reactive_writes + step.reactive_writes
+        st.total_tree_rebuilds = st.total_tree_rebuilds + step.tree_rebuilds
+        st.total_external_measure_runs = st.total_external_measure_runs + step.external_measure_runs
+        st.total_internal_layout_runs = st.total_internal_layout_runs + step.internal_layout_runs
+        st.total_layout_cache_hits = st.total_layout_cache_hits + step.layout_cache_hits
+        st.total_paint_rerecords = st.total_paint_rerecords + step.paint_rerecords
+        st.total_paint_cache_hits = st.total_paint_cache_hits + step.paint_cache_hits
+        st.total_slot_fast_updates = st.total_slot_fast_updates + step.slot_fast_updates
+        st.total_sibling_untouched = st.total_sibling_untouched + step.sibling_subtrees_untouched
+        st.total_list_rebinds = st.total_list_rebinds + step.list_rebinds
+        if !ok {
+            st.total_invariant_failures = st.total_invariant_failures + 1
+        }
+        self.chain_state.set(st)
+
+        return Ok(IncrementalChainVerdict {
+            frame: frame,
+            expected_tier: step.expected_tier,
+            tier_invariants_ok: ok,
+            invariant_violation_mask: violation_mask,
+        })
+    }
+
+    pub fn summary(self) -> IncrementalChainSummary {
+        let st = self.chain_state.get()
+        return IncrementalChainSummary {
+            oracle_perf: self.diff_oracle.summary(),
+            composite_frames: st.composite_frames,
+            paint_frames: st.paint_frames,
+            layout_frames: st.layout_frames,
+            tree_frames: st.tree_frames,
+            total_reactive_writes: st.total_reactive_writes,
+            total_tree_rebuilds: st.total_tree_rebuilds,
+            total_external_measure_runs: st.total_external_measure_runs,
+            total_internal_layout_runs: st.total_internal_layout_runs,
+            total_layout_cache_hits: st.total_layout_cache_hits,
+            total_paint_rerecords: st.total_paint_rerecords,
+            total_paint_cache_hits: st.total_paint_cache_hits,
+            total_slot_fast_updates: st.total_slot_fast_updates,
+            total_sibling_untouched: st.total_sibling_untouched,
+            total_list_rebinds: st.total_list_rebinds,
+            total_invariant_failures: st.total_invariant_failures,
+            composite_damage_permille: io_ratio_permille(st.composite_damage_px, st.composite_full_px),
+            paint_damage_permille: io_ratio_permille(st.paint_damage_px, st.paint_full_px),
+            layout_damage_permille: io_ratio_permille(st.layout_damage_px, st.layout_full_px),
         }
     }
 }

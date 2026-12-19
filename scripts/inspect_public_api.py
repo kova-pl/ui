@@ -2,6 +2,7 @@
 """Require public SDK declarations and imports for Kova's Apple hosts."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -107,8 +108,15 @@ def nm_symbols(sdk, arch, file, *flags):
     return {line.split()[0] for line in output.splitlines() if len(line.split()) == 4}
 
 
-def referenced_selectors(sdk, arch, path):
-    metadata = run("xcrun", "--sdk", sdk, "otool", "-arch", arch, "-ov", path)
+def implemented_selectors(metadata, classes):
+    # The compiler emits synthesized accessors, block properties and inline
+    # method definitions here regardless of how a source line was wrapped.
+    for match in re.finditer(r"(?m)^\s*imp\s+0x[0-9a-fA-F]+\s+[+-]\[(\w+) (\S+)\]\s*$", metadata):
+        if match[1] in classes and SELECTOR.fullmatch(match[2]):
+            yield match[2]
+
+
+def referenced_selectors(metadata):
     in_section = False
     for line in metadata.splitlines():
         if line.startswith("Contents of "):
@@ -126,9 +134,44 @@ def selector_token(selector):
     return {head}
 
 
-def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, os_name):
+def declared_engine_symbols(ast, exported):
+    # Clang reports SDK and transitive includes in this translation unit too.
+    # The public engine ABI consists only of direct, external declarations.
+    return {
+        node["mangledName"] for node in ast["inner"]
+        if node["kind"] == "FunctionDecl"
+        and "includedFrom" not in node["loc"]
+        and node.get("storageClass") != "static"
+        and node.get("mangledName") == "_" + node["name"]
+        and node["mangledName"] in exported
+    }
+
+
+def engine_symbols(root, clang, sdk, arch, engine_archive):
+    header = root / "include/kova/pal/kova_scene_pal.h"
+    ast = json.loads(run(*clang, "-x", "c", "-std=c11", "-fsyntax-only",
+                         "-I", root / "include", "-Xclang", "-ast-dump=json", header))
+    if engine_archive:
+        exported = nm_symbols(sdk, arch, engine_archive, "-gU")
+    else:
+        # Standalone XCFrameworks ship without the application engine. Require
+        # a matching public Kova export, never a prefix or header token alone.
+        exported = {
+            "_" + name for path in (root / "x").rglob("*.kova")
+            for name in re.findall(r"(?m)^@export\s+pub fn (\w+)\s*\(", path.read_text())
+        }
+    return declared_engine_symbols(ast, exported)
+
+
+def inspect_slice(root, sdk, sysroot, arch, archives, sources, frameworks, platform, os_name,
+                  engine_archive):
     sdk_command = ("xcrun", "--sdk", sdk)
     imports, exports, selectors = set(), set(), set()
+    classes = {
+        match[1] for source in sources.values()
+        for match in re.finditer(r"@implementation\s+(Kova\w+)\b", source)
+    }
+    local_methods = set()
     minimum = set()
     for path in archives:
         details = run(*sdk_command, "otool", "-arch", arch, "-l", path)
@@ -138,15 +181,24 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
         minimum.update(version for _, version in versions)
         imports.update(nm_symbols(sdk, arch, path, "-u"))
         exports.update(nm_symbols(sdk, arch, path, "-gU"))
-        selectors.update(referenced_selectors(sdk, arch, path))
+        metadata = run(*sdk_command, "otool", "-arch", arch, "-ov", path)
+        selectors.update(referenced_selectors(metadata))
+        local_methods.update(implemented_selectors(metadata, classes))
         for section in ("__cstring", "__objc_methname", "__objc_classname"):
             output = run(*sdk_command, "otool", "-arch", arch, "-v", "-s", "__TEXT", section, path)
             for line in output.splitlines():
                 if re.match(r"^\s*[0-9a-fA-F]{8,}\s+", line) and PRIVATE_NAME.search(line):
                     raise RuntimeError(f"{path}: forbidden Apple API name in {section}: {line.strip()}")
 
+    if len(minimum) != 1:
+        raise RuntimeError(f"{sdk}/{arch}: expected one deployment target, got {sorted(minimum)}")
+    variant = "-simulator" if sdk == "iphonesimulator" else ""
+    target = f"{arch}-apple-{os_name}{next(iter(minimum))}{variant}"
+    clang = (*sdk_command, "clang++", "-isysroot", sysroot, "-target", target)
+
     names = {}
     external_symbols = imports - exports
+    engine = external_symbols & engine_symbols(root, clang, sdk, arch, engine_archive)
     for symbol in external_symbols:
         if match := SELECTOR_STUB.fullmatch(symbol):
             selectors.add(match[1])
@@ -157,35 +209,19 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
             continue
         if PRIVATE_NAME.search(name) or DYNAMIC_LOOKUP.search(name):
             raise RuntimeError(f"forbidden undefined symbol: {symbol}")
-        if not name.startswith("_Z"):
+        if symbol not in engine and not name.startswith("_Z"):
             names[symbol] = {name}
     for selector in selectors:
         key = f"Objective-C selector {selector}"
         if selector.startswith("_") or PRIVATE_NAME.search(selector) or DYNAMIC_LOOKUP.search(selector):
             raise RuntimeError(f"forbidden {key}")
-        names[key] = selector_token(selector)
+        if selector not in local_methods:
+            names[key] = selector_token(selector)
 
-    local_properties = {
-        match[1] for source in sources.values()
-        for match in re.finditer(r"@property[^;]+?\b(\w+)\s*;", source)
-    }
-    local_methods = {
-        match[1] for source in sources.values()
-        for match in re.finditer(r"(?m)^\s*[+-]\s*\([^\n]*?\)\s*(\w+)", source)
-    }
-    local_methods.update(local_properties)
-    for selector in selectors:
-        if names.get(f"Objective-C selector {selector}", set()) & local_methods:
-            names.pop(f"Objective-C selector {selector}", None)
     found = sdk_tokens(sysroot, frameworks, set().union(*names.values()))
     if unknown := sorted(name for name, candidates in names.items() if not candidates & found):
         raise RuntimeError(f"{sdk}/{arch}: missing public SDK declarations:\n  " + "\n  ".join(unknown))
 
-    if len(minimum) != 1:
-        raise RuntimeError(f"{sdk}/{arch}: expected one deployment target, got {sorted(minimum)}")
-    variant = "-simulator" if sdk == "iphonesimulator" else ""
-    target = f"{arch}-apple-{os_name}{next(iter(minimum))}{variant}"
-    clang = (*sdk_command, "clang++", "-isysroot", sysroot, "-target", target)
     # Objective-C property access and messages must resolve in the actual SDK.
     for source in sources:
         if source.suffix not in {".h", ".hpp"}:
@@ -198,12 +234,10 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
         link = [*clang, "-dynamiclib", "-Wl,-fatal_warnings"]
         for archive in archives:
             link.extend(("-Xlinker", "-force_load", "-Xlinker", archive))
-        # The macOS host intentionally references the separately distributed
-        # Kova UI engine. Leave those C++ engine symbols for the app link while
-        # continuing to require every Apple API import to resolve publicly.
-        for symbol in sorted(external_symbols):
-            if symbol.startswith("__Z"):
-                link.append(f"-Wl,-U,{symbol}")
+        # The application supplies only verified engine imports. In particular
+        # all C++ imports must still link against the public frameworks.
+        for symbol in sorted(engine):
+            link.append(f"-Wl,-U,{symbol}")
         for framework in frameworks:
             link.extend(("-framework", framework))
         probe = Path(temp) / "public-api-probe.dylib"
@@ -213,7 +247,7 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
     print(f"PASS {sdk}/{arch}: {len(external_symbols)} imports, {len(selectors)} selectors")
 
 
-def inspect(root, sdk, archives):
+def inspect(root, sdk, archives, engine_archive=None):
     sources = {p: p.read_text() for p in host_sources(root)}
     violations = [item for path, src in sources.items() for item in inspect_source(path, src)]
     if violations:
@@ -227,8 +261,8 @@ def inspect(root, sdk, archives):
     if not arch_sets[0] or any(archs != arch_sets[0] for archs in arch_sets):
         raise RuntimeError("Apple host archives must contain matching architecture slices")
     for arch in sorted(arch_sets[0]):
-        inspect_slice(sdk, sysroot, arch, archives, active, FRAMEWORKS + extra_frameworks,
-                      platform, os_name)
+        inspect_slice(root, sdk, sysroot, arch, archives, active, FRAMEWORKS + extra_frameworks,
+                      platform, os_name, engine_archive)
     print(f"inspect-public-api: PASS ({len(sources)} source and header files, {sysroot.name})")
 
 
@@ -236,10 +270,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--sdk", choices=HOSTS, required=True)
+    parser.add_argument("--engine-archive", type=Path, help="Verify engine definitions in this archive")
     parser.add_argument("archives", type=Path, nargs="+", help="Apple host and shared archives")
     args = parser.parse_args()
     try:
-        inspect(args.root.resolve(), args.sdk, [archive.resolve() for archive in args.archives])
+        inspect(args.root.resolve(), args.sdk, [archive.resolve() for archive in args.archives], args.engine_archive)
     except (OSError, RuntimeError) as error:
         print(f"inspect-public-api: FAIL\n{error}", file=sys.stderr)
         return 1

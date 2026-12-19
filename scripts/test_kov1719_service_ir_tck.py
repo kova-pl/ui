@@ -14,6 +14,7 @@
 """
 
 import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -89,6 +90,43 @@ def main() -> None:
         checked_in = ROOT / "examples/service_ir_consumer/note_ledger_gen.kova"
         assert h1 == sha256(checked_in), "Generated kova differs from checked-in note_ledger_gen.kova"
         print(f"[TCK 2/7 PASS] Host generator deterministic (sha256={h1[:16]}... matches checked-in artifact)")
+
+        # A list of records owning lists must stay readable after validation
+        # and repeated encoding. Exercise a generated external consumer.
+        nested = tmp / "nested_consumer"
+        shutil.copytree(ROOT / "x/app/service", nested / "x/app/service")
+        (nested / "mod.kova").write_text('''Mod {
+    name: "service_consumer",
+    fingerprint: 0xb340a3e288ed5b1d,
+    version: "0.1.0",
+    kova: "0.5.0",
+    deps: .{},
+    paths: ["mod.kova", "x", "nested.kova", "main.kova"],
+    capabilities: [.net],
+}
+''', encoding="utf-8")
+        document = json.loads(ir_path.read_text(encoding="utf-8"))
+        response = next(t for t in document["types"] if t["kova_name"] == "CreateNoteResponse")
+        record = next(f for f in response["fields"] if f["name"] == "record")
+        record["type"] = "list<note.record.v1>"
+        (nested / "ir.json").write_text(json.dumps(document), encoding="utf-8")
+        run([str(gen_bin), "--ir", "ir.json", "--out-kova", "nested.kova", "--package", "nested"], cwd=nested)
+        (nested / "main.kova").write_text(r'''package main
+import nested.{decode_CreateNoteResponse_json}
+fn main() {
+    let wire = "{\"record\":[{\"note_id\":\"a\",\"title\":\"b\",\"amount_cents\":123,\"status\":\"Draft\",\"tags\":[\"c\"],\"memo\":\"d\"}],\"applied_policy_revision\":\"e\",\"echo_trace_id\":\"f\"}"
+    let dto = decode_CreateNoteResponse_json(wire) catch e {
+        assert_msg(false, e.message)
+        return
+    }
+    assert_eq(dto.record.len(), 1)
+    assert_msg(dto.encode_json() == wire, "first encode")
+    assert_msg(dto.encode_json() == wire, "second encode")
+    println("NESTED_OK")
+}
+''', encoding="utf-8")
+        nested_result = run([KOVA, "run", "main.kova", "--verify-llvm", "--sanitize=mem"], cwd=nested)
+        assert "NESTED_OK" in nested_result.stdout, nested_result.stdout
 
         # 3. Negative CLI cases: breaking change & non-exposed MCP must fail AND preserve existing out file
         sentinel_bytes = out1.read_bytes()

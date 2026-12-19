@@ -1,0 +1,128 @@
+//! Line-oriented notification panel. UI state never crosses the worker boundary.
+package main
+
+import std.io.{BufReader, Stdin, stdin}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{OwnerJob}
+import x.ui.notice_tree.{NoticeTree, NoticeNode}
+import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
+
+struct Inbox { title: String }
+impl NoticeNode for Inbox {
+    @no_suspend
+    fn line(self, count: i64) -> String { return self.title }
+}
+
+struct Unread { }
+impl NoticeNode for Unread {
+    @no_suspend
+    fn line(self, count: i64) -> String { return f"Unread  {count}" }
+}
+
+// The terminal feeds a local mailbox snapshot. Only this value is sent.
+struct Snapshot { unread: i64 }
+impl OwnerJob for Snapshot {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.unread)
+    }
+}
+
+// Only the terminal host waits for an entire line. Graphical hosts use frame.
+const max_pending = 8
+const timeout_ns = 5000000000
+
+@io
+fn panel(move write: WriteCtx) -> void {
+    let mut ui = write
+    let mut jobs = Latest[i64].new(2, max_pending)
+    defer jobs.destroy()
+    let mut tree = NoticeTree.new()
+    defer tree.drop()
+    let mut input = BufReader[Stdin].new(stdin(), 128)
+    defer input.drop()
+
+    let baseline = ui.active_bindings()
+    let nodes = ui.active_nodes()
+    let owners = ui.active_owners()
+    let mut quit = false
+    println("Inbox   [0-9] set unread   [x] reopen   [q] quit")
+    while !quit {
+        let parent = ui.push_owner()
+        let count = ui.create_i64(0)
+        let display = ui.create_i64(0)
+        ui.pop_owner()
+        let mut group = SubscriptionOwnerGroup.new(parent)
+        let binding = group.bind_signal_i64(ui, count, 2, 0, 1, |n: i64| {
+            let mut frame = write
+            let _ = frame.set_i64(display, n)
+            return SubscriptionCallbackAction.KeepAlive
+        }) catch {
+            let _ = group.destroy(ui)
+            let _ = ui.dispose_owner(parent)
+            println("Subscription unavailable")
+            break
+        }
+
+        let id = jobs.mount(0)
+        let title: dyn NoticeNode = Inbox { title: "Inbox" }
+        let root = tree.mount(0, move title)
+        let row: dyn NoticeNode = Unread { }
+        let child = tree.mount(root, move row)
+        assert(root > 0 && child > 0)
+        println(tree.render(0))
+        while true {
+            let key = (input.read_byte() catch {
+                println("Terminal read failed")
+                None
+            }) ?? 113
+            if key == 113 { quit = true; break }
+            if key == 120 { break }
+            if key >= 48 && key <= 57 {
+                // A completed worker still owns a reply until the UI pumps it.
+                // Bound pending replies even when stdin never sends a newline.
+                if jobs.pending() >= max_pending {
+                    assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
+                }
+                // "7x4" retires the old request before the UI can consume it.
+                let next = builtin.lossy_to[i64](key) - 48
+                if !jobs.run_latest(id, Snapshot { unread: next }) {
+                    println("Inbox busy. Retry on the next line.")
+                }
+                continue
+            }
+            if key != 10 || jobs.pending() == 0 { continue }
+            assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
+            let value = jobs.value(id) ?? -1
+            let _ = ui.set_i64(count, value)
+            let _ = ui.flush_frame()
+            println(tree.render(ui.peek_i64(display) ?? -1))
+        }
+
+        let closed = group.with_callback(write, binding, |owner| -> bool {
+            return owner.request_close(write)
+        })
+        assert(closed ?? false)
+        assert(group.is_closed())
+        let _ = group.destroy(ui)
+        let disposed = ui.dispose_owner(parent)
+        assert(disposed)
+        assert(ui.active_bindings() == baseline)
+        assert(ui.active_owners() == owners)
+        assert(ui.active_nodes() == nodes)
+        let retired = jobs.unmount(id)
+        let removed = tree.remove(root)
+        assert(retired && removed)
+        assert_eq(tree.len(), 0)
+    }
+    assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
+}
+
+@io
+fn main() -> void {
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| { panel(move write) })
+    graph.destroy()
+}

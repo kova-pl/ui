@@ -11,6 +11,20 @@ from threading import Thread
 from urllib.request import urlopen
 
 
+# CTest discovers this same list so every check runs in exactly one group.
+GROUPS = {
+    "basic": ("basic", "base_controls", "props"),
+    "reactive": ("reactive_capabilities", "dependency_ui_override"),
+    "layout": ("flex_boundaries", "color_tokens", "call_spans"),
+    "diagnostics": ("diagnostics", "viewpoint_diagnostics"),
+    "preview": ("child_contract", "bare_view_refresh", "independent_preview_state"),
+    "fields": ("reactive_fields", "each", "image"),
+    "render": ("first_frame_constants", "gpu_view"),
+}
+if sys.argv[1:] == ["--list-groups"]:
+    print(";".join(GROUPS))
+    sys.exit(0)
+
 COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
     WIRE_TEST = COMPILER.with_name("kova_view_wire_tests" + COMPILER.suffix)
@@ -34,6 +48,17 @@ def compile_source(*args, expected=0, env=None, cwd=None):
     result = subprocess.run(command, capture_output=True, text=True, env=env, cwd=cwd)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
+
+
+def read_diagnostics(text):
+    # UI policy failures have a flat envelope. The compiler groups diagnostics
+    # per target, including errors emitted before UI lowering begins.
+    envelope = json.loads(text)
+    if "targets" in envelope:
+        target, = envelope["targets"]
+        assert target["status"] == "fail", target
+        return target["diagnostics"]
+    return envelope["diagnostics"]
 
 
 def emit_view(source, output, env=None):
@@ -100,9 +125,9 @@ def check_base_controls(temp):
 
     source = temp / "base.kova"
     source.write_text("package x.ui\nimport std.collections.{Vec}\nstruct LocalProps { children: Vec[[]i64] }\n")
-    diagnostics = json.loads(compile_source(
+    diagnostics = read_diagnostics(compile_source(
         "check", source, "--format=json", expected=1
-    ))["diagnostics"]
+    ))
     assert [d["code"] for d in diagnostics] == ["E0906"], diagnostics
 
 
@@ -110,14 +135,20 @@ def check_reactive_capabilities(temp):
     fixture = FIXTURES / "ui_reactive_graph.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
+    nested = subprocess.run(
+        [COMPILER, "run", fixture], capture_output=True, text=True,
+        env={**os.environ, "KOVA_TEST_REENTER_FLUSH": "1"},
+    )
+    assert nested.returncode != 0 and "E_UI_REENTRANT_FLUSH" in nested.stderr, nested
+
     def rejects(name, body, code, message):
         source = temp / f"rx_{name}.kova"
         source.write_text("import x.ui\n" + body + "\n")
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(
-            d["code"] == code and message in d["message"] and d["file"] == source.name
+            d["code"] == code and message in d["message"] and Path(d["file"]).name == source.name
             for d in diagnostics
         ), (name, diagnostics)
 
@@ -212,9 +243,9 @@ fn main() {{
         ui_source, = [item for item in json.loads(analysis.read_text())["sources"] if item["package"] == "x.ui"]
         assert ui_source.get("from_dependency") and not ui_source.get("from_bundled"), ui_source
         output = app / "view.jsonl"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         error, = diagnostics
         assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 5, error
         assert "overridden UI builder `Text`" in error["message"]
@@ -270,6 +301,24 @@ fn intrinsic_row() -> UiNode {
     }
 
 
+def theme_import(slot):
+    # FNV-1a 64 of x.ui.ThemeSlot. Each slot contains one RGBA u32.
+    return {"owner_type_id": 13696243921683907190, "field_id": slot,
+            "codec_id": 4, "offset": 4 * (slot - 1), "align": 4, "width": 4}
+
+
+def assert_bindings(node, expected):
+    bindings = []
+    for binding in node["rx_bindings"]:
+        read, = binding["expression"]
+        bindings.append((binding["property_id"], read["op"], read["import_idx"]))
+    assert bindings == expected, bindings
+
+
+DEFAULT_THEME = [(4, 1, 0), (6, 1, 0)]
+DEFAULT_TEXT_THEME = DEFAULT_THEME + [(5, 1, 1)]
+
+
 def check_color_tokens(temp):
     source = temp / "colors.kova"
     source.write_text("""import x.ui
@@ -287,16 +336,27 @@ fn colors() -> UiNode {
 }
 """)
     unit, = emit_view(source, temp / "colors.jsonl")
-    _, default, accent = unit["templates"][0]["nodes"]
-    for node, expected in [(default, 0x172033FF), (accent, 0x2563EBFF)]:
-        color, = [p["value"] for p in node["props"] if p["property_id"] == 5]
-        assert color == {"codec_id": 4, "bits": expected, "text": ""}
-    style = unit["style_constants"][accent["style_idx"]]["props"]
-    colors = {p["property_id"]: p["value"] for p in style if p["property_id"] in (4, 6)}
-    assert colors == {
-        4: {"codec_id": 4, "bits": 0x2563EBFF, "text": ""},
-        6: {"codec_id": 4, "bits": 0xDCE2ECFF, "text": ""},
-    }
+    root, default, accent = unit["templates"][0]["nodes"]
+    assert unit["field_imports"] == [theme_import(i) for i in (1, 2, 7, 6)]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(default, DEFAULT_TEXT_THEME)
+    assert_bindings(accent, [(4, 1, 2), (6, 1, 3), (5, 1, 2)])
+    for node in (default, accent):
+        style = unit["style_constants"][node["style_idx"]]["props"]
+        assert not any(p["property_id"] in (4, 5, 6) for p in node["props"] + style)
+
+    # Verify the runtime colors too, without requiring the compiler to hard-code Light.
+    palette = temp / "palette.kova"
+    palette.write_text("""import x.ui.theme.palette.{palette_resolve_slot_rgba}
+fn main() -> i64 {
+    assert_eq(palette_resolve_slot_rgba(2, false) ?? 0, 0x172033ff)
+    assert_eq(palette_resolve_slot_rgba(7, false) ?? 0, 0x2563ebff)
+    assert_eq(palette_resolve_slot_rgba(6, false) ?? 0, 0xdce2ecff)
+    assert_eq(palette_resolve_slot_rgba(7, true) ?? 0, 0x93c5fdff)
+    return 0
+}
+""")
+    compile_source("run", palette)
 
 
 def check_call_spans(temp):
@@ -328,10 +388,11 @@ fn spans() -> UiNode {
 
 def check_diagnostics():
     cases = {
-        "effect_polymorphism": ("E0802", "requires unconditional `@no_suspend`"),
+        "callback": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `<indirect>`"),
+        "effect_polymorphism": ("E0920", "`@effects_of` is retired in application source"),
         "extern": ("E_UI_VIEW_SUBSET", "a call to an extern C function"),
         "external_write": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
-        "kind": ("E0801", "`@view` cannot target enum"),
+        "kind": ("E0801", "`@x.ui.view` cannot target enum"),
         "suspend": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `ui_view_suspend_neg.wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", "an unsafe block"),
         "while": ("E_UI_VIEW_SUBSET", "a while loop"),
@@ -339,9 +400,9 @@ def check_diagnostics():
     }
     for name, (code, message) in cases.items():
         source = FIXTURES / f"ui_view_{name}_neg.kova"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "ui", "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(
             d["code"] == code and message in d["message"]
             and Path(d["file"]).name == source.name and d["line"] > 0 and d["col"] > 0
@@ -369,9 +430,9 @@ def check_diagnostics():
         ("enum_dyn_trait_neg", "E0880"),        # `dyn` trait coercion / assoc-type / mutability negative diagnostics
         ("wb56_neg_comptime_view", "E0811"),    # `comptime` cannot construct `@unique` resource
     ]:
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
 
 
@@ -383,9 +444,9 @@ def check_viewpoint_diagnostics():
     }
     for name, (code, lines) in cases.items():
         source = FIXTURES / f"{name}.kova"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert [(d["code"], d["line"]) for d in diagnostics] == [
             (code, line) for line in lines
         ], (name, diagnostics)
@@ -452,9 +513,17 @@ fn page() -> UiNode {
 }
 """
     source.write_text(before)
+    diagnostics = read_diagnostics(compile_source(
+        "ui", "check", source, "--format=json", expected=1
+    ))
+    assert any(d["code"] == "E0920" and "`@view`" in d["message"] for d in diagnostics), diagnostics
+    before = before.replace("@view", "@x.ui.view")
+    source.write_text(before)
+    scratch = temp / "preview-scratch"
+    scratch.mkdir()
     with subprocess.Popen([UI_TOOL, "dev", project, "--agent-stream"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          env=ui_env()) as process:
+                          env={**ui_env(), "TMPDIR": str(scratch)}) as process:
         line = Queue()
         reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
         reader.start()
@@ -465,17 +534,28 @@ fn page() -> UiNode {
             assert ready["event"] == "dev_ready", ready
             url = f"http://127.0.0.1:{ready['port']}/"
 
-            def html():
+            def preview(after=0):
                 with urlopen(url, timeout=20) as response:
-                    return response.read()
+                    generation = int(response.headers["X-Kova-Generation"])
+                    page = response.read()
+                if generation <= after:
+                    return generation, b""
+                if b'<canvas id="kova-canvas"' in page:
+                    # The page is a fixed shell. Its view payload is compiled separately.
+                    artifact, = scratch.glob("kova-ui-*/web/*.view.json")
+                    return generation, artifact.read_bytes()
+                return generation, page
 
-            assert b"bare view before" in html()
+            generation, initial = preview()
+            assert generation == ready["generation"] and b"bare view before" in initial
             edited = source.with_suffix(".new")
             edited.write_text(before.replace("bare view before", "bare view after"))
             edited.replace(source)
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
-                if b"bare view after" in html():
+                current, payload = preview(generation)
+                if current > generation and b"bare view after" in payload:
+                    assert b"bare view before" not in payload
                     break
                 time.sleep(0.05)
             else:
@@ -544,27 +624,55 @@ fn reactive(state: ref State) -> UiNode {
 }
 """)
     unit, = emit_view(source, temp / "reactive.jsonl")
-    assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in unit["field_imports"]] == [
+    assert unit["field_imports"][:2] == [theme_import(i) for i in (1, 2)]
+    state_fields = unit["field_imports"][2:]
+    assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in state_fields] == [
         (9, 1, 4, 8, 4),
         (9, 2, 12, 8, 4),
         (8, 3, 24, 24, 8),
     ]
     root, label, snapshot, caption = unit["templates"][0]["nodes"]
-    assert not snapshot["rx_bindings"]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(label, DEFAULT_TEXT_THEME + [(9, 2, 2)])
+    assert_bindings(snapshot, DEFAULT_TEXT_THEME)
+    assert_bindings(caption, DEFAULT_TEXT_THEME + [(9, 1, 4)])
     initial, = [p["value"]["text"] for p in snapshot["props"] if p["property_id"] == 9]
     assert initial == "initial"
-    read, = label["rx_bindings"][0]["expression"]
-    assert read["op"] == 2 and read["import_idx"] == 0
     branch, = [edge for edge in root["children"] if edge["kind"] == 1]
-    assert branch["expression"][0]["op"] == 2 and branch["expression"][0]["import_idx"] == 1
-    read, = caption["rx_bindings"][0]["expression"]
-    assert read["op"] == 1 and read["import_idx"] == 2
+    read, = branch["expression"]
+    assert read["op"] == 2 and read["import_idx"] == 3
 
     web = temp / "reactive-web"
     compile_source("ui", "build", source, "--target=web", "-o", web)
     html = (web / "index.html").read_text(encoding="utf-8")
-    assert "Signal initial value &amp; text" in html, html
-    assert "Field initial value &amp; static storage" in html, html
+    if '<canvas id="kova-canvas"' in html:
+        artifact, = web.glob("*.view.json")
+        assert b"initial" in artifact.read_bytes()
+        # Canvas has a static shell. Exercise the same view's initial data at runtime.
+        runner = temp / "preview.kova"
+        runner.write_text(source.read_text() + """
+fn main() -> i64 {
+    let state: ref State = new State {
+        enabled: true,
+        label: SignalHandle { idx: 1, generation: 1 },
+        branch: SignalHandle { idx: 2, generation: 1 },
+    }
+    let root = reactive(state)
+    let first = root.children.get(0) ?? { return 1 }
+    let last = root.children.get(3) ?? { return 2 }
+    let signal = first.text ?? { return 3 }
+    let caption = last.text ?? { return 4 }
+    println(signal.peek_once())
+    println(caption.peek_once())
+    return 0
+}
+""")
+        assert compile_source("run", runner).splitlines() == [
+            "Signal initial value & text", "Field initial value & static storage",
+        ]
+    else:
+        assert "Signal initial value &amp; text" in html, html
+        assert "Field initial value &amp; static storage" in html, html
     ready = json.loads(compile_source("ui", "dev", project, "--once", "--agent-stream"))
     assert ready["event"] == "dev_ready", ready
 
@@ -625,7 +733,9 @@ fn first_frame() -> UiNode {
     grid = {p["property_id"]: p["value"] for p in unit["style_constants"][root["style_idx"]]["props"]}
     assert grid[33]["bits"] == 2 and grid[44]["text"] == "40px auto 1fr"
     assert struct.unpack("<f", struct.pack("<I", grid[10]["bits"])) == (160,)
-    assert not label["rx_bindings"]
+    assert unit["field_imports"] == [theme_import(i) for i in (1, 2)]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(label, DEFAULT_TEXT_THEME)
     assert any(p["property_id"] == 9 and p["value"]["text"] == "Count: 00" for p in label["props"])
     numeric = unit["style_constants"][label["style_idx"]]["props"]
     assert any(p["property_id"] == 43 and p["value"]["bits"] == 1 for p in numeric)
@@ -642,25 +752,21 @@ def check_gpu_view(temp):
     assert "<canvas" in html
 
 
-# Generated source files resolve the standalone x.ui package from an ancestor.
-with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
-    temp = Path(work)
-    check_basic(temp)
-    check_base_controls(temp)
-    check_reactive_capabilities(temp)
+def check_props(temp):
     fixture = FIXTURES / "ui_props_basic.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
-    check_dependency_ui_override(temp)
-    check_flex_boundaries(temp)
-    check_color_tokens(temp)
-    check_call_spans(temp)
-    check_diagnostics()
-    check_viewpoint_diagnostics()
-    check_child_contract(temp)
-    check_bare_view_refresh(temp)
-    check_independent_preview_state(temp)
-    check_reactive_fields(temp)
-    check_each(temp)
-    check_image(temp)
-    check_first_frame_constants(temp)
-    check_gpu_view(temp)
+
+
+checks = {name[6:]: fn for name, fn in globals().items() if name.startswith("check_")}
+registered = [name for group in GROUPS.values() for name in group]
+assert sorted(registered) == sorted(checks), "Every view test must be registered exactly once."
+
+# Generated source files resolve the standalone x.ui package from an ancestor.
+for group in ([sys.argv[5]] if len(sys.argv) > 5 else GROUPS):
+    with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
+        for name in GROUPS[group]:
+            print(f"Checking {name}", flush=True)
+            if name in ("diagnostics", "viewpoint_diagnostics"):
+                checks[name]()
+            else:
+                checks[name](Path(work))

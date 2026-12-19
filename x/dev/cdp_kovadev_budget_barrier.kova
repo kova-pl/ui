@@ -1,0 +1,1027 @@
+//! Observation barrier ring & envelopes, resource budget ledger, FIFO frame
+//! cache eviction, and ownership-verified process reaper for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import cdp_capture_screencast
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+fn build_observation_envelope_json(
+    session: DevSession,
+    rec: BarrierMilestoneRecord,
+    code_applied_outcome: String,
+    frame_ready_outcome: String,
+) -> String {
+    let nodes = session.inspect_scene_nodes(rec.target_id)
+    let wt_root = session.active_config().worktree_root
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.observation_envelope.v1\",\"worktree_id\":")
+    append_json_escaped(b, rec.worktree_id)
+    sb_str(b, ",\"application_run_id\":")
+    append_json_escaped(b, rec.application_run_id)
+    sb_str(b, ",\"source_revision\":")
+    append_json_escaped(b, rec.source_revision)
+    sb_str(b, ",\"build_identity\":")
+    append_json_escaped(b, rec.build_identity)
+    sb_str(b, ",\"code_epoch\":")
+    sb_str(b, u64_to_str(rec.code_epoch))
+    sb_str(b, ",\"state_revision\":")
+    sb_str(b, u64_to_str(rec.state_revision))
+    sb_str(b, ",\"frame_id\":")
+    sb_str(b, u64_to_str(rec.frame_id))
+    sb_str(b, ",\"target_id\":")
+    append_json_escaped(b, rec.target_id)
+    sb_str(b, ",\"cdp_session_id\":")
+    append_json_escaped(b, rec.cdp_session_id)
+    sb_str(b, ",\"coherence_mode\":")
+    append_json_escaped(b, rec.coherence_mode)
+    sb_str(b, ",\"outcomes\":{\"code_applied\":")
+    append_json_escaped(b, code_applied_outcome)
+    sb_str(b, ",\"frame_capture_ready\":")
+    append_json_escaped(b, frame_ready_outcome)
+    sb_str(b, ",\"action_delivered\":\"none\",\"business_outcome\":\"not_checked\"},\"provenance\":[")
+    let ns = nodes.as_slice()
+    let n_cnt = ns.len()
+    let mut i: i64 = 0
+    while i < n_cnt {
+        if i > 0 { sb_byte(b, 44) }
+        let n_bid = ns[i].backend_node_id
+        let n_tpl = ns[i].template_id
+        let n_inst = ns[i].instance_id
+        let n_prov = ns[i].provenance
+        sb_str(b, "{\"node_id\":")
+        append_json_escaped(b, "node_" + i64_to_str(n_bid))
+        sb_str(b, ",\"template_id\":")
+        append_json_escaped(b, n_tpl)
+        sb_str(b, ",\"instance_id\":")
+        append_json_escaped(b, n_inst)
+        if n_prov.resolved && byte_len(n_prov.relative_file) > 0 {
+            let mapped = norm_join_path(wt_root, n_prov.relative_file)
+            let ln: u32 = if n_prov.line > 0 { n_prov.line } else { builtin.lossy_to[u32](1) }
+            let cl: u32 = if n_prov.column > 0 { n_prov.column } else { builtin.lossy_to[u32](1) }
+            sb_str(b, ",\"status\":\"resolved\",\"file\":")
+            append_json_escaped(b, mapped)
+            sb_str(b, ",\"line\":")
+            sb_str(b, u32_to_str(ln))
+            sb_str(b, ",\"column\":")
+            sb_str(b, u32_to_str(cl))
+        } else {
+            sb_str(b, ",\"status\":\"missing\",\"file\":null,\"line\":null,\"column\":null")
+        }
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_str(b, "]}")
+    return sb_finish(b)
+}
+
+fn format_barrier_record_json(r: BarrierMilestoneRecord) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"stage\":")
+    append_json_escaped(b, r.stage)
+    sb_str(b, ",\"status\":")
+    append_json_escaped(b, r.status)
+    sb_str(b, ",\"is_checkpoint\":")
+    sb_str(b, if r.is_checkpoint { "true" } else { "false" })
+    sb_str(b, ",\"continuous_animation\":")
+    sb_str(b, if r.continuous_animation { "true" } else { "false" })
+    sb_str(b, ",\"coherence_retries\":")
+    sb_str(b, u32_to_str(r.coherence_retries))
+    sb_str(b, ",\"coherence_mode\":")
+    append_json_escaped(b, r.coherence_mode)
+    sb_str(b, ",\"build_identity\":")
+    append_json_escaped(b, r.build_identity)
+    sb_str(b, ",\"source_revision\":")
+    append_json_escaped(b, r.source_revision)
+    sb_str(b, ",\"code_epoch\":")
+    sb_str(b, u64_to_str(r.code_epoch))
+    sb_str(b, ",\"state_revision\":")
+    sb_str(b, u64_to_str(r.state_revision))
+    sb_str(b, ",\"frame_id\":")
+    sb_str(b, u64_to_str(r.frame_id))
+    sb_str(b, ",\"content_sha256\":")
+    append_json_escaped(b, r.content_sha256)
+    sb_str(b, ",\"envelope\":")
+    if byte_len(r.observation_envelope_json) > 0 {
+        sb_str(b, r.observation_envelope_json)
+    } else {
+        sb_str(b, "null")
+    }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+
+
+impl CdpHandlersCell {
+    // ------------------------------------------------------------------------
+    // Observation Barrier Burst Publisher
+    // ------------------------------------------------------------------------
+
+    fn push_barrier_ring(mut self, rec: BarrierMilestoneRecord) -> void {
+        while self.barrier_ring.len() >= self.max_barrier_ring_size {
+            let _ = self.barrier_ring.remove(0)
+        }
+        self.barrier_ring.push(rec)
+    }
+
+    @io
+    fn publish_build_burst(
+        mut self,
+        mut burst: Vec[PendingBuildBatch],
+        target_id: String,
+        cdp_session_id: String,
+        max_coherence_retries: u32,
+        simulated_desync_attempts: u32,
+    ) -> Vec[BarrierMilestoneRecord] {
+        let mut out = Vec[BarrierMilestoneRecord].new()
+        if !self.session.is_ready() || burst.len() == 0 {
+            return out
+        }
+
+        let mut i: i64 = 0
+        while i < burst.len() {
+            let b = burst.index_get(i)
+            let is_last = (i + 1 == burst.len())
+            if !is_last && !b.is_checkpoint {
+                let cfg = self.session.active_config()
+                let mut sup = empty_barrier_record()
+                sup.stage = "superseded"
+                sup.status = "superseded"
+                sup.is_checkpoint = false
+                sup.continuous_animation = b.continuous_animation
+                sup.worktree_id = cfg.worktree_id
+                sup.application_run_id = cfg.application_run_id
+                sup.source_revision = b.source_revision
+                sup.build_identity = b.build_identity
+                sup.target_id = target_id
+                sup.cdp_session_id = cdp_session_id
+                sup.code_epoch = self.session.code_epoch()
+                sup.state_revision = self.session.state_revision()
+                sup.frame_id = self.session.frame_id()
+                sup.observation_envelope_json = build_observation_envelope_json(
+                    self.session, sup, "superseded", "pending",
+                )
+                self.push_barrier_ring(sup)
+                out.push(sup)
+            } else {
+                self.session.apply_in_place_code_epoch(b.source_revision, b.build_identity, b.resource_path)
+                let cfg = self.session.active_config()
+                let mut rec = empty_barrier_record()
+                rec.is_checkpoint = b.is_checkpoint
+                rec.continuous_animation = b.continuous_animation
+                rec.worktree_id = cfg.worktree_id
+                rec.application_run_id = cfg.application_run_id
+                rec.source_revision = cfg.source_revision
+                rec.build_identity = cfg.build_identity
+                rec.target_id = target_id
+                rec.cdp_session_id = cdp_session_id
+
+                let mut coherent = false
+                let mut cap = empty_capture_frame()
+                let mut attempt: u32 = 0
+                while attempt <= max_coherence_retries {
+                    cap = self.capture_target_frame(target_id, cdp_session_id, default_capture_clip())
+                    let dom_epoch = self.session.code_epoch()
+                    let dom_srev = self.session.state_revision()
+                    let sim_mismatch = attempt < simulated_desync_attempts
+                    if cap.ok && !sim_mismatch && cap.code_epoch == dom_epoch &&
+                       cap.state_revision == dom_srev && cap.build_identity == self.session.active_config().build_identity {
+                        coherent = true
+                        rec.coherence_retries = attempt
+                        rec.coherence_mode = if attempt == 0 { "atomic" } else { "non_atomic_verified" }
+                        break
+                    }
+                    rec.coherence_retries = attempt + 1
+                    attempt = attempt + 1
+                }
+                rec.code_epoch = self.session.code_epoch()
+                rec.state_revision = self.session.state_revision()
+                rec.frame_id = if cap.ok { cap.frame_id } else { self.session.frame_id() }
+                rec.content_sha256 = cap.png_sha256
+                if !coherent {
+                    rec.stage = "frame_ready"
+                    rec.status = "coherence_failed"
+                    rec.coherence_mode = "non_atomic_verified"
+                    rec.observation_envelope_json = build_observation_envelope_json(
+                        self.session, rec, "applied", "timeout",
+                    )
+                } else {
+                    rec.stage = "capture_ready"
+                    rec.status = "ready"
+                    rec.observation_envelope_json = build_observation_envelope_json(
+                        self.session, rec, "applied", "ready",
+                    )
+                }
+                self.push_barrier_ring(rec)
+                out.push(rec)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    fn format_resource_ledger_json(mut self) -> String {
+        let has_p = self.session.has_active_process()
+        let app_run_id = if has_p { self.session.active_config().application_run_id } else { "" }
+        let live_wins: u32 = if has_p { builtin.lossy_to[u32](self.session.live_window_count()) } else { builtin.lossy_to[u32](0) }
+
+        let mut in_flight: u32 = 0
+        let mut queued: u32 = 0
+        let mut encoders: u32 = 0
+        let mut est_readback: u64 = 0
+        let mut pi: i64 = 0
+        while pi < self.permits.len() {
+            let pm = self.permits.index_get(pi)
+            if pm.queued { queued = queued + 1 } else { in_flight = in_flight + 1 }
+            if pm.holds_encoder && !pm.queued { encoders = encoders + 1 }
+            est_readback = est_readback + pm.readback_bytes
+            pi = pi + 1
+        }
+
+        let total_cached_frames = builtin.lossy_to[u32](self.cached_frames.len())
+        let mut total_cached_bytes: u64 = 0
+        let mut est_texture_bytes: u64 = 0
+        let mut fi: i64 = 0
+        while fi < self.cached_frames.len() {
+            let cf = self.cached_frames.index_get(fi)
+            total_cached_bytes = total_cached_bytes + cf.frame_bytes
+            est_texture_bytes = est_texture_bytes + cf.texture_bytes
+            fi = fi + 1
+        }
+
+        let b = sb_new()
+        sb_str(b, "{\"schema\":\"kova.ui.resource_ledger.v1\",\"worktreeId\":")
+        append_json_escaped(b, self.session.worktree_id())
+        sb_str(b, ",\"applicationRunId\":")
+        append_json_escaped(b, app_run_id)
+        sb_str(b, ",\"budgetTicketId\":")
+        append_json_escaped(b, self.budget_ticket_id)
+        sb_str(b, ",\"leaseActive\":")
+        sb_str(b, if self.lease_active { "true" } else { "false" })
+        sb_str(b, ",\"leaseConverged\":")
+        sb_str(b, if self.lease_converged { "true" } else { "false" })
+        sb_str(b, ",\"businessClockPaused\":false,\"hardArbitraryAppHeapLimitClaimed\":false,\"businessClockTicks\":")
+        sb_str(b, u64_to_str(self.business_clock_ticks))
+        sb_str(b, ",\"hardCaps\":{\"maxWindows\":")
+        sb_str(b, u32_to_str(self.hard_caps.max_windows))
+        sb_str(b, ",\"maxInFlightRequests\":")
+        sb_str(b, u32_to_str(self.hard_caps.max_in_flight_requests))
+        sb_str(b, ",\"maxQueueDepth\":")
+        sb_str(b, u32_to_str(self.hard_caps.max_queue_depth))
+        sb_str(b, ",\"maxCachedFramesPerClient\":")
+        sb_str(b, u32_to_str(self.hard_caps.max_cached_frames_per_client))
+        sb_str(b, ",\"maxTotalCachedFrameBytes\":")
+        sb_str(b, u64_to_str(self.hard_caps.max_total_cached_frame_bytes))
+        sb_str(b, ",\"maxEncodeConcurrency\":")
+        sb_str(b, u32_to_str(self.hard_caps.max_encode_concurrency))
+        sb_str(b, ",\"maxEvidenceBytes\":")
+        sb_str(b, u64_to_str(self.hard_caps.max_evidence_bytes))
+        sb_str(b, "},\"softTelemetry\":{\"softReadbackBudgetBytes\":")
+        sb_str(b, u64_to_str(self.soft_budgets.soft_readback_budget_bytes))
+        sb_str(b, ",\"softTextureBudgetBytes\":")
+        sb_str(b, u64_to_str(self.soft_budgets.soft_texture_budget_bytes))
+        sb_str(b, ",\"estimatedReadbackBytes\":")
+        sb_str(b, u64_to_str(est_readback))
+        sb_str(b, ",\"estimatedTextureBytes\":")
+        sb_str(b, u64_to_str(est_texture_bytes))
+        sb_str(b, ",\"estimatedSnapshotBytes\":")
+        sb_str(b, u64_to_str(self.estimated_snapshot_bytes))
+        sb_str(b, "},\"usage\":{\"liveWindows\":")
+        sb_str(b, u32_to_str(live_wins))
+        sb_str(b, ",\"inFlightRequests\":")
+        sb_str(b, u32_to_str(in_flight))
+        sb_str(b, ",\"queuedRequests\":")
+        sb_str(b, u32_to_str(queued))
+        sb_str(b, ",\"activeEncoders\":")
+        sb_str(b, u32_to_str(encoders))
+        sb_str(b, ",\"totalCachedFrames\":")
+        sb_str(b, u32_to_str(total_cached_frames))
+        sb_str(b, ",\"totalCachedFrameBytes\":")
+        sb_str(b, u64_to_str(total_cached_bytes))
+        sb_str(b, ",\"reservedEvidenceBytes\":")
+        sb_str(b, u64_to_str(self.reserved_evidence_bytes))
+        sb_str(b, ",\"evictedSlowClientFrames\":")
+        sb_str(b, u64_to_str(self.evicted_slow_client_frames))
+        sb_str(b, ",\"degradedAdmissions\":")
+        sb_str(b, u64_to_str(self.degraded_admissions))
+        sb_str(b, ",\"queuedAdmissions\":")
+        sb_str(b, u64_to_str(self.queued_admissions))
+        sb_str(b, ",\"rejectedAdmissions\":")
+        sb_str(b, u64_to_str(self.rejected_admissions))
+        sb_str(b, "}}")
+        return sb_finish(b)
+    }
+
+    fn evict_over_budget_frames(mut self, target_sid: String) -> void {
+        if byte_len(target_sid) > 0 {
+            while true {
+                let mut count_for_sid: u32 = 0
+                let mut first_idx: i64 = -1
+                let mut i: i64 = 0
+                while i < self.cached_frames.len() {
+                    if self.cached_frames.index_get(i).cdp_session_id == target_sid {
+                        count_for_sid = count_for_sid + 1
+                        if first_idx < 0 { first_idx = i }
+                    }
+                    i = i + 1
+                }
+                if count_for_sid > self.hard_caps.max_cached_frames_per_client && first_idx >= 0 {
+                    let _ = self.cached_frames.remove(first_idx)
+                    self.evicted_slow_client_frames = self.evicted_slow_client_frames + 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        while true {
+            let mut total_bytes: u64 = 0
+            let mut counts = HashMap[String, i64].new()
+            let mut sids = Vec[String].new()
+            let cfs = self.cached_frames.as_slice()
+            let mut i: i64 = 0
+            while i < cfs.len() {
+                total_bytes = total_bytes + cfs[i].frame_bytes
+                let csid = cfs[i].cdp_session_id
+                if !counts.contains(csid) {
+                    sids.push({ let s = csid; s })
+                }
+                let prev_c = (if let Some(__g) = counts.get(csid) { __g[0] } else { 0 })
+                let _ = counts.insert({ let s = csid; s }, prev_c + 1)
+                i = i + 1
+            }
+            if total_bytes <= self.hard_caps.max_total_cached_frame_bytes || self.cached_frames.len() == 0 {
+                break
+            }
+            let mut victim_sid = ""
+            let mut max_len: i64 = 0
+            let mut k: i64 = 0
+            while k < sids.len() {
+                let sid = sids.index_get(k)
+                let c = (if let Some(__g) = counts.get(sid) { __g[0] } else { 0 })
+                if c > max_len {
+                    max_len = c
+                    victim_sid = sid
+                }
+                k = k + 1
+            }
+            if max_len == 0 { break }
+            let mut fi: i64 = 0
+            while fi < self.cached_frames.len() {
+                if self.cached_frames.index_get(fi).cdp_session_id == victim_sid {
+                    let _ = self.cached_frames.remove(fi)
+                    self.evicted_slow_client_frames = self.evicted_slow_client_frames + 1
+                    break
+                }
+                fi = fi + 1
+            }
+        }
+            }
+
+    fn verify_process_ownership(
+        mut self,
+        cand: ProcessOwnershipCandidate,
+        tolerance_ns: i64,
+    ) -> String {
+        if !self.session.has_active_process() {
+            return "rejected_invalid_pid"
+        }
+        let cfg = self.session.active_config()
+        if cfg.pid <= 0 || cand.pid <= 0 || cfg.pid != cand.pid {
+            return "rejected_invalid_pid"
+        }
+        if cfg.worktree_id != cand.worktree_id || cfg.application_run_id != cand.application_run_id {
+            return "rejected_cross_worktree_or_run"
+        }
+        if byte_len(cfg.run_token) == 0 || cfg.run_token != cand.run_token {
+            return "rejected_token_mismatch"
+        }
+        let diff = abs_i64(cand.start_time_ns - cfg.start_time_ns)
+        if diff > max_i64(0, tolerance_ns) {
+            return "rejected_pid_reused"
+        }
+        return "owned_and_verified"
+    }
+
+    fn reserve_evidence_bytes(mut self, bytes: u64) -> bool {
+        if !self.lease_active || self.reserved_evidence_bytes + bytes > self.hard_caps.max_evidence_bytes {
+            return false
+        }
+        self.reserved_evidence_bytes = self.reserved_evidence_bytes + bytes
+        self.estimated_snapshot_bytes = self.reserved_evidence_bytes / 2
+        return true
+    }
+
+    @io
+    fn dispatch_kovadev_barrier(mut self, mut ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 7. Observation Barrier ---
+        if ctx.method == "KovaDev.publishBuildBatch" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required to publish build")
+            }
+            let mut burst = Vec[PendingBuildBatch].new()
+            let b_arr = ctx.doc.at(p, "batches")
+            if ctx.doc.is_arr(b_arr) {
+                let items = ctx.doc.items(b_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let it = items.index_get(i)
+                    burst.push(PendingBuildBatch {
+                        source_revision: ctx.doc.str_val(ctx.doc.at(it, "sourceRevision")),
+                        build_identity: ctx.doc.str_val(ctx.doc.at(it, "buildIdentity")),
+                        resource_path: ctx.doc.str_val(ctx.doc.at(it, "resourcePath")),
+                        is_checkpoint: ctx.doc.flag(ctx.doc.at(it, "isCheckpoint")),
+                        continuous_animation: ctx.doc.flag(ctx.doc.at(it, "continuousAnimation")),
+                    })
+                    i = i + 1
+                }
+            } else {
+                burst.push(PendingBuildBatch {
+                    source_revision: ctx.doc.str_val(ctx.doc.at(p, "sourceRevision")),
+                    build_identity: ctx.doc.str_val(ctx.doc.at(p, "buildIdentity")),
+                    resource_path: ctx.doc.str_val(ctx.doc.at(p, "resourcePath")),
+                    is_checkpoint: ctx.doc.flag(ctx.doc.at(p, "isCheckpoint")),
+                    continuous_animation: ctx.doc.flag(ctx.doc.at(p, "continuousAnimation")),
+                })
+            }
+            if burst.len() == 0 || byte_len(burst.index_get(0).build_identity) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: buildIdentity required")
+            }
+            let max_ret_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "maxCoherenceRetries"), 3))
+            let sim_des_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "simulateDesyncAttempts"), 0))
+            let records = self.publish_build_burst(
+                mut burst, ctx.target_id, ctx.cdp_session_id, builtin.lossy_to[u32](max_ret_i), builtin.lossy_to[u32](sim_des_i),
+            )
+            if records.len() == 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+            }
+            let b = sb_new()
+            sb_str(b, "{\"published\":[")
+            let mut i: i64 = 0
+            while i < records.len() {
+                if i > 0 { sb_byte(b, 44) }
+                sb_str(b, format_barrier_record_json(records.index_get(i)))
+                i = i + 1
+            }
+            sb_str(b, "]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+        if ctx.method == "KovaDev.waitForFrameBarrier" {
+            if ctx.doc.flag(ctx.doc.at(p, "cancelRequested")) {
+                return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: cancelled by caller")
+            }
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+            }
+            let mode = ctx.doc.str_or(ctx.doc.at(p, "mode"), "latest")
+            let req_build = ctx.doc.str_val(ctx.doc.at(p, "buildIdentity"))
+            let cfg = self.session.active_config()
+
+            // A single serialized request owns the capture and the DOM walk.
+            // Historical barriers cannot furnish pixels for a retired build.
+            if ctx.doc.flag(ctx.doc.at(p, "snapshot")) {
+                if (mode != "latest" && mode != "exact_build") ||
+                   (mode == "exact_build" && (req_build == "" || req_build != cfg.build_identity)) {
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: requested build is not live")
+                }
+                let before = self.session.frame_id()
+                let cap = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, default_capture_clip())
+                if !cap.ok { return cdp_err(cap.cdp_error_code, cap.error_code + ": " + cap.diagnostic) }
+                let mut rec = empty_barrier_record()
+                rec.worktree_id = cfg.worktree_id
+                rec.application_run_id = cfg.application_run_id
+                rec.source_revision = cfg.source_revision
+                rec.build_identity = cfg.build_identity
+                rec.target_id = ctx.target_id
+                rec.cdp_session_id = ctx.cdp_session_id
+                rec.code_epoch = cap.code_epoch
+                rec.state_revision = cap.state_revision
+                rec.frame_id = cap.frame_id
+                rec.content_sha256 = cap.png_sha256
+                rec.observation_envelope_json = build_observation_envelope_json(self.session, rec, "applied", "ready")
+                let cap_b64 = cap.base64_png
+                let cap_run = cap.application_run_id
+                let cap_bid = cap.build_identity
+                let cap_ce = cap.code_epoch
+                let cap_sr = cap.state_revision
+                let cap_fid = cap.frame_id
+                let b = sb_new()
+                sb_str(b, "{\"barrier\":")
+                sb_str(b, format_barrier_record_json(rec))
+                sb_str(b, ",\"frame\":")
+                let mut cap_mut = move cap
+                sb_str(b, format_capture_receipt_json(mut cap_mut))
+                if ctx.doc.flag(ctx.doc.at(p, "includeImage")) {
+                    sb_str(b, ",\"image\":")
+                    append_json_escaped(b, cap_b64)
+                }
+                if ctx.doc.flag(ctx.doc.at(p, "includeTree")) {
+                    let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+                    let ns_tr = nodes.as_slice()
+                    sb_str(b, ",\"root\":{\"nodeId\":1,\"backendNodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"children\":[")
+                    let mut i: i64 = 0
+                    let mut first = true
+                    while i < ns_tr.len() {
+                        if ns_tr[i].parent_backend_node_id == 0 {
+                            if !first { sb_byte(b, 44) }
+                            write_dom_node_json(b, ns_tr, i, -1, mut self.protected_instance_ids, mut self.protected_backend_node_ids)
+                            first = false
+                        }
+                        i += 1
+                    }
+                    sb_str(b, "]}")
+                }
+                sb_byte(b, 125)
+                let live = self.session.active_config()
+                if before != self.session.frame_id() || live.application_run_id != cap_run ||
+                   live.build_identity != cap_bid || self.session.code_epoch() != cap_ce ||
+                   self.session.state_revision() != cap_sr ||
+                   self.last_capture_receipt.application_run_id != cap_run ||
+                   self.last_capture_receipt.build_identity != cap_bid ||
+                   self.last_capture_receipt.code_epoch != cap_ce ||
+                   self.last_capture_receipt.state_revision != cap_sr ||
+                   self.last_capture_receipt.frame_id != cap_fid {
+                    let _ = sb_finish(b)
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: torn observation")
+                }
+                return cdp_ok(sb_finish(b))
+            }
+
+            if self.barrier_ring.len() == 0 &&
+               (mode == "latest" || req_build == cfg.build_identity) {
+                let cap = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, default_capture_clip())
+                let mut base = empty_barrier_record()
+                base.stage = if cap.ok { "capture_ready" } else { "frame_ready" }
+                base.status = if cap.ok { "ready" } else { "coherence_failed" }
+                base.worktree_id = cfg.worktree_id
+                base.application_run_id = cfg.application_run_id
+                base.source_revision = cfg.source_revision
+                base.build_identity = cfg.build_identity
+                base.target_id = ctx.target_id
+                base.cdp_session_id = ctx.cdp_session_id
+                base.code_epoch = self.session.code_epoch()
+                base.state_revision = self.session.state_revision()
+                base.frame_id = if cap.ok { cap.frame_id } else { self.session.frame_id() }
+                base.content_sha256 = cap.png_sha256
+                base.observation_envelope_json = build_observation_envelope_json(
+                    self.session, base, "applied", if cap.ok { "ready" } else { "failed" },
+                )
+                self.push_barrier_ring(base)
+            }
+
+            let ring = self.barrier_ring.as_slice()
+            if mode == "exact_build" {
+                if byte_len(req_build) == 0 {
+                    return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: buildIdentity required for mode=exact_build")
+                }
+                let mut r = ring.len() - 1
+                while r >= 0 {
+                    let item = ring[r]
+                    if item.build_identity == req_build {
+                        if item.status == "coherence_failed" {
+                            return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: coherence verification exhausted")
+                        }
+                        return cdp_ok(format_barrier_record_json(item))
+                    }
+                    r = r - 1
+                }
+                return cdp_err(
+                    CDP_ERR_FRAME_BARRIER_TIMEOUT,
+                    "FRAME_BARRIER_TIMEOUT: exact_build " + req_build + " not observed before deadline",
+                )
+            }
+
+            let mut r = ring.len() - 1
+            while r >= 0 {
+                let item = ring[r]
+                if item.status == "ready" {
+                    return cdp_ok(format_barrier_record_json(item))
+                }
+                r = r - 1
+            }
+            return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: no ready frame milestone available")
+        }
+
+        if ctx.method == "KovaDev.getBarrierHistory" {
+            let b = sb_new()
+            sb_str(b, "{\"maxRingSize\":")
+            sb_i64(b, self.max_barrier_ring_size)
+            sb_str(b, ",\"history\":[")
+            let mut i: i64 = 0
+            while i < self.barrier_ring.len() {
+                if i > 0 { sb_byte(b, 44) }
+                sb_str(b, format_barrier_record_json(self.barrier_ring.index_get(i)))
+                i = i + 1
+            }
+            sb_str(b, "]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+
+        return cdp_unhandled()
+    }
+
+    @io
+    fn dispatch_kovadev_budget(mut self, mut ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 9. Resource Budget & Ownership-Verified Reaper ---
+        if ctx.method == "KovaDev.getResourceLedger" {
+            let ljson = self.format_resource_ledger_json()
+            let flush_path = ctx.doc.str_val(ctx.doc.at(p, "appendJsonlPath"))
+            if byte_len(flush_path) > 0 {
+                let pdir = parent_dir_of(flush_path)
+                if byte_len(pdir) > 0 {
+                    let _ = fs_mkdir_p(pdir)
+                }
+                let prev = fs_read_text(flush_path) ?? ""
+                let _ = fs_write_text(flush_path, prev + ljson + "\n", false)
+            }
+            return cdp_ok(ljson)
+        }
+
+        if ctx.method == "KovaDev.configureResourceBudget" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxWindows")) {
+                Some(n) => {
+                    let c = max_i64(1, n)
+                    self.hard_caps.max_windows = builtin.lossy_to[u32](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxInFlightRequests")) {
+                Some(n) => {
+                    let c = max_i64(1, n)
+                    self.hard_caps.max_in_flight_requests = builtin.lossy_to[u32](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxQueueDepth")) {
+                Some(n) => {
+                    let c = max_i64(0, n)
+                    self.hard_caps.max_queue_depth = builtin.lossy_to[u32](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxCachedFramesPerClient")) {
+                Some(n) => {
+                    let c = max_i64(1, n)
+                    self.hard_caps.max_cached_frames_per_client = builtin.lossy_to[u32](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxTotalCachedFrameBytes")) {
+                Some(n) => {
+                    let c = max_i64(1024, n)
+                    self.hard_caps.max_total_cached_frame_bytes = builtin.lossy_to[u64](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxEncodeConcurrency")) {
+                Some(n) => {
+                    let c = max_i64(1, n)
+                    self.hard_caps.max_encode_concurrency = builtin.lossy_to[u32](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "maxEvidenceBytes")) {
+                Some(n) => {
+                    let c = max_i64(1024, n)
+                    self.hard_caps.max_evidence_bytes = builtin.lossy_to[u64](c)
+                },
+                None => {},
+            }
+            match ctx.doc.i64_opt(ctx.doc.at(p, "softReadbackBudgetBytes")) {
+                Some(n) => {
+                    let c = max_i64(1024, n)
+                    self.soft_budgets.soft_readback_budget_bytes = builtin.lossy_to[u64](c)
+                },
+                None => {},
+            }
+
+            let mut seen_sids = HashMap[String, bool].new()
+            let mut sids = Vec[String].new()
+            let mut fi: i64 = 0
+            while fi < self.cached_frames.len() {
+                let sid = self.cached_frames.index_get(fi).cdp_session_id
+                if !seen_sids.contains(sid) {
+                    let _ = seen_sids.insert({ let s = sid; s }, true)
+                    sids.push(sid)
+                }
+                fi = fi + 1
+            }
+            let mut si: i64 = 0
+            while si < sids.len() {
+                self.evict_over_budget_frames(sids.index_get(si))
+                si = si + 1
+            }
+            self.evict_over_budget_frames("")
+            return cdp_ok(self.format_resource_ledger_json())
+        }
+
+        if ctx.method == "KovaDev.admitBudgetWork" {
+            let req_enc = ctx.doc.flag(ctx.doc.at(p, "requiresEncoder"))
+            let rb_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "estimatedReadbackBytes"), 0))
+            let rb = builtin.lossy_to[u64](rb_i)
+            let allow_q = ctx.doc.flag(ctx.doc.at(p, "allowQueue"))
+            let idle = ctx.doc.flag(ctx.doc.at(p, "clientIdle"))
+
+            self.business_clock_ticks = self.business_clock_ticks + 1
+            let ticks = self.business_clock_ticks
+
+            if !self.lease_active {
+                self.rejected_admissions = self.rejected_admissions + 1
+                return cdp_err(CDP_ERR_RESOURCE_OVER_BUDGET, "RESOURCE_OVER_HARD_CAP: lease_inactive_or_expired")
+            }
+
+            let mut in_flight: u32 = 0
+            let mut queued: u32 = 0
+            let mut encoders: u32 = 0
+            let mut cur_readback: u64 = 0
+            let mut i: i64 = 0
+            while i < self.permits.len() {
+                let pm = self.permits.index_get(i)
+                if pm.queued { queued = queued + 1 } else { in_flight = in_flight + 1 }
+                if pm.holds_encoder && !pm.queued { encoders = encoders + 1 }
+                cur_readback = cur_readback + pm.readback_bytes
+                i = i + 1
+            }
+
+            let over_inflight = in_flight >= self.hard_caps.max_in_flight_requests
+            let over_encoder = req_enc && encoders >= self.hard_caps.max_encode_concurrency
+
+            if over_inflight || over_encoder {
+                if allow_q && queued < self.hard_caps.max_queue_depth {
+                    let pid = self.next_permit_id
+                    self.next_permit_id = self.next_permit_id + 1
+                    self.permits.push(ActivePermit {
+                        permit_id: pid,
+                        cdp_session_id: ctx.cdp_session_id,
+                        queued: true,
+                        holds_encoder: req_enc,
+                        readback_bytes: rb / 2,
+                    })
+                    self.queued_admissions = self.queued_admissions + 1
+                    let reason = if over_encoder { "encode_concurrency_saturated_queued" } else { "in_flight_cap_saturated_queued" }
+                    let out = "{\"permitId\":" + u64_to_str(pid) +
+                              ",\"status\":\"queued_with_backpressure\",\"downsampleScalePct\":50,\"businessClockPaused\":false,\"businessClockTicks\":" +
+                              u64_to_str(ticks) + ",\"reason\":" + json_quote(reason) + "}"
+                    return cdp_ok(out)
+                }
+                self.rejected_admissions = self.rejected_admissions + 1
+                let reason = if over_encoder { "encode_concurrency_hard_cap_exceeded" } else { "in_flight_hard_cap_exceeded" }
+                return cdp_err(CDP_ERR_RESOURCE_OVER_BUDGET, "RESOURCE_OVER_HARD_CAP: " + reason)
+            }
+
+            let soft_degrade = idle || (cur_readback + rb > self.soft_budgets.soft_readback_budget_bytes)
+            let eff_rb = if soft_degrade { rb / 2 } else { rb }
+            let pid = self.next_permit_id
+            self.next_permit_id = self.next_permit_id + 1
+            self.permits.push(ActivePermit {
+                permit_id: pid,
+                cdp_session_id: ctx.cdp_session_id,
+                queued: false,
+                holds_encoder: req_enc,
+                readback_bytes: eff_rb,
+            })
+            if soft_degrade {
+                self.degraded_admissions = self.degraded_admissions + 1
+                let reason = if idle {
+                    "idle_client_capture_downsampled_clock_running"
+                } else {
+                    "soft_readback_budget_downsampled_clock_running"
+                }
+                let out = "{\"permitId\":" + u64_to_str(pid) +
+                          ",\"status\":\"degraded_downsampled\",\"downsampleScalePct\":50,\"businessClockPaused\":false,\"businessClockTicks\":" +
+                          u64_to_str(ticks) + ",\"reason\":" + json_quote(reason) + "}"
+                return cdp_ok(out)
+            }
+            let out = "{\"permitId\":" + u64_to_str(pid) +
+                      ",\"status\":\"admitted_full_rate\",\"downsampleScalePct\":100,\"businessClockPaused\":false,\"businessClockTicks\":" +
+                      u64_to_str(ticks) + ",\"reason\":\"within_budget\"}"
+            return cdp_ok(out)
+        }
+
+        if ctx.method == "KovaDev.releaseBudgetWork" {
+            let pid_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "permitId"), 0))
+            let pid = builtin.lossy_to[u64](pid_i)
+            if pid == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_PERMIT_ID")
+            }
+            let mut ridx: i64 = -1
+            let mut i: i64 = 0
+            while i < self.permits.len() {
+                if self.permits.index_get(i).permit_id == pid {
+                    ridx = i
+                    break
+                }
+                i = i + 1
+            }
+            if ridx < 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_PERMIT_ID")
+            }
+            let _ = self.permits.remove(ridx)
+
+            let mut in_flight: u32 = 0
+            let mut encoders: u32 = 0
+            let mut j: i64 = 0
+            while j < self.permits.len() {
+                let pm = self.permits.index_get(j)
+                if !pm.queued {
+                    in_flight = in_flight + 1
+                    if pm.holds_encoder { encoders = encoders + 1 }
+                }
+                j = j + 1
+            }
+            let mut promote_idx: i64 = -1
+            let mut promote_pid: u64 = 0
+            let mut k: i64 = 0
+            while k < self.permits.len() {
+                let pm = self.permits.index_get(k)
+                if pm.queued && in_flight < self.hard_caps.max_in_flight_requests &&
+                   (!pm.holds_encoder || encoders < self.hard_caps.max_encode_concurrency) {
+                    if promote_idx < 0 || pm.permit_id < promote_pid {
+                        promote_idx = k
+                        promote_pid = pm.permit_id
+                    }
+                }
+                k = k + 1
+            }
+            if promote_idx >= 0 {
+                let mut pm = self.permits.index_get(promote_idx)
+                pm.queued = false
+                let _ = self.permits.set(promote_idx, pm)
+            }
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.cacheClientFrame" {
+            let fid_i = max_i64(1, ctx.doc.i64_or(ctx.doc.at(p, "frameId"), 1))
+            let fbytes_i = max_i64(1, ctx.doc.i64_or(ctx.doc.at(p, "frameBytes"), 4096))
+            let tbytes_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "textureEstimateBytes"), 8192))
+            if !self.lease_active || self.hard_caps.max_cached_frames_per_client == 0 {
+                return cdp_ok("{\"retainedFrames\":0}")
+            }
+            self.cached_frames.push(CachedFrameSlot {
+                cdp_session_id: ctx.cdp_session_id,
+                frame_id: builtin.lossy_to[u64](fid_i),
+                frame_bytes: builtin.lossy_to[u64](fbytes_i),
+                texture_bytes: builtin.lossy_to[u64](tbytes_i),
+            })
+            self.evict_over_budget_frames(ctx.cdp_session_id)
+            let mut retained: i64 = 0
+            let mut i: i64 = 0
+            while i < self.cached_frames.len() {
+                if self.cached_frames.index_get(i).cdp_session_id == ctx.cdp_session_id {
+                    retained = retained + 1
+                }
+                i = i + 1
+            }
+            return cdp_ok("{\"retainedFrames\":" + i64_to_str(retained) + "}")
+        }
+
+        if ctx.method == "KovaDev.reapResources" {
+            let raw_trig = ctx.doc.str_or(ctx.doc.at(p, "trigger"), "client_disconnect")
+            let trig = if raw_trig == "parent_exit" || raw_trig == "app_crash" || raw_trig == "lease_expired" {
+                raw_trig
+            } else {
+                "client_disconnect"
+            }
+
+            if trig == "client_disconnect" {
+                let mut rec_frames: i64 = 0
+                let mut rec_bytes: u64 = 0
+                let mut kept_f = Vec[CachedFrameSlot].new()
+                let mut fi: i64 = 0
+                while fi < self.cached_frames.len() {
+                    let cf = self.cached_frames.index_get(fi)
+                    if cf.cdp_session_id == ctx.cdp_session_id {
+                        rec_frames = rec_frames + 1
+                        rec_bytes = rec_bytes + cf.frame_bytes
+                    } else {
+                        kept_f.push(cf)
+                    }
+                    fi = fi + 1
+                }
+                self.cached_frames = move kept_f
+
+                let mut rec_permits: i64 = 0
+                let mut kept_p = Vec[ActivePermit].new()
+                let mut pi: i64 = 0
+                while pi < self.permits.len() {
+                    let pm = self.permits.index_get(pi)
+                    if pm.cdp_session_id == ctx.cdp_session_id {
+                        rec_permits = rec_permits + 1
+                    } else {
+                        kept_p.push(pm)
+                    }
+                    pi = pi + 1
+                }
+                self.permits = move kept_p
+
+                let out = "{\"trigger\":\"client_disconnect\",\"ownershipVerdict\":\"owned_and_verified\",\"processSignalAllowed\":false,\"killedByProcessName\":false,\"leaseConverged\":false,\"reclaimedCachedFrames\":" +
+                          i64_to_str(rec_frames) +
+                          ",\"reclaimedCachedBytes\":" + u64_to_str(rec_bytes) +
+                          ",\"reclaimedPermits\":" + i64_to_str(rec_permits) +
+                          ",\"closedWindows\":0,\"detail\":\"client_session_buffers_and_permits_reclaimed\"}"
+                return cdp_ok(out)
+            }
+
+            let c_obj = ctx.doc.at(p, "candidate")
+            let mut verdict = "owned_and_verified"
+            let mut sig_allowed = true
+            if ctx.doc.is_obj(c_obj) {
+                let cand = ProcessOwnershipCandidate {
+                    worktree_id: ctx.doc.str_val(ctx.doc.at(c_obj, "worktreeId")),
+                    application_run_id: ctx.doc.str_val(ctx.doc.at(c_obj, "applicationRunId")),
+                    pid: ctx.doc.i64_or(ctx.doc.at(c_obj, "pid"), 0),
+                    start_time_ns: ctx.doc.i64_or(ctx.doc.at(c_obj, "startTimeNs"), 0),
+                    run_token: ctx.doc.str_val(ctx.doc.at(c_obj, "runToken")),
+                }
+                verdict = self.verify_process_ownership(cand, 1000000000)
+                sig_allowed = verdict == "owned_and_verified"
+                if verdict == "rejected_cross_worktree_or_run" || verdict == "rejected_token_mismatch" {
+                    let out = "{\"trigger\":" + json_quote(trig) +
+                              ",\"ownershipVerdict\":" + json_quote(verdict) +
+                              ",\"processSignalAllowed\":false,\"killedByProcessName\":false,\"leaseConverged\":false,\"reclaimedCachedFrames\":0,\"reclaimedCachedBytes\":0,\"reclaimedPermits\":0,\"closedWindows\":0,\"detail\":\"refused_cross_instance_or_token_mismatch_reap\"}"
+                    return cdp_ok(out)
+                }
+            }
+
+            let rec_frames = self.cached_frames.len()
+            let mut rec_bytes: u64 = 0
+            let mut fi: i64 = 0
+            while fi < self.cached_frames.len() {
+                rec_bytes = rec_bytes + self.cached_frames.index_get(fi).frame_bytes
+                fi = fi + 1
+            }
+            self.cached_frames = Vec[CachedFrameSlot].new()
+            let rec_permits = self.permits.len()
+            self.permits = Vec[ActivePermit].new()
+            self.lease_active = false
+            self.lease_converged = true
+
+            let mut closed_wins: i64 = 0
+            if self.session.has_active_process() {
+                let wins = self.session.live_windows()
+                closed_wins = wins.len()
+                let mut wi: i64 = 0
+                while wi < wins.len() {
+                    let _ = self.session.close_window(wins.index_get(wi).target_id)
+                    wi = wi + 1
+                }
+            }
+            let detail = if sig_allowed {
+                "run_resources_and_lease_converged_verified_pid"
+            } else {
+                "lease_converged_without_signaling_reused_pid"
+            }
+            let out = "{\"trigger\":" + json_quote(trig) +
+                      ",\"ownershipVerdict\":" + json_quote(verdict) +
+                      ",\"processSignalAllowed\":" + (if sig_allowed { "true" } else { "false" }) +
+                      ",\"killedByProcessName\":false,\"leaseConverged\":true,\"reclaimedCachedFrames\":" +
+                      i64_to_str(rec_frames) +
+                      ",\"reclaimedCachedBytes\":" + u64_to_str(rec_bytes) +
+                      ",\"reclaimedPermits\":" + i64_to_str(rec_permits) +
+                      ",\"closedWindows\":" + i64_to_str(closed_wins) +
+                      ",\"detail\":" + json_quote(detail) + "}"
+            return cdp_ok(out)
+        }
+
+
+        return cdp_unhandled()
+    }
+}

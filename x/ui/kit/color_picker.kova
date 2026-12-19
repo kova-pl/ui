@@ -1,0 +1,1708 @@
+//! KitColorPicker: HSV/HSL/RGB/Hex/Alpha color-space engine, WCAG 2.1 contrast
+//! preview, and M0 new-kernel interactive picker (EventRouter pointer capture,
+//! OverlayPortalStack mounting, StateRuntime batched bidirectional sync, and
+//! retained SceneGraph styling).
+package x.ui.kit.color_picker
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len}
+
+import x.ui.kit.v2_components.{
+    KitMount,
+    KitThemeTokens,
+    column_style,
+    fixed_box_style,
+}
+import x.ui.layout.layout_contract.{LayoutSnapshot, LayoutStyleC}
+import x.ui.runtime.event_router.{EventRouter, UiEventKind}
+import x.ui.runtime.overlay_portal.{
+    DismissedOverlay,
+    OverlayLayer,
+    OverlayPortalStack,
+    OverlayRect,
+    OverlaySpec,
+}
+import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode}
+import x.ui.state.signal.{SignalId, StateError, StateRuntime}
+
+pub const DEFAULT_RECENT_CAPACITY: i64 = 8
+pub const WCAG_AA_LARGE_RATIO: f64 = 3.0
+pub const WCAG_AA_NORMAL_RATIO: f64 = 4.5
+pub const WCAG_AAA_LARGE_RATIO: f64 = 4.5
+pub const WCAG_AAA_NORMAL_RATIO: f64 = 7.0
+
+// =============================================================================
+// 1. Pure Numeric & Formatting Helpers
+// =============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_is_nan(v: f64) -> bool {
+    return v != v
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_is_inf(v: f64) -> bool {
+    return !cp_is_nan(v) && cp_is_nan(v - v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_is_finite(v: f64) -> bool {
+    return !cp_is_nan(v) && !cp_is_inf(v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_abs(v: f64) -> f64 {
+    return if v < 0.0 { -v } else { v }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_min(a: f64, b: f64) -> f64 {
+    return if a < b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_max(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_clamp01(v: f64) -> f64 {
+    if !cp_is_finite(v) { return 0.0 }
+    if v <= 0.0 { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    return v
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_floor(v: f64) -> f64 {
+    if !cp_is_finite(v) { return 0.0 }
+    if cp_abs(v) >= 4503599627370496.0 { return v }
+    let t = builtin.lossy_to[f64](builtin.lossy_to[i64](v))
+    return if t > v { t - 1.0 } else { t }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_wrap_hue(h: f64) -> f64 {
+    if !cp_is_finite(h) { return 0.0 }
+    let wrapped = h - cp_floor(h / 360.0) * 360.0
+    if wrapped < 0.0 || wrapped >= 360.0 {
+        return 0.0
+    }
+    return wrapped
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cp_round_u8_unit(v: f64) -> u8 {
+    let clamped = cp_clamp01(v)
+    let scaled = clamped * 255.0 + 0.5
+    let n = builtin.lossy_to[i64](scaled)
+    if n <= 0 { return 0 }
+    if n >= 255 { return 255 }
+    return builtin.lossy_to[u8](n)
+}
+
+/// Computes `x^2.4` for `x in [0.0, 1.0]` to IEEE-754 f64 precision (~1 ULP)
+/// via `x^2.4 = x^2 * (x^2)^(1/5)` with Newton-Raphson 5th-root iteration.
+@pure
+@no_alloc
+@no_suspend
+fn cp_pow_2_4(x: f64) -> f64 {
+    if !cp_is_finite(x) || x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let t = x * x
+    let mut y = 0.5 + 0.5 * t
+    let mut i: i64 = 0
+    while i < 14 {
+        let y2 = y * y
+        let y4 = y2 * y2
+        y = (4.0 * y + t / y4) * 0.2
+        i += 1
+    }
+    return t * y
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_nibble_byte(n: u8) -> u8 {
+    let v = n & 15
+    if v < 10 {
+        return 48 + v
+    }
+    return 55 + v
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn parse_hex_nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ascii_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn push_ascii_str(mut buf: Bytes, s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        buf.push_byte(builtin.lossy_to[u8](byte_at(s, i))) catch { return }
+        i += 1
+    }
+}
+
+fn push_hex_u8(mut buf: Bytes, v: u8) -> void {
+    buf.push_byte(hex_nibble_byte((v >> 4) & 15)) catch { return }
+    buf.push_byte(hex_nibble_byte(v & 15)) catch { return }
+}
+
+// =============================================================================
+// 2. Color Space Engine: Rgba8 <-> Hsva <-> Hsla <-> Hex / RGB
+// =============================================================================
+
+@repr(.c)
+pub struct Rgba8 {
+    pub r: u8 = 0,
+    pub g: u8 = 0,
+    pub b: u8 = 0,
+    pub a: u8 = 255,
+}
+
+pub struct Hsva {
+    pub h: f64 = 0.0,
+    pub s: f64 = 0.0,
+    pub v: f64 = 0.0,
+    pub a: f64 = 1.0,
+}
+
+pub struct Hsla {
+    pub h: f64 = 0.0,
+    pub s: f64 = 0.0,
+    pub l: f64 = 0.0,
+    pub a: f64 = 1.0,
+}
+
+impl Rgba8 {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+        return Rgba8 { r: r, g: g, b: b, a: a }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn rgb(r: u8, g: u8, b: u8) -> Rgba8 {
+        return Rgba8 { r: r, g: g, b: b, a: 255 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_u32(packed: u32) -> Rgba8 {
+        let r = builtin.lossy_to[u8]((packed >> 24) & 255)
+        let g = builtin.lossy_to[u8]((packed >> 16) & 255)
+        let b = builtin.lossy_to[u8]((packed >> 8) & 255)
+        let a = builtin.lossy_to[u8](packed & 255)
+        return Rgba8 { r: r, g: g, b: b, a: a }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_u32(self) -> u32 {
+        let r = builtin.to[u32](self.r)
+        let g = builtin.to[u32](self.g)
+        let b = builtin.to[u32](self.b)
+        let a = builtin.to[u32](self.a)
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: Rgba8) -> bool {
+        return self.r == other.r && self.g == other.g && self.b == other.b && self.a == other.a
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_hsva(self) -> Hsva {
+        let rf = builtin.lossy_to[f64](self.r) / 255.0
+        let gf = builtin.lossy_to[f64](self.g) / 255.0
+        let bf = builtin.lossy_to[f64](self.b) / 255.0
+        let af = builtin.lossy_to[f64](self.a) / 255.0
+
+        let cmax = cp_max(rf, cp_max(gf, bf))
+        let cmin = cp_min(rf, cp_min(gf, bf))
+        let delta = cmax - cmin
+
+        let mut h: f64 = 0.0
+        if delta > 0.0 {
+            if cmax == rf {
+                h = 60.0 * ((gf - bf) / delta)
+            } else if cmax == gf {
+                h = 60.0 * ((bf - rf) / delta + 2.0)
+            } else {
+                h = 60.0 * ((rf - gf) / delta + 4.0)
+            }
+            h = cp_wrap_hue(h)
+        }
+        let s = if cmax > 0.0 { delta / cmax } else { 0.0 }
+        return Hsva { h: h, s: s, v: cmax, a: af }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_hsla(self) -> Hsla {
+        let rf = builtin.lossy_to[f64](self.r) / 255.0
+        let gf = builtin.lossy_to[f64](self.g) / 255.0
+        let bf = builtin.lossy_to[f64](self.b) / 255.0
+        let af = builtin.lossy_to[f64](self.a) / 255.0
+
+        let cmax = cp_max(rf, cp_max(gf, bf))
+        let cmin = cp_min(rf, cp_min(gf, bf))
+        let delta = cmax - cmin
+        let l = (cmax + cmin) * 0.5
+
+        let mut h: f64 = 0.0
+        let mut s: f64 = 0.0
+        if delta > 0.0 {
+            let denom = 1.0 - cp_abs(2.0 * l - 1.0)
+            if denom > 0.0 {
+                s = cp_clamp01(delta / denom)
+            }
+            if cmax == rf {
+                h = 60.0 * ((gf - bf) / delta)
+            } else if cmax == gf {
+                h = 60.0 * ((bf - rf) / delta + 2.0)
+            } else {
+                h = 60.0 * ((rf - gf) / delta + 4.0)
+            }
+            h = cp_wrap_hue(h)
+        }
+        return Hsla { h: h, s: s, l: l, a: af }
+    }
+
+    pub fn to_hex_rgb(self) -> String {
+        return format_hex_rgb(self)
+    }
+
+    pub fn to_hex_rgba(self) -> String {
+        return format_hex_rgba(self)
+    }
+
+    pub fn to_hex(self) -> String {
+        if self.a == 255 {
+            return format_hex_rgb(self)
+        }
+        return format_hex_rgba(self)
+    }
+
+    pub fn to_rgb_string(self) -> String {
+        return format_rgb_color(self)
+    }
+
+    /// Porter-Duff source-over compositing of `self` over an opaque or
+    /// translucent `backdrop` for accurate WCAG contrast preview on alpha colors.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn composite_over(self, backdrop: Rgba8) -> Rgba8 {
+        if self.a == 255 { return self }
+        if self.a == 0 { return backdrop }
+        let sa = builtin.lossy_to[f64](self.a) / 255.0
+        let da = builtin.lossy_to[f64](backdrop.a) / 255.0
+        let out_a = sa + da * (1.0 - sa)
+        if out_a <= 0.0 {
+            return Rgba8.new(0, 0, 0, 0)
+        }
+        let sr = builtin.lossy_to[f64](self.r) / 255.0
+        let sg = builtin.lossy_to[f64](self.g) / 255.0
+        let sb = builtin.lossy_to[f64](self.b) / 255.0
+        let dr = builtin.lossy_to[f64](backdrop.r) / 255.0
+        let dg = builtin.lossy_to[f64](backdrop.g) / 255.0
+        let db = builtin.lossy_to[f64](backdrop.b) / 255.0
+
+        let out_r = (sr * sa + dr * da * (1.0 - sa)) / out_a
+        let out_g = (sg * sa + dg * da * (1.0 - sa)) / out_a
+        let out_b = (sb * sa + db * da * (1.0 - sa)) / out_a
+        return Rgba8 {
+            r: cp_round_u8_unit(out_r),
+            g: cp_round_u8_unit(out_g),
+            b: cp_round_u8_unit(out_b),
+            a: cp_round_u8_unit(out_a),
+        }
+    }
+}
+
+impl Hsva {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(h: f64, s: f64, v: f64, a: f64) -> Hsva {
+        return Hsva {
+            h: cp_wrap_hue(h),
+            s: cp_clamp01(s),
+            v: cp_clamp01(v),
+            a: cp_clamp01(a),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_rgba8(self) -> Rgba8 {
+        let h = cp_wrap_hue(self.h)
+        let s = cp_clamp01(self.s)
+        let v = cp_clamp01(self.v)
+        let a = cp_clamp01(self.a)
+
+        let c = v * s
+        let hp = h / 60.0
+        let sector = builtin.lossy_to[i64](cp_floor(hp))
+        let f = hp - cp_floor(hp)
+        let p = v - c
+        let q = v - c * f
+        let t = v - c * (1.0 - f)
+
+        let mut rf: f64 = v
+        let mut gf: f64 = t
+        let mut bf: f64 = p
+        if sector == 1 {
+            rf = q
+            gf = v
+            bf = p
+        } else if sector == 2 {
+            rf = p
+            gf = v
+            bf = t
+        } else if sector == 3 {
+            rf = p
+            gf = q
+            bf = v
+        } else if sector == 4 {
+            rf = t
+            gf = p
+            bf = v
+        } else if sector >= 5 {
+            rf = v
+            gf = p
+            bf = q
+        }
+        return Rgba8 {
+            r: cp_round_u8_unit(rf),
+            g: cp_round_u8_unit(gf),
+            b: cp_round_u8_unit(bf),
+            a: cp_round_u8_unit(a),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_hsla(self) -> Hsla {
+        let h = cp_wrap_hue(self.h)
+        let s = cp_clamp01(self.s)
+        let v = cp_clamp01(self.v)
+        let a = cp_clamp01(self.a)
+
+        let l = v * (1.0 - s * 0.5)
+        let mut sl: f64 = 0.0
+        if l > 0.0 && l < 1.0 {
+            let denom = cp_min(l, 1.0 - l)
+            if denom > 0.0 {
+                sl = cp_clamp01((v - l) / denom)
+            }
+        }
+        return Hsla { h: h, s: sl, l: l, a: a }
+    }
+}
+
+impl Hsla {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(h: f64, s: f64, l: f64, a: f64) -> Hsla {
+        return Hsla {
+            h: cp_wrap_hue(h),
+            s: cp_clamp01(s),
+            l: cp_clamp01(l),
+            a: cp_clamp01(a),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_hsva(self) -> Hsva {
+        let h = cp_wrap_hue(self.h)
+        let sl = cp_clamp01(self.s)
+        let l = cp_clamp01(self.l)
+        let a = cp_clamp01(self.a)
+
+        let v = l + sl * cp_min(l, 1.0 - l)
+        let sv = if v > 0.0 { cp_clamp01(2.0 * (1.0 - l / v)) } else { 0.0 }
+        return Hsva { h: h, s: sv, v: v, a: a }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_rgba8(self) -> Rgba8 {
+        let h = cp_wrap_hue(self.h)
+        let s = cp_clamp01(self.s)
+        let l = cp_clamp01(self.l)
+        let a = cp_clamp01(self.a)
+
+        let c = (1.0 - cp_abs(2.0 * l - 1.0)) * s
+        let hp = h / 60.0
+        let sector = builtin.lossy_to[i64](cp_floor(hp))
+        let rem2 = hp - cp_floor(hp * 0.5) * 2.0
+        let x = c * (1.0 - cp_abs(rem2 - 1.0))
+        let m = l - c * 0.5
+
+        let mut rf: f64 = 0.0
+        let mut gf: f64 = 0.0
+        let mut bf: f64 = 0.0
+        if sector == 0 {
+            rf = c
+            gf = x
+            bf = 0.0
+        } else if sector == 1 {
+            rf = x
+            gf = c
+            bf = 0.0
+        } else if sector == 2 {
+            rf = 0.0
+            gf = c
+            bf = x
+        } else if sector == 3 {
+            rf = 0.0
+            gf = x
+            bf = c
+        } else if sector == 4 {
+            rf = x
+            gf = 0.0
+            bf = c
+        } else {
+            rf = c
+            gf = 0.0
+            bf = x
+        }
+        return Rgba8 {
+            r: cp_round_u8_unit(rf + m),
+            g: cp_round_u8_unit(gf + m),
+            b: cp_round_u8_unit(bf + m),
+            a: cp_round_u8_unit(a),
+        }
+    }
+}
+
+pub fn format_hex_rgb(c: Rgba8) -> String {
+    let mut buf = Bytes.new()
+    buf.push_byte(35) catch { return "" } // '#'
+    push_hex_u8(mut buf, c.r)
+    push_hex_u8(mut buf, c.g)
+    push_hex_u8(mut buf, c.b)
+    return buf.to_str() catch { return "" }
+}
+
+pub fn format_hex_rgba(c: Rgba8) -> String {
+    let mut buf = Bytes.new()
+    buf.push_byte(35) catch { return "" } // '#'
+    push_hex_u8(mut buf, c.r)
+    push_hex_u8(mut buf, c.g)
+    push_hex_u8(mut buf, c.b)
+    push_hex_u8(mut buf, c.a)
+    return buf.to_str() catch { return "" }
+}
+
+pub fn format_rgb_color(c: Rgba8) -> String {
+    let mut buf = Bytes.new()
+    if c.a == 255 {
+        push_ascii_str(mut buf, "rgb(")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.r)))
+        push_ascii_str(mut buf, ", ")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.g)))
+        push_ascii_str(mut buf, ", ")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.b)))
+        push_ascii_str(mut buf, ")")
+    } else {
+        push_ascii_str(mut buf, "rgba(")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.r)))
+        push_ascii_str(mut buf, ", ")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.g)))
+        push_ascii_str(mut buf, ", ")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.b)))
+        push_ascii_str(mut buf, ", ")
+        push_ascii_str(mut buf, fmt_u64(builtin.to[u64](c.a)))
+        push_ascii_str(mut buf, ")")
+    }
+    return buf.to_str() catch { return "" }
+}
+
+/// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (with optional leading `#`
+/// and surrounding ASCII whitespace).
+pub fn parse_hex_color(raw: String) -> Option[Rgba8] {
+    let n = byte_len(raw)
+    let mut start: i64 = 0
+    while start < n && is_ascii_ws(byte_at(raw, start)) {
+        start += 1
+    }
+    let mut end: i64 = n
+    while end > start && is_ascii_ws(byte_at(raw, end - 1)) {
+        end -= 1
+    }
+    if start < end && byte_at(raw, start) == 35 {
+        start += 1
+    }
+    let len = end - start
+    if len == 3 || len == 4 {
+        let nr = parse_hex_nibble(byte_at(raw, start))
+        let ng = parse_hex_nibble(byte_at(raw, start + 1))
+        let nb = parse_hex_nibble(byte_at(raw, start + 2))
+        if nr < 0 || ng < 0 || nb < 0 { return None }
+        let mut na: i64 = 15
+        if len == 4 {
+            na = parse_hex_nibble(byte_at(raw, start + 3))
+            if na < 0 { return None }
+        }
+        return Some(Rgba8 {
+            r: builtin.lossy_to[u8](nr * 17),
+            g: builtin.lossy_to[u8](ng * 17),
+            b: builtin.lossy_to[u8](nb * 17),
+            a: builtin.lossy_to[u8](na * 17),
+        })
+    }
+    if len == 6 || len == 8 {
+        let r_hi = parse_hex_nibble(byte_at(raw, start))
+        let r_lo = parse_hex_nibble(byte_at(raw, start + 1))
+        let g_hi = parse_hex_nibble(byte_at(raw, start + 2))
+        let g_lo = parse_hex_nibble(byte_at(raw, start + 3))
+        let b_hi = parse_hex_nibble(byte_at(raw, start + 4))
+        let b_lo = parse_hex_nibble(byte_at(raw, start + 5))
+        if r_hi < 0 || r_lo < 0 || g_hi < 0 || g_lo < 0 || b_hi < 0 || b_lo < 0 {
+            return None
+        }
+        let mut a_val: i64 = 255
+        if len == 8 {
+            let a_hi = parse_hex_nibble(byte_at(raw, start + 6))
+            let a_lo = parse_hex_nibble(byte_at(raw, start + 7))
+            if a_hi < 0 || a_lo < 0 { return None }
+            a_val = (a_hi << 4) | a_lo
+        }
+        return Some(Rgba8 {
+            r: builtin.lossy_to[u8]((r_hi << 4) | r_lo),
+            g: builtin.lossy_to[u8]((g_hi << 4) | g_lo),
+            b: builtin.lossy_to[u8]((b_hi << 4) | b_lo),
+            a: builtin.lossy_to[u8](a_val),
+        })
+    }
+    return None
+}
+
+struct ParsedU8Token {
+    ok: bool = false,
+    value: u8 = 0,
+    next: i64 = 0,
+}
+
+fn parse_u8_channel(raw: String, start: i64, end: i64) -> ParsedU8Token {
+    let mut i = start
+    while i < end && is_ascii_ws(byte_at(raw, i)) {
+        i += 1
+    }
+    if i >= end {
+        return ParsedU8Token {}
+    }
+    let mut acc: i64 = 0
+    let mut digits: i64 = 0
+    while i < end {
+        let ch = byte_at(raw, i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+            if acc > 255 {
+                return ParsedU8Token {}
+            }
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return ParsedU8Token {}
+    }
+    while i < end && is_ascii_ws(byte_at(raw, i)) {
+        i += 1
+    }
+    return ParsedU8Token {
+        ok: true,
+        value: builtin.lossy_to[u8](acc),
+        next: i,
+    }
+}
+
+/// Parses an alpha token as either integer `0..255` or fractional `0.0..1.0`.
+fn parse_alpha_channel(raw: String, start: i64, end: i64) -> ParsedU8Token {
+    let mut i = start
+    while i < end && is_ascii_ws(byte_at(raw, i)) {
+        i += 1
+    }
+    if i >= end {
+        return ParsedU8Token {}
+    }
+    let mut int_part: i64 = 0
+    let mut int_digits: i64 = 0
+    while i < end {
+        let ch = byte_at(raw, i)
+        if ch >= 48 && ch <= 57 {
+            int_part = int_part * 10 + (ch - 48)
+            if int_part > 255 {
+                return ParsedU8Token {}
+            }
+            int_digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i < end && byte_at(raw, i) == 46 {
+        // Fractional float form: 0.0 .. 1.0
+        i += 1
+        let mut frac: f64 = 0.0
+        let mut scale: f64 = 0.1
+        let mut frac_digits: i64 = 0
+        while i < end {
+            let ch = byte_at(raw, i)
+            if ch >= 48 && ch <= 57 {
+                frac = frac + builtin.lossy_to[f64](ch - 48) * scale
+                scale = scale * 0.1
+                frac_digits += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        if int_digits == 0 && frac_digits == 0 {
+            return ParsedU8Token {}
+        }
+        let fval = builtin.lossy_to[f64](int_part) + frac
+        if fval < 0.0 || fval > 1.0 {
+            return ParsedU8Token {}
+        }
+        while i < end && is_ascii_ws(byte_at(raw, i)) {
+            i += 1
+        }
+        return ParsedU8Token {
+            ok: true,
+            value: cp_round_u8_unit(fval),
+            next: i,
+        }
+    }
+    if int_digits == 0 {
+        return ParsedU8Token {}
+    }
+    while i < end && is_ascii_ws(byte_at(raw, i)) {
+        i += 1
+    }
+    return ParsedU8Token {
+        ok: true,
+        value: builtin.lossy_to[u8](int_part),
+        next: i,
+    }
+}
+
+fn starts_with_ci_ascii(raw: String, start: i64, end: i64, lit: String) -> bool {
+    let m = byte_len(lit)
+    if end - start < m { return false }
+    let mut i: i64 = 0
+    while i < m {
+        let mut a = byte_at(raw, start + i)
+        let mut b = byte_at(lit, i)
+        if a >= 65 && a <= 90 { a += 32 }
+        if b >= 65 && b <= 90 { b += 32 }
+        if a != b { return false }
+        i += 1
+    }
+    return true
+}
+
+/// Parses `rgb(r, g, b)`, `rgba(r, g, b, a)` (where `a` is `0..255` or
+/// `0.0..1.0`), or bare `r, g, b` / `r, g, b, a`.
+pub fn parse_rgb_color(raw: String) -> Option[Rgba8] {
+    let n = byte_len(raw)
+    let mut start: i64 = 0
+    while start < n && is_ascii_ws(byte_at(raw, start)) {
+        start += 1
+    }
+    let mut end: i64 = n
+    while end > start && is_ascii_ws(byte_at(raw, end - 1)) {
+        end -= 1
+    }
+    if start >= end { return None }
+
+    let mut expect_rgba = false
+    let mut has_parens = false
+    if starts_with_ci_ascii(raw, start, end, "rgba(") {
+        start += 5
+        expect_rgba = true
+        has_parens = true
+    } else if starts_with_ci_ascii(raw, start, end, "rgb(") {
+        start += 4
+        has_parens = true
+    }
+    if has_parens {
+        if end <= start || byte_at(raw, end - 1) != 41 {
+            return None
+        }
+        end -= 1
+    }
+
+    let r_tok = parse_u8_channel(raw, start, end)
+    if !r_tok.ok || r_tok.next >= end || byte_at(raw, r_tok.next) != 44 {
+        return None
+    }
+    let g_tok = parse_u8_channel(raw, r_tok.next + 1, end)
+    if !g_tok.ok || g_tok.next >= end || byte_at(raw, g_tok.next) != 44 {
+        return None
+    }
+    let b_tok = parse_u8_channel(raw, g_tok.next + 1, end)
+    if !b_tok.ok {
+        return None
+    }
+    if b_tok.next == end {
+        if expect_rgba { return None }
+        return Some(Rgba8.rgb(r_tok.value, g_tok.value, b_tok.value))
+    }
+    if byte_at(raw, b_tok.next) != 44 {
+        return None
+    }
+    let a_tok = parse_alpha_channel(raw, b_tok.next + 1, end)
+    if !a_tok.ok || a_tok.next != end {
+        return None
+    }
+    return Some(Rgba8.new(r_tok.value, g_tok.value, b_tok.value, a_tok.value))
+}
+
+// =============================================================================
+// 3. WCAG 2.1 Relative Luminance & Contrast Preview
+// =============================================================================
+
+@repr(.c)
+pub enum WcagLevel {
+    Fail,
+    AaLarge,
+    Aa,
+    Aaa,
+}
+
+impl WcagLevel {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Fail => 0,
+            .AaLarge => 1,
+            .Aa => 2,
+            .Aaa => 3,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: WcagLevel) -> bool {
+        return self.code() == other.code()
+    }
+
+    @pure
+    @no_suspend
+    pub fn badge_label(self) -> String {
+        return match self {
+            .Fail => "FAIL",
+            .AaLarge => "AA Large",
+            .Aa => "AA",
+            .Aaa => "AAA",
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn passes_aa_large(self) -> bool {
+        return self.code() >= 1
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn passes_aa_normal(self) -> bool {
+        return self.code() >= 2
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn passes_aaa_normal(self) -> bool {
+        return self.code() >= 3
+    }
+}
+
+pub struct WcagContrastPreview {
+    pub effective_bg: Rgba8,
+    pub ratio_on_white: f64,
+    pub ratio_on_black: f64,
+    pub recommended_text: Rgba8,
+    pub recommended_is_white: bool,
+    pub best_ratio: f64,
+    pub level: WcagLevel,
+    pub level_on_white: WcagLevel,
+    pub level_on_black: WcagLevel,
+    pub passes_aa_normal: bool,
+    pub passes_aaa_normal: bool,
+    pub passes_aa_large: bool,
+    pub passes_aaa_large: bool,
+}
+
+/// Converts a single 8-bit sRGB channel to linear light per WCAG 2.1.
+@pure
+@no_alloc
+@no_suspend
+pub fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let c = builtin.lossy_to[f64](channel) / 255.0
+    if c <= 0.04045 {
+        return c / 12.92
+    }
+    return cp_pow_2_4((c + 0.055) / 1.055)
+}
+
+/// Computes WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+@pure
+@no_alloc
+@no_suspend
+pub fn relative_luminance(color: Rgba8) -> f64 {
+    let r = srgb_channel_to_linear(color.r)
+    let g = srgb_channel_to_linear(color.g)
+    let b = srgb_channel_to_linear(color.b)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Computes WCAG 2.1 contrast ratio in `[1.0, 21.0]`. If `fg` is translucent,
+/// it is source-over composited onto `bg` before computing luminance.
+@pure
+@no_alloc
+@no_suspend
+pub fn contrast_ratio(fg: Rgba8, bg: Rgba8) -> f64 {
+    let eff_fg = if fg.a < 255 { fg.composite_over(bg) } else { fg }
+    let l1 = relative_luminance(eff_fg)
+    let l2 = relative_luminance(bg)
+    let hi = cp_max(l1, l2)
+    let lo = cp_min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_wcag_level(ratio: f64) -> WcagLevel {
+    if ratio >= WCAG_AAA_NORMAL_RATIO { return WcagLevel.Aaa }
+    if ratio >= WCAG_AA_NORMAL_RATIO { return WcagLevel.Aa }
+    if ratio >= WCAG_AA_LARGE_RATIO { return WcagLevel.AaLarge }
+    return WcagLevel.Fail
+}
+
+/// Evaluates white-text vs black-text readability and AA/AAA badges for `color`
+/// composited over `surface_backdrop`.
+@pure
+@no_alloc
+@no_suspend
+pub fn wcag_contrast_preview(color: Rgba8, surface_backdrop: Rgba8) -> WcagContrastPreview {
+    let eff = color.composite_over(surface_backdrop)
+    let white = Rgba8.rgb(255, 255, 255)
+    let black = Rgba8.rgb(0, 0, 0)
+    let r_white = contrast_ratio(white, eff)
+    let r_black = contrast_ratio(black, eff)
+    let use_white = r_white >= r_black
+    let best = if use_white { r_white } else { r_black }
+    let level = classify_wcag_level(best)
+    return WcagContrastPreview {
+        effective_bg: eff,
+        ratio_on_white: r_white,
+        ratio_on_black: r_black,
+        recommended_text: if use_white { white } else { black },
+        recommended_is_white: use_white,
+        best_ratio: best,
+        level: level,
+        level_on_white: classify_wcag_level(r_white),
+        level_on_black: classify_wcag_level(r_black),
+        passes_aa_normal: best >= WCAG_AA_NORMAL_RATIO,
+        passes_aaa_normal: best >= WCAG_AAA_NORMAL_RATIO,
+        passes_aa_large: best >= WCAG_AA_LARGE_RATIO,
+        passes_aaa_large: best >= WCAG_AAA_LARGE_RATIO,
+    }
+}
+
+// =============================================================================
+// 4. KitColorPicker Layout, Controls & Presets
+// =============================================================================
+
+@repr(.c)
+pub enum ColorPickerControl {
+    None,
+    SvCanvas,
+    HueSlider,
+    AlphaSlider,
+}
+
+impl ColorPickerControl {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .None => 0,
+            .SvCanvas => 1,
+            .HueSlider => 2,
+            .AlphaSlider => 3,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: ColorPickerControl) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct ColorPickerLayout {
+    pub overlay_id: u64,
+    pub root_node_id: u64,
+    pub sv_node_id: u64,
+    pub hue_node_id: u64,
+    pub alpha_node_id: u64,
+    pub preview_node_id: u64,
+    pub hex_input_node_id: u64,
+    pub rgb_input_node_id: u64,
+    pub panel_bounds: OverlayRect,
+    pub sv_bounds: OverlayRect,
+    pub hue_bounds: OverlayRect,
+    pub alpha_bounds: OverlayRect,
+}
+
+impl ColorPickerLayout {
+    /// Builds a standard popover geometry anchored at `(origin_x, origin_y)`
+    /// using consecutive node IDs starting at `base_node_id`.
+    pub fn standard(overlay_id: u64, base_node_id: u64, origin_x: f32, origin_y: f32) -> ColorPickerLayout {
+        let panel_w: f32 = 264.0
+        let panel_h: f32 = 340.0
+        let pad: f32 = 12.0
+        let inner_w: f32 = panel_w - pad * 2.0
+        return ColorPickerLayout {
+            overlay_id: overlay_id,
+            root_node_id: base_node_id,
+            sv_node_id: base_node_id + 1,
+            hue_node_id: base_node_id + 2,
+            alpha_node_id: base_node_id + 3,
+            preview_node_id: base_node_id + 4,
+            hex_input_node_id: base_node_id + 5,
+            rgb_input_node_id: base_node_id + 6,
+            panel_bounds: OverlayRect { x: origin_x, y: origin_y, w: panel_w, h: panel_h },
+            sv_bounds: OverlayRect { x: origin_x + pad, y: origin_y + pad, w: inner_w, h: 160.0 },
+            hue_bounds: OverlayRect { x: origin_x + pad, y: origin_y + 184.0, w: inner_w, h: 16.0 },
+            alpha_bounds: OverlayRect { x: origin_x + pad, y: origin_y + 210.0, w: inner_w, h: 16.0 },
+        }
+    }
+}
+
+pub fn default_preset_swatches() -> Vec[Rgba8] {
+    let mut swatches = Vec[Rgba8].with_capacity(8)
+    swatches.push(Rgba8.from_u32(0xEF4444FF)) // Red 500
+    swatches.push(Rgba8.from_u32(0xF97316FF)) // Orange 500
+    swatches.push(Rgba8.from_u32(0xEAB308FF)) // Yellow 500
+    swatches.push(Rgba8.from_u32(0x22C55EFF)) // Green 500
+    swatches.push(Rgba8.from_u32(0x06B6D4FF)) // Cyan 500
+    swatches.push(Rgba8.from_u32(0x2563EBFF)) // Blue 600
+    swatches.push(Rgba8.from_u32(0x8B5CF6FF)) // Violet 500
+    swatches.push(Rgba8.from_u32(0x18181BFF)) // Zinc 900
+    return move swatches
+}
+
+// =============================================================================
+// 5. KitColorPicker Interactive Component (M0 New Kernel)
+// =============================================================================
+
+pub struct KitColorPicker {
+    pub layout: ColorPickerLayout,
+    pub rgba: Rgba8,
+    pub hsva: Hsva,
+    pub backdrop: Rgba8,
+    pub rgba_sig: SignalId,
+    pub hex_text_sig: SignalId,
+    pub rgb_text_sig: SignalId,
+    pub is_open_sig: SignalId,
+    pub sync_revision_sig: SignalId,
+    pub active_drag: ColorPickerControl,
+    pub active_pointer_id: u32,
+    pub presets: Vec[Rgba8],
+    pub recent: Vec[Rgba8],
+    pub recent_capacity: i64,
+    pub last_input_error: String,
+    syncing: bool,
+}
+
+fn normalized_axis(pos: f32, origin: f32, span: f32) -> f64 {
+    let span64 = builtin.lossy_to[f64](span)
+    if !cp_is_finite(span64) || span64 <= 0.0 {
+        return 0.0
+    }
+    let pos64 = builtin.lossy_to[f64](pos)
+    let org64 = builtin.lossy_to[f64](origin)
+    return cp_clamp01((pos64 - org64) / span64)
+}
+
+fn mount_scene_node(
+    mut scene: SceneGraph,
+    id: u64,
+    parent: u64,
+    style: LayoutStyleC,
+    paint: NodePaintStyle,
+) -> Result[KitMount, String] {
+    if id == 0 { return Err("color picker node id must be nonzero") }
+    if scene.contains(id) { return Err("color picker node id already mounted") }
+    if parent != 0 && !scene.contains(parent) {
+        return Err("color picker parent node is not mounted")
+    }
+    let mut node = SceneNode.new(id, parent)
+    node.style = paint
+    if !scene.insert_node(node) {
+        return Err("color picker scene rejected node")
+    }
+    return Ok(KitMount { node_id: id, style: style })
+}
+
+impl KitColorPicker {
+    pub fn new(
+        mut rt: StateRuntime,
+        layout: ColorPickerLayout,
+        initial: Rgba8,
+    ) -> KitColorPicker {
+        let hsva = initial.to_hsva()
+        let rgba_sig = rt.create_signal_u64(builtin.to[u64](initial.to_u32()))
+        let hex_text_sig = rt.create_signal_text(initial.to_hex())
+        let rgb_text_sig = rt.create_signal_text(initial.to_rgb_string())
+        let is_open_sig = rt.create_signal_bool(false)
+        let sync_revision_sig = rt.create_signal_u64(1)
+        return KitColorPicker {
+            layout: layout,
+            rgba: initial,
+            hsva: hsva,
+            backdrop: Rgba8.rgb(255, 255, 255),
+            rgba_sig: rgba_sig,
+            hex_text_sig: hex_text_sig,
+            rgb_text_sig: rgb_text_sig,
+            is_open_sig: is_open_sig,
+            sync_revision_sig: sync_revision_sig,
+            active_drag: ColorPickerControl.None,
+            active_pointer_id: 0,
+            presets: default_preset_swatches(),
+            recent: Vec[Rgba8].new(),
+            recent_capacity: DEFAULT_RECENT_CAPACITY,
+            last_input_error: "",
+            syncing: false,
+        }
+    }
+
+    pub fn color(self) -> Rgba8 {
+        return self.rgba
+    }
+
+    pub fn hsva_value(self) -> Hsva {
+        return self.hsva
+    }
+
+    pub fn hsla_value(self) -> Hsla {
+        return self.hsva.to_hsla()
+    }
+
+    pub fn set_backdrop(mut self, backdrop: Rgba8) -> void {
+        self.backdrop = backdrop
+    }
+
+    pub fn contrast_preview(self) -> WcagContrastPreview {
+        return wcag_contrast_preview(self.rgba, self.backdrop)
+    }
+
+    pub fn hex_text(self, rt: StateRuntime) -> Result[String, StateError] {
+        let v = rt.get_signal(self.hex_text_sig)?
+        return match v.as_text() {
+            Some(s) => Ok(s),
+            None => Err(StateError.InvalidArgument),
+        }
+    }
+
+    pub fn rgb_text(self, rt: StateRuntime) -> Result[String, StateError] {
+        let v = rt.get_signal(self.rgb_text_sig)?
+        return match v.as_text() {
+            Some(s) => Ok(s),
+            None => Err(StateError.InvalidArgument),
+        }
+    }
+
+    pub fn is_open(self, rt: StateRuntime) -> Result[bool, StateError] {
+        let v = rt.get_signal(self.is_open_sig)?
+        return match v.as_bool() {
+            Some(b) => Ok(b),
+            None => Err(StateError.InvalidArgument),
+        }
+    }
+
+    /// Atomically synchronizes `rgba_sig`, `hex_text_sig`, `rgb_text_sig`, and
+    /// `sync_revision_sig` inside a single `StateRuntime` batch while guarding
+    /// against re-entrant update cycles.
+    fn commit_synced_signals(
+        mut self,
+        mut rt: StateRuntime,
+        next_rgba: Rgba8,
+        next_hsva: Hsva,
+    ) -> Result[bool, StateError] {
+        if self.syncing {
+            return Ok(false)
+        }
+        self.syncing = true
+        let changed_rgba = !self.rgba.equals(next_rgba)
+        let changed_hsva = self.hsva.h != next_hsva.h ||
+            self.hsva.s != next_hsva.s ||
+            self.hsva.v != next_hsva.v ||
+            self.hsva.a != next_hsva.a
+        self.rgba = next_rgba
+        self.hsva = next_hsva
+        self.last_input_error = ""
+
+        let _ = rt.begin_batch()
+        let c1 = rt.set_signal_u64(self.rgba_sig, builtin.to[u64](next_rgba.to_u32()))?
+        let c2 = rt.set_signal_text(self.hex_text_sig, next_rgba.to_hex())?
+        let c3 = rt.set_signal_text(self.rgb_text_sig, next_rgba.to_rgb_string())?
+        let any_changed = changed_rgba || changed_hsva || c1 || c2 || c3
+        if any_changed {
+            let cur_rev = rt.get_signal_u64(self.sync_revision_sig)?
+            let _ = rt.set_signal_u64(self.sync_revision_sig, cur_rev + 1)?
+        }
+        let _ = rt.end_batch()?
+        self.syncing = false
+        return Ok(any_changed)
+    }
+
+    pub fn set_rgba(mut self, mut rt: StateRuntime, color: Rgba8) -> Result[bool, StateError] {
+        return self.commit_synced_signals(mut rt, color, color.to_hsva())
+    }
+
+    pub fn set_hsva(mut self, mut rt: StateRuntime, next: Hsva) -> Result[bool, StateError] {
+        let clean = Hsva.new(next.h, next.s, next.v, next.a)
+        return self.commit_synced_signals(mut rt, clean.to_rgba8(), clean)
+    }
+
+    pub fn set_hsla(mut self, mut rt: StateRuntime, next: Hsla) -> Result[bool, StateError] {
+        let clean = Hsla.new(next.h, next.s, next.l, next.a)
+        return self.commit_synced_signals(mut rt, clean.to_rgba8(), clean.to_hsva())
+    }
+
+    /// Parses a Hex input string (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) and
+    /// synchronizes all picker signals in one batched flush wave.
+    pub fn apply_hex_input(mut self, mut rt: StateRuntime, raw: String) -> Result[bool, StateError] {
+        let parsed = parse_hex_color(raw) ?? {
+            self.last_input_error = "invalid hex color"
+            return Ok(false)
+        }
+        return self.commit_synced_signals(mut rt, parsed, parsed.to_hsva())
+    }
+
+    /// Parses an RGB/RGBA input string (`rgb(r,g,b)`, `rgba(r,g,b,a)`, or
+    /// `r, g, b`) and synchronizes all picker signals in one batched flush wave.
+    pub fn apply_rgb_input(mut self, mut rt: StateRuntime, raw: String) -> Result[bool, StateError] {
+        let parsed = parse_rgb_color(raw) ?? {
+            self.last_input_error = "invalid rgb color"
+            return Ok(false)
+        }
+        return self.commit_synced_signals(mut rt, parsed, parsed.to_hsva())
+    }
+
+    // -------------------------------------------------------------------------
+    // Presets & Recent-Colors MRU Ring
+    // -------------------------------------------------------------------------
+
+    pub fn preset_count(self) -> i64 {
+        return self.presets.len()
+    }
+
+    pub fn preset_at(self, index: i64) -> Option[Rgba8] {
+        if index < 0 || index >= self.presets.len() { return None }
+        return Some(self.presets.index_get(index))
+    }
+
+    pub fn set_presets(mut self, move presets: Vec[Rgba8]) -> void {
+        self.presets = move presets
+    }
+
+    pub fn select_preset(mut self, mut rt: StateRuntime, index: i64) -> Result[bool, StateError] {
+        let color = self.preset_at(index) ?? { return Ok(false) }
+        self.push_recent_color(color)
+        return self.set_rgba(mut rt, color)
+    }
+
+    pub fn recent_count(self) -> i64 {
+        return self.recent.len()
+    }
+
+    pub fn recent_at(self, index: i64) -> Option[Rgba8] {
+        if index < 0 || index >= self.recent.len() { return None }
+        return Some(self.recent.index_get(index))
+    }
+
+    /// Inserts `color` at index 0 of the bounded recent-colors ring,
+    /// deduplicating existing entries and evicting the oldest entry past capacity.
+    pub fn push_recent_color(mut self, color: Rgba8) -> void {
+        let cap = if self.recent_capacity > 0 { self.recent_capacity } else { DEFAULT_RECENT_CAPACITY }
+        let mut next = Vec[Rgba8].with_capacity(cap)
+        next.push(color)
+        let mut i: i64 = 0
+        while i < self.recent.len() && next.len() < cap {
+            let existing = self.recent.index_get(i)
+            if !existing.equals(color) {
+                next.push(existing)
+            }
+            i += 1
+        }
+        self.recent = move next
+    }
+
+    pub fn select_recent(mut self, mut rt: StateRuntime, index: i64) -> Result[bool, StateError] {
+        let color = self.recent_at(index) ?? { return Ok(false) }
+        self.push_recent_color(color)
+        return self.set_rgba(mut rt, color)
+    }
+
+    // -------------------------------------------------------------------------
+    // M0 OverlayPortalStack Integration
+    // -------------------------------------------------------------------------
+
+    pub fn open_overlay(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        restore_focus_node_id: Option[u64],
+    ) -> Result[bool, StateError] {
+        let mut focusables = Vec[u64].with_capacity(5)
+        focusables.push(self.layout.sv_node_id)
+        focusables.push(self.layout.hue_node_id)
+        focusables.push(self.layout.alpha_node_id)
+        focusables.push(self.layout.hex_input_node_id)
+        focusables.push(self.layout.rgb_input_node_id)
+
+        let spec = OverlaySpec {
+            overlay_id: self.layout.overlay_id,
+            root_node_id: self.layout.root_node_id,
+            layer: OverlayLayer.Popover,
+            bounds: self.layout.panel_bounds,
+            modal_backdrop: false,
+            dismiss_on_outside_click: true,
+            dismiss_on_esc: true,
+            trap_focus: true,
+            restore_focus_node_id: restore_focus_node_id,
+            focusable_nodes: move focusables,
+        }
+        if !portal.push_overlay(move spec) {
+            return Ok(false)
+        }
+        let _ = rt.set_signal_bool(self.is_open_sig, true)?
+        return Ok(true)
+    }
+
+    pub fn close_overlay(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        mut router: EventRouter,
+    ) -> Result[Option[u64], StateError] {
+        if !self.active_drag.equals(ColorPickerControl.None) {
+            let _ = router.release_capture(self.active_pointer_id)
+            self.active_drag = ColorPickerControl.None
+            self.active_pointer_id = 0
+        }
+        let restored = portal.dismiss_overlay(self.layout.overlay_id)
+        let _ = rt.set_signal_bool(self.is_open_sig, false)?
+        return Ok(restored)
+    }
+
+    pub fn handle_escape(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        mut router: EventRouter,
+    ) -> Result[Option[DismissedOverlay], StateError] {
+        let dismissed = portal.dismiss_top_on_esc()
+        if let Some(info) = dismissed {
+            if info.overlay_id == self.layout.overlay_id {
+                if !self.active_drag.equals(ColorPickerControl.None) {
+                    let _ = router.release_capture(self.active_pointer_id)
+                    self.active_drag = ColorPickerControl.None
+                    self.active_pointer_id = 0
+                }
+                let _ = rt.set_signal_bool(self.is_open_sig, false)?
+            }
+            return Ok(Some(info))
+        }
+        return Ok(None)
+    }
+
+    // -------------------------------------------------------------------------
+    // M0 EventRouter Pointer Capture Drag Handling
+    // -------------------------------------------------------------------------
+
+    fn control_for_node(self, node_id: u64) -> ColorPickerControl {
+        if node_id == self.layout.sv_node_id { return ColorPickerControl.SvCanvas }
+        if node_id == self.layout.hue_node_id { return ColorPickerControl.HueSlider }
+        if node_id == self.layout.alpha_node_id { return ColorPickerControl.AlphaSlider }
+        return ColorPickerControl.None
+    }
+
+    fn apply_control_position(
+        mut self,
+        mut rt: StateRuntime,
+        control: ColorPickerControl,
+        x: f32,
+        y: f32,
+    ) -> Result[bool, StateError] {
+        return match control {
+            .SvCanvas => {
+                let s = normalized_axis(x, self.layout.sv_bounds.x, self.layout.sv_bounds.w)
+                let ny = normalized_axis(y, self.layout.sv_bounds.y, self.layout.sv_bounds.h)
+                let v = cp_clamp01(1.0 - ny)
+                let next = Hsva { h: self.hsva.h, s: s, v: v, a: self.hsva.a }
+                self.commit_synced_signals(mut rt, next.to_rgba8(), next)
+            },
+            .HueSlider => {
+                let t = normalized_axis(x, self.layout.hue_bounds.x, self.layout.hue_bounds.w)
+                let next_h = if t >= 1.0 { 359.999 } else { t * 360.0 }
+                let next = Hsva { h: cp_wrap_hue(next_h), s: self.hsva.s, v: self.hsva.v, a: self.hsva.a }
+                self.commit_synced_signals(mut rt, next.to_rgba8(), next)
+            },
+            .AlphaSlider => {
+                let a = normalized_axis(x, self.layout.alpha_bounds.x, self.layout.alpha_bounds.w)
+                let next = Hsva { h: self.hsva.h, s: self.hsva.s, v: self.hsva.v, a: a }
+                self.commit_synced_signals(mut rt, next.to_rgba8(), next)
+            },
+            .None => Ok(false),
+        }
+    }
+
+    /// Routes `PointerDown` through `EventRouter`, acquires pointer capture on
+    /// SV canvas / Hue slider / Alpha slider, and applies the initial clamped value.
+    pub fn on_pointer_down(
+        mut self,
+        mut rt: StateRuntime,
+        mut router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result[bool, StateError] {
+        let plan = router.dispatch_pointer(mut snapshot, pointer_id, x, y, UiEventKind.PointerDown)
+        let target_id = plan.target_id ?? { return Ok(false) }
+        let ctrl = self.control_for_node(target_id)
+        if ctrl.equals(ColorPickerControl.None) {
+            return Ok(false)
+        }
+        let _ = router.set_capture(pointer_id, target_id)
+        self.active_drag = ctrl
+        self.active_pointer_id = pointer_id
+        let _ = self.apply_control_position(mut rt, ctrl, x, y)?
+        return Ok(true)
+    }
+
+    /// Routes `PointerMove` through `EventRouter`. While captured, coordinates
+    /// outside the control bounds smoothly clamp to `[0.0, 1.0]`.
+    pub fn on_pointer_move(
+        mut self,
+        mut rt: StateRuntime,
+        mut router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result[bool, StateError] {
+        let plan = router.dispatch_pointer(mut snapshot, pointer_id, x, y, UiEventKind.PointerMove)
+        let captured_id = router.captured_node(pointer_id) ?? { return Ok(false) }
+        if !plan.captured {
+            return Ok(false)
+        }
+        let ctrl = self.control_for_node(captured_id)
+        if ctrl.equals(ColorPickerControl.None) {
+            return Ok(false)
+        }
+        self.active_drag = ctrl
+        self.active_pointer_id = pointer_id
+        let _ = self.apply_control_position(mut rt, ctrl, x, y)?
+        return Ok(true)
+    }
+
+    /// Routes `PointerUp` through `EventRouter`, applies the final clamped
+    /// coordinate, releases pointer capture, and records the color in the recent ring.
+    pub fn on_pointer_up(
+        mut self,
+        mut rt: StateRuntime,
+        mut router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result[bool, StateError] {
+        let _ = router.dispatch_pointer(mut snapshot, pointer_id, x, y, UiEventKind.PointerUp)
+        let captured_id = router.captured_node(pointer_id) ?? { return Ok(false) }
+        let ctrl = self.control_for_node(captured_id)
+        if ctrl.equals(ColorPickerControl.None) {
+            return Ok(false)
+        }
+        let _ = self.apply_control_position(mut rt, ctrl, x, y)?
+        let _ = router.release_capture(pointer_id)
+        self.active_drag = ColorPickerControl.None
+        self.active_pointer_id = 0
+        self.push_recent_color(self.rgba)
+        return Ok(true)
+    }
+
+    pub fn on_pointer_cancel(mut self, mut router: EventRouter, pointer_id: u32) -> bool {
+        let captured = router.captured_node(pointer_id) ?? { return false }
+        let ctrl = self.control_for_node(captured)
+        if ctrl.equals(ColorPickerControl.None) {
+            return false
+        }
+        let _ = router.release_capture(pointer_id)
+        self.active_drag = ColorPickerControl.None
+        self.active_pointer_id = 0
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // M0 Retained SceneGraph Mounting & Style Synchronization
+    // -------------------------------------------------------------------------
+
+    pub fn mount_to_scene(
+        self,
+        mut scene: SceneGraph,
+        parent_id: u64,
+        theme: KitThemeTokens,
+    ) -> Result[Vec[KitMount], String] {
+        let preview = self.contrast_preview()
+        let hue_pure = Hsva.new(self.hsva.h, 1.0, 1.0, 1.0).to_rgba8()
+        let mut mounts = Vec[KitMount].with_capacity(7)
+
+        let root_mount = mount_scene_node(
+            mut scene,
+            self.layout.root_node_id,
+            parent_id,
+            column_style(8.0, 12.0),
+            NodePaintStyle {
+                background_rgba: theme.surface_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 10.0,
+            },
+        )?
+        mounts.push(root_mount)
+
+        let sv_mount = mount_scene_node(
+            mut scene,
+            self.layout.sv_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.sv_bounds.w, self.layout.sv_bounds.h),
+            NodePaintStyle {
+                background_rgba: hue_pure.to_u32(),
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 6.0,
+            },
+        )?
+        mounts.push(sv_mount)
+
+        let hue_mount = mount_scene_node(
+            mut scene,
+            self.layout.hue_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.hue_bounds.w, self.layout.hue_bounds.h),
+            NodePaintStyle {
+                background_rgba: hue_pure.to_u32(),
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 8.0,
+            },
+        )?
+        mounts.push(hue_mount)
+
+        let alpha_mount = mount_scene_node(
+            mut scene,
+            self.layout.alpha_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.alpha_bounds.w, self.layout.alpha_bounds.h),
+            NodePaintStyle {
+                background_rgba: self.rgba.to_u32(),
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 8.0,
+            },
+        )?
+        mounts.push(alpha_mount)
+
+        let preview_mount = mount_scene_node(
+            mut scene,
+            self.layout.preview_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.sv_bounds.w, 32.0),
+            NodePaintStyle {
+                background_rgba: preview.effective_bg.to_u32(),
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 6.0,
+                text: preview.level.badge_label(),
+                text_color_rgba: preview.recommended_text.to_u32(),
+                font_size: 13.0,
+                text_offset_x: 10.0,
+                text_offset_y: 8.0,
+            },
+        )?
+        mounts.push(preview_mount)
+
+        let hex_mount = mount_scene_node(
+            mut scene,
+            self.layout.hex_input_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.sv_bounds.w, 32.0),
+            NodePaintStyle {
+                background_rgba: theme.raised_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 6.0,
+                text: self.rgba.to_hex(),
+                text_color_rgba: theme.text_rgba,
+                font_size: 13.0,
+                text_offset_x: 10.0,
+                text_offset_y: 8.0,
+            },
+        )?
+        mounts.push(hex_mount)
+
+        let rgb_mount = mount_scene_node(
+            mut scene,
+            self.layout.rgb_input_node_id,
+            self.layout.root_node_id,
+            fixed_box_style(self.layout.sv_bounds.w, 32.0),
+            NodePaintStyle {
+                background_rgba: theme.raised_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 6.0,
+                text: self.rgba.to_rgb_string(),
+                text_color_rgba: theme.text_rgba,
+                font_size: 13.0,
+                text_offset_x: 10.0,
+                text_offset_y: 8.0,
+            },
+        )?
+        mounts.push(rgb_mount)
+
+        return Ok(move mounts)
+    }
+
+    pub fn sync_scene_styles(self, mut scene: SceneGraph, theme: KitThemeTokens) -> bool {
+        let preview = self.contrast_preview()
+        let hue_pure = Hsva.new(self.hsva.h, 1.0, 1.0, 1.0).to_rgba8()
+
+        let ok1 = scene.set_style(self.layout.sv_node_id, NodePaintStyle {
+            background_rgba: hue_pure.to_u32(),
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 6.0,
+        })
+        let ok2 = scene.set_style(self.layout.hue_node_id, NodePaintStyle {
+            background_rgba: hue_pure.to_u32(),
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 8.0,
+        })
+        let ok3 = scene.set_style(self.layout.alpha_node_id, NodePaintStyle {
+            background_rgba: self.rgba.to_u32(),
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 8.0,
+        })
+        let ok4 = scene.set_style(self.layout.preview_node_id, NodePaintStyle {
+            background_rgba: preview.effective_bg.to_u32(),
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 6.0,
+            text: preview.level.badge_label(),
+            text_color_rgba: preview.recommended_text.to_u32(),
+            font_size: 13.0,
+            text_offset_x: 10.0,
+            text_offset_y: 8.0,
+        })
+        let ok5 = scene.set_style(self.layout.hex_input_node_id, NodePaintStyle {
+            background_rgba: theme.raised_rgba,
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 6.0,
+            text: self.rgba.to_hex(),
+            text_color_rgba: theme.text_rgba,
+            font_size: 13.0,
+            text_offset_x: 10.0,
+            text_offset_y: 8.0,
+        })
+        let ok6 = scene.set_style(self.layout.rgb_input_node_id, NodePaintStyle {
+            background_rgba: theme.raised_rgba,
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+            corner_radius: 6.0,
+            text: self.rgba.to_rgb_string(),
+            text_color_rgba: theme.text_rgba,
+            font_size: 13.0,
+            text_offset_x: 10.0,
+            text_offset_y: 8.0,
+        })
+        return ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+    }
+}

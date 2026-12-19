@@ -1,0 +1,1134 @@
+//! 5-host focus-restoration stack, tab/arrow navigation machine, and 4-layer
+//! component verification gates (geometry, interaction, assertions, budget) for `x.tooling.sim`.
+
+package x.tooling.sim
+
+import sim_hir_loader
+import sim_trace_workbench
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+import x.pal.sys.{kova_pal_monotonic_ns}
+import x.tooling.fmt.{tl_str_starts_with}
+import x.infra.render.tape.{OP_DRAW_TEXT, OP_RECT, encode_literal_word, tape_emit_op}
+
+
+// Pure-Kova 5-Host Focus-Restoration Stack, Tab Order & Arrow-Key Engine
+// (Ported from `contracts/host-semantics/verify.py:470-676`, KOV-1518)
+// ============================================================================
+
+pub struct SimFocusNode {
+    pub id: String,
+    pub role: String,
+    pub scope: String,
+    pub group: String,
+    pub focusable: bool,
+    pub disabled: bool,
+    pub hidden: bool,
+    pub selected: bool,
+}
+
+pub struct SimFocusGroup {
+    pub id: String,
+    pub orientation: String,
+    pub tab_stop: String,
+    pub active: String,
+    pub members: Vec[String],
+}
+
+pub struct SimFocusScope {
+    pub id: String,
+    pub parent: String,
+    pub modal: bool,
+    pub restore: String,
+}
+
+pub struct SimFocusKeyEvent {
+    pub kind: String,
+    pub key: String,
+    pub shift: bool,
+    pub scope: String,
+    pub target: String,
+}
+
+pub struct SimSavedFocus {
+    pub node: String,
+    pub scope: String,
+}
+
+pub struct FocusHostMachine {
+    pub nodes: Vec[SimFocusNode],
+    pub groups: Vec[SimFocusGroup],
+    pub scopes: Vec[SimFocusScope],
+    pub modal_stack: Vec[String],
+    pub focus_restore_stack: Vec[SimSavedFocus],
+    pub human_node: String,
+    pub human_scope: String,
+    pub active_dialog: String,
+    pub last_action: String,
+    pub last_error: String,
+}
+
+fn focus_str_in_vec(v: []String, needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v[i] == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn focus_index_of_str(v: []String, needle: String) -> i64 {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v[i] == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn focus_is_press_role(role: String) -> bool {
+    return role == "button" || role == "checkbox" || role == "switch" ||
+        role == "tab" || role == "menuitem" || role == "radio" || role == "link"
+}
+
+impl FocusHostMachine {
+    pub fn create(
+        move nodes: Vec[SimFocusNode],
+        move groups: Vec[SimFocusGroup],
+        move scopes: Vec[SimFocusScope],
+    ) -> FocusHostMachine {
+        return FocusHostMachine {
+            nodes: move nodes,
+            groups: move groups,
+            scopes: move scopes,
+            modal_stack: Vec[String].new(),
+            focus_restore_stack: Vec[SimSavedFocus].new(),
+            human_node: "",
+            human_scope: "",
+            active_dialog: "",
+            last_action: "",
+            last_error: "",
+        }
+    }
+
+    pub fn find_node_idx(self, id: String) -> i64 {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            if self.nodes.index_get(i).id == id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn find_group_idx(self, id: String) -> i64 {
+        let mut i: i64 = 0
+        while i < self.groups.len() {
+            if self.groups.as_slice()[i].id == id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn find_scope_idx(self, id: String) -> i64 {
+        let mut i: i64 = 0
+        while i < self.scopes.len() {
+            if self.scopes.index_get(i).id == id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn scope_chain(self, scope: String) -> Vec[String] {
+        let mut chain = Vec[String].new()
+        let mut cur = scope
+        let mut guard: i64 = 0
+        while cur != "" && guard < 32 {
+            let current = cur
+            chain.push(current)
+            let sidx = self.find_scope_idx(cur)
+            if sidx < 0 { break }
+            cur = self.scopes.index_get(sidx).parent
+            guard = guard + 1
+        }
+        return chain
+    }
+
+    pub fn is_scope_open(self, scope: String) -> bool {
+        let sidx = self.find_scope_idx(scope)
+        if sidx < 0 {
+            return self.modal_stack.is_empty()
+        }
+        let chain = self.scope_chain(scope)
+        if !self.modal_stack.is_empty() {
+            let active_modal = self.modal_stack.index_get(self.modal_stack.len() - 1)
+            if !focus_str_in_vec(chain.as_slice(), active_modal) {
+                return false
+            }
+        }
+        let mut ci: i64 = 0
+        while ci < chain.len() {
+            let anc = chain.index_get(ci)
+            let aidx = self.find_scope_idx(anc)
+            if aidx >= 0 && self.scopes.index_get(aidx).modal && !focus_str_in_vec(self.modal_stack.as_slice(), anc) {
+                return false
+            }
+            ci = ci + 1
+        }
+        return true
+    }
+
+    pub fn is_eligible(self, node: SimFocusNode) -> bool {
+        return node.focusable && !node.disabled && !node.hidden && self.is_scope_open(node.scope)
+    }
+
+    pub fn tab_order(self) -> Vec[String] {
+        let mut ordered = Vec[String].new()
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let nd = self.nodes.index_get(i)
+            if self.is_eligible(nd) {
+                let mut include = true
+                if nd.group != "" {
+                    let gidx = self.find_group_idx(nd.group)
+                    if gidx >= 0 {
+                        let groups = self.groups.as_slice()
+                        if groups[gidx].tab_stop == "active" && groups[gidx].active != nd.id {
+                            include = false
+                        }
+                    }
+                }
+                if include {
+                    ordered.push(nd.id)
+                }
+            }
+            i = i + 1
+        }
+        return ordered
+    }
+
+    pub fn apply_group(mut self, group_id: String, active_id: String) -> void {
+        let gidx = self.find_group_idx(group_id)
+        if gidx < 0 { return }
+        {
+            let mut entries = self.groups.as_mut_slice()
+            entries[gidx].active = active_id
+        }
+        let mut mi: i64 = 0
+        while true {
+            let mid = {
+                let groups = self.groups.as_slice()
+                if mi >= groups[gidx].members.len() { break }
+                groups[gidx].members.index_get(mi)
+            }
+            let nidx = self.find_node_idx(mid)
+            if nidx >= 0 {
+                let mut nd = self.nodes.index_get(nidx)
+                nd.selected = mid == active_id
+                let _ = self.nodes.set(nidx, nd)
+            }
+            mi = mi + 1
+        }
+    }
+
+    pub fn set_focus(mut self, target: String) -> bool {
+        let nidx = self.find_node_idx(target)
+        if nidx < 0 {
+            self.last_error = "not_in_tree"
+            return false
+        }
+        let nd = self.nodes.index_get(nidx)
+        if !self.is_eligible(nd) {
+            self.last_error = "not_focusable"
+            return false
+        }
+        self.human_node = target
+        self.human_scope = nd.scope
+        if nd.group != "" {
+            self.apply_group(nd.group, target)
+        }
+        self.last_error = ""
+        return true
+    }
+
+    pub fn nearest_focusable_ancestor(self, scope: String) -> String {
+        if self.find_scope_idx(scope) < 0 { return "" }
+        let chain = self.scope_chain(scope)
+        let mut ci: i64 = 0
+        while ci < chain.len() {
+            let anc = chain.index_get(ci)
+            let mut ni: i64 = 0
+            while ni < self.nodes.len() {
+                let nd = self.nodes.index_get(ni)
+                if nd.scope == anc && self.is_eligible(nd) {
+                    return nd.id
+                }
+                ni = ni + 1
+            }
+            ci = ci + 1
+        }
+        return ""
+    }
+
+    pub fn open_scope(mut self, scope: String, target: String) -> bool {
+        if self.find_scope_idx(scope) < 0 {
+            self.last_error = "unknown_scope"
+            return false
+        }
+        let prev = SimSavedFocus { node: self.human_node, scope: self.human_scope }
+        let opened = scope
+        self.modal_stack.push(opened)
+        self.focus_restore_stack.push(prev)
+        if !self.set_focus(target) {
+            let _ = self.modal_stack.pop()
+            let _ = self.focus_restore_stack.pop()
+            return false
+        }
+        self.active_dialog = scope
+        self.last_action = "open:" + scope
+        return true
+    }
+
+    pub fn close_scope(mut self, scope: String) -> bool {
+        if self.modal_stack.is_empty() || self.modal_stack.index_get(self.modal_stack.len() - 1) != scope {
+            self.last_error = "no_open_scope"
+            return false
+        }
+        let _ = self.modal_stack.pop()
+        let prev = self.focus_restore_stack.pop() ?? SimSavedFocus { node: "", scope: "" }
+        let sidx = self.find_scope_idx(scope)
+        let restore = if sidx >= 0 { self.scopes.index_get(sidx).restore } else { "" }
+        let parent_scope = if sidx >= 0 { self.scopes.index_get(sidx).parent } else { "" }
+        self.active_dialog = if self.modal_stack.is_empty() {
+            ""
+        } else {
+            self.modal_stack.index_get(self.modal_stack.len() - 1)
+        }
+        if restore != "" && self.set_focus(restore) {
+            self.last_error = ""
+            self.last_action = "dismiss:" + scope
+            return true
+        }
+        if prev.node != "" && self.set_focus(prev.node) {
+            self.last_error = ""
+            self.last_action = "dismiss:" + scope
+            return true
+        }
+        let fallback_scope = if prev.scope != "" { prev.scope } else { parent_scope }
+        let fallback = self.nearest_focusable_ancestor(fallback_scope)
+        if fallback != "" {
+            let _ = self.set_focus(fallback)
+        } else {
+            self.human_node = ""
+            self.human_scope = ""
+        }
+        self.last_error = ""
+        self.last_action = "dismiss:" + scope
+        return true
+    }
+
+    pub fn move_in_group(mut self, delta: i64) -> bool {
+        if self.human_node == "" {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let nidx = self.find_node_idx(self.human_node)
+        if nidx < 0 {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let nd = self.nodes.index_get(nidx)
+        if nd.group == "" {
+            self.last_error = "not_in_group"
+            return false
+        }
+        let gidx = self.find_group_idx(nd.group)
+        if gidx < 0 {
+            self.last_error = "not_in_group"
+            return false
+        }
+        let groups = self.groups.as_slice()
+        let mut eligible_members = Vec[String].new()
+        let mut mi: i64 = 0
+        while mi < groups[gidx].members.len() {
+            let mid = groups[gidx].members.index_get(mi)
+            let midx = self.find_node_idx(mid)
+            if midx >= 0 && self.is_eligible(self.nodes.index_get(midx)) {
+                eligible_members.push(mid)
+            }
+            mi = mi + 1
+        }
+        if eligible_members.is_empty() {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let cur_idx = focus_index_of_str(eligible_members.as_slice(), self.human_node)
+        let next_idx = if cur_idx >= 0 {
+            let m = eligible_members.len()
+            ((cur_idx + delta) % m + m) % m
+        } else {
+            0
+        }
+        return self.set_focus(eligible_members.index_get(next_idx))
+    }
+
+    pub fn move_group_edge(mut self, to_end: bool) -> bool {
+        if self.human_node == "" {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let nidx = self.find_node_idx(self.human_node)
+        if nidx < 0 {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let nd = self.nodes.index_get(nidx)
+        if nd.group == "" {
+            self.last_error = "not_in_group"
+            return false
+        }
+        let gidx = self.find_group_idx(nd.group)
+        if gidx < 0 {
+            self.last_error = "not_in_group"
+            return false
+        }
+        let groups = self.groups.as_slice()
+        let mut eligible_members = Vec[String].new()
+        let mut mi: i64 = 0
+        while mi < groups[gidx].members.len() {
+            let mid = groups[gidx].members.index_get(mi)
+            let midx = self.find_node_idx(mid)
+            if midx >= 0 && self.is_eligible(self.nodes.index_get(midx)) {
+                eligible_members.push(mid)
+            }
+            mi = mi + 1
+        }
+        if eligible_members.is_empty() {
+            self.last_error = "not_focusable"
+            return false
+        }
+        let target = if to_end {
+            eligible_members.index_get(eligible_members.len() - 1)
+        } else {
+            eligible_members.index_get(0)
+        }
+        return self.set_focus(target)
+    }
+
+    pub fn apply_key(mut self, key: String, shift: bool) -> bool {
+        self.last_action = ""
+        self.last_error = ""
+        if key == "Tab" {
+            let order = self.tab_order()
+            if order.is_empty() {
+                self.last_error = "not_focusable"
+                return false
+            }
+            let cur_idx = focus_index_of_str(order.as_slice(), self.human_node)
+            let target = if cur_idx < 0 {
+                if shift { order.index_get(order.len() - 1) } else { order.index_get(0) }
+            } else {
+                let delta: i64 = if shift { -1 } else { 1 }
+                let m = order.len()
+                order.index_get(((cur_idx + delta) % m + m) % m)
+            }
+            return self.set_focus(target)
+        }
+        if key == "ArrowLeft" || key == "ArrowRight" || key == "ArrowUp" || key == "ArrowDown" {
+            let nidx = self.find_node_idx(self.human_node)
+            if nidx < 0 {
+                self.last_error = "not_in_group"
+                return false
+            }
+            let nd = self.nodes.index_get(nidx)
+            if nd.group == "" {
+                self.last_error = "not_in_group"
+                return false
+            }
+            let gidx = self.find_group_idx(nd.group)
+            if gidx < 0 {
+                self.last_error = "not_in_group"
+                return false
+            }
+            let orient = { self.groups.as_slice()[gidx].orientation }
+            if orient == "horizontal" && key != "ArrowLeft" && key != "ArrowRight" {
+                self.last_error = "not_in_group"
+                return false
+            }
+            if orient == "vertical" && key != "ArrowUp" && key != "ArrowDown" {
+                self.last_error = "not_in_group"
+                return false
+            }
+            let delta: i64 = if key == "ArrowRight" || key == "ArrowDown" { 1 } else { -1 }
+            return self.move_in_group(delta)
+        }
+        if key == "Home" {
+            return self.move_group_edge(false)
+        }
+        if key == "End" {
+            return self.move_group_edge(true)
+        }
+        if key == "Enter" || key == "Space" {
+            let nidx = self.find_node_idx(self.human_node)
+            if nidx < 0 {
+                self.last_error = "not_focusable"
+                return false
+            }
+            let nd = self.nodes.index_get(nidx)
+            if !self.is_eligible(nd) {
+                self.last_error = "not_focusable"
+                return false
+            }
+            if !focus_is_press_role(nd.role) {
+                self.last_error = "action_not_supported"
+                return false
+            }
+            if nd.group != "" {
+                self.apply_group(nd.group, nd.id)
+            }
+            self.last_action = "press:" + nd.id
+            return true
+        }
+        if key == "Escape" {
+            if self.modal_stack.is_empty() {
+                self.last_error = "no_dismissible_scope"
+                return false
+            }
+            let top = self.modal_stack.index_get(self.modal_stack.len() - 1)
+            return self.close_scope(top)
+        }
+        self.last_error = "unsupported_key"
+        return false
+    }
+
+    pub fn apply_event(mut self, ev: SimFocusKeyEvent) -> bool {
+        if ev.kind == "open_scope" {
+            return self.open_scope(ev.scope, ev.target)
+        }
+        if ev.kind == "close_scope" {
+            return self.close_scope(ev.scope)
+        }
+        if ev.kind == "focus" {
+            return self.set_focus(ev.target)
+        }
+        if ev.kind == "disable" {
+            let nidx = self.find_node_idx(ev.target)
+            if nidx >= 0 {
+                let mut nd = self.nodes.index_get(nidx)
+                nd.disabled = true
+                let _ = self.nodes.set(nidx, nd)
+                return true
+            }
+            return false
+        }
+        if ev.kind == "hide" {
+            let nidx = self.find_node_idx(ev.target)
+            if nidx >= 0 {
+                let mut nd = self.nodes.index_get(nidx)
+                nd.hidden = true
+                let _ = self.nodes.set(nidx, nd)
+                return true
+            }
+            return false
+        }
+        return self.apply_key(ev.key, ev.shift)
+    }
+
+    pub fn keyboard_reachable_ids(self) -> Vec[String] {
+        let mut reachable = Vec[String].new()
+        let order = self.tab_order()
+        let mut i: i64 = 0
+        while i < order.len() {
+            let tid = order.index_get(i)
+            let seen = { focus_str_in_vec(reachable.as_slice(), tid) }
+            if !seen {
+                reachable.push(order.index_get(i))
+            }
+            let nidx = self.find_node_idx(tid)
+            if nidx >= 0 {
+                let nd = self.nodes.index_get(nidx)
+                if nd.group != "" {
+                    let gidx = self.find_group_idx(nd.group)
+                    if gidx >= 0 {
+                        let groups = self.groups.as_slice()
+                        let mut mi: i64 = 0
+                        while mi < groups[gidx].members.len() {
+                            let mid = groups[gidx].members.index_get(mi)
+                            let midx = self.find_node_idx(mid)
+                            let listed = { focus_str_in_vec(reachable.as_slice(), mid) }
+                            if midx >= 0 && self.is_eligible(self.nodes.index_get(midx)) && !listed {
+                                reachable.push(mid)
+                            }
+                            mi = mi + 1
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return reachable
+    }
+}
+
+// ============================================================================
+// Headless Single-Component Workbench, Real 2-Pass Settled Layout & 4-Layer Gate
+// ============================================================================
+
+pub struct ComponentViewport {
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct ComponentBox {
+    pub id: String,
+    pub parent_idx: i64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub is_scroll: bool,
+    pub is_interactive: bool,
+    pub is_primary: bool,
+    pub is_disabled: bool,
+    pub is_hidden: bool,
+    pub text: String,
+    pub font_size: f32,
+    pub single_line: bool,
+}
+
+pub struct ComponentBudgetLimits {
+    pub max_heap_allocs: i64,
+    pub max_relayout_nodes: i64,
+    pub max_mount_ops: i64,
+}
+
+pub fn default_component_budget_limits() -> ComponentBudgetLimits {
+    return ComponentBudgetLimits {
+        max_heap_allocs: 0,
+        max_relayout_nodes: 240,
+        max_mount_ops: 1200,
+    }
+}
+
+pub struct ComponentViolation {
+    pub layer: String,
+    pub code: String,
+    pub node_id: String,
+    pub detail: String,
+}
+
+pub struct Layer1GeometryResult {
+    pub pass: bool,
+    pub overflow_count: i64,
+    pub overlap_count: i64,
+    pub invalid_dim_count: i64,
+    pub unreachable_primary_count: i64,
+    pub violations: Vec[ComponentViolation],
+}
+
+pub struct Layer2InteractionResult {
+    pub pass: bool,
+    pub tab_order: Vec[String],
+    pub unreachable_focus_ids: Vec[String],
+    pub final_focus_node: String,
+    pub final_scope: String,
+    pub focus_restore_ok: bool,
+    pub violations: Vec[ComponentViolation],
+}
+
+pub struct Layer3Assertion {
+    pub id: String,
+    pub expected: String,
+    pub actual: String,
+    pub passed: bool,
+}
+
+pub struct Layer3BusinessResult {
+    pub status: String,
+    pub pass: bool,
+    pub assertions: Vec[Layer3Assertion],
+    pub fix_probe_verified: bool,
+    pub violations: Vec[ComponentViolation],
+}
+
+pub struct Layer4BudgetResult {
+    pub pass: bool,
+    pub heap_allocs: i64,
+    pub alloc_verified: bool,
+    pub alloc_status: String,
+    pub relayout_nodes: i64,
+    pub mount_ops: i64,
+    pub tape_ops: i64,
+    pub tape_bytes: i64,
+    pub text_cache_hits: i64,
+    pub text_cache_misses: i64,
+    pub frame_ms: f64,
+    pub violations: Vec[ComponentViolation],
+}
+
+pub struct ComponentFixtureSpec {
+    pub name: String,
+    pub viewport: ComponentViewport,
+    pub boxes: Vec[ComponentBox],
+    pub focus_nodes: Vec[SimFocusNode],
+    pub focus_groups: Vec[SimFocusGroup],
+    pub focus_scopes: Vec[SimFocusScope],
+    pub key_events: Vec[SimFocusKeyEvent],
+    pub expected_final_focus: String,
+    pub assertions: Vec[Layer3Assertion],
+    pub injected_steady_state_allocs: i64,
+    pub limits: ComponentBudgetLimits,
+}
+
+pub struct ComponentStateReport {
+    pub name: String,
+    pub l1: Layer1GeometryResult,
+    pub l2: Layer2InteractionResult,
+    pub l3: Layer3BusinessResult,
+    pub l4: Layer4BudgetResult,
+    pub pass: bool,
+}
+
+pub struct ComponentWorkbenchReport {
+    pub schema: String,
+    pub component: String,
+    pub mode: String,
+    pub runtime_verified: bool,
+    pub full_four_layer_verified: bool,
+    pub elapsed_ms: f64,
+    pub within_1s: bool,
+    pub pass: bool,
+    pub error: String,
+    pub states: Vec[ComponentStateReport],
+}
+
+fn cbox_fits_in(x: i64, y: i64, w: i64, h: i64, px: i64, py: i64, pw: i64, ph: i64) -> bool {
+    return x >= px && y >= py && (x + w) <= (px + pw) && (y + h) <= (py + ph)
+}
+
+fn cbox_overlaps(a: ComponentBox, b: ComponentBox) -> bool {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Implicit Layer 1 (Visual Geometry) gate backed by real Pure-Kova TextLayout.
+@io
+pub fn evaluate_layer1_geometry(
+    viewport: ComponentViewport,
+    boxes: []ComponentBox,
+) -> Layer1GeometryResult {
+    let mut violations = Vec[ComponentViolation].new()
+    let mut overflow_count: i64 = 0
+    let mut overlap_count: i64 = 0
+    let mut invalid_dim_count: i64 = 0
+    let mut unreachable_primary_count: i64 = 0
+
+    if viewport.width <= 0 || viewport.height <= 0 {
+        invalid_dim_count = invalid_dim_count + 1
+        violations.push(ComponentViolation {
+            layer: "L1",
+            code: "L1_NON_POSITIVE_DIM",
+            node_id: "viewport",
+            detail: "viewport dimensions must be positive",
+        })
+    }
+    if boxes.len() == 0 {
+        invalid_dim_count = invalid_dim_count + 1
+        violations.push(ComponentViolation {
+            layer: "L1",
+            code: "L1_EMPTY_MOUNT_TREE",
+            node_id: "root",
+            detail: "component mounted 0 layout boxes",
+        })
+    }
+
+    let mut cache = SimTextLayoutCache.create(14.0)
+    defer cache.destroy()
+
+    let mut i: i64 = 0
+    while i < boxes.len() {
+        let bx = boxes[i]
+        if !bx.is_hidden {
+            if bx.w <= 0 || bx.h <= 0 {
+                invalid_dim_count = invalid_dim_count + 1
+                violations.push(ComponentViolation {
+                    layer: "L1",
+                    code: "L1_NON_POSITIVE_DIM",
+                    node_id: bx.id,
+                    detail: "non-positive box dimensions (" + fmt_i64(bx.w) + "x" + fmt_i64(bx.h) + ")",
+                })
+            }
+
+            let mut px: i64 = 0
+            let mut py: i64 = 0
+            let mut pw: i64 = viewport.width
+            let mut ph: i64 = viewport.height
+            let mut parent_scroll = false
+            if bx.parent_idx >= 0 && bx.parent_idx < boxes.len() {
+                let par = boxes[bx.parent_idx]
+                px = par.x
+                py = par.y
+                pw = par.w
+                ph = par.h
+                parent_scroll = par.is_scroll
+            }
+            if !parent_scroll && bx.w > 0 && bx.h > 0 && pw > 0 && ph > 0 {
+                if !cbox_fits_in(bx.x, bx.y, bx.w, bx.h, px, py, pw, ph) {
+                    overflow_count = overflow_count + 1
+                    violations.push(ComponentViolation {
+                        layer: "L1",
+                        code: "L1_OVERFLOW_CLIP",
+                        node_id: bx.id,
+                        detail: "child rect overflows non-scrollable parent",
+                    })
+                }
+            }
+
+            if !bx.is_scroll && bx.text != "" && bx.w > 0 && bx.h > 0 {
+                let box_w_f = builtin.lossy_to[f32](bx.w)
+                let box_h_f = builtin.lossy_to[f32](bx.h)
+                let measured = cache.measure(bx.text, box_w_f, bx.single_line)
+                if (bx.single_line && measured.intrinsic_w > box_w_f + 1.0) || measured.wrapped_h > box_h_f + 1.0 {
+                    overflow_count = overflow_count + 1
+                    violations.push(ComponentViolation {
+                        layer: "L1",
+                        code: "L1_OVERFLOW_CLIP",
+                        node_id: bx.id,
+                        detail: "TextLayout content overflows non-scrollable box",
+                    })
+                }
+            }
+
+            if bx.is_primary && bx.w > 0 && bx.h > 0 {
+                if !cbox_fits_in(bx.x, bx.y, bx.w, bx.h, 0, 0, viewport.width, viewport.height) {
+                    unreachable_primary_count = unreachable_primary_count + 1
+                    violations.push(ComponentViolation {
+                        layer: "L1",
+                        code: "L1_PRIMARY_OUTSIDE_VIEWPORT",
+                        node_id: bx.id,
+                        detail: "primary action extends outside viewport",
+                    })
+                }
+            }
+
+            // Catch overlapping interactive hitboxes across siblings, cousins, and nested interactive boxes
+            if bx.is_interactive && bx.w > 0 && bx.h > 0 {
+                let mut j: i64 = 0
+                while j < i {
+                    let other = boxes[j]
+                    if !other.is_hidden && other.is_interactive &&
+                       other.w > 0 && other.h > 0 && cbox_overlaps(bx, other) {
+                        overlap_count = overlap_count + 1
+                        violations.push(ComponentViolation {
+                            layer: "L1",
+                            code: "L1_HITBOX_OVERLAP",
+                            node_id: bx.id,
+                            detail: "interactive hitbox overlaps " + other.id,
+                        })
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    return Layer1GeometryResult {
+        pass: violations.is_empty(),
+        overflow_count: overflow_count,
+        overlap_count: overlap_count,
+        invalid_dim_count: invalid_dim_count,
+        unreachable_primary_count: unreachable_primary_count,
+        violations: move violations,
+    }
+}
+
+/// Generalized Layer 2 (Interaction & 5-Host Focus-Restoration Stack / Tab / Arrow Traversal).
+pub fn evaluate_layer2_focus(
+    boxes: []ComponentBox,
+    move focus_nodes: Vec[SimFocusNode],
+    move focus_groups: Vec[SimFocusGroup],
+    move focus_scopes: Vec[SimFocusScope],
+    key_events: []SimFocusKeyEvent,
+    expected_final_focus: String,
+) -> Layer2InteractionResult {
+    let mut violations = Vec[ComponentViolation].new()
+    let mut scopes = move focus_scopes
+    if scopes.is_empty() {
+        scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+    }
+    let mut machine = FocusHostMachine.create(move focus_nodes, move focus_groups, move scopes)
+    let tab_ord = machine.tab_order()
+    let reachable = machine.keyboard_reachable_ids()
+
+    let mut unreachable = Vec[String].new()
+    let mut bi: i64 = 0
+    while bi < boxes.len() {
+        let bx = boxes[bi]
+        if bx.is_interactive && !bx.is_disabled && !bx.is_hidden {
+            if !focus_str_in_vec(reachable.as_slice(), bx.id) {
+                unreachable.push(boxes[bi].id)
+                violations.push(ComponentViolation {
+                    layer: "L2",
+                    code: "L2_UNREACHABLE_FOCUS",
+                    node_id: bx.id,
+                    detail: "enabled interactive control is not keyboard-reachable",
+                })
+            }
+        }
+        bi = bi + 1
+    }
+
+    let mut restore_ok = true
+    let mut ei: i64 = 0
+    while ei < key_events.len() {
+        let ev = key_events[ei]
+        let ok = machine.apply_event(ev)
+        if !ok {
+            restore_ok = false
+            violations.push(ComponentViolation {
+                layer: "L2",
+                code: "L2_FOCUS_RULE_VIOLATION",
+                node_id: if ev.target != "" { ev.target } else { machine.human_node },
+                detail: "focus event '" + ev.kind + ":" + ev.key + "' failed with " + machine.last_error,
+            })
+        }
+        ei = ei + 1
+    }
+
+    if expected_final_focus != "" && machine.human_node != expected_final_focus {
+        restore_ok = false
+        violations.push(ComponentViolation {
+            layer: "L2",
+            code: "L2_FOCUS_MISMATCH",
+            node_id: machine.human_node,
+            detail: "expected final focus '" + expected_final_focus + "', got '" + machine.human_node + "'",
+        })
+    }
+
+    return Layer2InteractionResult {
+        pass: violations.is_empty(),
+        tab_order: move tab_ord,
+        unreachable_focus_ids: move unreachable,
+        final_focus_node: machine.human_node,
+        final_scope: machine.human_scope,
+        focus_restore_ok: restore_ok,
+        violations: move violations,
+    }
+}
+
+/// Layer 3 (Business Assertions) tri-state evaluator (`"not_run"` / `"passed"` / `"failed"`).
+pub fn evaluate_layer3_assertions(move assertions: Vec[Layer3Assertion], fix_probe_verified: bool) -> Layer3BusinessResult {
+    let mut violations = Vec[ComponentViolation].new()
+    if assertions.is_empty() {
+        return Layer3BusinessResult {
+            status: "not_run",
+            pass: false,
+            assertions: move assertions,
+            fix_probe_verified: false,
+            violations: move violations,
+        }
+    }
+    let mut i: i64 = 0
+    while i < assertions.len() {
+        let a = assertions.index_get(i)
+        if !a.passed {
+            violations.push(ComponentViolation {
+                layer: "L3",
+                code: "L3_ASSERTION_FAILED",
+                node_id: a.id,
+                detail: "expected '" + a.expected + "', actual '" + a.actual + "'",
+            })
+        }
+        i = i + 1
+    }
+    let ok = violations.is_empty()
+    return Layer3BusinessResult {
+        status: if ok { "passed" } else { "failed" },
+        pass: ok,
+        assertions: move assertions,
+        fix_probe_verified: fix_probe_verified,
+        violations: move violations,
+    }
+}
+
+/// Implicit Layer 4 (Real RenderTape + TextLayout + Cumulative Heap Alloc Counter) gate.
+@io
+pub fn evaluate_layer4_budget_with_probe(
+    boxes: []ComponentBox,
+    limits: ComponentBudgetLimits,
+    injected_steady_state_allocs: i64,
+    steady_probe: fn() -> void,
+) -> Layer4BudgetResult {
+    let alloc_verified = sim_alloc_counter_ensure()
+    let mut cache = SimTextLayoutCache.create(14.0)
+    defer cache.destroy()
+    let tape_cap = if boxes.len() * 128 + 1024 > 4096 { boxes.len() * 128 + 1024 } else { 4096 }
+    let mut tape = Bytes.try_with_capacity(tape_cap) catch {
+        let mut oom_vs = Vec[ComponentViolation].new()
+        oom_vs.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_OOM",
+            node_id: "tape",
+            detail: "failed to allocate RenderTape buffer",
+        })
+        return Layer4BudgetResult {
+            pass: false,
+            heap_allocs: 1,
+            alloc_verified: alloc_verified,
+            alloc_status: if alloc_verified { "verified" } else { "unverified" },
+            relayout_nodes: 0,
+            mount_ops: 0,
+            tape_ops: 0,
+            tape_bytes: 0,
+            text_cache_hits: 0,
+            text_cache_misses: 0,
+            frame_ms: 0.0,
+            violations: move oom_vs,
+        }
+    }
+
+    // Frame 0 (initial mount & layout warm-up): prime TextLayout cache and RenderTape capacity
+    let mut mounted_signatures = Vec[i64].with_capacity(boxes.len())
+    let mut settled_dims = Vec[i64].with_capacity(boxes.len())
+    let mut wi: i64 = 0
+    while wi < boxes.len() {
+        let bx = boxes[wi]
+        mounted_signatures.push((bx.parent_idx << 16) ^ (if bx.is_hidden { 1 } else { 2 }))
+        settled_dims.push((bx.w << 20) ^ bx.h)
+        if !bx.is_hidden && bx.text != "" && bx.w > 0 {
+            let _ = cache.measure(bx.text, builtin.lossy_to[f32](bx.w), bx.single_line)
+        }
+        wi = wi + 1
+    }
+
+    // Frame 1 (steady-state quiescent frame): measure real cumulative heap allocation calls!
+    let misses_before = cache.misses()
+    let hits_before = cache.hits()
+    let alloc_before = sim_alloc_counter_read()
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    tape.clear()
+    // Probe after the boxes loop so no borrowed slice is live at the call.
+
+    let mut steady_mount_ops: i64 = 0
+    let mut steady_relayout_nodes: i64 = 0
+    let mut steady_tape_ops: i64 = 0
+    let mut i: i64 = 0
+    while i < boxes.len() {
+        let bx = boxes[i]
+        let sig = (bx.parent_idx << 16) ^ (if bx.is_hidden { 1 } else { 2 })
+        if sig != mounted_signatures.index_get(i) {
+            steady_mount_ops = steady_mount_ops + 1
+        }
+        let dim_sig = (bx.w << 20) ^ bx.h
+        if dim_sig != settled_dims.index_get(i) {
+            steady_relayout_nodes = steady_relayout_nodes + 1
+        }
+        if !bx.is_hidden {
+            let r_args: [4]u64 = [
+                encode_literal_word(builtin.lossy_to[f32](bx.x)),
+                encode_literal_word(builtin.lossy_to[f32](bx.y)),
+                encode_literal_word(builtin.lossy_to[f32](bx.w)),
+                encode_literal_word(builtin.lossy_to[f32](bx.h)),
+            ]
+            if let Ok(_) = tape_emit_op(mut tape, OP_RECT, r_args[0..4]) {}
+            steady_tape_ops = steady_tape_ops + 1
+            if bx.text != "" && bx.w > 0 {
+                let m0 = cache.misses()
+                let _ = cache.measure(bx.text, builtin.lossy_to[f32](bx.w), bx.single_line)
+                if cache.misses() > m0 {
+                    steady_relayout_nodes = steady_relayout_nodes + 1
+                }
+                let t_args: [3]u64 = [
+                    encode_literal_word(builtin.lossy_to[f32](bx.x + 4)),
+                    encode_literal_word(builtin.lossy_to[f32](bx.y + 14)),
+                    encode_literal_word(builtin.lossy_to[f32](bx.w)),
+                ]
+                if let Ok(_) = tape_emit_op(mut tape, OP_DRAW_TEXT, t_args[0..3]) {}
+                steady_tape_ops = steady_tape_ops + 1
+            }
+        }
+        i = i + 1
+    }
+    steady_probe()
+    let t1 = unsafe { kova_pal_monotonic_ns() }
+    let alloc_after = sim_alloc_counter_read()
+
+    let mut violations = Vec[ComponentViolation].new()
+    let frame_ms = if t1 > t0 { builtin.lossy_to[f64](t1 - t0) / 1000000.0 } else { 0.01 }
+    let steady_misses = cache.misses() - misses_before
+    let steady_hits = cache.hits() - hits_before
+    let extra_injected = if injected_steady_state_allocs > 0 { injected_steady_state_allocs } else { 0 }
+    let measured_allocs = if alloc_verified {
+        (alloc_after - alloc_before) + extra_injected
+    } else if extra_injected > 0 {
+        extra_injected
+    } else {
+        -1
+    }
+
+    if !alloc_verified {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_ALLOC_COUNTER_UNVERIFIED",
+            node_id: "runtime",
+            detail: "cumulative heap allocation counter is unverified on this platform",
+        })
+    } else if measured_allocs > limits.max_heap_allocs {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_STEADY_STATE_HEAP_ALLOC",
+            node_id: "runtime",
+            detail: "steady-state heap_allocs=" + fmt_i64(measured_allocs) + " exceeds budget " + fmt_i64(limits.max_heap_allocs),
+        })
+    }
+    if !alloc_verified && extra_injected > limits.max_heap_allocs {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_STEADY_STATE_HEAP_ALLOC",
+            node_id: "runtime",
+            detail: "injected steady-state heap_allocs=" + fmt_i64(extra_injected) + " exceeds budget " + fmt_i64(limits.max_heap_allocs),
+        })
+    }
+    if steady_relayout_nodes > limits.max_relayout_nodes {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_RELAYOUT_BUDGET",
+            node_id: "runtime",
+            detail: "relayout_nodes=" + fmt_i64(steady_relayout_nodes) + " exceeds budget " + fmt_i64(limits.max_relayout_nodes),
+        })
+    }
+    if steady_mount_ops > limits.max_mount_ops {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_MOUNT_OPS_BUDGET",
+            node_id: "runtime",
+            detail: "mount_ops=" + fmt_i64(steady_mount_ops) + " exceeds budget " + fmt_i64(limits.max_mount_ops),
+        })
+    }
+
+    return Layer4BudgetResult {
+        pass: violations.is_empty(),
+        heap_allocs: measured_allocs,
+        alloc_verified: alloc_verified,
+        alloc_status: if alloc_verified { "verified" } else { "unverified" },
+        relayout_nodes: steady_relayout_nodes,
+        mount_ops: steady_mount_ops,
+        tape_ops: steady_tape_ops,
+        tape_bytes: tape.len(),
+        text_cache_hits: steady_hits,
+        text_cache_misses: steady_misses,
+        frame_ms: frame_ms,
+        violations: move violations,
+    }
+}
+
+@io
+pub fn evaluate_layer4_budget(
+    boxes: []ComponentBox,
+    limits: ComponentBudgetLimits,
+    injected_steady_state_allocs: i64,
+) -> Layer4BudgetResult {
+    return evaluate_layer4_budget_with_probe(boxes, limits, injected_steady_state_allocs, || -> void {})
+}
+

@@ -30,7 +30,6 @@ This document freezes the **W0-1 boundary contract** for the `wasm32-unknown-unk
 - **Compilation target**: `wasm32-unknown-unknown` (`abi_version = 1`), freestanding, little-endian 32-bit linear addressing.
 - **Permitted import namespaces**:
   - `"kova:web_pal"`: the 35 self-drawn host PAL imports across five orthogonal families (`surface`, `clock_vsync`, `input_ime_transfer`, `font_text`, `virtual_ax`).
-  - `"kova:ui"`: optional companion namespace exclusively for existing HTML island escape hatches (`kova_ui_hatch_{acquire,resolve,release}` in `web/runtime/kova-ui-hatch.c` and `kova-ui-resume.mjs`).
 - **Forbidden import namespaces**: `"env"`, `"wasi_snapshot_preview1"`, `"wasi_unstable"`, and `"emscripten"`. Desktop POSIX/Win32 PAL symbols (`kova_pal_tty_*`, `kova_pal_net_*`, `kova_pal_proc_*`, `kova_pal_fs_*`, `kova_pal_dynlib_*`) MUST NOT be linked into self-drawn Web artifacts.
 - **Permitted Wasm value types**: strictly MVP scalar value types `i32`, `i64`, `f32`, and `f64` (plus empty `[]` result for `void`). Pointers (`ptr`) and byte/element counts (`len`, `cap`, `count`) pass as unsigned 32-bit values encoded in `i32` (`ptr >>> 0` in JS).
 
@@ -83,7 +82,7 @@ Any allocation inside Pure-Kova Wasm can execute `memory.grow`, immediately deta
 | | `web_pal_cancel_animation_frame` | `(i32) -> i32` | Cancel pending `requestAnimationFrame` handle |
 | | `web_pal_schedule_timeout_ms` | `(i64, i32) -> i32` | Non-blocking timer (`TimerHandle`) replacing blocking `sleep` |
 | | `web_pal_cancel_timeout` | `(i32) -> i32` | Cancel pending host timer |
-| **C. Input, IME & Transfer** | `web_pal_pointer_set_capture` | `(i64, i32, i32) -> i32` | DOM `setPointerCapture` / `releasePointerCapture` (`kova-ui-hybrid.mjs`) |
+| **C. Input, IME & Transfer** | `web_pal_pointer_set_capture` | `(i64, i32, i32) -> i32` | DOM `setPointerCapture` / `releasePointerCapture` (`kova-ui-input.mjs`) |
 | | `web_pal_set_cursor_icon` | `(i64, i32) -> i32` | Update canvas CSS cursor from Pure-Kova hit-test outcome |
 | | `web_pal_ime_sync_proxy` | `(i64, i64, i32, f32, f32, f32, f32, f32) -> i32` | Move/focus hidden `<textarea>` at `PureBoxAwareImeGeometry.ime_candidate_anchor` |
 | | `web_pal_ime_clear_preedit` | `(i64, i64) -> i32` | Reset hidden `<textarea>` composition on blur / `focus_generation` bump |
@@ -181,7 +180,7 @@ Repeat visits hit `Cache-Control: public, max-age=31536000, immutable`, browser 
 ## 6. Rejected Alternatives & CI Gate Enforcement Plan
 
 - **Rejected — Bundling Skia/CanvasKit + HarfBuzz + CJK `.woff2` in Wasm**: blows compressed first-paint payload to `8–20 MB` (`20–90 s` on Slow 4G), violating `< 5 s` cold start.
-- **Rejected — Lowering Self-Drawn Surfaces (`MonoCodeSurface`, `DiffSurface`, `AgentTimeline`) to HTML/CSS Flexbox**: reintroduces browser layout reflow jitter at 10k+ streaming rows and breaks bit-exact geometry/hit-test parity with native desktop hosts (lightweight SSR/DOM views remain served by `kova-ui-resume.mjs`).
+- **Rejected — Lowering Self-Drawn Surfaces (`MonoCodeSurface`, `DiffSurface`, `AgentTimeline`) to HTML/CSS Flexbox**: reintroduces browser layout reflow jitter at 10k+ streaming rows and breaks bit-exact geometry/hit-test parity with native desktop hosts.
 - **Rejected — Full-Frame Wasm CPU Software RGBA Rasterization**: `4K@2x` (`33 MB`/frame) CPU-to-GPU upload saturates memory bandwidth and misses 120Hz frame budgets.
 
 ### CI Enforcement Roadmap (`W0` -> `W4`)

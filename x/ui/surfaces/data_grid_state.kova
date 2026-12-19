@@ -1,0 +1,853 @@
+package x.ui.surfaces.types
+
+import std.collections.{Vec}
+import std.fmt.{Buf}
+
+// ============================================================================
+// KOV-1718: Native/Headless Data-Dense Component Slice (DBX-13 Unblock)
+// Pure UI/data-view contracts: zero query language, zero driver, zero auth.
+// ============================================================================
+
+/// Stable opaque row identifier decoupled from transient viewport/page indices.
+pub struct RowKey {
+    pub value: u64,
+}
+
+/// Stable column identifier decoupled from visual display order or pinning.
+pub struct ColumnKey {
+    pub id: u64,
+    pub name: String,
+}
+
+/// Horizontal pin placement for 2D virtualized data grids.
+pub enum ColumnPin {
+    Left,
+    None,
+    Right,
+}
+
+/// Column metadata for 2D virtualized grids.
+pub struct DataGridColumnSpec {
+    pub key: ColumnKey,
+    pub title: String,
+    pub width_px: f32 = 120.0,
+    pub pin: ColumnPin = ColumnPin.None,
+    pub editable: bool = true,
+    pub sortable: bool = true,
+}
+
+/// Deterministic error codes for data-dense windowing, fencing, editing, and budgets.
+pub enum DataDenseError {
+    StaleRowView,
+    StaleGeneration,
+    BudgetExceeded,
+    OutOfBounds,
+    ReadOnlyCell,
+    Cancelled,
+    ImeComposing,
+    InvalidConfig,
+}
+
+/// Hard memory and copy budgets for streaming/paged data providers.
+pub struct DataBudgetConfig {
+    pub max_cached_rows: i64 = 256,
+    pub max_cached_bytes: i64 = 1048576,
+    pub page_size: i64 = 64,
+    pub max_copy_bytes: i64 = 262144,
+}
+
+/// Observed memory & eviction telemetry for bounded page caches.
+pub struct DataBudgetStats {
+    pub cached_rows: i64 = 0,
+    pub cached_bytes: i64 = 0,
+    pub high_water_rows: i64 = 0,
+    pub high_water_bytes: i64 = 0,
+    pub eviction_count: u64 = 0,
+    pub pages_loaded: u64 = 0,
+    pub late_results_rejected: u64 = 0,
+}
+
+/// Frame-scoped lease token for reading a cached row.
+/// Valid ONLY during the `frame_epoch` and `snapshot_gen` in which it was acquired;
+/// referencing a freed, evicted, or prior-frame `RowViewToken` deterministically fails.
+pub struct RowViewToken {
+    pub row_index: i64,
+    pub row_key: RowKey,
+    pub frame_epoch: u64,
+    pub snapshot_gen: u64,
+    pub slot_index: i64,
+}
+
+/// Cached row record held inside a budgeted `DataWindowStore`.
+pub struct DataRowRecord {
+    pub row_index: i64,
+    pub key: RowKey,
+    pub cells: Vec[String],
+    pub approx_bytes: i64,
+    pub last_touch_tick: u64,
+}
+
+fn dd_estimate_row_bytes(cells: []String) -> i64 {
+    let mut total: i64 = 64
+    let n = cells.len()
+    let mut i: i64 = 0
+    while i < n {
+        total += cells[i].len() + 24
+        i += 1
+    }
+    return total
+}
+
+/// Budgeted, generation-fenced, frame-scoped row window store.
+/// Supports unknown/streaming total row count (`Option[i64]`) and enforces
+/// strict row + byte budgets without materializing full datasets in memory.
+pub struct DataWindowStore {
+    pub budget: DataBudgetConfig,
+    pub total_rows: Option[i64] = None,
+    pub known_loaded_end: i64 = 0,
+    pub snapshot_gen: u64 = 1,
+    pub frame_epoch: u64 = 1,
+    pub cancelled: bool = false,
+    pub stats: DataBudgetStats = DataBudgetStats {},
+    rows: Vec[DataRowRecord],
+    touch_clock: u64 = 0,
+}
+
+impl DataWindowStore {
+    @io
+    pub fn create(budget: DataBudgetConfig) -> Result[DataWindowStore, DataDenseError] {
+        if budget.max_cached_rows <= 0 || budget.max_cached_bytes <= 0 || budget.page_size <= 0 {
+            return Err(DataDenseError.InvalidConfig)
+        }
+        return Ok(DataWindowStore {
+            budget: budget,
+            rows: Vec[DataRowRecord].with_capacity(budget.max_cached_rows),
+        })
+    }
+
+    /// Advances the frame epoch, invalidating all `RowViewToken`s issued in prior frames.
+    pub fn begin_frame(mut self) -> u64 {
+        self.frame_epoch += 1
+        return self.frame_epoch
+    }
+
+    /// Starts a new incremental snapshot load generation, fencing out older in-flight responses.
+    pub fn begin_snapshot_load(mut self, total_hint: Option[i64]) -> u64 {
+        self.snapshot_gen += 1
+        self.frame_epoch += 1
+        self.cancelled = false
+        self.total_rows = total_hint
+        self.known_loaded_end = 0
+        self.rows.clear()
+        self.stats.cached_rows = 0
+        self.stats.cached_bytes = 0
+        return self.snapshot_gen
+    }
+
+    /// Cancels the active in-flight load and advances generation so late arrivals are rejected.
+    pub fn cancel_inflight(mut self) -> u64 {
+        self.cancelled = true
+        self.snapshot_gen += 1
+        self.frame_epoch += 1
+        return self.snapshot_gen
+    }
+
+    /// Resets the store completely, clearing all cached rows and invalidating tokens/generations.
+    pub fn reset(mut self) -> u64 {
+        self.snapshot_gen += 1
+        self.frame_epoch += 1
+        self.cancelled = false
+        self.total_rows = None
+        self.known_loaded_end = 0
+        self.rows.clear()
+        self.stats.cached_rows = 0
+        self.stats.cached_bytes = 0
+        return self.snapshot_gen
+    }
+
+    /// Updates the known total row count (e.g., transitioning from streaming `None` to `Some(n)`).
+    pub fn set_total_rows(mut self, snap_gen: u64, total: Option[i64]) -> Result[void, DataDenseError] {
+        if self.cancelled || snap_gen != self.snapshot_gen {
+            self.stats.late_results_rejected += 1
+            return Err(DataDenseError.StaleGeneration)
+        }
+        self.total_rows = total
+        return Ok(void)
+    }
+
+    pub fn effective_row_count(self) -> i64 {
+        return match self.total_rows {
+            Some(n) => if n > self.known_loaded_end { n } else { self.known_loaded_end },
+            None => self.known_loaded_end,
+        }
+    }
+
+    fn find_slot_by_row_index(self, row_index: i64) -> i64 {
+        let n = self.rows.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.rows.as_slice()[i].row_index == row_index {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    fn evict_lru_one(mut self) -> bool {
+        let n = self.rows.len()
+        if n <= 0 { return false }
+        let mut oldest_idx: i64 = 0
+        let mut oldest_tick: u64 = self.rows.as_slice()[0].last_touch_tick
+        let mut i: i64 = 1
+        while i < n {
+            let t = self.rows.as_slice()[i].last_touch_tick
+            if t < oldest_tick {
+                oldest_tick = t
+                oldest_idx = i
+            }
+            i += 1
+        }
+        self.stats.cached_bytes -= self.rows.as_slice()[oldest_idx].approx_bytes
+        if self.stats.cached_bytes < 0 { self.stats.cached_bytes = 0 }
+        let _ = self.rows.swap_remove(oldest_idx)
+        self.stats.cached_rows = self.rows.len()
+        self.stats.eviction_count += 1
+        return true
+    }
+
+    /// Inserts or updates a single row for `snap_gen`, enforcing row & byte budgets via LRU eviction.
+    /// Rejects stale generations or cancelled loads cleanly.
+    @io
+    pub fn apply_snapshot_row(
+        mut self,
+        snap_gen: u64,
+        row_index: i64,
+        key: RowKey,
+        move cells: Vec[String],
+        total_hint: Option[i64],
+    ) -> Result[bool, DataDenseError] {
+        if self.cancelled {
+            self.stats.late_results_rejected += 1
+            return Err(DataDenseError.Cancelled)
+        }
+        if snap_gen != self.snapshot_gen {
+            self.stats.late_results_rejected += 1
+            return Err(DataDenseError.StaleGeneration)
+        }
+        if row_index < 0 || row_index == 9223372036854775807 {
+            return Err(DataDenseError.OutOfBounds)
+        }
+        let row_bytes = dd_estimate_row_bytes(cells.as_slice())
+        if row_bytes > self.budget.max_cached_bytes {
+            return Err(DataDenseError.BudgetExceeded)
+        }
+        if let Some(t) = total_hint {
+            self.total_rows = Some(t)
+        }
+        if row_index + 1 > self.known_loaded_end {
+            self.known_loaded_end = row_index + 1
+        }
+        self.touch_clock += 1
+        let tick = self.touch_clock
+
+        let existing = self.find_slot_by_row_index(row_index)
+        let rec = DataRowRecord {
+            row_index: row_index,
+            key: key,
+            cells: move cells,
+            approx_bytes: row_bytes,
+            last_touch_tick: tick,
+        }
+        if existing >= 0 {
+            // Replace before eviction. The new row is the most recently touched;
+            // its predecessor must not be counted or evicted a second time.
+            let previous = self.rows.replace(existing, move rec) catch { return Err(DataDenseError.OutOfBounds) }
+            self.stats.cached_bytes -= previous.approx_bytes
+        } else {
+            while self.rows.len() >= self.budget.max_cached_rows {
+                if !self.evict_lru_one() { break }
+            }
+            self.rows.push(move rec)
+        }
+        self.stats.cached_bytes += row_bytes
+        self.stats.cached_rows = self.rows.len()
+        while self.stats.cached_bytes > self.budget.max_cached_bytes {
+            if !self.evict_lru_one() { break }
+        }
+
+        if self.stats.cached_rows > self.stats.high_water_rows {
+            self.stats.high_water_rows = self.stats.cached_rows
+        }
+        if self.stats.cached_bytes > self.stats.high_water_bytes {
+            self.stats.high_water_bytes = self.stats.cached_bytes
+        }
+        return Ok(true)
+    }
+
+    pub fn record_page_loaded(mut self) -> void {
+        self.stats.pages_loaded += 1
+    }
+
+    /// Acquires a frame-scoped `RowViewToken` for `row_index` if currently cached.
+    pub fn acquire_row_view(mut self, row_index: i64) -> Option[RowViewToken] {
+        let slot = self.find_slot_by_row_index(row_index)
+        if slot < 0 { return None }
+        self.touch_clock += 1
+        let mut rows = self.rows.as_mut_slice()
+        rows[slot].last_touch_tick = self.touch_clock
+        return Some(RowViewToken {
+            row_index: rows[slot].row_index,
+            row_key: rows[slot].key,
+            frame_epoch: self.frame_epoch,
+            snapshot_gen: self.snapshot_gen,
+            slot_index: slot,
+        })
+    }
+
+    /// Reads a cell through a frame-scoped `RowViewToken`.
+    /// Deterministically rejects stale-frame, stale-generation, or evicted tokens.
+    pub fn read_cell(self, token: RowViewToken, col_index: i64) -> Result[String, DataDenseError] {
+        if token.frame_epoch != self.frame_epoch || token.snapshot_gen != self.snapshot_gen {
+            return Err(DataDenseError.StaleRowView)
+        }
+        if token.slot_index < 0 || token.slot_index >= self.rows.len() {
+            return Err(DataDenseError.StaleRowView)
+        }
+        let rows = self.rows.as_slice()
+        if rows[token.slot_index].row_index != token.row_index || rows[token.slot_index].key.value != token.row_key.value {
+            return Err(DataDenseError.StaleRowView)
+        }
+        if col_index < 0 || col_index >= rows[token.slot_index].cells.len() {
+            return Err(DataDenseError.OutOfBounds)
+        }
+        return Ok(rows[token.slot_index].cells.index_get(col_index))
+    }
+
+    fn read_cell_at_slot(self, slot: i64, col_index: i64) -> Option[String] {
+        if slot < 0 || slot >= self.rows.len() { return None }
+        let rows = self.rows.as_slice()
+        if col_index < 0 || col_index >= rows[slot].cells.len() { return None }
+        return Some(rows[slot].cells.index_get(col_index))
+    }
+
+    pub fn read_cell_direct(self, row_index: i64, col_index: i64) -> Option[String] {
+        let slot = self.find_slot_by_row_index(row_index)
+        return self.read_cell_at_slot(slot, col_index)
+    }
+
+    pub fn row_key_at(self, row_index: i64) -> Option[RowKey] {
+        let slot = self.find_slot_by_row_index(row_index)
+        if slot < 0 { return None }
+        return Some(self.rows.as_slice()[slot].key)
+    }
+
+    pub fn cached_row_count(self) -> i64 {
+        return self.rows.len()
+    }
+}
+
+/// 2D viewport configuration for a virtualized data grid.
+pub struct GridViewport2D {
+    pub scroll_x: f32 = 0.0,
+    pub scroll_y: f32 = 0.0,
+    pub viewport_w: f32 = 960.0,
+    pub viewport_h: f32 = 480.0,
+    pub row_height_px: f32 = 24.0,
+    pub overscan_rows: i64 = 4,
+    pub overscan_cols: i64 = 2,
+}
+
+/// Computed 2D virtualized window separating left-pinned, scrollable, and right-pinned columns.
+pub struct GridWindow2D {
+    pub visible_row_begin: i64 = 0,
+    pub visible_row_end: i64 = 0,
+    pub render_row_begin: i64 = 0,
+    pub render_row_end: i64 = 0,
+    pub left_pinned_cols: Vec[i64],
+    pub scrollable_cols: Vec[i64],
+    pub right_pinned_cols: Vec[i64],
+    pub left_pinned_width_px: f32 = 0.0,
+    pub scrollable_total_width_px: f32 = 0.0,
+    pub right_pinned_width_px: f32 = 0.0,
+}
+
+/// 2D cell coordinate in logical row/column space.
+pub struct CellCoord {
+    pub row: i64 = 0,
+    pub col: i64 = 0,
+}
+
+/// Rectangular cell selection range.
+pub struct CellRange {
+    pub anchor: CellCoord,
+    pub focus: CellCoord,
+}
+
+impl CellRange {
+    pub fn normalized(self) -> (CellCoord, CellCoord) {
+        let r0 = if self.anchor.row <= self.focus.row { self.anchor.row } else { self.focus.row }
+        let r1 = if self.anchor.row >= self.focus.row { self.anchor.row } else { self.focus.row }
+        let c0 = if self.anchor.col <= self.focus.col { self.anchor.col } else { self.focus.col }
+        let c1 = if self.anchor.col >= self.focus.col { self.anchor.col } else { self.focus.col }
+        return (CellCoord { row: r0, col: c0 }, CellCoord { row: r1, col: c1 })
+    }
+}
+
+/// Keyboard navigation & action vocabulary for 2D data grids.
+pub enum GridNavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    CtrlHome,
+    CtrlEnd,
+    Tab,
+    ShiftTab,
+    Enter,
+    F2,
+    Escape,
+}
+
+/// IME composition lifecycle state during inline cell editing.
+pub enum ImeEditPhase {
+    Idle,
+    Composing,
+    Committed,
+}
+
+/// Pure UI edit intent emitted when a cell edit is committed.
+/// Carries stable keys + generation fencing; owns NO query language, transaction, or driver.
+pub struct EditIntent {
+    pub intent_seq: u64,
+    pub snapshot_gen: u64,
+    pub row_index: i64,
+    pub row_key: RowKey,
+    pub col_index: i64,
+    pub column_key: ColumnKey,
+    pub old_value: String,
+    pub new_value: String,
+}
+
+/// Async validation lifecycle state for an emitted `EditIntent`.
+pub enum ValidationStatus {
+    Idle,
+    Pending,
+    Valid,
+    Invalid,
+    StaleRejected,
+}
+
+pub struct ValidationOutcome {
+    pub intent_seq: u64 = 0,
+    pub snapshot_gen: u64 = 0,
+    pub status: ValidationStatus = ValidationStatus.Idle,
+    pub code: String = "",
+    pub message: String = "",
+}
+
+/// Headless 2D virtualized DataGrid state machine:
+/// dual-axis windowing, left/right frozen columns, cell/range selection, TSV copy,
+/// inline edit + IME composition guard, pure `EditIntent` emission, async validation
+/// with generation fencing, keyboard navigation, and bounded Native `VirtualAX` projection.
+pub struct DataGridState {
+    pub columns: Vec[DataGridColumnSpec],
+    pub viewport: GridViewport2D,
+    pub active_cell: CellCoord = CellCoord { row: 0, col: 0 },
+    pub selection: CellRange = CellRange {
+        anchor: CellCoord { row: 0, col: 0 },
+        focus: CellCoord { row: 0, col: 0 },
+    },
+    pub editing: bool = false,
+    pub edit_draft: String = "",
+    pub edit_original: String = "",
+    pub ime_phase: ImeEditPhase = ImeEditPhase.Idle,
+    pub ime_preedit: String = "",
+    pub validation: ValidationOutcome = ValidationOutcome {},
+    pub snapshot_gen: u64 = 1,
+    next_intent_seq: u64 = 0,
+    pub stale_validations_rejected: u64 = 0,
+}
+
+impl DataGridState {
+    pub fn create(move columns: Vec[DataGridColumnSpec], viewport: GridViewport2D) -> Result[DataGridState, DataDenseError] {
+        if columns.len() <= 0 || viewport.row_height_px <= 0.0 || viewport.viewport_w <= 0.0 || viewport.viewport_h <= 0.0 {
+            return Err(DataDenseError.InvalidConfig)
+        }
+        return Ok(DataGridState {
+            columns: move columns,
+            viewport: viewport,
+        })
+    }
+
+    pub fn sync_generation(mut self, snap_gen: u64) -> void {
+        if snap_gen != self.snapshot_gen {
+            self.snapshot_gen = snap_gen
+            self.editing = false
+            self.edit_draft = ""
+            self.edit_original = ""
+            self.ime_phase = ImeEditPhase.Idle
+            self.ime_preedit = ""
+            self.validation = ValidationOutcome {}
+        }
+    }
+
+    pub fn scroll_to(mut self, x: f32, y: f32, total_rows_known: i64) -> void {
+        let zero: f32 = 0.0
+        let max_y_raw = builtin.lossy_to[f32](total_rows_known) * self.viewport.row_height_px - self.viewport.viewport_h
+        let max_y = if max_y_raw < zero { zero } else { max_y_raw }
+        let clamped_y = if y < zero { zero } else if y > max_y { max_y } else { y }
+        let clamped_x = if x < zero { zero } else { x }
+        self.viewport.scroll_x = clamped_x
+        self.viewport.scroll_y = clamped_y
+    }
+
+    /// Computes the 2D virtualized window: visible + overscan rows, plus left-pinned,
+    /// horizontally windowed scrollable columns, and right-pinned columns.
+    @io
+    pub fn compute_window_2d(self, total_rows_known: i64) -> GridWindow2D {
+        let mut left_cols = Vec[i64].new()
+        let mut scroll_cols = Vec[i64].new()
+        let mut right_cols = Vec[i64].new()
+        let mut left_w: f32 = 0.0
+        let mut right_w: f32 = 0.0
+        let mut scroll_total_w: f32 = 0.0
+
+        let col_count = self.columns.len()
+        let mut ci: i64 = 0
+        while ci < col_count {
+            let c = self.columns.index_get(ci)
+            match c.pin {
+                .Left => {
+                    let index = ci
+                    left_cols.push(index)
+                    left_w += c.width_px
+                },
+                .Right => {
+                    let index = ci
+                    right_cols.push(index)
+                    right_w += c.width_px
+                },
+                .None => {
+                    scroll_total_w += c.width_px
+                },
+            }
+            ci += 1
+        }
+
+        let center_vp_w_raw = self.viewport.viewport_w - left_w - right_w
+        let center_vp_w = if center_vp_w_raw > 0.0 { center_vp_w_raw } else { 0.0 }
+        let vis_x0 = self.viewport.scroll_x
+        let vis_x1 = vis_x0 + center_vp_w
+
+        let mut scroll_indices = Vec[i64].new()
+        let mut scroll_starts = Vec[f32].new()
+        let mut scroll_ends = Vec[f32].new()
+        let mut x_cursor: f32 = 0.0
+        ci = 0
+        while ci < col_count {
+            let c = self.columns.index_get(ci)
+            let is_scroll = match c.pin { .None => true, _ => false }
+            if is_scroll {
+                let index = ci
+                scroll_indices.push(index)
+                let start_x = x_cursor
+                scroll_starts.push(start_x)
+                x_cursor += c.width_px
+                let end_x = x_cursor
+                scroll_ends.push(end_x)
+            }
+            ci += 1
+        }
+
+        let sn = scroll_indices.len()
+        let mut first_vis: i64 = sn
+        let mut last_vis: i64 = 0
+        let mut si: i64 = 0
+        while si < sn {
+            let sx0 = scroll_starts.index_get(si)
+            let sx1 = scroll_ends.index_get(si)
+            if sx1 > vis_x0 && sx0 < vis_x1 {
+                if si < first_vis { first_vis = si }
+                if si + 1 > last_vis { last_vis = si + 1 }
+            }
+            si += 1
+        }
+        if first_vis < last_vis {
+            let c_begin = if first_vis - self.viewport.overscan_cols < 0 { 0 } else { first_vis - self.viewport.overscan_cols }
+            let c_end = if last_vis + self.viewport.overscan_cols > sn { sn } else { last_vis + self.viewport.overscan_cols }
+            let mut k = c_begin
+            while k < c_end {
+                scroll_cols.push(scroll_indices.index_get(k))
+                k += 1
+            }
+        }
+
+        let mut vis_r0: i64 = 0
+        let mut vis_r1: i64 = 0
+        let mut ren_r0: i64 = 0
+        let mut ren_r1: i64 = 0
+        if total_rows_known > 0 {
+            vis_r0 = grid_floor(self.viewport.scroll_y / self.viewport.row_height_px)
+            if vis_r0 > total_rows_known { vis_r0 = total_rows_known }
+            vis_r1 = grid_ceil((self.viewport.scroll_y + self.viewport.viewport_h) / self.viewport.row_height_px)
+            if vis_r1 > total_rows_known { vis_r1 = total_rows_known }
+            if vis_r1 < vis_r0 { vis_r1 = vis_r0 }
+            ren_r0 = if vis_r0 - self.viewport.overscan_rows < 0 { 0 } else { vis_r0 - self.viewport.overscan_rows }
+            ren_r1 = if vis_r1 + self.viewport.overscan_rows > total_rows_known { total_rows_known } else { vis_r1 + self.viewport.overscan_rows }
+        }
+
+        return GridWindow2D {
+            visible_row_begin: vis_r0,
+            visible_row_end: vis_r1,
+            render_row_begin: ren_r0,
+            render_row_end: ren_r1,
+            left_pinned_cols: move left_cols,
+            scrollable_cols: move scroll_cols,
+            right_pinned_cols: move right_cols,
+            left_pinned_width_px: left_w,
+            scrollable_total_width_px: scroll_total_w,
+            right_pinned_width_px: right_w,
+        }
+    }
+
+    pub fn select_cell(mut self, row: i64, col: i64, total_rows_known: i64) -> Result[void, DataDenseError] {
+        if row < 0 || row >= total_rows_known || col < 0 || col >= self.columns.len() {
+            return Err(DataDenseError.OutOfBounds)
+        }
+        let coord = CellCoord { row: row, col: col }
+        self.active_cell = coord
+        self.selection = CellRange { anchor: coord, focus: coord }
+        return Ok(void)
+    }
+
+    pub fn extend_selection_to(mut self, row: i64, col: i64, total_rows_known: i64) -> Result[void, DataDenseError] {
+        if row < 0 || row >= total_rows_known || col < 0 || col >= self.columns.len() {
+            return Err(DataDenseError.OutOfBounds)
+        }
+        let coord = CellCoord { row: row, col: col }
+        self.active_cell = coord
+        self.selection = CellRange { anchor: self.selection.anchor, focus: coord }
+        return Ok(void)
+    }
+
+    /// Extracts TSV copy payload for the active cell selection range, respecting `max_bytes`.
+    @io
+    pub fn extract_copy_tsv(self, store: DataWindowStore, max_bytes: i64) -> Result[String, DataDenseError] {
+        let (tl, br) = self.selection.normalized()
+        let mut buf = Buf.new()
+        let mut r = tl.row
+        while r <= br.row {
+            let slot = store.find_slot_by_row_index(r)
+            let mut c = tl.col
+            while c <= br.col {
+                if c > tl.col { buf.push_str("\t") }
+                let val = if slot >= 0 { store.read_cell_at_slot(slot, c) ?? "" } else { "" }
+                buf.push_str(val)
+                if buf.len() > max_bytes {
+                    return Err(DataDenseError.BudgetExceeded)
+                }
+                c += 1
+            }
+            if r < br.row { buf.push_str("\n") }
+            r += 1
+        }
+        let out = buf.finish()
+        return Ok(out)
+    }
+
+    /// Starts inline editing on the active cell.
+    pub fn begin_edit(mut self, store: DataWindowStore) -> Result[void, DataDenseError] {
+        let col = self.columns.index_get(self.active_cell.col)
+        if !col.editable {
+            return Err(DataDenseError.ReadOnlyCell)
+        }
+        let cur = store.read_cell_direct(self.active_cell.row, self.active_cell.col) ?? ""
+        self.editing = true
+        self.edit_original = cur
+        self.edit_draft = cur
+        self.ime_phase = ImeEditPhase.Idle
+        self.ime_preedit = ""
+        return Ok(void)
+    }
+
+    pub fn update_draft(mut self, draft: String) -> void {
+        if self.editing {
+            self.edit_draft = draft
+        }
+    }
+
+    /// IME composition preedit update: blocks premature Enter/Escape cell commit while composing.
+    pub fn ime_composition_update(mut self, preedit: String) -> void {
+        if self.editing {
+            self.ime_phase = ImeEditPhase.Composing
+            self.ime_preedit = preedit
+        }
+    }
+
+    /// IME composition commit: appends committed text into `edit_draft` and clears preedit.
+    pub fn ime_composition_commit(mut self, committed: String) -> void {
+        if self.editing {
+            self.edit_draft = self.edit_draft + committed
+            self.ime_preedit = ""
+            self.ime_phase = ImeEditPhase.Committed
+        }
+    }
+
+    /// IME composition cancel: clears preedit without discarding the inline edit session.
+    pub fn ime_composition_cancel(mut self) -> void {
+        if self.editing {
+            self.ime_preedit = ""
+            self.ime_phase = ImeEditPhase.Idle
+        }
+    }
+
+    /// Commits the inline edit and emits a pure UI `EditIntent` (zero query language/driver).
+    pub fn commit_edit(mut self, store: DataWindowStore) -> Result[EditIntent, DataDenseError] {
+        if !self.editing {
+            return Err(DataDenseError.InvalidConfig)
+        }
+        let is_composing = match self.ime_phase { .Composing => true, _ => false }
+        if is_composing {
+            return Err(DataDenseError.ImeComposing)
+        }
+        let rkey = store.row_key_at(self.active_cell.row) ?? RowKey { value: 0 }
+        let col = self.columns.index_get(self.active_cell.col)
+        self.next_intent_seq += 1
+        let seq = self.next_intent_seq
+        let intent = EditIntent {
+            intent_seq: seq,
+            snapshot_gen: self.snapshot_gen,
+            row_index: self.active_cell.row,
+            row_key: rkey,
+            col_index: self.active_cell.col,
+            column_key: col.key,
+            old_value: self.edit_original,
+            new_value: self.edit_draft,
+        }
+        self.editing = false
+        self.ime_phase = ImeEditPhase.Idle
+        self.ime_preedit = ""
+        self.validation = ValidationOutcome {
+            intent_seq: seq,
+            snapshot_gen: self.snapshot_gen,
+            status: ValidationStatus.Pending,
+            code: "",
+            message: "validating",
+        }
+        return Ok(intent)
+    }
+
+    pub fn cancel_edit(mut self) -> void {
+        self.editing = false
+        self.edit_draft = self.edit_original
+        self.ime_phase = ImeEditPhase.Idle
+        self.ime_preedit = ""
+    }
+
+    /// Applies an async validation result with strict `(intent_seq, snapshot_gen)` fencing.
+    pub fn apply_validation(
+        mut self,
+        intent_seq: u64,
+        snap_gen: u64,
+        valid: bool,
+        code: String,
+        message: String,
+    ) -> ValidationStatus {
+        if snap_gen != self.snapshot_gen || intent_seq != self.validation.intent_seq {
+            self.stale_validations_rejected += 1
+            return ValidationStatus.StaleRejected
+        }
+        let st = if valid { ValidationStatus.Valid } else { ValidationStatus.Invalid }
+        self.validation = ValidationOutcome {
+            intent_seq: intent_seq,
+            snapshot_gen: snap_gen,
+            status: st,
+            code: code,
+            message: message,
+        }
+        return st
+    }
+
+    /// Handles 2D keyboard navigation & edit/IME guards.
+    pub fn handle_key(
+        mut self,
+        key: GridNavKey,
+        shift: bool,
+        total_rows_known: i64,
+    ) -> Result[bool, DataDenseError] {
+        if total_rows_known <= 0 || self.columns.len() <= 0 {
+            return Ok(false)
+        }
+        let is_composing = match self.ime_phase { .Composing => true, _ => false }
+        if self.editing && is_composing {
+            return match key {
+                .Escape => {
+                    self.ime_composition_cancel()
+                    Ok(true)
+                },
+                .Enter => Err(DataDenseError.ImeComposing),
+                _ => Ok(false),
+            }
+        }
+        if self.editing {
+            return match key {
+                .Escape => {
+                    self.cancel_edit()
+                    Ok(true)
+                },
+                _ => Ok(false),
+            }
+        }
+
+        let max_r = total_rows_known - 1
+        let max_c = self.columns.len() - 1
+        let page_rows_raw = grid_floor(self.viewport.viewport_h / self.viewport.row_height_px)
+        let page_rows = if page_rows_raw > 1 { page_rows_raw } else { 1 }
+        let mut nr = self.active_cell.row
+        let mut nc = self.active_cell.col
+
+        match key {
+            .Up => { if nr > 0 { nr -= 1 } },
+            .Down => { if nr < max_r { nr += 1 } },
+            .Left => { if nc > 0 { nc -= 1 } },
+            .Right => { if nc < max_c { nc += 1 } },
+            .PageUp => { nr = if nr - page_rows < 0 { 0 } else { nr - page_rows } },
+            .PageDown => { nr = if nr + page_rows > max_r { max_r } else { nr + page_rows } },
+            .Home => { nc = 0 },
+            .End => { nc = max_c },
+            .CtrlHome => { nr = 0; nc = 0 },
+            .CtrlEnd => { nr = max_r; nc = max_c },
+            .Tab => {
+                if nc < max_c { nc += 1 } else if nr < max_r { nr += 1; nc = 0 }
+            },
+            .ShiftTab => {
+                if nc > 0 { nc -= 1 } else if nr > 0 { nr -= 1; nc = max_c }
+            },
+            _ => { return Ok(false) },
+        }
+
+        if shift {
+            let _ext = self.extend_selection_to(nr, nc, total_rows_known).is_ok()
+        } else {
+            let _sel = self.select_cell(nr, nc, total_rows_known).is_ok()
+        }
+        return Ok(true)
+    }
+}
+
+fn grid_floor(value: f32) -> i64 {
+    if value <= 0.0 { return 0 }
+    return builtin.lossy_to[i64](value)
+}
+
+fn grid_ceil(value: f32) -> i64 {
+    if value <= 0.0 { return 0 }
+    let base = builtin.lossy_to[i64](value)
+    if builtin.lossy_to[f32](base) < value { return base + 1 }
+    return base
+}

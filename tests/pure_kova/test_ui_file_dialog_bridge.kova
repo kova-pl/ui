@@ -1,0 +1,522 @@
+//! Pure-Kova verification suite for KOV-1777:
+//! Cross-platform native file/directory dialog bridge (`x.ui.desktop_file_dialog_bridge`).
+//!
+//! Covers:
+//! 1. Mode & filter wire encoding + extension normalization (`.kova`, `*.md`, `*`, injection rejection)
+//! 2. NUL-delimited UTF-8 path roundtrip, strict UTF-8 rejection, and leading/trailing/consecutive NUL handling
+//! 3. Native C ABI response decoding (Accepted, Cancelled, Unavailable, Error, BufferTooSmall, invalid UTF-8)
+//! 4. Exact wire request field forwarding (`title`, `default_dir`, `default_name`, `filters_spec`, `flags`)
+//! 5. Single-selection cardinality enforcement (`OpenFile`, `OpenDirectory`, `SaveFile`)
+//! 6. Automatic fallback to `HeadlessPlatformMock` + empty `Accepted([])` guard in both native and fallback paths
+
+package tests.pure_kova.test_ui_file_dialog_bridge
+
+import std.collections.{Vec}
+import x.ui.desktop_file_dialog_bridge.{
+    DesktopFileDialogBridge,
+    FILE_DIALOG_FLAG_NONE,
+    FILE_DIALOG_FLAG_SHOW_HIDDEN,
+    FILE_DIALOG_MODE_OPEN_DIRECTORY,
+    FILE_DIALOG_MODE_OPEN_FILE,
+    FILE_DIALOG_MODE_OPEN_MULTIPLE,
+    FILE_DIALOG_MODE_SAVE_FILE,
+    FILE_DIALOG_STATUS_ACCEPTED,
+    FILE_DIALOG_STATUS_BUFFER_TOO_SMALL,
+    FILE_DIALOG_STATUS_CANCELLED,
+    FILE_DIALOG_STATUS_ERROR,
+    FILE_DIALOG_STATUS_UNAVAILABLE,
+    FileDialogWireCall,
+    FileDialogWireResponse,
+    decode_nul_separated_paths,
+    decode_wire_response,
+    encode_file_dialog_mode,
+    encode_file_filters_spec,
+    encode_nul_separated_paths,
+    normalize_filter_extension,
+}
+import x.ui.platform_services.{
+    FileDialogMode,
+    FileDialogRequest,
+    FileDialogResult,
+    FileFilter,
+}
+
+// =============================================================================
+// Mock Wire Dispatchers (Pure Kova, Zero OS UI Side Effects)
+// =============================================================================
+
+fn dispatch_accept_single(call: FileDialogWireCall) -> FileDialogWireResponse {
+    let mut paths = Vec[String].new()
+    if call.mode == FILE_DIALOG_MODE_OPEN_DIRECTORY {
+        assert(call.title == "Select Workspace")
+        paths.push("/home/dev/workspace")
+    } else if call.mode == FILE_DIALOG_MODE_SAVE_FILE {
+        assert(call.title == "Export Report")
+        assert(call.default_dir == "/home/dev/exports")
+        assert(call.default_name == "report.pdf")
+        assert(call.filters_spec == "PDF\tpdf")
+        assert_eq(call.flags, FILE_DIALOG_FLAG_SHOW_HIDDEN)
+        paths.push("/home/dev/exports/report.pdf")
+    } else if call.flags == FILE_DIALOG_FLAG_SHOW_HIDDEN {
+        assert(call.title == "Open Hidden")
+        paths.push("/home/dev/.env.local")
+    } else {
+        assert(call.title == "Open Note")
+        assert(call.default_dir == "/home/dev/docs")
+        assert(call.filters_spec == "Markdown\tmd")
+        assert_eq(call.flags, FILE_DIALOG_FLAG_NONE)
+        paths.push("/home/dev/docs/notes.md")
+    }
+    return FileDialogWireResponse.accepted(encode_nul_separated_paths(paths.as_slice()))
+}
+
+fn dispatch_accept_multiple(call: FileDialogWireCall) -> FileDialogWireResponse {
+    assert(call.title == "Select Sources" || call.title == "Open One" || call.title == "Pick Folder" || call.title == "Save One")
+    let mut paths = Vec[String].new()
+    paths.push("/workspace/src/main.kova")
+    paths.push("/workspace/src/中文文档.md")
+    paths.push("/workspace/src/path with spaces.txt")
+    return FileDialogWireResponse.accepted(encode_nul_separated_paths(paths.as_slice()))
+}
+
+fn dispatch_cancelled(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.cancelled()
+}
+
+fn dispatch_unavailable(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.unavailable()
+}
+
+fn dispatch_error(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.error_msg("COM initialization failed")
+}
+
+fn dispatch_buffer_too_small(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.buffer_too_small(131072)
+}
+
+fn dispatch_accept_empty(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.accepted(Vec[u8].new())
+}
+
+// =============================================================================
+// 1. Wire Encoding, Extension Normalization & Path Roundtrip Tests
+// =============================================================================
+
+@test("file dialog mode, filter wire encoding, and extension normalization")
+fn test_mode_and_filter_encoding() -> void {
+    assert_eq(encode_file_dialog_mode(FileDialogMode.OpenFile), FILE_DIALOG_MODE_OPEN_FILE)
+    assert_eq(encode_file_dialog_mode(FileDialogMode.OpenMultiple), FILE_DIALOG_MODE_OPEN_MULTIPLE)
+    assert_eq(encode_file_dialog_mode(FileDialogMode.OpenDirectory), FILE_DIALOG_MODE_OPEN_DIRECTORY)
+    assert_eq(encode_file_dialog_mode(FileDialogMode.SaveFile), FILE_DIALOG_MODE_SAVE_FILE)
+
+    // Direct extension normalization checks.
+    assert(normalize_filter_extension("kova") == "kova")
+    assert(normalize_filter_extension(".kova") == "kova")
+    assert(normalize_filter_extension("*.kova") == "kova")
+    assert(normalize_filter_extension("..tar.gz") == "tar.gz")
+    assert(normalize_filter_extension("*") == "*")
+    assert(normalize_filter_extension("*.*") == "*")
+    assert(normalize_filter_extension(".*") == "*")
+    assert(normalize_filter_extension("txt;*.exe") == "")
+    assert(normalize_filter_extension("a?b") == "")
+    assert(normalize_filter_extension("a:b") == "")
+    assert(normalize_filter_extension("...") == "")
+
+    let empty_filters = Vec[FileFilter].new()
+    assert(encode_file_filters_spec(empty_filters.as_slice()) == "")
+
+    let mut exts1 = Vec[String].new()
+    exts1.push(".kova")
+    exts1.push("*.md")
+    exts1.push("bad;ext")
+    let mut exts2 = Vec[String].new()
+    exts2.push("json")
+    let mut exts3 = Vec[String].new()
+    exts3.push("*.*")
+
+    let mut filters = Vec[FileFilter].new()
+    filters.push(FileFilter.new("Kova Sources", move exts1))
+    filters.push(FileFilter.new("JSON Files", move exts2))
+    filters.push(FileFilter.new("All Files", move exts3))
+
+    let encoded = encode_file_filters_spec(filters.as_slice())
+    assert(encoded == "Kova Sources\tkova\tmd\nJSON Files\tjson\nAll Files\t*")
+}
+
+@test("NUL-separated UTF-8 path encode and decode roundtrip plus boundary NULs")
+fn test_nul_separated_paths_roundtrip() -> void {
+    let mut paths = Vec[String].new()
+    paths.push("/tmp/alpha.kova")
+    paths.push("C:\\Users\\Dev\\My File.txt")
+    paths.push("/home/user/项目/设计稿.pdf")
+
+    let wire = encode_nul_separated_paths(paths.as_slice())
+    match decode_nul_separated_paths(wire.as_slice()) {
+        Ok(move decoded) => {
+            assert_eq(decoded.len(), 3)
+            assert(decoded.index_get(0) == "/tmp/alpha.kova")
+            assert(decoded.index_get(1) == "C:\\Users\\Dev\\My File.txt")
+            assert(decoded.index_get(2) == "/home/user/项目/设计稿.pdf")
+        },
+        Err(_) => { assert_msg(false, "expected Ok decoded paths") },
+    }
+
+    // Empty buffer decodes to 0 paths.
+    let empty = Vec[u8].new()
+    match decode_nul_separated_paths(empty.as_slice()) {
+        Ok(move decoded) => { assert_eq(decoded.len(), 0) },
+        Err(_) => { assert_msg(false, "expected Ok empty paths") },
+    }
+
+    // Leading, consecutive, and trailing NUL separators are skipped cleanly.
+    let mut raw = Vec[u8].new()
+    raw.push(0)
+    raw.push(47) // '/'
+    raw.push(97) // 'a'
+    raw.push(0)
+    raw.push(0)
+    raw.push(47) // '/'
+    raw.push(98) // 'b'
+    raw.push(0)
+    match decode_nul_separated_paths(raw.as_slice()) {
+        Ok(move decoded) => {
+            assert_eq(decoded.len(), 2)
+            assert(decoded.index_get(0) == "/a")
+            assert(decoded.index_get(1) == "/b")
+        },
+        Err(_) => { assert_msg(false, "expected Ok decoded paths with extra NULs") },
+    }
+}
+
+// =============================================================================
+// 2. Native Wire Response Decoding, Invalid UTF-8 & Malformed Payload Tests
+// =============================================================================
+
+@test("wire response decoding covers accepted, cancelled, unavailable, error, overflow, and invalid UTF-8")
+fn test_decode_wire_responses() -> void {
+    assert_eq(FILE_DIALOG_FLAG_NONE, 0)
+    assert_eq(FILE_DIALOG_STATUS_ACCEPTED, 0)
+    assert_eq(FILE_DIALOG_STATUS_CANCELLED, 1)
+    assert_eq(FILE_DIALOG_STATUS_UNAVAILABLE, 2)
+    assert_eq(FILE_DIALOG_STATUS_ERROR, -1)
+    assert_eq(FILE_DIALOG_STATUS_BUFFER_TOO_SMALL, -2)
+
+    // Unavailable returns None to trigger headless fallback.
+    let u = decode_wire_response(FileDialogMode.OpenFile, FileDialogWireResponse.unavailable())
+    match u {
+        None => {},
+        Some(_) => { assert_msg(false, "expected None for Unavailable") },
+    }
+
+    // Cancelled returns Some(Cancelled).
+    let c = decode_wire_response(FileDialogMode.OpenFile, FileDialogWireResponse.cancelled())
+    match c {
+        Some(move r) => { assert(r.is_cancelled()) },
+        None => { assert_msg(false, "expected Some(Cancelled)") },
+    }
+
+    // Error propagates message.
+    let e = decode_wire_response(
+        FileDialogMode.SaveFile,
+        FileDialogWireResponse.error_msg("access denied"),
+    )
+    match e {
+        Some(.Error(msg)) => { assert(msg == "access denied") },
+        _ => { assert_msg(false, "expected Some(Error)") },
+    }
+
+    // BufferTooSmall returns Error.
+    let o = decode_wire_response(
+        FileDialogMode.OpenMultiple,
+        FileDialogWireResponse.buffer_too_small(99999),
+    )
+    match o {
+        Some(move r) => { assert(r.is_error()) },
+        None => { assert_msg(false, "expected Some(Error) for BufferTooSmall") },
+    }
+
+    // Invalid UTF-8 bytes ([0xff, 0xfe]) in Accepted payload fail closed.
+    let mut bad_utf8 = Vec[u8].new()
+    bad_utf8.push(255)
+    bad_utf8.push(254)
+    match decode_wire_response(FileDialogMode.OpenFile, FileDialogWireResponse.accepted(move bad_utf8)) {
+        Some(.Error(msg)) => { assert(msg == "native file dialog returned invalid UTF-8 path") },
+        _ => { assert_msg(false, "expected fail-closed Error for invalid UTF-8 Accepted payload") },
+    }
+
+    // Truncated multi-byte UTF-8 ([0xe4, 0xb8]) in Accepted payload fails closed.
+    let mut trunc_utf8 = Vec[u8].new()
+    trunc_utf8.push(228)
+    trunc_utf8.push(184)
+    match decode_wire_response(FileDialogMode.OpenFile, FileDialogWireResponse.accepted(move trunc_utf8)) {
+        Some(.Error(msg)) => { assert(msg == "native file dialog returned invalid UTF-8 path") },
+        _ => { assert_msg(false, "expected fail-closed Error for truncated UTF-8 Accepted payload") },
+    }
+
+    // Invalid UTF-8 bytes in Error payload fall back to default error message.
+    let mut bad_err = Vec[u8].new()
+    bad_err.push(255)
+    bad_err.push(254)
+    let bad_err_resp = FileDialogWireResponse {
+        status: FILE_DIALOG_STATUS_ERROR,
+        payload: move bad_err,
+        required_len: 2,
+    }
+    match decode_wire_response(FileDialogMode.OpenFile, move bad_err_resp) {
+        Some(.Error(msg)) => { assert(msg == "native file dialog failed") },
+        _ => { assert_msg(false, "expected default error fallback for invalid UTF-8 Error payload") },
+    }
+
+    // All-NUL payload [0, 0, 0] in Accepted is rejected as empty paths error.
+    let mut all_nul = Vec[u8].new()
+    all_nul.push(0)
+    all_nul.push(0)
+    all_nul.push(0)
+    match decode_wire_response(FileDialogMode.OpenFile, FileDialogWireResponse.accepted(move all_nul)) {
+        Some(.Error(msg)) => { assert(msg == "native file dialog returned no paths") },
+        _ => { assert_msg(false, "expected Error for all-NUL Accepted payload") },
+    }
+
+    // Unknown error status with empty payload falls back cleanly.
+    let unknown_resp = FileDialogWireResponse {
+        status: -99,
+        payload: Vec[u8].new(),
+        required_len: 0,
+    }
+    match decode_wire_response(FileDialogMode.OpenFile, move unknown_resp) {
+        Some(.Error(msg)) => { assert(msg == "native file dialog failed") },
+        _ => { assert_msg(false, "expected default error for unknown status with empty payload") },
+    }
+}
+
+@test("native bridge enforces single-selection cardinality and rejects empty accepted payloads")
+fn test_native_bridge_cardinality_and_empty_guard() -> void {
+    let mut bridge = DesktopFileDialogBridge.new()
+
+    // OpenMultiple accepts 3 paths including Unicode and spaces.
+    let r_multi = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenMultiple, "Select Sources"),
+        dispatch_accept_multiple,
+    )
+    match r_multi {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 3)
+            assert(paths.index_get(0) == "/workspace/src/main.kova")
+            assert(paths.index_get(1) == "/workspace/src/中文文档.md")
+            assert(paths.index_get(2) == "/workspace/src/path with spaces.txt")
+        },
+        _ => { assert_msg(false, "expected Accepted(3 paths)") },
+    }
+
+    // OpenFile, OpenDirectory, and SaveFile reject multi-path payloads.
+    let r_open_bad = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Open One"),
+        dispatch_accept_multiple,
+    )
+    assert(r_open_bad.is_error())
+
+    let r_dir_bad = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenDirectory, "Pick Folder"),
+        dispatch_accept_multiple,
+    )
+    assert(r_dir_bad.is_error())
+
+    let r_save_bad = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.SaveFile, "Save One"),
+        dispatch_accept_multiple,
+    )
+    assert(r_save_bad.is_error())
+
+    // Empty Accepted payload is treated as an Error, not silent empty Accepted.
+    let r_empty_acc = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Empty"),
+        dispatch_accept_empty,
+    )
+    assert(r_empty_acc.is_error())
+    assert_eq(bridge.native_calls, 5)
+    assert_eq(bridge.fallback_calls, 0)
+}
+
+// =============================================================================
+// 3. Modes, Wire Field Forwarding, Automatic Headless Fallback & Validation Tests
+// =============================================================================
+
+@test("bridge forwards all wire fields for OpenFile, OpenDirectory, SaveFile, and show_hidden")
+fn test_modes_and_show_hidden_flag() -> void {
+    let mut bridge = DesktopFileDialogBridge.new()
+
+    // OpenFile (default show_hidden = false) with default_dir and filter.
+    let mut md_exts = Vec[String].new()
+    md_exts.push(".md")
+    let mut open_filters = Vec[FileFilter].new()
+    open_filters.push(FileFilter.new("Markdown", move md_exts))
+    let open_req = FileDialogRequest {
+        mode: FileDialogMode.OpenFile,
+        title: "Open Note",
+        default_dir: "/home/dev/docs",
+        default_name: "",
+        filters: move open_filters,
+    }
+    match bridge.show_with_dispatcher(move open_req, dispatch_accept_single) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/home/dev/docs/notes.md")
+        },
+        _ => { assert_msg(false, "expected OpenFile Accepted") },
+    }
+
+    // OpenFile with show_hidden = true.
+    bridge.set_show_hidden(true)
+    match bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Open Hidden"),
+        dispatch_accept_single,
+    ) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/home/dev/.env.local")
+        },
+        _ => { assert_msg(false, "expected hidden file Accepted") },
+    }
+
+    // OpenDirectory.
+    match bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenDirectory, "Select Workspace"),
+        dispatch_accept_single,
+    ) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/home/dev/workspace")
+        },
+        _ => { assert_msg(false, "expected OpenDirectory Accepted") },
+    }
+
+    // SaveFile with default_dir, default_name, filters, and show_hidden.
+    let mut pdf_exts = Vec[String].new()
+    pdf_exts.push("*.pdf")
+    let mut save_filters = Vec[FileFilter].new()
+    save_filters.push(FileFilter.new("PDF", move pdf_exts))
+    let save_req = FileDialogRequest {
+        mode: FileDialogMode.SaveFile,
+        title: "Export Report",
+        default_dir: "/home/dev/exports",
+        default_name: "report.pdf",
+        filters: move save_filters,
+    }
+    match bridge.show_with_dispatcher(move save_req, dispatch_accept_single) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/home/dev/exports/report.pdf")
+        },
+        _ => { assert_msg(false, "expected SaveFile Accepted") },
+    }
+
+    // Native cancel & native error do NOT trigger headless fallback.
+    let r_cancel = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Cancel"),
+        dispatch_cancelled,
+    )
+    assert(r_cancel.is_cancelled())
+
+    let r_err = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Err"),
+        dispatch_error,
+    )
+    assert(r_err.is_error())
+
+    let r_small = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "TooSmall"),
+        dispatch_buffer_too_small,
+    )
+    assert(r_small.is_error())
+    assert_eq(bridge.fallback_calls, 0)
+}
+
+@test("automatic fallback to HeadlessPlatformMock, empty Accepted guard, and validation")
+fn test_automatic_headless_fallback_and_validation() -> void {
+    let mut bridge = DesktopFileDialogBridge.new()
+
+    let mut mock_paths = Vec[String].new()
+    mock_paths.push("/headless/workspace")
+    bridge.enqueue_mock_result(FileDialogResult.Accepted(move mock_paths))
+
+    // Unavailable triggers fallback into HeadlessPlatformMock.
+    let r1 = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenDirectory, "Pick Workspace"),
+        dispatch_unavailable,
+    )
+    match r1 {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/headless/workspace")
+        },
+        _ => { assert_msg(false, "expected fallback Accepted from HeadlessPlatformMock") },
+    }
+    assert_eq(bridge.native_calls, 1)
+    assert_eq(bridge.fallback_calls, 1)
+    assert_eq(bridge.mock.dialog_history.len(), 1)
+
+    // Unavailable fallback converts empty mock Accepted([]) into Error.
+    bridge.enqueue_mock_result(FileDialogResult.Accepted(Vec[String].new()))
+    match bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Empty Mock"),
+        dispatch_unavailable,
+    ) {
+        .Error(msg) => { assert(msg == "file dialog returned no paths") },
+        _ => { assert_msg(false, "expected Error for empty mock Accepted on fallback") },
+    }
+    assert_eq(bridge.native_calls, 2)
+    assert_eq(bridge.fallback_calls, 2)
+
+    // Subsequent Unavailable with empty mock queue returns Cancelled.
+    let r2 = bridge.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Pick File"),
+        dispatch_unavailable,
+    )
+    assert(r2.is_cancelled())
+    assert_eq(bridge.native_calls, 3)
+    assert_eq(bridge.fallback_calls, 3)
+
+    // Explicit HeadlessOnly bypasses native dispatcher completely.
+    let mut headless = DesktopFileDialogBridge.headless()
+    let mut h_paths = Vec[String].new()
+    h_paths.push("/ci/output.json")
+    headless.enqueue_mock_result(FileDialogResult.Accepted(move h_paths))
+    match headless.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.SaveFile, "Save CI"),
+        dispatch_error,
+    ) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/ci/output.json")
+        },
+        _ => { assert_msg(false, "expected HeadlessOnly Accepted") },
+    }
+    assert_eq(headless.native_calls, 0)
+    assert_eq(headless.fallback_calls, 1)
+
+    // HeadlessOnly also converts empty mock Accepted([]) into Error.
+    headless.enqueue_mock_result(FileDialogResult.Accepted(Vec[String].new()))
+    match headless.show_with_dispatcher(
+        FileDialogRequest.new(FileDialogMode.OpenFile, "Empty Headless"),
+        dispatch_error,
+    ) {
+        .Error(msg) => { assert(msg == "file dialog returned no paths") },
+        _ => { assert_msg(false, "expected Error for empty mock Accepted in HeadlessOnly") },
+    }
+    assert_eq(headless.native_calls, 0)
+    assert_eq(headless.fallback_calls, 2)
+
+    // Invalid requests fail BEFORE invoking native or mock backends.
+    let bad_req = FileDialogRequest {
+        mode: FileDialogMode.SaveFile,
+        title: "Save",
+        default_dir: "",
+        default_name: "../evil.txt",
+        filters: Vec[FileFilter].new(),
+    }
+    let r_bad = bridge.show_with_dispatcher(move bad_req, dispatch_accept_single)
+    assert(r_bad.is_error())
+    assert_eq(bridge.native_calls, 3)
+    assert_eq(bridge.fallback_calls, 3)
+}

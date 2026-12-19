@@ -1,0 +1,156 @@
+import std.os.{args}
+import std.time.{Instant}
+import std.collections.{Vec}
+import std.text.{byte_len, byte_at}
+import x.dev.fast_refresh.{ArtifactContract, classify_refresh_path, FastRefreshPath}
+import x.dev.hot_reload_state.{HotReloadVault, RestoreOutcome, decode_vault}
+import x.ui.obs_bridge.{UiObsRecorder}
+
+fn mix(hash: u64, value: u64) -> u64 {
+    let mut h = hash
+    let mut v = value
+    for i in 0..8 {
+        h = (h ^ (v & 255)).wrapping_mul(1099511628211)
+        v = v >> 8
+    }
+    return h
+}
+
+fn contract(n: u64, change: i64) -> ArtifactContract {
+    return ArtifactContract {
+        view_hir_digest: n, code_cgu_digest: if change == 1 { n } else { 0 },
+        state_layout_fingerprint: if change == 2 { n } else { 0 },
+        callback_sig_digest: 1, capture_contract_digest: 2,
+    }
+}
+
+// Both arms compute the same frame output. Alternate their order between batches.
+@io
+fn measure(mut recorder: UiObsRecorder, start: u64) -> (i64, u64) {
+    let mut state = start
+    let t = Instant.now()
+    for i in 0..100 {
+        let seq = start + builtin.lossy_to[u64](i)
+        let tick = seq * 10000
+        recorder.emit_frame_begin(tick, seq, 16666667)
+        state = mix(state, seq)
+        recorder.emit_reactive_flush(tick + 1, state % 32, 2, 1)
+        recorder.emit_frame_end(tick + 2, seq, 8000000, 16666667, 2)
+    }
+    return (t.elapsed_ns(), state)
+}
+
+// Nearest-rank quantiles without mutating the measured samples.
+fn percentile(samples: []i64, permille: i64) -> f64 {
+    let rank = (samples.len() * permille + 999) / 1000
+    let mut lo: i64 = 0
+    let mut hi: i64 = 0
+    for n in samples { if n > hi { hi = n } }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let mut count: i64 = 0
+        for n in samples { if n <= mid { count = count + 1 } }
+        if count < rank { lo = mid + 1 } else { hi = mid }
+    }
+    return builtin.lossy_to[f64](lo) / 1000.0
+}
+
+@io
+fn report(suite: String, scale: String, hash: u64, samples: []i64, metrics: String) -> void {
+    let mut ns: i64 = 0
+    for n in samples { ns = ns + n }
+    let ms = builtin.lossy_to[f64](ns) / 1000000.0
+    let rate = builtin.lossy_to[f64](samples.len()) * 1000.0 / ms
+    let median = percentile(samples, 500)
+    let p99 = percentile(samples, 990)
+    let p999 = percentile(samples, 999)
+    println("UI_BENCH_JSON {" + f"\"suite\":\"{suite}\",\"scale\":\"{scale}\",\"checksum\":{hash},\"total_ms\":{ms},\"p50_us\":{median},\"p99_us\":{p99},\"p999_us\":{p999},\"ops_per_sec\":{rate},\"metrics\":" + "{" + metrics + "}}")
+}
+
+@io
+fn main() -> void {
+    let argv = args()
+    let smoke = argv.len() >= 2 && argv.index_get(argv.len() - 1) == "smoke"
+    let scale = if smoke { "smoke" } else { "default" }
+    let slots: i64 = if smoke { 200 } else { 1000 }
+    let frames: i64 = if smoke { 2000 } else { 20000 }
+    let mut vault = HotReloadVault.new()
+    let started = vault.begin_reload(1)
+    assert(started)
+    let mut h: u64 = 14695981039346656037
+    let base = contract(0, 0)
+    let refresh_start = Instant.now()
+    for i in 0..slots {
+        let n = builtin.lossy_to[u64](i + 1)
+        let next = contract(n, i % 3)
+        let path: i64 = match classify_refresh_path(base, next) {
+            .Path0 => 0,
+            .PathA => 1,
+            .PathB => 2,
+        }
+        assert(path == i % 3)
+        h = mix(h, builtin.lossy_to[u64](path))
+    }
+    let refresh_ns = refresh_start.elapsed_ns()
+    for i in 0..slots {
+        let saved = vault.preserve(f"scroll-{i}", builtin.lossy_to[u64](i + 1), f"offset={i}")
+        assert(saved)
+    }
+    let t = Instant.now()
+    let wire = vault.encode_vault()
+    let mut decoded = decode_vault(wire) catch { assert_msg(false, "KLHP1 decode"); return }
+    match decoded.restore("scroll-0", 99) {
+        .SchemaMismatch(old, next, generation) => {
+            assert(old == 1 && next == 99)
+            h = mix(mix(h, old), next)
+        },
+        _ => { assert(false) },
+    }
+    for i in 0..slots {
+        match decoded.restore(f"scroll-{i}", builtin.lossy_to[u64](i + 1)) {
+            .Restored(payload) => {
+                assert(payload == f"offset={i}")
+                for j in 0..byte_len(payload) {
+                    h = (h ^ builtin.to[u64](byte_at(payload, j))).wrapping_mul(1099511628211)
+                }
+            },
+            _ => { assert_msg(false, "restore") },
+        }
+    }
+    let vault_ms = builtin.lossy_to[f64](t.elapsed_ns()) / 1000000.0
+    let mut on = UiObsRecorder.new(4092, true)
+    let mut off = UiObsRecorder.new(4092, false)
+    let mut samples = Vec[i64].new()
+    let mut enabled = Vec[i64].new()
+    let mut disabled = Vec[i64].new()
+    let mut on_ns: i64 = 0
+    let mut off_ns: i64 = 0
+    for batch in 0..(frames / 100) {
+        let start = builtin.lossy_to[u64](batch * 100)
+        for arm in 0..2 {
+            let active = (batch + arm) % 2 == 0
+            let (ns, output) = if active { measure(mut on, start) } else { measure(mut off, start) }
+            if active {
+                on_ns += ns
+                enabled.push(ns)
+            } else {
+                off_ns += ns
+                disabled.push(ns)
+            }
+            samples.push(ns)
+            h = mix(h, output)
+        }
+    }
+    let summary = on.summarize()
+    let events = summary.retained_records + summary.dropped_events
+    assert(events == builtin.lossy_to[u64](frames * 3) && off.summarize().retained_records == 0)
+    h = mix(mix(mix(h, events), summary.total_frames), summary.reactive_flushes)
+    assert(off_ns > 0)
+    let delta = builtin.lossy_to[f64](on_ns - off_ns)
+    let overhead = delta * 100.0 / builtin.lossy_to[f64](off_ns)
+    let cost = delta / builtin.lossy_to[f64](events)
+    let on_us = percentile(enabled.as_slice(), 500) / 100.0
+    let off_us = percentile(disabled.as_slice(), 500) / 100.0
+    let metrics = f"\"slots\":{slots},\"classification_ns\":{refresh_ns},\"vault_roundtrip_ms\":{vault_ms},\"frames_per_arm\":{frames},\"obs_events\":{events},\"obs_off_ns\":{off_ns},\"obs_on_ns\":{on_ns},\"obs_off_p50_us\":{off_us},\"obs_on_p50_us\":{on_us},\"obs_overhead_pct\":{overhead},\"ns_per_obs_event\":{cost}"
+    report("u7-dev-obs-overhead", scale, h, samples.as_slice(), metrics)
+}

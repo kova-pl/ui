@@ -1,0 +1,376 @@
+package tests.pure_kova.test_r8_supervisor_join
+
+import std.sync.{Channel, Completion}
+import std.task.{TaskMgr}
+import std.time.{Deadline, Instant}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.app.supervisor.{ResourceClass, Supervisor, SupervisorJob}
+
+struct EmptyJob {}
+impl SupervisorJob for EmptyJob {
+    @io
+    fn run(move self) -> void {}
+}
+
+struct ReportJob { out: Channel[i64], value: i64 }
+impl SupervisorJob for ReportJob {
+    @io
+    fn run(move self) -> void {
+        assert(self.out.send(self.value).is_ok())
+    }
+}
+
+struct ParkedJob { started: Completion, parked: Completion }
+impl SupervisorJob for ParkedJob {
+    @io
+    fn run(move self) -> void {
+        self.started.complete()
+        self.parked.wait() catch { return }
+        assert_msg(false, "worker unexpectedly resumed without cancellation")
+    }
+}
+
+@io
+fn large_limit_zero_jobs() -> void {
+    let app = AppScopes.create(4, 4) catch { assert(false); return }
+    let scope = app.open(app.root(), ScopeKind.Operation) catch { assert(false); return }
+    let tasks = TaskMgr.local(1)
+    defer tasks.destroy()
+
+    let create_start = Instant.now()
+    let group = Supervisor.create(app, scope, ResourceClass.Background, tasks, 65536, 1024) catch {
+        assert(false)
+        return
+    }
+    let create_ns = builtin.lossy_to[i64](create_start.elapsed_ns())
+
+    let join_start = Instant.now()
+    let rc = group.join()
+    let join_ns = builtin.lossy_to[i64](join_start.elapsed_ns())
+
+    assert_eq(rc, 0)
+    assert(create_ns >= 0)
+    assert(join_ns >= 0)
+    assert(!app.is_open(scope))
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 0)
+    assert_eq(group.usage().canceled, 0)
+    assert(app.retire(scope).is_ok())
+    group.destroy()
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+    println(f"r8_supervisor_join case=large_limit_zero_jobs limit=65536 create_ns={create_ns} join_ns={join_ns}")
+}
+
+@io
+fn large_limit_single_normal_job() -> void {
+    let app = AppScopes.create(4, 4) catch { assert(false); return }
+    let scope = app.open(app.root(), ScopeKind.Operation) catch { assert(false); return }
+    let tasks = TaskMgr.local(1)
+    defer tasks.destroy()
+    let out = Channel[i64].new(1)
+    defer out.destroy()
+
+    let create_start = Instant.now()
+    let group = Supervisor.create(app, scope, ResourceClass.Background, tasks, 65536, 1024) catch {
+        assert(false)
+        return
+    }
+    let create_ns = builtin.lossy_to[i64](create_start.elapsed_ns())
+
+    let job = group.spawn(24, false, ReportJob { out: out, value: 99 }) catch { assert(false); return }
+    assert(tasks.join(Deadline.none()))
+    assert_eq(out.try_recv() ?? -1, 99)
+    assert(group.claim(job))
+
+    let join_start = Instant.now()
+    let rc = group.join()
+    let join_ns = builtin.lossy_to[i64](join_start.elapsed_ns())
+
+    assert_eq(rc, 0)
+    assert(create_ns >= 0)
+    assert(join_ns >= 0)
+    assert(group.inspect(job).is_none())
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 1)
+    assert_eq(group.usage().canceled, 0)
+    assert(app.retire(scope).is_ok())
+    group.destroy()
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+    println(f"r8_supervisor_join case=large_limit_single_normal_job limit=65536 create_ns={create_ns} join_ns={join_ns}")
+}
+
+@io
+fn mixed_normal_and_external_jobs() -> void {
+    let app = AppScopes.create(4, 8) catch { assert(false); return }
+    let scope = app.open(app.root(), ScopeKind.Connection) catch { assert(false); return }
+    let tasks = TaskMgr.local(4)
+    defer tasks.destroy()
+    let group = Supervisor.create(app, scope, ResourceClass.External, tasks, 1024, 256) catch {
+        assert(false)
+        return
+    }
+
+    let j0 = group.spawn(10, false, EmptyJob {}) catch { assert(false); return }
+    let j1 = group.spawn(20, true, EmptyJob {}) catch { assert(false); return }
+    let j2 = group.spawn(30, false, EmptyJob {}) catch { assert(false); return }
+    let j3 = group.spawn(40, true, EmptyJob {}) catch { assert(false); return }
+    assert(tasks.join(Deadline.none()))
+
+    assert_eq(group.join(), 0)
+    assert(group.inspect(j0).is_none())
+    assert(group.inspect(j2).is_none())
+    let s1 = group.inspect(j1) ?? { assert(false); return }
+    let s3 = group.inspect(j3) ?? { assert(false); return }
+    assert(s1.joined && !s1.external_done && !s1.canceled)
+    assert(s3.joined && !s3.external_done && !s3.canceled)
+    assert_eq(group.usage().jobs, 2)
+    assert_eq(group.usage().bytes, 60)
+    assert_eq(group.usage().finalized, 2)
+    assert_eq(group.usage().canceled, 0)
+    assert(app.retire(scope).is_err())
+
+    assert(group.external_final(j1))
+    assert(group.inspect(j1).is_none())
+    assert_eq(group.usage().jobs, 1)
+    assert_eq(group.usage().bytes, 40)
+    assert_eq(group.usage().finalized, 3)
+    assert(app.retire(scope).is_err())
+
+    assert(group.external_final(j3))
+    assert(group.inspect(j3).is_none())
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 4)
+    assert(app.retire(scope).is_ok())
+    group.destroy()
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn sparse_slots_and_high_index_live_job() -> void {
+    let app = AppScopes.create(4, 16) catch { assert(false); return }
+    let scope = app.open(app.root(), ScopeKind.Connection) catch { assert(false); return }
+    let tasks = TaskMgr.local(6)
+    defer tasks.destroy()
+    let group = Supervisor.create(app, scope, ResourceClass.External, tasks, 4096, 512) catch {
+        assert(false)
+        return
+    }
+
+    let j0 = group.spawn(10, false, EmptyJob {}) catch { assert(false); return }
+    let j1 = group.spawn(10, false, EmptyJob {}) catch { assert(false); return }
+    let j2 = group.spawn(20, true, EmptyJob {}) catch { assert(false); return }
+    let j3 = group.spawn(10, false, EmptyJob {}) catch { assert(false); return }
+    let j4 = group.spawn(40, true, EmptyJob {}) catch { assert(false); return }
+    assert(tasks.join(Deadline.none()))
+
+    assert_eq(group.join(), 0)
+    assert(group.inspect(j0).is_none())
+    assert(group.inspect(j1).is_none())
+    assert(group.inspect(j3).is_none())
+    assert_eq(group.usage().jobs, 2)
+    assert_eq(group.usage().bytes, 60)
+    assert_eq(group.usage().finalized, 3)
+
+    // Remove lower-index external slot so slots 0..3 are empty while slot 4 remains live.
+    assert(group.external_final(j2))
+    assert(group.inspect(j2).is_none())
+    assert_eq(group.usage().jobs, 1)
+    assert_eq(group.usage().bytes, 40)
+    assert_eq(group.usage().finalized, 4)
+
+    // Re-joining with jobs.len() == 1 and live slot at index 4 must still visit slot 4 cleanly.
+    let _ = group.join()
+    let s4 = group.inspect(j4) ?? { assert(false); return }
+    assert(s4.joined && !s4.external_done && !s4.canceled && s4.epoch > 0)
+    assert_eq(group.usage().jobs, 1)
+    assert_eq(group.usage().bytes, 40)
+    assert_eq(group.usage().finalized, 4)
+
+    assert(group.external_final(j4))
+    assert(!group.external_final(j4))
+    assert(group.inspect(j4).is_none())
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 5)
+    assert(app.retire(scope).is_ok())
+    group.destroy()
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn canceled_group_waits_for_external_receipt() -> void {
+    let tasks = TaskMgr.isolated(1, 2)
+    defer tasks.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let parked = Completion.create()
+    defer parked.destroy()
+    let app = AppScopes.create(4, 4) catch { assert(false); return }
+    let conn = app.open(app.root(), ScopeKind.Connection) catch { assert(false); return }
+    let session = app.open(conn, ScopeKind.Session) catch { assert(false); return }
+    let group = Supervisor.create(app, session, ResourceClass.Session, tasks, 1024, 64) catch {
+        assert(false)
+        return
+    }
+
+    let job = group.spawn(32, true, ParkedJob { started: started, parked: parked }) catch {
+        assert(false)
+        return
+    }
+    started.wait() catch { assert(false); return }
+    group.cancel()
+    assert(!group.claim(job))
+    assert_eq(group.usage().canceled, 1)
+
+    assert_eq(group.join(), -1)
+    let snap = group.inspect(job) ?? { assert(false); return }
+    assert(snap.joined && snap.canceled && !snap.external_done)
+    assert_eq(group.usage().jobs, 1)
+    assert_eq(group.usage().bytes, 32)
+    assert_eq(group.usage().canceled, 1)
+    assert_eq(group.usage().finalized, 0)
+    assert(app.retire(session).is_err())
+
+    assert(group.external_final(job))
+    assert(!group.external_final(job))
+    assert(group.inspect(job).is_none())
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 1)
+    group.destroy()
+    assert(app.retire(session).is_ok())
+    assert(app.close(conn) && app.retire(conn).is_ok())
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn duplicate_external_receipts() -> void {
+    let app = AppScopes.create(4, 8) catch { assert(false); return }
+    let scope = app.open(app.root(), ScopeKind.Connection) catch { assert(false); return }
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    let group = Supervisor.create(app, scope, ResourceClass.External, tasks, 1024, 128) catch {
+        assert(false)
+        return
+    }
+
+    let j_pre = group.spawn(16, true, EmptyJob {}) catch { assert(false); return }
+    let j_post = group.spawn(24, true, EmptyJob {}) catch { assert(false); return }
+    assert(tasks.join(Deadline.none()))
+
+    // Duplicate receipt before join.
+    assert(group.external_final(j_pre))
+    assert(!group.external_final(j_pre))
+    let pre_snap = group.inspect(j_pre) ?? { assert(false); return }
+    assert(!pre_snap.joined && pre_snap.external_done)
+    assert_eq(group.usage().jobs, 2)
+    assert_eq(group.usage().bytes, 40)
+    assert_eq(group.usage().finalized, 0)
+
+    assert_eq(group.join(), 0)
+    assert(group.inspect(j_pre).is_none())
+    assert(!group.external_final(j_pre))
+    let post_snap = group.inspect(j_post) ?? { assert(false); return }
+    assert(post_snap.joined && !post_snap.external_done)
+    assert_eq(group.usage().jobs, 1)
+    assert_eq(group.usage().bytes, 24)
+    assert_eq(group.usage().finalized, 1)
+
+    // Duplicate receipt after join.
+    assert(group.external_final(j_post))
+    assert(!group.external_final(j_post))
+    assert(group.inspect(j_post).is_none())
+    assert_eq(group.usage().jobs, 0)
+    assert_eq(group.usage().bytes, 0)
+    assert_eq(group.usage().finalized, 2)
+    assert(app.retire(scope).is_ok())
+    group.destroy()
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn join_after_spawn_failures() -> void {
+    let app = AppScopes.create(6, 8) catch { assert(false); return }
+    let scope_a = app.open(app.root(), ScopeKind.Operation) catch { assert(false); return }
+    let scope_b = app.open(app.root(), ScopeKind.Operation) catch { assert(false); return }
+    let scope_c = app.open(app.root(), ScopeKind.Operation) catch { assert(false); return }
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+
+    let blocker = Supervisor.create(app, scope_a, ResourceClass.Background, tasks, 4, 64) catch {
+        assert(false)
+        return
+    }
+    let target = Supervisor.create(app, scope_b, ResourceClass.Background, tasks, 1024, 100) catch {
+        assert(false)
+        return
+    }
+    let empty_fail = Supervisor.create(app, scope_c, ResourceClass.Background, tasks, 1024, 100) catch {
+        assert(false)
+        return
+    }
+
+    let _ = blocker.spawn(8, false, EmptyJob {}) catch { assert(false); return }
+    let ok_job = target.spawn(25, false, EmptyJob {}) catch { assert(false); return }
+
+    // Byte budget refusal followed by TaskMgr capacity spawn failures.
+    assert(target.spawn(76, false, EmptyJob {}).is_err())
+    assert(target.spawn(10, false, EmptyJob {}).is_err())
+    assert(target.spawn(10, true, EmptyJob {}).is_err())
+    assert(empty_fail.spawn(10, false, EmptyJob {}).is_err())
+
+    assert_eq(target.usage().jobs, 1)
+    assert_eq(target.usage().bytes, 25)
+    assert_eq(target.usage().refused, 1)
+    assert_eq(target.usage().spawn_failed, 2)
+    assert_eq(empty_fail.usage().jobs, 0)
+    assert_eq(empty_fail.usage().spawn_failed, 1)
+
+    assert(tasks.join(Deadline.none()))
+
+    assert_eq(target.join(), 0)
+    assert(target.inspect(ok_job).is_none())
+    assert_eq(target.usage().jobs, 0)
+    assert_eq(target.usage().bytes, 0)
+    assert_eq(target.usage().finalized, 1)
+    assert_eq(target.usage().refused, 1)
+    assert_eq(target.usage().spawn_failed, 2)
+    assert_eq(target.usage().canceled, 0)
+    assert(app.retire(scope_b).is_ok())
+    target.destroy()
+
+    assert_eq(empty_fail.join(), 0)
+    assert_eq(empty_fail.usage().jobs, 0)
+    assert_eq(empty_fail.usage().bytes, 0)
+    assert_eq(empty_fail.usage().finalized, 0)
+    assert_eq(empty_fail.usage().spawn_failed, 1)
+    assert(app.retire(scope_c).is_ok())
+    empty_fail.destroy()
+
+    assert_eq(blocker.join(), 0)
+    assert_eq(blocker.usage().finalized, 1)
+    assert(app.retire(scope_a).is_ok())
+    blocker.destroy()
+
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+fn main() -> void {
+    large_limit_zero_jobs()
+    large_limit_single_normal_job()
+    mixed_normal_and_external_jobs()
+    sparse_slots_and_high_index_live_job()
+    canceled_group_waits_for_external_receipt()
+    duplicate_external_receipts()
+    join_after_spawn_failures()
+}

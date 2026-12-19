@@ -5,7 +5,7 @@
 package x.ui.agent_views.patch_card
 
 import std.collections.{Vec}
-import std.mem.{PoolMgr}
+import std.mem.shared_handle.{LocalHandle}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
 import x.ui.surfaces.diff_surface.{DiffSurface, DiffSurfaceRow, DiffWordSpan}
@@ -25,6 +25,135 @@ pub struct PatchHunkStatus {
     pub action_slot: BlockDecorationSlot,
 }
 
+pub struct PatchRowLineInfo {
+    pub row_index: i64,
+    pub kind: DiffRowKind,
+    pub old_line_no: i64,
+    pub new_line_no: i64,
+}
+
+const SPC_I64_MAX: i64 = 9223372036854775807
+const SPC_MAX_HUNK_LINE: i64 = 4611686018427387903
+
+struct ParsedUInt {
+    ok: bool,
+    value: i64,
+    next_pos: i64,
+}
+
+struct ParsedHunkStart {
+    ok: bool,
+    old_start: i64,
+    new_start: i64,
+}
+
+fn spc_parse_bounded_uint(s: String, start: i64, n: i64, max_val: i64) -> ParsedUInt {
+    let mut pos = start
+    let mut acc: i64 = 0
+    let mut digits: i64 = 0
+    while pos < n {
+        let b = byte_at(s, pos)
+        if b < 48 || b > 57 {
+            break
+        }
+        let d = b - 48
+        if acc > (max_val - d) / 10 {
+            return ParsedUInt { ok: false, value: 0, next_pos: pos }
+        }
+        acc = acc * 10 + d
+        digits = digits + 1
+        pos = pos + 1
+    }
+    if digits == 0 {
+        return ParsedUInt { ok: false, value: 0, next_pos: start }
+    }
+    return ParsedUInt { ok: true, value: acc, next_pos: pos }
+}
+
+fn spc_parse_hunk_header(clean: String) -> ParsedHunkStart {
+    let n = byte_len(clean)
+    if n < 11 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    if byte_at(clean, 0) != 64 || byte_at(clean, 1) != 64 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    let mut pos: i64 = 2
+    if pos >= n || byte_at(clean, pos) != 32 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    while pos < n && byte_at(clean, pos) == 32 {
+        pos = pos + 1
+    }
+
+    // Old range: -<old_start>[,<old_count>]
+    if pos >= n || byte_at(clean, pos) != 45 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    pos = pos + 1
+    let old_start = spc_parse_bounded_uint(clean, pos, n, SPC_MAX_HUNK_LINE)
+    if !old_start.ok {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    pos = old_start.next_pos
+    if pos < n && byte_at(clean, pos) == 44 {
+        pos = pos + 1
+        let old_count = spc_parse_bounded_uint(clean, pos, n, SPC_I64_MAX)
+        if !old_count.ok {
+            return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+        }
+        pos = old_count.next_pos
+    }
+
+    // Separator space(s) before +<new_start>[,<new_count>]
+    if pos >= n || byte_at(clean, pos) != 32 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    while pos < n && byte_at(clean, pos) == 32 {
+        pos = pos + 1
+    }
+
+    // New range: +<new_start>[,<new_count>]
+    if pos >= n || byte_at(clean, pos) != 43 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    pos = pos + 1
+    let new_start = spc_parse_bounded_uint(clean, pos, n, SPC_MAX_HUNK_LINE)
+    if !new_start.ok {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    pos = new_start.next_pos
+    if pos < n && byte_at(clean, pos) == 44 {
+        pos = pos + 1
+        let new_count = spc_parse_bounded_uint(clean, pos, n, SPC_I64_MAX)
+        if !new_count.ok {
+            return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+        }
+        pos = new_count.next_pos
+    }
+
+    // Closing separator space(s) and "@@"
+    if pos >= n || byte_at(clean, pos) != 32 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    while pos < n && byte_at(clean, pos) == 32 {
+        pos = pos + 1
+    }
+    if pos + 2 > n || byte_at(clean, pos) != 64 || byte_at(clean, pos + 1) != 64 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+    pos = pos + 2
+    if pos < n && byte_at(clean, pos) != 32 && byte_at(clean, pos) != 9 {
+        return ParsedHunkStart { ok: false, old_start: 1, new_start: 1 }
+    }
+
+    return ParsedHunkStart {
+        ok: true,
+        old_start: old_start.value,
+        new_start: new_start.value,
+    }
+}
+
 fn spc_slice_str(s: String, start: i64, end: i64) -> String {
     let n = byte_len(s)
     let lo = if start < 0 { 0 } else if start > n { n } else { start }
@@ -39,72 +168,118 @@ fn spc_single_span(text: String, changed: bool) -> Vec[DiffWordSpan] {
     return v
 }
 
-// str_v layout: [0] file_path, [1] line_buf
-// us layout: [0] next_hunk_id, [1] cur_old_line, [2] cur_new_line, [3] alive
-struct StreamingPatchCardInner {
+struct PatchState {
     diff_surface: DiffSurface,
     rows: Vec[DiffSurfaceRow],
     hunk_ids: Vec[u64],
     hunk_headers: Vec[String],
     hunk_decisions: Vec[u8],
-    str_v: Vec[String],
-    mode_v: Vec[DiffMode],
-    us: Vec[u64],
+    pending: String = "",
+    mode: DiffMode,
+    next_id: u64 = 1001,
+    old_line: i64 = 1,
+    new_line: i64 = 1,
 }
 
 pub struct StreamingPatchCard {
-    pool: PoolMgr,
-    ptr: *mut StreamingPatchCardInner,
+    path: String,
+    state: LocalHandle[PatchState],
 }
 
 impl StreamingPatchCard {
     @io
     pub fn create(file_path: String, cols: u32, rows: u32, mode: DiffMode) -> StreamingPatchCard {
-        let ds = DiffSurface.create(cols, rows, 5, 13.0, 1.0)
-        let mut str_v = Vec[String].with_capacity(2)
-        str_v.push(file_path)
-        str_v.push("")
-        let mut mode_v = Vec[DiffMode].with_capacity(1)
-        mode_v.push(mode)
-        let mut us = Vec[u64].with_capacity(4)
-        us.push(1001)
-        us.push(1)
-        us.push(1)
-        us.push(1)
-        let pool = PoolMgr.new(sizeof[StreamingPatchCardInner](), 1)
-        let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut StreamingPatchCardInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = StreamingPatchCardInner {
-                diff_surface: ds,
-                rows: Vec[DiffSurfaceRow].new(),
-                hunk_ids: Vec[u64].new(),
-                hunk_headers: Vec[String].new(),
-                hunk_decisions: Vec[u8].new(),
-                str_v: move str_v,
-                mode_v: move mode_v,
-                us: move us,
-            }
+        let state = PatchState {
+            diff_surface: DiffSurface.create(cols, rows, 5, 13.0, 1.0),
+            rows: Vec[DiffSurfaceRow].new(),
+            hunk_ids: Vec[u64].new(),
+            hunk_headers: Vec[String].new(),
+            hunk_decisions: Vec[u8].new(),
+            mode: mode,
         }
-        return StreamingPatchCard { pool: pool, ptr: p }
+        return StreamingPatchCard { path: file_path, state: LocalHandle[PatchState].new(move state) }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            if unsafe { (*self.ptr).us.len() } >= 4 && unsafe { (*self.ptr).us.index_get(3) } != 0 {
-                let _ = unsafe { (*self.ptr).us.set(3, 0) }
-                unsafe { (*self.ptr).diff_surface.destroy() }
-            }
-            unsafe { builtin.drop_in_place[StreamingPatchCardInner](*self.ptr) }
-        }
-        unsafe { self.pool.destroy() }
+        if self.state.is_closed() { return }
+        self.state.with_ref[void](|state: PatchState| {
+            state.diff_surface.destroy()
+        }) catch { assert(false) }
+        self.state.close() catch { assert(false) }
     }
 
-    pub fn file_path(self) -> String { return unsafe { (*self.ptr).str_v.index_get(0) } }
-    pub fn hunk_count(self) -> i64 { return unsafe { (*self.ptr).hunk_ids.len() } }
-    pub fn row_count(self) -> i64 { return unsafe { (*self.ptr).rows.len() } }
-    pub fn cell_h_px(self) -> u32 { return unsafe { (*self.ptr).diff_surface.cell_h_px() } }
+    pub fn file_path(self) -> String { return self.path }
+
+    pub fn hunk_count(self) -> i64 {
+        return self.state.with_ref[i64](|state: PatchState| { return state.hunk_ids.len() }) catch { 0 }
+    }
+
+    pub fn row_count(self) -> i64 {
+        return self.state.with_ref[i64](|state: PatchState| { return state.rows.len() }) catch { 0 }
+    }
+
+    pub fn row_line_info(self, row_idx: i64) -> Option[PatchRowLineInfo] {
+        return self.state.with_mut[Option[PatchRowLineInfo]](|mut state: PatchState| {
+            return state.row_line_info(row_idx)
+        }) catch { None }
+    }
+
+    pub fn cell_h_px(self) -> u32 {
+        return self.state.with_ref[u32](|state: PatchState| { return state.diff_surface.cell_h_px() }) catch { 0 }
+    }
+
+    /// Streams arbitrary unified-diff text chunks into the patch card.
+    @io
+    pub fn append_diff_chunk(self, chunk: String) -> void {
+        let prev = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
+        let combined = prev + chunk
+        let n = byte_len(combined)
+        let mut seg_start: i64 = 0
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(combined, i) == 10 {
+                let ln = spc_slice_str(combined, seg_start, i)
+                self.ingest_line(ln)
+                seg_start = i + 1
+            }
+            i = i + 1
+        }
+        let rest = spc_slice_str(combined, seg_start, n)
+        self.state.with_mut[void](|mut state: PatchState| {
+            state.pending = rest
+        }) catch {}
+    }
+
+    @io
+    pub fn seal(self) -> void {
+        let tail = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
+        if byte_len(tail) > 0 {
+            self.state.with_mut[void](|mut state: PatchState| {
+                state.pending = ""
+            }) catch {}
+            self.ingest_line(tail)
+        }
+    }
+
+    pub fn decide_hunk(self, hunk_id: u64, decision: HunkDecision) -> bool {
+        return self.state.with_mut[bool](|mut state: PatchState| {
+            return state.decide_hunk(hunk_id, decision)
+        }) catch { false }
+    }
+
+    pub fn hunk_decision(self, hunk_id: u64) -> HunkDecision {
+        return self.state.with_mut[HunkDecision](|mut state: PatchState| {
+            return state.hunk_decision(hunk_id)
+        }) catch { HunkDecision.Pending }
+    }
+
+    @io
+    pub fn render(self, theme: SurfaceThemeTokens) -> Vec[PatchHunkStatus] {
+        return self.state.with_mut[Vec[PatchHunkStatus]](|mut state: PatchState| {
+            return state.render(theme)
+        }) catch { Vec[PatchHunkStatus].new() }
+    }
 
     fn ingest_line(self, line: String) -> void {
         let n = byte_len(line)
@@ -121,115 +296,118 @@ impl StreamingPatchCard {
         }
 
         let c0 = byte_at(clean, 0)
-        if cn >= 2 && c0 == 64 && byte_at(clean, 1) == 64 {
-            let hid = unsafe { (*self.ptr).us.index_get(0) }
+        let header = cn >= 2 && c0 == 64 && byte_at(clean, 1) == 64
+        let body = if !header && cn > 1 { spc_slice_str(clean, 1, cn) } else { "" }
+        self.state.with_mut[void](|mut state: PatchState| {
+            state.append_line(header, clean, body, c0)
+        }) catch { assert(false) }
+    }
+}
+
+impl PatchState {
+    fn row_line_info(mut self, row_idx: i64) -> Option[PatchRowLineInfo] {
+        let rows = self.rows.as_slice()
+        if row_idx < 0 || row_idx >= rows.len() {
+            return None
+        }
+        return Some(PatchRowLineInfo {
+            row_index: rows[row_idx].row_index,
+            kind: rows[row_idx].kind,
+            old_line_no: rows[row_idx].old_line_no,
+            new_line_no: rows[row_idx].new_line_no,
+        })
+    }
+
+    @no_suspend
+    fn append_line(mut self, header: bool, clean: String, body: String, c0: i64) -> void {
+        if header {
+            let hid = self.next_id
             let hid_slot = hid
-            let _ = unsafe { (*self.ptr).us.set(0, hid + 1) }
-            unsafe { (*self.ptr).hunk_ids.push(hid) }
+            self.next_id = hid + 1
+            self.hunk_ids.push(hid)
             let clean_copy = clean
-            unsafe { (*self.ptr).hunk_headers.push(clean_copy) }
-            unsafe { (*self.ptr).hunk_decisions.push(0) }
-            let _ = unsafe { (*self.ptr).us.set(1, 1) }
-            let _ = unsafe { (*self.ptr).us.set(2, 1) }
-            let r_idx = unsafe { (*self.ptr).rows.len() }
-            unsafe {
-                (*self.ptr).rows.push(DiffSurfaceRow {
-                    row_index: r_idx,
-                    kind: DiffRowKind.HunkHeader,
-                    heading: clean,
-                    left_spans: Vec[DiffWordSpan].new(),
-                    right_spans: Vec[DiffWordSpan].new(),
-                    hunk_slot_key: hid_slot,
-                    hunk_action_rows: 2,
-                })
+            self.hunk_headers.push(clean_copy)
+            self.hunk_decisions.push(0)
+            let parsed = spc_parse_hunk_header(clean)
+            if parsed.ok {
+                self.old_line = parsed.old_start
+                self.new_line = parsed.new_start
+            } else {
+                self.old_line = 1
+                self.new_line = 1
             }
+            let r_idx = self.rows.len()
+            self.rows.push(DiffSurfaceRow {
+                row_index: r_idx,
+                kind: DiffRowKind.HunkHeader,
+                heading: clean,
+                left_spans: Vec[DiffWordSpan].new(),
+                right_spans: Vec[DiffWordSpan].new(),
+                hunk_slot_key: hid_slot,
+                hunk_action_rows: 2,
+            })
             return
         }
 
-        let body = if cn > 1 { spc_slice_str(clean, 1, cn) } else { "" }
-        let r_idx = unsafe { (*self.ptr).rows.len() }
+        let r_idx = self.rows.len()
         if c0 == 43 {
-            let nl = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(2) })
-            let _ = unsafe { (*self.ptr).us.set(2, builtin.lossy_to[u64](nl + 1)) }
-            unsafe {
-                (*self.ptr).rows.push(DiffSurfaceRow {
-                    row_index: r_idx,
-                    kind: DiffRowKind.Added,
-                    old_line_no: 0,
-                    new_line_no: nl,
-                    left_spans: Vec[DiffWordSpan].new(),
-                    right_spans: spc_single_span(body, true),
-                })
+            let nl = self.new_line
+            if nl < SPC_I64_MAX {
+                self.new_line = nl + 1
             }
+            self.rows.push(DiffSurfaceRow {
+                row_index: r_idx,
+                kind: DiffRowKind.Added,
+                old_line_no: 0,
+                new_line_no: nl,
+                left_spans: Vec[DiffWordSpan].new(),
+                right_spans: spc_single_span(body, true),
+            })
         } else if c0 == 45 {
-            let ol = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(1) })
-            let _ = unsafe { (*self.ptr).us.set(1, builtin.lossy_to[u64](ol + 1)) }
-            unsafe {
-                (*self.ptr).rows.push(DiffSurfaceRow {
-                    row_index: r_idx,
-                    kind: DiffRowKind.Removed,
-                    old_line_no: ol,
-                    new_line_no: 0,
-                    left_spans: spc_single_span(body, true),
-                    right_spans: Vec[DiffWordSpan].new(),
-                })
+            let ol = self.old_line
+            if ol < SPC_I64_MAX {
+                self.old_line = ol + 1
             }
+            self.rows.push(DiffSurfaceRow {
+                row_index: r_idx,
+                kind: DiffRowKind.Removed,
+                old_line_no: ol,
+                new_line_no: 0,
+                left_spans: spc_single_span(body, true),
+                right_spans: Vec[DiffWordSpan].new(),
+            })
         } else {
-            let ol = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(1) })
-            let nl = builtin.lossy_to[i64](unsafe { (*self.ptr).us.index_get(2) })
-            let _ = unsafe { (*self.ptr).us.set(1, builtin.lossy_to[u64](ol + 1)) }
-            let _ = unsafe { (*self.ptr).us.set(2, builtin.lossy_to[u64](nl + 1)) }
-            unsafe {
-                (*self.ptr).rows.push(DiffSurfaceRow {
-                    row_index: r_idx,
-                    kind: DiffRowKind.Context,
-                    old_line_no: ol,
-                    new_line_no: nl,
-                    left_spans: spc_single_span(body, false),
-                    right_spans: spc_single_span(body, false),
-                })
+            let ol = self.old_line
+            let nl = self.new_line
+            if ol < SPC_I64_MAX {
+                self.old_line = ol + 1
             }
-        }
-    }
-
-    /// Streams arbitrary unified-diff text chunks into the patch card.
-    @io
-    pub fn append_diff_chunk(self, chunk: String) -> void {
-        let combined = unsafe { (*self.ptr).str_v.index_get(1) } + chunk
-        let n = byte_len(combined)
-        let mut seg_start: i64 = 0
-        let mut i: i64 = 0
-        while i < n {
-            if byte_at(combined, i) == 10 {
-                let ln = spc_slice_str(combined, seg_start, i)
-                self.ingest_line(ln)
-                seg_start = i + 1
+            if nl < SPC_I64_MAX {
+                self.new_line = nl + 1
             }
-            i = i + 1
-        }
-        let _ = unsafe { (*self.ptr).str_v.set(1, spc_slice_str(combined, seg_start, n)) }
-    }
-
-    @io
-    pub fn seal(self) -> void {
-        let tail = unsafe { (*self.ptr).str_v.index_get(1) }
-        if byte_len(tail) > 0 {
-            let _ = unsafe { (*self.ptr).str_v.set(1, "") }
-            self.ingest_line(tail)
+            self.rows.push(DiffSurfaceRow {
+                row_index: r_idx,
+                kind: DiffRowKind.Context,
+                old_line_no: ol,
+                new_line_no: nl,
+                left_spans: spc_single_span(body, false),
+                right_spans: spc_single_span(body, false),
+            })
         }
     }
 
-    pub fn decide_hunk(self, hunk_id: u64, decision: HunkDecision) -> bool {
+    @no_suspend
+    fn decide_hunk(mut self, hunk_id: u64, decision: HunkDecision) -> bool {
         let code: u8 = match decision {
             .Pending => 0,
             .Approved => 1,
             .Rejected => 2,
         }
         let mut i: i64 = 0
-        let n = unsafe { (*self.ptr).hunk_ids.len() }
+        let n = self.hunk_ids.len()
         while i < n {
-            if unsafe { (*self.ptr).hunk_ids.index_get(i) } == hunk_id {
-                let _ = unsafe { (*self.ptr).hunk_decisions.set(i, code) }
+            if self.hunk_ids.index_get(i) == hunk_id {
+                let _ = self.hunk_decisions.set(i, code)
                 return true
             }
             i = i + 1
@@ -237,12 +415,12 @@ impl StreamingPatchCard {
         return false
     }
 
-    pub fn hunk_decision(self, hunk_id: u64) -> HunkDecision {
+    fn hunk_decision(mut self, hunk_id: u64) -> HunkDecision {
         let mut i: i64 = 0
-        let n = unsafe { (*self.ptr).hunk_ids.len() }
+        let n = self.hunk_ids.len()
         while i < n {
-            if unsafe { (*self.ptr).hunk_ids.index_get(i) } == hunk_id {
-                let d = unsafe { (*self.ptr).hunk_decisions.index_get(i) }
+            if self.hunk_ids.index_get(i) == hunk_id {
+                let d = self.hunk_decisions.index_get(i)
                 return if d == 1 {
                     HunkDecision.Approved
                 } else if d == 2 {
@@ -258,18 +436,18 @@ impl StreamingPatchCard {
 
     /// Renders `DiffSurface` and returns sibling `Overlay` `PatchHunkStatus` bars.
     @io
-    pub fn render(self, theme: SurfaceThemeTokens) -> Vec[PatchHunkStatus] {
-        let mode = unsafe { (*self.ptr).mode_v.index_get(0) }
-        let (ok, slots) = unsafe { (*self.ptr).diff_surface.render_diff(mode, (*self.ptr).rows, theme) }
+    fn render(mut self, theme: SurfaceThemeTokens) -> Vec[PatchHunkStatus] {
+        let mode = self.mode
+        let (ok, slots) = self.diff_surface.render_diff_slice(mode, self.rows.as_slice(), theme)
         assert_msg(ok, "StreamingPatchCard DiffSurface render")
 
         let mut out = Vec[PatchHunkStatus].new()
         let mut si: i64 = 0
-        let hdr_len = unsafe { (*self.ptr).hunk_headers.len() }
+        let hdr_len = self.hunk_headers.len()
         while si < slots.len() {
             let sl = slots.index_get(si)
             let dec = self.hunk_decision(sl.slot_key)
-            let hdr = if si < hdr_len { unsafe { (*self.ptr).hunk_headers.index_get(si) } } else { "@@" }
+            let hdr = if si < hdr_len { self.hunk_headers.index_get(si) } else { "@@" }
             out.push(PatchHunkStatus {
                 hunk_id: sl.slot_key,
                 header: hdr,

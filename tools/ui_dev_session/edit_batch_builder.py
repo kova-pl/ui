@@ -79,12 +79,14 @@ class UiEditBatchBuildAdapter:
         session: al.AgentUiDevLoopSession,
         *,
         kova_bin: pathlib.Path | None = None,
+        view_entry: str | None = None,
         compiler_fn: Callable[[pathlib.Path, list[str]], CompilerInvocationResult] | None = None,
         target_triple: str = "native-host-v1",
         abi_tag: str = "kova-ui-abi-v1",
     ) -> None:
         self.session = session
         self.kova_bin = kova_bin if kova_bin is not None else discover_default_kova_bin()
+        self.view_entry = view_entry
         self.compiler_fn = compiler_fn
         self.target_triple = target_triple
         self.abi_tag = abi_tag
@@ -218,13 +220,22 @@ class UiEditBatchBuildAdapter:
     def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
         tool = os.environ.get("KOVA_UI_BIN") or shutil.which("kova-ui")
         if not tool:
-            raise ValueError("KOVA_UI_BIN unavailable, no .kview emitted")
+            raise ValueError("KOVA_UI_BIN unavailable, no .view.json emitted")
+        # All declared sources were checked above. ViewHIR analysis accepts
+        # one entry source, resolved strictly inside the frozen snapshot.
+        source = snap_dir
+        if self.view_entry is not None:
+            entry = pathlib.Path(self.view_entry)
+            source = (snap_dir / entry).resolve()
+            if (entry.is_absolute() or not source.is_relative_to(snap_dir.resolve())
+                    or source.suffix != ".kova" or not source.is_file()):
+                raise ValueError("view_entry must name a frozen .kova source")
         # A fresh directory prevents stale artifacts from satisfying a failed invocation.
         with tempfile.TemporaryDirectory(dir=self.writable_artifacts_dir) as tmp:
             output = pathlib.Path(tmp)
             hir = output / "unit.jsonl"
             proc = subprocess.run(
-                [tool, "build", str(snap_dir), "--target=web", "-o", tmp, f"--emit-view-hir={hir}"],
+                [tool, "build", str(source), "--target=web", "-o", tmp, f"--emit-view-hir={hir}"],
                 env={**os.environ, "KOVA_BIN": str(self.kova_bin or "kova")},
                 text=True, capture_output=True, timeout=180,
             )
@@ -237,11 +248,12 @@ class UiEditBatchBuildAdapter:
             roots = units.keys() - children
             if len(roots) != 1:
                 raise ValueError("expected one root ViewHIR unit")
-            artifact = output / f"{next(iter(roots))}.kview"
+            artifact = output / f"{next(iter(roots))}.view.json"
             data = artifact.read_bytes()
-            if len(data) < 32 or data[:4] != b"KVW1" or int.from_bytes(data[16:20], "little") != len(data):
-                raise ValueError("incomplete KVW1 module")
-            target = self.writable_artifacts_dir / f"{build_id}-{hashlib.sha256(data).hexdigest()}.kview"
+            view = json.loads(data)
+            if view.get("schema") != "kova.view_hir.v1" or int(view["view_id"]) not in roots:
+                raise ValueError("incomplete ViewHIR module")
+            target = self.writable_artifacts_dir / f"{build_id}-{hashlib.sha256(data).hexdigest()}.view.json"
             artifact.replace(target)
             return target
 
@@ -270,7 +282,7 @@ class UiEditBatchBuildAdapter:
             try:
                 out_path = self._lower_snapshot(snap_dir, bld_id)
                 digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
-                comp.verification_stage = "kview_artifact"
+                comp.verification_stage = "view_hir_artifact"
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 comp.ok = False
                 comp.diagnostics.append(str(exc))

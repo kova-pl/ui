@@ -1,0 +1,2107 @@
+//! Virtualized desktop `KitTreeView` built on M0 `SceneGraph`, `LayoutStyleC`,
+//! `ThemeRuntime`, `OverlayPortalStack`, `A11yProjection`, and `LazyTreeState`.
+//!
+//! Features (`KOV-1783`):
+//! - Reuses `x.ui.surfaces.types.LazyTreeState` flat visible-row projection and
+//!   lazy child loading hooks, mounting only `[first_visible..last_visible]` rows
+//!   into `SceneGraph` (supporting 100k+ nodes at 60fps).
+//! - Renders depth indent guide lines, fold/expand chevrons, file/folder icon
+//!   slots, and hover/selected/focused highlight states via `LayoutStyleC` +
+//!   `ThemeRuntime`.
+//! - Full desktop interactions: keyboard navigation (`Up`/`Down`, `Right` expand
+//!   or jump to first child, `Left` collapse or jump to parent, `Home`/`End`,
+//!   `PageUp`/`PageDown`, prefix typeahead), single / `Cmd/Ctrl` toggle multi-select
+//!   / `Shift` contiguous range select, double-click & `F2` inline rename (`Enter`
+//!   commit / `Esc` cancel), right-click `ContextMenu` via `OverlayPortalStack`,
+//!   and drag-and-drop reorder target indicator line with subtree move.
+//! - Projects `A11yRole.Tree` / `A11yRole.TreeItem` with `expanded`, `selected`,
+//!   `level`, `pos_in_set`, and `set_size` into M0 `A11yProjection`.
+
+package x.ui.kit.tree_view
+
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len}
+
+import x.ui.{
+    KEY_ARROW_DOWN,
+    KEY_ARROW_LEFT,
+    KEY_ARROW_RIGHT,
+    KEY_ARROW_UP,
+    KEY_BACKSPACE,
+    KEY_END,
+    KEY_ENTER,
+    KEY_ESCAPE,
+    KEY_F2,
+    KEY_HOME,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KeyAction,
+    KeyEvent,
+    MOD_ALT,
+    MOD_CONTROL,
+    MOD_META,
+    MOD_SHIFT,
+    ModMask,
+    encode_scalar_utf8,
+}
+import x.ui.layout.layout_contract.{
+    LayoutAlign,
+    LayoutBoxC,
+    LayoutDimC,
+    LayoutDimensionKind,
+    LayoutDisplay,
+    LayoutFlexDir,
+    LayoutSnapshot,
+    LayoutStyleC,
+}
+import x.ui.runtime.a11y_projection.{
+    A11yMetaRegistry,
+    A11yNodeMeta,
+    A11yRole,
+    A11yTreeSnapshot,
+    project_a11y_tree,
+}
+import x.ui.runtime.overlay_portal.{
+    OverlayLayer,
+    OverlayPortalStack,
+    OverlayRect,
+    OverlaySpec,
+    solve_portal_anchor,
+}
+import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode, node_id_to_layout_u32}
+import x.ui.surfaces.types.{LazyTreeNode, LazyTreeState, TreeNavKey, TreeNodeKey}
+import x.ui.theme.theme_runtime.{ThemeRuntime, ThemeTokens}
+
+pub const TREE_ROW_STRIDE: u64 = 16
+pub const TREE_MAX_INDENT_GUIDES: i32 = 8
+pub const TREE_SLOT_CHEVRON: u64 = 10
+pub const TREE_SLOT_ICON: u64 = 11
+pub const TREE_SLOT_LABEL: u64 = 12
+
+const TREE_OFFSET_DROP_INDICATOR: u64 = 1
+const TREE_OFFSET_CONTEXT_MENU_ROOT: u64 = 2
+const TREE_OFFSET_CONTEXT_MENU_ITEMS: u64 = 3
+const TREE_MAX_CONTEXT_MENU_ITEMS: i64 = 24
+const TREE_OFFSET_ROWS_START: u64 = 32
+const TREE_MAX_LAYOUT_NODE_ID: u64 = 4294967295
+
+pub struct KitTreeViewConfig {
+    pub root_node_id: u64 = 100,
+    pub aria_label: String = "Tree View",
+    pub row_height: f32 = 26.0,
+    pub indent_px: f32 = 16.0,
+    pub overscan: i64 = 4,
+    pub viewport_width: f32 = 320.0,
+    pub viewport_height: f32 = 400.0,
+    pub typeahead_timeout_ms: u64 = 800,
+    pub context_menu_overlay_id: u64 = 9001,
+}
+
+pub enum DropPosition {
+    Before,
+    Inside,
+    After,
+}
+
+impl DropPosition {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Before => 0,
+            .Inside => 1,
+            .After => 2,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: DropPosition) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct DropTarget {
+    pub target_index: i64,
+    pub target_key: TreeNodeKey,
+    pub position: DropPosition,
+    pub indicator_y: f32,
+}
+
+pub struct TreeReorderResult {
+    pub moved_key: TreeNodeKey,
+    pub target_key: TreeNodeKey,
+    pub position: DropPosition,
+    pub new_index: i64,
+    pub moved_count: i64,
+}
+
+pub struct InlineRenameState {
+    pub active: bool = false,
+    pub node_key: TreeNodeKey = TreeNodeKey { value: 0 },
+    pub original_label: String = "",
+    pub draft: String = "",
+}
+
+pub struct TreeContextMenuItem {
+    pub id: String,
+    pub label: String,
+    pub disabled: bool = false,
+}
+
+pub struct TreeContextMenuState {
+    pub open: bool = false,
+    pub overlay_id: u64 = 0,
+    pub root_node_id: u64 = 0,
+    pub target_key: TreeNodeKey = TreeNodeKey { value: 0 },
+    pub bounds: OverlayRect = OverlayRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    pub items: Vec[TreeContextMenuItem],
+    pub focused_item: i64 = -1,
+}
+
+pub struct TreeDragState {
+    pub active: bool = false,
+    pub source_key: TreeNodeKey = TreeNodeKey { value: 0 },
+    pub target_index: i64 = -1,
+    pub target_key: TreeNodeKey = TreeNodeKey { value: 0 },
+    pub position: DropPosition = DropPosition.Before,
+    pub indicator_y: f32 = 0.0,
+}
+
+pub enum TreeAction {
+    None,
+    FocusChanged(TreeNodeKey),
+    SelectionChanged(i64),
+    LoadChildrenRequested(TreeNodeKey),
+    Collapsed(TreeNodeKey, i64),
+    Activated(TreeNodeKey),
+    RenameStarted(TreeNodeKey),
+    RenameUpdated(TreeNodeKey, String),
+    Renamed(TreeNodeKey, String, String),
+    RenameCancelled(TreeNodeKey),
+    ContextMenuOpened(TreeNodeKey, u64),
+    ContextMenuAction(TreeNodeKey, String),
+    ContextMenuClosed,
+}
+
+pub struct TreeNodeStyleEntry {
+    pub node_id: u64,
+    pub style: LayoutStyleC,
+}
+
+pub struct TreeMountReport {
+    pub root_node_id: u64,
+    pub first_visible: i64,
+    pub last_visible: i64,
+    pub mounted_row_count: i64,
+    pub total_visible_rows: i64,
+    pub drop_indicator_mounted: bool,
+    pub styles: Vec[TreeNodeStyleEntry],
+    pub layout_boxes: Vec[LayoutBoxC],
+}
+
+impl TreeMountReport {
+    pub fn style_for(self, node_id: u64) -> Option[LayoutStyleC] {
+        let mut i: i64 = 0
+        while i < self.styles.len() {
+            let entry = self.styles.index_get(i)
+            if entry.node_id == node_id {
+                return Some(entry.style)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    /// Builds a `LayoutSnapshot` from the mounted tree's deterministic layout boxes
+    /// for hit-testing and M0 `A11yProjection`.
+    pub fn to_layout_snapshot(self) -> LayoutSnapshot {
+        let mut snap = LayoutSnapshot.new()
+        let mut i: i64 = 0
+        while i < self.layout_boxes.len() {
+            let _ = snap.push(self.layout_boxes.index_get(i))
+            i += 1
+        }
+        return snap
+    }
+}
+
+pub struct KitTreeView {
+    pub tree: LazyTreeState,
+    pub config: KitTreeViewConfig,
+    pub scroll_y: f32 = 0.0,
+    pub focused: bool = true,
+    pub hovered_index: i64 = -1,
+    pub selection_anchor: i64 = 0,
+    pub rename: InlineRenameState,
+    pub context_menu: TreeContextMenuState,
+    pub drag: TreeDragState,
+    selected_keys: HashMap[u64, bool],
+    typeahead_buf: String = "",
+    typeahead_last_ms: u64 = 0,
+    mounted_row_ids: Vec[u64],
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers
+// ---------------------------------------------------------------------------
+
+@pure
+@no_alloc
+@no_suspend
+fn is_finite_f32(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+fn strip_ascii_control(value: String) -> String {
+    let n = byte_len(value)
+    if n <= 0 { return "" }
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(value, i)
+        if b < 32 || b == 127 {
+            if i > seg_start {
+                out = out + value[seg_start..i]
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start == 0 {
+        return value
+    }
+    if n > seg_start {
+        out = out + value[seg_start..n]
+    }
+    return out
+}
+
+fn is_repeated_single_ascii(value: String) -> bool {
+    let n = byte_len(value)
+    if n < 2 { return false }
+    let first = byte_at(value, 0)
+    if first >= 128 { return false }
+    let first_low = ascii_lower(first)
+    let mut i: i64 = 1
+    while i < n {
+        let b = byte_at(value, i)
+        if b >= 128 || ascii_lower(b) != first_low {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dim_points(value: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Points.code(), value: value }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dim_percent(value: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Percent.code(), value: value }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+fn starts_with_ignore_ascii_case(haystack: String, prefix: String) -> bool {
+    let pn = byte_len(prefix)
+    if pn <= 0 { return false }
+    let hn = byte_len(haystack)
+    if hn < pn { return false }
+    let mut i: i64 = 0
+    while i < pn {
+        if ascii_lower(byte_at(haystack, i)) != ascii_lower(byte_at(prefix, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn pop_utf8_char(value: String) -> String {
+    let n = byte_len(value)
+    if n <= 0 { return "" }
+    let mut i = n - 1
+    while i > 0 {
+        if (byte_at(value, i) & 0xC0) != 0x80 {
+            return value[0..i]
+        }
+        i -= 1
+    }
+    return ""
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn clamp_u8_level(depth: i32) -> u8 {
+    let level = depth + 1
+    if level < 1 { return 1 }
+    if level > 255 { return 255 }
+    return builtin.lossy_to[u8](level)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn same_opt_key(a: Option[TreeNodeKey], b: Option[TreeNodeKey]) -> bool {
+    return match a {
+        Some(ka) => match b {
+            Some(kb) => ka.value == kb.value,
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn icon_slot_text(node: LazyTreeNode) -> String {
+    if node.kind_tag == "folder" || node.kind_tag == "dir" || node.kind_tag == "directory" ||
+        node.kind_tag == "namespace" || node.has_children {
+        if node.expanded { return "[vD]" }
+        return "[>D]"
+    }
+    if node.kind_tag == "code" || node.kind_tag == "source" {
+        return "[<>]"
+    }
+    return "[F]"
+}
+
+fn chevron_slot_text(node: LazyTreeNode) -> String {
+    if !node.has_children { return "" }
+    if node.expanded { return "v" }
+    return ">"
+}
+
+fn is_folder_node(node: LazyTreeNode) -> bool {
+    return node.has_children || node.kind_tag == "folder" || node.kind_tag == "dir" ||
+        node.kind_tag == "directory" || node.kind_tag == "namespace"
+}
+
+fn make_root_layout_style(viewport_w: f32, viewport_h: f32, pad: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Flex.code(),
+        flex_dir: LayoutFlexDir.Column.code(),
+        align_items: LayoutAlign.Stretch.code(),
+        width: dim_points(viewport_w),
+        height: dim_points(viewport_h),
+        padding: [pad, pad, pad, pad],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: 0.0,
+        gap_y: 0.0,
+    }
+}
+
+fn make_row_layout_style(row_h: f32, indent_left: f32, pad_x: f32, gap: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Flex.code(),
+        flex_dir: LayoutFlexDir.Row.code(),
+        align_items: LayoutAlign.Center.code(),
+        width: dim_percent(100.0),
+        height: dim_points(row_h),
+        padding: [0.0, pad_x, 0.0, indent_left + pad_x],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: gap,
+        gap_y: 0.0,
+    }
+}
+
+fn make_fixed_slot_style(w: f32, h: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        width: dim_points(w),
+        height: dim_points(h),
+        flex_shrink: 0.0,
+        padding: [0.0, 0.0, 0.0, 0.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn make_label_slot_style(row_h: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        height: dim_points(row_h),
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        padding: [0.0, 4.0, 0.0, 4.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn make_drop_line_style(viewport_w: f32, thickness: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        width: dim_points(viewport_w),
+        height: dim_points(thickness),
+        padding: [0.0, 0.0, 0.0, 0.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KitTreeView Implementation
+// ---------------------------------------------------------------------------
+
+impl KitTreeView {
+    pub fn create(
+        move roots: Vec[LazyTreeNode],
+        total_logical_objects: i64,
+        config: KitTreeViewConfig,
+    ) -> KitTreeView {
+        let mut cfg = config
+        // Note: `root_node_id` and all derived row/slot IDs must fit within
+        // the M0 u32 layout contract (`1..=4294967295`); `sync_scene` enforces
+        // this bound and returns `Err` if exceeded.
+        if cfg.root_node_id == 0 { cfg.root_node_id = 100 }
+        if !is_finite_f32(cfg.row_height) || cfg.row_height <= 0.0 || cfg.row_height > 4096.0 {
+            cfg.row_height = 26.0
+        }
+        if !is_finite_f32(cfg.indent_px) || cfg.indent_px < 4.0 || cfg.indent_px > 512.0 {
+            cfg.indent_px = 16.0
+        }
+        if cfg.overscan < 0 { cfg.overscan = 0 }
+        if !is_finite_f32(cfg.viewport_width) || cfg.viewport_width <= 0.0 {
+            cfg.viewport_width = 320.0
+        }
+        if !is_finite_f32(cfg.viewport_height) || cfg.viewport_height <= 0.0 {
+            cfg.viewport_height = 400.0
+        }
+        if cfg.context_menu_overlay_id == 0 { cfg.context_menu_overlay_id = 9001 }
+
+        let tree = LazyTreeState.create(move roots, total_logical_objects)
+        let mut selected = HashMap[u64, bool].new()
+        if tree.visible_count() > 0 {
+            let first_key = tree.visible_nodes.index_get(0).key.value
+            let _ = selected.insert(first_key, true)
+        }
+        return KitTreeView {
+            tree: move tree,
+            config: cfg,
+            scroll_y: 0.0,
+            focused: true,
+            hovered_index: -1,
+            selection_anchor: 0,
+            rename: InlineRenameState {},
+            context_menu: TreeContextMenuState {
+                items: Vec[TreeContextMenuItem].new(),
+            },
+            drag: TreeDragState {},
+            selected_keys: move selected,
+            typeahead_buf: "",
+            typeahead_last_ms: 0,
+            mounted_row_ids: Vec[u64].new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic Node IDs (all fit cleanly in u32 for Layout & A11y)
+    // -----------------------------------------------------------------------
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn root_node_id(self) -> u64 {
+        return self.config.root_node_id
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn drop_indicator_node_id(self) -> u64 {
+        return self.config.root_node_id + TREE_OFFSET_DROP_INDICATOR
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn context_menu_root_node_id(self) -> u64 {
+        return self.config.root_node_id + TREE_OFFSET_CONTEXT_MENU_ROOT
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn context_menu_item_node_id(self, item_index: i64) -> u64 {
+        let idx = if item_index < 0 { 0 } else { item_index }
+        return self.config.root_node_id + TREE_OFFSET_CONTEXT_MENU_ITEMS + builtin.lossy_to[u64](idx)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn row_node_id(self, row_index: i64) -> u64 {
+        let idx = if row_index < 0 { 0 } else { row_index }
+        return self.config.root_node_id + TREE_OFFSET_ROWS_START +
+            builtin.lossy_to[u64](idx) * TREE_ROW_STRIDE
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn guide_node_id(self, row_index: i64, depth_slot: i32) -> u64 {
+        let slot = if depth_slot < 0 { 0 } else if depth_slot >= TREE_MAX_INDENT_GUIDES { TREE_MAX_INDENT_GUIDES - 1 } else { depth_slot }
+        return self.row_node_id(row_index) + 1 + builtin.lossy_to[u64](slot)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn chevron_node_id(self, row_index: i64) -> u64 {
+        return self.row_node_id(row_index) + TREE_SLOT_CHEVRON
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn icon_node_id(self, row_index: i64) -> u64 {
+        return self.row_node_id(row_index) + TREE_SLOT_ICON
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn label_node_id(self, row_index: i64) -> u64 {
+        return self.row_node_id(row_index) + TREE_SLOT_LABEL
+    }
+
+    // -----------------------------------------------------------------------
+    // Viewport & Virtualization Queries
+    // -----------------------------------------------------------------------
+
+    pub fn visible_count(self) -> i64 {
+        return self.tree.visible_count()
+    }
+
+    pub fn total_content_height(self) -> f32 {
+        return builtin.lossy_to[f32](self.tree.visible_count()) * self.config.row_height
+    }
+
+    pub fn max_scroll_y(self) -> f32 {
+        let total = self.total_content_height()
+        if total <= self.config.viewport_height {
+            return 0.0
+        }
+        return total - self.config.viewport_height
+    }
+
+    pub fn set_viewport(mut self, width: f32, height: f32) -> void {
+        if is_finite_f32(width) && width > 0.0 { self.config.viewport_width = width }
+        if is_finite_f32(height) && height > 0.0 { self.config.viewport_height = height }
+        let _ = self.set_scroll_y(self.scroll_y)
+    }
+
+    pub fn set_scroll_y(mut self, next_y: f32) -> f32 {
+        if !is_finite_f32(next_y) {
+            return self.scroll_y
+        }
+        let mut clamped = next_y
+        if clamped < 0.0 { clamped = 0.0 }
+        let raw_max = self.max_scroll_y()
+        let max_y = if is_finite_f32(raw_max) && raw_max > 0.0 { raw_max } else { 0.0 }
+        if clamped > max_y { clamped = max_y }
+        self.scroll_y = clamped
+        return self.scroll_y
+    }
+
+    pub fn scroll_by(mut self, delta_y: f32) -> f32 {
+        if !is_finite_f32(delta_y) {
+            return self.scroll_y
+        }
+        return self.set_scroll_y(self.scroll_y + delta_y)
+    }
+
+    pub fn visible_range(self) -> (i64, i64) {
+        return self.tree.visible_window(
+            self.scroll_y,
+            self.config.viewport_height,
+            self.config.row_height,
+            self.config.overscan,
+        )
+    }
+
+    pub fn page_rows(self) -> i64 {
+        let raw = builtin.lossy_to[i64](self.config.viewport_height / self.config.row_height)
+        return if raw > 1 { raw } else { 1 }
+    }
+
+    pub fn ensure_row_visible(mut self, row_index: i64) -> void {
+        if row_index < 0 || row_index >= self.tree.visible_count() { return }
+        let row_top = builtin.lossy_to[f32](row_index) * self.config.row_height
+        let row_bottom = row_top + self.config.row_height
+        if row_top < self.scroll_y {
+            let _ = self.set_scroll_y(row_top)
+        } else if row_bottom > self.scroll_y + self.config.viewport_height {
+            let _ = self.set_scroll_y(row_bottom - self.config.viewport_height)
+        }
+    }
+
+    pub fn row_index_at_y(self, local_y: f32) -> i64 {
+        if !is_finite_f32(local_y) { return -1 }
+        let abs_y = local_y + self.scroll_y
+        if !is_finite_f32(abs_y) || abs_y < 0.0 { return -1 }
+        let idx = builtin.lossy_to[i64](abs_y / self.config.row_height)
+        if idx < 0 || idx >= self.tree.visible_count() { return -1 }
+        return idx
+    }
+
+    // -----------------------------------------------------------------------
+    // Lazy Expansion & Collapse
+    // -----------------------------------------------------------------------
+
+    /// Splices lazily-loaded children directly below `parent_key` in the flat
+    /// `LazyTreeState.visible_nodes` projection, preserving focus and anchor invariants.
+    pub fn provide_children(mut self, parent_key: TreeNodeKey, children: []LazyTreeNode) -> bool {
+        let idx = self.tree.find_visible_index(parent_key)
+        if idx < 0 { return false }
+        let cur = self.tree.visible_nodes.index_get(idx)
+        if cur.expanded { return true }
+        let add_len = children.len()
+        let hint_len = if cur.child_count_hint > add_len {
+            cur.child_count_hint
+        } else {
+            add_len
+        }
+        let updated = LazyTreeNode {
+            key: cur.key,
+            parent_key: cur.parent_key,
+            depth: cur.depth,
+            label: cur.label,
+            kind_tag: cur.kind_tag,
+            has_children: cur.has_children,
+            expanded: true,
+            children_loaded: true,
+            child_count_hint: hint_len,
+        }
+        let _ = self.tree.visible_nodes.set(idx, updated)
+        if add_len == 0 { return true }
+
+        let old_len = self.tree.visible_nodes.len()
+        let mut rebuilt = Vec[LazyTreeNode].with_capacity(old_len + add_len)
+        let mut i: i64 = 0
+        while i <= idx {
+            rebuilt.push(self.tree.visible_nodes.index_get(i))
+            i += 1
+        }
+        let mut c: i64 = 0
+        while c < add_len {
+            let raw_child = children[c]
+            let norm_parent = match raw_child.parent_key {
+                Some(pk) => Some(pk),
+                None => Some(cur.key),
+            }
+            let norm_depth = if raw_child.depth <= cur.depth {
+                cur.depth + 1
+            } else {
+                raw_child.depth
+            }
+            rebuilt.push(LazyTreeNode {
+                key: raw_child.key,
+                parent_key: norm_parent,
+                depth: norm_depth,
+                label: raw_child.label,
+                kind_tag: raw_child.kind_tag,
+                has_children: raw_child.has_children,
+                expanded: raw_child.expanded,
+                children_loaded: raw_child.children_loaded,
+                child_count_hint: raw_child.child_count_hint,
+            })
+            c += 1
+        }
+        while i < old_len {
+            rebuilt.push(self.tree.visible_nodes.index_get(i))
+            i += 1
+        }
+        self.tree.visible_nodes = move rebuilt
+        if self.tree.focused_index > idx {
+            self.tree.focused_index += add_len
+        }
+        if self.selection_anchor > idx {
+            self.selection_anchor += add_len
+        }
+        if self.hovered_index > idx {
+            self.hovered_index += add_len
+        }
+        return true
+    }
+
+    @io
+    pub fn collapse_node(mut self, node_key: TreeNodeKey) -> i64 {
+        let idx = self.tree.find_visible_index(node_key)
+        if idx < 0 { return 0 }
+        let desc_end = self.subtree_end_index(idx)
+        let mut d = idx + 1
+        while d < desc_end {
+            let desc_key = self.tree.visible_nodes.index_get(d).key
+            if self.selected_keys.contains(desc_key.value) {
+                let _ = self.selected_keys.remove(desc_key.value)
+            }
+            if self.rename.active && self.rename.node_key.value == desc_key.value {
+                self.rename.active = false
+                self.rename.draft = self.rename.original_label
+            }
+            if self.drag.active &&
+                (self.drag.source_key.value == desc_key.value ||
+                 (self.drag.target_index >= 0 && self.drag.target_key.value == desc_key.value)) {
+                self.cancel_drag()
+            }
+            d += 1
+        }
+        let removed = self.tree.collapse(node_key)
+        if removed > 0 {
+            let end_desc = idx + 1 + removed
+            if self.selection_anchor > idx && self.selection_anchor < end_desc {
+                self.selection_anchor = idx
+            } else if self.selection_anchor >= end_desc {
+                self.selection_anchor -= removed
+            }
+            if self.hovered_index > idx && self.hovered_index < end_desc {
+                self.hovered_index = -1
+            } else if self.hovered_index >= end_desc {
+                self.hovered_index -= removed
+            }
+            if self.selected_keys.len() == 0 && self.tree.focused_index == idx {
+                let _ = self.selected_keys.insert(node_key.value, true)
+            }
+            let _ = self.set_scroll_y(self.scroll_y)
+        }
+        return removed
+    }
+
+    @io
+    pub fn toggle_expand_at(mut self, row_index: i64) -> TreeAction {
+        if row_index < 0 || row_index >= self.tree.visible_count() {
+            return TreeAction.None
+        }
+        let node = self.tree.visible_nodes.index_get(row_index)
+        if !node.has_children {
+            return TreeAction.None
+        }
+        if node.expanded {
+            let removed = self.collapse_node(node.key)
+            return TreeAction.Collapsed(node.key, removed)
+        }
+        return TreeAction.LoadChildrenRequested(node.key)
+    }
+
+    // -----------------------------------------------------------------------
+    // Selection & Hover State
+    // -----------------------------------------------------------------------
+
+    pub fn is_selected(self, key: TreeNodeKey) -> bool {
+        return self.selected_keys.contains(key.value)
+    }
+
+    pub fn selected_count(self) -> i64 {
+        return self.selected_keys.len()
+    }
+
+    pub fn focused_key(self) -> Option[TreeNodeKey] {
+        let n = self.tree.visible_count()
+        if n <= 0 || self.tree.focused_index < 0 || self.tree.focused_index >= n {
+            return None
+        }
+        return Some(self.tree.visible_nodes.index_get(self.tree.focused_index).key)
+    }
+
+    pub fn set_hovered_index(mut self, row_index: i64) -> void {
+        if row_index < 0 || row_index >= self.tree.visible_count() {
+            self.hovered_index = -1
+        } else {
+            self.hovered_index = row_index
+        }
+    }
+
+    fn clear_selection(mut self) -> void {
+        self.selected_keys = HashMap[u64, bool].new()
+    }
+
+    fn select_single_index(mut self, row_index: i64) -> void {
+        if row_index < 0 || row_index >= self.tree.visible_count() { return }
+        self.clear_selection()
+        let key = self.tree.visible_nodes.index_get(row_index).key.value
+        let _ = self.selected_keys.insert(key, true)
+        self.tree.focused_index = row_index
+        self.selection_anchor = row_index
+    }
+
+    fn select_range_to(mut self, target_index: i64) -> void {
+        let n = self.tree.visible_count()
+        if n <= 0 || target_index < 0 || target_index >= n { return }
+        let anchor = if self.selection_anchor < 0 {
+            0
+        } else if self.selection_anchor >= n {
+            n - 1
+        } else {
+            self.selection_anchor
+        }
+        let lo = if anchor < target_index { anchor } else { target_index }
+        let hi = if anchor > target_index { anchor } else { target_index }
+        self.clear_selection()
+        let mut i = lo
+        while i <= hi {
+            let k = self.tree.visible_nodes.index_get(i).key.value
+            let _ = self.selected_keys.insert(k, true)
+            i += 1
+        }
+        self.tree.focused_index = target_index
+    }
+
+    /// Handles left-click on a row:
+    /// - Single click: single select
+    /// - `Cmd/Ctrl` + click: toggle multi-select
+    /// - `Shift` + click: contiguous range select from `selection_anchor`
+    /// - Double click (`clicks >= 2`): starts inline rename
+    pub fn click_row(mut self, row_index: i64, mods: ModMask, clicks: u8) -> TreeAction {
+        let n = self.tree.visible_count()
+        if row_index < 0 || row_index >= n {
+            return TreeAction.None
+        }
+        self.focused = true
+        let node = self.tree.visible_nodes.index_get(row_index)
+        if clicks >= 2 {
+            self.select_single_index(row_index)
+            if self.begin_rename_index(row_index) {
+                return TreeAction.RenameStarted(node.key)
+            }
+            return TreeAction.None
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            self.select_range_to(row_index)
+            self.ensure_row_visible(row_index)
+            return TreeAction.SelectionChanged(self.selected_keys.len())
+        }
+        if (mods & (MOD_META | MOD_CONTROL)) != 0 {
+            if self.selected_keys.contains(node.key.value) {
+                let _ = self.selected_keys.remove(node.key.value)
+            } else {
+                let _ = self.selected_keys.insert(node.key.value, true)
+            }
+            self.tree.focused_index = row_index
+            self.selection_anchor = row_index
+            self.ensure_row_visible(row_index)
+            return TreeAction.SelectionChanged(self.selected_keys.len())
+        }
+        self.select_single_index(row_index)
+        self.ensure_row_visible(row_index)
+        return TreeAction.SelectionChanged(self.selected_keys.len())
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline Rename (Double-Click / F2, Enter Commit / Esc Cancel)
+    // -----------------------------------------------------------------------
+
+    pub fn begin_rename_index(mut self, row_index: i64) -> bool {
+        if row_index < 0 || row_index >= self.tree.visible_count() {
+            return false
+        }
+        let node = self.tree.visible_nodes.index_get(row_index)
+        self.rename = InlineRenameState {
+            active: true,
+            node_key: node.key,
+            original_label: node.label,
+            draft: node.label,
+        }
+        return true
+    }
+
+    pub fn set_rename_draft(mut self, next_draft: String) -> bool {
+        if !self.rename.active { return false }
+        self.rename.draft = next_draft
+        return true
+    }
+
+    pub fn commit_rename(mut self) -> TreeAction {
+        if !self.rename.active { return TreeAction.None }
+        let key = self.rename.node_key
+        let old_label = self.rename.original_label
+        let next_label = self.rename.draft
+        self.rename.active = false
+        if next_label == "" {
+            return TreeAction.RenameCancelled(key)
+        }
+        let idx = self.tree.find_visible_index(key)
+        if idx >= 0 {
+            let cur = self.tree.visible_nodes.index_get(idx)
+            let updated = LazyTreeNode {
+                key: cur.key,
+                parent_key: cur.parent_key,
+                depth: cur.depth,
+                label: next_label,
+                kind_tag: cur.kind_tag,
+                has_children: cur.has_children,
+                expanded: cur.expanded,
+                children_loaded: cur.children_loaded,
+                child_count_hint: cur.child_count_hint,
+            }
+            let _ = self.tree.visible_nodes.set(idx, updated)
+        }
+        return TreeAction.Renamed(key, old_label, next_label)
+    }
+
+    pub fn cancel_rename(mut self) -> TreeAction {
+        if !self.rename.active { return TreeAction.None }
+        let key = self.rename.node_key
+        self.rename.active = false
+        self.rename.draft = self.rename.original_label
+        return TreeAction.RenameCancelled(key)
+    }
+
+    // -----------------------------------------------------------------------
+    // Context Menu via OverlayPortalStack
+    // -----------------------------------------------------------------------
+
+    pub fn open_context_menu(
+        mut self,
+        mut portal: OverlayPortalStack,
+        row_index: i64,
+        pointer_x: f32,
+        pointer_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        move items: Vec[TreeContextMenuItem],
+    ) -> TreeAction {
+        if row_index < 0 || row_index >= self.tree.visible_count() {
+            return TreeAction.None
+        }
+        if !is_finite_f32(pointer_x) || !is_finite_f32(pointer_y) ||
+            !is_finite_f32(viewport_w) || !is_finite_f32(viewport_h) ||
+            viewport_w <= 0.0 || viewport_h <= 0.0 {
+            return TreeAction.None
+        }
+        // Unconditionally dismiss any stale portal entry for this menu overlay ID
+        // so desynchronized closes can never deadlock subsequent re-opens.
+        if self.context_menu.overlay_id != 0 {
+            let _ = portal.dismiss_overlay(self.context_menu.overlay_id)
+        }
+        let _ = portal.dismiss_overlay(self.config.context_menu_overlay_id)
+        self.context_menu.open = false
+        self.context_menu.focused_item = -1
+        let node = self.tree.visible_nodes.index_get(row_index)
+        if !self.is_selected(node.key) {
+            self.select_single_index(row_index)
+        } else {
+            self.tree.focused_index = row_index
+        }
+        let item_count = items.len()
+        let clamped_count = if item_count > TREE_MAX_CONTEXT_MENU_ITEMS {
+            TREE_MAX_CONTEXT_MENU_ITEMS
+        } else {
+            item_count
+        }
+        let menu_w: f32 = 200.0
+        let menu_h: f32 = if clamped_count > 0 {
+            builtin.lossy_to[f32](clamped_count) * 28.0 + 8.0
+        } else {
+            36.0
+        }
+        let bounds = solve_portal_anchor(
+            OverlayRect(pointer_x, pointer_y, 1.0, 1.0),
+            menu_w,
+            menu_h,
+            viewport_w,
+            viewport_h,
+            true,
+            4.0,
+        )
+        let mut focusables = Vec[u64].with_capacity(clamped_count)
+        let mut first_enabled: i64 = -1
+        let mut i: i64 = 0
+        while i < clamped_count {
+            if !items.index_get(i).disabled {
+                focusables.push(self.context_menu_item_node_id(i))
+                if first_enabled < 0 { first_enabled = i }
+            }
+            i += 1
+        }
+        let overlay_id = self.config.context_menu_overlay_id
+        let root_id = self.context_menu_root_node_id()
+        let spec = OverlaySpec {
+            overlay_id: overlay_id,
+            root_node_id: root_id,
+            layer: OverlayLayer.Menu,
+            bounds: bounds,
+            modal_backdrop: false,
+            dismiss_on_outside_click: true,
+            dismiss_on_esc: true,
+            trap_focus: true,
+            restore_focus_node_id: Some(self.row_node_id(row_index)),
+            focusable_nodes: move focusables,
+        }
+        if !portal.push_overlay(move spec) {
+            return TreeAction.None
+        }
+        self.context_menu = TreeContextMenuState {
+            open: true,
+            overlay_id: overlay_id,
+            root_node_id: root_id,
+            target_key: node.key,
+            bounds: bounds,
+            items: move items,
+            focused_item: first_enabled,
+        }
+        return TreeAction.ContextMenuOpened(node.key, overlay_id)
+    }
+
+    pub fn close_context_menu(mut self, mut portal: OverlayPortalStack) -> Option[u64] {
+        let oid = if self.context_menu.overlay_id != 0 {
+            self.context_menu.overlay_id
+        } else {
+            self.config.context_menu_overlay_id
+        }
+        let restored = portal.dismiss_overlay(oid)
+        self.context_menu.open = false
+        self.context_menu.focused_item = -1
+        return restored
+    }
+
+    /// Synchronizes local `context_menu.open` state after external portal dismissals
+    /// (e.g., `portal.dismiss_top_on_esc()` or outside-click dismissal).
+    pub fn sync_context_menu_from_portal(mut self, portal: OverlayPortalStack) -> bool {
+        if !self.context_menu.open { return false }
+        let ids = portal.ordered_overlay_ids()
+        let mut i: i64 = 0
+        while i < ids.len() {
+            if ids.index_get(i) == self.context_menu.overlay_id {
+                return false
+            }
+            i += 1
+        }
+        self.context_menu.open = false
+        self.context_menu.focused_item = -1
+        return true
+    }
+
+    pub fn activate_context_menu_item(
+        mut self,
+        mut portal: OverlayPortalStack,
+        item_index: i64,
+    ) -> TreeAction {
+        if !self.context_menu.open { return TreeAction.None }
+        if item_index < 0 || item_index >= self.context_menu.items.len() {
+            return TreeAction.None
+        }
+        let item = self.context_menu.items.index_get(item_index)
+        if item.disabled { return TreeAction.None }
+        let target_key = self.context_menu.target_key
+        let _ = self.close_context_menu(mut portal)
+        return TreeAction.ContextMenuAction(target_key, item.id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Drag-and-Drop Reorder & Target Indicator Line
+    // -----------------------------------------------------------------------
+
+    fn subtree_end_index(self, start_index: i64) -> i64 {
+        let n = self.tree.visible_count()
+        if start_index < 0 || start_index >= n { return start_index }
+        let root_depth = self.tree.visible_nodes.index_get(start_index).depth
+        let mut end_idx = start_index + 1
+        while end_idx < n && self.tree.visible_nodes.index_get(end_idx).depth > root_depth {
+            end_idx += 1
+        }
+        return end_idx
+    }
+
+    pub fn begin_drag(mut self, source_index: i64) -> bool {
+        if source_index < 0 || source_index >= self.tree.visible_count() {
+            return false
+        }
+        let src = self.tree.visible_nodes.index_get(source_index)
+        self.drag = TreeDragState {
+            active: true,
+            source_key: src.key,
+            target_index: -1,
+            target_key: TreeNodeKey { value: 0 },
+            position: DropPosition.Before,
+            indicator_y: 0.0,
+        }
+        return true
+    }
+
+    pub fn update_drag(mut self, pointer_y: f32) -> Option[DropTarget] {
+        if !self.drag.active || !is_finite_f32(pointer_y) { return None }
+        let n = self.tree.visible_count()
+        if n <= 0 { return None }
+        let src_idx = self.tree.find_visible_index(self.drag.source_key)
+        if src_idx < 0 { return None }
+        let src_end = self.subtree_end_index(src_idx)
+
+        let abs_y = pointer_y + self.scroll_y
+        if !is_finite_f32(abs_y) { return None }
+        let mut target_idx = builtin.lossy_to[i64](abs_y / self.config.row_height)
+        if target_idx < 0 { target_idx = 0 }
+        if target_idx >= n { target_idx = n - 1 }
+
+        // Prevent dropping a node onto itself or any of its own descendants.
+        if target_idx >= src_idx && target_idx < src_end {
+            self.drag.target_index = -1
+            return None
+        }
+
+        let target_node = self.tree.visible_nodes.index_get(target_idx)
+        let row_top = builtin.lossy_to[f32](target_idx) * self.config.row_height
+        let frac = (abs_y - row_top) / self.config.row_height
+        let pos = if frac < 0.25 {
+            DropPosition.Before
+        } else if frac > 0.75 {
+            DropPosition.After
+        } else if is_folder_node(target_node) {
+            DropPosition.Inside
+        } else if frac < 0.5 {
+            DropPosition.Before
+        } else {
+            DropPosition.After
+        }
+
+        // Viewport-space indicator coordinate: for `.Before`/`.After` this is the
+        // 2px insertion line y; for `.Inside` this is the top edge of the full-row
+        // highlight box (height = `row_height` in `sync_scene`).
+        let ind_y = match pos {
+            .Before => row_top - self.scroll_y,
+            .Inside => row_top - self.scroll_y,
+            .After => row_top + self.config.row_height - self.scroll_y,
+        }
+        self.drag.target_index = target_idx
+        self.drag.target_key = target_node.key
+        self.drag.position = pos
+        self.drag.indicator_y = ind_y
+        return Some(DropTarget {
+            target_index: target_idx,
+            target_key: target_node.key,
+            position: pos,
+            indicator_y: ind_y,
+        })
+    }
+
+    pub fn cancel_drag(mut self) -> void {
+        self.drag.active = false
+        self.drag.target_index = -1
+    }
+
+    pub fn commit_drag(mut self) -> Option[TreeReorderResult] {
+        if !self.drag.active || self.drag.target_index < 0 {
+            self.cancel_drag()
+            return None
+        }
+        let n = self.tree.visible_count()
+        let src_idx = self.tree.find_visible_index(self.drag.source_key)
+        let target_idx = self.tree.find_visible_index(self.drag.target_key)
+        if src_idx < 0 || target_idx < 0 {
+            self.cancel_drag()
+            return None
+        }
+        let src_end = self.subtree_end_index(src_idx)
+        if target_idx >= src_idx && target_idx < src_end {
+            self.cancel_drag()
+            return None
+        }
+
+        let target_node = self.tree.visible_nodes.index_get(target_idx)
+        let pos = self.drag.position
+        let src_root = self.tree.visible_nodes.index_get(src_idx)
+
+        let new_parent: Option[TreeNodeKey] = match pos {
+            .Inside => Some(target_node.key),
+            .Before => target_node.parent_key,
+            .After => target_node.parent_key,
+        }
+        let new_depth: i32 = match pos {
+            .Inside => target_node.depth + 1,
+            .Before => target_node.depth,
+            .After => target_node.depth,
+        }
+        let depth_delta = new_depth - src_root.depth
+
+        // Extract moved subtree and update parent_key/depth.
+        let moved_count = src_end - src_idx
+        let mut moved = Vec[LazyTreeNode].with_capacity(moved_count)
+        let mut m = src_idx
+        while m < src_end {
+            let orig = self.tree.visible_nodes.index_get(m)
+            let updated_parent = if m == src_idx { new_parent } else { orig.parent_key }
+            moved.push(LazyTreeNode {
+                key: orig.key,
+                parent_key: updated_parent,
+                depth: orig.depth + depth_delta,
+                label: orig.label,
+                kind_tag: orig.kind_tag,
+                has_children: orig.has_children,
+                expanded: orig.expanded,
+                children_loaded: orig.children_loaded,
+                child_count_hint: orig.child_count_hint,
+            })
+            m += 1
+        }
+
+        // Build remaining list without the moved subtree.
+        let mut remaining = Vec[LazyTreeNode].with_capacity(n - moved_count)
+        let mut i: i64 = 0
+        while i < n {
+            if i < src_idx || i >= src_end {
+                remaining.push(self.tree.visible_nodes.index_get(i))
+            }
+            i += 1
+        }
+
+        // Find insertion point in `remaining`.
+        let mut rem_target: i64 = -1
+        let mut r: i64 = 0
+        while r < remaining.len() {
+            if remaining.index_get(r).key.value == target_node.key.value {
+                rem_target = r
+                break
+            }
+            r += 1
+        }
+        if rem_target < 0 {
+            self.cancel_drag()
+            return None
+        }
+
+        let insert_at: i64 = match pos {
+            .Before => rem_target,
+            .Inside => rem_target + 1,
+            .After => {
+                let mut end_t = rem_target + 1
+                while end_t < remaining.len() && remaining.index_get(end_t).depth > target_node.depth {
+                    end_t += 1
+                }
+                end_t
+            },
+        }
+
+        // If dropping Inside a folder, mark it expanded so moved nodes stay visible.
+        if pos.equals(DropPosition.Inside) {
+            let tn = remaining.index_get(rem_target)
+            let _ = remaining.set(rem_target, LazyTreeNode {
+                key: tn.key,
+                parent_key: tn.parent_key,
+                depth: tn.depth,
+                label: tn.label,
+                kind_tag: tn.kind_tag,
+                has_children: true,
+                expanded: true,
+                children_loaded: true,
+                child_count_hint: tn.child_count_hint + 1,
+            })
+        }
+
+        let mut rebuilt = Vec[LazyTreeNode].with_capacity(n)
+        let mut k: i64 = 0
+        while k < insert_at {
+            rebuilt.push(remaining.index_get(k))
+            k += 1
+        }
+        let mut mi: i64 = 0
+        while mi < moved.len() {
+            rebuilt.push(moved.index_get(mi))
+            mi += 1
+        }
+        while k < remaining.len() {
+            rebuilt.push(remaining.index_get(k))
+            k += 1
+        }
+
+        let moved_key = src_root.key
+        let target_key = target_node.key
+        self.tree.visible_nodes = move rebuilt
+        self.tree.focused_index = insert_at
+        self.selection_anchor = insert_at
+        self.clear_selection()
+        let _ = self.selected_keys.insert(moved_key.value, true)
+        self.cancel_drag()
+        return Some(TreeReorderResult {
+            moved_key: moved_key,
+            target_key: target_key,
+            position: pos,
+            new_index: insert_at,
+            moved_count: moved_count,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Keyboard Navigation, Typeahead, Inline Rename & Context Menu Keys
+    // -----------------------------------------------------------------------
+
+    @io
+    fn extract_printable_text(ev: KeyEvent) -> String {
+        if ev.text != "" {
+            return strip_ascii_control(ev.text)
+        }
+        if ev.key >= 32 && ev.key <= 126 {
+            return encode_scalar_utf8(ev.key)
+        }
+        return ""
+    }
+
+    fn apply_typeahead(mut self, ch: String, ts_ms: u64) -> TreeAction {
+        let n = self.tree.visible_count()
+        let clean = strip_ascii_control(ch)
+        if n <= 0 || clean == "" { return TreeAction.None }
+        if self.typeahead_last_ms == 0 || ts_ms < self.typeahead_last_ms ||
+            ts_ms - self.typeahead_last_ms > self.config.typeahead_timeout_ms {
+            self.typeahead_buf = ""
+        }
+        self.typeahead_buf = self.typeahead_buf + clean
+        self.typeahead_last_ms = ts_ms
+
+        let start = if self.tree.focused_index >= 0 && self.tree.focused_index < n {
+            self.tree.focused_index
+        } else {
+            0
+        }
+        if byte_len(self.typeahead_buf) == 1 {
+            // Single-character search advances past the focused row so repeated
+            // single-letter presses after timeout cycle through matching rows.
+            let mut step: i64 = 1
+            while step <= n {
+                let idx = (start + step) % n
+                let node = self.tree.visible_nodes.index_get(idx)
+                if starts_with_ignore_ascii_case(node.label, self.typeahead_buf) {
+                    self.select_single_index(idx)
+                    self.ensure_row_visible(idx)
+                    return TreeAction.FocusChanged(node.key)
+                }
+                step += 1
+            }
+            return TreeAction.None
+        }
+
+        // Multi-character prefix narrows starting from the current focused row.
+        let mut offset: i64 = 0
+        while offset < n {
+            let idx = (start + offset) % n
+            let node = self.tree.visible_nodes.index_get(idx)
+            if starts_with_ignore_ascii_case(node.label, self.typeahead_buf) {
+                self.select_single_index(idx)
+                self.ensure_row_visible(idx)
+                return TreeAction.FocusChanged(node.key)
+            }
+            offset += 1
+        }
+
+        // If the buffer consists solely of a repeated single ASCII character
+        // (e.g. "cc") with no exact match, cycle to the next row starting with
+        // that single character.
+        if is_repeated_single_ascii(self.typeahead_buf) {
+            let single = self.typeahead_buf[0..1]
+            let mut step: i64 = 1
+            while step <= n {
+                let idx = (start + step) % n
+                let node = self.tree.visible_nodes.index_get(idx)
+                if starts_with_ignore_ascii_case(node.label, single) {
+                    self.select_single_index(idx)
+                    self.ensure_row_visible(idx)
+                    return TreeAction.FocusChanged(node.key)
+                }
+                step += 1
+            }
+        }
+        return TreeAction.None
+    }
+
+    /// Portal-aware keyboard handler that dismisses the context menu overlay from
+    /// `OverlayPortalStack` when closed via `Escape` or `Enter`.
+    @io
+    pub fn handle_key_event_with_portal(
+        mut self,
+        ev: KeyEvent,
+        mut portal: OverlayPortalStack,
+    ) -> TreeAction {
+        let is_press = match ev.action {
+            .Down => true,
+            .Repeat => true,
+            .Up => false,
+            .Reset => false,
+        }
+        if !is_press { return TreeAction.None }
+        let _ = self.sync_context_menu_from_portal(portal)
+        if !self.rename.active && self.context_menu.open {
+            if ev.key == KEY_ESCAPE {
+                let _ = self.close_context_menu(mut portal)
+                return TreeAction.ContextMenuClosed
+            }
+            if ev.key == KEY_ENTER && self.context_menu.focused_item >= 0 &&
+                self.context_menu.focused_item < self.context_menu.items.len() {
+                return self.activate_context_menu_item(mut portal, self.context_menu.focused_item)
+            }
+        }
+        return self.handle_key_event(ev)
+    }
+
+    @io
+    pub fn handle_key_event(mut self, ev: KeyEvent) -> TreeAction {
+        let is_press = match ev.action {
+            .Down => true,
+            .Repeat => true,
+            .Up => false,
+            .Reset => false,
+        }
+        if !is_press { return TreeAction.None }
+
+        // 1. Inline rename captures Enter / Escape / Backspace / printable text.
+        if self.rename.active {
+            if ev.key == KEY_ENTER {
+                return self.commit_rename()
+            }
+            if ev.key == KEY_ESCAPE {
+                return self.cancel_rename()
+            }
+            if ev.key == KEY_BACKSPACE {
+                self.rename.draft = pop_utf8_char(self.rename.draft)
+                return TreeAction.RenameUpdated(self.rename.node_key, self.rename.draft)
+            }
+            if (ev.mods & (MOD_CONTROL | MOD_META | MOD_ALT)) == 0 {
+                let txt = KitTreeView.extract_printable_text(ev)
+                if txt != "" {
+                    self.rename.draft = self.rename.draft + txt
+                    return TreeAction.RenameUpdated(self.rename.node_key, self.rename.draft)
+                }
+            }
+            return TreeAction.None
+        }
+
+        // 2. Context menu keyboard navigation when open.
+        if self.context_menu.open {
+            if ev.key == KEY_ESCAPE {
+                self.context_menu.open = false
+                self.context_menu.focused_item = -1
+                return TreeAction.ContextMenuClosed
+            }
+            let cnt = self.context_menu.items.len()
+            if cnt > 0 {
+                if ev.key == KEY_ARROW_DOWN {
+                    let mut next = self.context_menu.focused_item + 1
+                    let mut tries: i64 = 0
+                    while tries < cnt {
+                        if next >= cnt { next = 0 }
+                        if !self.context_menu.items.index_get(next).disabled {
+                            self.context_menu.focused_item = next
+                            break
+                        }
+                        next += 1
+                        tries += 1
+                    }
+                    return TreeAction.None
+                }
+                if ev.key == KEY_ARROW_UP {
+                    let mut prev = self.context_menu.focused_item - 1
+                    let mut tries: i64 = 0
+                    while tries < cnt {
+                        if prev < 0 { prev = cnt - 1 }
+                        if !self.context_menu.items.index_get(prev).disabled {
+                            self.context_menu.focused_item = prev
+                            break
+                        }
+                        prev -= 1
+                        tries += 1
+                    }
+                    return TreeAction.None
+                }
+                if ev.key == KEY_ENTER && self.context_menu.focused_item >= 0 &&
+                    self.context_menu.focused_item < cnt {
+                    let item = self.context_menu.items.index_get(self.context_menu.focused_item)
+                    if !item.disabled {
+                        let target = self.context_menu.target_key
+                        self.context_menu.open = false
+                        self.context_menu.focused_item = -1
+                        return TreeAction.ContextMenuAction(target, item.id)
+                    }
+                }
+            }
+            return TreeAction.None
+        }
+
+        let n = self.tree.visible_count()
+        if n <= 0 { return TreeAction.None }
+        let pr = self.page_rows()
+
+        // 3. F2 starts inline rename on focused row.
+        if ev.key == KEY_F2 {
+            let idx = self.tree.focused_index
+            if idx >= 0 && idx < n && self.begin_rename_index(idx) {
+                return TreeAction.RenameStarted(self.tree.visible_nodes.index_get(idx).key)
+            }
+            return TreeAction.None
+        }
+
+        // 4. Tree navigation keys delegated to LazyTreeState.
+        if ev.key == KEY_ARROW_UP || ev.key == KEY_ARROW_DOWN ||
+            ev.key == KEY_HOME || ev.key == KEY_END ||
+            ev.key == KEY_PAGE_UP || ev.key == KEY_PAGE_DOWN {
+            let nav = if ev.key == KEY_ARROW_UP {
+                TreeNavKey.Up
+            } else if ev.key == KEY_ARROW_DOWN {
+                TreeNavKey.Down
+            } else if ev.key == KEY_HOME {
+                TreeNavKey.Home
+            } else if ev.key == KEY_END {
+                TreeNavKey.End
+            } else if ev.key == KEY_PAGE_UP {
+                TreeNavKey.PageUp
+            } else {
+                TreeNavKey.PageDown
+            }
+            let _ = self.tree.handle_key(nav, pr)
+            let new_idx = self.tree.focused_index
+            if (ev.mods & MOD_SHIFT) != 0 {
+                self.select_range_to(new_idx)
+            } else if (ev.mods & (MOD_META | MOD_CONTROL)) == 0 {
+                self.select_single_index(new_idx)
+            }
+            self.ensure_row_visible(new_idx)
+            return TreeAction.FocusChanged(self.tree.visible_nodes.index_get(new_idx).key)
+        }
+
+        if ev.key == KEY_ARROW_RIGHT {
+            let req = self.tree.handle_key(TreeNavKey.Right, pr)
+            if let Some(load_key) = req {
+                return TreeAction.LoadChildrenRequested(load_key)
+            }
+            let new_idx = self.tree.focused_index
+            self.select_single_index(new_idx)
+            self.ensure_row_visible(new_idx)
+            return TreeAction.FocusChanged(self.tree.visible_nodes.index_get(new_idx).key)
+        }
+
+        if ev.key == KEY_ARROW_LEFT {
+            let cur_idx = self.tree.focused_index
+            if cur_idx < 0 || cur_idx >= n { return TreeAction.None }
+            let cur = self.tree.visible_nodes.index_get(cur_idx)
+            if cur.expanded {
+                let removed = self.collapse_node(cur.key)
+                self.select_single_index(cur_idx)
+                self.ensure_row_visible(cur_idx)
+                return TreeAction.Collapsed(cur.key, removed)
+            }
+            let _ = self.tree.handle_key(TreeNavKey.Left, pr)
+            let new_idx = self.tree.focused_index
+            self.select_single_index(new_idx)
+            self.ensure_row_visible(new_idx)
+            return TreeAction.FocusChanged(self.tree.visible_nodes.index_get(new_idx).key)
+        }
+
+        if ev.key == KEY_ENTER {
+            let req = self.tree.handle_key(TreeNavKey.Enter, pr)
+            if let Some(load_key) = req {
+                return TreeAction.LoadChildrenRequested(load_key)
+            }
+            let cur = self.tree.visible_nodes.index_get(self.tree.focused_index)
+            return TreeAction.Activated(cur.key)
+        }
+
+        // 5. Prefix typeahead for printable characters without command modifiers.
+        if (ev.mods & (MOD_CONTROL | MOD_META | MOD_ALT)) == 0 {
+            let txt = KitTreeView.extract_printable_text(ev)
+            if txt != "" {
+                return self.apply_typeahead(txt, ev.timestamp_ms)
+            }
+        }
+        return TreeAction.None
+    }
+
+    // -----------------------------------------------------------------------
+    // Virtualized SceneGraph Mounting via LayoutStyleC + ThemeRuntime
+    // -----------------------------------------------------------------------
+
+    fn row_paint_style(
+        self,
+        is_selected: bool,
+        is_focused_row: bool,
+        is_hovered: bool,
+        tokens: ThemeTokens,
+    ) -> NodePaintStyle {
+        let bg = if is_selected && is_focused_row {
+            tokens.accent
+        } else if is_selected {
+            tokens.surface_elevated
+        } else if is_hovered {
+            tokens.surface_elevated
+        } else {
+            tokens.surface
+        }
+        let border = if is_focused_row && self.focused {
+            tokens.focus_ring
+        } else if is_selected {
+            tokens.accent
+        } else {
+            0
+        }
+        let border_w: f32 = if is_focused_row && self.focused {
+            2.0
+        } else if is_selected {
+            1.0
+        } else {
+            0.0
+        }
+        return NodePaintStyle {
+            background_rgba: bg,
+            border_rgba: border,
+            border_width: border_w,
+            corner_radius: tokens.radius_sm,
+        }
+    }
+
+    /// Synchronizes only `[first_visible..last_visible]` rows into `SceneGraph`,
+    /// unmounting scrolled-out rows so `SceneGraph` node count stays O(viewport_rows).
+    pub fn sync_scene(
+        mut self,
+        mut scene: SceneGraph,
+        theme: ThemeRuntime,
+    ) -> Result[TreeMountReport, String] {
+        let tokens = theme.tokens()
+        let root_id = self.root_node_id()
+        let (first_vis, last_vis) = self.visible_range()
+
+        // Validate that root, context menu, and all mounted row/slot IDs fit
+        // within the M0 u32 layout & A11y contract (`1..=4294967295`).
+        let root_u32 = node_id_to_layout_u32(root_id) ?? {
+            return Err("tree view node_id exceeds u32 layout contract")
+        }
+        if root_id > TREE_MAX_LAYOUT_NODE_ID - TREE_OFFSET_ROWS_START {
+            return Err("tree view node_id exceeds u32 layout contract")
+        }
+        if node_id_to_layout_u32(self.context_menu_item_node_id(TREE_MAX_CONTEXT_MENU_ITEMS)).is_none() {
+            return Err("tree view node_id exceeds u32 layout contract")
+        }
+        if last_vis > 0 {
+            let max_rows_u64 = (TREE_MAX_LAYOUT_NODE_ID - root_id - TREE_OFFSET_ROWS_START) / TREE_ROW_STRIDE
+            if builtin.lossy_to[u64](last_vis) > max_rows_u64 {
+                return Err("tree view node_id exceeds u32 layout contract")
+            }
+            let max_slot_id = self.row_node_id(last_vis - 1) + TREE_ROW_STRIDE - 1
+            if node_id_to_layout_u32(max_slot_id).is_none() {
+                return Err("tree view node_id exceeds u32 layout contract")
+            }
+        }
+
+        // Ensure root container node exists and has updated theme paint.
+        // Rows and drop indicators are projected directly into viewport space
+        // (`idx * row_height - self.scroll_y`), so root `scroll_y` stays `0.0`
+        // to keep SceneRenderer, LayoutSnapshot.hit_test, and A11yProjection aligned.
+        let root_paint = NodePaintStyle {
+            background_rgba: tokens.surface,
+            border_rgba: tokens.border,
+            border_width: 1.0,
+            corner_radius: tokens.radius_md,
+        }
+        if !scene.contains(root_id) {
+            let mut root_node = SceneNode.new(root_id, 0)
+            root_node.clips_children = true
+            root_node.scroll_y = 0.0
+            root_node.style = root_paint
+            if !scene.insert_node(root_node) {
+                return Err("tree view failed to mount root container")
+            }
+        } else {
+            let _ = scene.set_clips_children(root_id, true)
+            let _ = scene.set_scroll_offset(root_id, 0.0, 0.0)
+            let _ = scene.set_style(root_id, root_paint)
+        }
+
+        // Unmount previously mounted virtualized rows before mounting the active window.
+        let mut old_i: i64 = 0
+        while old_i < self.mounted_row_ids.len() {
+            let old_row_id = self.mounted_row_ids.index_get(old_i)
+            let _ = scene.remove_node(old_row_id)
+            old_i += 1
+        }
+        self.mounted_row_ids = Vec[u64].new()
+        let mut styles = Vec[TreeNodeStyleEntry].new()
+        let mut boxes = Vec[LayoutBoxC].new()
+
+        styles.push(TreeNodeStyleEntry {
+            node_id: root_id,
+            style: make_root_layout_style(
+                self.config.viewport_width,
+                self.config.viewport_height,
+                tokens.space_xs,
+            ),
+        })
+        boxes.push(LayoutBoxC {
+            node_id: root_u32,
+            parent_id: 0,
+            flags: 3, // visible + clips_children
+            z_index: 0,
+            x: 0.0,
+            y: 0.0,
+            width: self.config.viewport_width,
+            height: self.config.viewport_height,
+            content_x: 0.0,
+            content_y: 0.0,
+            content_width: self.config.viewport_width,
+            content_height: self.config.viewport_height,
+        })
+
+        let row_h = self.config.row_height
+        let indent_px = self.config.indent_px
+        let mut idx = first_vis
+        while idx < last_vis {
+            let node = self.tree.visible_nodes.index_get(idx)
+            let row_id = self.row_node_id(idx)
+            let row_u32 = builtin.lossy_to[u32](row_id)
+            let is_sel = self.is_selected(node.key)
+            let is_foc = idx == self.tree.focused_index
+            let is_hov = idx == self.hovered_index
+            let depth_clamped: i32 = if node.depth < 0 {
+                0
+            } else if node.depth > TREE_MAX_INDENT_GUIDES {
+                TREE_MAX_INDENT_GUIDES
+            } else {
+                node.depth
+            }
+            let indent_left = builtin.lossy_to[f32](depth_clamped) * indent_px
+            let row_y = builtin.lossy_to[f32](idx) * row_h - self.scroll_y
+
+            // 1. Mount row container.
+            let mut row_scene = SceneNode.new(row_id, root_id)
+            row_scene.style = self.row_paint_style(is_sel, is_foc, is_hov, tokens)
+            if !scene.insert_node(row_scene) {
+                return Err("tree view failed to mount row node")
+            }
+            self.mounted_row_ids.push(row_id)
+            styles.push(TreeNodeStyleEntry {
+                node_id: row_id,
+                style: make_row_layout_style(row_h, indent_left, tokens.space_xs, tokens.space_xs),
+            })
+            boxes.push(LayoutBoxC {
+                node_id: row_u32,
+                parent_id: root_u32,
+                flags: 1,
+                z_index: 1,
+                x: 0.0,
+                y: row_y,
+                width: self.config.viewport_width,
+                height: row_h,
+                content_x: indent_left,
+                content_y: row_y,
+                content_width: if self.config.viewport_width > indent_left { self.config.viewport_width - indent_left } else { 0.0 },
+                content_height: row_h,
+            })
+
+            // 2. Mount depth indent guide lines.
+            let mut d: i32 = 0
+            while d < depth_clamped {
+                let gid = self.guide_node_id(idx, d)
+                let mut gnode = SceneNode.new(gid, row_id)
+                gnode.style = NodePaintStyle {
+                    background_rgba: tokens.border,
+                }
+                let _ = scene.insert_node(gnode)
+                styles.push(TreeNodeStyleEntry {
+                    node_id: gid,
+                    style: make_fixed_slot_style(1.0, row_h),
+                })
+                let gx = builtin.lossy_to[f32](d) * indent_px + indent_px * 0.5
+                boxes.push(LayoutBoxC {
+                    node_id: builtin.lossy_to[u32](gid),
+                    parent_id: row_u32,
+                    flags: 1,
+                    z_index: 1,
+                    x: gx,
+                    y: row_y,
+                    width: 1.0,
+                    height: row_h,
+                    content_x: gx,
+                    content_y: row_y,
+                    content_width: 1.0,
+                    content_height: row_h,
+                })
+                d += 1
+            }
+
+            // 3. Mount fold/expand chevron slot.
+            let cid = self.chevron_node_id(idx)
+            let mut cnode = SceneNode.new(cid, row_id)
+            cnode.style = NodePaintStyle {
+                text: chevron_slot_text(node),
+                text_color_rgba: tokens.text_muted,
+                font_size: tokens.font_sm,
+                text_offset_x: 2.0,
+                text_offset_y: 4.0,
+            }
+            let _ = scene.insert_node(cnode)
+            styles.push(TreeNodeStyleEntry {
+                node_id: cid,
+                style: make_fixed_slot_style(16.0, row_h),
+            })
+            let cx = indent_left + tokens.space_xs
+            boxes.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](cid),
+                parent_id: row_u32,
+                flags: 1,
+                z_index: 2,
+                x: cx,
+                y: row_y,
+                width: 16.0,
+                height: row_h,
+                content_x: cx,
+                content_y: row_y,
+                content_width: 16.0,
+                content_height: row_h,
+            })
+
+            // 4. Mount file/folder icon slot.
+            let iid = self.icon_node_id(idx)
+            let mut inode = SceneNode.new(iid, row_id)
+            inode.style = NodePaintStyle {
+                text: icon_slot_text(node),
+                text_color_rgba: if is_folder_node(node) { tokens.accent } else { tokens.text_muted },
+                font_size: tokens.font_sm,
+                text_offset_x: 1.0,
+                text_offset_y: 4.0,
+            }
+            let _ = scene.insert_node(inode)
+            styles.push(TreeNodeStyleEntry {
+                node_id: iid,
+                style: make_fixed_slot_style(16.0, row_h),
+            })
+            let ix = cx + 16.0 + tokens.space_xs
+            boxes.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](iid),
+                parent_id: row_u32,
+                flags: 1,
+                z_index: 2,
+                x: ix,
+                y: row_y,
+                width: 16.0,
+                height: row_h,
+                content_x: ix,
+                content_y: row_y,
+                content_width: 16.0,
+                content_height: row_h,
+            })
+
+            // 5. Mount label or inline rename input slot.
+            let lid = self.label_node_id(idx)
+            let is_renaming = self.rename.active && self.rename.node_key.value == node.key.value
+            let mut lnode = SceneNode.new(lid, row_id)
+            if is_renaming {
+                lnode.style = NodePaintStyle {
+                    background_rgba: tokens.surface_elevated,
+                    border_rgba: tokens.focus_ring,
+                    border_width: 2.0,
+                    corner_radius: tokens.radius_sm,
+                    text: self.rename.draft,
+                    text_color_rgba: tokens.text_primary,
+                    font_size: tokens.font_sm,
+                    text_offset_x: 4.0,
+                    text_offset_y: 4.0,
+                }
+            } else {
+                lnode.style = NodePaintStyle {
+                    text: node.label,
+                    text_color_rgba: tokens.text_primary,
+                    font_size: tokens.font_sm,
+                    text_offset_x: 4.0,
+                    text_offset_y: 4.0,
+                }
+            }
+            let _ = scene.insert_node(lnode)
+            styles.push(TreeNodeStyleEntry {
+                node_id: lid,
+                style: make_label_slot_style(row_h),
+            })
+            let lx = ix + 16.0 + tokens.space_xs
+            let lw = if self.config.viewport_width > lx { self.config.viewport_width - lx } else { 0.0 }
+            boxes.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](lid),
+                parent_id: row_u32,
+                flags: 1,
+                z_index: 2,
+                x: lx,
+                y: row_y,
+                width: lw,
+                height: row_h,
+                content_x: lx,
+                content_y: row_y,
+                content_width: lw,
+                content_height: row_h,
+            })
+
+            idx += 1
+        }
+
+        // 6. Drag-and-drop reorder target indicator line.
+        let drop_id = self.drop_indicator_node_id()
+        let _ = scene.remove_node(drop_id)
+        let mut drop_mounted = false
+        if self.drag.active && self.drag.target_index >= 0 {
+            let is_inside = self.drag.position.equals(DropPosition.Inside)
+            let ind_h: f32 = if is_inside { row_h } else { 2.0 }
+            let mut dnode = SceneNode.new(drop_id, root_id)
+            dnode.z_order = 50
+            dnode.has_explicit_z = true
+            dnode.style = NodePaintStyle {
+                background_rgba: if is_inside { 0 } else { tokens.accent },
+                border_rgba: tokens.accent,
+                border_width: 2.0,
+                corner_radius: tokens.radius_sm,
+            }
+            let _ = scene.insert_node(dnode)
+            styles.push(TreeNodeStyleEntry {
+                node_id: drop_id,
+                style: make_drop_line_style(self.config.viewport_width, ind_h),
+            })
+            boxes.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](drop_id),
+                parent_id: root_u32,
+                flags: 1,
+                z_index: 50,
+                x: 0.0,
+                y: self.drag.indicator_y,
+                width: self.config.viewport_width,
+                height: ind_h,
+                content_x: 0.0,
+                content_y: self.drag.indicator_y,
+                content_width: self.config.viewport_width,
+                content_height: ind_h,
+            })
+            drop_mounted = true
+        }
+
+        return Ok(TreeMountReport {
+            root_node_id: root_id,
+            first_visible: first_vis,
+            last_visible: last_vis,
+            mounted_row_count: last_vis - first_vis,
+            total_visible_rows: self.tree.visible_count(),
+            drop_indicator_mounted: drop_mounted,
+            styles: move styles,
+            layout_boxes: move boxes,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // M0 A11yProjection (`Tree` / `TreeItem` with expanded / level / pos_in_set)
+    // -----------------------------------------------------------------------
+
+    fn sibling_position_and_size(self, row_index: i64) -> (u32, u32) {
+        let n = self.tree.visible_count()
+        if row_index < 0 || row_index >= n { return (1, 1) }
+        let target = self.tree.visible_nodes.index_get(row_index)
+        let mut pos: u32 = 1
+        let mut total: u32 = 1
+        let mut parent_hint: i64 = 0
+
+        // Scan backward within the same parent block.
+        let mut b = row_index - 1
+        while b >= 0 {
+            let cur = self.tree.visible_nodes.index_get(b)
+            if cur.depth < target.depth {
+                if let Some(pk) = target.parent_key {
+                    if cur.key.value == pk.value && cur.child_count_hint > 0 {
+                        parent_hint = cur.child_count_hint
+                    }
+                }
+                break
+            }
+            if cur.depth == target.depth {
+                if !same_opt_key(cur.parent_key, target.parent_key) {
+                    break
+                }
+                pos += 1
+                total += 1
+            }
+            b -= 1
+        }
+        // Scan forward within the same parent block.
+        let mut f = row_index + 1
+        while f < n {
+            let cur = self.tree.visible_nodes.index_get(f)
+            if cur.depth < target.depth { break }
+            if cur.depth == target.depth {
+                if !same_opt_key(cur.parent_key, target.parent_key) {
+                    break
+                }
+                total += 1
+            }
+            f += 1
+        }
+        if parent_hint > 0 {
+            let clamped_hint: u32 = if parent_hint > 4294967295 {
+                4294967295
+            } else {
+                builtin.lossy_to[u32](parent_hint)
+            }
+            if clamped_hint > total {
+                total = clamped_hint
+            }
+        }
+        return (pos, total)
+    }
+
+    pub fn build_a11y_registry(self) -> A11yMetaRegistry {
+        let mut reg = A11yMetaRegistry.new()
+        let _ = reg.insert(
+            self.root_node_id(),
+            A11yNodeMeta {
+                role: A11yRole.Tree,
+                label: self.config.aria_label,
+            },
+        )
+        let (first_vis, last_vis) = self.visible_range()
+        let mut i = first_vis
+        while i < last_vis {
+            let node = self.tree.visible_nodes.index_get(i)
+            let (pos_in_set, set_size) = self.sibling_position_and_size(i)
+            let exp: Option[bool] = if node.has_children { Some(node.expanded) } else { None }
+            let _ = reg.insert(
+                self.row_node_id(i),
+                A11yNodeMeta {
+                    role: A11yRole.TreeItem,
+                    label: node.label,
+                    value: node.kind_tag,
+                    expanded: exp,
+                    selected: Some(self.is_selected(node.key)),
+                    level: Some(clamp_u8_level(node.depth)),
+                    pos_in_set: Some(pos_in_set),
+                    set_size: Some(set_size),
+                },
+            )
+            i += 1
+        }
+        return reg
+    }
+
+    pub fn project_a11y(self, mut snapshot: LayoutSnapshot) -> A11yTreeSnapshot {
+        let registry = self.build_a11y_registry()
+        let (first_vis, last_vis) = self.visible_range()
+        let focused_node: Option[u64] = if !self.focused {
+            None
+        } else if self.tree.focused_index >= first_vis &&
+            self.tree.focused_index < last_vis &&
+            self.tree.focused_index < self.tree.visible_count() {
+            let row_top = builtin.lossy_to[f32](self.tree.focused_index) * self.config.row_height - self.scroll_y
+            let row_bottom = row_top + self.config.row_height
+            if row_bottom > 0.0 && row_top < self.config.viewport_height {
+                Some(self.row_node_id(self.tree.focused_index))
+            } else {
+                Some(self.root_node_id())
+            }
+        } else {
+            Some(self.root_node_id())
+        }
+        return project_a11y_tree(mut snapshot, move registry, focused_node)
+    }
+}

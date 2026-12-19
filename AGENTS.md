@@ -7,7 +7,7 @@
 <!-- END KOVA-ORG-GOVERNANCE v1 -->
 
 ## Toolchain Version
-- **Kova compiler / SDK**: Locked matching toolchain is `kova 0.5.0-breaking` (`stage1 self-hosted`, commit `c553379fedce012616b94531eed01b7945a6a616`, binary SHA-256 `9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`, UI baseline `9b7617ec1116a133e371e8c416058630cd9cf3b0`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, explicit `builtin.truncate` / `builtin.bitcast` / `builtin.lossy_to` casts and `@io` annotations). Older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast; note `main` post-KOV-1729 (`ab4269b`) also adopts v0.5.0 `@unique`/`Drop`/`Bytes` ownership semantics.
+- **Kova compiler / SDK**: Locked matching toolchain is `kova 0.5.1-dev-u18` (`stage1 self-hosted`, commit `31a509e26ae7907953bf3cd682dd403cb19461b5`, binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`, UI baseline `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, explicit `builtin.truncate` / `builtin.bitcast` / `builtin.lossy_to` casts and `@io` annotations). Older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast; note `main` post-KOV-1729 (`ab4269b`) also adopts v0.5.0 `@unique`/`Drop`/`Bytes` ownership semantics.
 - **Desktop build**: Run `kova build --release` at the repository root with the SDK bin directory first on PATH and KOVA_SDK_DIR set. Edit `mod.kova` for project targets. The native CMake stage consumes the installed tools and object files.
 - **Windows builds**: Use the Direct2D, DirectWrite and WIC backend with a compatible C/C++ toolchain.
 

@@ -3,10 +3,32 @@
 #endif
 #include "kova/pal/kova_sys_pal.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32) || defined(KOVA_PAL_TEST_QPC_SCALE)
+static int64_t pal_qpc_ticks_to_ns(int64_t ticks, int64_t freq) {
+    const uint64_t ns_per_sec = 1000000000ULL, max_ns = (uint64_t)INT64_MAX;
+    if (ticks <= 0 || freq <= 0) return 0;
+    uint64_t t = (uint64_t)ticks, f = (uint64_t)freq; uint64_t whole_sec = t / f, rem = t % f;
+    if (whole_sec > max_ns / ns_per_sec) return INT64_MAX;
+    uint64_t whole_ns = whole_sec * ns_per_sec, rem_ns = 0;
+    if (rem <= UINT64_MAX / ns_per_sec) { rem_ns = (rem * ns_per_sec) / f; }
+    else { uint64_t acc = 0;
+        for (int bit = 29; bit >= 0; --bit) {
+            rem_ns <<= 1; acc <<= 1; if (acc >= f) { acc -= f; ++rem_ns; }
+            if ((ns_per_sec >> bit) & 1ULL) { acc += rem; if (acc >= f) { acc -= f; ++rem_ns; } }
+        }
+    }
+    if (rem_ns > max_ns - whole_ns) return INT64_MAX;
+    return (int64_t)(whole_ns + rem_ns);
+}
+#endif
+int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
+return snprintf(out, capacity, "%.*g", (int)precision, value); }
 void* kova_pal_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); } void  kova_pal_free(void* ptr) { free(ptr); }
 void  kova_pal_fast_exit(int32_t code) { _Exit((int)code); } static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
 size_t cap = 4096, len = 0; uint8_t* buf = (uint8_t*)malloc(cap); if (!buf) return NULL; while (!feof(fp)) { if (len + 4096 > cap) {
@@ -23,9 +45,7 @@ size_t got = fread(buf + len, 1, 4096, fp); len += got; if (got == 0) break; } b
 #pragma comment(lib, "ws2_32.lib")
 #endif
 #include <direct.h>
-#include <fcntl.h>
 #include <io.h>
-#include <sys/stat.h>
 #include <wchar.h>
 static void pal_init_binary_stdio(void) { (void)_set_fmode(_O_BINARY); (void)_setmode(_fileno(stdin), _O_BINARY);
 (void)_setmode(_fileno(stdout), _O_BINARY); (void)_setmode(_fileno(stderr), _O_BINARY); }
@@ -52,29 +72,129 @@ if (out_len) *out_len = 0;
 return read_stream_all(stdin, out_len); }
 static uint32_t pal_crc32(const uint8_t* data, size_t len) { uint32_t c = 0xffffffffu; for (size_t i = 0; i < len; ++i) { c ^= data[i];
 for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(c & 1u))); } return ~c; }
-static void put_be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
-p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v; } static void append_png_chunk(uint8_t** buf, size_t* len, size_t* cap,
-const char type[4], const uint8_t* payload, uint32_t plen) { size_t need = *len + 12u + (size_t)plen; if (need > *cap) {
-size_t ncap = (*cap == 0) ? 4096 : *cap; while (ncap < need) ncap *= 2; *buf = (uint8_t*)realloc(*buf, ncap); *cap = ncap; }
-uint8_t* dst = *buf + *len; put_be32(dst, plen); memcpy(dst + 4, type, 4); if (plen > 0 && payload) memcpy(dst + 8, payload, plen);
-uint32_t crc = pal_crc32(dst + 4, 4u + (size_t)plen); put_be32(dst + 8 + plen, crc); *len += 12u + (size_t)plen; }
-uint8_t* kova_pal_encode_png_rgba(const uint8_t* rgba, uint32_t width, uint32_t height, size_t* out_len) { if (out_len) *out_len = 0;
-if (!rgba || width == 0 || height == 0) return NULL; size_t row_raw = 1u + (size_t)width * 4u; size_t raw_total = row_raw * (size_t)height;
-size_t blocks = (raw_total + 65534u) / 65535u; if (blocks == 0) blocks = 1; size_t zlen = 2u + blocks * 5u + raw_total + 4u;
-uint8_t* zbuf = (uint8_t*)malloc(zlen); if (!zbuf) return NULL; zbuf[0] = 0x78u; zbuf[1] = 0x01u; size_t zpos = 2u, rem = raw_total;
-uint32_t s1 = 1u, s2 = 0u; uint8_t* scan = (uint8_t*)malloc(raw_total); if (!scan) { free(zbuf); return NULL; }
-for (uint32_t y = 0; y < height; ++y) { uint8_t* dst_row = scan + (size_t)y * row_raw; dst_row[0] = 0;
-memcpy(dst_row + 1, rgba + (size_t)y * (size_t)width * 4u, (size_t)width * 4u); } for (size_t i = 0; i < raw_total; ++i) {
-s1 = (s1 + scan[i]) % 65521u; s2 = (s2 + s1) % 65521u; } size_t spos = 0; while (rem > 0) {
-uint16_t chunk = (rem > 65535u) ? 65535u : (uint16_t)rem; uint8_t final_bit = (rem <= 65535u) ? 1u : 0u; zbuf[zpos++] = final_bit;
-zbuf[zpos++] = (uint8_t)(chunk & 0xffu); zbuf[zpos++] = (uint8_t)(chunk >> 8); uint16_t nchunk = (uint16_t)~chunk;
-zbuf[zpos++] = (uint8_t)(nchunk & 0xffu); zbuf[zpos++] = (uint8_t)(nchunk >> 8); memcpy(zbuf + zpos, scan + spos, chunk);
-zpos += chunk; spos += chunk; rem -= chunk; } free(scan); put_be32(zbuf + zpos, (s2 << 16) | s1); zpos += 4u; uint8_t* out = NULL;
-size_t olen = 0, ocap = 0; static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10}; ocap = zpos + 128u;
-out = (uint8_t*)malloc(ocap); memcpy(out, sig, 8); olen = 8; uint8_t ihdr[13] = {0}; put_be32(ihdr, width); put_be32(ihdr + 4, height);
-ihdr[8] = 8; ihdr[9] = 6; append_png_chunk(&out, &olen, &ocap, "IHDR", ihdr, 13);
-append_png_chunk(&out, &olen, &ocap, "IDAT", zbuf, (uint32_t)zpos); append_png_chunk(&out, &olen, &ocap, "IEND", NULL, 0); free(zbuf);
-if (out_len) *out_len = olen; return out; }
+static void put_be32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+#ifdef KOVA_PAL_ZLIB
+#include <zlib.h>
+#else
+// Standalone Kova tools compile this C file without any compression library.
+// Sub-filtered flat colors and ramps repeat at a distance of one RGBA pixel.
+typedef struct { uint8_t* dst; unsigned bits, pending; } pal_bits;
+
+static void emit_bits(pal_bits* stream, unsigned value, unsigned count) {
+    stream->bits |= value << stream->pending;
+    stream->pending += count;
+    while (stream->pending >= 8) {
+        *stream->dst++ = (uint8_t)stream->bits;
+        stream->bits >>= 8;
+        stream->pending -= 8;
+    }
+}
+
+static void fixed_symbol(pal_bits* stream, unsigned symbol) {
+    unsigned code, count;
+    if (symbol < 144) { code = 48 + symbol; count = 8; }
+    else if (symbol < 256) { code = 400 + symbol - 144; count = 9; }
+    else if (symbol < 280) { code = symbol - 256; count = 7; }
+    else { code = 192 + symbol - 280; count = 8; }
+    // Huffman codes are transmitted most significant bit first.
+    unsigned reversed = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        reversed = reversed * 2 + (code & 1);
+        code >>= 1;
+    }
+    emit_bits(stream, reversed, count);
+}
+
+static size_t fixed_deflate(uint8_t* dst, const uint8_t* src, size_t n) {
+    static const unsigned base[] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
+                                     35,43,51,59,67,83,99,115,131,163,195,227,258};
+    dst[0] = 0x78;
+    dst[1] = 0x01;
+    pal_bits stream = {dst + 2, 0, 0};
+    emit_bits(&stream, 3, 3); // final block, fixed Huffman
+    for (size_t i = 0; i < n;) {
+        unsigned len = 0;
+        if (i >= 4) {
+            while (len < 258 && len < n-i && src[i+len] == src[i+len-4]) ++len;
+        }
+        if (len < 3) {
+            fixed_symbol(&stream, src[i++]);
+            continue;
+        }
+        unsigned k = 0;
+        while (k < 28 && base[k+1] <= len) ++k;
+        fixed_symbol(&stream, 257+k);
+        if (k >= 8 && k < 28) emit_bits(&stream, len-base[k], k/4-1);
+        emit_bits(&stream, 24, 5); // distance code 3 (00011 reversed)
+        i += len;
+    }
+    fixed_symbol(&stream, 256);
+    if (stream.pending) emit_bits(&stream, 0, 8-stream.pending);
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + src[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    put_be32(stream.dst, (b << 16) | a);
+    return (size_t)(stream.dst - dst) + 4;
+}
+#endif
+
+// The payload is already in place at offset 8.
+static void finish_chunk(uint8_t* dst, const char type[4], uint32_t len) {
+    put_be32(dst, len);
+    memcpy(dst + 4, type, 4);
+    put_be32(dst + 8 + len, pal_crc32(dst + 4, 4u + len));
+}
+
+uint8_t* kova_pal_encode_png_rgba(const uint8_t* rgba, uint32_t width, uint32_t height, size_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (!rgba || !width || !height || width > (INT32_MAX-1)/4) return NULL;
+    const size_t stride = 1 + (size_t)width * 4;
+    if (height > INT32_MAX / stride) return NULL;
+    const size_t n = stride * height;
+#ifdef KOVA_PAL_ZLIB
+    uLongf capacity = compressBound((uLong)n);
+#else
+    // At most nine bits per literal, plus block header, end code and zlib wrapper.
+    size_t capacity = n + n/8 + 10;
+#endif
+    if (capacity > INT32_MAX) return NULL;
+    uint8_t* scan = (uint8_t*)malloc(n);
+    uint8_t* png = (uint8_t*)malloc(capacity + 57);
+    if (!scan || !png) { free(scan); free(png); return NULL; }
+    for (size_t y = 0; y < height; ++y) {
+        uint8_t* row = scan + y * stride;
+        *row++ = 1; // PNG Sub
+        memcpy(row, rgba, 4);
+        for (size_t i = 4; i < stride-1; ++i) row[i] = (uint8_t)(rgba[i] - rgba[i-4]);
+        rgba += stride-1;
+    }
+#ifdef KOVA_PAL_ZLIB
+    if (compress2(png + 41, &capacity, scan, (uLong)n, Z_DEFAULT_COMPRESSION) != Z_OK) {
+        free(scan); free(png); return NULL;
+    }
+#else
+    capacity = fixed_deflate(png + 41, scan, n);
+#endif
+    free(scan);
+    memcpy(png, "\211PNG\r\n\032\n", 8);
+    put_be32(png + 16, width);
+    put_be32(png + 20, height);
+    memcpy(png + 24, "\010\006\000\000\000", 5);
+    finish_chunk(png + 8, "IHDR", 13);
+    finish_chunk(png + 33, "IDAT", (uint32_t)capacity);
+    finish_chunk(png + 45 + capacity, "IEND", 0);
+    if (out_len) *out_len = capacity + 57;
+    uint8_t* compact = (uint8_t*)realloc(png, capacity + 57);
+    return compact ? compact : png;
+}
 #if defined(_WIN32)
 static volatile LONG g_stop_flag = 0; static SOCKET g_sig_listen_sock = INVALID_SOCKET; static DWORD g_orig_in_mode = 0, g_orig_out_mode = 0;
 static bool g_tty_saved = false; static BOOL WINAPI pal_console_ctrl_handler(DWORD ctrl_type) { switch (ctrl_type) { case CTRL_C_EVENT:
@@ -126,8 +246,8 @@ if (fd >= 0) closesocket((SOCKET)fd); } int64_t kova_pal_proc_pid(void) { return
 int64_t kova_pal_proc_start_time_ns(int64_t pid) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid); if (!h) return 1;
 FILETIME ct, et, kt, ut; int64_t res = 1; if (GetProcessTimes(h, &ct, &et, &kt, &ut)) { ULARGE_INTEGER u; u.LowPart = ct.dwLowDateTime;
 u.HighPart = ct.dwHighDateTime; if (u.QuadPart > 116444736000000000ULL) { res = (int64_t)((u.QuadPart - 116444736000000000ULL) * 100ULL); } }
-CloseHandle(h); return res > 0 ? res : 1; } int64_t kova_pal_monotonic_ns(void) { LARGE_INTEGER freq, now; QueryPerformanceFrequency(&freq);
-QueryPerformanceCounter(&now); return (int64_t)((now.QuadPart * 1000000000LL) / freq.QuadPart); } void kova_pal_sleep_ms(uint32_t ms) { Sleep(ms); }
+CloseHandle(h); return res > 0 ? res : 1; } int64_t kova_pal_monotonic_ns(void) { LARGE_INTEGER freq, now; if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&now)) return 0;
+return pal_qpc_ticks_to_ns((int64_t)now.QuadPart, (int64_t)freq.QuadPart); } void kova_pal_sleep_ms(uint32_t ms) { Sleep(ms); }
 int64_t kova_pal_file_mtime_ns(const char* path_utf8) { wchar_t* wpath = pal_utf8_to_wide_early(path_utf8); if (!wpath) return -1;
 WIN32_FILE_ATTRIBUTE_DATA data; BOOL ok = GetFileAttributesExW(wpath, GetFileExInfoStandard, &data); free(wpath); if (!ok) return -1;
 ULARGE_INTEGER u; u.LowPart = data.ftLastWriteTime.dwLowDateTime; u.HighPart = data.ftLastWriteTime.dwHighDateTime;
@@ -283,13 +403,11 @@ int unsetenv(const char* name) { if (!name || !*name) return -1; return _putenv_
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>

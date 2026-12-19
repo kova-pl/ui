@@ -154,8 +154,8 @@ fn main() -> i64 { return 0 }
         async with ClientSession(reader, writer) as client:
             await client.initialize()
             def artifacts():
-                files = [f.read_bytes() for f in out.rglob("*.kview")]
-                assert len(files) == 1 and files[0][:4] == b"KVW1", files[:1]
+                files = [f.read_bytes() for f in out.rglob("*.view.json")]
+                assert len(files) == 1 and json.loads(files[0])["schema"] == "kova.view_hir.v1", files[:1]
                 return hashlib.sha256(files[0]).hexdigest()
 
             old = artifacts()
@@ -184,10 +184,10 @@ fn main() -> i64 { return 0 }
             timings("one Text, source edit through MCP refresh", elapsed)
     cold = root / "cold"
     subprocess.run([EXE, "build", source, "--target=web", "-o", cold], check=True, timeout=60)
-    assert {p.name: p.read_bytes() for p in cold.glob("*.kview")} == {
-        p.name: p.read_bytes() for p in out.glob("*.kview")}
+    assert {p.name: p.read_bytes() for p in cold.glob("*.view.json")} == {
+        p.name: p.read_bytes() for p in out.glob("*.view.json")}
     assert (cold / "index.html").read_bytes() == (out / "index.html").read_bytes()
-    print("Source refresh and cold build agree on KVW1 and HTML")
+    print("Source refresh and cold build agree on ViewHIR and HTML")
 
 
 def accessibility_lint(root):
@@ -236,5 +236,7 @@ if __name__ == "__main__":
         gates(path)
         png_evidence(Path(tmp))
         asyncio.run(asyncio.wait_for(source_refresh(Path(tmp)), timeout=180))
-        accessibility_lint(Path(tmp))
+    # Both examples declare main. Sibling .kova files form one package.
+    with tempfile.TemporaryDirectory() as lint_tmp:
+        accessibility_lint(Path(lint_tmp))
     print("External MCP client, atomic refresh, component checks and seven negative cases passed")

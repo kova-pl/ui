@@ -1,0 +1,1683 @@
+//! Frozen cross-platform desktop OS platform services contract & headless mock backend.
+//!
+//! Provides deterministic, pure-Kova contracts and a CI-friendly `HeadlessPlatformMock`
+//! for the 4 core desktop OS services without importing `x.app.*`:
+//! 1. File Dialog (`FileDialogMode`, `FileFilter`, `FileDialogRequest`, `FileDialogResult`)
+//! 2. Multi-Window Manager (`WindowKind`, `WindowBounds`, `WindowConfig`, `WindowManagerState`
+//!    with handle table, parent/modal child tracking, close-veto hook, multi-display bounds
+//!    clamping, and wire encode/decode persistence)
+//! 3. System Tray (`TrayMenuItemKind`, `TrayMenuItem`, `TrayIconSpec`, `TrayEvent`, `SystemTrayState`)
+//! 4. Desktop Shell (`validate_open_url`, `GlobalShortcutSpec`, `DisplayMetrics`, `SystemAppearance`)
+
+package x.ui.platform_services
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, parse_u64, split_vec, to_lower}
+import std.url.{percent_decode, percent_encode}
+
+pub const WINDOW_STATE_WIRE_FORMAT: String = "KWM1"
+
+pub const MOD_SHIFT: u8 = 1
+pub const MOD_CTRL: u8 = 2
+pub const MOD_ALT: u8 = 4
+pub const MOD_SUPER: u8 = 8
+
+// =============================================================================
+// Helpers (string / float validation)
+// =============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn is_f32_finite(v: f32) -> bool {
+    if v != v {
+        return false
+    }
+    if v > 3.4e38 || v < -3.4e38 {
+        return false
+    }
+    return true
+}
+
+fn contains_control_char(s: String) -> bool {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn contains_whitespace_or_control(s: String) -> bool {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn contains_path_sep(s: String) -> bool {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 47 || b == 92 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// =============================================================================
+// 1. File Dialog Contract
+// =============================================================================
+
+pub enum FileDialogMode {
+    OpenFile,
+    OpenMultiple,
+    OpenDirectory,
+    SaveFile,
+}
+
+pub struct FileFilter {
+    pub name: String,
+    pub extensions: Vec[String],
+}
+
+impl FileFilter {
+    pub fn new(name: String, move extensions: Vec[String]) -> FileFilter {
+        return FileFilter {
+            name: name,
+            extensions: move extensions,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, String] {
+        if byte_len(self.name) == 0 || contains_control_char(self.name) {
+            return Err("file filter name is empty or contains control characters")
+        }
+        let exts = self.extensions.as_slice()
+        let mut e: i64 = 0
+        while e < exts.len() {
+            let ext = exts[e]
+            if byte_len(ext) == 0 || contains_whitespace_or_control(ext) || contains_path_sep(ext) {
+                return Err("file filter extension is empty or contains invalid characters")
+            }
+            e += 1
+        }
+        return Ok(void)
+    }
+}
+
+pub struct FileDialogRequest {
+    pub mode: FileDialogMode,
+    pub title: String = "",
+    pub default_dir: String = "",
+    pub default_name: String = "",
+    pub filters: Vec[FileFilter],
+}
+
+impl FileDialogRequest {
+    pub fn new(mode: FileDialogMode, title: String) -> FileDialogRequest {
+        return FileDialogRequest {
+            mode: mode,
+            title: title,
+            default_dir: "",
+            default_name: "",
+            filters: Vec[FileFilter].new(),
+        }
+    }
+
+    pub fn validate(self) -> Result[void, String] {
+        if contains_control_char(self.title) {
+            return Err("file dialog title contains control character")
+        }
+        if contains_control_char(self.default_dir) {
+            return Err("file dialog default_dir contains control character")
+        }
+        if contains_control_char(self.default_name) || contains_path_sep(self.default_name) {
+            return Err("file dialog default_name contains invalid characters")
+        }
+        for filter in self.filters.as_slice() {
+            filter.validate()?
+        }
+        return Ok(void)
+    }
+}
+
+pub enum FileDialogResult {
+    Accepted(Vec[String]),
+    Cancelled,
+    Error(String),
+}
+
+impl FileDialogResult {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_accepted(self) -> bool {
+        return match self {
+            .Accepted(_) => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_cancelled(self) -> bool {
+        return match self {
+            .Cancelled => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_error(self) -> bool {
+        return match self {
+            .Error(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Validates a `FileDialogRequest` before handing it to a native or mock backend.
+pub fn validate_file_dialog_request(move req: FileDialogRequest) -> Result[void, String] {
+    return req.validate()
+}
+
+// =============================================================================
+// 2. Desktop Shell Primitives (DisplayMetrics, Appearance, URL, GlobalShortcut)
+// =============================================================================
+
+pub struct DisplayMetrics {
+    pub display_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale_factor: f32 = 1.0,
+    pub primary: bool = false,
+}
+
+impl DisplayMetrics {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return is_f32_finite(self.x) && is_f32_finite(self.y) &&
+               is_f32_finite(self.w) && is_f32_finite(self.h) &&
+               is_f32_finite(self.scale_factor) &&
+               self.w > 0.0 && self.h > 0.0 && self.scale_factor > 0.0
+    }
+}
+
+pub enum SystemAppearance {
+    Light,
+    Dark,
+    HighContrast,
+}
+
+impl SystemAppearance {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: SystemAppearance) -> bool {
+        return match self {
+            .Light => match other { .Light => true, _ => false },
+            .Dark => match other { .Dark => true, _ => false },
+            .HighContrast => match other { .HighContrast => true, _ => false },
+        }
+    }
+}
+
+pub struct GlobalShortcutSpec {
+    pub id: u64,
+    pub key_code: u32,
+    pub mods: u8,
+}
+
+/// Validates an external URL against a strict desktop shell allowlist.
+///
+/// Allowed schemes: `https://`, `http://`, `mailto:` (case-insensitive scheme).
+/// Rejects `file://`, `javascript:`, `data:`, unknown schemes, ASCII control
+/// characters (`< 0x20`, `0x7f`), newlines (`\r`, `\n`), and whitespace.
+pub fn validate_open_url(url: String) -> Result[String, String] {
+    let n = byte_len(url)
+    if n == 0 {
+        return Err("empty URL")
+    }
+    if contains_whitespace_or_control(url) {
+        return Err("URL contains control characters or whitespace")
+    }
+    // Locate scheme delimiter ':'
+    let mut colon: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(url, i) == 58 {
+            colon = i
+            break
+        }
+        i += 1
+    }
+    if colon <= 0 {
+        return Err("URL is missing a scheme")
+    }
+    let scheme = to_lower(byte_slice(url, 0, colon))
+    if scheme == "https" || scheme == "http" {
+        if colon + 3 >= n {
+            return Err("HTTP(S) URL is missing authority")
+        }
+        if byte_at(url, colon + 1) != 47 || byte_at(url, colon + 2) != 47 {
+            return Err("HTTP(S) URL must start with scheme://")
+        }
+        let host_first = byte_at(url, colon + 3)
+        // Authority cannot be empty or immediately start with '/', '?', '#', or '@'.
+        if host_first == 47 || host_first == 63 || host_first == 35 || host_first == 64 {
+            return Err("HTTP(S) URL has empty host")
+        }
+        return Ok(url)
+    }
+    if scheme == "mailto" {
+        if colon + 1 >= n {
+            return Err("mailto URL is missing recipient")
+        }
+        let body = byte_slice(url, colon + 1, n)
+        let blen = byte_len(body)
+        // Find '@' before any '?' query string.
+        let mut at_pos: i64 = -1
+        let mut q_pos: i64 = blen
+        let mut j: i64 = 0
+        while j < blen {
+            let b = byte_at(body, j)
+            if b == 63 {
+                q_pos = j
+                break
+            }
+            if b == 64 && at_pos < 0 {
+                at_pos = j
+            }
+            j += 1
+        }
+        if at_pos <= 0 || at_pos + 1 >= q_pos {
+            return Err("mailto URL must contain a valid address")
+        }
+        return Ok(url)
+    }
+    return Err("disallowed URL scheme")
+}
+
+// =============================================================================
+// 3. Multi-Window Manager Contract
+// =============================================================================
+
+pub struct WindowId {
+    pub id: u64,
+}
+
+impl WindowId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn none() -> WindowId {
+        return WindowId { id: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.id != 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: WindowId) -> bool {
+        return self.id == other.id
+    }
+}
+
+pub enum WindowKind {
+    Normal,
+    Modal,
+    Tool,
+    Frameless,
+}
+
+impl WindowKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: WindowKind) -> bool {
+        return self.to_code() == other.to_code()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_code(self) -> u64 {
+        return match self {
+            .Normal => 0,
+            .Modal => 1,
+            .Tool => 2,
+            .Frameless => 3,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_code(code: u64) -> Option[WindowKind] {
+        return match code {
+            0 => Some(WindowKind.Normal),
+            1 => Some(WindowKind.Modal),
+            2 => Some(WindowKind.Tool),
+            3 => Some(WindowKind.Frameless),
+            _ => None,
+        }
+    }
+}
+
+pub struct WindowBounds {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 800.0,
+    pub h: f32 = 600.0,
+    pub maximized: bool = false,
+}
+
+impl WindowBounds {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return is_f32_finite(self.x) && is_f32_finite(self.y) &&
+               is_f32_finite(self.w) && is_f32_finite(self.h) &&
+               self.w > 0.0 && self.h > 0.0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: WindowBounds) -> bool {
+        return self.x == other.x && self.y == other.y &&
+               self.w == other.w && self.h == other.h &&
+               self.maximized == other.maximized
+    }
+}
+
+pub struct WindowConfig {
+    pub title: String = "",
+    pub kind: WindowKind = WindowKind.Normal,
+    pub bounds: WindowBounds,
+    pub parent: Option[WindowId] = None,
+    pub resizable: bool = true,
+    pub min_w: f32 = 160.0,
+    pub min_h: f32 = 120.0,
+    pub visible: bool = true,
+    pub close_veto_enabled: bool = false,
+}
+
+pub struct WindowRecord {
+    pub id: WindowId,
+    pub alive: bool = true,
+    pub title: String = "",
+    pub kind: WindowKind = WindowKind.Normal,
+    pub bounds: WindowBounds,
+    pub parent: Option[WindowId] = None,
+    pub resizable: bool = true,
+    pub min_w: f32 = 160.0,
+    pub min_h: f32 = 120.0,
+    pub visible: bool = true,
+    pub focused: bool = false,
+    pub close_veto_enabled: bool = false,
+    pub close_veto_count: u64 = 0,
+}
+
+pub enum CloseDecision {
+    Allow,
+    Veto,
+}
+
+pub enum WindowManagerError {
+    NotFound,
+    ParentNotFound,
+    InvalidBounds,
+    BlockedByModal(WindowId),
+    CloseVetoed(WindowId),
+    WireFormatError(String),
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn default_close_veto_hook(_id: WindowId) -> CloseDecision {
+    return CloseDecision.Allow
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn f32_max(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn f32_min(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn intersection_area(b: WindowBounds, d: DisplayMetrics) -> f32 {
+    let left = f32_max(b.x, d.x)
+    let top = f32_max(b.y, d.y)
+    let right = f32_min(b.x + b.w, d.x + d.w)
+    let bottom = f32_min(b.y + b.h, d.y + d.h)
+    let iw = right - left
+    let ih = bottom - top
+    if iw <= 0.0 || ih <= 0.0 {
+        return 0.0
+    }
+    return iw * ih
+}
+
+/// Clamps `bounds` onto a connected display so unplugging an external monitor
+/// never strands a window off-screen. Picks the display with maximum overlap,
+/// or falls back to the primary display (or first valid display) when completely
+/// off-screen.
+@pure
+@no_alloc
+@no_suspend
+pub fn clamp_bounds_to_displays(
+    bounds: WindowBounds,
+    min_w: f32,
+    min_h: f32,
+    displays: []DisplayMetrics,
+) -> WindowBounds {
+    let eff_min_w = if is_f32_finite(min_w) && min_w > 1.0 { min_w } else { 1.0 }
+    let eff_min_h = if is_f32_finite(min_h) && min_h > 1.0 { min_h } else { 1.0 }
+    let mut w = f32_max(bounds.w, eff_min_w)
+    let mut h = f32_max(bounds.h, eff_min_h)
+    let mut x = bounds.x
+    let mut y = bounds.y
+
+    if displays.len() == 0 {
+        return WindowBounds { x: x, y: y, w: w, h: h, maximized: bounds.maximized }
+    }
+
+    let mut best_overlap_idx: i64 = -1
+    let mut best_overlap_area: f32 = 0.0
+    let mut primary_idx: i64 = -1
+    let mut first_valid_idx: i64 = -1
+
+    let mut i: i64 = 0
+    while i < displays.len() {
+        let d = displays[i]
+        if d.is_valid() {
+            if first_valid_idx < 0 {
+                first_valid_idx = i
+            }
+            if d.primary && primary_idx < 0 {
+                primary_idx = i
+            }
+            let area = intersection_area(
+                WindowBounds { x: x, y: y, w: w, h: h, maximized: bounds.maximized },
+                d,
+            )
+            if area > best_overlap_area {
+                best_overlap_area = area
+                best_overlap_idx = i
+            }
+        }
+        i += 1
+    }
+
+    let target_idx = if best_overlap_idx >= 0 {
+        best_overlap_idx
+    } else if primary_idx >= 0 {
+        primary_idx
+    } else {
+        first_valid_idx
+    }
+
+    if target_idx < 0 {
+        return WindowBounds { x: x, y: y, w: w, h: h, maximized: bounds.maximized }
+    }
+
+    let target = displays[target_idx]
+    if w > target.w { w = target.w }
+    if h > target.h { h = target.h }
+
+    if bounds.maximized {
+        return WindowBounds {
+            x: target.x,
+            y: target.y,
+            w: target.w,
+            h: target.h,
+            maximized: true,
+        }
+    }
+
+    let max_x = target.x + target.w - w
+    let max_y = target.y + target.h - h
+    if x < target.x { x = target.x }
+    if x > max_x { x = max_x }
+    if y < target.y { y = target.y }
+    if y > max_y { y = max_y }
+
+    return WindowBounds { x: x, y: y, w: w, h: h, maximized: false }
+}
+
+pub struct WindowManagerState {
+    records: Vec[WindowRecord],
+    next_id: u64 = 1,
+    focused_id: WindowId,
+    has_veto_hook: bool = false,
+    veto_hook: @pure @no_suspend fn(WindowId) -> CloseDecision,
+}
+
+impl WindowManagerState {
+    pub fn new() -> WindowManagerState {
+        return WindowManagerState {
+            records: Vec[WindowRecord].new(),
+            next_id: 1,
+            focused_id: WindowId.none(),
+            has_veto_hook: false,
+            veto_hook: default_close_veto_hook,
+        }
+    }
+
+    pub fn set_close_veto_hook(
+        mut self,
+        hook: Option[@pure @no_suspend fn(WindowId) -> CloseDecision],
+    ) -> void {
+        match hook {
+            Some(f) => {
+                self.has_veto_hook = true
+                self.veto_hook = f
+            },
+            None => {
+                self.has_veto_hook = false
+                self.veto_hook = default_close_veto_hook
+            },
+        }
+    }
+
+    fn find_alive_index(self, id: WindowId) -> i64 {
+        if !id.is_valid() { return -1 }
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let rec = self.records.index_get(i)
+            if rec.alive && rec.id.id == id.id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn active_count(self) -> i64 {
+        let mut count: i64 = 0
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            if self.records.index_get(i).alive {
+                count += 1
+            }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn focused_window(self) -> Option[WindowId] {
+        if !self.focused_id.is_valid() {
+            return None
+        }
+        if self.find_alive_index(self.focused_id) >= 0 {
+            return Some(self.focused_id)
+        }
+        return None
+    }
+
+    pub fn get(self, id: WindowId) -> Option[WindowRecord] {
+        let idx = self.find_alive_index(id)
+        if idx < 0 { return None }
+        return Some(self.records.index_get(idx))
+    }
+
+    pub fn modal_children(self, parent_id: WindowId) -> Vec[WindowId] {
+        let mut out = Vec[WindowId].new()
+        if !parent_id.is_valid() { return out }
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let rec = self.records.index_get(i)
+            if rec.alive && rec.kind.equals(WindowKind.Modal) {
+                if let Some(pid) = rec.parent {
+                    if pid.id == parent_id.id {
+                        out.push(rec.id)
+                    }
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    pub fn active_modal_child(self, parent_id: WindowId) -> Option[WindowId] {
+        if !parent_id.is_valid() { return None }
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let rec = self.records.index_get(i)
+            if rec.alive && rec.kind.equals(WindowKind.Modal) {
+                if let Some(pid) = rec.parent {
+                    if pid.id == parent_id.id {
+                        return Some(rec.id)
+                    }
+                }
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn is_blocked_by_modal(self, id: WindowId) -> bool {
+        return self.active_modal_child(id).is_some()
+    }
+
+    pub fn create_window(
+        mut self,
+        cfg: WindowConfig,
+        displays: []DisplayMetrics,
+    ) -> Result[WindowId, WindowManagerError] {
+        if !cfg.bounds.is_valid() {
+            return Err(WindowManagerError.InvalidBounds)
+        }
+        if let Some(pid) = cfg.parent {
+            if self.find_alive_index(pid) < 0 {
+                return Err(WindowManagerError.ParentNotFound)
+            }
+        }
+        let clamped = clamp_bounds_to_displays(cfg.bounds, cfg.min_w, cfg.min_h, displays)
+        let id = WindowId { id: self.next_id }
+        self.next_id += 1
+
+        // Clear focus on existing windows if new window is visible.
+        if cfg.visible {
+            let mut i: i64 = 0
+            while i < self.records.len() {
+                let mut r = self.records.index_get(i)
+                if r.alive && r.focused {
+                    r.focused = false
+                    let _ = self.records.set(i, r)
+                }
+                i += 1
+            }
+            self.focused_id = id
+        }
+
+        self.records.push(WindowRecord {
+            id: id,
+            alive: true,
+            title: cfg.title,
+            kind: cfg.kind,
+            bounds: clamped,
+            parent: cfg.parent,
+            resizable: cfg.resizable,
+            min_w: cfg.min_w,
+            min_h: cfg.min_h,
+            visible: cfg.visible,
+            focused: cfg.visible,
+            close_veto_enabled: cfg.close_veto_enabled,
+            close_veto_count: 0,
+        })
+        return Ok(id)
+    }
+
+    pub fn set_close_veto(mut self, id: WindowId, veto: bool) -> Result[void, WindowManagerError] {
+        let idx = self.find_alive_index(id)
+        if idx < 0 { return Err(WindowManagerError.NotFound) }
+        let mut rec = self.records.index_get(idx)
+        rec.close_veto_enabled = veto
+        let _ = self.records.set(idx, rec)
+        return Ok(void)
+    }
+
+    pub fn focus_window(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        let idx = self.find_alive_index(id)
+        if idx < 0 { return Err(WindowManagerError.NotFound) }
+        if let Some(modal_id) = self.active_modal_child(id) {
+            return Err(WindowManagerError.BlockedByModal(modal_id))
+        }
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let mut rec = self.records.index_get(i)
+            if rec.alive {
+                rec.focused = (i == idx)
+                let _ = self.records.set(i, rec)
+            }
+            i += 1
+        }
+        self.focused_id = id
+        return Ok(void)
+    }
+
+    pub fn set_bounds(
+        mut self,
+        id: WindowId,
+        bounds: WindowBounds,
+        displays: []DisplayMetrics,
+    ) -> Result[WindowBounds, WindowManagerError] {
+        if !bounds.is_valid() {
+            return Err(WindowManagerError.InvalidBounds)
+        }
+        let idx = self.find_alive_index(id)
+        if idx < 0 { return Err(WindowManagerError.NotFound) }
+        let mut rec = self.records.index_get(idx)
+        let clamped = clamp_bounds_to_displays(bounds, rec.min_w, rec.min_h, displays)
+        rec.bounds = clamped
+        let _ = self.records.set(idx, rec)
+        return Ok(clamped)
+    }
+
+    /// Re-clamps all alive windows onto `displays` (e.g. after monitor hot-unplug).
+    /// Returns the number of windows whose bounds changed.
+    pub fn clamp_all_windows_to_displays(mut self, displays: []DisplayMetrics) -> i64 {
+        let mut adjusted: i64 = 0
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            let mut rec = self.records.index_get(i)
+            if rec.alive {
+                let clamped = clamp_bounds_to_displays(rec.bounds, rec.min_w, rec.min_h, displays)
+                if !clamped.equals(rec.bounds) {
+                    rec.bounds = clamped
+                    let _ = self.records.set(i, rec)
+                    adjusted += 1
+                }
+            }
+            i += 1
+        }
+        return adjusted
+    }
+
+    /// Requests graceful close of `id`. Fails if blocked by an active modal child
+    /// or vetoed by either the per-window veto flag or the registered close-veto hook.
+    pub fn request_close(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        let idx = self.find_alive_index(id)
+        if idx < 0 { return Err(WindowManagerError.NotFound) }
+        if let Some(modal_id) = self.active_modal_child(id) {
+            return Err(WindowManagerError.BlockedByModal(modal_id))
+        }
+        let mut rec = self.records.index_get(idx)
+        let hook_veto = if self.has_veto_hook {
+            match (self.veto_hook)(id) {
+                .Veto => true,
+                .Allow => false,
+            }
+        } else {
+            false
+        }
+        if rec.close_veto_enabled || hook_veto {
+            rec.close_veto_count += 1
+            let _ = self.records.set(idx, rec)
+            return Err(WindowManagerError.CloseVetoed(id))
+        }
+        return self.close_subtree(id)
+    }
+
+    /// Force-closes `id` and any dependent child windows, bypassing close-veto hooks.
+    pub fn force_close(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        if self.find_alive_index(id) < 0 {
+            return Err(WindowManagerError.NotFound)
+        }
+        return self.close_subtree(id)
+    }
+
+    fn close_subtree(mut self, root_id: WindowId) -> Result[void, WindowManagerError] {
+        // Remember parent of root_id for focus restoration before consuming root_id.
+        let root_idx = self.find_alive_index(root_id)
+        let root_parent: Option[WindowId] = if root_idx >= 0 {
+            self.records.index_get(root_idx).parent
+        } else {
+            None
+        }
+
+        // Collect root and all alive descendants iteratively.
+        let mut to_close = Vec[WindowId].new()
+        to_close.push(root_id)
+        let mut scan: i64 = 0
+        while scan < to_close.len() {
+            let cur = to_close.index_get(scan)
+            let mut i: i64 = 0
+            while i < self.records.len() {
+                let rec = self.records.index_get(i)
+                if rec.alive {
+                    if let Some(pid) = rec.parent {
+                        if pid.id == cur.id {
+                            to_close.push(rec.id)
+                        }
+                    }
+                }
+                i += 1
+            }
+            scan += 1
+        }
+
+        let mut c: i64 = 0
+        while c < to_close.len() {
+            let cid = to_close.index_get(c)
+            let cidx = self.find_alive_index(cid)
+            if cidx >= 0 {
+                let mut rec = self.records.index_get(cidx)
+                rec.alive = false
+                rec.focused = false
+                let _ = self.records.set(cidx, rec)
+                if self.focused_id.id == cid.id {
+                    self.focused_id = WindowId.none()
+                }
+            }
+            c += 1
+        }
+
+        // Restore focus to parent if alive and unblocked.
+        if !self.focused_id.is_valid() {
+            if let Some(pid) = root_parent {
+                if self.find_alive_index(pid) >= 0 && !self.is_blocked_by_modal(pid) {
+                    if let Err(_) = self.focus_window(pid) {}
+                }
+            }
+        }
+        return Ok(void)
+    }
+
+    /// Deterministic wire encoding of all alive windows for persistence across restarts.
+    pub fn encode_wire(self) -> String {
+        let mut out = WINDOW_STATE_WIRE_FORMAT + "\n"
+        let focused_raw = if self.focused_window().is_some() { self.focused_id.id } else { 0 }
+        out = out + "M " + fmt_u64(self.next_id) + " " + fmt_u64(focused_raw) + "\n"
+
+        // Collect alive indices and sort ascending by WindowId.
+        let mut alive_idxs = Vec[i64].new()
+        let mut i: i64 = 0
+        while i < self.records.len() {
+            if self.records.index_get(i).alive {
+                alive_idxs.push(i + 0)
+            }
+            i += 1
+        }
+        // Simple insertion sort by rec.id.id ascending for deterministic wire output.
+        let mut a: i64 = 1
+        while a < alive_idxs.len() {
+            let key_idx = alive_idxs.index_get(a)
+            let key_id = self.records.index_get(key_idx).id.id
+            let mut b: i64 = a - 1
+            while b >= 0 && self.records.index_get(alive_idxs.index_get(b)).id.id > key_id {
+                let _ = alive_idxs.set(b + 1, alive_idxs.index_get(b))
+                b -= 1
+            }
+            let _ = alive_idxs.set(b + 1, key_idx)
+            a += 1
+        }
+
+        let mut k: i64 = 0
+        while k < alive_idxs.len() {
+            let rec = self.records.index_get(alive_idxs.index_get(k))
+            let parent_raw: u64 = match rec.parent {
+                Some(p) => p.id,
+                None => 0,
+            }
+            out = out + "W " + fmt_u64(rec.id.id) + " "
+            out = out + fmt_u64(rec.kind.to_code()) + " "
+            out = out + fmt_u64(parent_raw) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.bounds.x))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.bounds.y))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.bounds.w))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.bounds.h))) + " "
+            out = out + (if rec.bounds.maximized { "1" } else { "0" }) + " "
+            out = out + (if rec.resizable { "1" } else { "0" }) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.min_w))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](rec.min_h))) + " "
+            out = out + (if rec.visible { "1" } else { "0" }) + " "
+            out = out + (if rec.close_veto_enabled { "1" } else { "0" }) + " "
+            out = out + percent_encode(rec.title) + "\n"
+            k += 1
+        }
+        return out
+    }
+}
+
+fn parse_f32_bits(s: String) -> Option[f32] {
+    let raw = parse_u64(s) ?? { return None }
+    if raw > 4294967295 {
+        return None
+    }
+    return Some(builtin.bitcast[f32](builtin.lossy_to[u32](raw)))
+}
+
+fn parse_flag_01(s: String) -> Option[bool] {
+    if s == "1" { return Some(true) }
+    if s == "0" { return Some(false) }
+    return None
+}
+
+/// Decodes a `WindowManagerState` wire snapshot produced by `encode_wire()`.
+pub fn decode_window_manager_state(wire: String) -> Result[WindowManagerState, WindowManagerError] {
+    let lines = split_vec(wire, "\n")
+    if lines.len() < 2 || lines.index_get(0) != WINDOW_STATE_WIRE_FORMAT {
+        return Err(WindowManagerError.WireFormatError("invalid header"))
+    }
+
+    let mut state = WindowManagerState.new()
+    let mut saw_meta = false
+    let mut focused_raw: u64 = 0
+
+    let mut line_idx: i64 = 1
+    while line_idx < lines.len() {
+        let line = lines.index_get(line_idx)
+        line_idx += 1
+        if byte_len(line) == 0 { continue }
+        let fields = split_vec(line, " ")
+        let tag = fields.index_get(0)
+        if tag == "M" {
+            if saw_meta || fields.len() != 3 {
+                return Err(WindowManagerError.WireFormatError("malformed meta record"))
+            }
+            let next_id = parse_u64(fields.index_get(1)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid next_id"))
+            }
+            if next_id == 0 {
+                return Err(WindowManagerError.WireFormatError("next_id must be >= 1"))
+            }
+            focused_raw = parse_u64(fields.index_get(2)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid focused_id"))
+            }
+            state.next_id = next_id
+            saw_meta = true
+        } else if tag == "W" {
+            if !saw_meta || fields.len() != 15 {
+                return Err(WindowManagerError.WireFormatError("malformed window record"))
+            }
+            let raw_id = parse_u64(fields.index_get(1)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid window id"))
+            }
+            if raw_id == 0 || raw_id >= state.next_id {
+                return Err(WindowManagerError.WireFormatError("window id out of range"))
+            }
+            if state.find_alive_index(WindowId { id: raw_id }) >= 0 {
+                return Err(WindowManagerError.WireFormatError("duplicate window id"))
+            }
+            let kind_code = parse_u64(fields.index_get(2)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid window kind"))
+            }
+            let kind = WindowKind.from_code(kind_code) ?? {
+                return Err(WindowManagerError.WireFormatError("unknown window kind"))
+            }
+            let parent_raw = parse_u64(fields.index_get(3)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid parent id"))
+            }
+            if parent_raw == raw_id {
+                return Err(WindowManagerError.WireFormatError("self-parented window"))
+            }
+            let parent_opt: Option[WindowId] = if parent_raw == 0 { None } else { Some(WindowId { id: parent_raw }) }
+
+            let x = parse_f32_bits(fields.index_get(4)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid x"))
+            }
+            let y = parse_f32_bits(fields.index_get(5)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid y"))
+            }
+            let w = parse_f32_bits(fields.index_get(6)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid w"))
+            }
+            let h = parse_f32_bits(fields.index_get(7)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid h"))
+            }
+            let maximized = parse_flag_01(fields.index_get(8)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid maximized flag"))
+            }
+            let resizable = parse_flag_01(fields.index_get(9)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid resizable flag"))
+            }
+            let min_w = parse_f32_bits(fields.index_get(10)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid min_w"))
+            }
+            let min_h = parse_f32_bits(fields.index_get(11)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid min_h"))
+            }
+            let visible = parse_flag_01(fields.index_get(12)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid visible flag"))
+            }
+            let veto = parse_flag_01(fields.index_get(13)) ?? {
+                return Err(WindowManagerError.WireFormatError("invalid veto flag"))
+            }
+            let title = percent_decode(fields.index_get(14)) catch {
+                return Err(WindowManagerError.WireFormatError("invalid encoded title"))
+            }
+            let bounds = WindowBounds { x: x, y: y, w: w, h: h, maximized: maximized }
+            if !bounds.is_valid() || !is_f32_finite(min_w) || !is_f32_finite(min_h) {
+                return Err(WindowManagerError.WireFormatError("invalid window bounds"))
+            }
+            state.records.push(WindowRecord {
+                id: WindowId { id: raw_id },
+                alive: true,
+                title: title,
+                kind: kind,
+                bounds: bounds,
+                parent: parent_opt,
+                resizable: resizable,
+                min_w: min_w,
+                min_h: min_h,
+                visible: visible,
+                focused: false,
+                close_veto_enabled: veto,
+                close_veto_count: 0,
+            })
+        } else {
+            return Err(WindowManagerError.WireFormatError("unknown record tag"))
+        }
+    }
+
+    if !saw_meta {
+        return Err(WindowManagerError.WireFormatError("missing meta record"))
+    }
+
+    // Verify all parent references resolve to alive windows.
+    let mut i: i64 = 0
+    while i < state.records.len() {
+        let rec = state.records.index_get(i)
+        if let Some(pid) = rec.parent {
+            if state.find_alive_index(pid) < 0 {
+                return Err(WindowManagerError.WireFormatError("dangling parent window id"))
+            }
+        }
+        i += 1
+    }
+
+    if focused_raw != 0 {
+        let fidx = state.find_alive_index(WindowId { id: focused_raw })
+        if fidx < 0 {
+            return Err(WindowManagerError.WireFormatError("dangling focused window id"))
+        }
+        let mut frec = state.records.index_get(fidx)
+        frec.focused = true
+        let _ = state.records.set(fidx, frec)
+        state.focused_id = WindowId { id: focused_raw }
+    }
+
+    return Ok(state)
+}
+
+/// Decodes a persisted `WindowManagerState` and clamps every restored window
+/// onto the currently connected displays.
+pub fn decode_and_clamp_window_manager_state(
+    wire: String,
+    displays: []DisplayMetrics,
+) -> Result[WindowManagerState, WindowManagerError] {
+    let mut state = decode_window_manager_state(wire)?
+    let _ = state.clamp_all_windows_to_displays(displays)
+    return Ok(state)
+}
+
+// =============================================================================
+// 4. System Tray Contract
+// =============================================================================
+
+pub enum TrayMenuItemKind {
+    Action,
+    Checkbox,
+    Separator,
+    Submenu,
+}
+
+impl TrayMenuItemKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: TrayMenuItemKind) -> bool {
+        return match self {
+            .Action => match other { .Action => true, _ => false },
+            .Checkbox => match other { .Checkbox => true, _ => false },
+            .Separator => match other { .Separator => true, _ => false },
+            .Submenu => match other { .Submenu => true, _ => false },
+        }
+    }
+}
+
+pub struct TrayMenuItem {
+    pub id: u64,
+    pub parent_id: u64 = 0,
+    pub kind: TrayMenuItemKind,
+    pub label: String = "",
+    pub enabled: bool = true,
+    pub checked: bool = false,
+    pub shortcut_hint: String = "",
+}
+
+impl TrayMenuItem {
+    pub fn action(id: u64, label: String) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: id,
+            parent_id: 0,
+            kind: TrayMenuItemKind.Action,
+            label: label,
+            enabled: true,
+            checked: false,
+            shortcut_hint: "",
+        }
+    }
+
+    pub fn checkbox(id: u64, label: String, checked: bool) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: id,
+            parent_id: 0,
+            kind: TrayMenuItemKind.Checkbox,
+            label: label,
+            enabled: true,
+            checked: checked,
+            shortcut_hint: "",
+        }
+    }
+
+    pub fn separator(id: u64) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: id,
+            parent_id: 0,
+            kind: TrayMenuItemKind.Separator,
+            label: "",
+            enabled: false,
+            checked: false,
+            shortcut_hint: "",
+        }
+    }
+
+    pub fn submenu(id: u64, label: String) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: id,
+            parent_id: 0,
+            kind: TrayMenuItemKind.Submenu,
+            label: label,
+            enabled: true,
+            checked: false,
+            shortcut_hint: "",
+        }
+    }
+
+    pub fn with_parent(self, parent_id: u64) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: self.id,
+            parent_id: parent_id,
+            kind: self.kind,
+            label: self.label,
+            enabled: self.enabled,
+            checked: self.checked,
+            shortcut_hint: self.shortcut_hint,
+        }
+    }
+
+    pub fn with_enabled(self, enabled: bool) -> TrayMenuItem {
+        return TrayMenuItem {
+            id: self.id,
+            parent_id: self.parent_id,
+            kind: self.kind,
+            label: self.label,
+            enabled: enabled,
+            checked: self.checked,
+            shortcut_hint: self.shortcut_hint,
+        }
+    }
+}
+
+pub struct TrayIconSpec {
+    pub icon_id: String = "",
+    pub tooltip: String = "",
+    pub template_icon: bool = false,
+    pub badge_text: String = "",
+}
+
+pub struct TrayCheckboxToggle {
+    pub item_id: u64,
+    pub checked: bool,
+}
+
+pub enum TrayEvent {
+    IconClicked,
+    IconDoubleClicked,
+    IconRightClicked,
+    MenuItemActivated(u64),
+    CheckboxToggled(TrayCheckboxToggle),
+}
+
+pub struct SystemTrayState {
+    pub visible: bool = false,
+    pub icon: TrayIconSpec,
+    pub menu: Vec[TrayMenuItem],
+    pub pending_events: Vec[TrayEvent],
+}
+
+impl SystemTrayState {
+    pub fn new() -> SystemTrayState {
+        return SystemTrayState {
+            visible: false,
+            icon: TrayIconSpec {},
+            menu: Vec[TrayMenuItem].new(),
+            pending_events: Vec[TrayEvent].new(),
+        }
+    }
+
+    pub fn set_visible(mut self, visible: bool) -> void {
+        self.visible = visible
+    }
+
+    pub fn set_icon(mut self, icon: TrayIconSpec) -> void {
+        self.icon = icon
+    }
+
+    pub fn set_menu(mut self, move items: Vec[TrayMenuItem]) -> void {
+        self.menu = move items
+    }
+
+    pub fn emit_icon_click(mut self) -> void {
+        self.pending_events.push(TrayEvent.IconClicked)
+    }
+
+    pub fn emit_icon_double_click(mut self) -> void {
+        self.pending_events.push(TrayEvent.IconDoubleClicked)
+    }
+
+    pub fn emit_icon_right_click(mut self) -> void {
+        self.pending_events.push(TrayEvent.IconRightClicked)
+    }
+
+    pub fn find_item(self, item_id: u64) -> Option[TrayMenuItem] {
+        let mut i: i64 = 0
+        while i < self.menu.len() {
+            let item = self.menu.index_get(i)
+            if item.id == item_id {
+                return Some(item)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn submenu_children(self, submenu_id: u64) -> Vec[TrayMenuItem] {
+        let mut out = Vec[TrayMenuItem].new()
+        let mut i: i64 = 0
+        while i < self.menu.len() {
+            let item = self.menu.index_get(i)
+            if item.parent_id == submenu_id {
+                out.push(item)
+            }
+            i += 1
+        }
+        return out
+    }
+
+    pub fn activate_menu_item(mut self, item_id: u64) -> Result[TrayEvent, String] {
+        let mut i: i64 = 0
+        while i < self.menu.len() {
+            let mut item = self.menu.index_get(i)
+            if item.id == item_id {
+                if !item.enabled {
+                    return Err("tray menu item is disabled")
+                }
+                if item.parent_id != 0 {
+                    if let Some(parent) = self.find_item(item.parent_id) {
+                        if !parent.enabled {
+                            return Err("parent submenu is disabled")
+                        }
+                    }
+                }
+                return match item.kind {
+                    .Action => {
+                        self.pending_events.push(TrayEvent.MenuItemActivated(item_id))
+                        Ok(TrayEvent.MenuItemActivated(item_id))
+                    },
+                    .Checkbox => {
+                        let next_checked = !item.checked
+                        item.checked = next_checked
+                        let _ = self.menu.set(i, item)
+                        self.pending_events.push(TrayEvent.CheckboxToggled(TrayCheckboxToggle {
+                            item_id: item_id,
+                            checked: next_checked,
+                        }))
+                        Ok(TrayEvent.CheckboxToggled(TrayCheckboxToggle {
+                            item_id: item_id,
+                            checked: next_checked,
+                        }))
+                    },
+                    .Separator => Err("cannot activate separator item"),
+                    .Submenu => Err("cannot activate submenu container directly"),
+                }
+            }
+            i += 1
+        }
+        return Err("tray menu item not found")
+    }
+
+    pub fn drain_events(mut self) -> Vec[TrayEvent] {
+        let mut out = Vec[TrayEvent].with_capacity(self.pending_events.len())
+        let mut i: i64 = 0
+        while i < self.pending_events.len() {
+            out.push(self.pending_events.index_get(i))
+            i += 1
+        }
+        self.pending_events = Vec[TrayEvent].new()
+        return out
+    }
+}
+
+// =============================================================================
+// 5. Headless Platform Mock Backend (Deterministic CI / Unit Testing)
+// =============================================================================
+
+pub struct HeadlessPlatformMock {
+    pub windows: WindowManagerState,
+    pub tray: SystemTrayState,
+    pub displays: Vec[DisplayMetrics],
+    pub appearance: SystemAppearance,
+    pub shortcuts: Vec[GlobalShortcutSpec],
+    pub triggered_shortcuts: Vec[u64],
+    pub dialog_queue: Vec[FileDialogResult],
+    pub dialog_history: Vec[FileDialogRequest],
+    pub opened_urls: Vec[String],
+    pub rejected_urls: Vec[String],
+}
+
+impl HeadlessPlatformMock {
+    pub fn new() -> HeadlessPlatformMock {
+        let mut displays = Vec[DisplayMetrics].new()
+        displays.push(DisplayMetrics {
+            display_id: 1,
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale_factor: 1.0,
+            primary: true,
+        })
+        return HeadlessPlatformMock {
+            windows: WindowManagerState.new(),
+            tray: SystemTrayState.new(),
+            displays: move displays,
+            appearance: SystemAppearance.Light,
+            shortcuts: Vec[GlobalShortcutSpec].new(),
+            triggered_shortcuts: Vec[u64].new(),
+            dialog_queue: Vec[FileDialogResult].new(),
+            dialog_history: Vec[FileDialogRequest].new(),
+            opened_urls: Vec[String].new(),
+            rejected_urls: Vec[String].new(),
+        }
+    }
+
+    fn clone_displays(self) -> Vec[DisplayMetrics] {
+        let mut out = Vec[DisplayMetrics].with_capacity(self.displays.len())
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            out.push(self.displays.index_get(i))
+            i += 1
+        }
+        return out
+    }
+
+    // --- File Dialog ---
+
+    pub fn enqueue_file_dialog_result(mut self, move result: FileDialogResult) -> void {
+        self.dialog_queue.push(move result)
+    }
+
+    pub fn show_file_dialog(mut self, move req: FileDialogRequest) -> FileDialogResult {
+        if let Err(msg) = req.validate() {
+            return FileDialogResult.Error(msg)
+        }
+        let mode = req.mode
+        self.dialog_history.push(move req)
+        let Some(move next) = self.dialog_queue.remove(0) else {
+            return FileDialogResult.Cancelled
+        }
+
+        // Enforce single-path cardinality for OpenFile / OpenDirectory / SaveFile.
+        return match next {
+            .Accepted(move paths) => {
+                let single_only = match mode {
+                    .OpenMultiple => false,
+                    _ => true,
+                }
+                if single_only && paths.len() > 1 {
+                    FileDialogResult.Error("single-selection dialog returned multiple paths")
+                } else {
+                    FileDialogResult.Accepted(move paths)
+                }
+            },
+            .Cancelled => FileDialogResult.Cancelled,
+            .Error(err) => FileDialogResult.Error(err),
+        }
+    }
+
+    // --- Multi-Window Manager ---
+
+    pub fn open_window(mut self, cfg: WindowConfig) -> Result[WindowId, WindowManagerError] {
+        let displays = self.clone_displays()
+        let mut ok_id: u64 = 0
+        let mut has_ok = false
+        let mut err_code: i64 = 0
+        let mut err_win_id: u64 = 0
+        let mut err_msg: String = ""
+        match self.windows.create_window(cfg, displays.as_slice()) {
+            Ok(win_id) => {
+                has_ok = true
+                ok_id = win_id.id
+            },
+            Err(.NotFound) => { err_code = 1 },
+            Err(.ParentNotFound) => { err_code = 2 },
+            Err(.InvalidBounds) => { err_code = 3 },
+            Err(.BlockedByModal(mid)) => { err_code = 4; err_win_id = mid.id },
+            Err(.CloseVetoed(vid)) => { err_code = 5; err_win_id = vid.id },
+            Err(.WireFormatError(msg)) => { err_code = 6; err_msg = msg + "" },
+        }
+        if has_ok {
+            return Ok(WindowId { id: ok_id })
+        }
+        if err_code == 1 { return Err(WindowManagerError.NotFound) }
+        if err_code == 2 { return Err(WindowManagerError.ParentNotFound) }
+        if err_code == 3 { return Err(WindowManagerError.InvalidBounds) }
+        if err_code == 4 { return Err(WindowManagerError.BlockedByModal(WindowId { id: err_win_id })) }
+        if err_code == 5 { return Err(WindowManagerError.CloseVetoed(WindowId { id: err_win_id })) }
+        return Err(WindowManagerError.WireFormatError(err_msg))
+    }
+
+    pub fn focus_window(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        return self.windows.focus_window(id)
+    }
+
+    pub fn move_resize_window(
+        mut self,
+        id: WindowId,
+        bounds: WindowBounds,
+    ) -> Result[WindowBounds, WindowManagerError] {
+        let displays = self.clone_displays()
+        let mut has_ok = false
+        let mut bx: f32 = 0.0
+        let mut by: f32 = 0.0
+        let mut bw: f32 = 0.0
+        let mut bh: f32 = 0.0
+        let mut bmax = false
+        let mut err_code: i64 = 0
+        let mut err_win_id: u64 = 0
+        let mut err_msg: String = ""
+        match self.windows.set_bounds(id, bounds, displays.as_slice()) {
+            Ok(b) => {
+                has_ok = true
+                bx = b.x
+                by = b.y
+                bw = b.w
+                bh = b.h
+                bmax = b.maximized
+            },
+            Err(.NotFound) => { err_code = 1 },
+            Err(.ParentNotFound) => { err_code = 2 },
+            Err(.InvalidBounds) => { err_code = 3 },
+            Err(.BlockedByModal(mid)) => { err_code = 4; err_win_id = mid.id },
+            Err(.CloseVetoed(vid)) => { err_code = 5; err_win_id = vid.id },
+            Err(.WireFormatError(msg)) => { err_code = 6; err_msg = msg + "" },
+        }
+        if has_ok {
+            return Ok(WindowBounds { x: bx, y: by, w: bw, h: bh, maximized: bmax })
+        }
+        if err_code == 1 { return Err(WindowManagerError.NotFound) }
+        if err_code == 2 { return Err(WindowManagerError.ParentNotFound) }
+        if err_code == 3 { return Err(WindowManagerError.InvalidBounds) }
+        if err_code == 4 { return Err(WindowManagerError.BlockedByModal(WindowId { id: err_win_id })) }
+        if err_code == 5 { return Err(WindowManagerError.CloseVetoed(WindowId { id: err_win_id })) }
+        return Err(WindowManagerError.WireFormatError(err_msg))
+    }
+
+    pub fn request_close_window(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        return self.windows.request_close(id)
+    }
+
+    pub fn force_close_window(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        return self.windows.force_close(id)
+    }
+
+    /// Replaces the connected display list (e.g. simulating external monitor unplug)
+    /// and clamps all alive windows so none remain off-screen.
+    pub fn set_displays(mut self, move displays: Vec[DisplayMetrics]) -> i64 {
+        self.displays = move displays
+        let snap = self.clone_displays()
+        return self.windows.clamp_all_windows_to_displays(snap.as_slice())
+    }
+
+    pub fn primary_display(self) -> Option[DisplayMetrics] {
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            let d = self.displays.index_get(i)
+            if d.primary && d.is_valid() {
+                return Some(d)
+            }
+            i += 1
+        }
+        if self.displays.len() > 0 && self.displays.index_get(0).is_valid() {
+            return Some(self.displays.index_get(0))
+        }
+        return None
+    }
+
+    // --- System Tray ---
+
+    pub fn set_tray_visible(mut self, visible: bool) -> void {
+        self.tray.set_visible(visible)
+    }
+
+    pub fn set_tray_icon(mut self, spec: TrayIconSpec) -> void {
+        self.tray.set_icon(spec)
+    }
+
+    pub fn set_tray_menu(mut self, move items: Vec[TrayMenuItem]) -> void {
+        self.tray.set_menu(move items)
+    }
+
+    pub fn simulate_tray_menu_click(mut self, item_id: u64) -> Result[TrayEvent, String] {
+        return self.tray.activate_menu_item(item_id)
+    }
+
+    pub fn drain_tray_events(mut self) -> Vec[TrayEvent] {
+        return self.tray.drain_events()
+    }
+
+    // --- Desktop Shell ---
+
+    pub fn open_url(mut self, url: String) -> Result[String, String] {
+        match validate_open_url(url) {
+            Ok(valid) => {
+                self.opened_urls.push(valid + "")
+                return Ok(valid)
+            },
+            Err(reason) => {
+                self.rejected_urls.push(url)
+                return Err(reason)
+            },
+        }
+    }
+
+    pub fn register_shortcut(mut self, spec: GlobalShortcutSpec) -> Result[void, String] {
+        if spec.id == 0 {
+            return Err("shortcut id must be non-zero")
+        }
+        if spec.key_code == 0 {
+            return Err("shortcut key_code must be non-zero")
+        }
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let existing = self.shortcuts.index_get(i)
+            if existing.id == spec.id {
+                return Err("duplicate shortcut id")
+            }
+            if existing.key_code == spec.key_code && existing.mods == spec.mods {
+                return Err("shortcut key combination already registered")
+            }
+            i += 1
+        }
+        self.shortcuts.push(spec)
+        return Ok(void)
+    }
+
+    pub fn unregister_shortcut(mut self, id: u64) -> bool {
+        let mut next = Vec[GlobalShortcutSpec].new()
+        let mut removed = false
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let spec = self.shortcuts.index_get(i)
+            if spec.id == id {
+                removed = true
+            } else {
+                next.push(spec)
+            }
+            i += 1
+        }
+        self.shortcuts = move next
+        return removed
+    }
+
+    pub fn simulate_shortcut_press(mut self, key_code: u32, mods: u8) -> Option[u64] {
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let spec = self.shortcuts.index_get(i)
+            if spec.key_code == key_code && spec.mods == mods {
+                let matched_id = spec.id
+                self.triggered_shortcuts.push(matched_id + 0)
+                return Some(matched_id)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn set_system_appearance(mut self, appearance: SystemAppearance) -> bool {
+        if self.appearance.equals(appearance) {
+            return false
+        }
+        self.appearance = appearance
+        return true
+    }
+
+    pub fn system_appearance(self) -> SystemAppearance {
+        return self.appearance
+    }
+}

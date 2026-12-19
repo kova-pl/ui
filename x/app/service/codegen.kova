@@ -3,19 +3,20 @@
 //! HTTP server handler, HTTP client adapter), canonical schema JSON, and allowlisted MCP metadata.
 package x.app.service.codegen
 
-import std.collections.{Vec}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice}
 import x.app.service.ir.{
-    EnumVariant, FieldDef, IrValidationError, MethodDef, ServiceIr, TypeDef,
-    compute_ir_fingerprint, find_type_by_id, make_ir_error, parse_service_ir,
-    unwrap_container_type, validate_service_ir,
+    FieldDef, IrValidationError, ServiceView, TypeDef,
+    compute_ir_fingerprint, find_type_by_id, is_valid_kova_package, make_ir_error,
+    parse_service_ir, unwrap_container_type, validate_service_ir,
 }
 import x.app.service.mcp_export.{
     export_mcp_tools, render_mcp_export_json,
 }
 
-pub const GENERATOR_VERSION: String = "kova-service-gen/0.4.5-v1"
+pub const GENERATOR_VERSION: String = "kova-service-gen/0.5.1-v1"
 
 pub struct GeneratedBundle {
     pub ir_fingerprint: String,
@@ -25,19 +26,77 @@ pub struct GeneratedBundle {
     pub mcp_json: String,
 }
 
-fn kova_type_for_base(ir: ServiceIr, t: String) -> String {
+fn hex_digit_lower(n: i64) -> String {
+    let digits = "0123456789abcdef"
+    return byte_slice(digits, n, n + 1)
+}
+
+/// Escape raw text for safe inclusion inside a double-quoted Kova string literal.
+pub fn escape_kova_string(input: String) -> String {
+    let n = byte_len(input)
+    let mut buf = Bytes.with_capacity(n + 16)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(input, i)
+        if b == 34 {
+            buf.append_str("\\\"") catch { return "" }
+        } else if b == 92 {
+            buf.append_str("\\\\") catch { return "" }
+        } else if b == 10 {
+            buf.append_str("\\n") catch { return "" }
+        } else if b == 13 {
+            buf.append_str("\\r") catch { return "" }
+        } else if b == 9 {
+            buf.append_str("\\t") catch { return "" }
+        } else if (b >= 0 && b < 32) || b == 127 {
+            let hi = b / 16
+            let lo = b % 16
+            buf.append_str("\\x") catch { return "" }
+            buf.append_str(hex_digit_lower(hi)) catch { return "" }
+            buf.append_str(hex_digit_lower(lo)) catch { return "" }
+        } else {
+            buf.push_byte(builtin.lossy_to[u8](b)) catch { return "" }
+        }
+        i = i + 1
+    }
+    return buf.to_str() catch { "" }
+}
+
+/// Format a double-quoted Kova string literal with unified Kova-syntax escaping.
+pub fn kova_string_literal(input: String) -> String {
+    return "\"" + escape_kova_string(input) + "\""
+}
+
+/// Sanitize text for single-line `//!` / `//` Kova comments so control bytes cannot break lines.
+pub fn sanitize_kova_comment(input: String) -> String {
+    let n = byte_len(input)
+    let mut buf = Bytes.with_capacity(n + 16)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(input, i)
+        if (b >= 0 && b < 32) || b == 127 {
+            buf.push_byte(32) catch { return "" }
+        } else {
+            buf.push_byte(builtin.lossy_to[u8](b)) catch { return "" }
+        }
+        i = i + 1
+    }
+    return buf.to_str() catch { "" }
+}
+
+fn kova_type_for_base(ir: ServiceView, t: String) -> String {
     if t == "string" || t == "bytes" { return "String" }
     if t == "i64" { return "i64" }
     if t == "f64" { return "f64" }
     if t == "bool" { return "bool" }
     let td_opt = find_type_by_id(ir, t)
     match td_opt {
-        .Some(td) => { return td.kova_name },
+        .Some(index) => { return ir.types[index].kova_name },
         .None => { return t },
     }
 }
 
-fn kova_type_for_field(ir: ServiceIr, f: FieldDef) -> String {
+fn kova_type_for_field(ir: ServiceView, f: FieldDef) -> String {
     let (kind, inner) = unwrap_container_type(f.field_type)
     if kind == "list" {
         return "Vec[" + kova_type_for_base(ir, inner) + "]"
@@ -65,30 +124,31 @@ fn field_inner_ir_type(f: FieldDef) -> String {
     return f.field_type
 }
 
-fn is_enum_type(ir: ServiceIr, type_id: String) -> bool {
+fn is_enum_type(ir: ServiceView, type_id: String) -> bool {
     let td_opt = find_type_by_id(ir, type_id)
     match td_opt {
-        .Some(td) => { return td.kind == "enum" },
+        .Some(index) => { return ir.types[index].kind == "enum" },
         .None => { return false },
     }
 }
 
-fn is_struct_type(ir: ServiceIr, type_id: String) -> bool {
+fn is_struct_type(ir: ServiceView, type_id: String) -> bool {
     let td_opt = find_type_by_id(ir, type_id)
     match td_opt {
-        .Some(td) => { return td.kind == "struct" },
+        .Some(index) => { return ir.types[index].kind == "struct" },
         .None => { return false },
     }
 }
 
-fn default_expr_for_base(ir: ServiceIr, base_ir: String) -> String {
+fn default_expr_for_base(ir: ServiceView, base_ir: String) -> String {
     if base_ir == "string" || base_ir == "bytes" { return "\"\"" }
     if base_ir == "i64" { return "0" }
     if base_ir == "f64" { return "0.0" }
     if base_ir == "bool" { return "false" }
     let td_opt = find_type_by_id(ir, base_ir)
     match td_opt {
-        .Some(td) => {
+        .Some(index) => {
+            let td = ir.type_at(index)
             if td.kind == "enum" && td.variants.len() > 0 {
                 return td.kova_name + "." + td.variants[0].name
             }
@@ -113,7 +173,7 @@ fn emit_enum_code(td: TypeDef) -> String {
     let mut j: i64 = 0
     while j < td.variants.len() {
         let vn = td.variants[j].name
-        s = s + "        ." + vn + " => \"" + vn + "\",\n"
+        s = s + "        ." + vn + " => " + kova_string_literal(vn) + ",\n"
         j = j + 1
     }
     s = s + "    }\n}\n\n"
@@ -123,15 +183,15 @@ fn emit_enum_code(td: TypeDef) -> String {
     let mut k: i64 = 0
     while k < td.variants.len() {
         let vn = td.variants[k].name
-        s = s + "    if raw == \"" + vn + "\" { return Ok(" + td.kova_name + "." + vn + ") }\n"
+        s = s + "    if raw == " + kova_string_literal(vn) + " { return Ok(" + td.kova_name + "." + vn + ") }\n"
         k = k + 1
     }
-    s = s + "    return Err(ServiceError.invalid_argument(\"unknown enum variant for " + td.kova_name + ": \" + raw))\n"
+    s = s + "    return Err(ServiceError.invalid_argument(" + kova_string_literal("unknown enum variant for " + td.kova_name + ": ") + " + raw))\n"
     s = s + "}\n\n"
     return s
 }
 
-fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
+fn emit_struct_code(ir: ServiceView, td: TypeDef) -> String {
     let mut s = "pub struct " + td.kova_name + " {\n"
     let mut i: i64 = 0
     while i < td.fields.len() {
@@ -159,147 +219,133 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
     }
     s = s + "    }\n}\n\n"
 
-    // validate_<Struct>
-    s = s + "pub fn validate_" + td.kova_name + "(v: " + td.kova_name + ") -> Result[bool, ServiceError] {\n"
+    // Borrow each DTO while validating and encoding.
+    s = s + "impl " + td.kova_name + " {\n    pub fn validate(self) -> Result[bool, ServiceError] {\n"
     let mut vi: i64 = 0
     while vi < td.fields.len() {
         let f = td.fields[vi]
         let (kind, inner) = unwrap_container_type(f.field_type)
         if kind == "list" {
             if f.max_items > 0 {
-                s = s + "    if v." + f.name + ".len() > " + fmt_i64(f.max_items) + " {\n"
-                s = s + "        return Err(ServiceError.invalid_argument(\"field '" + f.name + "' exceeds max_items\"))\n"
-                s = s + "    }\n"
+                s = s + "        if self." + f.name + ".len() > " + fmt_i64(f.max_items) + " {\n"
+                s = s + "            return Err(ServiceError.invalid_argument(" + kova_string_literal("field '" + f.name + "' exceeds max_items") + "))\n"
+                s = s + "        }\n"
             }
             if is_struct_type(ir, inner) {
-                let inner_kn = kova_type_for_base(ir, inner)
-                s = s + "    let mut idx_" + f.name + ": i64 = 0\n"
-                s = s + "    while idx_" + f.name + " < v." + f.name + ".len() {\n"
-                s = s + "        try validate_" + inner_kn + "(v." + f.name + "[idx_" + f.name + "])\n"
-                s = s + "        idx_" + f.name + " = idx_" + f.name + " + 1\n"
-                s = s + "    }\n"
-            } else if (inner == "string" || inner == "bytes") && f.max_utf8_bytes > 0 {
-                s = s + "    let mut idx_" + f.name + ": i64 = 0\n"
-                s = s + "    while idx_" + f.name + " < v." + f.name + ".len() {\n"
-                s = s + "        if byte_len(v." + f.name + "[idx_" + f.name + "]) > " + fmt_i64(f.max_utf8_bytes) + " {\n"
-                s = s + "            return Err(ServiceError.invalid_argument(\"item in '" + f.name + "' exceeds max_utf8_bytes\"))\n"
+                s = s + "        for item in self." + f.name + ".as_slice() {\n"
+                s = s + "            try item.validate()\n"
                 s = s + "        }\n"
-                s = s + "        idx_" + f.name + " = idx_" + f.name + " + 1\n"
-                s = s + "    }\n"
+            } else if (inner == "string" || inner == "bytes") && f.max_utf8_bytes > 0 {
+                s = s + "        for item in self." + f.name + ".as_slice() {\n"
+                s = s + "            if byte_len(item) > " + fmt_i64(f.max_utf8_bytes) + " {\n"
+                s = s + "                return Err(ServiceError.invalid_argument(" + kova_string_literal("item in '" + f.name + "' exceeds max_utf8_bytes") + "))\n"
+                s = s + "            }\n"
+                s = s + "        }\n"
             }
         } else if is_field_option_wrapped(f) {
             let base = field_inner_ir_type(f)
             if (base == "string" || base == "bytes") && f.max_utf8_bytes > 0 {
-                s = s + "    match v." + f.name + " {\n"
-                s = s + "        .Some(val) => {\n"
-                s = s + "            if byte_len(val) > " + fmt_i64(f.max_utf8_bytes) + " {\n"
-                s = s + "                return Err(ServiceError.invalid_argument(\"field '" + f.name + "' exceeds max_utf8_bytes\"))\n"
-                s = s + "            }\n"
-                s = s + "        },\n"
-                s = s + "        .None => {},\n"
-                s = s + "    }\n"
+                s = s + "        match self." + f.name + " {\n"
+                s = s + "            .Some(val) => {\n"
+                s = s + "                if byte_len(val) > " + fmt_i64(f.max_utf8_bytes) + " {\n"
+                s = s + "                    return Err(ServiceError.invalid_argument(" + kova_string_literal("field '" + f.name + "' exceeds max_utf8_bytes") + "))\n"
+                s = s + "                }\n"
+                s = s + "            },\n"
+                s = s + "            .None => {},\n"
+                s = s + "        }\n"
             } else if is_struct_type(ir, base) {
-                let inner_kn = kova_type_for_base(ir, base)
-                s = s + "    match v." + f.name + " {\n"
-                s = s + "        .Some(val) => { try validate_" + inner_kn + "(val) },\n"
-                s = s + "        .None => {},\n"
-                s = s + "    }\n"
+                s = s + "        match self." + f.name + " {\n"
+                s = s + "            .Some(val) => { try val.validate() },\n"
+                s = s + "            .None => {},\n"
+                s = s + "        }\n"
             }
         } else {
             if (f.field_type == "string" || f.field_type == "bytes") && f.max_utf8_bytes > 0 {
-                s = s + "    if byte_len(v." + f.name + ") > " + fmt_i64(f.max_utf8_bytes) + " {\n"
-                s = s + "        return Err(ServiceError.invalid_argument(\"field '" + f.name + "' exceeds max_utf8_bytes\"))\n"
-                s = s + "    }\n"
+                s = s + "        if byte_len(self." + f.name + ") > " + fmt_i64(f.max_utf8_bytes) + " {\n"
+                s = s + "            return Err(ServiceError.invalid_argument(" + kova_string_literal("field '" + f.name + "' exceeds max_utf8_bytes") + "))\n"
+                s = s + "        }\n"
             } else if is_struct_type(ir, f.field_type) {
-                let inner_kn = kova_type_for_base(ir, f.field_type)
-                s = s + "    try validate_" + inner_kn + "(v." + f.name + ")\n"
+                s = s + "        try self." + f.name + ".validate()\n"
             }
         }
         vi = vi + 1
     }
-    s = s + "    return Ok(true)\n}\n\n"
+    s = s + "        return Ok(true)\n    }\n\n"
 
-    // encode_<Struct>_json
-    s = s + "pub fn encode_" + td.kova_name + "_json(v: " + td.kova_name + ") -> String {\n"
-    s = s + "    let mut b = JsonBuilder.create()\n"
-    s = s + "    b.begin_object()\n"
+    s = s + "    pub fn encode_json(self) -> String {\n"
+    s = s + "        let mut b = JsonBuilder.create()\n"
+    s = s + "        b.begin_object()\n"
     let mut ei: i64 = 0
     while ei < td.fields.len() {
         let f = td.fields[ei]
         let (kind, inner) = unwrap_container_type(f.field_type)
         if kind == "list" {
-            s = s + "    b.begin_field_array(\"" + f.name + "\")\n"
-            s = s + "    let mut ei_" + f.name + ": i64 = 0\n"
-            s = s + "    while ei_" + f.name + " < v." + f.name + ".len() {\n"
-            let elem_expr = "v." + f.name + "[ei_" + f.name + "]"
+            s = s + "        b.begin_field_array(" + kova_string_literal(f.name) + ")\n"
+            s = s + "        for item in self." + f.name + ".as_slice() {\n"
             if inner == "string" || inner == "bytes" {
-                s = s + "        b.elem_str(" + elem_expr + ")\n"
+                s = s + "            b.elem_str(item)\n"
             } else if inner == "i64" {
-                s = s + "        b.elem_i64(" + elem_expr + ")\n"
+                s = s + "            b.elem_i64(item)\n"
             } else if inner == "f64" {
-                s = s + "        b.elem_f64(" + elem_expr + ")\n"
+                s = s + "            b.elem_f64(item)\n"
             } else if inner == "bool" {
-                s = s + "        b.elem_bool(" + elem_expr + ")\n"
+                s = s + "            b.elem_bool(item)\n"
             } else if is_enum_type(ir, inner) {
                 let kn = kova_type_for_base(ir, inner)
-                s = s + "        b.elem_str(" + kn + "_to_str(" + elem_expr + "))\n"
+                s = s + "            b.elem_str(" + kn + "_to_str(item))\n"
             } else if is_struct_type(ir, inner) {
-                let kn = kova_type_for_base(ir, inner)
-                s = s + "        b.elem_raw(encode_" + kn + "_json(" + elem_expr + "))\n"
+                s = s + "            b.elem_raw(item.encode_json())\n"
             }
-            s = s + "        ei_" + f.name + " = ei_" + f.name + " + 1\n"
-            s = s + "    }\n"
-            s = s + "    b.end_array()\n"
+            s = s + "        }\n"
+            s = s + "        b.end_array()\n"
         } else if is_field_option_wrapped(f) {
             let base = field_inner_ir_type(f)
-            s = s + "    match v." + f.name + " {\n"
-            s = s + "        .Some(val) => {\n"
+            s = s + "        match self." + f.name + " {\n"
+            s = s + "            .Some(val) => {\n"
             if base == "string" || base == "bytes" {
-                s = s + "            b.field_str(\"" + f.name + "\", val)\n"
+                s = s + "                b.field_str(" + kova_string_literal(f.name) + ", val)\n"
             } else if base == "i64" {
-                s = s + "            b.field_i64(\"" + f.name + "\", val)\n"
+                s = s + "                b.field_i64(" + kova_string_literal(f.name) + ", val)\n"
             } else if base == "f64" {
-                s = s + "            b.field_f64(\"" + f.name + "\", val)\n"
+                s = s + "                b.field_f64(" + kova_string_literal(f.name) + ", val)\n"
             } else if base == "bool" {
-                s = s + "            b.field_bool(\"" + f.name + "\", val)\n"
+                s = s + "                b.field_bool(" + kova_string_literal(f.name) + ", val)\n"
             } else if is_enum_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "            b.field_str(\"" + f.name + "\", " + kn + "_to_str(val))\n"
+                s = s + "                b.field_str(" + kova_string_literal(f.name) + ", " + kn + "_to_str(val))\n"
             } else if is_struct_type(ir, base) {
-                let kn = kova_type_for_base(ir, base)
-                s = s + "            b.field_raw(\"" + f.name + "\", encode_" + kn + "_json(val))\n"
+                s = s + "                b.field_raw(" + kova_string_literal(f.name) + ", val.encode_json())\n"
             }
-            s = s + "        },\n"
-            s = s + "        .None => {},\n"
-            s = s + "    }\n"
+            s = s + "            },\n"
+            s = s + "            .None => {},\n"
+            s = s + "        }\n"
         } else {
             let base = f.field_type
             if base == "string" || base == "bytes" {
-                s = s + "    b.field_str(\"" + f.name + "\", v." + f.name + ")\n"
+                s = s + "        b.field_str(" + kova_string_literal(f.name) + ", self." + f.name + ")\n"
             } else if base == "i64" {
-                s = s + "    b.field_i64(\"" + f.name + "\", v." + f.name + ")\n"
+                s = s + "        b.field_i64(" + kova_string_literal(f.name) + ", self." + f.name + ")\n"
             } else if base == "f64" {
-                s = s + "    b.field_f64(\"" + f.name + "\", v." + f.name + ")\n"
+                s = s + "        b.field_f64(" + kova_string_literal(f.name) + ", self." + f.name + ")\n"
             } else if base == "bool" {
-                s = s + "    b.field_bool(\"" + f.name + "\", v." + f.name + ")\n"
+                s = s + "        b.field_bool(" + kova_string_literal(f.name) + ", self." + f.name + ")\n"
             } else if is_enum_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "    b.field_str(\"" + f.name + "\", " + kn + "_to_str(v." + f.name + "))\n"
+                s = s + "        b.field_str(" + kova_string_literal(f.name) + ", " + kn + "_to_str(self." + f.name + "))\n"
             } else if is_struct_type(ir, base) {
-                let kn = kova_type_for_base(ir, base)
-                s = s + "    b.field_raw(\"" + f.name + "\", encode_" + kn + "_json(v." + f.name + "))\n"
+                s = s + "        b.field_raw(" + kova_string_literal(f.name) + ", self." + f.name + ".encode_json())\n"
             }
         }
         ei = ei + 1
     }
-    s = s + "    b.end_object()\n"
-    s = s + "    return b.finish()\n}\n\n"
+    s = s + "        b.end_object()\n"
+    s = s + "        return b.finish()\n    }\n}\n\n"
 
     // decode_<Struct>_json
     s = s + "pub fn decode_" + td.kova_name + "_json(text: String) -> Result[" + td.kova_name + ", ServiceError] {\n"
     s = s + "    let cursor = JsonCursor.create(text)\n"
     s = s + "    cursor.expect_object_start() catch {\n"
-    s = s + "        return Err(ServiceError.invalid_argument(\"expected JSON object for " + td.kova_name + "\"))\n"
+    s = s + "        return Err(ServiceError.invalid_argument(" + kova_string_literal("expected JSON object for " + td.kova_name) + "))\n"
     s = s + "    }\n"
 
     let mut li: i64 = 0
@@ -307,7 +353,7 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
         let f = td.fields[li]
         let (kind, inner) = unwrap_container_type(f.field_type)
         if kind == "list" {
-            s = s + "    let f_" + f.name + " = Vec[" + kova_type_for_base(ir, inner) + "].new()\n"
+            s = s + "    let mut f_" + f.name + " = Vec[" + kova_type_for_base(ir, inner) + "].new()\n"
         } else if is_field_option_wrapped(f) {
             s = s + "    let mut f_" + f.name + ": " + kova_type_for_field(ir, f) + " = None\n"
         } else {
@@ -321,7 +367,7 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
 
     s = s + "    while true {\n"
     s = s + "        let key_opt = cursor.next_object_field() catch {\n"
-    s = s + "            return Err(ServiceError.invalid_argument(\"malformed JSON object for " + td.kova_name + "\"))\n"
+    s = s + "            return Err(ServiceError.invalid_argument(" + kova_string_literal("malformed JSON object for " + td.kova_name) + "))\n"
     s = s + "        }\n"
     s = s + "        let Some(key) = key_opt else { break }\n"
 
@@ -329,84 +375,84 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
     while pi < td.fields.len() {
         let f = td.fields[pi]
         let prefix = if pi == 0 { "        if" } else { "        } else if" }
-        s = s + prefix + " key == \"" + f.name + "\" {\n"
+        s = s + prefix + " key == " + kova_string_literal(f.name) + " {\n"
         let (kind, inner) = unwrap_container_type(f.field_type)
         if kind == "list" {
-            s = s + "            cursor.expect_array_start() catch { return Err(ServiceError.invalid_argument(\"expected array for " + f.name + "\")) }\n"
+            s = s + "            cursor.expect_array_start() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected array for " + f.name) + ")) }\n"
             s = s + "            while true {\n"
-            s = s + "                let more = cursor.next_array_elem() catch { return Err(ServiceError.invalid_argument(\"malformed array for " + f.name + "\")) }\n"
+            s = s + "                let more = cursor.next_array_elem() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("malformed array for " + f.name) + ")) }\n"
             s = s + "                if !more { break }\n"
             if inner == "string" || inner == "bytes" {
-                s = s + "                let elem = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected string element in " + f.name + "\")) }\n"
+                s = s + "                let elem = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected string element in " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + ".push(elem)\n"
             } else if inner == "i64" {
-                s = s + "                let elem = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(\"expected i64 element in " + f.name + "\")) }\n"
+                s = s + "                let elem = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected i64 element in " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + ".push(elem)\n"
             } else if inner == "f64" {
-                s = s + "                let elem = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(\"expected f64 element in " + f.name + "\")) }\n"
+                s = s + "                let elem = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected f64 element in " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + ".push(elem)\n"
             } else if inner == "bool" {
-                s = s + "                let elem = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(\"expected bool element in " + f.name + "\")) }\n"
+                s = s + "                let elem = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected bool element in " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + ".push(elem)\n"
             } else if is_enum_type(ir, inner) {
                 let kn = kova_type_for_base(ir, inner)
-                s = s + "                let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected enum string in " + f.name + "\")) }\n"
+                s = s + "                let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected enum string in " + f.name) + ")) }\n"
                 s = s + "                let elem = try " + kn + "_from_str(raw_e)\n"
                 s = s + "                f_" + f.name + ".push(elem)\n"
             } else if is_struct_type(ir, inner) {
                 let kn = kova_type_for_base(ir, inner)
-                s = s + "                let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(\"expected object element in " + f.name + "\")) }\n"
+                s = s + "                let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected object element in " + f.name) + ")) }\n"
                 s = s + "                let elem = try decode_" + kn + "_json(raw_obj)\n"
-                s = s + "                f_" + f.name + ".push(elem)\n"
+                s = s + "                f_" + f.name + ".push(move elem)\n"
             }
             s = s + "            }\n"
         } else if is_field_option_wrapped(f) {
             let base = field_inner_ir_type(f)
             s = s + "            if cursor.is_null() {\n"
-            s = s + "                cursor.read_null() catch { return Err(ServiceError.invalid_argument(\"invalid null for " + f.name + "\")) }\n"
+            s = s + "                cursor.read_null() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("invalid null for " + f.name) + ")) }\n"
             s = s + "                f_" + f.name + " = None\n"
             s = s + "            } else {\n"
             if base == "string" || base == "bytes" {
-                s = s + "                let val = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected string for " + f.name + "\")) }\n"
+                s = s + "                let val = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected string for " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + " = Some(val)\n"
             } else if base == "i64" {
-                s = s + "                let val = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(\"expected i64 for " + f.name + "\")) }\n"
+                s = s + "                let val = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected i64 for " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + " = Some(val)\n"
             } else if base == "f64" {
-                s = s + "                let val = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(\"expected f64 for " + f.name + "\")) }\n"
+                s = s + "                let val = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected f64 for " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + " = Some(val)\n"
             } else if base == "bool" {
-                s = s + "                let val = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(\"expected bool for " + f.name + "\")) }\n"
+                s = s + "                let val = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected bool for " + f.name) + ")) }\n"
                 s = s + "                f_" + f.name + " = Some(val)\n"
             } else if is_enum_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "                let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected enum string for " + f.name + "\")) }\n"
+                s = s + "                let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected enum string for " + f.name) + ")) }\n"
                 s = s + "                let val = try " + kn + "_from_str(raw_e)\n"
                 s = s + "                f_" + f.name + " = Some(val)\n"
             } else if is_struct_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "                let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(\"expected object for " + f.name + "\")) }\n"
+                s = s + "                let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected object for " + f.name) + ")) }\n"
                 s = s + "                let val = try decode_" + kn + "_json(raw_obj)\n"
-                s = s + "                f_" + f.name + " = Some(val)\n"
+                s = s + "                f_" + f.name + " = Some(move val)\n"
             }
             s = s + "            }\n"
         } else {
             let base = f.field_type
             if base == "string" || base == "bytes" {
-                s = s + "            f_" + f.name + " = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected string for " + f.name + "\")) }\n"
+                s = s + "            f_" + f.name + " = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected string for " + f.name) + ")) }\n"
             } else if base == "i64" {
-                s = s + "            f_" + f.name + " = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(\"expected i64 for " + f.name + "\")) }\n"
+                s = s + "            f_" + f.name + " = cursor.read_i64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected i64 for " + f.name) + ")) }\n"
             } else if base == "f64" {
-                s = s + "            f_" + f.name + " = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(\"expected f64 for " + f.name + "\")) }\n"
+                s = s + "            f_" + f.name + " = cursor.read_f64() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected f64 for " + f.name) + ")) }\n"
             } else if base == "bool" {
-                s = s + "            f_" + f.name + " = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(\"expected bool for " + f.name + "\")) }\n"
+                s = s + "            f_" + f.name + " = cursor.read_bool() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected bool for " + f.name) + ")) }\n"
             } else if is_enum_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "            let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(\"expected enum string for " + f.name + "\")) }\n"
+                s = s + "            let raw_e = cursor.read_string() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected enum string for " + f.name) + ")) }\n"
                 s = s + "            f_" + f.name + " = try " + kn + "_from_str(raw_e)\n"
             } else if is_struct_type(ir, base) {
                 let kn = kova_type_for_base(ir, base)
-                s = s + "            let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(\"expected object for " + f.name + "\")) }\n"
+                s = s + "            let raw_obj = cursor.read_raw_value() catch { return Err(ServiceError.invalid_argument(" + kova_string_literal("expected object for " + f.name) + ")) }\n"
                 s = s + "            f_" + f.name + " = try decode_" + kn + "_json(raw_obj)\n"
             }
         }
@@ -429,7 +475,7 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
     while ri < td.fields.len() {
         let f = td.fields[ri]
         if f.required {
-            s = s + "    if !has_" + f.name + " { return Err(ServiceError.invalid_argument(\"missing required field: " + f.name + "\")) }\n"
+            s = s + "    if !has_" + f.name + " { return Err(ServiceError.invalid_argument(" + kova_string_literal("missing required field: " + f.name) + ")) }\n"
         }
         ri = ri + 1
     }
@@ -438,22 +484,22 @@ fn emit_struct_code(ir: ServiceIr, td: TypeDef) -> String {
     let mut oi: i64 = 0
     while oi < td.fields.len() {
         let f = td.fields[oi]
-        s = s + "        " + f.name + ": f_" + f.name + ",\n"
+        s = s + "        " + f.name + ": move f_" + f.name + ",\n"
         oi = oi + 1
     }
     s = s + "    }\n"
-    s = s + "    try validate_" + td.kova_name + "(out)\n"
+    s = s + "    try out.validate()\n"
     s = s + "    return Ok(out)\n}\n\n"
     return s
 }
 
-fn emit_service_bindings(ir: ServiceIr) -> String {
+fn emit_service_bindings(ir: ServiceView) -> String {
     let svc = ir.kova_name
     let mut s = "// Shared typed handler table (used identically by Native Direct and HTTP bindings)\n"
     s = s + "pub struct " + svc + "Handlers {\n"
     let mut i: i64 = 0
     while i < ir.methods.len() {
-        let m = ir.methods[i]
+        let m = ir.method_at(i)
         let req_kn = kova_type_for_base(ir, m.request_type)
         let resp_kn = kova_type_for_base(ir, m.response_type)
         s = s + "    pub " + m.kova_name + ": fn(CallContext, " + req_kn + ") -> Result[" + resp_kn + ", ServiceError],\n"
@@ -473,11 +519,11 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
     s = s + "    }\n\n"
     let mut di: i64 = 0
     while di < ir.methods.len() {
-        let m = ir.methods[di]
+        let m = ir.method_at(di)
         if m.bind_native_direct {
             let req_kn = kova_type_for_base(ir, m.request_type)
             let resp_kn = kova_type_for_base(ir, m.response_type)
-            s = s + "    @io\n    pub fn " + m.kova_name + "(self, ctx: CallContext, req: " + req_kn + ") -> InvocationResult[" + resp_kn + "] {\n"
+            s = s + "    @io\n    pub fn " + m.kova_name + "(self, ctx: CallContext, move req: " + req_kn + ") -> InvocationResult[" + resp_kn + "] {\n"
             s = s + "        self.trace.record_direct()\n"
             s = s + "        if ctx.protocol_major != SERVICE_MAJOR {\n"
             s = s + "            return InvocationResult.DeliveryErr(DeliveryError.protocol_mismatch(0, \"native-direct protocol major mismatch\"))\n"
@@ -485,13 +531,13 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
             s = s + "        if ctx.cancelled {\n"
             s = s + "            return InvocationResult.BizErr(ServiceError.cancelled(\"call cancelled before direct dispatch\"))\n"
             s = s + "        }\n"
-            s = s + "        validate_" + req_kn + "(req) catch err {\n"
+            s = s + "        req.validate() catch err {\n"
             s = s + "            return InvocationResult.BizErr(err)\n"
             s = s + "        }\n"
             s = s + "        let h = self.handlers." + m.kova_name + "\n"
             s = s + "        let res = h(ctx, req)\n"
             s = s + "        return match res {\n"
-            s = s + "            .Ok(val) => InvocationResult.Ok(val),\n"
+            s = s + "            .Ok(move val) => InvocationResult.Ok(move val),\n"
             s = s + "            .Err(err) => InvocationResult.BizErr(err),\n"
             s = s + "        }\n"
             s = s + "    }\n\n"
@@ -508,23 +554,23 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
     s = s + "    pub trace: InvocationTrace,\n"
     s = s + "}\n\n"
     s = s + "impl " + svc + "HttpServer {\n"
-    s = s + "    pub fn create(handlers: " + svc + "Handlers, auth: HttpAuthPolicy, trace: InvocationTrace) -> " + svc + "HttpServer {\n"
-    s = s + "        return " + svc + "HttpServer { handlers: handlers, auth: auth, trace: trace }\n"
+    s = s + "    pub fn create(handlers: " + svc + "Handlers, move auth: HttpAuthPolicy, trace: InvocationTrace) -> " + svc + "HttpServer {\n"
+    s = s + "        return " + svc + "HttpServer { handlers: handlers, auth: move auth, trace: trace }\n"
     s = s + "    }\n\n"
-    s = s + "    @io\n    pub fn handle_request(self, req: HttpRequest) -> HttpResponse {\n"
+    s = s + "    @io\n    pub fn handle_request(mut self, mut req: HttpRequest) -> HttpResponse {\n"
     s = s + "        self.trace.record_http()\n"
     let mut hi: i64 = 0
     while hi < ir.methods.len() {
-        let m = ir.methods[hi]
+        let m = ir.method_at(hi)
         if m.bind_http {
             let req_kn = kova_type_for_base(ir, m.request_type)
             let resp_kn = kova_type_for_base(ir, m.response_type)
-            s = s + "        if req.method == \"" + m.http_method + "\" && req.path == \"" + m.http_path + "\" {\n"
-            s = s + "            match check_payload_size_413(req, " + fmt_i64(m.max_request_bytes) + ", SERVICE_MAJOR) {\n"
-            s = s + "                .Some(err_resp) => { return err_resp },\n"
+            s = s + "        if req.method == " + kova_string_literal(m.http_method) + " && req.path == " + kova_string_literal(m.http_path) + " {\n"
+            s = s + "            match check_payload_size_413(req.body.len(), " + fmt_i64(m.max_request_bytes) + ", SERVICE_MAJOR) {\n"
+            s = s + "                .Some(move err_resp) => { return err_resp },\n"
             s = s + "                .None => {},\n"
             s = s + "            }\n"
-            s = s + "            let ctx = extract_call_context(req, SERVICE_MAJOR, self.auth, " + fmt_i64(m.max_request_bytes) + ") catch err_resp {\n"
+            s = s + "            let ctx = extract_call_context(req.headers, req.body.len(), SERVICE_MAJOR, mut self.auth, " + fmt_i64(m.max_request_bytes) + ") catch err_resp {\n"
             s = s + "                return err_resp\n"
             s = s + "            }\n"
             s = s + "            if ctx.cancelled {\n"
@@ -542,7 +588,7 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
             s = s + "            return match res {\n"
             s = s + "                .Ok(val) => {\n"
             s = s + "                    self.trace.record_wire_codec()\n"
-            s = s + "                    encode_ok_envelope(encode_" + resp_kn + "_json(val), SERVICE_MAJOR)\n"
+            s = s + "                    encode_ok_envelope(val.encode_json(), SERVICE_MAJOR)\n"
             s = s + "                },\n"
             s = s + "                .Err(err) => encode_business_error_envelope(err, SERVICE_MAJOR),\n"
             s = s + "            }\n"
@@ -567,28 +613,28 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
     s = s + "    }\n\n"
     let mut ci: i64 = 0
     while ci < ir.methods.len() {
-        let m = ir.methods[ci]
+        let m = ir.method_at(ci)
         if m.bind_http {
             let req_kn = kova_type_for_base(ir, m.request_type)
             let resp_kn = kova_type_for_base(ir, m.response_type)
-            s = s + "    @io\n    pub fn " + m.kova_name + "(self, ctx: CallContext, req: " + req_kn + ") -> InvocationResult[" + resp_kn + "] {\n"
-            s = s + "        validate_" + req_kn + "(req) catch err {\n"
+            s = s + "    @io\n    pub fn " + m.kova_name + "(self, ctx: CallContext, move req: " + req_kn + ") -> InvocationResult[" + resp_kn + "] {\n"
+            s = s + "        req.validate() catch err {\n"
             s = s + "            return InvocationResult.BizErr(err)\n"
             s = s + "        }\n"
-            s = s + "        let body = encode_" + req_kn + "_json(req)\n"
-            s = s + "        let resp = send_loopback_http(self.port, \"" + m.http_method + "\", \"" + m.http_path + "\", ctx, self.bearer_token, body, self.trace) catch derr {\n"
+            s = s + "        let body = req.encode_json()\n"
+            s = s + "        let resp = send_loopback_http(self.port, " + kova_string_literal(m.http_method) + ", " + kova_string_literal(m.http_path) + ", ctx, self.bearer_token, body, self.trace) catch derr {\n"
             s = s + "            return InvocationResult.DeliveryErr(derr)\n"
             s = s + "        }\n"
-            s = s + "        let data_json = decode_http_response_envelope(resp, SERVICE_MAJOR) catch eerr {\n"
+            s = s + "        let status = resp.status\n        let data_json = decode_http_response_envelope(move resp, SERVICE_MAJOR) catch eerr {\n"
             s = s + "            return match eerr {\n"
             s = s + "                .Biz(berr) => InvocationResult.BizErr(berr),\n"
             s = s + "                .Delivery(derr) => InvocationResult.DeliveryErr(derr),\n"
             s = s + "            }\n"
             s = s + "        }\n"
             s = s + "        let decoded = decode_" + resp_kn + "_json(data_json) catch perr {\n"
-            s = s + "            return InvocationResult.DeliveryErr(DeliveryError.malformed_response(resp.status, \"response DTO decode failed: \" + perr.message))\n"
+            s = s + "            return InvocationResult.DeliveryErr(DeliveryError.malformed_response(status, \"response DTO decode failed: \" + perr.message))\n"
             s = s + "        }\n"
-            s = s + "        return InvocationResult.Ok(decoded)\n"
+            s = s + "        return InvocationResult.Ok(move decoded)\n"
             s = s + "    }\n\n"
         }
         ci = ci + 1
@@ -597,7 +643,7 @@ fn emit_service_bindings(ir: ServiceIr) -> String {
     return s
 }
 
-fn render_schema_json(ir: ServiceIr, ir_fingerprint: String) -> String {
+fn render_schema_json(ir: ServiceView, ir_fingerprint: String) -> String {
     let mut b = JsonBuilder.create()
     b.begin_object()
     b.field_str("format", "kova.service.schema.v1")
@@ -610,7 +656,7 @@ fn render_schema_json(ir: ServiceIr, ir_fingerprint: String) -> String {
     b.begin_field_array("methods")
     let mut i: i64 = 0
     while i < ir.methods.len() {
-        let m = ir.methods[i]
+        let m = ir.method_at(i)
         b.begin_object()
         b.field_str("method_id", m.method_id)
         b.field_str("kova_name", m.kova_name)
@@ -639,24 +685,31 @@ fn render_schema_json(ir: ServiceIr, ir_fingerprint: String) -> String {
 pub fn generate_service_bundle(
     ir_json: String,
     target_package: String,
-    mcp_allowlist: Vec[String],
+    mcp_allowlist: []String,
 ) -> Result[GeneratedBundle, IrValidationError] {
-    let ir = try parse_service_ir(ir_json)
+    if !is_valid_kova_package(target_package) {
+        return Err(make_ir_error(
+            "INVALID_TARGET_PACKAGE",
+            "$.target_package",
+            "invalid Kova target_package (must be dot-separated Kova identifiers): " + target_package,
+        ))
+    }
+    let owner = parse_service_ir(ir_json)?
+    let ir = owner.view()
     let val_errs = validate_service_ir(ir)
     if val_errs.len() > 0 {
         return Err(val_errs[0])
     }
-    let fingerprint = compute_ir_fingerprint(ir_json)
-
-    let mcp_tools = export_mcp_tools(ir, mcp_allowlist) catch merr {
+    let mut mcp_tools = export_mcp_tools(ir, mcp_allowlist) catch merr {
         return Err(make_ir_error(merr.code, "$.mcp." + merr.method_id, merr.message))
     }
-    let mcp_json = render_mcp_export_json(ir, mcp_tools, fingerprint, GENERATOR_VERSION)
+    let fingerprint = compute_ir_fingerprint(ir_json)
+    let mcp_json = render_mcp_export_json(ir, mut mcp_tools, fingerprint, GENERATOR_VERSION)
     let schema_json = render_schema_json(ir, fingerprint)
 
-    let mut src = "//! AUTO-GENERATED BY " + GENERATOR_VERSION + " — DO NOT EDIT\n"
-    src = src + "//! Service: " + ir.service_id + " (v" + fmt_i64(ir.major_version) + "." + fmt_i64(ir.minor_version) + ")\n"
-    src = src + "//! IR Fingerprint (SHA-256): " + fingerprint + "\n"
+    let mut src = "//! AUTO-GENERATED BY " + sanitize_kova_comment(GENERATOR_VERSION) + " — DO NOT EDIT\n"
+    src = src + "//! Service: " + sanitize_kova_comment(ir.service_id) + " (v" + fmt_i64(ir.major_version) + "." + fmt_i64(ir.minor_version) + ")\n"
+    src = src + "//! IR Fingerprint (SHA-256): " + sanitize_kova_comment(fingerprint) + "\n"
     src = src + "package " + target_package + "\n\n"
     src = src + "import std.collections.{Vec}\n"
     src = src + "import std.http.{HttpRequest, HttpResponse}\n"
@@ -671,24 +724,24 @@ pub fn generate_service_bundle(
     src = src + "    encode_ok_envelope, encode_protocol_error_response, extract_call_context,\n"
     src = src + "    send_loopback_http,\n"
     src = src + "}\n\n"
-    src = src + "pub const SERVICE_ID: String = \"" + ir.service_id + "\"\n"
+    src = src + "pub const SERVICE_ID: String = " + kova_string_literal(ir.service_id) + "\n"
     src = src + "pub const SERVICE_MAJOR: i64 = " + fmt_i64(ir.major_version) + "\n"
     src = src + "pub const SERVICE_MINOR: i64 = " + fmt_i64(ir.minor_version) + "\n"
-    src = src + "pub const IR_FINGERPRINT: String = \"" + fingerprint + "\"\n"
-    src = src + "pub const GENERATOR_VERSION: String = \"" + GENERATOR_VERSION + "\"\n\n"
+    src = src + "pub const IR_FINGERPRINT: String = " + kova_string_literal(fingerprint) + "\n"
+    src = src + "pub const GENERATOR_VERSION: String = " + kova_string_literal(GENERATOR_VERSION) + "\n\n"
 
     // Emit enums first, then structs
     let mut ti: i64 = 0
     while ti < ir.types.len() {
-        if ir.types[ti].kind == "enum" {
-            src = src + emit_enum_code(ir.types[ti])
+        if ir.type_at(ti).kind == "enum" {
+            src = src + emit_enum_code(ir.type_at(ti))
         }
         ti = ti + 1
     }
     let mut si: i64 = 0
     while si < ir.types.len() {
-        if ir.types[si].kind == "struct" {
-            src = src + emit_struct_code(ir, ir.types[si])
+        if ir.type_at(si).kind == "struct" {
+            src = src + emit_struct_code(ir, ir.type_at(si))
         }
         si = si + 1
     }

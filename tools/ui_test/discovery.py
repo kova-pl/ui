@@ -43,7 +43,7 @@ def ui_test(
 
 
 _KOVA_UI_TEST_RE = re.compile(
-    r"^[ \t]*@ui_test(?:\((?P<attrs>[^)]*)\))?[ \t]*\n"
+    r'^[ \t]*@(?:ui_test(?:\((?P<attrs>[^)]*)\))?|test\("ui:[^"]+"\))[ \t]*\n'
     r"(?:^[ \t]*@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?[ \t]*\n)*"
     r"^[ \t]*(?:pub[ \t]+)?fn[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\(",
     re.MULTILINE,
@@ -51,7 +51,7 @@ _KOVA_UI_TEST_RE = re.compile(
 
 
 def discover_kova_ui_tests(root: str | pathlib.Path) -> list[DiscoveredUiTest]:
-    """Discovers all `@ui_test` annotated functions in `.kova` files under `root`."""
+    """Collect UI-prefixed Kova tests and legacy @ui_test declarations."""
     root_path = pathlib.Path(root)
     files = [root_path] if root_path.is_file() else sorted(root_path.rglob("*.kova"))
     discovered: list[DiscoveredUiTest] = []

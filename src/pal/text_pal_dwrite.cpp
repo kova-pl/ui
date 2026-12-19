@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cfloat>
+#include <string>
+#include "native_paragraph.hpp"
 
 namespace {
 inline uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
@@ -21,6 +24,203 @@ template <class T> T* copy_pod(const std::vector<T>& v) {
     auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T)));
     if (p) std::memcpy(p, v.data(), v.size() * sizeof(T));
     return p;
+}
+
+using Microsoft::WRL::ComPtr;
+using Native = kova::pal::Paragraph<wchar_t>;
+
+bool decode(const uint8_t* bytes, size_t n, std::wstring& dst) {
+    if (!n) return true;
+    if (!bytes || n > INT_MAX) return false;
+    dst.resize(n);
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        reinterpret_cast<const char*>(bytes), int(n), dst.data(), int(n));
+    dst.resize(length);
+    return length > 0;
+}
+
+bool create_layout(const wchar_t* text, UINT32 n, const wchar_t* family, float size, float width,
+                   ComPtr<IDWriteFactory>& factory, ComPtr<IDWriteTextLayout>& layout) {
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return false;
+    ComPtr<IDWriteTextFormat> format;
+    if (FAILED(factory->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &format))) return false;
+    if (!std::isfinite(width)) {
+        width = FLT_MAX;
+        if (FAILED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP))) return false;
+    }
+    return SUCCEEDED(factory->CreateTextLayout(n ? text : L"", n, format.Get(), width, FLT_MAX, &layout));
+}
+
+bool tabular(IDWriteFactory* factory, IDWriteTextLayout* layout, DWRITE_TEXT_RANGE range) {
+    ComPtr<IDWriteTypography> typography;
+    return SUCCEEDED(factory->CreateTypography(&typography)) &&
+           SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1})) &&
+           SUCCEEDED(layout->SetTypography(typography.Get(), range));
+}
+
+// Layout and Draw are synchronous. The owner keeps these objects alive until
+// the layout is released. Distinct drawing effects separate same-font spans.
+struct Inline final : IDWriteInlineObject {
+    kova::pal::Box box{};
+    uint32_t span = UINT32_MAX;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** dst) override {
+        if (!dst) return E_POINTER;
+        *dst = nullptr;
+        if (id != __uuidof(IUnknown) && id != __uuidof(IDWriteInlineObject)) return E_NOINTERFACE;
+        *dst = static_cast<IDWriteInlineObject*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE Draw(void*, IDWriteTextRenderer*, FLOAT, FLOAT, BOOL, BOOL, IUnknown*) override {
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMetrics(DWRITE_INLINE_OBJECT_METRICS* m) override {
+        *m = {box.width, box.ascent + box.descent, box.ascent, FALSE};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetOverhangMetrics(DWRITE_OVERHANG_METRICS* m) override { *m = {}; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetBreakConditions(DWRITE_BREAK_CONDITION* before, DWRITE_BREAK_CONDITION* after) override {
+        *before = *after = DWRITE_BREAK_CONDITION_NEUTRAL;
+        return S_OK;
+    }
+};
+
+struct Renderer final : IDWriteTextRenderer {
+    Native& p;
+    kova::pal::OutlineSink sink;
+    explicit Renderer(Native& paragraph) : p(paragraph), sink(p.outlines) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** dst) override {
+        if (!dst) return E_POINTER;
+        *dst = nullptr;
+        if (id != __uuidof(IUnknown) && id != __uuidof(IDWriteTextRenderer) &&
+            id != __uuidof(IDWritePixelSnapping)) return E_NOINTERFACE;
+        *dst = static_cast<IDWriteTextRenderer*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* v) override { *v = TRUE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) override { *m = {1,0,0,1,0,0}; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* v) override { *v = 1; return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT x, FLOAT y,
+        const DWRITE_STRIKETHROUGH* line, IUnknown* effect) override {
+        // SetDrawingEffect supplies the owning span even across font fallback.
+        if (!effect || !line) return E_INVALIDARG;
+        auto span = static_cast<Inline*>(effect)->span;
+        if (span >= p.styles.size()) return E_INVALIDARG;
+        if (line->readingDirection == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) x -= line->width;
+        float top = y + line->offset;
+        try {
+            p.rectangle(span, x, top, x + line->width, top + line->thickness);
+            return S_OK;
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
+        const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown* effect) override {
+        if (!desc || desc->textPosition >= p.span.size() ||
+            desc->stringLength > p.span.size() - desc->textPosition) return E_FAIL;
+        const auto pos = desc->textPosition;
+        const auto index = p.span[pos];
+        DWRITE_FONT_METRICS metrics{};
+        run->fontFace->GetMetrics(&metrics);
+        float unit = run->fontEmSize / metrics.designUnitsPerEm;
+        auto it = std::lower_bound(p.cells.begin(), p.cells.end(), p.original[pos],
+            [](const auto& cell, UINT32 start) { return cell.utf16_start < start; });
+        for (; it != p.cells.end() && it->utf16_start < p.original[pos+desc->stringLength]; ++it) {
+            if (it->utf16_start == it->utf16_end) continue;
+            it->ascent = unit * metrics.ascent;
+            it->descent = unit * metrics.descent;
+        }
+        if (index == UINT32_MAX) return S_OK;
+        try {
+            size_t header = p.begin_path(index);
+            sink.count = 0;
+            sink.baseline = y;
+            HRESULT hr = sink.DrawGlyphRun(nullptr, x, y, mode, run, desc, effect);
+            p.end_path(header, sink.count);
+            return hr;
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
+};
+
+bool shape_native(Native& p, float width, kova_pal_shaped_paragraph_c_t* out) {
+    std::vector<Inline> objects(p.objects.size()), effects(p.styles.size());
+    ComPtr<IDWriteFactory> factory;
+    ComPtr<IDWriteTextLayout> layout;
+    const UINT32 n = UINT32(p.text.size());
+    if (!create_layout(p.text.data(), n, L"Segoe UI", n || p.styles.empty() ? 14.f : p.styles[0].size,
+                       width, factory, layout)) return false;
+    for (UINT32 i = 0; i < n;) {
+        auto index = p.span[i];
+        if (p.box[i] != UINT32_MAX) {
+            auto& object = objects[p.box[i]];
+            object.box = p.objects[p.box[i]];
+            if (FAILED(layout->SetInlineObject(&object, {i,1}))) return false;
+            ++i;
+            continue;
+        }
+        UINT32 end = i + 1;
+        while (end < n && p.span[end] == index && p.box[end] == UINT32_MAX) ++end;
+        DWRITE_TEXT_RANGE range{i, end-i};
+        i = end;
+        if (index == UINT32_MAX) continue;
+        auto& s = p.styles[index];
+        effects[index].span = index;
+        if (FAILED(layout->SetDrawingEffect(&effects[index], range)) ||
+            FAILED(layout->SetFontFamilyName(s.token == 4 ? L"Consolas" : L"Segoe UI", range)) ||
+            FAILED(layout->SetFontSize(s.size, range)) ||
+            FAILED(layout->SetFontWeight(DWRITE_FONT_WEIGHT(std::clamp(s.weight,1u,999u)), range)) ||
+            FAILED(layout->SetFontStyle(s.flags & 1 ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, range)) ||
+            ((s.flags & 2) && FAILED(layout->SetStrikethrough(TRUE, range))) ||
+            ((s.flags & 4) && !tabular(factory.Get(), layout.Get(), range))) return false;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics)) || !metrics.lineCount) return false;
+    std::vector<DWRITE_LINE_METRICS> lines(metrics.lineCount);
+    std::vector<DWRITE_CLUSTER_METRICS> clusters(n);
+    UINT32 line_count = 0, cluster_count = 0;
+    if (FAILED(layout->GetLineMetrics(lines.data(), metrics.lineCount, &line_count)) || !line_count ||
+        (n && FAILED(layout->GetClusterMetrics(clusters.data(), n, &cluster_count)))) return false;
+    float y = 0;
+    UINT32 pos = 0, ci = 0;
+    for (UINT32 li = 0; li < line_count; ++li) {
+        const auto& line = lines[li];
+        const UINT32 end = pos + line.length;
+        float w = 0;
+        const auto start = p.original[pos];
+        while (pos < end) {
+            if (ci == cluster_count) return false;
+            const auto& cluster = clusters[ci++];
+            UINT32 from = pos;
+            pos += cluster.length;
+            if (cluster.isNewline) continue;
+            FLOAT x, top;
+            DWRITE_HIT_TEST_METRICS hit{};
+            if (FAILED(layout->HitTestTextPosition(from, FALSE, &x, &top, &hit))) return false;
+            float ascent = line.baseline, descent = line.height - ascent;
+            if (p.box[from] != UINT32_MAX) {
+                const auto& b = p.objects[p.box[from]];
+                ascent = b.ascent;
+                descent = b.descent;
+                p.rects[p.box[from]] = {hit.left, y+line.baseline-ascent, b.width, ascent+descent};
+            }
+            p.cells.push_back({p.original[from], p.original[pos], li, x,
+                x + (cluster.isRightToLeft ? -cluster.width : cluster.width), ascent, descent});
+            w += cluster.width;
+        }
+        p.lines.push_back({start, p.original[end-line.newlineLength], y+line.baseline, line.baseline,
+                           line.height-line.baseline, w});
+        y += line.height;
+    }
+    Renderer renderer(p);
+    return SUCCEEDED(layout->Draw(nullptr, &renderer, 0, 0)) && p.finish(out);
 }
 } // namespace
 
@@ -33,9 +233,18 @@ void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) {
 }
 
 bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_t* spans_le, size_t span_cnt,
-    const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t, kova_pal_shaped_paragraph_c_t* out) {
+    const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t deterministic, kova_pal_shaped_paragraph_c_t* out) {
     if (!out || (utf8_len && !utf8) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT_MAX || std::isnan(max_w) || max_w < 0.f) return false;
     std::memset(out, 0, sizeof(*out));
+    if (!deterministic) {
+        try {
+            std::wstring text;
+            Native p;
+            return decode(utf8, utf8_len, text) &&
+                   p.project(utf8, utf8_len, text.data(), spans_le, span_cnt, boxes_le, box_cnt) &&
+                   shape_native(p, max_w, out);
+        } catch (...) { return false; }
+    }
     const float sz = span_cnt > 0 ? rdf(spans_le + 12) : 14.f;
     const uint32_t tok = span_cnt > 0 ? rd32(spans_le + 8) : 0u;
     const float asc = sz * 0.9f, desc = sz * 0.3f, unit = tok == 4 ? sz * 0.6f : sz * 0.5f;
@@ -109,12 +318,28 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
     return true;
 }
 
-bool kova_pal_measure_canvas_text(const uint8_t*, size_t utf8_len, const uint8_t*, size_t,
+bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* family, size_t family_len,
     float font_size, uint32_t tabular_nums, float* out_w, float* out_asc, float* out_desc) {
     if (!out_w || !out_asc || !out_desc || !std::isfinite(font_size) || font_size <= 0.f) return false;
-    *out_w = float(utf8_len) * font_size * (tabular_nums ? 0.6f : 0.5f);
-    *out_asc = font_size * 0.9f; *out_desc = font_size * 0.3f;
-    return true;
+    try {
+        std::wstring text, name;
+        if (!decode(utf8, utf8_len, text) || !decode(family, family_len, name)) return false;
+        ComPtr<IDWriteFactory> factory;
+        ComPtr<IDWriteTextLayout> layout;
+        UINT32 n = UINT32(text.size());
+        if (!create_layout(text.data(), n, name.empty() ? L"Segoe UI" : name.c_str(),
+                           font_size, INFINITY, factory, layout)) return false;
+        if (tabular_nums && n && !tabular(factory.Get(), layout.Get(), {0,n})) return false;
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics)) || !metrics.lineCount) return false;
+        std::vector<DWRITE_LINE_METRICS> lines(metrics.lineCount);
+        UINT32 count = 0;
+        if (FAILED(layout->GetLineMetrics(lines.data(), metrics.lineCount, &count)) || !count) return false;
+        *out_w = metrics.widthIncludingTrailingWhitespace;
+        *out_asc = lines[0].baseline;
+        *out_desc = lines[0].height - lines[0].baseline;
+        return true;
+    } catch (...) { return false; }
 }
 
 } // extern "C"

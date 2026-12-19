@@ -51,3 +51,10 @@ selector, KVC, and symbol lookup. It checks Mach-O imports and selector referenc
 `nm` and `otool`, compiles the source against the public SDK, and force-links each archive
 slice using public framework link flags. The packaging script runs the gate on the
 archives it distributes.
+
+Host methods are identified by their full selectors in the compiled Objective-C
+metadata. C imports supplied by the application engine must have both a direct
+declaration in the public scene ABI and a definition. Desktop CMake checks
+the selected architecture in the built engine archive. When packaging only
+the host, the gate checks the matching public Kova `@export` declarations
+instead. Apple framework imports and C++ symbols must resolve at link time.

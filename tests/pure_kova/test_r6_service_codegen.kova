@@ -1,0 +1,222 @@
+//! Regression tests for R6-01a / R6-01b:
+//! Service IR identifier/route validation, target_package dot-segment checks,
+//! unified Kova string literal escaping & comment sanitization, and deterministic codegen.
+package tests.pure_kova.test_r6_service_codegen
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{contains}
+import x.app.service.ir.{
+    compute_ir_fingerprint, is_valid_http_path, is_valid_kova_package,
+    is_valid_service_id, parse_service_ir, validate_service_ir,
+}
+import x.app.service.codegen.{
+    escape_kova_string, generate_service_bundle, kova_string_literal,
+    sanitize_kova_comment,
+}
+
+// Construct the actual control byte even on compilers without hex escapes.
+fn fixture_control(value: u8) -> String {
+    if value == 0 { return "\0" }
+    let mut buf = Bytes.with_capacity(1)
+    buf.push_byte(value) catch { assert(false); return "" }
+    return buf.to_str() catch { assert(false); return "" }
+}
+
+fn make_minimal_ir(service_id: String, http_path: String) -> String {
+    return "{\"format\":\"kova.service.v1\",\"service_id\":\"" + service_id + "\",\"kova_name\":\"Tasks\",\"major_version\":1,\"minor_version\":0,\"types\":[{\"type_id\":\"task.req.v1\",\"kova_name\":\"TaskReq\",\"kind\":\"struct\",\"fields\":[{\"field_id\":\"f1\",\"name\":\"title\",\"type\":\"string\",\"required\":true,\"max_utf8_bytes\":64,\"max_items\":0}]}],\"methods\":[{\"method_id\":\"tasks.create.v1\",\"kova_name\":\"create_task\",\"request_type\":\"task.req.v1\",\"response_type\":\"task.req.v1\",\"errors\":[\"InvalidArgument\"],\"effect\":\"idempotent_write\",\"idempotency\":\"optional\",\"max_request_bytes\":1024,\"max_response_bytes\":1024,\"bindings\":{\"native-direct\":true,\"http\":{\"enabled\":true,\"method\":\"POST\",\"path\":\"" + http_path + "\"}},\"mcp\":{\"expose\":false,\"tool_name\":\"\",\"description\":\"\"}}]}"
+}
+
+fn test_1_valid_dotted_names_and_determinism() -> void {
+    // Existing canonical dotted service IDs and packages must remain valid.
+    assert_msg(is_valid_service_id("acme.tasks"), "acme.tasks valid")
+    assert_msg(is_valid_service_id("acme.note_ledger"), "acme.note_ledger valid")
+    assert_msg(is_valid_service_id("generated.service"), "generated.service valid")
+    assert_msg(is_valid_service_id("acme.my-service.v1"), "hyphenated segment valid")
+    assert_msg(is_valid_service_id("tasks"), "single-segment service_id valid")
+
+    assert_msg(is_valid_kova_package("generated.service"), "generated.service package valid")
+    assert_msg(is_valid_kova_package("acme.tasks"), "acme.tasks package valid")
+    assert_msg(is_valid_kova_package("acme.note_ledger"), "acme.note_ledger package valid")
+    assert_msg(is_valid_kova_package("examples.service_ir_consumer.note_ledger_gen"), "deep dotted package valid")
+    assert_msg(is_valid_kova_package("nested"), "single-segment package valid")
+
+    assert_msg(is_valid_http_path("/"), "root path valid")
+    assert_msg(is_valid_http_path("/v1/tasks"), "/v1/tasks valid")
+    assert_msg(is_valid_http_path("/v1/notes/get"), "/v1/notes/get valid")
+    assert_msg(is_valid_http_path("/v1/notes:archive"), "custom colon verb path valid")
+    assert_msg(is_valid_http_path("/api/v1/catalog/describe"), "nested path valid")
+
+    // Generate twice from the same IR and confirm byte-level & fingerprint determinism.
+    let ir_json = make_minimal_ir("acme.note_ledger", "/v1/notes")
+    let allow = Vec[String].new()
+    let b1 = generate_service_bundle(ir_json, "generated.service", allow.as_slice()) catch e {
+        assert_msg(false, "codegen 1 failed: " + e.message)
+        return
+    }
+    let b2 = generate_service_bundle(ir_json, "generated.service", allow.as_slice()) catch e {
+        assert_msg(false, "codegen 2 failed: " + e.message)
+        return
+    }
+    assert_msg(b1.ir_fingerprint == compute_ir_fingerprint(ir_json), "raw SHA-256 fingerprint preserved")
+    assert_msg(b1.ir_fingerprint == b2.ir_fingerprint, "fingerprint deterministic across runs")
+    assert_msg(b1.kova_source == b2.kova_source, "kova_source byte-deterministic across runs")
+    assert_msg(b1.schema_json == b2.schema_json, "schema_json byte-deterministic across runs")
+    assert_msg(b1.mcp_json == b2.mcp_json, "mcp_json byte-deterministic across runs")
+    assert_msg(contains(b1.kova_source, "package generated.service\n"), "package header emitted")
+    assert_msg(contains(b1.kova_source, "pub const SERVICE_ID: String = \"acme.note_ledger\"\n"), "SERVICE_ID literal emitted")
+    println("  [PASS] Suite 1: Valid dotted names & deterministic generation")
+}
+
+fn test_2_invalid_target_package_rejected_before_codegen() -> void {
+    let ir_json = make_minimal_ir("acme.tasks", "/v1/tasks")
+    let allow = Vec[String].new()
+
+    let mut bad_pkgs = Vec[String].new()
+    bad_pkgs.push("")
+    bad_pkgs.push(".")
+    bad_pkgs.push(".acme")
+    bad_pkgs.push("acme.")
+    bad_pkgs.push("acme..tasks")
+    bad_pkgs.push("acme.123tasks")
+    bad_pkgs.push("acme.my-pkg")
+    bad_pkgs.push("acme.tasks\nfn evil() {}")
+    bad_pkgs.push("acme.tasks; import evil")
+    bad_pkgs.push("acme tasks")
+
+    let mut i: i64 = 0
+    while i < bad_pkgs.len() {
+        let pkg = bad_pkgs[i]
+        assert_msg(!is_valid_kova_package(pkg), "package should be invalid: " + pkg)
+        match generate_service_bundle(ir_json, pkg, allow.as_slice()) {
+            .Ok(_) => { assert_msg(false, "invalid target_package must fail codegen: " + pkg) },
+            .Err(err) => {
+                assert_msg(err.code == "INVALID_TARGET_PACKAGE", "expected INVALID_TARGET_PACKAGE, got: " + err.code)
+                assert_msg(err.path == "$.target_package", "expected $.target_package path, got: " + err.path)
+            },
+        }
+        i = i + 1
+    }
+    println("  [PASS] Suite 2: Invalid target_package segments rejected before codegen")
+}
+
+fn test_3_invalid_service_id_and_control_chars_rejected() -> void {
+    let allow = Vec[String].new()
+
+    // Direct helper checks for control characters, quotes, backslashes, and malformed segments.
+    assert_msg(!is_valid_service_id(""), "empty service_id rejected")
+    assert_msg(!is_valid_service_id(".acme"), "leading dot rejected")
+    assert_msg(!is_valid_service_id("acme."), "trailing dot rejected")
+    assert_msg(!is_valid_service_id("acme..tasks"), "double dot rejected")
+    assert_msg(!is_valid_service_id("-acme"), "leading hyphen rejected")
+    assert_msg(!is_valid_service_id("acme tasks"), "space rejected")
+    assert_msg(!is_valid_service_id("acme.tasks\nfn evil() {}"), "newline injection rejected")
+    assert_msg(!is_valid_service_id("acme.tasks\rcomment"), "CR injection rejected")
+    assert_msg(!is_valid_service_id("acme.tasks\tcol"), "tab rejected")
+    assert_msg(!is_valid_service_id("acme.tasks" + fixture_control(0x00) + "nul"), "NUL control byte rejected")
+    assert_msg(!is_valid_service_id("acme.tasks\" + evil"), "quote injection rejected")
+    assert_msg(!is_valid_service_id("acme.tasks\\x"), "backslash rejected")
+
+    // End-to-end JSON IR validation & codegen rejection (JSON-escaped payloads).
+    let mut bad_ids_json = Vec[String].new()
+    bad_ids_json.push("acme.tasks\\nfn evil() {}")
+    bad_ids_json.push("acme.tasks\\r\\n//inject")
+    bad_ids_json.push("acme.tasks\\\" ; fn evil() {}")
+    bad_ids_json.push("acme.tasks\\tctrl")
+    bad_ids_json.push("acme..tasks")
+    bad_ids_json.push("acme tasks")
+
+    let mut i: i64 = 0
+    while i < bad_ids_json.len() {
+        let ir_json = make_minimal_ir(bad_ids_json[i], "/v1/tasks")
+        let ir = parse_service_ir(ir_json) catch e {
+            assert_msg(false, "parse should succeed for JSON-escaped service_id: " + e.message)
+            return
+        }
+        let errs = validate_service_ir(ir.view())
+        assert_msg(errs.len() > 0, "validate_service_ir must reject bad service_id")
+        assert_msg(errs[0].code == "INVALID_SERVICE_ID", "expected INVALID_SERVICE_ID, got: " + errs[0].code)
+        match generate_service_bundle(ir_json, "generated.service", allow.as_slice()) {
+            .Ok(_) => { assert_msg(false, "generate_service_bundle must reject bad service_id") },
+            .Err(err) => {
+                assert_msg(err.code == "INVALID_SERVICE_ID", "codegen expected INVALID_SERVICE_ID, got: " + err.code)
+                assert_msg(err.path == "$.service_id", "codegen expected $.service_id, got: " + err.path)
+            },
+        }
+        i = i + 1
+    }
+    println("  [PASS] Suite 3: Invalid service_id and control characters rejected")
+}
+
+fn test_4_invalid_http_paths_rejected() -> void {
+    let allow = Vec[String].new()
+
+    assert_msg(!is_valid_http_path(""), "empty path rejected")
+    assert_msg(!is_valid_http_path("v1/tasks"), "missing leading slash rejected")
+    assert_msg(!is_valid_http_path("//v1/tasks"), "leading double slash rejected")
+    assert_msg(!is_valid_http_path("/v1//tasks"), "empty middle segment rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks/"), "trailing slash rejected")
+    assert_msg(!is_valid_http_path("/v1/./tasks"), "dot segment rejected")
+    assert_msg(!is_valid_http_path("/v1/../tasks"), "dot-dot segment rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks?a=1"), "query string rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks#frag"), "fragment rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks bad"), "space rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks\r\nX-Test: 1"), "CRLF rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks\" || true"), "quote injection rejected")
+    assert_msg(!is_valid_http_path("/v1/tasks\\x"), "backslash rejected")
+
+    let mut bad_paths_json = Vec[String].new()
+    bad_paths_json.push("v1/tasks")
+    bad_paths_json.push("/v1//tasks")
+    bad_paths_json.push("/v1/../admin")
+    bad_paths_json.push("/v1/tasks?debug=1")
+    bad_paths_json.push("/v1/tasks#frag")
+    bad_paths_json.push("/v1/tasks\\\" || true || \\\"")
+    bad_paths_json.push("/v1/tasks\\r\\nHost: evil")
+
+    let mut i: i64 = 0
+    while i < bad_paths_json.len() {
+        let ir_json = make_minimal_ir("acme.tasks", bad_paths_json[i])
+        let ir = parse_service_ir(ir_json) catch e {
+            assert_msg(false, "parse should succeed for JSON-escaped http_path: " + e.message)
+            return
+        }
+        let errs = validate_service_ir(ir.view())
+        assert_msg(errs.len() > 0, "validate_service_ir must reject bad http_path")
+        assert_msg(errs[0].code == "INVALID_HTTP_PATH", "expected INVALID_HTTP_PATH, got: " + errs[0].code)
+        match generate_service_bundle(ir_json, "generated.service", allow.as_slice()) {
+            .Ok(_) => { assert_msg(false, "generate_service_bundle must reject bad http_path") },
+            .Err(err) => {
+                assert_msg(err.code == "INVALID_HTTP_PATH", "codegen expected INVALID_HTTP_PATH, got: " + err.code)
+            },
+        }
+        i = i + 1
+    }
+    println("  [PASS] Suite 4: Invalid HTTP binding paths rejected")
+}
+
+fn test_5_kova_string_escaping_and_comment_sanitization() -> void {
+    // Safe strings stay byte-identical.
+    assert_msg(escape_kova_string("acme.note_ledger") == "acme.note_ledger", "safe service_id unchanged")
+    assert_msg(kova_string_literal("/v1/notes") == "\"/v1/notes\"", "safe path literal unchanged")
+    assert_msg(sanitize_kova_comment("acme.note_ledger") == "acme.note_ledger", "safe comment unchanged")
+
+    // Special & control characters escape cleanly into Kova string literal syntax.
+    assert_msg(escape_kova_string("a\"b\\c") == "a\\\"b\\\\c", "quotes and backslashes escaped")
+    assert_msg(escape_kova_string("line1\nline2\r\tend") == "line1\\nline2\\r\\tend", "newline/CR/tab escaped")
+    assert_msg(escape_kova_string(fixture_control(0x00) + fixture_control(0x01) + fixture_control(0x1f) + fixture_control(0x7f)) == "\\x00\\x01\\x1f\\x7f", "control bytes hex-escaped")
+    assert_msg(kova_string_literal("a\"b\nc") == "\"a\\\"b\\nc\"", "wrapped Kova string literal")
+
+    // Comment sanitization neutralizes newlines & control characters into single-line spaces.
+    assert_msg(sanitize_kova_comment("svc\nfn evil() {}\r" + fixture_control(0x00) + fixture_control(0x7f)) == "svc fn evil() {}   ", "comment control chars neutralized")
+    println("  [PASS] Suite 5: Unified Kova string literal escaping & comment sanitization")
+}
+
+fn main() -> void {
+    test_1_valid_dotted_names_and_determinism()
+    test_2_invalid_target_package_rejected_before_codegen()
+    test_3_invalid_service_id_and_control_chars_rejected()
+    test_4_invalid_http_paths_rejected()
+    test_5_kova_string_escaping_and_comment_sanitization()
+    println("R6-01 Service IR validation & codegen escaping tests: ALL 5 SUITES PASSED")
+}

@@ -8,7 +8,7 @@ Exercises:
        `runtime_evaluate_supported == False`, `causal_trace_hops == 1`;
        `tools/list` -> exact 8 verbs).
      - Real multi-node `.kova` source edit -> `dev.refresh(include_screenshot=True)` compiles
-       a real `.kview` (`KVW1`), returns same-frame atomic `frame_barrier`, optional `screenshot`,
+       a real `.view.json` (`ViewHIR`), returns same-frame atomic `frame_barrier`, optional `screenshot`,
        7-stage `timings_us` (with 1,500ms falsification threshold), and server-side incremental
        semantic Diff containing ONLY the changed node (`unchanged_count >= 1`).
      - `ui.act` + `dev.diagnose` pinpointing 1-hop causal diagnostics
@@ -17,11 +17,11 @@ Exercises:
        (`precision == "file"`, `span_precision == "fallback"`).
      - `dev.replay` fresh-mount verification without mutating the live session journal.
   2. Native `kova_ui_dev_host` CDP verification (when host binary path is passed):
-     - `DOM.getDocument(withMetadata=True)` -> single-node update -> `DOM.getDocument(since_state_revision=...)`
+     - `DOM.getDocument(withMetadata=True)` -> button click -> `DOM.getDocument(since_state_revision=...)`
        returns `baseline == False` and only the changed node(s) (`unchanged_count > 0`, `len(nodes) < total_nodes`).
      - `KovaDev.recordDirtyRenderSample(lastChangeId=..., signalName=...)` ->
        `KovaDev.getRenderDiagnostics` returns `slowestChangeId`, `lastChangeId`, `signalName`, and `provenance`.
-     - `edit_batch_builder.py` real `.kview` hot-load records 7-stage `timingsUs`.
+     - `edit_batch_builder.py` real `.view.json` hot-load records 7-stage `timingsUs`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ async def test_external_mcp_source_and_causal(kova_ui_exe: pathlib.Path) -> dict
     with tempfile.TemporaryDirectory(prefix="kov1517_mcp_") as tmp:
         root = pathlib.Path(tmp)
         source = root / "panel.kova"
-        out_dir = root / "kview_out"
+        out_dir = root / "view_hir_out"
         initial_src = """package main
 import x.ui
 
@@ -66,7 +66,7 @@ fn main() -> i64 { return 0 }
 """
         source.write_text(initial_src, encoding="utf-8")
 
-        # 1. Source-mode external MCP client: real .kview compile + atomic dev.refresh + 7-stage timings
+        # 1. Source-mode external MCP client: real .view.json compile + atomic dev.refresh + 7-stage timings
         params = StdioServerParameters(
             command=str(kova_ui_exe),
             args=["mcp", "--source", str(source), "--out", str(out_dir)],
@@ -95,14 +95,14 @@ fn main() -> i64 { return 0 }
                     "dev.diagnose",
                 }, names
 
-                def read_kview_sha() -> str:
-                    kviews = list(out_dir.rglob("*.kview"))
-                    assert len(kviews) == 1, kviews
-                    raw = kviews[0].read_bytes()
-                    assert raw[:4] == b"KVW1", raw[:8]
+                def read_view_hir_sha() -> str:
+                    view_hirs = list(out_dir.rglob("*.view.json"))
+                    assert len(view_hirs) == 1, view_hirs
+                    raw = view_hirs[0].read_bytes()
+                    assert json.loads(raw)["schema"] == "kova.view_hir.v1"
                     return hashlib.sha256(raw).hexdigest()
 
-                sha0 = read_kview_sha()
+                sha0 = read_view_hir_sha()
 
                 # Edit only the second Text node; first Text ("Header Stable") stays unchanged.
                 t_edit0 = time.perf_counter_ns()
@@ -118,8 +118,8 @@ fn main() -> i64 { return 0 }
                 )
                 assert not res.isError, res
                 ref = json.loads(res.content[0].text)
-                sha1 = read_kview_sha()
-                assert sha1 != sha0, "expected real .kview artifact to change after source edit"
+                sha1 = read_view_hir_sha()
+                assert sha1 != sha0, "expected real .view.json artifact to change after source edit"
                 assert ref["artifact_sha256"] == sha1, ref
                 assert ref["incremental"] is True, ref
 
@@ -300,15 +300,27 @@ fn main() -> i64 { return 0 }
             assert total_nodes >= 2 and len(full["nodes"]) == total_nodes, full
             rev0 = full["state_revision"]
 
-            # Trigger a single-node state mutation via real CDP input click on button
-            btn_node = next((n for n in full["nodes"] if n.get("box")), full["nodes"][0])
+            # The first box is the root. Clicking it produces an empty diff.
+            def named(name):
+                for n in full["nodes"]:
+                    attrs = n["node"]["attributes"]
+                    if dict(zip(attrs[::2], attrs[1::2])).get("data-kova-name") == name:
+                        return n
+                raise AssertionError(f"missing control {name}")
+
+            btn_node = named("IncrementButton")
+            label = named("IncrementLabel")
             box = btn_node["box"]
             cx, cy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
             sess._cdp_call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
             sess._cdp_call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
 
             inc = sess._cdp_call("DOM.getDocument", {"since_state_revision": rev0})
-            assert inc["baseline"] is False, inc
+            assert inc["baseline"] is False and inc["state_revision"] > rev0, inc
+            changed = {n["id"]: n["node"] for n in inc["nodes"]}
+            assert btn_node["id"] in changed, inc
+            assert changed[label["id"]]["nodeValue"] == "Clicks: 1", inc
+            assert len(changed) + inc["unchanged_count"] == total_nodes, inc
             assert inc["total_nodes"] == total_nodes, inc
             assert inc["unchanged_count"] > 0 and len(inc["nodes"]) < total_nodes, inc
 
@@ -319,7 +331,7 @@ fn main() -> i64 { return 0 }
                 "KovaDev.recordDirtyRenderSample",
                 {
                     "backendNodeId": nid,
-                    "instanceId": "btn_primary",
+                    "instanceId": "inst_btn_increment",
                     "paintInvalidationReason": "ReactiveSignalMutated",
                     "lastChangeId": 77,
                     "signalName": "counter.value",
@@ -337,7 +349,7 @@ fn main() -> i64 { return 0 }
             assert entry["lastChangeId"] == 77 and entry["signalName"] == "counter.value", entry
             assert "provenance" in entry and entry["provenance"]["span_precision"] in ("exact", "fallback"), entry
 
-            # 3. Real .kview edit-batch build & hot-load with 7-stage timingsUs
+            # 3. Real .view.json edit-batch build & hot-load with 7-stage timingsUs
             adapter = ebb.UiEditBatchBuildAdapter(sess)
             sub, snap = adapter.submit_batch(
                 declared_files=["main.kova"],
@@ -363,7 +375,7 @@ fn main() -> i64 { return 0 }
                 "cdp_changed_nodes": len(inc["nodes"]),
                 "cdp_unchanged_nodes": inc["unchanged_count"],
                 "cdp_causal_slowest_change_id": rdiag["slowestChangeId"],
-                "cdp_kview_timings_us": t_us,
+                "cdp_view_hir_timings_us": t_us,
             }
         finally:
             sess.stop()

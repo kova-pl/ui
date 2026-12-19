@@ -1,12 +1,13 @@
 #include "kova/ui_host/android_host.hpp"
 #include "kova/ui_host/apple_common.hpp"
-#include "kova/ui_host/gpui_embed.hpp"
 #include "kova/ui_host/gtk4_host.hpp"
 #include "kova/ui_host/ios_host.hpp"
 #include "kova/ui_host/macos_host.hpp"
 #include "kova/ui_host/win32_host.hpp"
 
+#include <atomic>
 #include <cassert>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,7 +37,7 @@ MountBatch build_sample_batch(FrameArena& arena) {
                              0, 0, arena.copy_string(name), {}};
         arena.push(op);
     };
-    auto push_bounds = [&](NodeId id, Rect r, float bw = 0, uint32_t order = 0) {
+    auto push_bounds = [&](NodeId id, kova::ui::Rect r, float bw = 0, uint32_t order = 0) {
         KovaMountOp op{};
         op.opcode = KOVA_MOUNT_SET_BOUNDS;
         op.node_id = id;
@@ -71,6 +72,89 @@ MountBatch build_sample_batch(FrameArena& arena) {
     push_create(4, 1, PrimitiveKind::Overlay, Role::Dialog, "Modal");
     push_bounds(4, {220, 15, 60, 45});
     return arena.seal();
+}
+
+void test_gtk4_desktop_lifecycle() {
+    Gtk4NativeHost host({320, 200});
+    assert(host.pump_desktop_loop(4) == Gtk4HostError::Inactive);
+    assert(host.close_desktop_window() == Gtk4HostError::Inactive);
+    assert(!host.wake_desktop_loop(0));
+
+    auto verify_cycle = [&](bool native_req) {
+        std::string reason;
+        const auto rc = host.open_desktop_window(native_req, &reason);
+        if (native_req && rc != Gtk4HostError::None) return false;
+        assert(rc == Gtk4HostError::None);
+        const uint64_t gen1 = host.desktop_snapshot().generation;
+        assert(gen1 > 0);
+        assert(host.pump_desktop_loop(4) == Gtk4HostError::None);
+
+        // Background thread must not pump, can wake current gen, and cannot wake bogus gen.
+        Gtk4HostError bg_pump = Gtk4HostError::None;
+        bool bg_wake_ok = false, bg_wake_bad = true;
+        const uint64_t w0 = host.desktop_snapshot().wake_count;
+        std::thread([&] {
+            bg_pump = host.pump_desktop_loop(2);
+            bg_wake_bad = host.wake_desktop_loop(gen1 + 99);
+            bg_wake_ok = host.wake_desktop_loop(gen1);
+        }).join();
+        assert(bg_pump == Gtk4HostError::WrongThread && !bg_wake_bad && bg_wake_ok);
+        assert(host.desktop_snapshot().wake_count == w0 + 1);
+        assert(host.pump_desktop_loop(4) == Gtk4HostError::None);
+
+        // Repeated open while open advances generation; stale generation must not wake new window.
+        assert(host.open_desktop_window(native_req, &reason) == Gtk4HostError::None);
+        const uint64_t gen2 = host.desktop_snapshot().generation;
+        assert(gen2 > gen1);
+        const uint64_t w1 = host.desktop_snapshot().wake_count;
+        bool stale_woke = true, cur_woke = false;
+        std::thread([&] {
+            stale_woke = host.wake_desktop_loop(gen1);
+            cur_woke = host.wake_desktop_loop(gen2);
+        }).join();
+        assert(!stale_woke && cur_woke && host.desktop_snapshot().wake_count == w1 + 1);
+
+        // Concurrent background wakes racing against reopen & close cycles (stale gen must never wake).
+        std::atomic<bool> stop{false}, stale_hit{false};
+        std::thread waker([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (host.wake_desktop_loop(gen1)) stale_hit.store(true, std::memory_order_relaxed);
+                (void)host.wake_desktop_loop(0);
+            }
+        });
+        for (int i = 0; i < 6; ++i) {
+            assert(host.pump_desktop_loop(4) == Gtk4HostError::None);
+            assert(host.open_desktop_window(native_req, &reason) == Gtk4HostError::None);
+        }
+        assert(host.close_desktop_window() == Gtk4HostError::None);
+        stop.store(true, std::memory_order_relaxed);
+        waker.join();
+        assert(!stale_hit.load(std::memory_order_relaxed));
+
+        const uint64_t closed_gen = host.desktop_snapshot().generation;
+        assert(closed_gen > gen2);
+        assert(!host.wake_desktop_loop(0) && !host.wake_desktop_loop(gen2) && !host.wake_desktop_loop(closed_gen));
+        assert(host.pump_desktop_loop(2) == Gtk4HostError::Inactive);
+        assert(host.close_desktop_window() == Gtk4HostError::Inactive);
+
+        // Reopen after close: previous generations remain rejected.
+        assert(host.open_desktop_window(native_req, &reason) == Gtk4HostError::None);
+        const uint64_t gen3 = host.desktop_snapshot().generation;
+        assert(gen3 > closed_gen);
+        assert(!host.wake_desktop_loop(gen1) && !host.wake_desktop_loop(gen2) && !host.wake_desktop_loop(closed_gen));
+        assert(host.wake_desktop_loop(gen3));
+        assert(host.close_desktop_window() == Gtk4HostError::None);
+        return true;
+    };
+
+    assert(verify_cycle(false));
+#if defined(KOVA_HAVE_GTK4)
+    const char* d_env = std::getenv("DISPLAY");
+    const char* w_env = std::getenv("WAYLAND_DISPLAY");
+    if ((d_env && *d_env) || (w_env && *w_env)) {
+        assert(verify_cycle(true));
+    }
+#endif
 }
 
 void test_gtk4_host() {
@@ -119,6 +203,7 @@ void test_gtk4_host() {
     assert(host.agent_query(R"({"text":"Search"})").find("agent updated") != std::string::npos);
     assert(host.agent_act(R"({"ref":"n2","action":"set_value","args":"kova pure"})").find("\"ok\":true") != std::string::npos);
     assert(host.node(2).text == "kova pure");
+    test_gtk4_desktop_lifecycle();
 }
 
 void test_win32_host() {
@@ -213,40 +298,12 @@ void test_android_host() {
     assert(vkids.size() == 2 && vkids[0].descriptor.metadata.heading_level == uint8_t(2) && vkids[1].bounds.x == 250.0f);
     assert(host.accessibility_tree_json().find("Copy Line") != std::string::npos && host.agent_query(R"({"text":"Submit"})").find("Run") != std::string::npos);
 }
-
-void test_gpui_host() {
-    FrameArena arena;
-    KovaGpuiView* view = kova_gpui_view_create(KOVA_GPUI_ABI_VERSION);
-    assert(view != nullptr);
-    assert(kova_gpui_view_set_bounds(view, {10, 20, 640, 480}) == KOVA_GPUI_OK);
-    auto batch = build_sample_batch(arena);
-    assert(kova_gpui_view_apply(view, batch.bytes().data(), batch.bytes().size()) == KOVA_GPUI_OK);
-
-    auto& surf = gpui_embed_surface(*view);
-    assert(surf.hit_test(260, 45) == 4);
-    assert(surf.focus(2) && surf.focused_node() == 2);
-
-    size_t boxes = 0, texts = 0;
-    struct PaintCount { size_t* b; size_t* t; } pc{&boxes, &texts};
-    KovaGpuiPainter painter{};
-    painter.context = &pc;
-    painter.box = [](void* c, const KovaGpuiPaintContext*, const KovaMountPaint*, float) { ++(*static_cast<PaintCount*>(c)->b); };
-    painter.text = [](void* c, const KovaGpuiPaintContext*, const KovaGpuiText* t) {
-        ++(*static_cast<PaintCount*>(c)->t);
-        if (t->span_count > 0) { assert(t->spans[0].color == 0x2563ebff); }
-    };
-    assert(kova_gpui_view_paint(view, &painter) == KOVA_GPUI_OK);
-    assert(boxes == 1 && texts == 2);
-    assert(surf.agent_snapshot().find("Modal") != std::string::npos);
-    kova_gpui_view_destroy(view);
-}
 } // namespace
 
 int main() {
     test_gtk4_host();
     test_win32_host();
     test_android_host();
-    test_gpui_host();
-    std::printf("PASS smoke_hosts (gtk4, win32, android, gpui over Pure-Kova scene_core.o + host_abi_exports.o)\n");
+    std::printf("PASS smoke_hosts (gtk4, win32, android over Pure-Kova scene_core.o + host_abi_exports.o)\n");
     return 0;
 }

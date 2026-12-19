@@ -1,11 +1,13 @@
 //! Unified Pure-Kova Paragraph Layout, Retained(2048) + Transient(4-slot) Cache,
 //! StrutMetrics, Zero-Width UTF-16 `original_offsets` InlineBox & Box-Aware IME (KOV-1504).
-//! Zero Arena leak across infinite streaming frames: ParagraphRecord uses owned C11 PAL slabs.
+//! ParagraphStorage owns pinned deterministic buffers or the native PAL result.
 
 package x.ui.text_layout
 
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
+import x.infra.text.unicode_bidi.{kova_uax_segment_u16, kova_uax_reorder_line_visual}
+import x.infra.text.unicode_grapheme.{decode_utf8_at_str, is_east_asian_wide}
 import x.infra.text.text_pal.{
     PalLineMetricsC,
     PalShapedParagraphC,
@@ -17,9 +19,11 @@ import x.infra.text.web_text_pal.{
     FontLoadState,
     WebFontLoadNotification,
 }
-import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_free, ptr_to_string_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, ptr_to_string_len}
 import x.ui.effects.{io}
 import x.ui.surfaces.types.{SurfaceRect}
+import std.mem.{BitwiseCopy}
+import std.mem.pinned_buffer.{PinnedBuffer}
 
 pub const RETAINED_PARAGRAPH_CACHE_CAP: i64 = 2048
 pub const TRANSIENT_PARAGRAPH_RING_CAP: i64 = 4
@@ -71,27 +75,32 @@ pub struct CaretMetrics {
 }
 
 @repr(c)
+@derive(BitwiseCopy)
 pub struct LineMetrics {
-    pub utf16_start: u32,
-    pub utf16_end: u32,
-    pub baseline: f32,
-    pub ascent: f32,
-    pub descent: f32,
-    pub width: f32,
+    pub utf16_start: u32 = 0,
+    pub utf16_end: u32 = 0,
+    pub baseline: f32 = 0.0,
+    pub ascent: f32 = 0.0,
+    pub descent: f32 = 0.0,
+    pub width: f32 = 0.0,
 }
 
 @repr(c)
+@derive(BitwiseCopy)
 struct ClusterCell {
-    utf16_start: u32,
-    utf16_end: u32,
-    line_index: u32,
-    leading_x: f32,
-    trailing_x: f32,
-    ascent: f32,
-    descent: f32,
+    utf16_start: u32 = 0,
+    utf16_end: u32 = 0,
+    line_index: u32 = 0,
+    leading_x: f32 = 0.0,
+    trailing_x: f32 = 0.0,
+    ascent: f32 = 0.0,
+    descent: f32 = 0.0,
 }
 
 pub enum ParagraphError { InvalidInput, OutOfMemory }
+/// Native delegates shaping and outlines to the host. Deterministic uses fixed
+/// advances, Unicode segmentation and positioned text. Only geometry is
+/// deterministic. Font coverage and raster pixels still depend on the host.
 pub enum TextBackend { Native, Deterministic }
 
 pub enum ParagraphCacheTier {
@@ -109,7 +118,6 @@ pub struct BoxAwareImeGeometry {
 
 @repr(c)
 struct ParagraphRecord {
-    alive: bool,
     pinned_in_cache: bool,
     span_count: u32,
     utf16_len: u32,
@@ -123,6 +131,8 @@ struct ParagraphRecord {
     cells_ptr: usize,
     boxes_ptr: usize,
     outline_bytes_ptr: usize,
+    glyphs: usize = 0,
+    text: usize = 0,
 }
 
 fn tl_abs_f32(v: f32) -> f32 {
@@ -232,30 +242,46 @@ fn tl_rec_box_at(rec: ParagraphRecord, idx: i64) -> Rect {
     return unsafe { ptr_load[Rect](builtin.lossy_to[i64](rec.boxes_ptr.wrapping_add(off)), 0) }
 }
 
+struct ParagraphStorage {
+    record: ParagraphRecord,
+    lines: PinnedBuffer[LineMetrics],
+    cells: PinnedBuffer[ClusterCell],
+    boxes: PinnedBuffer[u8],
+    glyphs: PinnedBuffer[PositionedText],
+    text: PinnedBuffer[u8],
+    native: PinnedBuffer[u8],
+}
+
 @io
-fn tl_alloc_paragraph_record(rec: ParagraphRecord) -> usize {
-    let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[ParagraphRecord]())) }
-    if ptr == 0 { return 0 }
-    unsafe { ptr_store[ParagraphRecord](builtin.lossy_to[i64](ptr), 0, rec) }
-    return ptr
+fn tl_alloc_paragraph_record(move storage: ParagraphStorage) -> usize {
+    let addr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[ParagraphStorage]())) }
+    if addr == 0 {
+        if storage.native.len() > 0 { pal_shaped_paragraph_free(storage.native.ptr_addr()) }
+        return 0
+    }
+    unsafe {
+        let p = ptr.from_addr[*mut ParagraphStorage](addr)
+        *p = move storage
+    }
+    return addr
 }
 
 fn tl_load_paragraph_record(handle: usize) -> ParagraphRecord {
     assert_msg(handle != 0, "null paragraph handle")
-    return unsafe { ptr_load[ParagraphRecord](builtin.lossy_to[i64](handle), 0) }
+    return unsafe { (*ptr.from_addr[*mut ParagraphStorage](handle)).record }
 }
 
 @io
 fn tl_free_paragraph_handle(handle: usize, force_unpin: bool) -> void {
     if handle == 0 { return }
-    let rec = unsafe { ptr_load[ParagraphRecord](builtin.lossy_to[i64](handle), 0) }
-    if !rec.alive { return }
+    let rec = tl_load_paragraph_record(handle)
     if rec.pinned_in_cache && !force_unpin { return }
-    if rec.lines_ptr != 0 { unsafe { kova_pal_free(rec.lines_ptr) } }
-    if rec.cells_ptr != 0 { unsafe { kova_pal_free(rec.cells_ptr) } }
-    if rec.boxes_ptr != 0 { unsafe { kova_pal_free(rec.boxes_ptr) } }
-    if rec.outline_bytes_ptr != 0 { unsafe { kova_pal_free(rec.outline_bytes_ptr) } }
-    unsafe { kova_pal_free(handle) }
+    unsafe {
+        let p = ptr.from_addr[*mut ParagraphStorage](handle)
+        if (*p).native.len() > 0 { pal_shaped_paragraph_free((*p).native.ptr_addr()) }
+        builtin.drop_in_place[ParagraphStorage](*p)
+        kova_pal_free(handle)
+    }
 }
 
 fn tl_make_caret(line: LineMetrics, x: f32) -> CaretMetrics {
@@ -365,6 +391,226 @@ fn tl_flush_sorted_line_rects(line_rects: []mut Rect, move mut result: Vec[Rect]
     return move result
 }
 
+// Use the same exported Kova Unicode routines as the PAL. The projected stream
+// includes one object replacement character per box. Offsets returned to the
+// caller exclude these characters, including when a box wraps onto a new line.
+struct LayoutCluster {
+    projected: u32,
+    start: u32,
+    end: u32,
+    offset: i64,
+    length: i64,
+    span: i64,
+    box: i64,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    newline: bool,
+    soft_break: bool,
+}
+
+@repr(c)
+@derive(BitwiseCopy)
+struct PositionedText {
+    offset: i64 = 0,
+    length: i64 = 0,
+    span: i64 = 0,
+    size: f32 = 0.0,
+    tabular: bool = false,
+    mono: bool = false,
+}
+
+pub struct ParagraphGlyph {
+    pub text: String,
+    pub span: i64,
+    pub size: f32,
+    pub tabular: bool,
+    pub mono: bool,
+    pub x: f32,
+    pub baseline: f32,
+}
+
+@io
+fn tl_shape_deterministic(text: String, spans: []TextSpan, boxes: []InlineBoxSpec, max_width: f32,
+    strut: StrutMetrics, utf16_len: u32) -> Result[ShapedParagraph, ParagraphError] {
+    let n = builtin.to[i64](utf16_len) + boxes.len()
+    if n >= 0xffffffff { return Err(ParagraphError.InvalidInput) }
+    let mut starts = PinnedBuffer[u32].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let order = PinnedBuffer[i32].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let mut words = PinnedBuffer[u16].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let grapheme = PinnedBuffer[u8].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let breaks = PinnedBuffer[u8].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let levels = PinnedBuffer[u8].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let bidi = PinnedBuffer[u8].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let resolved = PinnedBuffer[u8].try_zeroed(n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+
+    let mut i: i64 = 0
+    let mut bi: i64 = 0
+    let mut pos: i64 = 0
+    let mut si: i64 = 0
+    let mut units = Vec[LayoutCluster].with_capacity(n)
+    while pos < n {
+        let offset = builtin.lossy_to[u32](i)
+        let orig = builtin.lossy_to[u32](pos - bi)
+        let projected = builtin.lossy_to[u32](pos)
+        if bi < boxes.len() && boxes[bi].byte_offset == offset {
+            let b = boxes[bi]
+            words.set(pos, 0xfffc) catch { return Err(ParagraphError.InvalidInput) }
+            units.push(LayoutCluster {
+                projected: projected, start: orig, end: orig, offset: i, length: 0, span: -1,
+                box: bi, width: b.width, ascent: b.ascent, descent: b.descent,
+                newline: false, soft_break: false,
+            })
+            pos += 1
+            bi += 1
+            continue
+        }
+        let (cp, width) = decode_utf8_at_str(text, i)
+        if width <= 0 { return Err(ParagraphError.InvalidInput) }
+        if cp > 0xffff {
+            let pair = cp - 0x10000
+            words.set(pos, builtin.lossy_to[u16](0xd800 + (pair >> 10))) catch { return Err(ParagraphError.InvalidInput) }
+            pos += 1
+            words.set(pos, builtin.lossy_to[u16](0xdc00 + (pair & 1023))) catch { return Err(ParagraphError.InvalidInput) }
+        } else {
+            words.set(pos, builtin.lossy_to[u16](cp)) catch { return Err(ParagraphError.InvalidInput) }
+        }
+        pos += 1
+        while si < spans.len() && spans[si].byte_range.end <= offset { si += 1 }
+        let styled = si < spans.len() && spans[si].byte_range.start <= offset
+        let em: f32 = if styled { spans[si].font_size } else { 14.0 }
+        let advance = if is_east_asian_wide(cp) { em } else if styled && spans[si].font_token == 4 { em * 0.6 } else { em * 0.5 }
+        units.push(LayoutCluster {
+            projected: projected, start: orig, end: builtin.lossy_to[u32](pos - bi),
+            offset: i, length: width, span: if styled { si } else { -1 }, box: -1,
+            width: advance, ascent: em * 0.9, descent: em * 0.3,
+            newline: cp == 10 || cp == 13 || cp == 0x2028 || cp == 0x2029, soft_break: false,
+        })
+        i += width
+    }
+    let base = kova_uax_segment_u16(words.ptr_addr(), builtin.lossy_to[u32](n), grapheme.ptr_addr(), breaks.ptr_addr(), levels.ptr_addr(), bidi.ptr_addr())
+    let mut clusters = Vec[LayoutCluster].with_capacity(units.len())
+    for idx in 0..units.len() {
+        let mut item = units.index_get(idx)
+        let off = builtin.to[i64](item.projected)
+        let boundary = (grapheme.get(off) ?? 0) != 0
+        if item.box < 0 && !boundary && clusters.len() > 0 && clusters.index_get(clusters.len() - 1).box < 0 {
+            let mut prev = clusters.pop() ?? item
+            prev.end = item.end
+            prev.length += item.length
+            prev.ascent = tl_max_f32(prev.ascent, item.ascent)
+            prev.descent = tl_max_f32(prev.descent, item.descent)
+            clusters.push(prev)
+        } else {
+            item.soft_break = (breaks.get(off) ?? 0) != 0
+            clusters.push(item)
+        }
+    }
+
+    let mut owned_lines = PinnedBuffer[LineMetrics].new()
+    owned_lines.resize(n + 1, LineMetrics {}) catch { return Err(ParagraphError.OutOfMemory) }
+    let mut owned_cells = PinnedBuffer[ClusterCell].new()
+    owned_cells.resize(n + 1, ClusterCell {}) catch { return Err(ParagraphError.OutOfMemory) }
+    let owned_boxes = PinnedBuffer[u8].try_zeroed((boxes.len() + 1) * sizeof[Rect](), 0) catch { return Err(ParagraphError.OutOfMemory) }
+    let mut owned_glyphs = PinnedBuffer[PositionedText].new()
+    owned_glyphs.resize(n + 1, PositionedText {}) catch { return Err(ParagraphError.OutOfMemory) }
+    let mut owned_text = PinnedBuffer[u8].try_zeroed(byte_len(text) + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+    for idx in 0..byte_len(text) {
+        owned_text.set(idx, builtin.truncate[u8](byte_at(text, idx))) catch { return Err(ParagraphError.InvalidInput) }
+    }
+    let mut rec = ParagraphRecord {
+        pinned_in_cache: false, span_count: builtin.lossy_to[u32](spans.len()), utf16_len: utf16_len,
+        bounds_w: 0.0, bounds_h: 0.0, line_count: 0, cell_count: 0,
+        box_count: builtin.lossy_to[u32](boxes.len()), outline_byte_len: 0, outline_bytes_ptr: 0,
+        lines_ptr: owned_lines.ptr_addr(), cells_ptr: owned_cells.ptr_addr(),
+        boxes_ptr: owned_boxes.ptr_addr(), glyphs: owned_glyphs.ptr_addr(), text: owned_text.ptr_addr(),
+    }
+    let mut first: i64 = 0
+    while true {
+        let mut end = first
+        let mut soft = first
+        let mut width: f32 = 0.0
+        while end < clusters.len() {
+            let cl = clusters.index_get(end)
+            if cl.newline { break }
+            if cl.soft_break { soft = end }
+            if end > first && width + cl.width > max_width {
+                if soft > first { end = soft }
+                break
+            }
+            width += cl.width
+            end += 1
+        }
+        let mut asc: f32 = if strut.enabled { strut.min_ascent } else { 0.0 }
+        let mut desc: f32 = if strut.enabled { strut.min_descent } else { 0.0 }
+        if end == first {
+            asc = tl_max_f32(asc, 12.6)
+            desc = tl_max_f32(desc, 4.2)
+        }
+        for index in first..end {
+            let cl = clusters.index_get(index)
+            asc = tl_max_f32(asc, cl.ascent)
+            desc = tl_max_f32(desc, cl.descent)
+            starts.set(index - first, cl.projected) catch { return Err(ParagraphError.InvalidInput) }
+        }
+        let baseline = rec.bounds_h + asc
+        let count = builtin.lossy_to[u32](end - first)
+        let stop = if end == clusters.len() { utf16_len } else { clusters.index_get(end).start }
+        if end > first {
+            let limit = if end == clusters.len() { builtin.lossy_to[u32](n) } else { clusters.index_get(end).projected }
+            kova_uax_reorder_line_visual(levels.ptr_addr(), bidi.ptr_addr(), base, clusters.index_get(first).projected, limit,
+                starts.ptr_addr(), count, resolved.ptr_addr(), order.ptr_addr())
+        }
+        let mut x: f32 = 0.0
+        for j in 0..(end - first) {
+            let local = builtin.to[i64]((order.get(j) ?? 0))
+            let cl = clusters.index_get(first + local)
+            let rtl = ((resolved.get(local) ?? 0) & 1) != 0
+            let idx = builtin.to[i64](rec.cell_count) + local
+            let cell = ClusterCell {
+                utf16_start: cl.start, utf16_end: cl.end, line_index: rec.line_count,
+                leading_x: if rtl { x + cl.width } else { x }, trailing_x: if rtl { x } else { x + cl.width },
+                ascent: cl.ascent, descent: cl.descent,
+            }
+            owned_cells.set(idx, cell) catch { return Err(ParagraphError.InvalidInput) }
+            if cl.box >= 0 {
+                let rect = Rect { x: x, y: baseline - cl.ascent, w: cl.width, h: cl.ascent + cl.descent }
+                unsafe { ptr_store[Rect](builtin.lossy_to[i64](owned_boxes.ptr_addr()), cl.box, rect) }
+            } else if cl.span >= 0 {
+                let style = spans[cl.span]
+                let glyph = PositionedText {
+                    offset: cl.offset, length: cl.length, span: cl.span, size: style.font_size,
+                    mono: style.font_token == 4, tabular: style.tabular_nums,
+                }
+                owned_glyphs.set(idx, glyph) catch { return Err(ParagraphError.InvalidInput) }
+            }
+            x += cl.width
+        }
+        let line = LineMetrics {
+            utf16_start: if first == clusters.len() { utf16_len } else { clusters.index_get(first).start },
+            utf16_end: stop, baseline: baseline, ascent: asc, descent: desc, width: x,
+        }
+        owned_lines.set(builtin.to[i64](rec.line_count), line) catch { return Err(ParagraphError.InvalidInput) }
+        rec.line_count += 1
+        rec.cell_count += count
+        rec.bounds_w = tl_max_f32(rec.bounds_w, x)
+        rec.bounds_h += asc + desc
+        if end == clusters.len() { break }
+        first = if clusters.index_get(end).newline { end + 1 } else { end }
+    }
+    let handle = tl_alloc_paragraph_record(ParagraphStorage {
+        record: rec,
+        lines: move owned_lines,
+        cells: move owned_cells,
+        boxes: move owned_boxes,
+        glyphs: move owned_glyphs,
+        text: move owned_text,
+        native: PinnedBuffer[u8].new(),
+    })
+    if handle == 0 { return Err(ParagraphError.OutOfMemory) }
+    return Ok(ShapedParagraph { handle: handle })
+}
+
 pub struct ShapedParagraph {
     handle: usize,
 }
@@ -423,20 +669,17 @@ impl ShapedParagraph {
             bi = bi + 1
         }
 
-        // Direct C11 PAL heap buffers: zero task MemManager arena pressure across 100,000+ streaming frames!
+        if backend == TextBackend.Deterministic {
+            return tl_shape_deterministic(text, spans, boxes, max_width, strut, u16_len)
+        }
+
         let utf8_n = byte_len(text)
-        let utf8_ptr = alloc_cstr(text)
-        if utf8_ptr == 0 { return Err(ParagraphError.OutOfMemory) }
-        defer unsafe { kova_pal_free(utf8_ptr) }
-
-        let span_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](spans.len() + 1), 24) }
-        if span_ptr == 0 { return Err(ParagraphError.OutOfMemory) }
-        defer unsafe { kova_pal_free(span_ptr) }
-
-        let box_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](boxes.len() + 1), 16) }
-        if box_ptr == 0 { return Err(ParagraphError.OutOfMemory) }
-        defer unsafe { kova_pal_free(box_ptr) }
-
+        let mut utf8 = PinnedBuffer[u8].try_zeroed(utf8_n + 1, 0) catch { return Err(ParagraphError.OutOfMemory) }
+        for idx in 0..utf8_n {
+            utf8.set(idx, builtin.truncate[u8](byte_at(text, idx))) catch { return Err(ParagraphError.InvalidInput) }
+        }
+        let mut span_words = PinnedBuffer[u32].try_zeroed((spans.len() + 1) * 6, 0) catch { return Err(ParagraphError.OutOfMemory) }
+        let mut box_words = PinnedBuffer[u32].try_zeroed((boxes.len() + 1) * 4, 0) catch { return Err(ParagraphError.OutOfMemory) }
         let zero_u32: u32 = 0
         let one_u32: u32 = 1
         let two_u32: u32 = 2
@@ -447,42 +690,34 @@ impl ShapedParagraph {
             let fl: u32 = (if s.italic { one_u32 } else { zero_u32 }) |
                           (if s.strikethrough { two_u32 } else { zero_u32 }) |
                           (if s.tabular_nums { four_u32 } else { zero_u32 })
-            let base = builtin.lossy_to[i64](span_ptr.wrapping_add(builtin.lossy_to[usize](si * 24)))
-            unsafe {
-                ptr_store[u32](base, 0, s.byte_range.start)
-                ptr_store[u32](base + 4, 0, s.byte_range.end)
-                ptr_store[u32](base + 8, 0, s.font_token)
-                ptr_store[u32](base + 12, 0, builtin.bitcast[u32](s.font_size))
-                ptr_store[u32](base + 16, 0, s.weight)
-                ptr_store[u32](base + 20, 0, fl)
-            }
+            span_words.set(si * 6 + 0, s.byte_range.start) catch { return Err(ParagraphError.InvalidInput) }
+            span_words.set(si * 6 + 1, s.byte_range.end) catch { return Err(ParagraphError.InvalidInput) }
+            span_words.set(si * 6 + 2, s.font_token) catch { return Err(ParagraphError.InvalidInput) }
+            span_words.set(si * 6 + 3, builtin.bitcast[u32](s.font_size)) catch { return Err(ParagraphError.InvalidInput) }
+            span_words.set(si * 6 + 4, s.weight) catch { return Err(ParagraphError.InvalidInput) }
+            span_words.set(si * 6 + 5, fl) catch { return Err(ParagraphError.InvalidInput) }
             si = si + 1
         }
 
         bi = 0
         while bi < boxes.len() {
             let b = boxes[bi]
-            let base = builtin.lossy_to[i64](box_ptr.wrapping_add(builtin.lossy_to[usize](bi * 16)))
-            unsafe {
-                ptr_store[u32](base, 0, b.byte_offset)
-                ptr_store[u32](base + 4, 0, builtin.bitcast[u32](b.width))
-                ptr_store[u32](base + 8, 0, builtin.bitcast[u32](b.ascent))
-                ptr_store[u32](base + 12, 0, builtin.bitcast[u32](b.descent))
-            }
+            box_words.set(bi * 4 + 0, b.byte_offset) catch { return Err(ParagraphError.InvalidInput) }
+            box_words.set(bi * 4 + 1, builtin.bitcast[u32](b.width)) catch { return Err(ParagraphError.InvalidInput) }
+            box_words.set(bi * 4 + 2, builtin.bitcast[u32](b.ascent)) catch { return Err(ParagraphError.InvalidInput) }
+            box_words.set(bi * 4 + 3, builtin.bitcast[u32](b.descent)) catch { return Err(ParagraphError.InvalidInput) }
             bi = bi + 1
         }
 
-        let out_addr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[PalShapedParagraphC]())) }
-        if out_addr == 0 { return Err(ParagraphError.OutOfMemory) }
-        defer unsafe { kova_pal_free(out_addr) }
-
+        let output = PinnedBuffer[u8].try_zeroed((1) * sizeof[PalShapedParagraphC](), 0) catch { return Err(ParagraphError.OutOfMemory) }
+        let out_addr = output.ptr_addr()
         let det_flag: u32 = match backend { .Native => zero_u32, .Deterministic => one_u32 }
         let ok = pal_shape_paragraph(
-            utf8_ptr,
+            utf8.ptr_addr(),
             builtin.lossy_to[usize](utf8_n),
-            span_ptr,
+            span_words.ptr_addr(),
             builtin.lossy_to[usize](spans.len()),
-            box_ptr,
+            box_words.ptr_addr(),
             builtin.lossy_to[usize](boxes.len()),
             max_width,
             det_flag,
@@ -520,7 +755,6 @@ impl ShapedParagraph {
 
         let total_h = if strut.enabled && lc > 0 { y_cursor } else { shaped.bounds_h }
         let rec = ParagraphRecord {
-            alive: true,
             pinned_in_cache: false,
             span_count: builtin.lossy_to[u32](spans.len()),
             utf16_len: u16_len,
@@ -535,9 +769,16 @@ impl ShapedParagraph {
             boxes_ptr: shaped.boxes,
             outline_bytes_ptr: shaped.outline_bytes,
         }
-        let h = tl_alloc_paragraph_record(rec)
+        let h = tl_alloc_paragraph_record(ParagraphStorage {
+            record: rec,
+            lines: PinnedBuffer[LineMetrics].new(),
+            cells: PinnedBuffer[ClusterCell].new(),
+            boxes: PinnedBuffer[u8].new(),
+            glyphs: PinnedBuffer[PositionedText].new(),
+            text: PinnedBuffer[u8].new(),
+            native: move output,
+        })
         if h == 0 {
-            pal_shaped_paragraph_free(out_addr)
             return Err(ParagraphError.OutOfMemory)
         }
         return Ok(ShapedParagraph { handle: h })
@@ -550,6 +791,29 @@ impl ShapedParagraph {
 
     pub fn native_handle(self) -> usize { return self.handle }
 
+    /// Number of visual cells to visit with positioned_text for deterministic
+    /// layout. Inline boxes and unstyled cells have no text to paint.
+    pub fn positioned_count(self) -> i64 {
+        let rec = tl_load_paragraph_record(self.handle)
+        return if rec.glyphs == 0 { 0 } else { builtin.to[i64](rec.cell_count) }
+    }
+
+    @io
+    pub fn positioned_text(self, index: i64) -> Option[ParagraphGlyph] {
+        let rec = tl_load_paragraph_record(self.handle)
+        if index < 0 || index >= builtin.to[i64](rec.cell_count) || rec.glyphs == 0 { return None }
+        let glyph = unsafe { ptr_load[PositionedText](builtin.lossy_to[i64](rec.glyphs), index) }
+        if glyph.length == 0 { return None }
+        let cell = tl_rec_cell_at(rec, index)
+        let line = tl_rec_line_at(rec, builtin.to[i64](cell.line_index))
+        return Some(ParagraphGlyph {
+            text: ptr_to_string_len(rec.text + builtin.lossy_to[usize](glyph.offset), builtin.lossy_to[usize](glyph.length)),
+            span: glyph.span, size: glyph.size, mono: glyph.mono, tabular: glyph.tabular,
+            x: tl_min_f32(cell.leading_x, cell.trailing_x), baseline: line.baseline,
+        })
+    }
+
+    /// Native outline storage only. Deterministic paragraphs expose positioned_text.
     pub fn outline_bytes_ptr(self) -> usize {
         return tl_load_paragraph_record(self.handle).outline_bytes_ptr
     }
@@ -741,7 +1005,7 @@ impl ShapedParagraph {
 }
 
 // ---------------------------------------------------------------------------
-// Two-Tier C11-Slab ParagraphLayoutCache: RetainedImmutable(2048) + TransientStream(4)
+// Two-Tier ParagraphLayoutCache: RetainedImmutable(2048) + TransientStream(4)
 // ---------------------------------------------------------------------------
 
 @repr(c)
@@ -767,51 +1031,45 @@ struct TransientSlot {
     handle: usize,
 }
 
-@repr(c)
+struct ParagraphLayoutCacheStats {
+    retained_hits: u64 = 0,
+    retained_misses: u64 = 0,
+    retained_evictions: u64 = 0,
+    transient_hits: u64 = 0,
+    transient_shapes: u64 = 0,
+}
+
 struct ParagraphLayoutCacheRaw {
     capacity: i64,
     count: i64,
     lru_head: i64,
     lru_tail: i64,
     backend_det: u32,
-    entries_ptr: usize,
-    ring_ptr: usize,
-    buckets_ptr: usize,
-    retained_hits: u64,
-    retained_misses: u64,
-    retained_evictions: u64,
-    transient_hits: u64,
-    transient_shapes: u64,
+    entries: Vec[RetainedCacheEntry],
+    ring: Vec[TransientSlot],
+    buckets: Vec[i64],
+    stats: ParagraphLayoutCacheStats,
 }
 
-const RETAINED_HASH_BUCKETS: usize = 4096
+const RETAINED_HASH_BUCKETS: i64 = 4096
 
-fn tl_bucket_index(thash: u64) -> usize {
-    return builtin.lossy_to[usize]((thash ^ (thash >> 17)) & 4095)
+fn tl_bucket_index(thash: u64) -> i64 {
+    return builtin.lossy_to[i64]((thash ^ (thash >> 17)) & 4095)
 }
 
-fn tl_bucket_get(buckets_ptr: usize, bidx: usize) -> i64 {
-    return unsafe { ptr_load[i64](builtin.lossy_to[i64](buckets_ptr.wrapping_add(bidx * 8)), 0) }
-}
-
-fn tl_bucket_set(buckets_ptr: usize, bidx: usize, val: i64) -> void {
-    unsafe { ptr_store[i64](builtin.lossy_to[i64](buckets_ptr.wrapping_add(bidx * 8)), 0, val) }
-}
-
-fn tl_bucket_unlink(buckets_ptr: usize, entries_ptr: usize, target_idx: i64, thash: u64) -> void {
-    if buckets_ptr == 0 { return }
+fn tl_bucket_unlink(mut raw: ParagraphLayoutCacheRaw, target_idx: i64, thash: u64) -> void {
     let bidx = tl_bucket_index(thash)
-    let mut cur = tl_bucket_get(buckets_ptr, bidx)
+    let mut cur = raw.buckets.index_get(bidx)
     let mut prev: i64 = -1
     while cur >= 0 {
-        let ce = tl_cache_entry_at(entries_ptr, cur)
+        let ce = raw.entries.index_get(cur)
         if cur == target_idx {
             if prev < 0 {
-                tl_bucket_set(buckets_ptr, bidx, ce.hash_next)
+                let _ = raw.buckets.set(bidx, ce.hash_next)
             } else {
-                let mut pe = tl_cache_entry_at(entries_ptr, prev)
+                let mut pe = raw.entries.index_get(prev)
                 pe.hash_next = ce.hash_next
-                tl_cache_entry_set(entries_ptr, prev, pe)
+                let _ = raw.entries.set(prev, pe)
             }
             return
         }
@@ -820,31 +1078,16 @@ fn tl_bucket_unlink(buckets_ptr: usize, entries_ptr: usize, target_idx: i64, tha
     }
 }
 
-fn tl_cache_entry_at(entries_ptr: usize, idx: i64) -> RetainedCacheEntry {
-    let off = builtin.lossy_to[usize](idx) * builtin.lossy_to[usize](sizeof[RetainedCacheEntry]())
-    return unsafe { ptr_load[RetainedCacheEntry](builtin.lossy_to[i64](entries_ptr.wrapping_add(off)), 0) }
-}
-
-fn tl_cache_entry_set(entries_ptr: usize, idx: i64, val: RetainedCacheEntry) -> void {
-    let off = builtin.lossy_to[usize](idx) * builtin.lossy_to[usize](sizeof[RetainedCacheEntry]())
-    unsafe { ptr_store[RetainedCacheEntry](builtin.lossy_to[i64](entries_ptr.wrapping_add(off)), 0, val) }
-}
-
-fn tl_ring_slot_at(ring_ptr: usize, idx: i64) -> TransientSlot {
-    let off = builtin.lossy_to[usize](idx) * builtin.lossy_to[usize](sizeof[TransientSlot]())
-    return unsafe { ptr_load[TransientSlot](builtin.lossy_to[i64](ring_ptr.wrapping_add(off)), 0) }
-}
-
-fn tl_ring_slot_set(ring_ptr: usize, idx: i64, val: TransientSlot) -> void {
-    let off = builtin.lossy_to[usize](idx) * builtin.lossy_to[usize](sizeof[TransientSlot]())
-    unsafe { ptr_store[TransientSlot](builtin.lossy_to[i64](ring_ptr.wrapping_add(off)), 0, val) }
+impl ParagraphStorage {
+    fn pin(mut self) -> void { self.record.pinned_in_cache = true }
 }
 
 fn tl_pin_handle(handle: usize) -> void {
     if handle == 0 { return }
-    let mut rec = unsafe { ptr_load[ParagraphRecord](builtin.lossy_to[i64](handle), 0) }
-    rec.pinned_in_cache = true
-    unsafe { ptr_store[ParagraphRecord](builtin.lossy_to[i64](handle), 0, rec) }
+    unsafe {
+        let p = ptr.from_addr[*mut ParagraphStorage](handle)
+        (*p).pin()
+    }
 }
 
 fn tl_compute_spans_boxes_sig(spans: []TextSpan, boxes: []InlineBoxSpec, strut: StrutMetrics) -> (u64, u64) {
@@ -875,32 +1118,31 @@ fn tl_compute_spans_boxes_sig(spans: []TextSpan, boxes: []InlineBoxSpec, strut: 
     return (ssig, bsig)
 }
 
-fn tl_promote_cache_lru(mut raw: ParagraphLayoutCacheRaw, idx: i64) -> ParagraphLayoutCacheRaw {
-    if raw.lru_head == idx { return raw }
-    let mut cur = tl_cache_entry_at(raw.entries_ptr, idx)
+fn tl_promote_cache_lru(mut raw: ParagraphLayoutCacheRaw, idx: i64) -> void {
+    if raw.lru_head == idx { return }
+    let mut cur = raw.entries.index_get(idx)
     if cur.prev_lru >= 0 {
-        let mut pv = tl_cache_entry_at(raw.entries_ptr, cur.prev_lru)
+        let mut pv = raw.entries.index_get(cur.prev_lru)
         pv.next_lru = cur.next_lru
-        tl_cache_entry_set(raw.entries_ptr, cur.prev_lru, pv)
+        let _ = raw.entries.set(cur.prev_lru, pv)
     }
     if cur.next_lru >= 0 {
-        let mut nx = tl_cache_entry_at(raw.entries_ptr, cur.next_lru)
+        let mut nx = raw.entries.index_get(cur.next_lru)
         nx.prev_lru = cur.prev_lru
-        tl_cache_entry_set(raw.entries_ptr, cur.next_lru, nx)
+        let _ = raw.entries.set(cur.next_lru, nx)
     } else if raw.lru_tail == idx {
         raw.lru_tail = cur.prev_lru
     }
     cur.prev_lru = -1
     cur.next_lru = raw.lru_head
     if raw.lru_head >= 0 {
-        let mut hd = tl_cache_entry_at(raw.entries_ptr, raw.lru_head)
+        let mut hd = raw.entries.index_get(raw.lru_head)
         hd.prev_lru = idx
-        tl_cache_entry_set(raw.entries_ptr, raw.lru_head, hd)
+        let _ = raw.entries.set(raw.lru_head, hd)
     }
     raw.lru_head = idx
     if raw.lru_tail < 0 { raw.lru_tail = idx }
-    tl_cache_entry_set(raw.entries_ptr, idx, cur)
-    return raw
+    let _ = raw.entries.set(idx, cur)
 }
 
 @io
@@ -913,26 +1155,26 @@ fn tl_insert_cache_retained(
     ssig: u64,
     bsig: u64,
     handle: usize,
-) -> ParagraphLayoutCacheRaw {
-    if raw.capacity <= 0 { return raw }
+) -> void {
+    if raw.capacity <= 0 { return }
     let mut target_idx: i64 = -1
     if raw.count < raw.capacity {
         target_idx = raw.count
         raw.count = raw.count + 1
     } else {
         target_idx = raw.lru_tail
-        let old = tl_cache_entry_at(raw.entries_ptr, target_idx)
+        let old = raw.entries.index_get(target_idx)
         if old.occupied != 0 {
-            tl_bucket_unlink(raw.buckets_ptr, raw.entries_ptr, target_idx, old.key_hash)
+            tl_bucket_unlink(mut raw, target_idx, old.key_hash)
             if old.handle != 0 {
                 tl_free_paragraph_handle(old.handle, true)
             }
         }
-        raw.retained_evictions = raw.retained_evictions + 1
+        raw.stats.retained_evictions = raw.stats.retained_evictions + 1
         if old.prev_lru >= 0 {
-            let mut pv = tl_cache_entry_at(raw.entries_ptr, old.prev_lru)
+            let mut pv = raw.entries.index_get(old.prev_lru)
             pv.next_lru = -1
-            tl_cache_entry_set(raw.entries_ptr, old.prev_lru, pv)
+            let _ = raw.entries.set(old.prev_lru, pv)
         }
         raw.lru_tail = old.prev_lru
         if raw.lru_head == target_idx { raw.lru_head = -1 }
@@ -948,20 +1190,21 @@ fn tl_insert_cache_retained(
         handle: handle,
         prev_lru: -1,
         next_lru: raw.lru_head,
-        hash_next: if raw.buckets_ptr != 0 { tl_bucket_get(raw.buckets_ptr, tl_bucket_index(thash)) } else { -1 },
+        hash_next: raw.buckets.index_get(tl_bucket_index(thash)),
     }
-    if raw.buckets_ptr != 0 {
-        tl_bucket_set(raw.buckets_ptr, tl_bucket_index(thash), target_idx)
-    }
+    let _ = raw.buckets.set(tl_bucket_index(thash), target_idx + 0)
     if raw.lru_head >= 0 {
-        let mut hd = tl_cache_entry_at(raw.entries_ptr, raw.lru_head)
+        let mut hd = raw.entries.index_get(raw.lru_head)
         hd.prev_lru = target_idx
-        tl_cache_entry_set(raw.entries_ptr, raw.lru_head, hd)
+        let _ = raw.entries.set(raw.lru_head, hd)
     }
     raw.lru_head = target_idx
     if raw.lru_tail < 0 { raw.lru_tail = target_idx }
-    tl_cache_entry_set(raw.entries_ptr, target_idx, entry)
-    return raw
+    if target_idx == raw.entries.len() {
+        raw.entries.push(entry)
+    } else {
+        let _ = raw.entries.set(target_idx, entry)
+    }
 }
 
 pub struct ParagraphLayoutCache {
@@ -973,73 +1216,54 @@ impl ParagraphLayoutCache {
     pub fn create(capacity: i64, backend: TextBackend) -> ParagraphLayoutCache {
         let cap = if capacity < 0 { 0 } else { capacity }
         let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[ParagraphLayoutCacheRaw]())) }
-        let entries_ptr = if cap > 0 {
-            unsafe { kova_pal_calloc(builtin.lossy_to[usize](cap), builtin.lossy_to[usize](sizeof[RetainedCacheEntry]())) }
-        } else { 0 }
-        let ring_ptr = unsafe {
-            kova_pal_calloc(builtin.lossy_to[usize](TRANSIENT_PARAGRAPH_RING_CAP), builtin.lossy_to[usize](sizeof[TransientSlot]()))
+        if raw_ptr == 0 { return ParagraphLayoutCache { handle: 0 } }
+        let mut ring = Vec[TransientSlot].with_capacity(TRANSIENT_PARAGRAPH_RING_CAP)
+        for i in 0..TRANSIENT_PARAGRAPH_RING_CAP {
+            ring.push(TransientSlot { occupied: 0, revision: 0, width_bits: 0, handle: 0 })
         }
-        let buckets_ptr = unsafe { kova_pal_calloc(RETAINED_HASH_BUCKETS, 8) }
-        let mut bi: usize = 0
-        while bi < RETAINED_HASH_BUCKETS {
-            tl_bucket_set(buckets_ptr, bi, -1)
-            bi = bi.wrapping_add(1)
-        }
+        let mut buckets = Vec[i64].with_capacity(RETAINED_HASH_BUCKETS)
+        for i in 0..RETAINED_HASH_BUCKETS { buckets.push(-1) }
         let raw = ParagraphLayoutCacheRaw {
             capacity: cap,
             count: 0,
             lru_head: -1,
             lru_tail: -1,
             backend_det: match backend { .Native => 0, .Deterministic => 1 },
-            entries_ptr: entries_ptr,
-            ring_ptr: ring_ptr,
-            buckets_ptr: buckets_ptr,
-            retained_hits: 0,
-            retained_misses: 0,
-            retained_evictions: 0,
-            transient_hits: 0,
-            transient_shapes: 0,
+            entries: Vec[RetainedCacheEntry].with_capacity(cap),
+            ring: move ring,
+            buckets: move buckets,
+            stats: ParagraphLayoutCacheStats {},
         }
-        unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](raw_ptr), 0, raw) }
+        unsafe {
+            let p = ptr.from_addr[*mut ParagraphLayoutCacheRaw](raw_ptr)
+            *p = move raw
+        }
         return ParagraphLayoutCache { handle: raw_ptr }
     }
 
-    pub fn retained_hits(self) -> u64 {
-        return unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }.retained_hits
+    fn state(self) -> *mut ParagraphLayoutCacheRaw {
+        return unsafe { ptr.from_addr[*mut ParagraphLayoutCacheRaw](self.handle) }
     }
 
-    pub fn retained_misses(self) -> u64 {
-        return unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }.retained_misses
+    fn stats(self) -> ParagraphLayoutCacheStats {
+        if self.handle == 0 { return ParagraphLayoutCacheStats {} }
+        return unsafe { (*self.state()).stats }
     }
 
-    pub fn retained_evictions(self) -> u64 {
-        return unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }.retained_evictions
-    }
-
-    pub fn transient_shapes(self) -> u64 {
-        return unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }.transient_shapes
-    }
+    pub fn retained_hits(self) -> u64 { return self.stats().retained_hits }
+    pub fn retained_misses(self) -> u64 { return self.stats().retained_misses }
+    pub fn retained_evictions(self) -> u64 { return self.stats().retained_evictions }
+    pub fn transient_shapes(self) -> u64 { return self.stats().transient_shapes }
 
     @io
     pub fn destroy(self) -> void {
         if self.handle == 0 { return }
-        let raw = unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }
-        let mut i: i64 = 0
-        while i < raw.count {
-            let e = tl_cache_entry_at(raw.entries_ptr, i)
-            if e.occupied != 0 && e.handle != 0 { tl_free_paragraph_handle(e.handle, true) }
-            i = i + 1
+        let p = self.state()
+        unsafe {
+            (*p).clear()
+            builtin.drop_in_place[ParagraphLayoutCacheRaw](*p)
+            kova_pal_free(self.handle)
         }
-        let mut r: i64 = 0
-        while r < TRANSIENT_PARAGRAPH_RING_CAP {
-            let sl = tl_ring_slot_at(raw.ring_ptr, r)
-            if sl.occupied != 0 && sl.handle != 0 { tl_free_paragraph_handle(sl.handle, true) }
-            r = r + 1
-        }
-        if raw.entries_ptr != 0 { unsafe { kova_pal_free(raw.entries_ptr) } }
-        if raw.ring_ptr != 0 { unsafe { kova_pal_free(raw.ring_ptr) } }
-        if raw.buckets_ptr != 0 { unsafe { kova_pal_free(raw.buckets_ptr) } }
-        unsafe { kova_pal_free(self.handle) }
     }
 
     @io
@@ -1053,31 +1277,59 @@ impl ParagraphLayoutCache {
         strut: StrutMetrics,
     ) -> Result[ShapedParagraph, ParagraphError] {
         assert_msg(self.handle != 0, "null ParagraphLayoutCache")
-        let mut raw = unsafe { ptr_load[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0) }
+        let p = self.state()
+        return unsafe { (*p).tl_shape_cached(tier, text, spans, boxes, max_width, strut) }
+    }
+}
+
+impl ParagraphLayoutCacheRaw {
+    @io
+    fn clear(mut self) -> void {
+        let mut i: i64 = 0
+        while i < self.count {
+            let e = self.entries.index_get(i)
+            if e.occupied != 0 && e.handle != 0 { tl_free_paragraph_handle(e.handle, true) }
+            i = i + 1
+        }
+        let mut r: i64 = 0
+        while r < TRANSIENT_PARAGRAPH_RING_CAP {
+            let sl = self.ring.index_get(r)
+            if sl.occupied != 0 && sl.handle != 0 { tl_free_paragraph_handle(sl.handle, true) }
+            r = r + 1
+        }
+    }
+
+    @io
+    fn tl_shape_cached(
+        mut self,
+        tier: ParagraphCacheTier,
+        text: String,
+        spans: []TextSpan,
+        boxes: []InlineBoxSpec,
+        max_width: f32,
+        strut: StrutMetrics,
+    ) -> Result[ShapedParagraph, ParagraphError] {
         let w_bits = builtin.bitcast[u32](max_width)
         return match tier {
             .TransientStream(revision, slot_hint) => {
                 let slot_idx = builtin.to[i64](slot_hint) % TRANSIENT_PARAGRAPH_RING_CAP
-                let cur = tl_ring_slot_at(raw.ring_ptr, slot_idx)
+                let cur = self.ring.index_get(slot_idx)
                 if cur.occupied != 0 && cur.revision == revision && cur.width_bits == w_bits && cur.handle != 0 {
-                    raw.transient_hits = raw.transient_hits + 1
-                    unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                    self.stats.transient_hits = self.stats.transient_hits + 1
                     return Ok(ShapedParagraph { handle: cur.handle })
                 }
-                let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if raw.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {
-                    unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if self.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {
                     return Err(err)
                 }
                 tl_pin_handle(para.handle)
                 if cur.occupied != 0 && cur.handle != 0 { tl_free_paragraph_handle(cur.handle, true) }
-                tl_ring_slot_set(raw.ring_ptr, slot_idx, TransientSlot {
+                let _ = self.ring.set(slot_idx, TransientSlot {
                     occupied: 1,
                     revision: revision,
                     width_bits: w_bits,
                     handle: para.handle,
                 })
-                raw.transient_shapes = raw.transient_shapes + 1
-                unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                self.stats.transient_shapes = self.stats.transient_shapes + 1
                 Ok(para)
             },
             .RetainedImmutable(pre_hash) => {
@@ -1085,26 +1337,24 @@ impl ParagraphLayoutCache {
                 let thash2 = if pre_hash != 0 { pre_hash ^ 0x9e3779b97f4a7c15 } else { tl_djb2_text_hash(text) }
                 let tlen = byte_len(text)
                 let (ssig, bsig) = tl_compute_spans_boxes_sig(spans, boxes, strut)
-                let mut cur_idx = if raw.buckets_ptr != 0 { tl_bucket_get(raw.buckets_ptr, tl_bucket_index(thash)) } else { raw.lru_head }
+                let mut cur_idx = self.buckets.index_get(tl_bucket_index(thash))
                 while cur_idx >= 0 {
-                    let e = tl_cache_entry_at(raw.entries_ptr, cur_idx)
+                    let e = self.entries.index_get(cur_idx)
                     if e.occupied != 0 && e.key_hash == thash && e.key_hash2 == thash2 && e.text_len == tlen &&
                        e.width_bits == w_bits && e.span_sig == ssig && e.box_sig == bsig {
-                        raw.retained_hits = raw.retained_hits + 1
-                        raw = tl_promote_cache_lru(raw, cur_idx)
-                        unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                        self.stats.retained_hits = self.stats.retained_hits + 1
+                        tl_promote_cache_lru(mut self, cur_idx)
                         return Ok(ShapedParagraph { handle: e.handle })
                     }
-                    cur_idx = if raw.buckets_ptr != 0 { e.hash_next } else { e.next_lru }
+                    cur_idx = e.hash_next
                 }
-                raw.retained_misses = raw.retained_misses + 1
-                let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if raw.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {
-                    unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                self.stats.retained_misses = self.stats.retained_misses + 1
+                let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if self.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {
                     return Err(err)
                 }
+                if self.capacity == 0 { return Ok(para) }
                 tl_pin_handle(para.handle)
-                raw = tl_insert_cache_retained(raw, thash, thash2, tlen, w_bits, ssig, bsig, para.handle)
-                unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+                tl_insert_cache_retained(mut self, thash, thash2, tlen, w_bits, ssig, bsig, para.handle)
                 Ok(para)
             },
         }
@@ -1170,29 +1420,18 @@ pub struct KovaTextImeGeometryC {
     pub cache_misses: u64,
 }
 
-struct NativeImeEngineRaw {
-    cache: ParagraphLayoutCache,
-}
-
 @io
 @export
 pub fn kova_text_layout_engine_create() -> usize {
-    let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[NativeImeEngineRaw]())) }
-    if ptr == 0 { return 0 }
-    let eng = NativeImeEngineRaw {
-        cache: ParagraphLayoutCache.create(256, TextBackend.Native),
-    }
-    unsafe { ptr_store[NativeImeEngineRaw](builtin.lossy_to[i64](ptr), 0, eng) }
-    return ptr
+    return ParagraphLayoutCache.create(256, TextBackend.Native).handle
 }
 
 @io
 @export
 pub fn kova_text_layout_engine_destroy(eng_ptr: usize) -> void {
     if eng_ptr == 0 { return }
-    let eng = unsafe { ptr_load[NativeImeEngineRaw](builtin.lossy_to[i64](eng_ptr), 0) }
-    eng.cache.destroy()
-    unsafe { kova_pal_free(eng_ptr) }
+    let cache = ParagraphLayoutCache { handle: eng_ptr }
+    cache.destroy()
 }
 
 @io
@@ -1219,7 +1458,7 @@ pub fn kova_text_layout_compute_ime_geometry(
        font_size_px <= zero_f || dpi_scale <= zero_f {
         return false
     }
-    let eng = unsafe { ptr_load[NativeImeEngineRaw](builtin.lossy_to[i64](eng_ptr), 0) }
+    let cache = ParagraphLayoutCache { handle: eng_ptr }
     let text = ptr_to_string_len(utf8_ptr, utf8_len)
     let mut loc_hash: u64 = 14695981039346656037
     if locale_ptr != 0 {
@@ -1245,7 +1484,7 @@ pub fn kova_text_layout_compute_ime_geometry(
     let empty_boxes: [0]InlineBoxSpec = []
     let tier = ParagraphCacheTier.RetainedImmutable { precomputed_hash: env_hash }
     let span_count: i64 = if utf8_len > 0 { 1 } else { 0 }
-    let para = eng.cache.shape_tiered(
+    let para = cache.shape_tiered(
         tier, text, spans[0..span_count], empty_boxes[0..0], wrap_w, StrutMetrics {},
     ) catch { return false }
     let g = compute_box_aware_ime_geometry(
@@ -1265,8 +1504,8 @@ pub fn kova_text_layout_compute_ime_geometry(
         ime_candidate_anchor: g.ime_candidate_anchor,
         line_count: g.line_count,
         selection_rect_count: g.selection_rect_count,
-        cache_hits: eng.cache.retained_hits(),
-        cache_misses: eng.cache.retained_misses(),
+        cache_hits: cache.retained_hits(),
+        cache_misses: cache.retained_misses(),
     }
     unsafe { ptr_store[KovaTextImeGeometryC](builtin.lossy_to[i64](out_geom_ptr), 0, out_c) }
     return true

@@ -6,7 +6,7 @@
 package x.ui.surfaces.timeline_lane
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import std.fmt.{fmt_i64}
 import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
@@ -93,6 +93,7 @@ struct TlIndexedSpanEntry {
     end_us: f64,
     is_open: bool,
     color_rgba: u32,
+    block_min_start_us: f64,
     block_max_end_us: f64,
 }
 
@@ -125,6 +126,31 @@ struct TimelineLaneSurfaceInner {
 pub struct TimelineLaneSurface {
     arena: ArenaMgr,
     raw_ptr: *mut TimelineLaneSurfaceInner,
+}
+
+@io
+fn paint_dependency(painter: Painter, edge: TimelineDependencyEdge, src_r: SurfaceRect, dst_r: SurfaceRect) {
+    let x0 = src_r.x + src_r.w
+    let y0 = src_r.y + src_r.h * 0.5
+    let x1 = dst_r.x
+    let y1 = dst_r.y + dst_r.h * 0.5
+    let mid_x = (x0 + x1) * 0.5
+    if let Ok(pb) = PathBuilder.create() {
+        defer pb.destroy()
+        pb.move_to(x0, y0)
+        match edge.style {
+            .CubicBezier => pb.cubic_to(mid_x, y0, mid_x, y1, x1, y1),
+            .OrthogonalPolyline => {
+                pb.line_to(mid_x, y0)
+                pb.line_to(mid_x, y1)
+                pb.line_to(x1, y1)
+            },
+        }
+        if let Ok(path) = pb.build(PathFillRule.NonZero) {
+            painter.draw_path(path, Paint.stroke_center(edge.color_rgba, 1.5))
+            path.destroy()
+        }
+    }
 }
 
 impl TimelineLaneSurfaceInner {
@@ -231,6 +257,7 @@ impl TimelineLaneSurfaceInner {
                 end_us: end_val,
                 is_open: is_open,
                 color_rgba: sp.color_rgba,
+                block_min_start_us: sp.start_us,
                 block_max_end_us: end_val,
             })
             i = i + 1
@@ -267,14 +294,17 @@ impl TimelineLaneSurfaceInner {
         while b < n {
             let mut end_idx = b + block_sz
             if end_idx > n { end_idx = n }
-            let mut max_e: f64 = -1.0e30
-            let mut k = b
+            let mut head = self.indexed.index_get(b)
+            let mut min_s: f64 = head.start_us
+            let mut max_e: f64 = head.end_us
+            let mut k = b + 1
             while k < end_idx {
-                let e = self.indexed.index_get(k).end_us
-                if e > max_e { max_e = e }
+                let ent = self.indexed.index_get(k)
+                if ent.start_us < min_s { min_s = ent.start_us }
+                if ent.end_us > max_e { max_e = ent.end_us }
                 k = k + 1
             }
-            let mut head = self.indexed.index_get(b)
+            head.block_min_start_us = min_s
             head.block_max_end_us = max_e
             let _ = self.indexed.set(b, { let __cp = head; __cp })
             b = b + block_sz
@@ -283,12 +313,14 @@ impl TimelineLaneSurfaceInner {
 
     fn advance_live_clock(mut self, now_us: f64) -> u32 {
         let _ = self.ds.set(2, { let __cp = now_us; __cp })
+        let n = self.indexed.len()
         let block_sz: i64 = 64
         let mut k: i64 = 0
         let n_open = self.open_indices.len()
         while k < n_open {
             let idx = self.open_indices.index_get(k)
             let mut ent = self.indexed.index_get(idx)
+            let prev_end = ent.end_us
             let next_end = if now_us < ent.start_us { ent.start_us } else { now_us }
             ent.end_us = next_end
             let _ = self.indexed.set(idx, { let __cp = ent; __cp })
@@ -297,6 +329,18 @@ impl TimelineLaneSurfaceInner {
             let mut blk_head = self.indexed.index_get(blk_head_idx)
             if next_end > blk_head.block_max_end_us {
                 blk_head.block_max_end_us = next_end
+                let _ = self.indexed.set(blk_head_idx, { let __cp = blk_head; __cp })
+            } else if next_end < prev_end && prev_end >= blk_head.block_max_end_us {
+                let mut blk_end = blk_head_idx + block_sz
+                if blk_end > n { blk_end = n }
+                let mut max_e: f64 = blk_head.end_us
+                let mut j = blk_head_idx + 1
+                while j < blk_end {
+                    let e = self.indexed.index_get(j).end_us
+                    if e > max_e { max_e = e }
+                    j = j + 1
+                }
+                blk_head.block_max_end_us = max_e
                 let _ = self.indexed.set(blk_head_idx, { let __cp = blk_head; __cp })
             }
             k = k + 1
@@ -430,20 +474,8 @@ impl TimelineLaneSurfaceInner {
             let mut end_idx = b + block_sz
             if end_idx > n { end_idx = n }
 
-            if blk_head.block_max_end_us < view_s {
+            if blk_head.block_max_end_us < view_s || blk_head.block_min_start_us > view_e {
                 culled = culled + builtin.lossy_to[u32](end_idx - b)
-                b = end_idx
-                continue
-            }
-            if blk_head.start_us > view_e {
-                let mut k = b
-                while k < end_idx {
-                    let ent = self.indexed.index_get(k)
-                    if ent.start_us > view_e || ent.end_us < view_s {
-                        culled = culled + 1
-                    }
-                    k = k + 1
-                }
                 b = end_idx
                 continue
             }
@@ -602,12 +634,12 @@ impl TimelineLaneSurfaceInner {
         return None
     }
 
-    /// Records the timeline lanes, gutter `ShapedRun` titles, interval spans, dependency curves,
-    /// and scrub crosshair onto a unified Skia-lite `x.ui.paint.Painter`.
-    @io
     fn lane_len(self) -> i64 { return self.lanes.len() }
     fn lane_at(self, idx: i64) -> TimelineLaneDef { return self.lanes.index_get(idx) }
 
+    /// Records the timeline lanes, gutter `ShapedRun` titles, interval spans, dependency curves,
+    /// and scrub crosshair onto a unified Skia-lite `x.ui.paint.Painter`.
+    @io
     fn paint(mut self,
         outer_self: TimelineLaneSurface,
         painter: Painter,
@@ -668,28 +700,7 @@ impl TimelineLaneSurfaceInner {
             let edge = self.edges.index_get(ei)
             if let Some(src_r) = self.find_drawn_span_rect(edge.from_span_id) {
                 if let Some(dst_r) = self.find_drawn_span_rect(edge.to_span_id) {
-                    let x0 = src_r.x + src_r.w
-                    let y0 = src_r.y + src_r.h * 0.5
-                    let x1 = dst_r.x
-                    let y1 = dst_r.y + dst_r.h * 0.5
-                    let mid_x = (x0 + x1) * 0.5
-                    if let Ok(pb) = PathBuilder.create() {
-                        pb.move_to(x0, y0)
-                        match edge.style {
-                            .CubicBezier => pb.cubic_to(mid_x, y0, mid_x, y1, x1, y1),
-                            .OrthogonalPolyline => {
-                                pb.line_to(mid_x, y0)
-                                pb.line_to(mid_x, y1)
-                                pb.line_to(x1, y1)
-                            },
-                        }
-                        if let Ok(path) = pb.build(PathFillRule.NonZero) {
-                            painter.draw_path(path, Paint.stroke_center(edge.color_rgba, 1.5))
-                            path.destroy()
-                        } else {
-                            pb.destroy()
-                        }
-                    }
+                    paint_dependency(painter, edge, src_r, dst_r)
                 }
             }
             ei = ei + 1
@@ -704,19 +715,6 @@ impl TimelineLaneSurfaceInner {
         }
 
         return stats
-    }
-
-    @io
-    fn record_painting(mut self, outer_self: TimelineLaneSurface,
-        theme: SurfaceThemeTokens,
-        shaper: Option[TextShaper],) -> Result[(PaintRecording, TimelineFrameStats), PaintError] {
-        let painter = Painter.create(self.fs.index_get(0), self.fs.index_get(1))?
-        let stats = self.paint(outer_self, painter, theme, shaper)
-        let rec = painter.finish() catch err {
-            painter.destroy()
-            return Err(err)
-        }
-        return Ok((rec, stats))
     }
 
     fn paint_component() -> PaintComponent[TimelinePaintProps] {
@@ -765,7 +763,7 @@ impl TimelineLaneSurfaceInner {
 impl TimelineLaneSurface {
     @io
     pub fn create(viewport_w: f32, viewport_h: f32, view_start_us: f64, view_duration_us: f64) -> TimelineLaneSurface {
-        let arena = ArenaMgr.new(sizeof[TimelineLaneSurfaceInner]() + 4096)
+        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[TimelineLaneSurfaceInner]() + 4096)))
         let r = ArenaRef[TimelineLaneSurfaceInner].new(arena) ?? {
             assert(false)
             return TimelineLaneSurface { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut TimelineLaneSurfaceInner](0) } }
@@ -820,20 +818,20 @@ impl TimelineLaneSurface {
         return unsafe { (*self.raw_ptr).virtual_ax_badges() }
     }
 
-    pub fn set_lanes(self, lanes: Vec[TimelineLaneDef]) -> void {
-        unsafe { (*self.raw_ptr).set_lanes(lanes.as_slice()) }
+    pub fn set_lanes(self, lanes: []TimelineLaneDef) -> void {
+        unsafe { (*self.raw_ptr).set_lanes(lanes) }
     }
 
     pub fn set_lane_collapsed(self, lane_id: u32, collapsed: bool) -> void {
         unsafe { (*self.raw_ptr).set_lane_collapsed(lane_id, collapsed) }
     }
 
-    pub fn set_dependency_edges(self, edges: Vec[TimelineDependencyEdge]) -> void {
-        unsafe { (*self.raw_ptr).set_dependency_edges(edges.as_slice()) }
+    pub fn set_dependency_edges(self, edges: []TimelineDependencyEdge) -> void {
+        unsafe { (*self.raw_ptr).set_dependency_edges(edges) }
     }
 
-    pub fn set_spans(self, spans: Vec[TimelineIntervalSpan], initial_now_us: f64) -> void {
-        unsafe { (*self.raw_ptr).set_spans(spans.as_slice(), initial_now_us) }
+    pub fn set_spans(self, spans: []TimelineIntervalSpan, initial_now_us: f64) -> void {
+        unsafe { (*self.raw_ptr).set_spans(spans, initial_now_us) }
     }
 
     pub fn set_frozen_span_items(self, items: Vec[TimelineSpanItem]) -> void {
@@ -872,7 +870,14 @@ impl TimelineLaneSurface {
     pub fn record_painting(self,
         theme: SurfaceThemeTokens,
         shaper: Option[TextShaper],) -> Result[(PaintRecording, TimelineFrameStats), PaintError] {
-        return unsafe { (*self.raw_ptr).record_painting(self, theme, shaper) }
+        // The finished tape owns a separate painter arena, independent of the lane.
+        let painter = Painter.create(self.viewport_width(), self.viewport_height())?
+        let stats = self.paint(painter, theme, shaper)
+        let rec = painter.finish() catch err {
+            painter.destroy()
+            return Err(err)
+        }
+        return Ok((rec, stats))
     }
 
     pub fn paint_component() -> PaintComponent[TimelinePaintProps] {
@@ -887,6 +892,7 @@ impl TimelineLaneSurface {
         return unsafe { (*self.raw_ptr).ax_badges.len() }
     }
 
+    @no_suspend
     pub fn ax_badge_at(self, idx: i64) -> VirtualAxBadge {
         return unsafe { (*self.raw_ptr).ax_badges.index_get(idx) }
     }

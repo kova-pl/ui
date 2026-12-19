@@ -6,9 +6,9 @@ package x.app.service.http_adapter
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
-import std.http.{HttpClientConn, HttpRequest, HttpResponse, header_value}
+import std.http.{HttpClientConn, HttpMethod, HttpStatus, HttpResponse, header_value}
 import std.json.{JsonBuilder, JsonCursor}
-import std.text.{byte_len, parse_i64, strip_prefix}
+import std.text.{byte_at, byte_len, parse_i64, strip_prefix}
 import x.app.service.runtime.{
     CallContext, DeliveryError, InvocationTrace, ServiceError,
 }
@@ -31,11 +31,11 @@ pub struct HttpAuthPolicy {
 }
 
 impl HttpAuthPolicy {
-    pub fn bearer_with_principals(token: String, principals: Vec[String]) -> HttpAuthPolicy {
+    pub fn bearer_with_principals(token: String, move principals: Vec[String]) -> HttpAuthPolicy {
         return HttpAuthPolicy {
             require_bearer: true,
             expected_token: token,
-            allowed_principals: principals,
+            allowed_principals: move principals,
         }
     }
 
@@ -53,7 +53,7 @@ pub enum HttpEnvelopeErr {
     Delivery(DeliveryError),
 }
 
-fn principal_allowed(allowed: Vec[String], principal: String) -> bool {
+fn principal_allowed(allowed: []String, principal: String) -> bool {
     if allowed.len() == 0 {
         return true
     }
@@ -72,7 +72,8 @@ fn json_response(status: i64, body: String) -> HttpResponse {
         assert_msg(false, "cannot allocate HTTP JSON body")
         return json_response(status, "")
     }
-    return HttpResponse.binary(status, "application/json", bytes)
+    assert_msg(status >= 100 && status <= 599, "invalid HTTP status")
+    return HttpResponse.binary(HttpStatus.custom(builtin.lossy_to[u16](status)), "application/json", move bytes)
 }
 
 pub fn encode_ok_envelope(payload_json: String, protocol_major: i64) -> HttpResponse {
@@ -111,12 +112,13 @@ pub fn encode_protocol_error_response(status: i64, code: String, message: String
 }
 
 pub fn extract_call_context(
-    req: HttpRequest,
+    headers: String,
+    body_len: i64,
     expected_major: i64,
-    auth: HttpAuthPolicy,
+    mut auth: HttpAuthPolicy,
     max_body_bytes: i64,
 ) -> Result[CallContext, HttpResponse] {
-    if max_body_bytes > 0 && req.body.len() > max_body_bytes {
+    if max_body_bytes > 0 && body_len > max_body_bytes {
         return Err(encode_business_error_envelope(
             ServiceError.invalid_argument("request payload exceeds max_request_bytes"),
             expected_major,
@@ -124,7 +126,7 @@ pub fn extract_call_context(
     }
 
     // Protocol major version check
-    let major_hdr = header_value(req.headers, HEADER_PROTOCOL_MAJOR)
+    let major_hdr = header_value(headers, HEADER_PROTOCOL_MAJOR)
     let mut major_val: i64 = expected_major
     match major_hdr {
         .Some(raw) => {
@@ -154,7 +156,7 @@ pub fn extract_call_context(
 
     // Authentication check (401 Unauthorized)
     if auth.require_bearer {
-        let auth_hdr = header_value(req.headers, HEADER_AUTHORIZATION)
+        let auth_hdr = header_value(headers, HEADER_AUTHORIZATION)
         let Some(raw_auth) = auth_hdr else {
             return Err(encode_protocol_error_response(401, "Unauthorized", "missing Authorization header", expected_major))
         }
@@ -167,23 +169,23 @@ pub fn extract_call_context(
         }
     }
 
-    let principal = header_value(req.headers, HEADER_PRINCIPAL) ?? "anonymous"
-    if !principal_allowed(auth.allowed_principals, principal) {
+    let principal = header_value(headers, HEADER_PRINCIPAL) ?? "anonymous"
+    if !principal_allowed(auth.allowed_principals.as_slice(), principal) {
         return Err(encode_business_error_envelope(
             ServiceError.permission_denied("principal not authorized: " + principal),
             expected_major,
         ))
     }
 
-    let policy_rev = header_value(req.headers, HEADER_POLICY_REV) ?? "v1"
-    let trace_id = header_value(req.headers, HEADER_TRACE_ID) ?? ""
-    let request_id = header_value(req.headers, HEADER_REQUEST_ID) ?? ""
-    let idempotency_key = header_value(req.headers, HEADER_IDEMPOTENCY_KEY) ?? ""
-    let deadline_raw = header_value(req.headers, HEADER_DEADLINE_MS) ?? "0"
+    let policy_rev = header_value(headers, HEADER_POLICY_REV) ?? "v1"
+    let trace_id = header_value(headers, HEADER_TRACE_ID) ?? ""
+    let request_id = header_value(headers, HEADER_REQUEST_ID) ?? ""
+    let idempotency_key = header_value(headers, HEADER_IDEMPOTENCY_KEY) ?? ""
+    let deadline_raw = header_value(headers, HEADER_DEADLINE_MS) ?? "0"
     let deadline_ms = parse_i64(deadline_raw) ?? 0
-    let budget_raw = header_value(req.headers, HEADER_BUDGET_UNITS) ?? "0"
+    let budget_raw = header_value(headers, HEADER_BUDGET_UNITS) ?? "0"
     let budget_units = parse_i64(budget_raw) ?? 0
-    let cancel_raw = header_value(req.headers, HEADER_CANCELLED) ?? "false"
+    let cancel_raw = header_value(headers, HEADER_CANCELLED) ?? "false"
     let cancelled = cancel_raw == "true" || cancel_raw == "1"
 
     return Ok(CallContext {
@@ -199,8 +201,8 @@ pub fn extract_call_context(
     })
 }
 
-pub fn check_payload_size_413(req: HttpRequest, max_body_bytes: i64, expected_major: i64) -> Option[HttpResponse] {
-    if max_body_bytes > 0 && req.body.len() > max_body_bytes {
+pub fn check_payload_size_413(body_len: i64, max_body_bytes: i64, expected_major: i64) -> Option[HttpResponse] {
+    if max_body_bytes > 0 && body_len > max_body_bytes {
         return Some(encode_protocol_error_response(
             413, "PayloadTooLarge",
             "request body exceeds limit of " + fmt_i64(max_body_bytes) + " bytes",
@@ -210,7 +212,39 @@ pub fn check_payload_size_413(req: HttpRequest, max_body_bytes: i64, expected_ma
     return None
 }
 
-pub fn build_http_request_headers(ctx: CallContext, bearer_token: String) -> String {
+/// Returns true iff `value` contains only valid HTTP field-value octets
+/// (HTAB 0x09, SP 0x20, VCHAR 0x21..0x7E, and obs-text 0x80..0xFF).
+/// Rejects NUL (0x00), CR (0x0D), LF (0x0A), all other ASCII control characters
+/// (0x01..0x08, 0x0B..0x1F), and DEL (0x7F).
+pub fn is_valid_http_header_value(value: String) -> bool {
+    let n = byte_len(value)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(value, i)
+        if b < 0 || (b < 32 && b != 9) || b == 127 || b > 255 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Validates a single outbound HTTP header value, returning an explicit error
+/// naming the offending header on failure without stripping invalid characters.
+pub fn validate_http_header_value(header_name: String, value: String) -> Result[void, String] {
+    if !is_valid_http_header_value(value) {
+        return Err("invalid HTTP header value for " + header_name + ": contains disallowed control character")
+    }
+    return Ok(void)
+}
+
+pub fn try_build_http_request_headers(ctx: CallContext, bearer_token: String) -> Result[String, String] {
+    validate_http_header_value(HEADER_AUTHORIZATION, bearer_token) catch e { return Err(e) }
+    validate_http_header_value(HEADER_PRINCIPAL, ctx.principal) catch e { return Err(e) }
+    validate_http_header_value(HEADER_POLICY_REV, ctx.policy_revision) catch e { return Err(e) }
+    validate_http_header_value(HEADER_TRACE_ID, ctx.trace_id) catch e { return Err(e) }
+    validate_http_header_value(HEADER_REQUEST_ID, ctx.request_id) catch e { return Err(e) }
+    validate_http_header_value(HEADER_IDEMPOTENCY_KEY, ctx.idempotency_key) catch e { return Err(e) }
     let mut h = HEADER_PROTOCOL_MAJOR + ": " + fmt_i64(ctx.protocol_major) + "\r\n"
     if byte_len(bearer_token) > 0 {
         h = h + HEADER_AUTHORIZATION + ": Bearer " + bearer_token + "\r\n"
@@ -226,10 +260,17 @@ pub fn build_http_request_headers(ctx: CallContext, bearer_token: String) -> Str
     h = h + HEADER_BUDGET_UNITS + ": " + fmt_i64(ctx.budget_units) + "\r\n"
     let cancel_str = if ctx.cancelled { "true" } else { "false" }
     h = h + HEADER_CANCELLED + ": " + cancel_str + "\r\n"
-    return h
+    return Ok(h)
 }
 
-pub fn decode_http_response_envelope(resp: HttpResponse, expected_major: i64) -> Result[String, HttpEnvelopeErr] {
+pub fn build_http_request_headers(ctx: CallContext, bearer_token: String) -> String {
+    return try_build_http_request_headers(ctx, bearer_token) catch e {
+        assert_msg(false, e)
+        return ""
+    }
+}
+
+pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i64) -> Result[String, HttpEnvelopeErr] {
     if resp.body.len() == 0 {
         return Err(HttpEnvelopeErr.Delivery(
             DeliveryError.response_lost(resp.status, "empty HTTP response body")
@@ -361,11 +402,19 @@ pub fn send_loopback_http(
 ) -> Result[HttpResponse, DeliveryError] {
     trace.record_http()
     trace.record_wire_codec()
-    let conn = HttpClientConn.connect_loopback(port) catch {
+    if port <= 0 || port > 65535 {
+        return Err(DeliveryError.unreachable("invalid loopback port"))
+    }
+    let Some(verb) = HttpMethod.parse(method) else {
+        return Err(DeliveryError.unreachable("unsupported HTTP method"))
+    }
+    let headers = try_build_http_request_headers(ctx, bearer_token) catch msg {
+        return Err(DeliveryError.unreachable(msg))
+    }
+    let conn = HttpClientConn.connect_loopback(builtin.lossy_to[u16](port)) catch {
         return Err(DeliveryError.unreachable("failed to connect to loopback HTTP port " + fmt_i64(port)))
     }
-    let headers = build_http_request_headers(ctx, bearer_token)
-    let resp = conn.request_with_headers(method, path, headers, "application/json", body_json) catch {
+    let resp = conn.request_with_headers(verb, path, headers, "application/json", body_json) catch {
         conn.close()
         return Err(DeliveryError.response_lost(0, "HTTP request failed or response lost"))
     }

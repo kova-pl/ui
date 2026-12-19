@@ -1,0 +1,405 @@
+//! Deterministic End-to-End Incremental Chain Benchmark (`Track U-D / U14`).
+//!
+//! Measures per-frame latency (`ns/frame`), dirty-tier stage counts (`layout_runs`,
+//! `layout_cache_hits`, `paint_rerecords`, `slot_fast_updates`, `tree_rebuilds`), and GPU
+//! partial-damage pixel-write savings across:
+//! 1. `DIRTY_COMPOSITE` 120Hz animation (`VersionedPaintSlot` / `apply_translate_slot_fast`);
+//! 2. `DIRTY_PAINT` color-only updates (zero layout pass, layout cache reused);
+//! 3. `DIRTY_LAYOUT` localized text resize (zero tree rebuild, sibling subtrees untouched);
+//! 4. `VariableVirtualList` + `Collection` keyed row edit & `IndependentScrollDomain` ring-scroll.
+
+package main
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.time.{Instant}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
+    FieldPathId,
+    ReactiveGraph,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.collection.{Collection}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_NONE,
+    DrawnComponentSpec,
+    DrawnComponentStore,
+    DrawnStage,
+    ViewportSizingMode,
+    classify_dirty_tier_bits,
+}
+import x.ui.effects.{io}
+import x.ui.hybrid.{
+    DamageRectPx,
+    Extent,
+    PresentClockSource,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{
+    IncrementalChainOracle,
+    IncrementalChainStep,
+    damage_rect_from_surface_rect_offset,
+}
+import x.ui.model.{ModelHost}
+import x.ui.paint.{Paint, Painter}
+import x.ui.retained_recording.{RetainedRecordingArena, SubtreePlacement}
+import x.ui.scroll_domain.{IndependentScrollDomain}
+import x.ui.store.{Lens}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+const BENCH_W: u32 = 160
+const BENCH_H: u32 = 120
+const BENCH_BG: u32 = 0x0b1120ff
+
+struct BenchState {
+    anim_x: f64,
+    tint_rgba: i64,
+    label_chars: i64,
+}
+
+struct BenchProps {
+    kind: i32,
+}
+
+struct BenchDomain {
+    tint_rgba: u32,
+    chars: i32,
+    anim_x: f32,
+}
+
+struct BenchLayout {
+    w: i32,
+    h: i32,
+}
+
+struct BenchRow {
+    color: Lens[i64],
+}
+
+fn bench_caps() -> SurfaceBackendCaps {
+    return SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+}
+
+fn bench_widget_spec(sizing: ViewportSizingMode, init_tint: u32, init_chars: i32) -> DrawnComponentSpec[BenchProps, BenchDomain, BenchLayout] {
+    return DrawnComponentSpec[BenchProps, BenchDomain, BenchLayout] {
+        sizing_mode: sizing,
+        init_domain: |_p: BenchProps| BenchDomain { tint_rgba: init_tint, chars: init_chars, anim_x: 0.0 },
+        init_layout_cache: || BenchLayout { w: 48, h: 20 },
+        on_props_updated: |_o: BenchProps, _n: BenchProps, d: BenchDomain| (d, DRAWN_DIRTY_NONE),
+        measure_external: |stage: DrawnStage, p: BenchProps, dom: BenchDomain, limit: Extent| {
+            let deps = stage.record()
+            let ext = if p.kind == 0 {
+                Extent { width: limit.width, height: 20 }
+            } else {
+                let raw_w: i32 = 24 + dom.chars * 4
+                let min_w: i32 = 28
+                let w: i32 = if raw_w < min_w { min_w } else if raw_w > limit.width { limit.width } else { raw_w }
+                Extent { width: w, height: 20 }
+            }
+            return (move deps, Ok(ext))
+        },
+        layout_internal: |stage: DrawnStage, _p: BenchProps, _dom: BenchDomain, bounds: Extent, _prev: BenchLayout| {
+            let deps = stage.record()
+            return (move deps, Ok(BenchLayout { w: bounds.width, h: bounds.height }))
+        },
+        paint_stage: |stage: DrawnStage, p: BenchProps, dom: BenchDomain, lc: BenchLayout, _ext: Extent, painter: Painter| {
+            let deps = stage.record()
+            let fw = builtin.lossy_to[f32](lc.w)
+            let fh = builtin.lossy_to[f32](lc.h)
+            painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.tint_rgba))
+            if p.kind == 1 {
+                let sx = painter.alloc_slot(dom.anim_x) catch { return (move deps, Err("sx")) }
+                let sy = painter.alloc_slot(0.0) catch { return (move deps, Err("sy")) }
+                painter.with_slot_translate(Some(sx), Some(sy), dom.anim_x, 0.0, |pt: Painter| {
+                    pt.draw_rect(SurfaceRect { x: 4.0, y: 4.0, w: 6.0, h: 12.0 }, Paint.fill(0x22c55eff))
+                })
+            }
+            return (move deps, Ok(void))
+        },
+        project_semantics: |stage: DrawnStage, _p: BenchProps, _d: BenchDomain, _lc: BenchLayout, _e: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(Vec[VirtualAccessNode].new()))
+        },
+        compute_ime_geometry: |stage: DrawnStage, _p: BenchProps, _d: BenchDomain, _lc: BenchLayout, _e: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(SurfaceRect { x: 0.0, y: 0.0, w: 2.0, h: 12.0 }))
+        },
+        on_unmount: None,
+    }
+}
+
+@io
+fn run_widget_tier_bench(write: WriteCtx, app: AppScopes) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[BenchState].mount(scope, 1) catch { assert(false); return }
+    defer host.drop()
+    let model = host.create(BenchState { anim_x: 0.0, tint_rgba: 0x1e293bff, label_chars: 6 }) catch { assert(false); return }
+
+    let anim_f = model.field_at[f64](FieldPathId.of1(1), |s: BenchState| -> f64 { return s.anim_x })
+    let tint_f = model.field_at[i64](FieldPathId.of1(2), |s: BenchState| -> i64 { return s.tint_rgba })
+    let chars_f = model.field_at[i64](FieldPathId.of1(3), |s: BenchState| -> i64 { return s.label_chars })
+
+    let cur_anim = UnsafeCell[f64].new(0.0)
+    let cur_tint = UnsafeCell[i64].new(0x1e293bff)
+    let cur_chars = UnsafeCell[i64].new(6)
+
+    let _ = host.subscribe[f64](anim_f, DIRTY_COMPOSITE, |_c: EventCtx, v: f64| { cur_anim.set(v) }) catch { assert(false); return }
+    let _ = host.subscribe[i64](tint_f, DIRTY_PAINT, |_c: EventCtx, v: i64| { cur_tint.set(v) }) catch { assert(false); return }
+    let _ = host.subscribe[i64](chars_f, DIRTY_LAYOUT, |_c: EventCtx, v: i64| { cur_chars.set(v) }) catch { assert(false); return }
+    assert(graph.flush_frame())
+
+    let app_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let mut store = DrawnComponentStore[BenchProps, BenchDomain, BenchLayout].new()
+    let hdr_id = store.mount(app, app_scope, graph, UiKey.Signed(1), 1, BenchProps { kind: 0 }, bench_widget_spec(ViewportSizingMode.FixedExternalViewport, 0x1e293bff, 0)) catch { assert(false); return }
+    let pill_id = store.mount(app, app_scope, graph, UiKey.Signed(2), 1, BenchProps { kind: 1 }, bench_widget_spec(ViewportSizingMode.IntrinsicContent, 0x1d4ed8ff, 6)) catch { assert(false); return }
+
+    let mut fid: u64 = 1
+    let _ = store.begin_frame_barrier(hdr_id, graph, fid) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(pill_id, graph, fid) catch { assert(false); 0 }
+    let hdr_ext = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); Extent { width: 160, height: 20 } }
+    let mut pill_ext = store.run_measure(pill_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); Extent { width: 48, height: 20 } }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+    assert(store.run_place_and_internal_layout(pill_id, graph, pill_ext).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(pill_id, graph).is_ok())
+
+    // 1. DIRTY_COMPOSITE 120Hz animation loop (60 frames)
+    let p_before_comp = store.stats(pill_id) ?? { assert(false); return }
+    let t_comp = Instant.now()
+    let mut ci: i64 = 1
+    let mut comp_dmg_sum: u64 = 0
+    while ci <= 60 {
+        fid = fid + 1
+        let nx = builtin.lossy_to[f64]((ci % 16) * 2)
+        let _ = host.set[f64](anim_f, nx, |mut s: BenchState, v: f64| { s.anim_x = v }) catch { false }
+        let _ = graph.flush_frame()
+        let _ = store.mark_dirty_tier(pill_id, DIRTY_COMPOSITE) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(hdr_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(pill_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext }
+        let _ = store.run_measure(pill_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); pill_ext }
+        assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+        assert(store.run_place_and_internal_layout(pill_id, graph, pill_ext).is_ok())
+        assert(store.run_paint(hdr_id, graph).is_ok())
+        assert(store.run_paint(pill_id, graph).is_ok())
+        let dmg = store.apply_translate_slot_fast(
+            pill_id, 1, 2, builtin.lossy_to[f32](cur_anim.get()), 0.0,
+            SurfaceRect { x: 4.0, y: 4.0, w: 6.0, h: 12.0 },
+        ) catch { assert(false); return }
+        if let Some(dpx) = damage_rect_from_surface_rect_offset(dmg, 8.0, 28.0, BENCH_W, BENCH_H) {
+            comp_dmg_sum = comp_dmg_sum + builtin.to[u64](dpx.width) * builtin.to[u64](dpx.height)
+        }
+        ci = ci + 1
+    }
+    let comp_ns = t_comp.elapsed_ns() / 60
+    let p_after_comp = store.stats(pill_id) ?? { assert(false); return }
+    assert_eq(p_after_comp.internal_layout_runs - p_before_comp.internal_layout_runs, builtin.lossy_to[u64](0))
+    assert_eq(p_after_comp.paint_runs - p_before_comp.paint_runs, builtin.lossy_to[u64](0))
+    assert_eq(p_after_comp.slot_fast_runs - p_before_comp.slot_fast_runs, builtin.lossy_to[u64](60))
+    let comp_full_px = builtin.to[u64](BENCH_W) * builtin.to[u64](BENCH_H) * 60
+    let comp_savings = ((comp_full_px - comp_dmg_sum) * 1000) / comp_full_px
+    println(f"bench_composite: frames=60 ns_per_frame={comp_ns} layout_runs=0 paint_rerecords=0 slot_fast=60 savings_permille={comp_savings}")
+
+    // 2. DIRTY_PAINT color-only loop (30 frames)
+    let h_before_paint = store.stats(hdr_id) ?? { assert(false); return }
+    let p_before_paint = store.stats(pill_id) ?? { assert(false); return }
+    let t_paint = Instant.now()
+    let mut pi: i64 = 1
+    while pi <= 30 {
+        fid = fid + 1
+        let nt: i64 = if (pi % 2) == 0 { 0x1e293bff } else { 0x312e81ff }
+        let _ = host.set[i64](tint_f, nt, |mut s: BenchState, v: i64| { s.tint_rgba = v }) catch { false }
+        let _ = graph.flush_frame()
+        let tint_u32 = builtin.lossy_to[u32](cur_tint.get())
+        let _ = store.mutate_domain(hdr_id, graph, |d: BenchDomain| (
+            BenchDomain { tint_rgba: tint_u32, ..d },
+            classify_dirty_tier_bits(DIRTY_PAINT, ViewportSizingMode.FixedExternalViewport),
+        )) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(hdr_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(pill_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext }
+        let _ = store.run_measure(pill_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); pill_ext }
+        assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+        assert(store.run_place_and_internal_layout(pill_id, graph, pill_ext).is_ok())
+        assert(store.run_paint(hdr_id, graph).is_ok())
+        assert(store.run_paint(pill_id, graph).is_ok())
+        pi = pi + 1
+    }
+    let paint_ns = t_paint.elapsed_ns() / 30
+    let h_after_paint = store.stats(hdr_id) ?? { assert(false); return }
+    let p_after_paint = store.stats(pill_id) ?? { assert(false); return }
+    assert_eq(h_after_paint.internal_layout_runs - h_before_paint.internal_layout_runs, builtin.lossy_to[u64](0))
+    assert_eq(h_after_paint.layout_cache_hits - h_before_paint.layout_cache_hits, builtin.lossy_to[u64](30))
+    assert_eq(p_after_paint.paint_runs - p_before_paint.paint_runs, builtin.lossy_to[u64](0))
+    println(f"bench_paint: frames=30 ns_per_frame={paint_ns} layout_runs=0 layout_cache_hits=60 sibling_paint_runs=0")
+
+    // 3. DIRTY_LAYOUT localized text resize loop (20 frames)
+    let h_before_lay = store.stats(hdr_id) ?? { assert(false); return }
+    let p_before_lay = store.stats(pill_id) ?? { assert(false); return }
+    let t_lay = Instant.now()
+    let mut li: i64 = 1
+    while li <= 20 {
+        fid = fid + 1
+        let nc: i64 = 4 + (li % 12)
+        let _ = host.set[i64](chars_f, nc, |mut s: BenchState, v: i64| { s.label_chars = v }) catch { false }
+        let _ = graph.flush_frame()
+        let chars_i32 = builtin.lossy_to[i32](cur_chars.get())
+        let _ = store.mutate_domain(pill_id, graph, |d: BenchDomain| (
+            BenchDomain { chars: chars_i32, ..d },
+            classify_dirty_tier_bits(DIRTY_LAYOUT, ViewportSizingMode.IntrinsicContent),
+        )) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(hdr_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(pill_id, graph, fid) catch { assert(false); 0 }
+        let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext }
+        pill_ext = store.run_measure(pill_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); pill_ext }
+        assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+        assert(store.run_place_and_internal_layout(pill_id, graph, pill_ext).is_ok())
+        assert(store.run_paint(hdr_id, graph).is_ok())
+        assert(store.run_paint(pill_id, graph).is_ok())
+        li = li + 1
+    }
+    let lay_ns = t_lay.elapsed_ns() / 20
+    let h_after_lay = store.stats(hdr_id) ?? { assert(false); return }
+    let p_after_lay = store.stats(pill_id) ?? { assert(false); return }
+    assert_eq(p_after_lay.internal_layout_runs - p_before_lay.internal_layout_runs, builtin.lossy_to[u64](20))
+    assert_eq(h_after_lay.internal_layout_runs - h_before_lay.internal_layout_runs, builtin.lossy_to[u64](0))
+    assert_eq(h_after_lay.paint_runs - h_before_lay.paint_runs, builtin.lossy_to[u64](0))
+    println(f"bench_layout: frames=20 ns_per_frame={lay_ns} localized_layout_runs=20 sibling_layout_runs=0 sibling_paint_runs=0")
+
+    assert(store.unmount(hdr_id, graph).is_ok())
+    assert(store.unmount(pill_id, graph).is_ok())
+    store.destroy()
+    assert(app.close(app_scope))
+    assert(app.retire(app_scope).is_ok())
+}
+
+@io
+fn run_scroll_list_bench(write: WriteCtx) -> void {
+    let mut graph = write
+    let sw: u32 = 160
+    let sh: u32 = 112
+    let caps = bench_caps()
+
+    let rows = Collection[i64, BenchRow].create(graph)
+    let mut keys = Vec[u64].with_capacity(64)
+    let mut i: i64 = 0
+    while i < 64 {
+        let _ = rows.append(graph, 100 + i, |w: WriteCtx| BenchRow { color: Lens[i64].create(w, 0x94a3b8ff) })
+        keys.push(builtin.lossy_to[u64](100 + i))
+        i = i + 1
+    }
+
+    let vlist = VariableVirtualList.create(64, 16.0, 160.0, 80.0, 32.0, 16, ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    vlist.sync_keyed_items(keys.as_slice(), 16.0)
+    keys.drop()
+
+    let oracle = IncrementalChainOracle.create(sw, sh, 1.0, caps) catch { assert(false); return }
+    let scroll_dom = IndependentScrollDomain.create(1, DamageRectPx { x: 0, y: 0, width: sw, height: sh }, 20, 12, 1024)
+    let arena = RetainedRecordingArena.create()
+
+    let ph = Painter.create(160.0, 112.0) catch { assert(false); return }
+    ph.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 160.0, h: 20.0 }, Paint.fill(0x1e293bff))
+    ph.draw_rect(SurfaceRect { x: 0.0, y: 100.0, w: 160.0, h: 12.0 }, Paint.fill(0x0f172aff))
+    let _ = arena.commit_subtree(10, ph.finish() catch { assert(false); return })
+
+    let pb = Painter.create(160.0, 1024.0) catch { assert(false); return }
+    i = 0
+    while i < 64 {
+        let ry = builtin.lossy_to[f32](i * 16)
+        let bg: u32 = if (i % 2) == 0 { 0x0b1120ff } else { 0x111827ff }
+        pb.draw_rect(SurfaceRect { x: 0.0, y: ry, w: 160.0, h: 16.0 }, Paint.fill(bg))
+        pb.draw_rect(SurfaceRect { x: 10.0, y: ry + 4.0, w: 48.0, h: 8.0 }, Paint.fill(0x94a3b8ff))
+        i = i + 1
+    }
+    let _ = arena.commit_subtree(20, pb.finish() catch { assert(false); return })
+
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+
+    // Warm frame 1
+    let p0 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+    let pl0: [2]SubtreePlacement = [
+        SubtreePlacement { subtree_key: 20, offset_x: 0.0, offset_y: 20.0, clip_rect: Some(SurfaceRect { x: 0.0, y: 20.0, w: 160.0, h: 80.0 }) },
+        SubtreePlacement { subtree_key: 10, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    let mut ti0 = arena.compose_shared_surface_tape(pl0[0..2]) catch { assert(false); return }
+    let mut tr0 = arena.compose_shared_surface_tape(pl0[0..2]) catch { assert(false); return }
+    let _ = oracle.verify_chain_frame(move ti0, move tr0, move p0, IncrementalChainStep { expected_tier: DIRTY_TREE, tree_rebuilds: 1 }, false, BENCH_BG) catch { assert(false); return }
+
+    let t_scr = Instant.now()
+    let mut s: i32 = 0
+    while s < 16 {
+        let delta: i32 = if s < 10 { 16 } else { -16 }
+        let _ = vlist.scroll_by_wheel(builtin.lossy_to[f32](delta))
+        if let Some(move b) = vlist.build_scroll_update_mount_batch() { b.drop() }
+        let ps = scroll_dom.plan_scroll_frame(delta, sw, sh, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+        let sy = scroll_dom.scroll_y_px()
+        let pls: [2]SubtreePlacement = [
+            SubtreePlacement { subtree_key: 20, offset_x: 0.0, offset_y: 20.0 - builtin.lossy_to[f32](sy), clip_rect: Some(SurfaceRect { x: 0.0, y: 20.0, w: 160.0, h: 80.0 }) },
+            SubtreePlacement { subtree_key: 10, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+        ]
+        let mut tis = arena.compose_shared_surface_tape(pls[0..2]) catch { assert(false); return }
+        let mut trs = arena.compose_shared_surface_tape(pls[0..2]) catch { assert(false); return }
+        let vs = oracle.verify_chain_frame(
+            move tis, move trs, move ps,
+            IncrementalChainStep {
+                expected_tier: DIRTY_COMPOSITE,
+                layout_cache_hits: 64,
+                paint_cache_hits: 1,
+                slot_fast_updates: 1,
+            },
+            true, BENCH_BG,
+        ) catch { assert(false); return }
+        assert(vs.tier_invariants_ok && vs.frame.matched)
+        s = s + 1
+    }
+    let scr_ns = t_scr.elapsed_ns() / 16
+    let sum = oracle.summary()
+    assert_eq(sum.oracle_perf.total_mismatched_pixels, builtin.lossy_to[u64](0))
+    println(f"bench_list_ring_scroll: frames=16 ns_per_frame={scr_ns} ring_blits={sum.oracle_perf.ring_scroll_blit_frames} savings_permille={sum.oracle_perf.pixel_write_savings_permille}")
+
+    rows.destroy(graph)
+    vlist.destroy()
+    arena.destroy()
+    scroll_dom.destroy()
+    oracle.destroy()
+}
+
+@io
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let app = AppScopes.create(64, 32) catch { assert(false); return }
+        graph.with_write(|w: WriteCtx| {
+            run_widget_tier_bench(w, app)
+            run_scroll_list_bench(w)
+        })
+        graph.destroy()
+        assert(app.close(app.root()))
+        assert(app.retire(app.root()).is_ok())
+        app.destroy()
+    }
+}

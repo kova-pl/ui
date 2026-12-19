@@ -46,6 +46,7 @@ const UI_SHELL_CORE_FILES = [
 const UI_SHELL_LAZY_FILES = [
   'kova-ui-a11y.mjs',
   'kova-ui-agent.mjs',
+  'kova-ui-webmcp.mjs',
   'web_transfer.mjs',
 ];
 

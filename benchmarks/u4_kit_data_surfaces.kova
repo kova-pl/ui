@@ -1,0 +1,300 @@
+import std.text.{byte_at}
+import x.ui.kit.data_grid_v2.{KitDataGridV2, KitDataGridV2Config}
+import x.ui.surfaces.types.{
+    GridViewport2D, ColumnKey, RowKey, DataGridColumnSpec, DataWindowStore, DataBudgetConfig, LazyTreeNode, TreeNodeKey,
+}
+import x.ui.kit.tree_view.{KitTreeView, KitTreeViewConfig}
+import x.ui.command_palette.{CommandPaletteState, CommandStatus, PaletteCommandEntry, contains_case_folded, fold_ascii_byte}
+import x.ui.kit.workspace_ux_v2.{KitSplitPane, SplitAxis}
+import x.ui.runtime.event_router.{PointerCaptureTable}
+import std.collections.{Vec}
+import std.os.{args}
+import std.time.{Instant}
+
+@io
+fn full_scale() -> bool {
+    let argv = args()
+    let mut i: i64 = 0
+    while i + 1 < argv.len() {
+        if argv[i] == "--scale" {
+            assert(argv[i + 1] == "default" || argv[i + 1] == "smoke")
+            return argv[i + 1] == "default"
+        }
+        i += 1
+    }
+    return false
+}
+
+// FNV-1a over little-endian words.
+fn mix(hash: u64, word: u64) -> u64 {
+    let mut h = hash
+    let mut x = word
+    let mut i = 0
+    while i < 8 {
+        h = (h ^ (x & 255)).wrapping_mul(1099511628211)
+        x = x >> 8
+        i += 1
+    }
+    return h
+}
+
+fn percentile(mut samples: Vec[u64], rank: i64) -> f64 {
+    let mut i: i64 = 1
+    while i < samples.len() {
+        let value = samples[i]
+        let mut j = i
+        while j > 0 && samples[j - 1] > value {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = value
+        i += 1
+    }
+    return builtin.lossy_to[f64](samples[(samples.len() * rank - 1) / 1000]) / 1000.0
+}
+
+@io
+fn report(suite: String, full: bool, hash: u64, mut samples: Vec[u64], metrics: String) {
+    let scale = if full { "default" } else { "smoke" }
+    let mut ns: u64 = 0
+    let mut i: i64 = 0
+    while i < samples.len() {
+        ns += samples[i]
+        i += 1
+    }
+    assert(hash != 0 && ns > 0)
+    let ms = builtin.lossy_to[f64](ns) / 1000000.0
+    let rate = builtin.lossy_to[f64](i) * 1000.0 / ms
+    let p50 = percentile(samples, 500)
+    let p99 = percentile(samples, 990)
+    let p999 = percentile(samples, 999)
+    let open = "{"
+    let close = "}"
+    println(f"UI_BENCH_JSON {open}\"suite\":\"{suite}\",\"scale\":\"{scale}\",\"checksum\":{hash},\"total_ms\":{ms},\"p50_us\":{p50},\"p99_us\":{p99},\"p999_us\":{p999},\"ops_per_sec\":{rate},\"metrics\":{open}{metrics}{close}{close}")
+}
+
+@io
+fn grid_work(rows: i64, frames: i64, mut samples: Vec[u64], seed: u64) -> u64 {
+    let mut hash = seed
+    let mut columns = Vec[DataGridColumnSpec].new()
+    columns.push(DataGridColumnSpec { key: ColumnKey { id: 1, name: "rank" }, title: "Rank" })
+    columns.push(DataGridColumnSpec { key: ColumnKey { id: 2, name: "state" }, title: "State" })
+    let mut grid = KitDataGridV2.create(move columns, KitDataGridV2Config {
+        initial_row_count: rows, viewport: GridViewport2D {},
+    }) catch { assert(false); return 0 }
+    defer grid.destroy()
+    let mut store = DataWindowStore.create(DataBudgetConfig {
+        max_cached_rows: 100, page_size: 100,
+    }) catch { assert(false); return 0 }
+    let _ = grid.click_column_header_sort(0, false) catch { assert(false); return 0 }
+    grid.set_column_filter(1, "open") catch { assert(false); return 0 }
+
+    // The bounded store scans cached rows linearly. Give each page a disjoint
+    // ascending range of six-digit keys, reversed within that page. Concatenating
+    // the sorted pages therefore yields the global ascending projection.
+    let mut base: i64 = 0
+    while base < rows {
+        let gen = store.begin_snapshot_load(Some(rows))
+        let mut candidates = Vec[i64].new()
+        let mut i: i64 = 0
+        while i < 100 {
+            let row = base + i
+            let rank = 100099 + base - i
+            let mut cells = Vec[String].new()
+            cells.push(f"{rank}")
+            cells.push(if i % 2 == 0 { "Open" } else { "Closed" })
+            let key = RowKey { value: builtin.bitcast[u64](row + 1) }
+            let _ = store.apply_snapshot_row(gen, row, key, move cells, Some(rows)) catch { assert(false); return 0 }
+            candidates.push(row)
+            i += 1
+        }
+        let start = Instant.now()
+        let sorted = grid.compute_view_row_indices(mut store, candidates.as_slice())
+        samples.push(builtin.bitcast[u64](start.elapsed_ns()))
+        assert(sorted.len() == 50)
+        i = 0
+        while i < sorted.len() {
+            let row = sorted[i]
+            assert(row == base + 98 - i * 2)
+            grid.view_row_map.push(row)
+            hash = mix(hash, builtin.bitcast[u64](row))
+            i += 1
+        }
+        base += 100
+    }
+    let mut frame: i64 = 0
+    while frame < frames {
+        grid.has_view_projection = frame >= frames / 2
+        let offset = (frame % (frames / 2)) * (grid.effective_row_count() - 20) / (frames / 2 - 1)
+        let clock = Instant.now()
+        grid.scroll_to(0.0, builtin.lossy_to[f32](offset * 24))
+        let window = grid.compute_visible_window()
+        let mut i = window.visible_row_begin
+        assert(i < window.visible_row_end)
+        while i < window.visible_row_end {
+            let row = grid.resolve_source_row(i)
+            assert(row >= 0 && row < rows)
+            hash = mix(hash, builtin.bitcast[u64](row))
+            i += 1
+        }
+        samples.push(builtin.bitcast[u64](clock.elapsed_ns()))
+        frame += 1
+    }
+    return hash
+}
+
+@io
+fn tree_work(nodes: i64, rounds: i64, mut samples: Vec[u64], seed: u64) -> u64 {
+    let mut hash = seed
+    let root = TreeNodeKey { value: 1 }
+    let mut roots = Vec[LazyTreeNode].new()
+    roots.push(LazyTreeNode { key: root, label: "Files", has_children: true })
+    let mut tree = KitTreeView.create(move roots, nodes, KitTreeViewConfig {})
+    let mut children = Vec[LazyTreeNode].new()
+    while children.len() < nodes - 1 {
+        let key = TreeNodeKey { value: builtin.bitcast[u64](children.len() + 2) }
+        children.push(LazyTreeNode { key: key, label: "Document" })
+    }
+    let mut pass: i64 = 0
+    while pass < rounds {
+        let start = Instant.now()
+        assert(tree.provide_children(root, children.as_slice()))
+        assert(tree.visible_count() == nodes)
+        let _ = tree.set_scroll_y(builtin.lossy_to[f32](pass * 520))
+        let (first, last) = tree.visible_range()
+        hash = mix(mix(hash, builtin.bitcast[u64](first)), builtin.bitcast[u64](last))
+        let mut i: i64 = 0
+        while i < tree.visible_count() {
+            hash = mix(hash, tree.tree.visible_nodes[i].key.value)
+            i += 1
+        }
+        let removed = tree.collapse_node(root)
+        assert(removed == nodes - 1 && tree.visible_count() == 1)
+        hash = mix(hash, tree.tree.visible_nodes[0].key.value)
+        samples.push(builtin.bitcast[u64](start.elapsed_ns()))
+        pass += 1
+    }
+    return hash
+}
+
+// Palette search matches substrings. Use it to select eligible commands by
+// first letter, then match non-contiguous keystrokes against their labels.
+fn fuzzy(label: String, query: String) -> bool {
+    let mut i: i64 = 0
+    let mut j: i64 = 0
+    while i < label.len() && j < query.len() {
+        if fold_ascii_byte(builtin.lossy_to[u8](byte_at(label, i))) == builtin.lossy_to[u8](byte_at(query, j)) {
+            j += 1
+        }
+        i += 1
+    }
+    return j == query.len()
+}
+
+@io
+fn palette_work(count: i64, mut samples: Vec[u64], seed: u64) -> (u64, i64) {
+    let palette = CommandPaletteState.create()
+    defer palette.destroy()
+    let mut entries = Vec[PaletteCommandEntry].new()
+    let mut i: i64 = 0
+    while i < count {
+        let label = if i % 3 == 0 { "Open Project" } else if i % 3 == 1 { "Open File" } else { "Close Tab" }
+        let id = f"action.{i}"
+        let status = CommandStatus { enabled: true }
+        let reg = palette.register_command(id, label, "", 0, status)
+        assert(reg == builtin.bitcast[u64](i + 1))
+        entries.push(PaletteCommandEntry { registration: reg, id: id, label: label, status: status })
+        i += 1
+    }
+    palette.open_palette()
+    let queries: []String = ["o", "op", "opn", "opnp", "opnpr", "opnprj", "opnpr", "opnp", "opn", "opnf"]
+    let mut hash = seed
+    let mut fallbacks: i64 = 0
+    for query in queries {
+        let start = Instant.now()
+        let mut matches = palette.search("o", false)
+        // Some 0.5.0 builds return registrations but retain no entries on
+        // the pool-backed receiver. Reapply the public matcher to those
+        // registrations for this global, enabled command set.
+        if matches.len() == 0 {
+            fallbacks += 1
+            i = 0
+            while i < entries.len() {
+                let item = entries[i]
+                if contains_case_folded(item.label, "o") { matches.push(item) }
+                i += 1
+            }
+        }
+        assert(matches.len() == count)
+        let mut hits: u64 = 0
+        i = 0
+        while i < matches.len() {
+            let entry = matches[i]
+            if fuzzy(entry.label, query) {
+                hash = mix(hash, entry.registration)
+                hits += 1
+            }
+            i += 1
+        }
+        let expected = if query == "o" { count } else if query == "op" || query == "opn" {
+            count - count / 3
+        } else if query == "opnf" { count / 3 } else { (count + 2) / 3 }
+        assert(hits == builtin.bitcast[u64](expected))
+        hash = mix(hash, hits)
+        samples.push(builtin.bitcast[u64](start.elapsed_ns()))
+    }
+    return (hash, fallbacks)
+}
+
+fn panes() -> KitSplitPane {
+    let mut pane = KitSplitPane.new(1, SplitAxis.Horizontal, 4.0)
+    assert(pane.add_pane(1, 2, 0.5, 80.0, false))
+    assert(pane.add_pane(1, 3, 0.5, 80.0, false))
+    pane.normalize_group(1)
+    return pane
+}
+
+@io
+fn split_work(frames: i64, mut samples: Vec[u64], seed: u64) -> u64 {
+    let mut pane = panes()
+    let mut restored = panes()
+    let mut captures = PointerCaptureTable.new()
+    assert(pane.on_divider_pointer_down(mut captures, 1, 1, 0, 500.0, 1000.0, 1000))
+    let mut hash = seed
+    let mut previous: f32 = 0.0
+    let mut frame: i64 = 0
+    while frame < frames {
+        let start = Instant.now()
+        let x = builtin.lossy_to[f32](500 + frame)
+        assert(pane.on_divider_pointer_move(mut captures, 1, x))
+        let json = pane.serialize_ratios_json()
+        restored.deserialize_ratios_json(json) catch { assert(false); return 0 }
+        let ratio = restored.pane_ratio(2) ?? { 0.0 }
+        let actual = pane.pane_ratio(2) ?? { 0.0 }
+        assert(ratio > 0.0 && ratio < 1.0 && ratio - actual < 0.001 && actual - ratio < 0.001)
+        assert(ratio > previous)
+        previous = ratio
+        hash = mix(hash, builtin.to[u64](builtin.bitcast[u32](ratio)))
+        samples.push(builtin.bitcast[u64](start.elapsed_ns()))
+        frame += 1
+    }
+    let _ = pane.on_divider_pointer_up(mut captures, 1)
+    assert(!pane.is_dragging())
+    return hash
+}
+
+@io
+fn main() {
+    let full = full_scale()
+    let rows: i64 = if full { 100000 } else { 5000 }
+    let nodes: i64 = if full { 20000 } else { 2000 }
+    let commands: i64 = if full { 10000 } else { 1000 }
+    let frames: i64 = if full { 240 } else { 40 }
+    let mut samples = Vec[u64].new()
+    let mut hash = grid_work(rows, frames, mut samples, 14695981039346656037)
+    hash = tree_work(nodes, frames / 10, mut samples, hash)
+    let (palette_hash, fallbacks) = palette_work(commands, mut samples, hash)
+    hash = split_work(frames, mut samples, palette_hash)
+    report("u4-kit-data-surfaces", full, hash, samples,
+        f"\"rows\":{rows},\"nodes\":{nodes},\"commands\":{commands},\"palette_fallbacks\":{fallbacks}")
+}

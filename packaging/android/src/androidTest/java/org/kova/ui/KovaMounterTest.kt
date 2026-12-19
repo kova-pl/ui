@@ -23,6 +23,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class KovaTestActivity : Activity()
 
@@ -333,6 +334,100 @@ class KovaMounterTest {
         tap(120f)
         assertEquals(2, ordinaryTouches)
         assertEquals(1, transformedTouches)
+    }
+
+    @Test
+    fun gpuSurfaceHandlesBurstPresentNullAndThrowingCallbacksAndDestroy() {
+        val screen = instrumentation.startActivitySync(
+            Intent(instrumentation.targetContext, KovaTestActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        try {
+            lateinit var view: KovaView
+            instrumentation.runOnMainSync {
+                view = KovaView(screen)
+                screen.setContentView(view)
+            }
+            view.mountBatch(batch(0 to 1, 5 to 1))
+            instrumentation.waitForIdleSync()
+
+            fun mountGpu(): KovaGpuView {
+                extension(view, 10, 1) { put(1) }
+                lateinit var gpu: KovaGpuView
+                val ready = CountDownLatch(1)
+                instrumentation.runOnMainSync {
+                    gpu = checkNotNull(view.gpuView(1))
+                    gpu.holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {}
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            ready.countDown()
+                        }
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                    })
+                    if (gpu.holder.surface.isValid) ready.countDown()
+                }
+                assertTrue("GPU surface created", ready.await(5, TimeUnit.SECONDS))
+                return gpu
+            }
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                val gpu = mountGpu()
+                val usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY
+                val buffers = List(5) {
+                    HardwareBuffer.create(64, 64, HardwareBuffer.RGBA_8888, 1, usage)
+                }
+                try {
+                    val burstCount = AtomicInteger(0)
+                    val burstLatch = CountDownLatch(2)
+                    val throwingRuns = AtomicInteger(0)
+                    val throwingLatch = CountDownLatch(1)
+                    val finalCount = AtomicInteger(0)
+                    val finalLatch = CountDownLatch(1)
+
+                    assertTrue(gpu.present(buffers[0], -1, Runnable {
+                        burstCount.incrementAndGet()
+                        burstLatch.countDown()
+                    }))
+                    assertTrue(gpu.present(buffers[1], -1, Runnable {
+                        burstCount.incrementAndGet()
+                        burstLatch.countDown()
+                    }))
+                    assertTrue(gpu.present(buffers[2], -1, null))
+                    assertTrue(gpu.present(buffers[3], -1, Runnable {
+                        throwingRuns.incrementAndGet()
+                        throwingLatch.countDown()
+                        throw RuntimeException("simulated release callback failure")
+                    }))
+                    assertTrue(gpu.present(buffers[4], -1, Runnable {
+                        finalCount.incrementAndGet()
+                        finalLatch.countDown()
+                    }))
+
+                    assertTrue("consecutive callbacks released", burstLatch.await(10, TimeUnit.SECONDS))
+                    assertTrue("throwing callback invoked", throwingLatch.await(10, TimeUnit.SECONDS))
+
+                    extension(view, 10, 1) { put(0) }
+                    assertTrue("final callback released at destroy", finalLatch.await(10, TimeUnit.SECONDS))
+                    assertEquals(2, burstCount.get())
+                    assertEquals(1, throwingRuns.get())
+                    assertEquals(1, finalCount.get())
+
+                    val rejected = AtomicInteger(0)
+                    assertFalse(gpu.present(buffers[0], -1, Runnable { rejected.incrementAndGet() }))
+                    assertEquals(0, rejected.get())
+                    instrumentation.runOnMainSync { assertNull(view.gpuView(1)) }
+
+                    val secondGpu = mountGpu()
+                    assertTrue(secondGpu.present(buffers[0], -1, null))
+                    extension(view, 10, 1) { put(0) }
+                    instrumentation.runOnMainSync { assertNull(view.gpuView(1)) }
+                } finally {
+                    buffers.forEach { it.close() }
+                }
+            }
+        } finally {
+            instrumentation.runOnMainSync { screen.finish() }
+        }
     }
 
     private fun extension(view: KovaView, opcode: Int, payloadSize: Int, payload: ByteBuffer.() -> Unit) {

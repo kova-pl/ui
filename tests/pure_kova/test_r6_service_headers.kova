@@ -1,0 +1,283 @@
+//! Pure-Kova unit tests for R6-02a: unified outbound HTTP header value validation
+//! and pre-connection rejection in x.app.service.http_adapter.
+package tests.pure_kova.test_r6_service_headers
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.http.{HttpServer}
+import std.text.{contains}
+import x.app.service.runtime.{
+    CallContext, DeliveryErrorKind, InvocationTrace,
+}
+import x.app.service.http_adapter.{
+    HEADER_AUTHORIZATION, HEADER_IDEMPOTENCY_KEY, HEADER_POLICY_REV,
+    HEADER_PRINCIPAL, HEADER_REQUEST_ID, HEADER_TRACE_ID,
+    HttpAuthPolicy, build_http_request_headers, extract_call_context,
+    is_valid_http_header_value, send_loopback_http,
+    try_build_http_request_headers, validate_http_header_value,
+}
+
+// Construct the actual control byte even on compilers without hex escapes.
+fn fixture_control(value: u8) -> String {
+    if value == 0 { return "\0" }
+    let mut buf = Bytes.with_capacity(1)
+    buf.push_byte(value) catch { assert(false); return "" }
+    return buf.to_str() catch { assert(false); return "" }
+}
+
+fn valid_ctx() -> CallContext {
+    return CallContext.create(
+        "alice",
+        "pol-v2",
+        "trace-123",
+        "req-456",
+        "idem-789",
+        5000,
+        100,
+        1,
+    )
+}
+
+fn assert_build_rejected(ctx: CallContext, bearer_token: String, expected_header: String, label: String) -> void {
+    match try_build_http_request_headers(ctx, bearer_token) {
+        .Ok(_) => { assert_msg(false, "expected rejection for " + label) },
+        .Err(msg) => {
+            assert_msg(contains(msg, expected_header), "error message must name " + expected_header + " (" + label + "): " + msg)
+        },
+    }
+}
+
+@io
+fn assert_send_rejected_before_connect(
+    port: i64,
+    ctx: CallContext,
+    bearer_token: String,
+    expected_header: String,
+    trace: InvocationTrace,
+    label: String,
+) -> void {
+    match send_loopback_http(port, "POST", "/v1/tasks", ctx, bearer_token, "{}", trace) {
+        .Ok(_) => { assert_msg(false, "send_loopback_http must reject " + label) },
+        .Err(derr) => {
+            match derr.kind {
+                .Unreachable => {},
+                _ => { assert_msg(false, "expected Unreachable DeliveryError for " + label) },
+            }
+            assert_msg(contains(derr.detail, expected_header), "send error must name " + expected_header + " (" + label + "): " + derr.detail)
+            assert_msg(!contains(derr.detail, "failed to connect"), "must reject before connect (" + label + "): " + derr.detail)
+            assert_msg(!contains(derr.detail, "response lost"), "must reject before sending (" + label + "): " + derr.detail)
+        },
+    }
+}
+
+fn test_1_unified_header_value_validator() -> void {
+    // Valid values: empty, printable ASCII, SP (0x20), HTAB (0x09), and valid non-ASCII UTF-8 (obs-text 0x80..0xFF)
+    assert_msg(is_valid_http_header_value(""), "empty header value is valid")
+    assert_msg(is_valid_http_header_value("tok-ok_123.abc/=+"), "printable ASCII token is valid")
+    assert_msg(is_valid_http_header_value("hello world\tvalue"), "SP and HTAB are valid in HTTP field values")
+    assert_msg(is_valid_http_header_value("!~"), "VCHAR boundary 0x21 and 0x7E are valid")
+    assert_msg(is_valid_http_header_value("用户-alice-αβγ-日本語"), "valid non-ASCII UTF-8 (obs-text) is accepted")
+
+    match validate_http_header_value(HEADER_PRINCIPAL, "用户-alice") {
+        .Ok(_) => {},
+        .Err(e) => { assert_msg(false, "valid non-ASCII principal unexpectedly rejected: " + e) },
+    }
+
+    // Disallowed control characters: CR, LF, CRLF, NUL, other CTLs (0x01..0x08, 0x0B..0x1F), and DEL (0x7F)
+    assert_msg(!is_valid_http_header_value("bad\rvalue"), "CR must be rejected")
+    assert_msg(!is_valid_http_header_value("bad\nvalue"), "LF must be rejected")
+    assert_msg(!is_valid_http_header_value("bad\r\nX-Injected: 1"), "CRLF injection must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x00) + "value"), "NUL must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x01) + "value"), "SOH (0x01) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x08) + "value"), "BS (0x08) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x0b) + "value"), "VT (0x0B) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x0c) + "value"), "FF (0x0C) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x1b) + "value"), "ESC (0x1B) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x1f) + "value"), "US (0x1F) must be rejected")
+    assert_msg(!is_valid_http_header_value("bad" + fixture_control(0x7f) + "value"), "DEL (0x7F) must be rejected")
+    assert_msg(!is_valid_http_header_value("用户\r\nX-Injected: 1"), "non-ASCII with embedded CRLF must be rejected")
+    assert_msg(!is_valid_http_header_value("用户" + fixture_control(0x00) + "alice"), "non-ASCII with embedded NUL must be rejected")
+
+    match validate_http_header_value(HEADER_TRACE_ID, "trace\n1") {
+        .Ok(_) => { assert_msg(false, "LF in trace id must be rejected") },
+        .Err(msg) => { assert_msg(contains(msg, HEADER_TRACE_ID), "error names offending header") },
+    }
+    println("  [PASS] Suite 1: Unified HTTP header value validator")
+}
+
+fn test_2_all_six_header_fields_valid_and_invalid() -> void {
+    // Valid baseline: exact header order, CRLF format, and parity with build_http_request_headers
+    let ctx = valid_ctx()
+    let expected =
+        "X-Kova-Service-Major: 1\r\n" +
+        "Authorization: Bearer tok-valid-1\r\n" +
+        "X-Kova-Principal: alice\r\n" +
+        "X-Kova-Policy-Revision: pol-v2\r\n" +
+        "X-Kova-Trace-Id: trace-123\r\n" +
+        "X-Kova-Request-Id: req-456\r\n" +
+        "X-Kova-Idempotency-Key: idem-789\r\n" +
+        "X-Kova-Deadline-Ms: 5000\r\n" +
+        "X-Kova-Budget-Units: 100\r\n" +
+        "X-Kova-Cancelled: false\r\n"
+
+    let checked = try_build_http_request_headers(ctx, "tok-valid-1") catch e {
+        assert_msg(false, "valid headers rejected: " + e)
+        return
+    }
+    let compat = build_http_request_headers(ctx, "tok-valid-1")
+    assert_msg(checked == expected, "header content, order, and CRLF format must remain stable")
+    assert_msg(compat == expected, "build_http_request_headers must remain source-compatible and identical")
+
+    // Optional Bearer and idempotency_key omitted when empty
+    let ctx_no_idem = CallContext.create("alice", "pol-v2", "trace-1", "req-1", "", 0, 0, 1)
+    let hdrs_no_opt = try_build_http_request_headers(ctx_no_idem, "") catch e {
+        assert_msg(false, "empty optional headers rejected: " + e)
+        return
+    }
+    assert_msg(!contains(hdrs_no_opt, "Authorization:"), "empty bearer omits Authorization")
+    assert_msg(!contains(hdrs_no_opt, "X-Kova-Idempotency-Key:"), "empty idempotency_key omits header")
+
+    // Valid non-ASCII values across all 6 string header fields
+    let utf8_ctx = CallContext.create(
+        "用户-alice",
+        "策略-v2",
+        "追踪-αβγ",
+        "请求-日本語",
+        "幂等-ключ",
+        2500,
+        50,
+        1,
+    )
+    let utf8_hdrs = try_build_http_request_headers(utf8_ctx, "令牌-secret") catch e {
+        assert_msg(false, "valid non-ASCII headers rejected: " + e)
+        return
+    }
+    assert_msg(contains(utf8_hdrs, "Authorization: Bearer 令牌-secret\r\n"), "non-ASCII bearer preserved")
+    assert_msg(contains(utf8_hdrs, "X-Kova-Principal: 用户-alice\r\n"), "non-ASCII principal preserved")
+    assert_msg(contains(utf8_hdrs, "X-Kova-Policy-Revision: 策略-v2\r\n"), "non-ASCII policy revision preserved")
+    assert_msg(contains(utf8_hdrs, "X-Kova-Trace-Id: 追踪-αβγ\r\n"), "non-ASCII trace ID preserved")
+    assert_msg(contains(utf8_hdrs, "X-Kova-Request-Id: 请求-日本語\r\n"), "non-ASCII request ID preserved")
+    assert_msg(contains(utf8_hdrs, "X-Kova-Idempotency-Key: 幂等-ключ\r\n"), "non-ASCII idempotency key preserved")
+
+    // 1. Bearer token negatives
+    assert_build_rejected(ctx, "tok\r\nX-Evil: 1", HEADER_AUTHORIZATION, "bearer CRLF")
+    assert_build_rejected(ctx, "tok\rbad", HEADER_AUTHORIZATION, "bearer CR")
+    assert_build_rejected(ctx, "tok\nbad", HEADER_AUTHORIZATION, "bearer LF")
+    assert_build_rejected(ctx, "tok" + fixture_control(0x00) + "bad", HEADER_AUTHORIZATION, "bearer NUL")
+    assert_build_rejected(ctx, "tok" + fixture_control(0x7f) + "bad", HEADER_AUTHORIZATION, "bearer DEL")
+
+    // 2. Principal negatives
+    assert_build_rejected(CallContext.create("alice\r\nX-Evil: 1", "pol-v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_PRINCIPAL, "principal CRLF")
+    assert_build_rejected(CallContext.create("alice\nbob", "pol-v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_PRINCIPAL, "principal LF")
+    assert_build_rejected(CallContext.create("alice" + fixture_control(0x00) + "bob", "pol-v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_PRINCIPAL, "principal NUL")
+    assert_build_rejected(CallContext.create("alice" + fixture_control(0x1b) + "bob", "pol-v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_PRINCIPAL, "principal ESC")
+
+    // 3. Policy revision negatives
+    assert_build_rejected(CallContext.create("alice", "pol\r\nX-Evil: 1", "t", "r", "i", 1, 1, 1), "tok", HEADER_POLICY_REV, "policy_revision CRLF")
+    assert_build_rejected(CallContext.create("alice", "pol\rv2", "t", "r", "i", 1, 1, 1), "tok", HEADER_POLICY_REV, "policy_revision CR")
+    assert_build_rejected(CallContext.create("alice", "pol" + fixture_control(0x00) + "v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_POLICY_REV, "policy_revision NUL")
+    assert_build_rejected(CallContext.create("alice", "pol" + fixture_control(0x0c) + "v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_POLICY_REV, "policy_revision FF")
+
+    // 4. Trace ID negatives
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "trace\r\nX-Evil: 1", "r", "i", 1, 1, 1), "tok", HEADER_TRACE_ID, "trace_id CRLF")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "trace\n1", "r", "i", 1, 1, 1), "tok", HEADER_TRACE_ID, "trace_id LF")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "trace" + fixture_control(0x00) + "1", "r", "i", 1, 1, 1), "tok", HEADER_TRACE_ID, "trace_id NUL")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "trace" + fixture_control(0x01) + "1", "r", "i", 1, 1, 1), "tok", HEADER_TRACE_ID, "trace_id SOH")
+
+    // 5. Request ID negatives
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "req\r\nX-Evil: 1", "i", 1, 1, 1), "tok", HEADER_REQUEST_ID, "request_id CRLF")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "req\r1", "i", 1, 1, 1), "tok", HEADER_REQUEST_ID, "request_id CR")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "req" + fixture_control(0x00) + "1", "i", 1, 1, 1), "tok", HEADER_REQUEST_ID, "request_id NUL")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "req" + fixture_control(0x1f) + "1", "i", 1, 1, 1), "tok", HEADER_REQUEST_ID, "request_id US")
+
+    // 6. Idempotency key negatives
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "r", "idem\r\nX-Evil: 1", 1, 1, 1), "tok", HEADER_IDEMPOTENCY_KEY, "idempotency_key CRLF")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "r", "idem\n1", 1, 1, 1), "tok", HEADER_IDEMPOTENCY_KEY, "idempotency_key LF")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "r", "idem" + fixture_control(0x00) + "1", 1, 1, 1), "tok", HEADER_IDEMPOTENCY_KEY, "idempotency_key NUL")
+    assert_build_rejected(CallContext.create("alice", "pol-v2", "t", "r", "idem" + fixture_control(0x7f) + "1", 1, 1, 1), "tok", HEADER_IDEMPOTENCY_KEY, "idempotency_key DEL")
+
+    println("  [PASS] Suite 2: All 6 string header fields (valid, non-ASCII, and invalid)")
+}
+
+@io
+fn test_3_send_loopback_http_rejects_before_connecting() -> void {
+    // Bind a loopback listener without accepting connections. If send_loopback_http
+    // opened a connection and sent a request, it would block waiting for a response.
+    // Immediate DeliveryError return proves validation runs strictly before connect_loopback.
+    let mut server = HttpServer.bind_loopback() catch {
+        assert_msg(false, "failed to bind loopback test server")
+        return
+    }
+    defer server.close()
+    let port = builtin.to[i64](server.port())
+
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+
+    let base = valid_ctx()
+    assert_send_rejected_before_connect(port, base, "tok\r\nX-Evil: 1", HEADER_AUTHORIZATION, trace, "send bearer CRLF")
+    assert_send_rejected_before_connect(port, CallContext.create("alice\nadmin", "pol-v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_PRINCIPAL, trace, "send principal LF")
+    assert_send_rejected_before_connect(port, CallContext.create("alice", "pol" + fixture_control(0x00) + "v2", "t", "r", "i", 1, 1, 1), "tok", HEADER_POLICY_REV, trace, "send policy_revision NUL")
+    assert_send_rejected_before_connect(port, CallContext.create("alice", "pol-v2", "trace\r1", "r", "i", 1, 1, 1), "tok", HEADER_TRACE_ID, trace, "send trace_id CR")
+    assert_send_rejected_before_connect(port, CallContext.create("alice", "pol-v2", "t", "req" + fixture_control(0x0b) + "1", "i", 1, 1, 1), "tok", HEADER_REQUEST_ID, trace, "send request_id VT")
+    assert_send_rejected_before_connect(port, CallContext.create("alice", "pol-v2", "t", "r", "idem" + fixture_control(0x7f) + "1", 1, 1, 1), "tok", HEADER_IDEMPOTENCY_KEY, trace, "send idempotency_key DEL")
+
+    println("  [PASS] Suite 3: send_loopback_http rejects invalid headers before connecting")
+}
+
+fn test_4_preserved_auth_and_roundtrip_invariants() -> void {
+    // 4a. HttpAuthPolicy.open() accepts requests without bearer token and with any principal
+    let mut open_policy = HttpAuthPolicy.open()
+    let open_ctx = CallContext.create("用户-guest", "策略-v1", "追踪-1", "请求-1", "幂等-1", 1000, 10, 1)
+    let open_hdrs = try_build_http_request_headers(open_ctx, "") catch e {
+        assert_msg(false, "open policy headers failed: " + e)
+        return
+    }
+    match extract_call_context(open_hdrs, 2, 1, mut open_policy, 1024) {
+        .Ok(parsed) => {
+            assert_msg(parsed.principal == "用户-guest", "non-ASCII principal round-trip preserved")
+            assert_msg(parsed.policy_revision == "策略-v1", "non-ASCII policy_revision round-trip preserved")
+            assert_msg(parsed.trace_id == "追踪-1", "non-ASCII trace_id round-trip preserved")
+            assert_msg(parsed.request_id == "请求-1", "non-ASCII request_id round-trip preserved")
+            assert_msg(parsed.idempotency_key == "幂等-1", "non-ASCII idempotency_key round-trip preserved")
+        },
+        .Err(_) => { assert_msg(false, "HttpAuthPolicy.open() must allow unauthenticated request") },
+    }
+
+    // 4b. Empty allowed_principals list still allows any principal when Bearer token matches
+    let empty_principals = Vec[String].new()
+    let mut bearer_any_principal = HttpAuthPolicy.bearer_with_principals("tok-ok", move empty_principals)
+    let any_hdrs = build_http_request_headers(CallContext.create("anyone", "v1", "t", "r", "", 0, 0, 1), "tok-ok")
+    match extract_call_context(any_hdrs, 2, 1, mut bearer_any_principal, 1024) {
+        .Ok(parsed) => { assert_msg(parsed.principal == "anyone", "empty principal allowlist accepts any principal") },
+        .Err(_) => { assert_msg(false, "empty principal allowlist with valid bearer must succeed") },
+    }
+
+    // 4c. Wrong Bearer -> 401; disallowed principal -> 403
+    let mut allowed = Vec[String].new()
+    allowed.push("alice")
+    let mut strict_policy = HttpAuthPolicy.bearer_with_principals("tok-ok", move allowed)
+
+    let bad_tok_hdrs = build_http_request_headers(valid_ctx(), "tok-wrong")
+    match extract_call_context(bad_tok_hdrs, 2, 1, mut strict_policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "wrong bearer must return 401") },
+    }
+
+    let bad_user_hdrs = build_http_request_headers(CallContext.create("mallory", "v1", "t", "r", "", 0, 0, 1), "tok-ok")
+    match extract_call_context(bad_user_hdrs, 2, 1, mut strict_policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 403) },
+        .Ok(_) => { assert_msg(false, "disallowed principal must return 403") },
+    }
+
+    println("  [PASS] Suite 4: Preserved auth policy & non-ASCII round-trip invariants")
+}
+
+@io
+fn main() -> void {
+    test_1_unified_header_value_validator()
+    test_2_all_six_header_fields_valid_and_invalid()
+    test_3_send_loopback_http_rejects_before_connecting()
+    test_4_preserved_auth_and_roundtrip_invariants()
+    println("R6-02a pure-Kova outbound HTTP header validation tests: ALL 4 SUITES PASSED")
+}

@@ -7,10 +7,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
+INBOX = Path('cmd/inbox/main.kova')
+FILTER = Path('tests/pure_kova/test_public_filter.kova')
+BUSINESS_MAIN = Path('examples/business_desktop/main.kova')
+BUSINESS_ACTIVITY = Path('examples/business_desktop/activity.kova')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
 HEADLESS_APP_SDK_SAMPLE = ROOT / 'examples/desktop_sdk/headless_app_sdk_consumer.kova'
 PAINT_SAMPLE = ROOT / 'examples/desktop_sdk/paint_consumer.kova'
@@ -37,15 +42,13 @@ FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalP
 FORBIDDEN_DBX_DOMAIN = re.compile(r'\b(?:Dbx\w*|SqlEngine|QueryPlan|CatalogTable)\b')
 FORBIDDEN_HEADLESS_DEP_PREFIXES = ('x.ui', 'x.infra', 'x.pal', 'x.dev', 'x.tooling')
 FORBIDDEN_HEADLESS_LINK_LIBS = re.compile(
-    r'(?:libgtk|libcairo|libpango|libX11|libwayland|libGL|libEGL|libvulkan|libwgpu|libskia)',
+    r'(?:libgtk|libcairo|libpango|libX11|libwayland|libGL|libEGL|libvulkan|libwgpu|libskia|'
+    r'/(?:AppKit|Cocoa|CoreGraphics|CoreText|Metal|MetalKit|QuartzCore|OpenGL)\.framework/)',
     re.I,
 )
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
 EXPECTED_HEADLESS_PACKAGES = ('x.app.scope', 'x.app.supervisor', 'x.app.handoff')
 EXPECTED_HEADLESS_CLOSURE = ('x/app/scope.kova', 'x/app/supervisor.kova', 'x/app/handoff.kova')
-# KOV-1762 migrated x.ui.Controller -> ControllerId/ControllerStore/MutationTicket; allow legacy
-# test_ui_kit_forms/showcase imports until those UI kit fixtures finish migrating.
-MIGRATING_LEGACY_SYMBOLS = {'x.ui': {'Controller'}}
 
 
 def imports(text):
@@ -58,7 +61,7 @@ def public_only(text, packages):
     for pkg, symbols in imports(text):
         if pkg.startswith('std.'):
             continue
-        allowed = set(packages.get(pkg, ())) | MIGRATING_LEGACY_SYMBOLS.get(pkg, set())
+        allowed = set(packages.get(pkg, ()))
         if pkg not in packages or not symbols or symbols - allowed:
             raise ValueError(f'non-public consumer import {pkg} {sorted(symbols)}')
     if re.search(r'\b(?:extern|kova_gpu_\w+|kova_pal_\w+|kova_ui_host_\w+)\b', text):
@@ -87,9 +90,9 @@ def audit():
     metadata = json.loads((ROOT / CONTRACT).read_bytes())
     assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
     assert metadata.get('schema_version') == '1.3'
-    assert metadata.get('tested_kova') == '0.5.0-breaking'
-    assert metadata.get('compiler_revision') == 'c553379fedce012616b94531eed01b7945a6a616'
-    assert metadata.get('compiler_binary_sha256') == '9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07'
+    assert metadata.get('tested_kova') == '0.5.1-dev-u18'
+    assert metadata.get('compiler_revision') == '31a509e26ae7907953bf3cd682dd403cb19461b5'
+    assert metadata.get('compiler_binary_sha256') == '79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906'
     assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
     header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'
     assert hashlib.sha256(header.read_bytes()).hexdigest() == metadata['host_header_sha256']
@@ -107,6 +110,14 @@ def audit():
             except ValueError as e:
                 raise ValueError(f'{file}: {e}') from e
     packages = metadata['packages']
+    public_only((ROOT / INBOX).read_text(), packages)
+    # Business code may import its own modules. Audit each one against the
+    # installed contract and resolve only exports present in consumer sources.
+    activity = (ROOT / BUSINESS_ACTIVITY).read_text()
+    public_only(activity, packages)
+    module = re.search(r'^package (examples\.\S+)', activity, re.M)[1]
+    exports = re.findall(r'^pub (?:struct|enum|fn|type|const|trait) (\w+)', activity, re.M)
+    public_only((ROOT / BUSINESS_MAIN).read_text(), {**packages, module: exports})
     headless_pkg_set = set(EXPECTED_HEADLESS_PACKAGES)
     headless_text = HEADLESS_APP_SDK_SAMPLE.read_text(encoding='utf8')
     public_only(headless_text, packages)
@@ -214,19 +225,52 @@ def _run_headless_isolated_consumer(compiler, directory, sample_path, expected_m
         out_bin = root / 'headless_app_sdk_consumer_bin'
         subprocess.run([compiler, 'build', 'main.kova', '-o', str(out_bin)],
                        cwd=root, check=True, timeout=180)
-        readelf = shutil.which('readelf')
-        if readelf:
-            dyn = subprocess.run([readelf, '-d', str(out_bin)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-            needed = [line for line in dyn.stdout.splitlines() if '(NEEDED)' in line]
-            for line in needed:
-                assert not FORBIDDEN_HEADLESS_LINK_LIBS.search(line), (
-                    f'headless binary unexpectedly linked renderer/window/GPU library: {line}'
-                )
+        if sys.platform == 'darwin':
+            dyn = subprocess.check_output(['otool', '-L', str(out_bin)], text=True, timeout=30)
+            needed = dyn.splitlines()[1:]
+        elif sys.platform.startswith('linux') and shutil.which('readelf'):
+            dyn = subprocess.check_output(['readelf', '-d', str(out_bin)], text=True, timeout=30)
+            needed = [line for line in dyn.splitlines() if '(NEEDED)' in line]
+        else:
+            print(f"Headless linkage inspection unavailable on {sys.platform}", file=sys.stderr)
+            needed = []
+        for line in needed:
+            assert not FORBIDDEN_HEADLESS_LINK_LIBS.search(line), (
+                f'headless binary unexpectedly linked renderer/window/GPU library: {line}'
+            )
         res = subprocess.run([str(out_bin)], cwd=root, check=True,
                              stdout=subprocess.PIPE, text=True, timeout=120)
         assert expected_marker in res.stdout, res.stdout
         print(f'[headless-isolated] {res.stdout.strip()}')
+
+
+def _run_business_consumers(compiler, directory):
+    """Use only installed files and application sources, without checkout imports."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'downstream'
+        shutil.copytree(directory, root)
+        for rel in (INBOX, FILTER, BUSINESS_MAIN, BUSINESS_ACTIVITY):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / rel, root / rel)
+
+        def drive(source, commands):
+            binary = root / (source.stem if source == FILTER else source.parent.name)
+            subprocess.run([compiler, 'build', str(source), '--verify-llvm', '-o', str(binary)],
+                           cwd=root, check=True, timeout=180)
+            return subprocess.run([str(binary)], input=commands, text=True, cwd=root, check=True,
+                                  stdout=subprocess.PIPE, timeout=60).stdout.splitlines()
+
+        drive(FILTER, '')
+        lines = drive(INBOX, '7x4\n28\nq\n')
+        assert [s.strip() for s in lines if s.startswith('  Unread')] == [
+            'Unread  0', 'Unread  0', 'Unread  4', 'Unread  8'
+        ], lines
+        lines = drive(BUSINESS_MAIN, 'edit\nRosa\nsave\nquit\n')
+        frames = [line.split() for line in lines if line.startswith('frame ')]
+        assert [f[1] for f in frames] == ['0', '1', '2'], frames
+        assert all(int(f[-1]) == 100000 and 0 < int(f[4]) - int(f[3]) < 100 for f in frames), frames
+        assert 'Unsaved changes' in lines and 'Saved · Rosa' in lines, lines
+        print('Installed SDK verified for inbox and desktop business process')
 
 
 def run(directory, paths, compiler):
@@ -235,6 +279,7 @@ def run(directory, paths, compiler):
     for name in paths:
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes(), name
     assert not any(p.is_symlink() for p in directory.rglob('*'))
+    _run_business_consumers(compiler, directory)
     _run_headless_isolated_consumer(
         compiler, directory, HEADLESS_APP_SDK_SAMPLE,
         'desktop-sdk.v1 headless_app_sdk_consumer PASS (KOV-1720)',
@@ -250,7 +295,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, VP_SESSION_SAMPLE, 'vp_session.kova', 'viewport_session_lifecycle PASS')
     _run_one_consumer(compiler, directory, TEXT_MAPPING_SAMPLE, 'text_mapping_consumer.kova', 'fulltext_ax_and_text_mapping PASS')
     _run_one_consumer(compiler, directory, SNAPSHOT_SIGNAL_SAMPLE, 'snapshot_signal_consumer.kova', 'snapshot_signal PASS (KOV-1682)')
-    _run_one_consumer(compiler, directory, DRAWN_COMPONENT_SAMPLE, 'drawn_component_consumer.kova', 'drawn_component_lifecycle PASS (KOV-1683)')
+    _run_one_consumer(compiler, directory, DRAWN_COMPONENT_SAMPLE, 'drawn_component_consumer.kova', 'drawn_component_lifecycle PASS (KOV-1683 + KOV-1763 M2)')
     _run_one_consumer(compiler, directory, RETAINED_RECORDING_SAMPLE, 'retained_recording_consumer.kova', 'retained_recording_and_paintslot_gen PASS (KOV-1684)')
     _run_one_consumer(compiler, directory, SCROLL_DOMAIN_SAMPLE, 'scroll_domain_consumer.kova', 'independent_scroll_domain_damage PASS (KOV-1685)')
     _run_one_consumer(compiler, directory, INCREMENTAL_ORACLE_SAMPLE, 'incremental_oracle_consumer.kova', 'incremental_render_oracle PASS (KOV-1688)')

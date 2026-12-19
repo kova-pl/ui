@@ -51,10 +51,6 @@ class DecppObsAndRuntimeBudgetTest(unittest.TestCase):
                 "packaging/android/CMakeLists.txt",
                 "include/kova/ffi/kova_ui_host_abi.h",
                 "include/kova/pal/kova_scene_pal.h",
-                "third_party/monocypher/monocypher.c",
-                "third_party/monocypher/monocypher.h",
-                "third_party/monocypher/monocypher-ed25519.c",
-                "third_party/monocypher/monocypher-ed25519.h",
             ):
                 dst = fake_repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -83,10 +79,6 @@ class DecppObsAndRuntimeBudgetTest(unittest.TestCase):
                 "packaging/android/CMakeLists.txt",
                 "include/kova/ffi/kova_ui_host_abi.h",
                 "include/kova/pal/kova_scene_pal.h",
-                "third_party/monocypher/monocypher.c",
-                "third_party/monocypher/monocypher.h",
-                "third_party/monocypher/monocypher-ed25519.c",
-                "third_party/monocypher/monocypher-ed25519.h",
             ):
                 dst = fake_repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)

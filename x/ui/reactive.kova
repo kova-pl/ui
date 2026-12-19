@@ -8,8 +8,9 @@
 
 package x.ui
 
-import std.collections.{SlotKey, SlotMap, Vec, slotmap_pack_generation}
-import std.mem.{ArenaMgr, ArenaRef}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import x.ui.effects.{io}
 import reactive_graph
 
@@ -59,18 +60,20 @@ struct NodeHeader {
     dirty_tier: u8 = 0,
     owner_idx: u32 = NO_OWNER,
     version: u64 = 1,
-    value_slot: u32,
+    value_slot: SlotKey,
     generation: u32 = 0,
-    first_sub_edge: i32 = NO_LINK,
-    first_dep_edge: i32 = NO_LINK,
-    next_owned: i32 = NO_LINK,
+    first_sub_edge: i32 = -1,
+    first_dep_edge: i32 = -1,
+    next_owned: i32 = -1,
+    prev_owned: i32 = -1,
+    sub_count: u32 = 0,
+    auto_gc: bool = false,
     value_type: ValueType,
-    value_generation: u64,
     computation: SlotKey = SlotKey { index: -1, generation: 0 },
     checking: bool = false,
-    tracking_edge: i32 = NO_LINK,
-    lost_entry: i32 = NO_LINK,
-    dirty_entry: i32 = NO_LINK,
+    tracking_edge: i32 = -1,
+    lost_entry: i32 = -1,
+    dirty_entry: i32 = -1,
     binding: SlotKey = SlotKey { index: -1, generation: 0 },
     request_generation: u64 = 0,
     request_open: bool = false,
@@ -80,9 +83,9 @@ struct NodeHeader {
 // The sparse index points into the shared edge pool. Ordinary subscriber
 // links also let owner disposal visit every edge incident to the selector.
 struct SelectorBucket {
-    selector: i32 = NO_LINK,
+    selector: i32 = -1,
     key: UiKey = UiKey.Signed(0),
-    head: i32 = NO_LINK,
+    head: i32 = -1,
 }
 
 struct Computation[T] {
@@ -125,191 +128,260 @@ enum CompletionValue {
 struct AsyncCompletion {
     request: AsyncSignal,
     value: CompletionValue,
-    queue_entry: i32 = NO_LINK,
+    queue_entry: i32 = -1,
 }
 
 struct QueueEntry {
     node: i32,
-    prev: i32 = NO_LINK,
-    next: i32 = NO_LINK,
+    prev: i32 = -1,
+    next: i32 = -1,
 }
 
 struct QueueEnds {
-    first: i32 = NO_LINK,
-    last: i32 = NO_LINK,
+    first: i32 = -1,
+    last: i32 = -1,
 }
 
 // Entries can be removed in constant time when an owner unmounts.
 
+// Contexts share graph-owned storage on one engine thread. Operations
+// take the collection exclusively and restore it before any dispatch.
+struct CollectionCell[C] {
+    ptr: *mut CollectionValue[C],
+    busy: UnsafeCell[bool],
+}
+
+@unique
+struct CollectionLease[C] {
+    cell: CollectionCell[C],
+    items: C,
+}
+
+impl[C] Drop for CollectionLease[C] {
+    fn drop(move self) -> void {
+        let CollectionLease { cell: cell, items: move items } = move self
+        cell.put(move items)
+    }
+}
+
+struct CollectionValue[C] {
+    items: C,
+}
+
+impl[C] CollectionCell[C] {
+    fn new(arena: ArenaMgr, move value: C) -> CollectionCell[C] {
+        let busy = with (mem: arena) { UnsafeCell[bool].new(true) }
+        let slot = ArenaRef[CollectionValue[C]].new(arena) ?? {
+            assert(false)
+            return CollectionCell[C] { busy: busy, ptr: unsafe { ptr.from_addr[*mut CollectionValue[C]](0) } }
+        }
+        let cell = CollectionCell[C] {
+            busy: busy,
+            ptr: unsafe { ptr.from_addr[*mut CollectionValue[C]](slot.address()) },
+        }
+        cell.put(move value)
+        return cell
+    }
+
+    @no_suspend
+    fn borrow(self) -> CollectionLease[C] {
+        assert(!self.busy.get())
+        self.busy.set(true)
+        let CollectionValue { items: move value } = unsafe { *self.ptr }
+        return CollectionLease[C] { cell: self, items: move value }
+    }
+
+    @no_suspend
+    fn put(self, move items: C) -> void {
+        unsafe { *self.ptr = CollectionValue[C] { items: move items } }
+        self.busy.set(false)
+    }
+
+    fn destroy(self) -> void {
+        assert(!self.busy.get())
+        self.busy.set(true)
+        unsafe { builtin.drop_in_place[CollectionValue[C]](*self.ptr) }
+    }
+}
+
 struct MapCell[T] {
-    ptr: *mut SlotMap[T],
+    storage: CollectionCell[SlotMap[T]],
 }
 
 impl[T] MapCell[T] {
     fn alloc_in(arena: ArenaMgr) -> MapCell[T] {
-        let r = ArenaRef[SlotMap[T]].new(arena) ?? {
-            assert(false)
-            return MapCell[T] { ptr: unsafe { ptr.from_addr[*mut SlotMap[T]](0) } }
-        }
-        let p = unsafe { ptr.from_addr[*mut SlotMap[T]](r.address()) }
-        unsafe { *p = SlotMap[T].new() }
-        return MapCell[T] { ptr: p }
-    }
-
-    @no_suspend
-    fn get_inner(self, key: SlotKey) -> Option[T] {
-        let map_p = self.ptr
-        return unsafe { map_get_first(*map_p, key) }
+        return MapCell[T] { storage: CollectionCell[SlotMap[T]].new(arena, SlotMap[T].new()) }
     }
 
     @no_suspend
     fn get(self, key: SlotKey) -> Option[T] {
-        return self.get_inner(key)
+        let lease = self.storage.borrow()
+        return lease.items.snapshot_at(key)
     }
 
     @no_suspend
     fn set(self, key: SlotKey, value: T) -> bool {
-        return unsafe { (*self.ptr).replace(key, value) }.is_ok()
+        let mut lease = self.storage.borrow()
+        return lease.items.replace(key, value).is_ok()
     }
 
     @no_suspend
     fn insert(self, value: T) -> SlotKey {
-        return unsafe { (*self.ptr).insert(value) }
+        let mut lease = self.storage.borrow()
+        return lease.items.insert(value)
     }
 
     @no_suspend
     fn remove(self, key: SlotKey) -> Option[T] {
-        return unsafe { (*self.ptr).remove(key) }
+        let mut lease = self.storage.borrow()
+        return lease.items.remove(key)
     }
 
     @no_suspend
     fn contains_key(self, key: SlotKey) -> bool {
-        return unsafe { (*self.ptr).contains_key(key) }
+        let lease = self.storage.borrow()
+        return lease.items.contains_key(key)
     }
 
     @no_suspend
     fn instance_tag(self) -> u64 {
-        return unsafe { (*self.ptr).instance_tag() }
+        let lease = self.storage.borrow()
+        return lease.items.instance_tag()
     }
 
     @no_suspend
     fn key_at(self, index: i64) -> Option[SlotKey] {
-        return unsafe { (*self.ptr).key_at(index) }
+        let lease = self.storage.borrow()
+        return lease.items.key_at(index)
     }
 
     @no_suspend
     fn len(self) -> i64 {
-        return unsafe { (*self.ptr).len() }
+        let lease = self.storage.borrow()
+        return lease.items.len()
+    }
+
+    @no_suspend
+    fn capacity(self) -> i64 {
+        let lease = self.storage.borrow()
+        return lease.items.capacity()
     }
 
     fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[SlotMap[T]](*self.ptr) }
-        }
+        self.storage.destroy()
     }
 }
 
-@no_suspend
-fn map_get_first[T](map: SlotMap[T], key: SlotKey) -> Option[T] {
-    if let Some(s) = map.get(key) {
-        return Some(s[0])
+// Read a graph record by value before dispatch. The temporary slot view
+// never leaves this method, even when the record contains callbacks.
+trait SlotSnapshot {
+    type Item
+    @no_suspend
+    fn snapshot_at(self, key: SlotKey) -> Option[Self.Item]
+}
+
+impl[T] SlotSnapshot for SlotMap[T] {
+    type Item = T
+    @no_suspend
+    fn snapshot_at(self, key: SlotKey) -> Option[T] {
+        if let Some(view) = self.get(key) {
+            return Some(view[0])
+        }
+        return None
     }
-    return None
 }
 
 struct VecCell[T] {
-    ptr: *mut Vec[T],
+    storage: CollectionCell[Vec[T]],
 }
 
 impl[T] VecCell[T] {
     fn alloc_in(arena: ArenaMgr) -> VecCell[T] {
-        let r = ArenaRef[Vec[T]].new(arena) ?? {
-            assert(false)
-            return VecCell[T] { ptr: unsafe { ptr.from_addr[*mut Vec[T]](0) } }
-        }
-        let p = unsafe { ptr.from_addr[*mut Vec[T]](r.address()) }
-        unsafe { *p = Vec[T].new() }
-        return VecCell[T] { ptr: p }
-    }
-
-    fn with_one_in(arena: ArenaMgr, initial: T) -> VecCell[T] {
-        let c = VecCell[T].alloc_in(arena)
-        c.push(initial)
-        return c
+        return VecCell[T] { storage: CollectionCell[Vec[T]].new(arena, Vec[T].new()) }
     }
 
     @no_suspend
     fn index_get(self, index: i64) -> T {
-        return unsafe { (*self.ptr).index_get(index) }
+        let lease = self.storage.borrow()
+        return lease.items.index_get(index)
     }
 
     @no_suspend
     fn set(self, index: i64, value: T) -> bool {
-        return unsafe { (*self.ptr).set(index, value) }
+        let mut lease = self.storage.borrow()
+        return lease.items.set(index, value)
     }
 
     @no_suspend
     fn push(self, value: T) -> void {
-        unsafe { (*self.ptr).push(value) }
+        let mut lease = self.storage.borrow()
+        lease.items.push(value)
     }
 
     @no_suspend
     fn pop(self) -> Option[T] {
-        return unsafe { (*self.ptr).pop() }
+        let mut lease = self.storage.borrow()
+        return lease.items.pop()
     }
 
     @no_suspend
     fn clear(self) -> void {
-        while !unsafe { (*self.ptr).is_empty() } {
-            let _ = unsafe { (*self.ptr).pop() }
+        let mut lease = self.storage.borrow()
+        while !lease.items.is_empty() {
+            let _ = lease.items.pop()
         }
     }
 
     @no_suspend
     fn len(self) -> i64 {
-        return unsafe { (*self.ptr).len() }
+        let lease = self.storage.borrow()
+        return lease.items.len()
     }
 
     @no_suspend
     fn is_empty(self) -> bool {
-        return unsafe { (*self.ptr).is_empty() }
+        let lease = self.storage.borrow()
+        return lease.items.is_empty()
     }
 
     @no_suspend
     fn reserve(self, additional: i64) -> void {
         if additional > 0 {
-            unsafe { (*self.ptr).reserve(builtin.lossy_to[usize](additional)) }
+            let mut lease = self.storage.borrow()
+            lease.items.reserve(builtin.lossy_to[usize](additional))
         }
     }
 
     fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[Vec[T]](*self.ptr) }
-        }
+        self.storage.destroy()
     }
 }
 
+// QueueEnds and GraphState contain only scalar values. The graph arena
+// owns each cell until graph destruction on the engine thread. Read by
+// value and reacquire after callbacks so no mutable view survives reentry.
 struct NodeQueue {
     entries: MapCell[QueueEntry],
-    ends: VecCell[QueueEnds],
+    ends: UnsafeCell[QueueEnds],
 }
 
 struct OwnerScope {
-    parent: i32 = NO_LINK,
+    parent: i32 = -1,
     generation: u32 = 0,
-    first_child: i32 = NO_LINK,
-    next_sibling: i32 = NO_LINK,
-    first_node: i32 = NO_LINK,
+    first_child: i32 = -1,
+    next_sibling: i32 = -1,
+    first_node: i32 = -1,
     disposed: bool = false,
-    prev_sibling: i32 = NO_LINK,
+    prev_sibling: i32 = -1,
 }
 
 struct GraphState {
-    owner: i32 = NO_LINK,
-    tracking: i32 = NO_LINK,
+    owner: i32 = -1,
+    tracking: i32 = -1,
     batch_depth: i64 = 0,
     flushing: bool = false,
     bucket_count: i64 = 0,
+    disposing_depth: i64 = 0,
 }
 
 // Public UI handles carry the 32-bit generation within a WriteCtx or ReadCtx.
@@ -317,8 +389,7 @@ struct GraphState {
 @no_suspend
 fn graph_slot[T](pool: MapCell[T], index: u32, generation: u32) -> SlotKey {
     if generation == 0 { return SlotKey { index: -1, generation: 0 } }
-    let stamp = slotmap_pack_generation(pool.instance_tag(), generation as u64)
-    return SlotKey { index: index as i64, generation: stamp }
+    return SlotKey { index: index as i64, generation: generation, instance: pool.instance_tag() }
 }
 
 @no_suspend
@@ -333,13 +404,6 @@ fn linked_slot[T](pool: MapCell[T], index: i32) -> SlotKey {
 fn link_index(key: SlotKey) -> i32 {
     assert_msg(key.index <= 2147483647, "reactive graph exhausted its link indices")
     return builtin.lossy_to[i32](key.index)
-}
-
-impl NodeHeader {
-    @no_suspend
-    fn value_key(self) -> SlotKey {
-        return SlotKey { index: self.value_slot as i64, generation: self.value_generation }
-    }
 }
 
 // Values occupy native typed slots. In particular, the String slab preserves
@@ -368,13 +432,19 @@ struct GraphStorage {
     bool_computations: MapCell[Computation[bool]],
     str_slab: MapCell[String],
     str_computations: MapCell[Computation[String]],
-    state: VecCell[GraphState],
+    gc_candidates: VecCell[SlotKey],
+    state: UnsafeCell[GraphState],
+    // Retained UI dispatchers check this host-scope cell before dereferencing a
+    // copied WriteCtx. Each graph allocates a distinct cell in the host scope.
+    alive: UnsafeCell[bool],
 }
 
 impl GraphStorage {
     fn create() -> GraphStorage {
-        let arena = ArenaMgr.new(65536)
+        let alive = UnsafeCell[bool].new(true)
+        let arena = ArenaMgr.new(ByteSize.b(65536))
         return GraphStorage {
+            alive: alive,
             arena: arena,
             nodes: MapCell[NodeHeader].alloc_in(arena),
             owners: MapCell[OwnerScope].alloc_in(arena),
@@ -398,17 +468,28 @@ impl GraphStorage {
             bool_computations: MapCell[Computation[bool]].alloc_in(arena),
             str_slab: MapCell[String].alloc_in(arena),
             str_computations: MapCell[Computation[String]].alloc_in(arena),
-            state: VecCell[GraphState].with_one_in(arena, GraphState {}),
+            gc_candidates: VecCell[SlotKey].alloc_in(arena),
+            state: with (mem: arena) {
+                UnsafeCell[GraphState].new(GraphState {
+                    owner: NO_LINK,
+                    tracking: NO_LINK,
+                    batch_depth: 0,
+                    flushing: false,
+                    bucket_count: 0,
+                    disposing_depth: 0,
+                })
+            },
         }
     }
 
     // Destroy once, before releasing the containing memory scope.
     fn destroy(self) -> void {
-        let phase = self.state.index_get(0)
+        let phase = self.state.get()
         assert_msg(!self.is_in_compute_phase() && !phase.flushing, "cannot destroy an active graph")
+        self.alive.set(false)
         let GraphStorage {
-            arena: arena,
-            nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
+            arena: arena, alive: _,
+            nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: _,
             lost: lost, dirty: dirty, dirty_selectors: dirty_selectors,
             ready: ready, bindings: bindings, selector_keys: selector_keys,
             buckets: buckets, bucket_scratch: bucket_scratch,
@@ -417,6 +498,7 @@ impl GraphStorage {
             f64_slab: f64_slab, f64_computations: f64_computations,
             bool_slab: bool_slab, bool_computations: bool_computations,
             str_slab: str_slab, str_computations: str_computations,
+            gc_candidates: gc_candidates,
         } = self
         nodes.destroy()
         owners.destroy()
@@ -440,7 +522,7 @@ impl GraphStorage {
         bool_computations.destroy()
         str_slab.destroy()
         str_computations.destroy()
-        state.destroy()
+        gc_candidates.destroy()
         arena.destroy()
     }
 
@@ -454,14 +536,22 @@ impl GraphStorage {
     fn active_owners(self) -> i64 { return self.owners.len() }
     @no_suspend
     fn is_in_compute_phase(self) -> bool {
-        return self.state.index_get(0).tracking != NO_LINK
+        return self.state.get().tracking != NO_LINK
     }
 
     @no_suspend
     fn owner_at(self, index: i32) -> OwnerScope {
         return self.owners.get(linked_slot(self.owners, index)) ?? {
             assert_msg(false, "missing reactive owner")
-            OwnerScope {}
+            OwnerScope {
+                parent: NO_LINK,
+                generation: 0,
+                first_child: NO_LINK,
+                next_sibling: NO_LINK,
+                first_node: NO_LINK,
+                disposed: false,
+                prev_sibling: NO_LINK,
+            }
         }
     }
 
@@ -472,13 +562,21 @@ impl GraphStorage {
 
     @no_suspend
     fn link_new_owner(self, parent: i32) -> OwnerHandle {
-        let mut owner = OwnerScope { parent: parent }
+        let mut owner = OwnerScope {
+            parent: parent,
+            generation: 0,
+            first_child: NO_LINK,
+            next_sibling: NO_LINK,
+            first_node: NO_LINK,
+            disposed: false,
+            prev_sibling: NO_LINK,
+        }
         if parent != NO_LINK {
             owner.next_sibling = self.owner_at(parent).first_child
         }
         let key = self.owners.insert(owner)
         let index = link_index(key)
-        owner.generation = builtin.truncate[u32](key.generation)
+        owner.generation = key.generation
         let _ = self.owners.set(key, owner)
         if owner.next_sibling != NO_LINK {
             let mut sibling = self.owner_at(owner.next_sibling)
@@ -496,17 +594,17 @@ impl GraphStorage {
     @no_suspend
     fn push_owner(self) -> OwnerHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         let owner = self.link_new_owner(state.owner)
         let index = builtin.lossy_to[i32](owner.idx)
         state.owner = index
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return owner
     }
 
     @no_suspend
     fn current_owner(self) -> Option[OwnerHandle] {
-        let index = self.state.index_get(0).owner
+        let index = self.state.get().owner
         if index == NO_LINK { return None }
         let owner = self.owner_at(index)
         return Some(OwnerHandle { idx: builtin.lossy_to[u32](index), generation: owner.generation })
@@ -522,31 +620,31 @@ impl GraphStorage {
         if self.is_in_compute_phase() { return None }
         let key = graph_slot(self.owners, parent.idx, parent.generation)
         if !self.owners.contains_key(key) { return None }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         let owner = self.link_new_owner(link_index(key))
         state.owner = builtin.lossy_to[i32](owner.idx)
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return Some(owner)
     }
 
     @no_suspend
     fn restore_owner(self, previous: Option[OwnerHandle]) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         state.owner = match previous {
             Some(handle) if self.owner_is_live(handle) => builtin.lossy_to[i32](handle.idx),
             _ => NO_LINK,
         }
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
     fn pop_owner(self) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         if state.owner == NO_LINK { return }
         state.owner = self.owner_at(state.owner).parent
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
@@ -572,6 +670,9 @@ impl GraphStorage {
         if self.is_in_compute_phase() { return false }
         let key = graph_slot(self.owners, handle.idx, handle.generation)
         if !self.owners.contains_key(key) { return false }
+        let mut st = self.state.get()
+        st.disposing_depth += 1
+        self.state.set(st)
         let root = link_index(key)
         let mut index = root
         // Postorder using the tree's own links for the traversal stack.
@@ -585,10 +686,10 @@ impl GraphStorage {
             while node_index != NO_LINK {
                 node_index = self.dispose_node(node_index)
             }
-            let mut state = self.state.index_get(0)
+            let mut state = self.state.get()
             if state.owner == index {
                 state.owner = owner.parent
-                let _ = self.state.set(0, state)
+                self.state.set(state)
             }
             self.unlink_owner(owner)
             owner.disposed = true
@@ -597,12 +698,93 @@ impl GraphStorage {
             if index == root { break }
             index = owner.parent
         }
+        let mut done_st = self.state.get()
+        done_st.disposing_depth -= 1
+        self.state.set(done_st)
+        if done_st.disposing_depth == 0 { self.drain_auto_gc() }
         return true
     }
 
     @no_suspend
+    fn unlink_from_owner(self, index: i32, node: NodeHeader) -> void {
+        if node.owner_idx == NO_OWNER { return }
+        if node.prev_owned != NO_LINK {
+            let mut prev = self.node_at(node.prev_owned)
+            prev.next_owned = node.next_owned
+            self.save_node(node.prev_owned, prev)
+        } else {
+            let owner_idx = builtin.lossy_to[i32](node.owner_idx)
+            if self.owners.key_at(owner_idx as i64).is_some() {
+                let mut owner = self.owner_at(owner_idx)
+                if owner.first_node == index {
+                    owner.first_node = node.next_owned
+                    self.save_owner(owner_idx, owner)
+                }
+            }
+        }
+        if node.next_owned != NO_LINK {
+            let mut next = self.node_at(node.next_owned)
+            next.prev_owned = node.prev_owned
+            self.save_node(node.next_owned, next)
+        }
+    }
+
+    @no_suspend
+    fn drain_auto_gc(self) -> void {
+        let phase = self.state.get()
+        if self.is_in_compute_phase() || phase.disposing_depth != 0 { return }
+        let mut st = phase
+        st.disposing_depth += 1
+        self.state.set(st)
+        while !self.gc_candidates.is_empty() {
+            let Some(key) = self.gc_candidates.pop() else { break }
+            let Some(node) = self.nodes.get(key) else { continue }
+            if node.kind == NODE_SIGNAL && node.auto_gc && node.sub_count == 0 && node.state != DISPOSED {
+                let idx = link_index(key)
+                self.unlink_from_owner(idx, node)
+                let _ = self.dispose_node(idx)
+            }
+        }
+        let mut done_st = self.state.get()
+        done_st.disposing_depth -= 1
+        self.state.set(done_st)
+    }
+
+    @no_suspend
+    fn dispose_single_signal(self, handle: SignalHandle) -> bool {
+        if self.is_in_compute_phase() { return false }
+        let key = graph_slot(self.nodes, handle.idx, handle.generation)
+        let Some(node) = self.nodes.get(key) else { return false }
+        if node.kind != NODE_SIGNAL || node.state == DISPOSED { return false }
+        let mut st = self.state.get()
+        st.disposing_depth += 1
+        self.state.set(st)
+        let idx = link_index(key)
+        self.unlink_from_owner(idx, node)
+        let _ = self.dispose_node(idx)
+        let mut done_st = self.state.get()
+        done_st.disposing_depth -= 1
+        self.state.set(done_st)
+        if done_st.disposing_depth == 0 { self.drain_auto_gc() }
+        return true
+    }
+
+    @no_suspend
+    fn signal_is_live(self, handle: SignalHandle) -> bool {
+        let Some(node) = self.nodes.get(graph_slot(self.nodes, handle.idx, handle.generation)) else { return false }
+        return node.kind == NODE_SIGNAL && node.state != DISPOSED
+    }
+
+    @no_suspend
+    fn signal_subscriber_count(self, handle: SignalHandle) -> i64 {
+        let Some(node) = self.nodes.get(graph_slot(self.nodes, handle.idx, handle.generation)) else { return 0 }
+        if node.kind != NODE_SIGNAL || node.state == DISPOSED { return 0 }
+        return node.sub_count as i64
+    }
+
+    @no_suspend
     fn release_value(self, node: NodeHeader) -> void {
-        let key = node.value_key()
+        let key = node.value_slot
         match node.value_type {
             .Int => {
                 let _ = self.i64_slab.remove(key)
@@ -648,7 +830,7 @@ impl GraphStorage {
         disposed.state = DISPOSED
         self.save_node(index, disposed)
         if node.kind == NODE_SELECTOR {
-            let _ = self.selector_keys.remove(node.value_key())
+            let _ = self.selector_keys.remove(node.value_slot)
         } else {
             self.release_value(node)
         }
@@ -658,16 +840,24 @@ impl GraphStorage {
 
     @no_suspend
     fn insert_node(self, mut node: NodeHeader) -> SlotKey {
-        let index = self.state.index_get(0).owner
+        let index = self.state.get().owner
+        let mut prev_first = NO_LINK
         if index != NO_LINK {
             let owner = self.owner_at(index)
             node.owner_idx = builtin.lossy_to[u32](index)
             node.next_owned = owner.first_node
+            node.prev_owned = NO_LINK
+            prev_first = owner.first_node
         }
         let key = self.nodes.insert(node)
         let linked = link_index(key)
-        node.generation = builtin.truncate[u32](key.generation)
+        node.generation = key.generation
         let _ = self.nodes.set(key, node)
+        if prev_first != NO_LINK {
+            let mut old_first = self.node_at(prev_first)
+            old_first.prev_owned = linked
+            self.save_node(prev_first, old_first)
+        }
         if index != NO_LINK {
             let mut owner = self.owner_at(index)
             owner.first_node = linked
@@ -681,24 +871,23 @@ impl NodeQueue {
     fn create_in(arena: ArenaMgr) -> NodeQueue {
         return NodeQueue {
             entries: MapCell[QueueEntry].alloc_in(arena),
-            ends: VecCell[QueueEnds].with_one_in(arena, QueueEnds {}),
+            ends: with (mem: arena) { UnsafeCell[QueueEnds].new(QueueEnds { first: NO_LINK, last: NO_LINK }) },
         }
     }
 
     fn destroy(self) -> void {
-        let NodeQueue { entries: entries, ends: ends } = self
+        let NodeQueue { entries: entries, ends: _ } = self
         entries.destroy()
-        ends.destroy()
     }
 
     @no_suspend
-    fn first(self) -> i32 { return self.ends.index_get(0).first }
+    fn first(self) -> i32 { return self.ends.get().first }
 
     @no_suspend
     fn entry_at(self, index: i32) -> QueueEntry {
         return self.entries.get(linked_slot(self.entries, index)) ?? {
             assert_msg(false, "missing reactive queue entry")
-            QueueEntry { node: NO_LINK }
+            QueueEntry { node: NO_LINK, prev: NO_LINK, next: NO_LINK }
         }
     }
 
@@ -709,16 +898,16 @@ impl NodeQueue {
 
     @no_suspend
     fn push(self, node: i32) -> i32 {
-        let entry = link_index(self.entries.insert(QueueEntry { node: node }))
+        let entry = link_index(self.entries.insert(QueueEntry { node: node, prev: NO_LINK, next: NO_LINK }))
         self.append(entry)
         return entry
     }
 
     @no_suspend
     fn append(self, index: i32) -> void {
-        let mut ends = self.ends.index_get(0)
+        let mut ends = self.ends.get()
         let entry = self.entry_at(index)
-        self.save_entry(index, QueueEntry { node: entry.node, prev: ends.last })
+        self.save_entry(index, QueueEntry { node: entry.node, prev: ends.last, next: NO_LINK })
         if ends.last != NO_LINK {
             let mut last = self.entry_at(ends.last)
             last.next = index
@@ -727,13 +916,13 @@ impl NodeQueue {
             ends.first = index
         }
         ends.last = index
-        let _ = self.ends.set(0, ends)
+        self.ends.set(ends)
     }
 
     @no_suspend
     fn unlink(self, index: i32) -> void {
         let entry = self.entry_at(index)
-        let mut ends = self.ends.index_get(0)
+        let mut ends = self.ends.get()
         if entry.prev != NO_LINK {
             let mut prev = self.entry_at(entry.prev)
             prev.next = entry.next
@@ -748,7 +937,7 @@ impl NodeQueue {
         } else {
             ends.last = entry.prev
         }
-        let _ = self.ends.set(0, ends)
+        self.ends.set(ends)
     }
 
     @no_suspend
@@ -790,16 +979,16 @@ impl GraphStorage {
     fn grow_buckets(self) -> void {
         let capacity = self.buckets.len()
         let next = if capacity == 0 { 8 } else { capacity * 2 }
-        self.bucket_scratch.reserve(self.state.index_get(0).bucket_count)
+        self.bucket_scratch.reserve(self.state.get().bucket_count)
         let mut index = 0
         while index < capacity {
             let bucket = self.buckets.index_get(index)
             if bucket.selector != NO_LINK { self.bucket_scratch.push(bucket) }
-            let _ = self.buckets.set(index, SelectorBucket {})
+            let _ = self.buckets.set(index, SelectorBucket { selector: NO_LINK, key: UiKey.Signed(0), head: NO_LINK })
             index += 1
         }
         self.buckets.reserve(next)
-        while self.buckets.len() < next { self.buckets.push(SelectorBucket {}) }
+        while self.buckets.len() < next { self.buckets.push(SelectorBucket { selector: NO_LINK, key: UiKey.Signed(0), head: NO_LINK }) }
         index = 0
         while index < self.bucket_scratch.len() {
             let bucket = self.bucket_scratch.index_get(index)
@@ -815,14 +1004,14 @@ impl GraphStorage {
         let mut index = self.find_bucket(edge.src_node, key)
         let head = self.buckets.index_get(index).head
         if head == NO_LINK {
-            let mut state = self.state.index_get(0)
+            let mut state = self.state.get()
             let capacity = self.buckets.len()
             if state.bucket_count >= capacity - capacity / 4 {
                 self.grow_buckets()
                 index = self.find_bucket(edge.src_node, key)
             }
             state.bucket_count += 1
-            let _ = self.state.set(0, state)
+            self.state.set(state)
         } else {
             let mut next = self.edge_at(head)
             next.prev_bucket = edge_index
@@ -871,20 +1060,20 @@ impl GraphStorage {
             index = (index + 1) & mask
             bucket = self.buckets.index_get(index)
         }
-        let _ = self.buckets.set(hole, SelectorBucket {})
-        let mut state = self.state.index_get(0)
+        let _ = self.buckets.set(hole, SelectorBucket { selector: NO_LINK, key: UiKey.Signed(0), head: NO_LINK })
+        let mut state = self.state.get()
         state.bucket_count -= 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
     fn selector_key_for(self, node: NodeHeader) -> Option[UiKey] {
         if node.value_type == ValueType.Int {
-            let value = self.i64_slab.get(node.value_key()) ?? { return None }
+            let value = self.i64_slab.get(node.value_slot) ?? { return None }
             return Some(UiKey.Signed(value))
         }
         if node.value_type == ValueType.Str {
-            let value = self.str_slab.get(node.value_key()) ?? { return None }
+            let value = self.str_slab.get(node.value_slot) ?? { return None }
             return Some(UiKey.Text(value))
         }
         return None
@@ -908,20 +1097,40 @@ impl GraphStorage {
         }
         let slot = self.selector_keys.insert(Some(initial))
         let key = self.insert_node(NodeHeader {
+            last_change_id: 0,
             kind: NODE_SELECTOR,
+            state: CLEAN,
+            dirty_tier: 0,
+            owner_idx: NO_OWNER,
+            version: 1,
+            value_slot: slot,
+            generation: 0,
+            first_sub_edge: NO_LINK,
+            first_dep_edge: NO_LINK,
+            next_owned: NO_LINK,
+            prev_owned: NO_LINK,
+            sub_count: 0,
+            auto_gc: false,
             value_type: ValueType.Bool,
-            value_slot: builtin.lossy_to[u32](slot.index),
-            value_generation: slot.generation,
+            computation: SlotKey { index: -1, generation: 0 },
+            checking: false,
+            tracking_edge: NO_LINK,
+            lost_entry: NO_LINK,
+            dirty_entry: NO_LINK,
+            binding: SlotKey { index: -1, generation: 0 },
+            request_generation: 0,
+            request_open: false,
+            pending_completion: SlotKey { index: -1, generation: 0 },
         })
         let index = link_index(key)
         let _ = self.link_edge(builtin.lossy_to[i32](source.idx), index)
         self.register_leaf(index)
-        return SelectorHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return SelectorHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
     fn prepare_selector(self, index: i32, node: NodeHeader) -> void {
-        let committed_key = self.selector_keys.get(node.value_key()) ?? { return }
+        let committed_key = self.selector_keys.get(node.value_slot) ?? { return }
         let mut next: Option[UiKey] = None
         if node.first_dep_edge != NO_LINK {
             let source = self.node_at(self.edge_at(node.first_dep_edge).src_node)
@@ -930,7 +1139,7 @@ impl GraphStorage {
         if next == committed_key { return }
         self.wake_selector_bucket(index, committed_key)
         self.wake_selector_bucket(index, next)
-        let _ = self.selector_keys.set(node.value_key(), next)
+        let _ = self.selector_keys.set(node.value_slot, next)
         self.bump_version(index)
     }
 
@@ -957,7 +1166,7 @@ impl GraphStorage {
     fn register_leaf(self, index: i32) -> void {
         let mut node = self.node_at(index)
         let queue = self.leaf_queue(node.kind)
-        node.dirty_entry = link_index(queue.entries.insert(QueueEntry { node: index }))
+        node.dirty_entry = link_index(queue.entries.insert(QueueEntry { node: index, prev: NO_LINK, next: NO_LINK }))
         self.save_node(index, node)
         if node.kind != NODE_SELECTOR { self.ready.reserve(self.dirty.entries.len()) }
         if node.state != CLEAN { self.enqueue_leaf(index) }
@@ -976,7 +1185,7 @@ impl GraphStorage {
     ) -> EffectHandle {
         let key = self.register_value(NODE_EFFECT, slab, value_type, initial, computations, op)
         self.register_leaf(link_index(key))
-        return EffectHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return EffectHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
@@ -1034,7 +1243,7 @@ impl GraphStorage {
         binding.last_seen_version = src.version
         let _ = self.bindings.set(node.binding, binding)
         if let Some(key) = edge.selector_key {
-            let committed_key = self.selector_keys.get(src.value_key()) ?? { return false }
+            let committed_key = self.selector_keys.get(src.value_slot) ?? { return false }
             return self.set_binding_value(node, committed_key == Some(key), self.bool_slab)
         }
         return match node.value_type {
@@ -1052,15 +1261,15 @@ impl GraphStorage {
         src: NodeHeader,
         slab: MapCell[T],
     ) -> bool {
-        let value = slab.get(src.value_key()) ?? { return false }
+        let value = slab.get(src.value_slot) ?? { return false }
         return self.set_binding_value(dst, value, slab)
     }
 
     @no_suspend
     fn set_binding_value[T: ReactiveEq](self, dst: NodeHeader, value: T, slab: MapCell[T]) -> bool {
-        let old = slab.get(dst.value_key()) ?? { return false }
+        let old = slab.get(dst.value_slot) ?? { return false }
         if dst.version != 0 && old.reactive_equal(value) { return false }
-        let _ = slab.set(dst.value_key(), value)
+        let _ = slab.set(dst.value_slot, value)
         return true
     }
 
@@ -1115,7 +1324,7 @@ impl GraphStorage {
         computations: MapCell[Computation[T]],
     ) -> void {
         let op = computations.get(node.computation) ?? { return }
-        let value = slab.get(node.value_key()) ?? { return }
+        let value = slab.get(node.value_slot) ?? { return }
         if node.kind == NODE_EFFECT {
             let apply = op.apply ?? { return }
             apply(WriteCtx { graph: self }, value, op.ctx)
@@ -1129,25 +1338,27 @@ impl GraphStorage {
     @no_suspend
     fn begin_batch(self) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         state.batch_depth += 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
-    // Only the outermost end commits. Unbatched writes coalesce until flush_frame.
+    // Only the outermost end commits, and only when no flush is already active.
+    // Writes made during effect apply stay queued for the next flush_frame.
     fn end_batch(self) -> bool {
         if self.is_in_compute_phase() { return false }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         if state.batch_depth == 0 { return false }
         state.batch_depth -= 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
+        if state.batch_depth != 0 || state.flushing { return false }
         return self.flush_frame()
     }
 
     // Pure read-only check for pending work that would cause another flush_frame() pass.
     @no_suspend
     fn has_pending_flush_work(self) -> bool {
-        let state = self.state.index_get(0)
+        let state = self.state.get()
         if state.tracking != NO_LINK || state.batch_depth != 0 { return false }
         return self.async_ready.first() != NO_LINK ||
             self.lost.first() != NO_LINK ||
@@ -1158,7 +1369,7 @@ impl GraphStorage {
     // True if this commit processed pending completions or leaves. Apply writes become
     // inputs to the next commit, so every leaf runs at most once per frame.
     fn flush_frame(self) -> bool {
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         assert_msg(!state.flushing, "E_UI_REENTRANT_FLUSH")
         if state.tracking != NO_LINK || state.batch_depth != 0 { return false }
 
@@ -1166,7 +1377,7 @@ impl GraphStorage {
         self.propagate_lost_dependencies()
         if self.dirty.first() == NO_LINK && self.dirty_selectors.first() == NO_LINK { return completed }
         state.flushing = true
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         self.prepare_leaves()
 
         let mut index = 0
@@ -1179,9 +1390,9 @@ impl GraphStorage {
             index += 1
         }
         self.ready.clear()
-        state = self.state.index_get(0)
+        state = self.state.get()
         state.flushing = false
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return true
     }
 
@@ -1367,6 +1578,13 @@ impl ReactiveGraph {
         action(WriteCtx { graph: self.graph })
     }
 
+    /// Return a host value without an intermediate mutable cell. WriteCtx
+    /// and graph-local references must not be used after graph destruction.
+    @io
+    pub fn with_write_result[R](mut self, action: fn(WriteCtx) -> R) -> R {
+        return action(WriteCtx { graph: self.graph })
+    }
+
     // Causality belongs to the write capability, never a process-global slot.
     @io
     pub fn with_change(mut self, id: u64, action: fn(WriteCtx) -> void) -> void {
@@ -1401,52 +1619,60 @@ impl ReactiveGraph {
 }
 
 impl TrackCtx {
+    @io
+    @no_suspend
+    pub fn graph_is_live(self) -> bool { return self.graph.alive.get() }
+
+    /// Identifies this graph even if two graphs allocate identical node indices and generations.
+    @no_suspend
+    pub fn graph_instance(self) -> u64 { return self.graph.nodes.instance_tag() }
+
     @no_suspend
     @io
     pub fn get_i64(self, handle: SignalHandle) -> Option[i64] {
-        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, true)
+        return self.graph.read_signal[i64](handle, self.graph.i64_slab, ValueType.Int, true)
     }
 
     @no_suspend
     @io
     pub fn pull_memo(self, handle: MemoHandle) -> Option[i64] {
-        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Tracked)
+        return self.graph.read_memo[i64](handle, self.graph.i64_slab, ValueType.Int, MemoRead.Tracked)
     }
 
     @no_suspend
     @io
     pub fn get_f64(self, handle: SignalHandle) -> Option[f64] {
-        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, true)
+        return self.graph.read_signal[f64](handle, self.graph.f64_slab, ValueType.Float, true)
     }
 
     @no_suspend
     @io
     pub fn pull_memo_f64(self, handle: MemoHandle) -> Option[f64] {
-        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Tracked)
+        return self.graph.read_memo[f64](handle, self.graph.f64_slab, ValueType.Float, MemoRead.Tracked)
     }
 
     @no_suspend
     @io
     pub fn get_bool(self, handle: SignalHandle) -> Option[bool] {
-        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, true)
+        return self.graph.read_signal[bool](handle, self.graph.bool_slab, ValueType.Bool, true)
     }
 
     @no_suspend
     @io
     pub fn pull_memo_bool(self, handle: MemoHandle) -> Option[bool] {
-        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Tracked)
+        return self.graph.read_memo[bool](handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Tracked)
     }
 
     @no_suspend
     @io
     pub fn get_str(self, handle: SignalHandle) -> Option[String] {
-        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, true)
+        return self.graph.read_signal[String](handle, self.graph.str_slab, ValueType.Str, true)
     }
 
     @no_suspend
     @io
     pub fn pull_memo_str(self, handle: MemoHandle) -> Option[String] {
-        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Tracked)
+        return self.graph.read_memo[String](handle, self.graph.str_slab, ValueType.Str, MemoRead.Tracked)
     }
 
     @no_suspend
@@ -1461,57 +1687,70 @@ impl TrackCtx {
 
 // Memo peeks return the last computed value, even when it is dirty.
 impl ReadCtx {
+    @io
+    @no_suspend
+    pub fn graph_is_live(self) -> bool { return self.graph.alive.get() }
+
+    /// Identifies this graph even if two graphs allocate identical node indices and generations.
+    @no_suspend
+    pub fn graph_instance(self) -> u64 { return self.graph.nodes.instance_tag() }
+
     @no_suspend
     @io
     pub fn peek_i64(self, handle: SignalHandle) -> Option[i64] {
-        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, false)
+        return self.graph.read_signal[i64](handle, self.graph.i64_slab, ValueType.Int, false)
     }
 
     @no_suspend
     @io
     pub fn peek_memo(self, handle: MemoHandle) -> Option[i64] {
-        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Cached)
+        return self.graph.read_memo[i64](handle, self.graph.i64_slab, ValueType.Int, MemoRead.Cached)
     }
 
     @no_suspend
     @io
     pub fn peek_f64(self, handle: SignalHandle) -> Option[f64] {
-        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, false)
+        return self.graph.read_signal[f64](handle, self.graph.f64_slab, ValueType.Float, false)
     }
 
     @no_suspend
     @io
     pub fn peek_memo_f64(self, handle: MemoHandle) -> Option[f64] {
-        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Cached)
+        return self.graph.read_memo[f64](handle, self.graph.f64_slab, ValueType.Float, MemoRead.Cached)
     }
 
     @no_suspend
     @io
     pub fn peek_bool(self, handle: SignalHandle) -> Option[bool] {
-        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, false)
+        return self.graph.read_signal[bool](handle, self.graph.bool_slab, ValueType.Bool, false)
     }
 
     @no_suspend
     @io
     pub fn peek_memo_bool(self, handle: MemoHandle) -> Option[bool] {
-        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Cached)
+        return self.graph.read_memo[bool](handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Cached)
     }
 
     @no_suspend
     @io
     pub fn peek_str(self, handle: SignalHandle) -> Option[String] {
-        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, false)
+        return self.graph.read_signal[String](handle, self.graph.str_slab, ValueType.Str, false)
     }
 
     @no_suspend
     @io
     pub fn peek_memo_str(self, handle: MemoHandle) -> Option[String] {
-        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Cached)
+        return self.graph.read_memo[String](handle, self.graph.str_slab, ValueType.Str, MemoRead.Cached)
     }
 
     @no_suspend
     @io
     pub fn active_bindings(self) -> i64 { return self.graph.active_bindings() }
+
+    /// Reserved slots, including spare capacity retained after unmount.
+    @no_suspend
+    @io
+    pub fn binding_capacity(self) -> i64 { return self.graph.bindings.capacity() }
 
     @no_suspend
     @io
@@ -1533,11 +1772,32 @@ impl ReadCtx {
 
     @no_suspend
     pub fn binding_slot(self, handle: BindingHandle) -> Option[BindingSlot] { return self.graph.binding_slot(handle) }
+
+    @no_suspend
+    pub fn signal_is_live(self, handle: SignalHandle) -> bool { return self.graph.signal_is_live(handle) }
+
+    @no_suspend
+    pub fn signal_subscriber_count(self, handle: SignalHandle) -> i64 { return self.graph.signal_subscriber_count(handle) }
+
+    @no_suspend
+    pub fn batch_depth(self) -> i64 { return self.graph.state.get().batch_depth }
 }
 
 // Use named compute functions with explicit context to keep the update path
 // free of closure allocation. Refreshing a memo here adds no dependency.
 impl WriteCtx {
+    /// Check on the owner thread before using a retained context. This
+    /// snapshot does not pin the graph across callbacks or thread switches.
+    @io
+    @no_suspend
+    pub fn graph_is_live(self) -> bool {
+        return self.graph.alive.get()
+    }
+
+    /// Identifies this graph even if two graphs allocate identical node indices and generations.
+    @no_suspend
+    pub fn graph_instance(self) -> u64 { return self.graph.nodes.instance_tag() }
+
     @no_suspend
     pub fn current_owner(self) -> Option[OwnerHandle] {
         return self.graph.current_owner()
@@ -1620,7 +1880,45 @@ impl WriteCtx {
     @no_suspend
     @io
     pub fn create_i64(mut self, value: i64) -> SignalHandle {
-        return self.graph.create_signal_value(self.graph.i64_slab, ValueType.Int, value)
+        return self.graph.create_signal_value(self.graph.i64_slab, ValueType.Int, value, false)
+    }
+
+    @no_suspend
+    @io
+    pub fn create_lazy_i64(mut self, value: i64) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.i64_slab, ValueType.Int, value, true)
+    }
+
+    @no_suspend
+    @io
+    pub fn bump_signal_version(mut self, handle: SignalHandle) -> bool {
+        return self.graph.bump_signal_version_node(handle, self.change_id)
+    }
+
+    @no_suspend
+    @io
+    pub fn dispose_signal(mut self, handle: SignalHandle) -> bool {
+        return self.graph.dispose_single_signal(handle)
+    }
+
+    @no_suspend
+    pub fn signal_is_live(self, handle: SignalHandle) -> bool {
+        return self.graph.signal_is_live(handle)
+    }
+
+    @no_suspend
+    pub fn signal_subscriber_count(self, handle: SignalHandle) -> i64 {
+        return self.graph.signal_subscriber_count(handle)
+    }
+
+    @no_suspend
+    pub fn batch_depth(self) -> i64 {
+        return self.graph.state.get().batch_depth
+    }
+
+    @no_suspend
+    pub fn is_in_batch(self) -> bool {
+        return self.graph.state.get().batch_depth > 0
     }
 
     @pure
@@ -1645,7 +1943,7 @@ impl WriteCtx {
             NODE_MEMO, self.graph.i64_slab, ValueType.Int, 0, self.graph.i64_computations,
             Computation[i64] { compute: Some(compute), ctx: ctx },
         )
-        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
@@ -1682,7 +1980,13 @@ impl WriteCtx {
     @no_suspend
     @io
     pub fn create_f64(mut self, value: f64) -> SignalHandle {
-        return self.graph.create_signal_value(self.graph.f64_slab, ValueType.Float, value)
+        return self.graph.create_signal_value(self.graph.f64_slab, ValueType.Float, value, false)
+    }
+
+    @no_suspend
+    @io
+    pub fn create_lazy_f64(mut self, value: f64) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.f64_slab, ValueType.Float, value, true)
     }
 
     @no_suspend
@@ -1700,7 +2004,7 @@ impl WriteCtx {
             NODE_MEMO, self.graph.f64_slab, ValueType.Float, 0.0, self.graph.f64_computations,
             Computation[f64] { compute: Some(compute), ctx: ctx },
         )
-        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
@@ -1737,7 +2041,13 @@ impl WriteCtx {
     @no_suspend
     @io
     pub fn create_bool(mut self, value: bool) -> SignalHandle {
-        return self.graph.create_signal_value(self.graph.bool_slab, ValueType.Bool, value)
+        return self.graph.create_signal_value(self.graph.bool_slab, ValueType.Bool, value, false)
+    }
+
+    @no_suspend
+    @io
+    pub fn create_lazy_bool(mut self, value: bool) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.bool_slab, ValueType.Bool, value, true)
     }
 
     @no_suspend
@@ -1755,7 +2065,7 @@ impl WriteCtx {
             NODE_MEMO, self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
             Computation[bool] { compute: Some(compute), ctx: ctx },
         )
-        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
@@ -1799,7 +2109,13 @@ impl WriteCtx {
     @no_suspend
     @io
     pub fn create_str(mut self, value: String) -> SignalHandle {
-        return self.graph.create_signal_value(self.graph.str_slab, ValueType.Str, value)
+        return self.graph.create_signal_value(self.graph.str_slab, ValueType.Str, value, false)
+    }
+
+    @no_suspend
+    @io
+    pub fn create_lazy_str(mut self, value: String) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.str_slab, ValueType.Str, value, true)
     }
 
     @no_suspend
@@ -1817,7 +2133,7 @@ impl WriteCtx {
             NODE_MEMO, self.graph.str_slab, ValueType.Str, "", self.graph.str_computations,
             Computation[String] { compute: Some(compute), ctx: ctx },
         )
-        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return MemoHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
 
     @no_suspend
@@ -1854,54 +2170,59 @@ impl WriteCtx {
     @no_suspend
     @io
     pub fn refresh_memo(mut self, handle: MemoHandle) -> Option[i64] {
-        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Fresh)
+        return self.graph.read_memo[i64](handle, self.graph.i64_slab, ValueType.Int, MemoRead.Fresh)
     }
 
     @no_suspend
     @io
     pub fn refresh_memo_f64(mut self, handle: MemoHandle) -> Option[f64] {
-        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Fresh)
+        return self.graph.read_memo[f64](handle, self.graph.f64_slab, ValueType.Float, MemoRead.Fresh)
     }
 
     @no_suspend
     @io
     pub fn refresh_memo_bool(mut self, handle: MemoHandle) -> Option[bool] {
-        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Fresh)
+        return self.graph.read_memo[bool](handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Fresh)
     }
 
     @no_suspend
     @io
     pub fn refresh_memo_str(mut self, handle: MemoHandle) -> Option[String] {
-        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Fresh)
+        return self.graph.read_memo[String](handle, self.graph.str_slab, ValueType.Str, MemoRead.Fresh)
     }
 
     @no_suspend
     @io
     pub fn peek_i64(self, handle: SignalHandle) -> Option[i64] {
-        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, false)
+        return self.graph.read_signal[i64](handle, self.graph.i64_slab, ValueType.Int, false)
     }
 
     @no_suspend
     @io
     pub fn peek_f64(self, handle: SignalHandle) -> Option[f64] {
-        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, false)
+        return self.graph.read_signal[f64](handle, self.graph.f64_slab, ValueType.Float, false)
     }
 
     @no_suspend
     @io
     pub fn peek_bool(self, handle: SignalHandle) -> Option[bool] {
-        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, false)
+        return self.graph.read_signal[bool](handle, self.graph.bool_slab, ValueType.Bool, false)
     }
 
     @no_suspend
     @io
     pub fn peek_str(self, handle: SignalHandle) -> Option[String] {
-        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, false)
+        return self.graph.read_signal[String](handle, self.graph.str_slab, ValueType.Str, false)
     }
 
     @no_suspend
     @io
     pub fn active_bindings(self) -> i64 { return self.graph.active_bindings() }
+
+    /// Reserved slots, including spare capacity retained after unmount.
+    @no_suspend
+    @io
+    pub fn binding_capacity(self) -> i64 { return self.graph.bindings.capacity() }
 
     @no_suspend
     @io

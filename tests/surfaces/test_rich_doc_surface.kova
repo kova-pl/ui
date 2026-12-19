@@ -4,18 +4,181 @@
 //! - `InlineEmbedSpec` (`CitationPill` + `MathInlineFallback`) & `MathBlockFallback`
 //! - Sibling `Overlay` `CustomSlotBlock` projection & `VirtualAxBadge` (`<=256` cap)
 //! - Cross-block UTF-16 selection highlights, clipboard text extraction & `Canvas.replay_recording`
+//! - Shared block layout geometry between painting and hit-testing across mixed block kinds & narrow wrapping
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.text.{byte_len}
 import x.ui.canvas.{Canvas}
 import x.ui.paragraph_shaper.{PureTextBackend}
-import x.ui.surfaces.rich_doc_model.{RichDocBlock}
-import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.surfaces.rich_doc_surface.{RichDocFrameOutput, RichDocumentSurface}
 import x.ui.surfaces.types.{
     SurfaceSelectionPoint,
     SurfaceSelectionRange,
     SurfaceThemeTokens,
     ViewportWindowY,
+}
+
+fn verify_first_frame(move frame0: RichDocFrameOutput) {
+    assert_msg(frame0.total_height_px > 900.0, "multi-block document exceeds single viewport")
+    assert_msg(frame0.drawn_block_count > 0 && frame0.culled_block_count > 10, "ViewportWindowY culls offscreen blocks")
+    assert_eq(frame0.overlay_slots.len(), 1)
+    assert_eq(frame0.overlay_slots.index_get(0).slot_key, 5001)
+    assert_msg(frame0.ax_badges.len() > 0 && frame0.ax_badges.len() <= 256, "VirtualAxBadge projected within <=256 cap")
+    frame0.destroy()
+}
+
+fn make_block_with_kind(block_id: u64, kind: RichBlockKind, text: String) -> RichDocBlock {
+    let mut blk = RichDocBlock.paragraph(block_id, text, 14.0, true, 1)
+    blk.kind = kind
+    return move blk
+}
+
+fn verify_shared_block_layout_and_hit_testing(theme: SurfaceThemeTokens) -> void {
+    let surf = RichDocumentSurface.create(520.0, 480, PureTextBackend.Deterministic)
+    defer surf.destroy()
+
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(make_block_with_kind(
+        101,
+        RichBlockKind.BlockQuote { depth: 2 },
+        "Quoted insight with nested indent",
+    ))
+    blocks.push(make_block_with_kind(
+        102,
+        RichBlockKind.ListItem { ordered: true, ordinal: 1, depth: 1, checked: None },
+        "Ordered item nested one level",
+    ))
+    blocks.push(RichDocBlock.code_fence(103, "kova", "let answer = 42", true, 13.0, 1))
+    blocks.push(RichDocBlock.math_fallback(104, "a^2 + b^2 = c^2", 13.0, true, 1))
+    blocks.push(make_block_with_kind(105, RichBlockKind.ThematicBreak, ""))
+    blocks.push(RichDocBlock.custom_slot(106, 7001, "tool-card", 64.0))
+    blocks.push(RichDocBlock.paragraph(107, "Trailing paragraph after mixed blocks", 14.0, true, 1))
+
+    let full_win = ViewportWindowY { top_y: 0.0, bottom_y: 1200.0, overscan_px: 0.0 }
+    let frame = surf.render_window_slice(blocks.as_slice(), full_win, theme)
+    assert_eq(frame.drawn_block_count, 7)
+    assert_eq(frame.culled_block_count, 0)
+    assert_eq(frame.ax_badges.len(), 7)
+    assert_eq(frame.overlay_slots.len(), 1)
+
+    let b0 = frame.ax_badges.index_get(0).local_bounds
+    let b1 = frame.ax_badges.index_get(1).local_bounds
+    let b2 = frame.ax_badges.index_get(2).local_bounds
+    let b3 = frame.ax_badges.index_get(3).local_bounds
+    let b4 = frame.ax_badges.index_get(4).local_bounds
+    let b5 = frame.ax_badges.index_get(5).local_bounds
+    let b6 = frame.ax_badges.index_get(6).local_bounds
+
+    assert_msg(b0.x == 44.0, "BlockQuote depth 2 indents content_x to 44px")
+    assert_msg(b1.x == 48.0, "ListItem depth 1 indents content_x to 48px")
+    assert_msg(b2.x == 26.0, "CodeFence indents content_x to 26px")
+    assert_msg(b3.x == 28.0, "MathBlockFallback indents content_x to 28px")
+    assert_msg(b4.h == 12.0, "ThematicBreak uses 12px height")
+    assert_msg(b5.h == 64.0, "CustomSlotBlock uses explicit 64px height")
+    assert_msg(frame.overlay_slots.index_get(0).y_px == b5.y, "CustomSlotBlock overlay y matches layout metric")
+    assert_msg(b6.x == 16.0, "Trailing paragraph resets content_x to padding_x")
+    assert_msg(b6.y > b5.y + 64.0, "Trailing paragraph reflects cumulative mixed-block heights")
+
+    let misses_before_hit = surf.cache().retained_misses()
+
+    // Left of indented content_x (still right of base padding_x=16) must clamp to utf16_offset 0.
+    let hit_quote_gutter = surf.hit_test_slice(blocks.as_slice(), 24.0, b0.y + b0.h * 0.5, theme)
+    assert_eq(hit_quote_gutter.block_index, 0)
+    assert_eq(hit_quote_gutter.utf16_offset, 0)
+    let hit_quote_mid = surf.hit_test_slice(blocks.as_slice(), b0.x + 80.0, b0.y + b0.h * 0.5, theme)
+    assert_eq(hit_quote_mid.block_index, 0)
+    assert_msg(hit_quote_mid.utf16_offset > 0, "BlockQuote hit inside text advances utf16_offset")
+
+    let hit_list_gutter = surf.hit_test_slice(blocks.as_slice(), 30.0, b1.y + b1.h * 0.5, theme)
+    assert_eq(hit_list_gutter.block_index, 1)
+    assert_eq(hit_list_gutter.utf16_offset, 0)
+    let hit_list_mid = surf.hit_test_slice(blocks.as_slice(), b1.x + 70.0, b1.y + b1.h * 0.5, theme)
+    assert_eq(hit_list_mid.block_index, 1)
+    assert_msg(hit_list_mid.utf16_offset > 0, "ListItem hit inside text advances utf16_offset")
+
+    let hit_code_gutter = surf.hit_test_slice(blocks.as_slice(), 20.0, b2.y + b2.h * 0.5, theme)
+    assert_eq(hit_code_gutter.block_index, 2)
+    assert_eq(hit_code_gutter.utf16_offset, 0)
+    let hit_code_mid = surf.hit_test_slice(blocks.as_slice(), b2.x + 40.0, b2.y + b2.h * 0.5, theme)
+    assert_eq(hit_code_mid.block_index, 2)
+    assert_msg(hit_code_mid.utf16_offset > 0, "CodeFence hit inside padded content advances utf16_offset")
+
+    let hit_math_gutter = surf.hit_test_slice(blocks.as_slice(), 22.0, b3.y + b3.h * 0.5, theme)
+    assert_eq(hit_math_gutter.block_index, 3)
+    assert_eq(hit_math_gutter.utf16_offset, 0)
+    let hit_math_mid = surf.hit_test_slice(blocks.as_slice(), b3.x + 40.0, b3.y + b3.h * 0.5, theme)
+    assert_eq(hit_math_mid.block_index, 3)
+    assert_msg(hit_math_mid.utf16_offset > 0, "MathBlockFallback hit inside padded content advances utf16_offset")
+
+    let hit_hr = surf.hit_test_slice(blocks.as_slice(), 40.0, b4.y + 6.0, theme)
+    assert_eq(hit_hr.block_index, 4)
+    assert_eq(hit_hr.utf16_offset, 0)
+
+    let hit_slot_lower = surf.hit_test_slice(blocks.as_slice(), 40.0, b5.y + 48.0, theme)
+    assert_eq(hit_slot_lower.block_index, 5)
+    assert_eq(hit_slot_lower.utf16_offset, 0)
+
+    let hit_tail_start = surf.hit_test_slice(blocks.as_slice(), b6.x + 1.0, b6.y + b6.h * 0.5, theme)
+    assert_eq(hit_tail_start.block_index, 6)
+    assert_eq(hit_tail_start.utf16_offset, 0)
+    let hit_tail_mid = surf.hit_test_slice(blocks.as_slice(), b6.x + 70.0, b6.y + b6.h * 0.5, theme)
+    assert_eq(hit_tail_mid.block_index, 6)
+    assert_msg(hit_tail_mid.utf16_offset > 0, "Trailing paragraph hit matches cumulative painted Y offset")
+
+    assert_eq(surf.cache().retained_misses(), misses_before_hit)
+
+    surf.set_selection(SurfaceSelectionRange {
+        anchor: hit_quote_mid,
+        focus: hit_tail_mid,
+    })
+    let sel_frame = surf.render_window_slice(blocks.as_slice(), full_win, theme)
+    assert_msg(sel_frame.selection_rect_count >= 2, "cross-block selection spans hit-tested mixed blocks")
+    sel_frame.destroy()
+    let copied = surf.copy_selected_text_slice(blocks.as_slice())
+    assert_msg(byte_len(copied) > 0, "clipboard extraction preserves UTF-16 selection across mixed blocks")
+
+    frame.destroy()
+}
+
+fn verify_narrow_wrap_hit_testing(theme: SurfaceThemeTokens) -> void {
+    let surf = RichDocumentSurface.create(140.0, 320, PureTextBackend.Deterministic)
+    defer surf.destroy()
+
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(make_block_with_kind(
+        201,
+        RichBlockKind.ListItem { ordered: false, ordinal: 0, depth: 2, checked: None },
+        "alpha beta gamma delta epsilon zeta eta theta",
+    ))
+    blocks.push(RichDocBlock.paragraph(202, "After narrow wrapped list item", 14.0, true, 1))
+
+    let full_win = ViewportWindowY { top_y: 0.0, bottom_y: 800.0, overscan_px: 0.0 }
+    let frame = surf.render_window_slice(blocks.as_slice(), full_win, theme)
+    assert_eq(frame.ax_badges.len(), 2)
+
+    let b0 = frame.ax_badges.index_get(0).local_bounds
+    let b1 = frame.ax_badges.index_get(1).local_bounds
+    assert_msg(b0.x == 62.0, "Nested ListItem indents content_x to 62px on narrow surface")
+    assert_msg(b0.h > 48.0, "Indented narrow ListItem wraps across multiple lines")
+
+    let misses_before_hit = surf.cache().retained_misses()
+
+    let hit_first_line = surf.hit_test_slice(blocks.as_slice(), b0.x + 1.0, b0.y + 4.0, theme)
+    assert_eq(hit_first_line.block_index, 0)
+    assert_eq(hit_first_line.utf16_offset, 0)
+
+    let hit_last_line = surf.hit_test_slice(blocks.as_slice(), b0.x + 2.0, b0.y + b0.h - 4.0, theme)
+    assert_eq(hit_last_line.block_index, 0)
+    assert_msg(hit_last_line.utf16_offset > 10, "Bottom wrapped line hit stays in block 0 at wrapped offset")
+
+    let hit_next = surf.hit_test_slice(blocks.as_slice(), b1.x + 24.0, b1.y + 6.0, theme)
+    assert_eq(hit_next.block_index, 1)
+    assert_msg(hit_next.utf16_offset > 0, "Block after narrow wrapped ListItem hits at painted Y offset")
+
+    assert_eq(surf.cache().retained_misses(), misses_before_hit)
+    frame.destroy()
 }
 
 fn main() -> void {
@@ -28,7 +191,7 @@ fn main() -> void {
     let mut p_cite = RichDocBlock.paragraph(2, "Unified RenderTape spine with inline citation  and TeX .", 14.0, true, 1)
     p_cite = p_cite.add_citation_pill(1, 46, "[1.2]", "https://kova.dev/spec#1.2")
     p_cite = p_cite.add_inline_math_fallback(2, 55, "E = mc^2")
-    blocks.push({ let __cp = p_cite; __cp })
+    blocks.push(move p_cite)
     blocks.push(RichDocBlock.math_fallback(3, "\\sum_{i=1}^{N} h_i \\le O(\\log N)", 13.0, true, 1))
     blocks.push(RichDocBlock.custom_slot(4, 5001, "thinking-card", 48.0))
 
@@ -54,14 +217,8 @@ fn main() -> void {
     let cv = Canvas.create(600, 320) catch { assert_msg(false, "canvas"); return }
     assert_msg(cv.replay_recording(rec0).is_ok(), "Canvas.replay_recording replays RichDocumentSurface tape")
     cv.destroy()
+    verify_first_frame(move frame0)
     rec0.destroy()
-
-    assert_msg(frame0.total_height_px > 900.0, "multi-block document exceeds single viewport")
-    assert_msg(frame0.drawn_block_count > 0 && frame0.culled_block_count > 10, "ViewportWindowY culls offscreen blocks")
-    assert_eq(frame0.overlay_slots.len(), 1)
-    assert_eq(frame0.overlay_slots.index_get(0).slot_key, 5001)
-    assert_msg(frame0.ax_badges.len() > 0 && frame0.ax_badges.len() <= 256, "VirtualAxBadge projected within <=256 cap")
-    frame0.destroy()
 
     let misses_after_warmup = surf.cache().retained_misses()
     let tail_pos = blocks.len() - 1
@@ -96,7 +253,9 @@ fn main() -> void {
     let sel_frame = surf.render_window_slice(blocks.as_slice(), top_win, theme)
     assert_msg(sel_frame.selection_rect_count >= 2, "cross-block selection produces rects across blocks 0 and 1")
     sel_frame.destroy()
-    let copied = surf.copy_selected_text_slice(blocks.as_slice())
+    let copied = surf.copy_selected_text(move blocks)
     assert_eq(copied, "Overview\nUnified RenderTape")
 
+    verify_shared_block_layout_and_hit_testing(theme)
+    verify_narrow_wrap_hit_testing(theme)
 }

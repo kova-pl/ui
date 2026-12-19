@@ -1,5 +1,5 @@
 //! Regression gate suite for KOV-1515:
-//! 1. Controller[T] async epoch fence (`stale_mutation`) & post-destroy write/cancel rejection (`unmounted`).
+//! 1. ControllerStore[T] async epoch fence (`stale_mutation`) & post-destroy write/cancel rejection (`unmounted`).
 //! 2. Default-enabled W1229 accessibility lint on bare interactive `View`/`Row`.
 //! 3. Runtime duplicate `UiKey` diagnostic (`E_UI_DUPLICATE_KEY`) in both `Each` and `VirtualList`.
 //! 4. Bounded reactive flush depth cycle error (`E_UI_FLUSH_LIMIT`) in `x/ui/reactive.kova`.
@@ -7,14 +7,15 @@
 package tests.pure_kova.test_kov1515_guards
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr, UnsafeCell}
 import std.process.{current_args}
 import std.text.{contains}
 import x.dev.dev_server.{DevCompileResult, run_dev_with_compiler}
 import x.tooling.fmt.{run_cmd}
 import x.tooling.lint.{lint_source_text}
+import x.ui.controller.{ControllerStore}
 import x.ui.{
-    ChangeMeta, ChangeReason, Controller, Each, EachProps, ListItems, MAX_FLUSH_DEPTH,
+    ChangeMeta, ChangeReason, Each, EachProps, ListItems, MAX_FLUSH_DEPTH,
     ReactiveGraph, Rx, SignalHandle, Text, TextProps, TrackCtx, UiNode, VirtualList,
     VirtualListProps, WriteCtx,
 }
@@ -22,47 +23,49 @@ import x.ui.vocab.{VocabFormatMode, parse_vocab_cli_args, render_vocab_cli}
 
 fn test_controller_epoch_and_destroy_fence() -> void {
     let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
-    let ctrl = Controller[i64].create(10, None, None)
-    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](0))
+    let mut ctrl = ControllerStore[i64].new(1)
+    defer ctrl.drop()
+    let id = ctrl.create(10, None, None)
+    assert_eq((ctrl.current_epoch(id) catch { assert(false); return }), builtin.lossy_to[u64](0))
 
-    let stale = ctrl.issue_epoch()
+    let stale = ctrl.issue_epoch(id) catch { assert(false); return }
     assert_eq(stale.epoch(), builtin.lossy_to[u64](1))
-    let latest = ctrl.issue_epoch()
+    let latest = ctrl.issue_epoch(id) catch { assert(false); return }
     assert_eq(latest.epoch(), builtin.lossy_to[u64](2))
-    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](2))
+    assert_eq((ctrl.current_epoch(id) catch { assert(false); return }), builtin.lossy_to[u64](2))
 
-    match latest.apply_change_at_epoch(20, meta) {
+    match ctrl.commit_ticket(move latest, 20, meta) {
         Ok(_) => {},
         Err(msg) => assert_msg(false, "latest epoch rejected: " + msg),
     }
-    assert_eq(ctrl.value(), 20)
+    assert_eq((ctrl.read_value(id, |n| n) catch { assert(false); return }), 20)
 
     // Slow async callback with stale epoch must be rejected without clobbering newer state.
-    match stale.apply_change_at_epoch(99, meta) {
+    match ctrl.commit_ticket(move stale, 99, meta) {
         Ok(_) => assert_msg(false, "stale epoch write must be rejected"),
         Err(msg) => assert_eq(msg, "stale_mutation"),
     }
-    assert_eq(ctrl.value(), 20)
+    assert_eq((ctrl.read_value(id, |n| n) catch { assert(false); return }), 20)
 
     // Destroy invalidates epoch and blocks all in-flight tickets cleanly without dangling access.
-    let inflight_a = ctrl.issue_epoch()
-    let inflight_b = ctrl.issue_epoch()
-    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](4))
-    ctrl.destroy()
+    let inflight_a = ctrl.issue_epoch(id) catch { assert(false); return }
+    let inflight_b = ctrl.issue_epoch(id) catch { assert(false); return }
+    assert_eq((ctrl.current_epoch(id) catch { assert(false); return }), builtin.lossy_to[u64](4))
+    assert(ctrl.destroy(id))
 
-    match inflight_a.apply_change_at_epoch(30, meta) {
+    match ctrl.commit_ticket(move inflight_a, 30, meta) {
         Ok(_) => assert_msg(false, "post-destroy write must be rejected"),
         Err(msg) => assert_eq(msg, "unmounted"),
     }
-    // Cancelling the final in-flight ticket releases the backing state cleanly.
-    inflight_b.cancel()
+    ctrl.cancel_ticket(move inflight_b)
+    assert_eq(ctrl.in_flight_count(), 0)
 }
 
 fn has_w1229(src: String) -> bool {
     let diags = lint_source_text("", "kov1515_a11y.kova", "", src, false)
     let mut i: i64 = 0
     while i < diags.len() {
-        if { let __ds = diags.as_slice(); __ds[i].code } == "W1229" {
+        if diags.as_slice()[i].code == "W1229" {
             return true
         }
         i += 1
@@ -100,9 +103,9 @@ fn dummy_dev_compile(_entry: String, _out_dir: String) -> DevCompileResult {
 }
 
 fn test_vocab_recipes_contract() -> void {
-    let args = Vec[String].new()
+    let mut args = Vec[String].new()
     args.push("--recipes")
-    let decision = parse_vocab_cli_args(args)
+    let decision = parse_vocab_cli_args(move args)
     assert_eq(decision.exit_code, 0)
     match decision.mode {
         .Recipes => {},
@@ -120,20 +123,20 @@ fn test_vocab_recipes_contract() -> void {
 
     // Verify the exact dev argument (".") succeeds in run_dev_with_compiler --once,
     // while passing a regular file fails with exit code 2 ("dev workspace must be a directory").
-    let dev_dir_args = Vec[String].new()
+    let mut dev_dir_args = Vec[String].new()
     dev_dir_args.push(".")
     dev_dir_args.push("--port")
     dev_dir_args.push("0")
     dev_dir_args.push("--once")
-    let dir_rc = run_dev_with_compiler(dev_dir_args, ".", dummy_dev_compile)
+    let dir_rc = run_dev_with_compiler(move dev_dir_args, ".", dummy_dev_compile)
     assert_eq(dir_rc, 0)
 
-    let dev_file_args = Vec[String].new()
+    let mut dev_file_args = Vec[String].new()
     dev_file_args.push("README.md")
     dev_file_args.push("--port")
     dev_file_args.push("0")
     dev_file_args.push("--once")
-    let file_rc = run_dev_with_compiler(dev_file_args, ".", dummy_dev_compile)
+    let file_rc = run_dev_with_compiler(move dev_file_args, ".", dummy_dev_compile)
     assert_eq(file_rc, 2)
 }
 
@@ -175,67 +178,44 @@ fn test_each_and_virtual_list_unique_and_duplicate_keys(self_exe: String) -> voi
     })
 
     // Negative: duplicate UiKey in Each and VirtualList deterministically aborts with E_UI_DUPLICATE_KEY.
-    let argv1 = Vec[String].new()
+    let mut argv1 = Vec[String].new()
     argv1.push("--child-dup-each")
-    let res1 = run_cmd(self_exe, argv1, "")
+    let res1 = run_cmd(self_exe, move argv1, "")
     assert_msg(res1.code != 0 && contains(res1.stderr + res1.stdout, "E_UI_DUPLICATE_KEY"),
                "Each duplicate UiKey must fail with E_UI_DUPLICATE_KEY")
 
-    let argv2 = Vec[String].new()
+    let mut argv2 = Vec[String].new()
     argv2.push("--child-dup-vlist")
-    let res2 = run_cmd(self_exe, argv2, "")
+    let res2 = run_cmd(self_exe, move argv2, "")
     assert_msg(res2.code != 0 && contains(res2.stderr + res2.stdout, "E_UI_DUPLICATE_KEY"),
                "VirtualList duplicate UiKey must fail with E_UI_DUPLICATE_KEY")
 }
 
-struct CycleCtx {
-    sig: SignalHandle,
-    steps: i64 = 0,
-}
-
-@no_suspend
-fn read_cycle_sig(track: TrackCtx, ctx: i64) -> i64 {
-    let state = unsafe { ptr_load[CycleCtx](ctx, 0) }
-    return track.get_i64(state.sig) ?? 0
-}
-
-fn write_cycle_sig(mut write: WriteCtx, value: i64, ctx: i64) -> void {
-    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
-    state.steps += 1
-    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
-    // Re-dirtying the same signal every frame forms an unbounded reactive loop.
-    let _ = write.set_i64(state.sig, value + 1)
-}
-
-fn write_bounded_once(mut write: WriteCtx, value: i64, ctx: i64) -> void {
-    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
-    state.steps += 1
-    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
-    if value < 3 {
-        let _ = write.set_i64(state.sig, value + 1)
-    }
-}
-
-fn write_exact_limit_64(mut write: WriteCtx, value: i64, ctx: i64) -> void {
-    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
-    state.steps += 1
-    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
-    if value < MAX_FLUSH_DEPTH - 1 {
-        let _ = write.set_i64(state.sig, value + 1)
-    }
+// Retain the counter and signal only for this graph's memory scope.
+fn install_cycle(mut w: WriteCtx, sig: SignalHandle, limit: i64) -> UnsafeCell[i64] {
+    let steps = UnsafeCell[i64].new(0)
+    let _ = w.create_effect(
+        |track: TrackCtx, _: i64| track.get_i64(sig) ?? 0,
+        |ctx: WriteCtx, value: i64, _: i64| {
+            let mut write = ctx
+            steps.set(steps.get() + 1)
+            if limit < 0 || value < limit - 1 {
+                let _ = write.set_i64(sig, value + 1)
+            }
+        }, 0,
+    )
+    return steps
 }
 
 fn run_finite_and_cycle_checks(mut w: WriteCtx) -> void {
     // Positive: finite multi-frame cascade settles cleanly within MAX_FLUSH_DEPTH.
     let owner1 = w.push_owner()
     let sig1 = w.create_i64(0)
-    let ctx1 = keel_typed_alloc_raw[CycleCtx](1)
-    unsafe { ptr_store[CycleCtx](ctx1, 0, CycleCtx { sig: sig1, steps: 0 }) }
-    let _ = w.create_effect(read_cycle_sig, write_bounded_once, ctx1)
+    let ctx1 = install_cycle(mut w, sig1, 4)
     match w.settle() {
         Ok(frames) => {
             assert(frames > 0 && frames < MAX_FLUSH_DEPTH)
-            assert_eq(unsafe { ptr_load[CycleCtx](ctx1, 0) }.steps, 4)
+            assert_eq(ctx1.get(), 4)
         },
         Err(msg) => assert_msg(false, "finite cascade failed to settle: " + msg),
     }
@@ -245,13 +225,11 @@ fn run_finite_and_cycle_checks(mut w: WriteCtx) -> void {
     // settles cleanly on the 64th frame without falsely triggering E_UI_FLUSH_LIMIT.
     let owner_boundary = w.push_owner()
     let sig_b = w.create_i64(0)
-    let ctx_b = keel_typed_alloc_raw[CycleCtx](1)
-    unsafe { ptr_store[CycleCtx](ctx_b, 0, CycleCtx { sig: sig_b, steps: 0 }) }
-    let _ = w.create_effect(read_cycle_sig, write_exact_limit_64, ctx_b)
+    let ctx_b = install_cycle(mut w, sig_b, MAX_FLUSH_DEPTH)
     match w.settle() {
         Ok(frames) => {
             assert_eq(frames, MAX_FLUSH_DEPTH)
-            assert_eq(unsafe { ptr_load[CycleCtx](ctx_b, 0) }.steps, MAX_FLUSH_DEPTH)
+            assert_eq(ctx_b.get(), MAX_FLUSH_DEPTH)
         },
         Err(msg) => assert_msg(false, "exact MAX_FLUSH_DEPTH cascade must settle cleanly: " + msg),
     }
@@ -260,30 +238,29 @@ fn run_finite_and_cycle_checks(mut w: WriteCtx) -> void {
     // Negative: unbounded self-retriggering effect cycle must fail with E_UI_FLUSH_LIMIT.
     let owner2 = w.push_owner()
     let sig2 = w.create_i64(0)
-    let ctx2 = keel_typed_alloc_raw[CycleCtx](1)
-    unsafe { ptr_store[CycleCtx](ctx2, 0, CycleCtx { sig: sig2, steps: 0 }) }
-    let _ = w.create_effect(read_cycle_sig, write_cycle_sig, ctx2)
+    let ctx2 = install_cycle(mut w, sig2, -1)
     match w.settle() {
         Ok(_) => assert_msg(false, "reactive cycle must hit E_UI_FLUSH_LIMIT"),
         Err(msg) => assert_eq(msg, "E_UI_FLUSH_LIMIT"),
     }
-    assert_eq(unsafe { ptr_load[CycleCtx](ctx2, 0) }.steps, MAX_FLUSH_DEPTH)
+    assert_eq(ctx2.get(), MAX_FLUSH_DEPTH)
     let _ = w.dispose_owner(owner2)
 }
 
 fn test_reactive_bounded_flush_cycle() -> void {
-    let arena = ArenaMgr.create(16777216)
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
     defer arena.destroy()
     with (mem: arena) {
         let mut graph = ReactiveGraph.create()
         defer graph.destroy()
         graph.with_write(|write: WriteCtx| {
-            run_finite_and_cycle_checks(write)
+            let mut writer = write
+            run_finite_and_cycle_checks(mut writer)
         })
     }
 }
 
-fn main() -> void {
+fn run_guards() -> void {
     let args = current_args()
     if args.len() > 1 {
         let mode = args.index_get(1)
@@ -303,4 +280,11 @@ fn main() -> void {
     test_each_and_virtual_list_unique_and_duplicate_keys(self_exe)
     test_reactive_bounded_flush_cycle()
     println("KOV-1515 guards passed")
+}
+
+// Match the CLI host budget. The dev recipe fingerprints the complete workspace.
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(536870912))
+    defer arena.destroy()
+    with (mem: arena) { run_guards() }
 }

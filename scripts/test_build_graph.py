@@ -10,11 +10,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ("kova-ui", "kova_ui_sim", "kova_ui_dev_host")
 EXPORTS = (
-    "x/runtime/kview_vm.kova",
     "x/ui/ffi/host_abi_exports.kova",
     "x/infra/compositor/scene_core.kova",
     "x/ui/text_layout.kova",
-    "x/infra/text/unicode_bidi.kova",
+    "x/infra/text/unicode_exports.kova",
     "tests/pure_kova/state_snap_migration_runner.kova",
     "x/pal/desktop_host_win32.kova",
 )
@@ -49,14 +48,13 @@ target_include_directories(probe PRIVATE include)
 add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch native-built)
 """)
         for native in (False, True):
-            args = [] if native else ["-Dnative=false"]
+            args = [] if native else ["-Dnative=false", "-Dobjects=false"]
             compiler = os.environ.get("KOVA_BIN", "kova")
             subprocess.run([compiler, "build", "--release", *args], cwd=root, check=True, timeout=180)
             for name in TOOLS:
                 exe = name + (".exe" if os.name == "nt" else "")
                 subprocess.run([root / "kova-out/bin" / exe], cwd=root, check=True, timeout=10)
-            for obj in objects:
-                assert (root / "kova-out/obj" / obj).stat().st_size > 0, obj
+            assert all((root / "kova-out/obj" / obj).is_file() == native for obj in objects)
             assert (root / "build/native-built").is_file() == native
             shutil.rmtree(root / "kova-out")
     print("Kova tools, exported objects and native build ordering passed")

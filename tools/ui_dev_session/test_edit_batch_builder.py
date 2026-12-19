@@ -2,7 +2,7 @@
 """KOV-616 (UI F1): Dual-Worktree Multi-File Edit Batch, Out-of-Order & Attribution E2E Test.
 
 Verifies against two live `kova_ui_dev_host` processes (`wt_alpha`, `wt_beta`):
-  1. Multi-file atomic snapshot freeze + real `kova check` (when available) compilation: mutating
+  1. Multi-file atomic snapshot freeze + real `kova check` and ViewHIR compilation: mutating
      workspace files right after batch submission cannot corrupt the frozen snapshot or digest.
   2. Incomplete multi-file batches (missing file or `<<<KOV_PARTIAL_WRITE_IN_PROGRESS>>>` during
      file-watcher debounce) and syntax/type compile errors are rejected while keeping the previous
@@ -29,6 +29,17 @@ import agent_loop_cli as al  # noqa: E402
 import edit_batch_builder as ebb  # noqa: E402
 
 
+def panel_source(spacing: int) -> str:
+    # The host only accepts a real ViewHIR module with a single root view.
+    return f"""package app.panel
+import x.ui
+@x.ui.view
+pub fn panel() -> UiNode {{
+    return Text(TextProps {{ text: Rx.const("Spacing {spacing}") }})
+}}
+"""
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: test_edit_batch_builder.py <kova_ui_dev_host_bin>", file=sys.stderr)
@@ -46,7 +57,7 @@ def main() -> int:
             (wt / "assets").mkdir(parents=True)
 
         (wt_a / "app" / "panel.kova").write_text(
-            "package app.panel\npub fn spacing() -> i32 {\n    return 12\n}\n",
+            panel_source(12),
             encoding="utf-8",
         )
         (wt_a / "app" / "header.kova").write_text(
@@ -56,7 +67,7 @@ def main() -> int:
         (wt_a / "assets" / "theme.json").write_text('{"mode":"light"}\n', encoding="utf-8")
 
         (wt_b / "app" / "panel.kova").write_text(
-            "package app.panel\npub fn spacing() -> i32 {\n    return 24\n}\n",
+            panel_source(24),
             encoding="utf-8",
         )
         (wt_b / "assets" / "theme.json").write_text('{"mode":"dark"}\n', encoding="utf-8")
@@ -78,8 +89,8 @@ def main() -> int:
             build_identity="bld_b_boot",
         )
         try:
-            adapter_a = ebb.UiEditBatchBuildAdapter(sess_a)
-            adapter_b = ebb.UiEditBatchBuildAdapter(sess_b)
+            adapter_a = ebb.UiEditBatchBuildAdapter(sess_a, view_entry="app/panel.kova")
+            adapter_b = ebb.UiEditBatchBuildAdapter(sess_b, view_entry="app/panel.kova")
 
             # 1. File-watcher compatibility collector + incomplete multi-file half-write rejection
             watcher = ebb.FileWatcherEditBatchCollector()
@@ -115,7 +126,7 @@ def main() -> int:
                 encoding="utf-8",
             )
             rdy_v1 = adapter_a.compile_and_register_artifact(sub_v1, snap_v1)
-            assert rdy_v1["stage"] == "artifact_ready"
+            assert rdy_v1["stage"] == "artifact_ready", rdy_v1
             assert rdy_v1["frameRefreshed"] is False
             assert rdy_v1["compileCompleteMeansFrameRefreshed"] is False
             assert float(rdy_v1["compileMs"]) >= 0.0
@@ -143,7 +154,7 @@ def main() -> int:
 
             # Restore valid panel.kova
             (wt_a / "app" / "panel.kova").write_text(
-                "package app.panel\npub fn spacing() -> i32 {\n    return 16\n}\n",
+                panel_source(16),
                 encoding="utf-8",
             )
 
@@ -176,7 +187,8 @@ def main() -> int:
             assert snap_mid_ord is not None and snap_fast_new is not None and snap_slow is not None
             rdy_mid = adapter_a.compile_and_register_artifact(sub_mid_ord, snap_mid_ord)
             rdy_new = adapter_a.compile_and_register_artifact(sub_fast_new, snap_fast_new)
-            assert rdy_mid["stage"] == "artifact_ready" and rdy_new["stage"] == "artifact_ready"
+            assert rdy_mid["stage"] == "artifact_ready", rdy_mid
+            assert rdy_new["stage"] == "artifact_ready", rdy_new
 
             # Load with compose_frame=True -> coalesces `b_mid_ordinary`, composes `b_fast_newest`!
             composed_sum = adapter_a.load_ready(compose_frame=True)
@@ -186,10 +198,20 @@ def main() -> int:
             assert float(composed_sum["totalComposeFrameMs"]) > 0.0
             assert composed_sum["activeBuildIdentity"] == rdy_new["buildIdentity"]
 
+            # The trace ring stores a snapshot. All timing fields must survive the copy.
+            event = adapter_a.get_trace()["trace"][-1]
+            times = event["timingsUs"]
+            assert times["editUs"] > 0 and times["compileUs"] > 0 and times["loadUs"] > 0, event
+            # Only the combined frame duration is measured by this host.
+            assert times["layoutUs"] + times["paintUs"] > 0, event
+            assert times["totalUs"] == sum(times[key] for key in (
+                "editUs", "compileUs", "loadUs", "layoutUs", "paintUs", "captureUs", "clientUs"
+            )), event
+
             # Now `sub_slow` finishes out of order -> MUST be rejected as SUPERSEDED_OLDER_BATCH!
             late_res = adapter_a.compile_and_register_artifact(sub_slow, snap_slow)
             assert late_res["stage"] == "rejected"
-            assert late_res["rejectionCode"] == "SUPERSEDED_OLDER_BATCH"
+            assert late_res["rejectionCode"] == "SUPERSEDED_OLDER_BATCH", late_res
             assert adapter_a.get_trace()["activeBuildIdentity"] == rdy_new["buildIdentity"]
 
             # 5. Cross-worktree writable output isolation: compile valid artifact in wt_beta, then
@@ -201,7 +223,7 @@ def main() -> int:
             )
             assert snap_b1 is not None
             rdy_b1 = adapter_b.compile_and_register_artifact(sub_b1, snap_b1)
-            assert rdy_b1["stage"] == "artifact_ready"
+            assert rdy_b1["stage"] == "artifact_ready", rdy_b1
             beta_writable_file = pathlib.Path(rdy_b1["writableOutputPath"])
             assert beta_writable_file.is_file()
 

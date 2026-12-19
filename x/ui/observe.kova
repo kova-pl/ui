@@ -1,9 +1,14 @@
-//! Cursor-based delivery of committed human changes from the semantic bridge.
+//! Cursor-based delivery of committed human changes and per-signal reactive telemetry.
 
 package x.ui
 
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.json.{JsonBuilder}
+import std.sync.{Mutex}
 import x.ui.effects.{io}
 import controller
+import ui
 
 pub enum UiValue {
     Unset,
@@ -30,9 +35,763 @@ pub struct ObservedChange {
     pub redacted: bool = false,
 }
 
+/// Per-signal / per-update reactive telemetry counters and dirty-tier breakdown.
+pub struct ReactiveTelemetryCounters {
+    pub affected_bindings: u64 = 0,
+    pub rebuilt_components: u64 = 0,
+    pub layout_passes: u64 = 0,
+    pub repainted_nodes: u64 = 0,
+    pub heap_allocations: u64 = 0,
+    pub composite_updates: u64 = 0,
+    pub paint_updates: u64 = 0,
+    pub layout_updates: u64 = 0,
+    pub tree_updates: u64 = 0,
+    pub dedup_skips: u64 = 0,
+    pub unobserved_writes: u64 = 0,
+    pub lazy_signal_allocations: u64 = 0,
+    pub lazy_signal_gcs: u64 = 0,
+    pub flush_count: u64 = 0,
+}
+
+impl ReactiveTelemetryCounters {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn zero() -> ReactiveTelemetryCounters {
+        return ReactiveTelemetryCounters {}
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn for_dirty_tier(dirty_tier: u8, heap_allocs: u64) -> ReactiveTelemetryCounters {
+        if dirty_tier == DIRTY_COMPOSITE {
+            return ReactiveTelemetryCounters {
+                affected_bindings: 1,
+                heap_allocations: heap_allocs,
+                composite_updates: 1,
+            }
+        }
+        if dirty_tier == DIRTY_PAINT {
+            return ReactiveTelemetryCounters {
+                affected_bindings: 1,
+                repainted_nodes: 1,
+                heap_allocations: heap_allocs,
+                paint_updates: 1,
+            }
+        }
+        if dirty_tier == DIRTY_LAYOUT {
+            return ReactiveTelemetryCounters {
+                affected_bindings: 1,
+                layout_passes: 1,
+                repainted_nodes: 1,
+                heap_allocations: heap_allocs,
+                layout_updates: 1,
+            }
+        }
+        return ReactiveTelemetryCounters {
+            affected_bindings: 1,
+            rebuilt_components: 1,
+            layout_passes: 1,
+            repainted_nodes: 1,
+            heap_allocations: heap_allocs,
+            tree_updates: 1,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_layout_free(self) -> bool {
+        return self.layout_passes == 0 &&
+            self.rebuilt_components == 0 &&
+            self.layout_updates == 0 &&
+            self.tree_updates == 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn total_dirty_updates(self) -> u64 {
+        return self.composite_updates + self.paint_updates + self.layout_updates + self.tree_updates
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn add(self, other: ReactiveTelemetryCounters) -> ReactiveTelemetryCounters {
+        return ReactiveTelemetryCounters {
+            affected_bindings: self.affected_bindings + other.affected_bindings,
+            rebuilt_components: self.rebuilt_components + other.rebuilt_components,
+            layout_passes: self.layout_passes + other.layout_passes,
+            repainted_nodes: self.repainted_nodes + other.repainted_nodes,
+            heap_allocations: self.heap_allocations + other.heap_allocations,
+            composite_updates: self.composite_updates + other.composite_updates,
+            paint_updates: self.paint_updates + other.paint_updates,
+            layout_updates: self.layout_updates + other.layout_updates,
+            tree_updates: self.tree_updates + other.tree_updates,
+            dedup_skips: self.dedup_skips + other.dedup_skips,
+            unobserved_writes: self.unobserved_writes + other.unobserved_writes,
+            lazy_signal_allocations: self.lazy_signal_allocations + other.lazy_signal_allocations,
+            lazy_signal_gcs: self.lazy_signal_gcs + other.lazy_signal_gcs,
+            flush_count: self.flush_count + other.flush_count,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn saturating_sub(self, baseline: ReactiveTelemetryCounters) -> ReactiveTelemetryCounters {
+        return ReactiveTelemetryCounters {
+            affected_bindings: sub_sat_u64(self.affected_bindings, baseline.affected_bindings),
+            rebuilt_components: sub_sat_u64(self.rebuilt_components, baseline.rebuilt_components),
+            layout_passes: sub_sat_u64(self.layout_passes, baseline.layout_passes),
+            repainted_nodes: sub_sat_u64(self.repainted_nodes, baseline.repainted_nodes),
+            heap_allocations: sub_sat_u64(self.heap_allocations, baseline.heap_allocations),
+            composite_updates: sub_sat_u64(self.composite_updates, baseline.composite_updates),
+            paint_updates: sub_sat_u64(self.paint_updates, baseline.paint_updates),
+            layout_updates: sub_sat_u64(self.layout_updates, baseline.layout_updates),
+            tree_updates: sub_sat_u64(self.tree_updates, baseline.tree_updates),
+            dedup_skips: sub_sat_u64(self.dedup_skips, baseline.dedup_skips),
+            unobserved_writes: sub_sat_u64(self.unobserved_writes, baseline.unobserved_writes),
+            lazy_signal_allocations: sub_sat_u64(self.lazy_signal_allocations, baseline.lazy_signal_allocations),
+            lazy_signal_gcs: sub_sat_u64(self.lazy_signal_gcs, baseline.lazy_signal_gcs),
+            flush_count: sub_sat_u64(self.flush_count, baseline.flush_count),
+        }
+    }
+
+    pub fn to_json(self) -> String {
+        return format_reactive_counters_json(self)
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sub_sat_u64(a: u64, b: u64) -> u64 {
+    return if a > b { a - b } else { 0 }
+}
+
+/// Telemetry attributed to a single signal or derived source within an observation window.
+pub struct SignalTelemetryRecord {
+    pub signal_idx: u32 = 0,
+    pub signal_generation: u32 = 0,
+    pub signal_name: String = "",
+    pub last_change_id: u64 = 0,
+    pub version: u64 = 0,
+    pub max_dirty_tier: u8 = 0,
+    pub counters: ReactiveTelemetryCounters = ReactiveTelemetryCounters {},
+}
+
+impl SignalTelemetryRecord {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_layout_free(self) -> bool {
+        return self.counters.is_layout_free()
+    }
+
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        write_signal_record_json(mut b, self)
+        return b.finish()
+    }
+}
+
+/// Point-in-time snapshot of reactive telemetry totals and per-signal breakdown.
+pub struct ReactiveTelemetrySnapshot {
+    pub epoch: u64 = 0,
+    pub active_bindings: i64 = 0,
+    pub active_nodes: i64 = 0,
+    pub active_edges: i64 = 0,
+    pub active_owners: i64 = 0,
+    pub totals: ReactiveTelemetryCounters = ReactiveTelemetryCounters {},
+    pub signals: Vec[SignalTelemetryRecord],
+}
+
+impl ReactiveTelemetrySnapshot {
+    pub fn empty() -> ReactiveTelemetrySnapshot {
+        return ReactiveTelemetrySnapshot {
+            signals: Vec[SignalTelemetryRecord].new(),
+        }
+    }
+
+    pub fn clone_snapshot(self) -> ReactiveTelemetrySnapshot {
+        let mut copied = Vec[SignalTelemetryRecord].with_capacity(self.signals.len())
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            copied.push(self.signals.index_get(i))
+            i = i + 1
+        }
+        return ReactiveTelemetrySnapshot {
+            epoch: self.epoch,
+            active_bindings: self.active_bindings,
+            active_nodes: self.active_nodes,
+            active_edges: self.active_edges,
+            active_owners: self.active_owners,
+            totals: self.totals,
+            signals: move copied,
+        }
+    }
+
+    pub fn find_signal(self, signal_idx: u32, signal_generation: u32) -> Option[SignalTelemetryRecord] {
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            let rec = self.signals.index_get(i)
+            if rec.signal_idx == signal_idx && rec.signal_generation == signal_generation {
+                return Some(rec)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    pub fn find_signal_by_name(self, name: String) -> Option[SignalTelemetryRecord] {
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            let rec = self.signals.index_get(i)
+            if rec.signal_name == name {
+                return Some(rec)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.field_raw("epoch", fmt_u64(self.epoch))
+        b.field_raw("active_bindings", fmt_i64(self.active_bindings))
+        b.field_raw("active_nodes", fmt_i64(self.active_nodes))
+        b.field_raw("active_edges", fmt_i64(self.active_edges))
+        b.field_raw("active_owners", fmt_i64(self.active_owners))
+        b.begin_field_object("totals")
+        write_reactive_counters_fields(mut b, self.totals)
+        b.end_object()
+        b.begin_field_array("signals")
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            write_signal_record_json(mut b, self.signals.index_get(i))
+            i = i + 1
+        }
+        b.end_array()
+        b.end_object()
+        return b.finish()
+    }
+
+    @io
+    pub fn destroy(move self) -> void {}
+}
+
+fn write_reactive_counters_fields(mut b: JsonBuilder, c: ReactiveTelemetryCounters) -> void {
+    b.field_raw("affected_bindings", fmt_u64(c.affected_bindings))
+    b.field_raw("rebuilt_components", fmt_u64(c.rebuilt_components))
+    b.field_raw("layout_passes", fmt_u64(c.layout_passes))
+    b.field_raw("repainted_nodes", fmt_u64(c.repainted_nodes))
+    b.field_raw("heap_allocations", fmt_u64(c.heap_allocations))
+    b.field_raw("composite_updates", fmt_u64(c.composite_updates))
+    b.field_raw("paint_updates", fmt_u64(c.paint_updates))
+    b.field_raw("layout_updates", fmt_u64(c.layout_updates))
+    b.field_raw("tree_updates", fmt_u64(c.tree_updates))
+    b.field_raw("dedup_skips", fmt_u64(c.dedup_skips))
+    b.field_raw("unobserved_writes", fmt_u64(c.unobserved_writes))
+    b.field_raw("lazy_signal_allocations", fmt_u64(c.lazy_signal_allocations))
+    b.field_raw("lazy_signal_gcs", fmt_u64(c.lazy_signal_gcs))
+    b.field_raw("flush_count", fmt_u64(c.flush_count))
+    b.field_bool("layout_free", c.is_layout_free())
+}
+
+fn write_signal_record_json(mut b: JsonBuilder, rec: SignalTelemetryRecord) -> void {
+    b.begin_object()
+    b.field_raw("signal_idx", fmt_u64(builtin.lossy_to[u64](rec.signal_idx)))
+    b.field_raw("signal_generation", fmt_u64(builtin.lossy_to[u64](rec.signal_generation)))
+    b.field_str("signal_name", rec.signal_name)
+    b.field_raw("last_change_id", fmt_u64(rec.last_change_id))
+    b.field_raw("version", fmt_u64(rec.version))
+    b.field_raw("max_dirty_tier", fmt_u64(builtin.lossy_to[u64](rec.max_dirty_tier)))
+    b.begin_field_object("counters")
+    write_reactive_counters_fields(mut b, rec.counters)
+    b.end_object()
+    b.end_object()
+}
+
+pub fn format_reactive_counters_json(c: ReactiveTelemetryCounters) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    write_reactive_counters_fields(mut b, c)
+    b.end_object()
+    return b.finish()
+}
+
+pub fn format_reactive_telemetry_json(move snap: ReactiveTelemetrySnapshot) -> String {
+    return snap.to_json()
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn signal_identity_key(signal_idx: u32, signal_generation: u32) -> u64 {
+    return (builtin.lossy_to[u64](signal_idx) << builtin.lossy_to[u64](32)) |
+        builtin.lossy_to[u64](signal_generation)
+}
+
+struct TelemetryState {
+    epoch: u64 = 0,
+    active_bindings: i64 = 0,
+    active_nodes: i64 = 0,
+    active_edges: i64 = 0,
+    active_owners: i64 = 0,
+    totals: ReactiveTelemetryCounters = ReactiveTelemetryCounters {},
+    signals: Vec[SignalTelemetryRecord],
+    identity_index: HashMap[u64, i64],
+    named_index: HashMap[String, i64],
+}
+
+impl TelemetryState {
+    fn create() -> TelemetryState {
+        return TelemetryState {
+            signals: Vec[SignalTelemetryRecord].new(),
+            identity_index: HashMap[u64, i64].new(),
+            named_index: HashMap[String, i64].new(),
+        }
+    }
+
+    fn reset_window(mut self) -> void {
+        self.epoch = self.epoch + 1
+        self.totals = ReactiveTelemetryCounters.zero()
+        self.signals = Vec[SignalTelemetryRecord].new()
+        self.identity_index.clear()
+        self.named_index.clear()
+    }
+
+    fn clone_signals(self) -> Vec[SignalTelemetryRecord] {
+        let mut out = Vec[SignalTelemetryRecord].with_capacity(self.signals.len())
+        let mut i: i64 = 0
+        while i < self.signals.len() {
+            out.push(self.signals.index_get(i))
+            i = i + 1
+        }
+        return out
+    }
+
+    fn lookup_identity(self, signal_idx: u32, signal_generation: u32) -> Option[i64] {
+        let key = signal_identity_key(signal_idx, signal_generation)
+        let entry = self.identity_index.get(key) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn lookup_named(self, signal_name: String) -> Option[i64] {
+        let entry = self.named_index.get(signal_name) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn record_delta(
+        mut self,
+        signal_idx: u32,
+        signal_generation: u32,
+        signal_name: String,
+        change_id: u64,
+        version: u64,
+        dirty_tier: u8,
+        delta: ReactiveTelemetryCounters,
+    ) -> void {
+        self.totals = self.totals.add(delta)
+        let is_non_zero_id = signal_idx != 0 || signal_generation != 0
+        let existing_pos = if is_non_zero_id {
+            self.lookup_identity(signal_idx, signal_generation)
+        } else {
+            self.lookup_named(signal_name)
+        }
+        if let Some(pos) = existing_pos {
+            let cur = self.signals.index_get(pos)
+            let next_name = if cur.signal_name == "" { signal_name } else { cur.signal_name }
+            let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
+            let next_ver = if version > cur.version { version } else { cur.version }
+            let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
+            let _ = self.signals.set(pos, SignalTelemetryRecord {
+                signal_idx: cur.signal_idx,
+                signal_generation: cur.signal_generation,
+                signal_name: next_name,
+                last_change_id: next_cid,
+                version: next_ver,
+                max_dirty_tier: next_tier,
+                counters: cur.counters.add(delta),
+            })
+            return
+        }
+        let pos = self.signals.len()
+        self.signals.push(SignalTelemetryRecord {
+            signal_idx: signal_idx,
+            signal_generation: signal_generation,
+            signal_name: signal_name,
+            last_change_id: change_id,
+            version: version,
+            max_dirty_tier: dirty_tier,
+            counters: delta,
+        })
+        if is_non_zero_id {
+            let _ = self.identity_index.insert(signal_identity_key(signal_idx, signal_generation), pos)
+        } else {
+            let _ = self.named_index.insert(signal_name, pos)
+        }
+    }
+
+    fn make_snapshot(self) -> ReactiveTelemetrySnapshot {
+        return ReactiveTelemetrySnapshot {
+            epoch: self.epoch,
+            active_bindings: self.active_bindings,
+            active_nodes: self.active_nodes,
+            active_edges: self.active_edges,
+            active_owners: self.active_owners,
+            totals: self.totals,
+            signals: self.clone_signals(),
+        }
+    }
+}
+
+/// Counts cover the collector window since reset. Use one window per flush.
+/// Dirty updates can revisit a node. Depth is the deepest invalidation tier
+/// reached (composite, paint, layout, tree), not dependency graph distance.
+pub struct ReactiveObsSample {
+    pub dirty_nodes: u64,
+    pub cascade_depth: u64,
+    pub recomputations: u64,
+    pub over_budget: bool,
+}
+
+/// Safe, mutex-guarded per-signal and per-update reactive telemetry collector.
+/// Zero raw pointers and zero `unsafe`.
+pub struct ReactiveTelemetryCollector {
+    inner: Mutex[Option[TelemetryState]],
+}
+
+impl ReactiveTelemetryCollector {
+    @io
+    pub fn create() -> ReactiveTelemetryCollector {
+        let st = TelemetryState.create()
+        return ReactiveTelemetryCollector {
+            inner: Mutex[Option[TelemetryState]].new(Some(move st)),
+        }
+    }
+
+    @io
+    pub fn destroy(move self) -> void {
+        self.inner.destroy()
+    }
+
+    fn take(self) -> Option[TelemetryState] {
+        return self.inner.replace(None)
+    }
+
+    fn restore(self, move st: TelemetryState) -> void {
+        self.inner.set(Some(move st))
+    }
+
+    @io
+    pub fn record_binding_fire(
+        self,
+        slot: BindingSlot,
+        change_id: u64,
+        signal_idx: u32,
+        signal_generation: u32,
+        signal_name: String,
+        heap_allocs: u64,
+    ) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        let delta = ReactiveTelemetryCounters.for_dirty_tier(slot.dirty_tier, heap_allocs)
+        st.record_delta(
+            signal_idx,
+            signal_generation,
+            signal_name,
+            change_id,
+            slot.last_seen_version,
+            slot.dirty_tier,
+            delta,
+        )
+    }
+
+    @io
+    pub fn record_signal_update(
+        self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        version: u64,
+        dirty_tier: u8,
+        delta: ReactiveTelemetryCounters,
+    ) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        st.record_delta(signal.idx, signal.generation, signal_name, change_id, version, dirty_tier, delta)
+    }
+
+    @io
+    pub fn record_model_delta(
+        self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        lazy_allocs: u64,
+        lazy_gcs: u64,
+        notifications: u64,
+        dedup_skips: u64,
+        unobserved_writes: u64,
+        heap_allocs: u64,
+    ) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        let delta = ReactiveTelemetryCounters {
+            affected_bindings: notifications,
+            heap_allocations: heap_allocs,
+            dedup_skips: dedup_skips,
+            unobserved_writes: unobserved_writes,
+            lazy_signal_allocations: lazy_allocs,
+            lazy_signal_gcs: lazy_gcs,
+        }
+        st.record_delta(signal.idx, signal.generation, signal_name, change_id, 0, DIRTY_COMPOSITE, delta)
+    }
+
+    @io
+    pub fn record_collection_update(
+        self,
+        signal: SignalHandle,
+        signal_name: String,
+        change_id: u64,
+        affected_bindings: u64,
+        rebuilt_components: u64,
+        layout_passes: u64,
+        repainted_nodes: u64,
+        heap_allocs: u64,
+        dirty_tier: u8,
+    ) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        let delta = ReactiveTelemetryCounters {
+            affected_bindings: affected_bindings,
+            rebuilt_components: rebuilt_components,
+            layout_passes: layout_passes,
+            repainted_nodes: repainted_nodes,
+            heap_allocations: heap_allocs,
+            composite_updates: if dirty_tier == DIRTY_COMPOSITE { 1 } else { 0 },
+            paint_updates: if dirty_tier == DIRTY_PAINT { 1 } else { 0 },
+            layout_updates: if dirty_tier == DIRTY_LAYOUT { 1 } else { 0 },
+            tree_updates: if dirty_tier >= DIRTY_TREE { 1 } else { 0 },
+        }
+        st.record_delta(signal.idx, signal.generation, signal_name, change_id, 0, dirty_tier, delta)
+    }
+
+    @io
+    pub fn record_flush(self) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        st.epoch = st.epoch + 1
+        st.totals.flush_count = st.totals.flush_count + 1
+    }
+
+    @io
+    pub fn sync_graph_counts(self, write: WriteCtx) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        st.active_bindings = write.active_bindings()
+        st.active_nodes = write.active_nodes()
+        st.active_edges = write.active_edges()
+        st.active_owners = write.active_owners()
+    }
+
+    @io
+    pub fn snapshot(self) -> ReactiveTelemetrySnapshot {
+        let Some(move state) = self.take() else { return ReactiveTelemetrySnapshot.empty() }
+        let st = move state
+        defer self.restore(move st)
+        return st.make_snapshot()
+    }
+
+    @io
+    pub fn snapshot_totals(self) -> ReactiveTelemetryCounters {
+        let Some(move state) = self.take() else { return ReactiveTelemetryCounters.zero() }
+        let st = move state
+        defer self.restore(move st)
+        return st.totals
+    }
+
+    @io
+    pub fn sample_obs_flush(self, dirty_threshold: u64) -> ReactiveObsSample {
+        let totals = self.snapshot_totals()
+        let dirty = totals.total_dirty_updates()
+        let depth: u64 = if totals.tree_updates > 0 { 4 }
+            else if totals.layout_updates > 0 { 3 }
+            else if totals.paint_updates > 0 { 2 }
+            else if totals.composite_updates > 0 { 1 }
+            else { 0 }
+        return ReactiveObsSample {
+            dirty_nodes: dirty,
+            cascade_depth: depth,
+            recomputations: totals.rebuilt_components,
+            over_budget: dirty > dirty_threshold,
+        }
+    }
+
+    @io
+    pub fn snapshot_and_reset(self) -> ReactiveTelemetrySnapshot {
+        let Some(move state) = self.take() else { return ReactiveTelemetrySnapshot.empty() }
+        let mut st = move state
+        defer self.restore(move st)
+        let snap = st.make_snapshot()
+        st.reset_window()
+        return snap
+    }
+
+    @io
+    pub fn reset(self) -> void {
+        let Some(move state) = self.take() else { return }
+        let mut st = move state
+        defer self.restore(move st)
+        st.reset_window()
+    }
+
+    @io
+    pub fn signal_record(self, signal: SignalHandle) -> Option[SignalTelemetryRecord] {
+        let Some(move state) = self.take() else { return None }
+        let st = move state
+        defer self.restore(move st)
+        if signal.idx != 0 || signal.generation != 0 {
+            let pos = st.lookup_identity(signal.idx, signal.generation) ?? { return None }
+            return Some(st.signals.index_get(pos))
+        }
+        let mut i: i64 = 0
+        while i < st.signals.len() {
+            let rec = st.signals.index_get(i)
+            if rec.signal_idx == 0 && rec.signal_generation == 0 {
+                return Some(rec)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    @io
+    pub fn to_json(self) -> String {
+        let snap = self.snapshot()
+        return snap.to_json()
+    }
+
+    @io
+    pub fn as_observation(self, read: fn(u64) -> []ObservedChange) -> Observation {
+        return Observation.create_with_telemetry(
+            read,
+            || self.snapshot(),
+            Some(|| self.snapshot_and_reset()),
+        )
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn binding_source_identity(source: BindingSource) -> (u32, u32) {
+    return match source {
+        .Signal(sig) => (sig.idx, sig.generation),
+        .Memo(m) => (m.idx, m.generation),
+        .Selected(selector, _) => (selector.idx, selector.generation),
+    }
+}
+
+@io
+pub fn bind_observed_i64(
+    write: WriteCtx,
+    collector: ReactiveTelemetryCollector,
+    source: BindingSource,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    signal_name: String,
+    apply: fn(BindingSlot, i64, i64) -> void,
+    ctx: i64,
+) -> Option[BindingHandle] {
+    let (s_idx, s_gen) = binding_source_identity(source)
+    let mut w = write
+    return w.bind_i64(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: i64, user_ctx: i64| {
+        apply(slot, v, user_ctx)
+        collector.record_binding_fire(slot, write.current_change_id(), s_idx, s_gen, signal_name, 0)
+    }, ctx)
+}
+
+@io
+pub fn bind_observed_f64(
+    write: WriteCtx,
+    collector: ReactiveTelemetryCollector,
+    source: BindingSource,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    signal_name: String,
+    apply: fn(BindingSlot, f64, i64) -> void,
+    ctx: i64,
+) -> Option[BindingHandle] {
+    let (s_idx, s_gen) = binding_source_identity(source)
+    let mut w = write
+    return w.bind_f64(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: f64, user_ctx: i64| {
+        apply(slot, v, user_ctx)
+        collector.record_binding_fire(slot, write.current_change_id(), s_idx, s_gen, signal_name, 0)
+    }, ctx)
+}
+
+@io
+pub fn bind_observed_bool(
+    write: WriteCtx,
+    collector: ReactiveTelemetryCollector,
+    source: BindingSource,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    signal_name: String,
+    apply: fn(BindingSlot, bool, i64) -> void,
+    ctx: i64,
+) -> Option[BindingHandle] {
+    let (s_idx, s_gen) = binding_source_identity(source)
+    let mut w = write
+    return w.bind_bool(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: bool, user_ctx: i64| {
+        apply(slot, v, user_ctx)
+        collector.record_binding_fire(slot, write.current_change_id(), s_idx, s_gen, signal_name, 0)
+    }, ctx)
+}
+
+@io
+pub fn bind_observed_str(
+    write: WriteCtx,
+    collector: ReactiveTelemetryCollector,
+    source: BindingSource,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    signal_name: String,
+    apply: fn(BindingSlot, String, i64) -> void,
+    ctx: i64,
+) -> Option[BindingHandle] {
+    let (s_idx, s_gen) = binding_source_identity(source)
+    let mut w = write
+    return w.bind_str(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: String, user_ctx: i64| {
+        apply(slot, v, user_ctx)
+        collector.record_binding_fire(slot, write.current_change_id(), s_idx, s_gen, signal_name, 0)
+    }, ctx)
+}
+
 // Feed the last received id back to the host to collect changes since that id.
 pub struct Observation {
     read: fn(u64) -> []ObservedChange,
+    read_telemetry: Option[fn() -> ReactiveTelemetrySnapshot] = None,
+    reset_telemetry_fn: Option[fn() -> ReactiveTelemetrySnapshot] = None,
 }
 
 impl Observation {
@@ -40,8 +799,50 @@ impl Observation {
         return Observation { read: read }
     }
 
+    pub fn create_with_telemetry(
+        read: fn(u64) -> []ObservedChange,
+        read_telemetry: fn() -> ReactiveTelemetrySnapshot,
+        reset_telemetry: Option[fn() -> ReactiveTelemetrySnapshot],
+    ) -> Observation {
+        return Observation {
+            read: read,
+            read_telemetry: Some(read_telemetry),
+            reset_telemetry_fn: reset_telemetry,
+        }
+    }
+
+    pub fn with_telemetry(
+        self,
+        read_telemetry: fn() -> ReactiveTelemetrySnapshot,
+        reset_telemetry: Option[fn() -> ReactiveTelemetrySnapshot],
+    ) -> Observation {
+        return Observation {
+            read: self.read,
+            read_telemetry: Some(read_telemetry),
+            reset_telemetry_fn: reset_telemetry,
+        }
+    }
+
     @io
     pub fn since(self, after_id: u64) -> []ObservedChange {
         return self.read(after_id)
+    }
+
+    @io
+    pub fn telemetry_snapshot(self) -> Option[ReactiveTelemetrySnapshot] {
+        let reader = self.read_telemetry ?? { return None }
+        return Some(reader())
+    }
+
+    @io
+    pub fn reset_telemetry(self) -> Option[ReactiveTelemetrySnapshot] {
+        let resetter = self.reset_telemetry_fn ?? { return None }
+        return Some(resetter())
+    }
+
+    @io
+    pub fn telemetry_json(self) -> String {
+        let Some(move snap) = self.telemetry_snapshot() else { return "null" }
+        return snap.to_json()
     }
 }

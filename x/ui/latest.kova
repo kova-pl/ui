@@ -1,0 +1,154 @@
+//! UI-thread host for independent latest-wins requests. Allocate one pool
+//! per host, not per row. Each mount is one request key, retired on unmount.
+package x.ui.latest
+
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline, Duration}
+import x.ui.controller.{ControllerId}
+import x.ui.task_owner.{TaskOwner, OwnerJob, DeferredLauncher, VisitOutcome}
+
+@thread_bound
+@unique
+pub struct Latest[T] {
+    owner: TaskOwner[T],
+    pool: TaskMgr,
+    capacity: i64,
+}
+
+impl[T: Send] Latest[T] {
+    /// The bound includes completed but uncollected replies and retired jobs.
+    @io
+    pub fn new(workers: i64, capacity: i64) -> Latest[T] {
+        assert_msg(workers > 0 && capacity > 0, "latest requires positive workers and capacity")
+        // SlotMap instances already carry process-wide incarnation IDs.
+        return Latest[T] {
+            owner: TaskOwner[T].new(1),
+            pool: TaskMgr.isolated(workers, capacity),
+            capacity: capacity,
+        }
+    }
+
+    @io
+    pub fn mount(mut self, move initial: T) -> ControllerId {
+        return self.owner.mount(move initial)
+    }
+
+    /// The job is consumed even on rejection. A successful admission
+    /// supersedes and cancels older jobs on this mount only.
+    @io
+    pub fn run_latest[J: OwnerJob[Output = T] + Send](mut self, id: ControllerId, move job: J) -> bool {
+        if self.pending() >= self.capacity { return false }
+        return self.owner.run_latest(id, self.pool, move job)
+    }
+
+    /// Create a new child `TaskScope` on this host's worker pool for custom
+    /// typed job wrappers (paired with `register_latest`).
+    @io
+    pub fn new_scope(self) -> TaskScope {
+        return TaskScope.new(self.pool, Deadline.none())
+    }
+
+    /// Register a spawned `(TaskScope, Channel[T])` as the latest request on `id`.
+    @io
+    pub fn register_latest(mut self, id: ControllerId, tasks: TaskScope, replies: Channel[T]) -> bool {
+        if self.pending() >= self.capacity {
+            tasks.cancel()
+            let _done = tasks.join().is_ok()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        return self.owner.register_latest(id, tasks, replies)
+    }
+
+    /// Submit via a UI-thread deferred launcher. Rejects when capacity is full.
+    @io
+    pub fn run_latest_launcher(mut self, id: ControllerId, launcher: DeferredLauncher[T]) -> bool {
+        if self.pending() >= self.capacity { return false }
+        return self.owner.run_latest_launcher(id, self.pool, launcher)
+    }
+
+    /// Cancel in-flight work on `id` and advance its mutation epoch while mounted.
+    @io
+    pub fn cancel(mut self, id: ControllerId) -> bool {
+        return self.owner.cancel_id(id)
+    }
+
+    /// Retire immediately. Keep driving frames until pending() reaches zero.
+    @io
+    pub fn unmount(mut self, id: ControllerId) -> bool {
+        return self.owner.unmount(id)
+    }
+
+    /// Collect one request, returning a changed key only when published.
+    @io
+    pub fn visit(mut self) -> Option[ControllerId] { return self.owner.visit() }
+
+    /// Collect one request with full settlement classification.
+    @io
+    pub fn visit_outcome(mut self) -> VisitOutcome { return self.owner.visit_outcome() }
+
+    /// Process up to budget replies without waiting.
+    @io
+    pub fn pump(mut self, budget: i64) -> i64 { return self.owner.pump(budget) }
+
+    /// Borrow the mounted value synchronously on the UI thread without Copy.
+    @io
+    @no_suspend
+    pub fn read[R](self, id: ControllerId, reader: @no_suspend fn(T) -> R) -> Result[R, String] {
+        return self.owner.read(id, reader)
+    }
+
+    /// Exclusively swap the mounted value on the UI thread, returning the old `T`.
+    @io
+    @no_suspend
+    pub fn replace(mut self, id: ControllerId, move value: T) -> Result[T, String] {
+        return self.owner.replace(id, move value)
+    }
+
+    @no_suspend
+    pub fn is_mounted(self, id: ControllerId) -> bool { return self.owner.is_mounted(id) }
+
+    pub fn pending(self) -> i64 { return self.owner.in_flight() }
+
+    pub fn pending_for(self, id: ControllerId) -> i64 { return self.owner.pending_for(id) }
+
+    pub fn capacity(self) -> i64 { return self.capacity }
+    pub fn discarded(self) -> i64 { return self.owner.discarded() }
+
+    /// Blocking barrier for terminal hosts or explicit shutdown. Successful
+    /// calls publish to value()/read() without delivering frame callbacks. A timeout
+    /// leaves all replies pending and does not grant permission to destroy.
+    @io
+    pub fn settle(mut self, timeout_ns: i64) -> bool {
+        if self.pending() == 0 { return true }
+        if timeout_ns <= 0 { return false }
+        if !self.pool.join(Deadline.after(Duration.from_ns(timeout_ns))) { return false }
+        let count = self.pending()
+        let _ = self.owner.pump(count)
+        return self.pending() == 0
+    }
+}
+
+impl[T: Send + Copy] Latest[T] {
+    /// Process up to budget replies without waiting. Only new values invoke
+    /// publish on the UI thread. Discarded replies also consume a visit.
+    @io
+    pub fn frame(mut self, budget: i64, publish: @no_suspend fn(ControllerId, T) -> void) -> i64 {
+        return self.owner.frame(budget, publish)
+    }
+
+    @io
+    pub fn value(self, id: ControllerId) -> Option[T] { return self.owner.value(id) }
+}
+
+impl[T] Latest[T] {
+    @io
+    pub fn destroy(move self) {
+        let Latest { owner: move owner, pool: pool, .. } = move self
+        // This asserts the host has unmounted and retired every request.
+        owner.drop()
+        pool.destroy()
+    }
+}

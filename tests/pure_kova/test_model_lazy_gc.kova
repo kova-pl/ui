@@ -1,0 +1,405 @@
+//! Pure-Kova test suite for Track U-A (U9-U10):
+//! 1. Typed `Model[T]` & `Field[T, F]` with zero eager signal allocation;
+//! 2. Unobserved field mutations allocate 0 reactive nodes and schedule 0 work;
+//! 3. Lazy signal allocation on first subscribe/rx and signal sharing across subscribers;
+//! 4. Automatic GC when last subscriber cancels (`unsubscribe` and `sub.cancel()`);
+//! 5. Automatic GC on direct `OwnerHandle` disposal (without explicit `unsubscribe`);
+//! 6. Automatic GC when a `Memo` dynamically drops a field dependency during recompute;
+//! 7. Re-subscription after GC and 64-cycle mount/subscribe/destroy zero-leak stress test.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.ui.{
+    BindingSlot,
+    BindingSource,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    FieldPathId,
+    ReactiveGraph,
+    SignalHandle,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.model.{FieldProj, ModelHost, compose_proj}
+
+struct Profile {
+    name: String,
+    avatar: String,
+    bio: String,
+    online: bool,
+}
+
+struct Settings {
+    theme: String,
+    font_size: i64,
+    compact: bool,
+    zoom: f64,
+}
+
+struct BigAppState {
+    profile: Profile,
+    settings: Settings,
+    unread: i64,
+    loading: bool,
+    draft: String,
+    cursor_pos: i64,
+}
+
+fn default_state() -> BigAppState {
+    return BigAppState {
+        profile: Profile {
+            name: "Ada",
+            avatar: "ada.png",
+            bio: "Systems",
+            online: false,
+        },
+        settings: Settings {
+            theme: "dark",
+            font_size: 14,
+            compact: false,
+            zoom: 1.0,
+        },
+        unread: 0,
+        loading: false,
+        draft: "",
+        cursor_pos: 0,
+    }
+}
+
+const SEG_PROFILE: u32 = 1
+const SEG_SETTINGS: u32 = 2
+const SEG_UNREAD: u32 = 3
+const SEG_LOADING: u32 = 4
+const SEG_DRAFT: u32 = 5
+const SEG_CURSOR: u32 = 6
+
+const SEG_NAME: u32 = 1
+const SEG_AVATAR: u32 = 2
+const SEG_BIO: u32 = 3
+const SEG_ONLINE: u32 = 4
+
+const SEG_THEME: u32 = 1
+const SEG_FONT_SIZE: u32 = 2
+const SEG_COMPACT: u32 = 3
+const SEG_ZOOM: u32 = 4
+
+@io
+fn test_lazy_allocation_and_explicit_gc(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[BigAppState].mount(scope, 1) catch {
+        assert_msg(false, "mount host failed")
+        return
+    }
+    defer host.drop()
+
+    // Creating a 12-field model must allocate ZERO reactive signal nodes.
+    let model = host.create(default_state()) catch {
+        assert_msg(false, "create model failed")
+        return
+    }
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(graph.active_bindings(), 0)
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 0)
+    assert_eq(host.stats().total_lazy_allocations, builtin.lossy_to[u64](0))
+
+    // Build nested projections using compose_proj (mirroring M14 field(BigAppState.profile.name)).
+    let profile_proj = FieldProj[BigAppState, Profile].new(
+        FieldPathId.of1(SEG_PROFILE),
+        |s: BigAppState| -> Profile { return s.profile },
+    )
+    let name_proj = compose_proj[BigAppState, Profile, String](
+        profile_proj,
+        FieldProj[Profile, String].new(FieldPathId.of1(SEG_NAME), |p: Profile| -> String { return p.name }),
+    )
+    let online_proj = compose_proj[BigAppState, Profile, bool](
+        profile_proj,
+        FieldProj[Profile, bool].new(FieldPathId.of1(SEG_ONLINE), |p: Profile| -> bool { return p.online }),
+    )
+
+    let name_f = model.field[String](name_proj)
+    let online_f = model.field[bool](online_proj)
+    let avatar_f = model.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_AVATAR), |s: BigAppState| -> String {
+        return s.profile.avatar
+    })
+    let bio_f = model.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_BIO), |s: BigAppState| -> String {
+        return s.profile.bio
+    })
+    let theme_f = model.field_at[String](FieldPathId.of2(SEG_SETTINGS, SEG_THEME), |s: BigAppState| -> String {
+        return s.settings.theme
+    })
+    let font_f = model.field_at[i64](FieldPathId.of2(SEG_SETTINGS, SEG_FONT_SIZE), |s: BigAppState| -> i64 {
+        return s.settings.font_size
+    })
+    let compact_f = model.field_at[bool](FieldPathId.of2(SEG_SETTINGS, SEG_COMPACT), |s: BigAppState| -> bool {
+        return s.settings.compact
+    })
+    let zoom_f = model.field_at[f64](FieldPathId.of2(SEG_SETTINGS, SEG_ZOOM), |s: BigAppState| -> f64 {
+        return s.settings.zoom
+    })
+    let unread_f = model.field_at[i64](FieldPathId.of1(SEG_UNREAD), |s: BigAppState| -> i64 { return s.unread })
+    let loading_f = model.field_at[bool](FieldPathId.of1(SEG_LOADING), |s: BigAppState| -> bool { return s.loading })
+    let draft_f = model.field_at[String](FieldPathId.of1(SEG_DRAFT), |s: BigAppState| -> String { return s.draft })
+    let cursor_f = model.field_at[i64](FieldPathId.of1(SEG_CURSOR), |s: BigAppState| -> i64 { return s.cursor_pos })
+
+    // Building Field handles allocates ZERO signals.
+    assert_eq(graph.active_nodes(), 0)
+
+    // Mutate 10 unobserved fields: must allocate ZERO signals and schedule ZERO graph work.
+    assert(host.set[String](avatar_f, "v2.png", |mut s: BigAppState, v: String| { s.profile.avatar = v }) catch { false })
+    assert(host.set[String](bio_f, "Compiler", |mut s: BigAppState, v: String| { s.profile.bio = v }) catch { false })
+    assert(host.set[String](theme_f, "light", |mut s: BigAppState, v: String| { s.settings.theme = v }) catch { false })
+    assert(host.set[i64](font_f, 16, |mut s: BigAppState, v: i64| { s.settings.font_size = v }) catch { false })
+    assert(host.set[bool](compact_f, true, |mut s: BigAppState, v: bool| { s.settings.compact = v }) catch { false })
+    assert(host.set[f64](zoom_f, 1.25, |mut s: BigAppState, v: f64| { s.settings.zoom = v }) catch { false })
+    assert(host.set[i64](unread_f, 5, |mut s: BigAppState, v: i64| { s.unread = v }) catch { false })
+    assert(host.set[bool](loading_f, true, |mut s: BigAppState, v: bool| { s.loading = v }) catch { false })
+    assert(host.set[String](draft_f, "hello", |mut s: BigAppState, v: String| { s.draft = v }) catch { false })
+    assert(host.set[i64](cursor_f, 3, |mut s: BigAppState, v: i64| { s.cursor_pos = v }) catch { false })
+
+    assert_eq(graph.active_nodes(), 0)
+    assert(!graph.flush_frame())
+    assert_eq(host.stats().total_lazy_allocations, builtin.lossy_to[u64](0))
+    assert_eq(host.stats().total_unobserved_writes, builtin.lossy_to[u64](10))
+    assert_eq(host.get[i64](unread_f) catch { -1 }, 5)
+    assert_eq(host.get[f64](zoom_f) catch { -1.0 }, 1.25)
+
+    // Subscribe to ONLY 2 fields (profile.name and profile.online).
+    let name_hits_1 = UnsafeCell[i64].new(0)
+    let last_name_1 = UnsafeCell[String].new("")
+    let name_hits_2 = UnsafeCell[i64].new(0)
+    let last_name_2 = UnsafeCell[String].new("")
+    let online_hits = UnsafeCell[i64].new(0)
+
+    let sub_name_1 = host.subscribe[String](name_f, DIRTY_LAYOUT, |_ctx: EventCtx, v: String| {
+        name_hits_1.set(name_hits_1.get() + 1)
+        last_name_1.set(v)
+    }) catch {
+        assert_msg(false, "sub_name_1 failed")
+        return
+    }
+    let sub_online = host.subscribe[bool](online_f, DIRTY_PAINT, |_ctx: EventCtx, _v: bool| {
+        online_hits.set(online_hits.get() + 1)
+    }) catch {
+        assert_msg(false, "sub_online failed")
+        return
+    }
+
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 2)
+    assert_eq(host.stats().total_lazy_allocations, builtin.lossy_to[u64](2))
+    assert_eq(graph.active_bindings(), 2)
+    // Only 2 lazy signals + 2 bindings = 4 active nodes total (NOT 12+ signals!).
+    assert_eq(graph.active_nodes(), 4)
+    assert(host.field_signal_is_allocated(model, name_f.field_path()))
+    assert(host.field_signal_is_allocated(model, online_f.field_path()))
+    assert(!host.field_signal_is_allocated(model, unread_f.field_path()))
+
+    // Second subscriber on profile.name must reuse the existing lazy signal.
+    let sub_name_2 = host.subscribe[String](name_f, DIRTY_LAYOUT, |_ctx: EventCtx, v: String| {
+        name_hits_2.set(name_hits_2.get() + 1)
+        last_name_2.set(v)
+    }) catch {
+        assert_msg(false, "sub_name_2 failed")
+        return
+    }
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 2)
+    assert_eq(host.stats().total_lazy_allocations, builtin.lossy_to[u64](2))
+    assert_eq(graph.active_bindings(), 3)
+    assert_eq(graph.active_nodes(), 5)
+
+    // Initial flush delivers current values.
+    assert(graph.flush_frame())
+    assert_eq(name_hits_1.get(), 1)
+    assert_eq(last_name_1.get(), "Ada")
+    assert_eq(name_hits_2.get(), 1)
+    assert_eq(last_name_2.get(), "Ada")
+    assert_eq(online_hits.get(), 1)
+
+    // Unsubscribe first name subscriber: signal MUST stay alive for sub_name_2.
+    assert(host.unsubscribe(sub_name_1))
+    assert(host.field_signal_is_allocated(model, name_f.field_path()))
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 2)
+    assert_eq(graph.active_bindings(), 2)
+    assert_eq(graph.active_nodes(), 4)
+
+    assert(host.set[String](name_f, "Lin", |mut s: BigAppState, v: String| { s.profile.name = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(name_hits_1.get(), 1)
+    assert_eq(name_hits_2.get(), 2)
+    assert_eq(last_name_2.get(), "Lin")
+    assert_eq(online_hits.get(), 1)
+
+    // Unsubscribe LAST name subscriber: lazy signal + index slot MUST be GC'd immediately!
+    assert(host.unsubscribe(sub_name_2))
+    assert(!host.field_signal_is_allocated(model, name_f.field_path()))
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 1)
+    assert_eq(graph.active_bindings(), 1)
+    assert_eq(graph.active_nodes(), 2)
+    assert_eq(host.stats().total_lazy_gcs, builtin.lossy_to[u64](1))
+
+    // Unsubscribe online: ZERO lazy signals and ZERO bindings remain!
+    assert(host.unsubscribe(sub_online))
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 0)
+    assert_eq(graph.active_bindings(), 0)
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(host.stats().total_lazy_gcs, builtin.lossy_to[u64](2))
+
+    // Re-subscribing after GC allocates a fresh lazy signal initialized to the latest value ("Lin").
+    assert(host.set[String](name_f, "Grace", |mut s: BigAppState, v: String| { s.profile.name = v }) catch { false })
+    assert_eq(graph.active_nodes(), 0)
+    let sub_name_3 = host.subscribe[String](name_f, DIRTY_LAYOUT, |_ctx: EventCtx, v: String| {
+        last_name_1.set(v)
+    }) catch {
+        assert_msg(false, "re-subscribe failed")
+        return
+    }
+    assert_eq(host.stats().total_lazy_allocations, builtin.lossy_to[u64](3))
+    assert(graph.flush_frame())
+    assert_eq(last_name_1.get(), "Grace")
+    assert(host.unsubscribe(sub_name_3))
+    assert_eq(graph.active_nodes(), 0)
+}
+
+@io
+fn test_owner_disposal_and_dynamic_memo_drop_auto_gc(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[BigAppState].mount(scope, 2) catch {
+        assert_msg(false, "mount host 2 failed")
+        return
+    }
+    defer host.drop()
+
+    let model = host.create(default_state()) catch {
+        assert_msg(false, "create model 2 failed")
+        return
+    }
+    let unread_f = model.field_at[i64](FieldPathId.of1(SEG_UNREAD), |s: BigAppState| -> i64 { return s.unread })
+    let avatar_f = model.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_AVATAR), |s: BigAppState| -> String {
+        return s.profile.avatar
+    })
+
+    // Part A: Direct OwnerHandle disposal (without calling host.unsubscribe) auto-GCs lazy signal!
+    let sig_unread = host.field_signal[i64](unread_f) catch {
+        assert_msg(false, "field_signal unread failed")
+        return
+    }
+    assert(graph.signal_is_live(sig_unread))
+
+    let prev = graph.current_owner()
+    let comp_owner = graph.push_owner()
+    let observed_unread = UnsafeCell[i64].new(-1)
+    let b = graph.bind_i64(
+        BindingSource.Signal(sig_unread),
+        10,
+        1,
+        DIRTY_LAYOUT,
+        |_slot: BindingSlot, v: i64, _ctx: i64| { observed_unread.set(v) },
+        0,
+    )
+    graph.restore_owner(prev)
+    assert(b.is_some())
+    assert_eq(graph.signal_subscriber_count(sig_unread), 1)
+    assert(graph.flush_frame())
+    assert_eq(observed_unread.get(), 0)
+
+    // Dispose component owner directly: ReactiveGraph must auto-GC sig_unread immediately!
+    assert(graph.dispose_owner(comp_owner))
+    assert(!graph.signal_is_live(sig_unread))
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 0)
+
+    // Part B: Dynamic Memo dependency drop auto-GCs the dropped lazy field signal!
+    let show_flag = graph.create_bool(true)
+    let sig_avatar = host.field_signal[String](avatar_f) catch {
+        assert_msg(false, "field_signal avatar failed")
+        return
+    }
+    assert(graph.signal_is_live(sig_avatar))
+
+    let memo_owner = graph.push_owner()
+    let memo = graph.create_memo_str(|cx: TrackCtx, _ctx: i64| -> String {
+        if cx.get_bool(show_flag) ?? false {
+            return cx.get_str(sig_avatar) ?? ""
+        }
+        return "hidden"
+    }, 0)
+    graph.restore_owner(prev)
+
+    assert_eq(graph.refresh_memo_str(memo) ?? "", "ada.png")
+    assert_eq(graph.signal_subscriber_count(sig_avatar), 1)
+    assert(graph.signal_is_live(sig_avatar))
+
+    // Flip show_flag -> false: memo recomputes and stops reading sig_avatar -> auto-GC!
+    assert(graph.set_bool(show_flag, false))
+    assert_eq(graph.refresh_memo_str(memo) ?? "", "hidden")
+    assert(!graph.signal_is_live(sig_avatar))
+    assert_eq(host.active_field_subscriptions(model) catch { -1 }, 0)
+
+    assert(graph.dispose_owner(memo_owner))
+    assert(graph.dispose_signal(show_flag))
+    assert_eq(graph.active_nodes(), 0)
+}
+
+@io
+fn test_repeated_lifecycle_stress(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    let mut host = ModelHost[BigAppState].mount(scope, 3) catch {
+        assert_msg(false, "mount host 3 failed")
+        return
+    }
+
+    let mut i: i64 = 0
+    while i < 64 {
+        let model = host.create(default_state()) catch {
+            assert_msg(false, "stress create failed")
+            return
+        }
+        let unread_f = model.field_at[i64](FieldPathId.of1(SEG_UNREAD), |s: BigAppState| -> i64 { return s.unread })
+        let sub = host.subscribe[i64](unread_f, DIRTY_LAYOUT, |_ctx: EventCtx, _v: i64| {}) catch {
+            assert_msg(false, "stress subscribe failed")
+            return
+        }
+        assert(host.set[i64](unread_f, i + 1, |mut s: BigAppState, v: i64| { s.unread = v }) catch { false })
+        let _ = graph.flush_frame()
+        if i % 2 == 0 {
+            assert(host.unsubscribe(sub))
+            assert(host.destroy(model) catch { false })
+        } else {
+            assert(host.destroy(model) catch { false })
+            assert(sub.cancel())
+        }
+        assert_eq(graph.active_nodes(), 0)
+        assert_eq(graph.active_bindings(), 0)
+        i += 1
+    }
+
+    host.dispose_all()
+    host.drop()
+    scope.close()
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(graph.active_bindings(), 0)
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_owners(), 0)
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(test_lazy_allocation_and_explicit_gc)
+        graph.with_write(test_owner_disposal_and_dynamic_memo_drop_auto_gc)
+        graph.with_write(test_repeated_lifecycle_stress)
+        graph.destroy()
+    }
+    println("test_model_lazy_gc PASS")
+}

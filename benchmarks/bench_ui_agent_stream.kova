@@ -9,63 +9,62 @@
 //!    `StreamingMarkdownView` without inflating real `SceneCore` node children!
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 import std.fmt.{fmt_i64}
 import std.time.{Instant}
 import std.text.{byte_len}
 import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_free, kova_pal_tty_write}
 import x.ui.agent_views.timeline.{AgentTimeline, AgentTurnKind}
-import x.ui.cdp_dom_ax.{encode_virtual_ax_backend_id}
-import x.ui.surfaces.types.{SurfaceThemeTokens, ViewportWindowY}
-import x.ui.text_layout.{TextBackend}
-
-@repr(c)
-struct BenchSceneStatsC {
-    op_count: u32,
-    dirty_composite: u32,
-    dirty_paint: u32,
-    dirty_layout: u32,
-    dirty_tree: u32,
-    creates: u32,
-    removes: u32,
-    moves: u32,
-    bounds_ops: u32,
-    text_ops: u32,
-    paint_ops: u32,
-    repaint_layer_ops: u32,
-    composite_ops: u32,
-    retired_count: u32,
-    structural: u32,
-    geometry_changed: u32,
+import x.ui.{encode_virtual_ax_backend_id}
+import x.ui.surfaces.types.{SurfaceThemeTokens, ViewportWindowY, VirtualAxBadge}
+import x.ui.paragraph_shaper.{PureTextBackend}
+import x.infra.compositor.scene_core.{
+    SceneApplyStatsC, SceneRectC, VirtualAxItemC,
+    kova_scene_create, kova_scene_destroy, kova_scene_apply_mount_batch,
+    kova_scene_children, kova_scene_virtual_ax_children, kova_scene_set_virtual_ax_subtree,
+    kova_scene_hit_test_virtual_ax, kova_scene_dispatch_virtual_ax_action, kova_scene_last_virtual_ax_target,
 }
 
-extern "C" fn keel_arena_create(budget: i64) -> i64
-extern "C" fn keel_arena_destroy(arena: i64) -> void
-extern "C" fn keel_mem_push(mgr: i64) -> void
-extern "C" fn keel_mem_pop() -> void
-extern "c" fn kova_scene_create(flags: u32) -> usize
-extern "c" fn kova_scene_destroy(scene: usize) -> void
-extern "c" fn kova_scene_apply_mount_batch(scene: usize, data: usize, byte_len: usize, out_stats: usize) -> i32
-extern "c" fn kova_scene_children(scene: usize, node_id: u32, out_ids: usize, cap: u32) -> u32
-extern "c" fn kova_scene_virtual_ax_children(scene: usize, host_node_id: u32, out_items: usize, cap: u32) -> u32
-extern "c" fn kova_scene_hit_test_virtual_ax(
-    scene: usize,
-    vx: f32,
-    vy: f32,
-    vw: f32,
-    vh: f32,
-    px: f32,
-    py: f32,
-    out_host_id: usize,
-    out_virtual_id: usize,
-) -> u64
-extern "c" fn kova_scene_dispatch_virtual_ax_action(
-    scene: usize,
-    backend_id: u64,
-    action_utf8: usize,
-    action_len: usize,
-) -> bool
-extern "c" fn kova_scene_last_virtual_ax_target(scene: usize) -> u64
+// The scene copies the UTF-8 data during the call. Keep every temporary C
+// string live until the entire subtree has been accepted or rejected.
+@io
+fn publish_badges(scene: usize, host: u32, badges: []VirtualAxBadge) -> bool {
+    if badges.len() > 256 { return false }
+    let mut items = Vec[VirtualAxItemC].with_capacity(badges.len())
+    defer items.drop()
+    defer {
+        for i in 0..items.len() {
+            let item = items.index_get(i)
+            unsafe {
+                kova_pal_free(item.stable_key_utf8)
+                kova_pal_free(item.label_utf8)
+                kova_pal_free(item.value_utf8)
+            }
+        }
+    }
+    for i in 0..badges.len() {
+        let b = badges[i]
+        let key = alloc_cstr(b.stable_key)
+        let label = alloc_cstr(b.label)
+        let value = alloc_cstr(b.value)
+        items.push(VirtualAxItemC {
+            virtual_id: b.virtual_id, role: b.role_code, heading_level: b.heading_level,
+            flags: if b.clickable { 1 } else { 0 },
+            local_bounds: SceneRectC {
+                x: b.local_bounds.x, y: b.local_bounds.y,
+                w: b.local_bounds.w, h: b.local_bounds.h,
+            },
+            stable_key_utf8: key, stable_key_len: builtin.lossy_to[u32](byte_len(b.stable_key)),
+            label_utf8: label, label_len: builtin.lossy_to[u32](byte_len(b.label)),
+            value_utf8: value, value_len: builtin.lossy_to[u32](byte_len(b.value)),
+        })
+        if key == 0 || label == 0 || value == 0 { return false }
+    }
+    let address = unsafe { builtin.addr(items.as_slice().as_ptr()) }
+    return kova_scene_set_virtual_ax_subtree(scene, host, address, builtin.lossy_to[u32](items.len()))
+}
 
+@io
 fn log_line(msg: String) -> void {
     let p = alloc_cstr(msg + "\n")
     let _ = unsafe { kova_pal_tty_write(p, builtin.lossy_to[usize](byte_len(msg) + 1)) }
@@ -76,7 +75,7 @@ fn write_u32_word(base: usize, word_idx: usize, val: u32) -> void {
     unsafe { ptr_store[u32](builtin.lossy_to[i64](base.wrapping_add(word_idx.wrapping_mul(4))), 0, val) }
 }
 
-fn sort_i64_asc(vals: Vec[i64]) -> void {
+fn sort_i64_asc(mut vals: Vec[i64]) -> void {
     let n = vals.len()
     let mut i: i64 = 1
     while i < n {
@@ -92,29 +91,31 @@ fn sort_i64_asc(vals: Vec[i64]) -> void {
     }
 }
 
+@io
 fn main() -> void {
-    let bench_arena = unsafe { keel_arena_create(67108864) }
-    unsafe { keel_mem_push(bench_arena) }
-    defer {
-        unsafe {
-            keel_mem_pop()
-            keel_arena_destroy(bench_arena)
-        }
-    }
+    let arena = ArenaMgr.new(ByteSize.b(67108864))
+    defer arena.destroy()
+    with (mem: arena) { measure_stream() }
+}
+
+@io
+fn measure_stream() -> void {
     let theme = SurfaceThemeTokens {}
     // 4K UHD viewport (3840x2160) @ 120Hz budget (< 1.0ms incremental pure-Kova frame build)
-    let tl = AgentTimeline.create(1440.0, 2160.0, 16, TextBackend.Native)
+    let tl = AgentTimeline.create(1440.0, 2160.0, 16, PureTextBackend.Native)
     defer tl.destroy()
 
-    let sc = unsafe { kova_scene_create(0) }
+    let sc = kova_scene_create(0)
     assert_msg(sc != 0, "SceneCore create")
-    defer unsafe { kova_scene_destroy(sc) }
+    defer kova_scene_destroy(sc)
 
-    let stats_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[BenchSceneStatsC]())) }
+    let stats_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneApplyStatsC]())) }
+    assert_msg(stats_ptr != 0, "SceneCore stats allocation")
     defer unsafe { kova_pal_free(stats_ptr) }
 
     // Mount fixed pool once (initial mount is allowed dirty_tree > 0; subsequent scroll/stream MUST have dirty_tree == 0)
-    if let Some(init_batch) = tl.build_initial_mount_batch(1, 500) {
+    if let Some(move batch) = tl.build_initial_mount_batch(1, 500) {
+        let mut init_batch = move batch
         let rc = unsafe {
             kova_scene_apply_mount_batch(
                 sc,
@@ -124,8 +125,8 @@ fn main() -> void {
             )
         }
         assert_eq(rc, 0)
-        init_batch.destroy()
-    }
+        init_batch.drop()
+    } else { assert_msg(false, "missing initial mount batch") }
 
     // Seed 24 completed conversation turns into RetainedImmutable(2048) cache
     let mut h: i64 = 0
@@ -148,8 +149,8 @@ fn main() -> void {
     let warm_fr = live_mv.render_window(warm_win, theme)
     warm_fr.destroy()
 
-    let samples_ns = Vec[i64].with_capacity(120)
-    defer samples_ns.destroy()
+    let mut samples_ns = Vec[i64].with_capacity(120)
+    defer samples_ns.drop()
 
     let mut frame: i64 = 0
     while frame < 120 {
@@ -160,8 +161,9 @@ fn main() -> void {
         }
         let t0 = Instant.now()
         let _ = tl.stream_tokens_to_turn(live_idx, chunk, theme)
-        if let Some(upd_batch) = tl.build_frame_update_mount_batch() {
-            let rc = unsafe {
+        if let Some(move batch) = tl.build_frame_update_mount_batch() {
+            let mut upd_batch = move batch
+            let update_rc = unsafe {
                 kova_scene_apply_mount_batch(
                     sc,
                     builtin.addr(upd_batch.as_mut_ptr()),
@@ -169,17 +171,17 @@ fn main() -> void {
                     stats_ptr,
                 )
             }
-            assert_eq(rc, 0)
-            let st = unsafe { ptr_load[BenchSceneStatsC](builtin.lossy_to[i64](stats_ptr), 0) }
+            assert_eq(update_rc, 0)
+            let st = unsafe { ptr_load[SceneApplyStatsC](builtin.lossy_to[i64](stats_ptr), 0) }
             assert_eq(st.dirty_tree, 0)
-            upd_batch.destroy()
-        }
+            upd_batch.drop()
+        } else { assert_msg(false, "missing frame update batch") }
         let dt_ns = builtin.lossy_to[i64](t0.elapsed_ns())
         samples_ns.push(dt_ns)
         frame = frame + 1
     }
 
-    sort_i64_asc(samples_ns)
+    sort_i64_asc(mut samples_ns)
     let p50_ns = samples_ns.index_get(60)
     let p99_ns = samples_ns.index_get(118)
     log_line("4K@120Hz AgentStream incremental build: p50=" + fmt_i64(p50_ns / 1000) + "us, p99=" + fmt_i64(p99_ns / 1000) + "us, retained_evictions=" + fmt_i64(builtin.lossy_to[i64](live_mv.surface().cache().retained_evictions())))
@@ -188,13 +190,13 @@ fn main() -> void {
     // 1. 0% Retained cache eviction during 120 streaming token updates!
     assert_eq(live_mv.surface().cache().retained_evictions(), 0)
     // 2. 4K@120Hz incremental pure-Kova frame build p99 < 1.0 ms (1,000,000 ns)
-    // (Allowing generous 2.5ms ceiling only under heavy shared-VM jitter if p50 < 1.0ms, while checking < 1.0ms target)
     assert_msg(p50_ns < 1000000, "4K@120Hz streaming incremental build p50 must be < 1.0ms")
     assert_msg(p99_ns < 1000000, "4K@120Hz streaming incremental build p99 must be < 1.0ms")
 
-    // 3. End-to-End CDP VirtualAX verification on host node 500:
+    // 3. End-to-End CDP VirtualAX verification on host node 600:
     // Mount dedicated topmost canvas host node 600 with explicit bounds (0, 0, 1440, 600) & project `live_mv` VirtualAxBadges!
     let b_bounds = unsafe { kova_pal_calloc(26, 4) }
+    assert_msg(b_bounds != 0, "canvas mount allocation")
     defer unsafe { kova_pal_free(b_bounds) }
     write_u32_word(b_bounds, 0, 0x31424d4b)
     write_u32_word(b_bounds, 1, 1)
@@ -213,35 +215,35 @@ fn main() -> void {
     write_u32_word(b_bounds, 18, builtin.bitcast[u32](zero_f))
     write_u32_word(b_bounds, 19, builtin.bitcast[u32](w_f))
     write_u32_word(b_bounds, 20, builtin.bitcast[u32](h_f))
-    assert_eq(unsafe { kova_scene_apply_mount_batch(sc, b_bounds, 104, stats_ptr) }, 0)
+    assert_eq(kova_scene_apply_mount_batch(sc, b_bounds, 104, stats_ptr), 0)
 
     let ax_win = ViewportWindowY { top_y: 0.0, bottom_y: 600.0, overscan_px: 64.0 }
     let ax_frame = live_mv.render_window(ax_win, theme)
     defer ax_frame.destroy()
     assert_msg(ax_frame.ax_badges.len() >= 2, "Heading + CitationPill [1.2] projected as VirtualAxBadges")
-    assert_msg(live_mv.sync_virtual_ax_to_scene(sc, 600, ax_frame.ax_badges), "sync VirtualAxSubtree to SceneCore")
+    assert_msg(publish_badges(sc, 600, ax_frame.ax_badges.as_slice()), "sync VirtualAxSubtree to SceneCore")
 
-    // Zero real child nodes inflated on host canvas node 500!
-    assert_eq(unsafe { kova_scene_children(sc, 600, 0, 0) }, 0)
-    assert_msg(unsafe { kova_scene_virtual_ax_children(sc, 600, 0, 0) } >= 2, "VirtualAX children stored on node 500")
+    // Zero real child nodes inflated on host canvas node 600!
+    assert_eq(kova_scene_children(sc, 600, 0, 0), 0)
+    assert_msg(kova_scene_virtual_ax_children(sc, 600, 0, 0) >= 2, "VirtualAX children stored on node 600")
 
     // Locate the clickable `[1.2]` CitationPill badge and hit-test + click via 64-bit CDP backendNodeId!
     let mut found_pill = false
     let mut bi: i64 = 0
     while bi < ax_frame.ax_badges.len() {
         let badge = ax_frame.ax_badges.index_get(bi)
-        if badge.clickable {
+        if badge.clickable && badge.label == "[1.2]" {
             let cx = badge.local_bounds.x + badge.local_bounds.w * 0.5
             let cy = badge.local_bounds.y + badge.local_bounds.h * 0.5
             let expected_bid = encode_virtual_ax_backend_id(600, badge.virtual_id)
-            let hit_bid = unsafe { kova_scene_hit_test_virtual_ax(sc, 0.0, 0.0, 3840.0, 2160.0, cx, cy, 0, 0) }
+            let hit_bid = kova_scene_hit_test_virtual_ax(sc, 0.0, 0.0, 3840.0, 2160.0, cx, cy, 0, 0)
             assert_eq(hit_bid, expected_bid)
 
             let click_cstr = alloc_cstr("click")
-            let clicked = unsafe { kova_scene_dispatch_virtual_ax_action(sc, expected_bid, click_cstr, 5) }
+            let clicked = kova_scene_dispatch_virtual_ax_action(sc, expected_bid, click_cstr, 5)
             unsafe { kova_pal_free(click_cstr) }
             assert_msg(clicked, "CDP 64-bit virtual click dispatched")
-            assert_eq(unsafe { kova_scene_last_virtual_ax_target(sc) }, expected_bid)
+            assert_eq(kova_scene_last_virtual_ax_target(sc), expected_bid)
             found_pill = true
             break
         }

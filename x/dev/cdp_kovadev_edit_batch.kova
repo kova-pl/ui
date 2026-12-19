@@ -1,0 +1,878 @@
+//! Multi-file atomic edit-batch build, TOCTOU guards, worktree isolation,
+//! and ordinary batch coalescing for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+fn format_eb_trace_slice(rs: []EditBatchTraceRecord, idx: i64) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"batchSeq\":")
+    sb_str(b, u64_to_str(rs[idx].batch_seq))
+    sb_str(b, ",\"batchId\":")
+    append_json_escaped(b, rs[idx].batch_id)
+    sb_str(b, ",\"triggerKind\":")
+    append_json_escaped(b, rs[idx].trigger_kind)
+    sb_str(b, ",\"isCheckpoint\":")
+    sb_str(b, if rs[idx].is_checkpoint { "true" } else { "false" })
+    sb_str(b, ",\"stage\":")
+    append_json_escaped(b, rs[idx].stage)
+    sb_str(b, ",\"rejectionCode\":")
+    append_json_escaped(b, rs[idx].rejection_code)
+    sb_str(b, ",\"diagnostic\":")
+    append_json_escaped(b, rs[idx].diagnostic)
+    sb_str(b, ",\"worktreeId\":")
+    append_json_escaped(b, rs[idx].worktree_id)
+    sb_str(b, ",\"applicationRunId\":")
+    append_json_escaped(b, rs[idx].application_run_id)
+    sb_str(b, ",\"sourceRevision\":")
+    append_json_escaped(b, rs[idx].source_revision)
+    sb_str(b, ",\"inputSnapshotDigest\":")
+    append_json_escaped(b, rs[idx].input_snapshot_digest)
+    sb_str(b, ",\"resourceDigest\":")
+    append_json_escaped(b, rs[idx].resource_digest)
+    sb_str(b, ",\"configFingerprint\":")
+    append_json_escaped(b, rs[idx].config_fingerprint)
+    sb_str(b, ",\"targetTriple\":")
+    append_json_escaped(b, rs[idx].target_triple)
+    sb_str(b, ",\"abiTag\":")
+    append_json_escaped(b, rs[idx].abi_tag)
+    sb_str(b, ",\"buildIdentity\":")
+    append_json_escaped(b, rs[idx].build_identity)
+    sb_str(b, ",\"writableOutputPath\":")
+    append_json_escaped(b, rs[idx].writable_output_path)
+    sb_str(b, ",\"artifactSha256\":")
+    append_json_escaped(b, rs[idx].artifact_sha256)
+    sb_str(b, ",\"compileMs\":")
+    sb_str(b, fmt_f64_fixed(rs[idx].compile_ms, 3))
+    sb_str(b, ",\"loadMs\":")
+    sb_str(b, fmt_f64_fixed(rs[idx].load_ms, 3))
+    sb_str(b, ",\"composeFrameMs\":")
+    sb_str(b, fmt_f64_fixed(rs[idx].compose_frame_ms, 3))
+    let total_us = rs[idx].edit_us + rs[idx].compile_us + rs[idx].load_us + rs[idx].layout_us + rs[idx].paint_us + rs[idx].capture_us + rs[idx].client_us
+    let falsified = rs[idx].compile_us > 1500000
+    sb_str(b, ",\"timingsUs\":{\"editUs\":")
+    sb_str(b, u64_to_str(rs[idx].edit_us))
+    sb_str(b, ",\"compileUs\":")
+    sb_str(b, u64_to_str(rs[idx].compile_us))
+    sb_str(b, ",\"loadUs\":")
+    sb_str(b, u64_to_str(rs[idx].load_us))
+    sb_str(b, ",\"layoutUs\":")
+    sb_str(b, u64_to_str(rs[idx].layout_us))
+    sb_str(b, ",\"paintUs\":")
+    sb_str(b, u64_to_str(rs[idx].paint_us))
+    sb_str(b, ",\"captureUs\":")
+    sb_str(b, u64_to_str(rs[idx].capture_us))
+    sb_str(b, ",\"clientUs\":")
+    sb_str(b, u64_to_str(rs[idx].client_us))
+    sb_str(b, ",\"totalUs\":")
+    sb_str(b, u64_to_str(total_us))
+    sb_str(b, ",\"falsificationThresholdMs\":1500,\"falsificationTriggered\":")
+    sb_str(b, if falsified { "true}" } else { "false}" })
+    sb_str(b, ",\"frameRefreshed\":")
+    sb_str(b, if rs[idx].frame_refreshed { "true" } else { "false" })
+    sb_str(b, ",\"compileCompleteMeansFrameRefreshed\":false,\"loadedCodeEpoch\":")
+    sb_str(b, u64_to_str(rs[idx].loaded_code_epoch))
+    sb_str(b, ",\"composedFrameId\":")
+    sb_str(b, u64_to_str(rs[idx].composed_frame_id))
+    let ffs = rs[idx].frozen_files.clone()
+    let diags = rs[idx].compiler_diagnostics.clone()
+    sb_str(b, ",\"frozenFileCount\":")
+    sb_i64(b, ffs.len())
+    sb_str(b, ",\"frozenFiles\":[")
+    let mut i: i64 = 0
+    while i < ffs.len() {
+        if i > 0 { sb_byte(b, 44) }
+        let ff = ffs.index_get(i)
+        sb_str(b, "{\"relativePath\":")
+        append_json_escaped(b, ff.relative_path)
+        sb_str(b, ",\"contentSha256\":")
+        append_json_escaped(b, ff.content_sha256)
+        sb_str(b, ",\"byteLength\":")
+        sb_i64(b, byte_len(ff.content))
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_str(b, "],\"compilerDiagnostics\":")
+    { let ds = diags.as_slice(); sb_str(b, format_string_array_json(ds)) }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+
+
+fn ch_find_eb_batch_idx(batches: []EditBatchTraceRecord, seq: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < batches.len() {
+        if batches[i].batch_seq == seq {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+
+@io
+fn ch_clone_eb_trace_slice(rs: []EditBatchTraceRecord, idx: i64) -> EditBatchTraceRecord {
+    let mut ff = Vec[FrozenSnapshotFile].new()
+    let mut fi: i64 = 0
+    while fi < rs[idx].frozen_files.len() {
+        let f = rs[idx].frozen_files.index_get(fi)
+        ff.push(FrozenSnapshotFile {
+            relative_path: f.relative_path,
+            content: f.content,
+            content_sha256: f.content_sha256,
+        })
+        fi = fi + 1
+    }
+    let mut cd = Vec[String].new()
+    let mut di: i64 = 0
+    while di < rs[idx].compiler_diagnostics.len() {
+        cd.push(rs[idx].compiler_diagnostics.index_get(di))
+        di = di + 1
+    }
+    return EditBatchTraceRecord {
+        batch_seq: rs[idx].batch_seq,
+        batch_id: rs[idx].batch_id,
+        trigger_kind: rs[idx].trigger_kind,
+        is_checkpoint: rs[idx].is_checkpoint,
+        stage: rs[idx].stage,
+        rejection_code: rs[idx].rejection_code,
+        diagnostic: rs[idx].diagnostic,
+        worktree_id: rs[idx].worktree_id,
+        application_run_id: rs[idx].application_run_id,
+        source_revision: rs[idx].source_revision,
+        input_snapshot_digest: rs[idx].input_snapshot_digest,
+        resource_digest: rs[idx].resource_digest,
+        config_fingerprint: rs[idx].config_fingerprint,
+        target_triple: rs[idx].target_triple,
+        abi_tag: rs[idx].abi_tag,
+        build_identity: rs[idx].build_identity,
+        writable_output_path: rs[idx].writable_output_path,
+        artifact_sha256: rs[idx].artifact_sha256,
+        frozen_files: move ff,
+        compiler_diagnostics: move cd,
+        compile_ms: rs[idx].compile_ms,
+        load_ms: rs[idx].load_ms,
+        compose_frame_ms: rs[idx].compose_frame_ms,
+        edit_us: rs[idx].edit_us,
+        compile_us: rs[idx].compile_us,
+        load_us: rs[idx].load_us,
+        layout_us: rs[idx].layout_us,
+        paint_us: rs[idx].paint_us,
+        capture_us: rs[idx].capture_us,
+        client_us: rs[idx].client_us,
+        frame_refreshed: rs[idx].frame_refreshed,
+        loaded_code_epoch: rs[idx].loaded_code_epoch,
+        composed_frame_id: rs[idx].composed_frame_id,
+    }
+}
+
+
+impl CdpHandlersCell {
+    fn push_eb_trace(mut self, move rec: EditBatchTraceRecord) -> void {
+        self.eb_trace_ring.push(move rec)
+        while self.eb_trace_ring.len() > self.max_trace_history {
+            let _ = self.eb_trace_ring.remove(0)
+        }
+    }
+
+    fn find_eb_batch_idx_in_cell(mut self, seq: u64) -> i64 {
+        let bs = self.eb_batches.as_slice()
+        return ch_find_eb_batch_idx(bs, seq)
+    }
+
+    @io
+    fn record_and_format_eb_local(mut self, move rec: EditBatchTraceRecord) -> String {
+        self.push_eb_trace(move rec)
+        let rs = self.eb_trace_ring.as_slice()
+        return format_eb_trace_slice(rs, rs.len() - 1)
+    }
+
+    fn restore_eb_batch(mut self, index: i64, move batch: EditBatchTraceRecord) -> void {
+        assert_msg(self.eb_batches.insert_reserved(index, move batch).is_ok(), "missing edit batch slot")
+    }
+
+    @io
+    fn store_eb_batch(mut self, index: i64, move batch: EditBatchTraceRecord) -> String {
+        self.restore_eb_batch(index, move batch)
+        return self.record_and_format_eb_batch(index)
+    }
+
+    @io
+    fn record_and_format_eb_batch(mut self, bidx: i64) -> String {
+        let bs = self.eb_batches.as_slice()
+        let cloned = ch_clone_eb_trace_slice(bs, bidx)
+        return self.record_and_format_eb_local(move cloned)
+    }
+
+    @io
+    fn dispatch_kovadev_edit_batch(mut self, mut ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 10. Multi-File Edit-Batch Build & Coalescing ---
+        if ctx.method == "KovaDev.submitEditBatch" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            if self.session.has_active_process() {
+                let acfg = self.session.active_config()
+                if byte_len(self.eb_active_source_revision) == 0 {
+                    self.eb_active_source_revision = acfg.source_revision
+                }
+                if byte_len(self.eb_active_build_identity) == 0 {
+                    self.eb_active_build_identity = acfg.build_identity
+                }
+            }
+
+            let bseq = self.next_batch_seq
+            self.next_batch_seq = self.next_batch_seq + 1
+            let raw_bid = ctx.doc.str_val(ctx.doc.at(p, "batchId"))
+            let batch_id = if byte_len(raw_bid) == 0 { "batch_" + u64_to_str(bseq) } else { raw_bid }
+            let trig_kind = ctx.doc.str_or(ctx.doc.at(p, "triggerKind"), "explicit_agent_batch")
+            let exp_base = ctx.doc.str_val(ctx.doc.at(p, "expectedBaseRevision"))
+            let target_triple = ctx.doc.str_or(ctx.doc.at(p, "targetTriple"), self.host_target_triple)
+            let abi_tag = ctx.doc.str_or(ctx.doc.at(p, "abiTag"), self.host_abi_tag)
+            let cfg_fp = ctx.doc.str_or(ctx.doc.at(p, "configFingerprint"), "cfg_debug_fastlink_v1")
+            let is_ckpt = ctx.doc.flag(ctx.doc.at(p, "isCheckpoint"))
+
+            let mut rec = EditBatchTraceRecord {
+                batch_seq: bseq,
+                batch_id: batch_id,
+                trigger_kind: trig_kind,
+                is_checkpoint: is_ckpt,
+                stage: "submitted",
+                rejection_code: "",
+                diagnostic: "",
+                worktree_id: "",
+                application_run_id: "",
+                source_revision: "",
+                input_snapshot_digest: "",
+                resource_digest: "",
+                config_fingerprint: cfg_fp,
+                target_triple: target_triple,
+                abi_tag: abi_tag,
+                build_identity: "",
+                writable_output_path: "",
+                frozen_files: Vec[FrozenSnapshotFile].new(),
+                compiler_diagnostics: Vec[String].new(),
+                compile_ms: 0.0,
+                load_ms: 0.0,
+                compose_frame_ms: 0.0,
+                frame_refreshed: false,
+                loaded_code_epoch: 0,
+                composed_frame_id: 0,
+            }
+
+            if !self.session.is_ready() {
+                rec.stage = "rejected"
+                rec.rejection_code = "NO_ACTIVE_PROCESS"
+                rec.diagnostic = "DevSession has no active ready process"
+                return cdp_ok(self.record_and_format_eb_local(move rec))
+            }
+
+            let cfg = self.session.active_config()
+            rec.worktree_id = cfg.worktree_id
+            rec.application_run_id = cfg.application_run_id
+
+            if byte_len(exp_base) > 0 && exp_base != self.eb_active_source_revision {
+                rec.stage = "rejected"
+                rec.rejection_code = "EXPECTED_BASE_MISMATCH"
+                rec.diagnostic = "expected base '" + exp_base + "' != active source revision '" + self.eb_active_source_revision + "'"
+                return cdp_ok(self.record_and_format_eb_local(move rec))
+            }
+
+            let mut declared_files = Vec[String].new()
+            let df_arr = ctx.doc.at(p, "declaredFiles")
+            if ctx.doc.is_arr(df_arr) {
+                let items = ctx.doc.items(df_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    declared_files.push(ctx.doc.str_val(items.index_get(i)))
+                    i = i + 1
+                }
+            }
+            if declared_files.len() == 0 {
+                rec.stage = "rejected"
+                rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                rec.diagnostic = "declared_files must not be empty"
+                return cdp_ok(self.record_and_format_eb_local(move rec))
+            }
+
+            let mut sorted_paths = declared_files.clone()
+            ch_sort_strings_asc(mut sorted_paths)
+            let mut has_dup = false
+            let mut di: i64 = 1
+            while di < sorted_paths.len() {
+                if sorted_paths.index_get(di) == sorted_paths.index_get(di - 1) {
+                    has_dup = true
+                    break
+                }
+                di = di + 1
+            }
+            if has_dup {
+                rec.stage = "rejected"
+                rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                rec.diagnostic = "duplicate entries in declared_files"
+                return cdp_ok(self.record_and_format_eb_local(move rec))
+            }
+
+            let mut inline_map = HashMap[String, String].new()
+            let if_arr = ctx.doc.at(p, "inlineFiles")
+            if ctx.doc.is_arr(if_arr) {
+                let items = ctx.doc.items(if_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let it = items.index_get(i)
+                    let _ = inline_map.insert(
+                        ctx.doc.str_val(ctx.doc.at(it, "relativePath")),
+                        ctx.doc.str_val(ctx.doc.at(it, "content")),
+                    )
+                    i = i + 1
+                }
+            }
+
+            let mut fi: i64 = 0
+            while fi < sorted_paths.len() {
+                let rel = sorted_paths.index_get(fi)
+                if byte_len(rel) == 0 || str_starts_with(rel, "/") || str_contains(rel, "..") {
+                    rec.stage = "rejected"
+                    rec.rejection_code = "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"
+                    rec.diagnostic = "declared file escapes worktree_root: " + rel
+                    return cdp_ok(self.record_and_format_eb_local(move rec))
+                }
+                let mut file_bytes = ""
+                if inline_map.contains(rel) {
+                    file_bytes = inline_map.index_get(rel)
+                } else {
+                    let full_p = norm_join_path(cfg.worktree_root, rel)
+                    if !fs_is_file(full_p) {
+                        rec.stage = "rejected"
+                        rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                        rec.diagnostic = "missing declared file in multi-file edit batch: " + rel
+                        return cdp_ok(self.record_and_format_eb_local(move rec))
+                    }
+                    match fs_read_text(full_p) {
+                        Some(txt) => { file_bytes = txt },
+                        None => {
+                            rec.stage = "rejected"
+                            rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                            rec.diagnostic = "missing declared file in multi-file edit batch: " + rel
+                            return cdp_ok(self.record_and_format_eb_local(move rec))
+                        },
+                    }
+                }
+                if str_contains(file_bytes, "<<<KOV_PARTIAL_WRITE_IN_PROGRESS>>>") {
+                    rec.stage = "rejected"
+                    rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                    rec.diagnostic = "partial multi-file write in progress: " + rel
+                    return cdp_ok(self.record_and_format_eb_local(move rec))
+                }
+                let fsha = sha256_hex_str(file_bytes)
+                rec.frozen_files.push(FrozenSnapshotFile {
+                    relative_path: rel,
+                    content: file_bytes,
+                    content_sha256: fsha,
+                })
+                fi = fi + 1
+            }
+
+            let res_rel = ctx.doc.str_val(ctx.doc.at(p, "resourceRelativePath"))
+            let ir_idx = ctx.doc.at(p, "inlineResourceContent")
+            let has_inline_res = ctx.doc.is_str(ir_idx)
+            let mut res_bytes = ""
+            if has_inline_res {
+                res_bytes = ctx.doc.str_val(ir_idx)
+            } else if byte_len(res_rel) > 0 {
+                if str_starts_with(res_rel, "/") || str_contains(res_rel, "..") {
+                    rec.stage = "rejected"
+                    rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                    rec.diagnostic = "missing or out-of-worktree resource input: " + res_rel
+                    return cdp_ok(self.record_and_format_eb_local(move rec))
+                }
+                let full_rp = norm_join_path(cfg.worktree_root, res_rel)
+                if !fs_is_file(full_rp) {
+                    rec.stage = "rejected"
+                    rec.rejection_code = "INCOMPLETE_MULTI_FILE_BATCH"
+                    rec.diagnostic = "missing or out-of-worktree resource input: " + res_rel
+                    return cdp_ok(self.record_and_format_eb_local(move rec))
+                }
+                res_bytes = fs_read_text(full_rp) ?? ""
+            }
+            rec.resource_digest = if has_inline_res || byte_len(res_rel) > 0 {
+                let rh = sha256_hex_str(res_rel + ":" + res_bytes)
+                "res_" + slice_bytes_exact(rh, 0, 24)
+            } else {
+                "res_none"
+            }
+
+            let mb = sb_new()
+            let mut mi: i64 = 0
+            while mi < rec.frozen_files.len() {
+                let ff = rec.frozen_files.index_get(mi)
+                sb_str(mb, ff.relative_path)
+                sb_byte(mb, 58)
+                sb_str(mb, ff.content_sha256)
+                sb_byte(mb, 10)
+                mi = mi + 1
+            }
+            let src_manifest = sb_finish(mb)
+            let sh = sha256_hex_str(src_manifest)
+            rec.source_revision = "src_" + slice_bytes_exact(sh, 0, 24)
+
+            let full_action_input = src_manifest + "|res=" + rec.resource_digest +
+                                    "|triple=" + rec.target_triple +
+                                    "|abi=" + rec.abi_tag +
+                                    "|cfg=" + rec.config_fingerprint
+            let ih = sha256_hex_str(full_action_input)
+            rec.input_snapshot_digest = "inp_" + slice_bytes_exact(ih, 0, 32)
+            rec.stage = "submitted"
+            rec.diagnostic = "frozen multi-file snapshot ready for incremental compile"
+
+            let bidx_new = self.eb_batches.len()
+            self.eb_batches.push(move rec)
+            return cdp_ok(self.record_and_format_eb_batch(bidx_new))
+        }
+
+        if ctx.method == "KovaDev.completeEditBatchArtifact" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let bseq_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "batchSeq"), 0))
+            let bseq = builtin.lossy_to[u64](bseq_i)
+            let bidx = self.find_eb_batch_idx_in_cell(bseq)
+            if bidx < 0 {
+                let miss = EditBatchTraceRecord {
+                    batch_seq: bseq,
+                    batch_id: "",
+                    trigger_kind: "explicit_agent_batch",
+                    is_checkpoint: false,
+                    stage: "rejected",
+                    rejection_code: "UNKNOWN_BATCH_SEQ",
+                    diagnostic: "batch_seq was never submitted or already purged",
+                    worktree_id: "",
+                    application_run_id: "",
+                    source_revision: "",
+                    input_snapshot_digest: "",
+                    resource_digest: "",
+                    config_fingerprint: "",
+                    target_triple: "",
+                    abi_tag: "",
+                    build_identity: "",
+                    writable_output_path: "",
+                    frozen_files: Vec[FrozenSnapshotFile].new(),
+                    compiler_diagnostics: Vec[String].new(),
+                    compile_ms: 0.0,
+                    load_ms: 0.0,
+                    compose_frame_ms: 0.0,
+                    frame_refreshed: false,
+                    loaded_code_epoch: 0,
+                    composed_frame_id: 0,
+                }
+                return cdp_ok(self.record_and_format_eb_local(move miss))
+            }
+
+            let edit_us_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "editUs"), 0))
+            let mut diags = Vec[String].new()
+            let d_arr = ctx.doc.at(p, "diagnostics")
+            if ctx.doc.is_arr(d_arr) {
+                let items = ctx.doc.items(d_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    diags.push(ctx.doc.str_val(items.index_get(i)))
+                    i = i + 1
+                }
+            }
+            let first_diag = if diags.len() > 0 { diags.index_get(0) } else { "incremental build failed; keeping previous valid build" }
+            let writable_out = ctx.doc.str_val(ctx.doc.at(p, "writableOutputPath"))
+            let foreign_root = ctx.doc.str_val(ctx.doc.at(p, "foreignWritableRoot"))
+            let art_sha = ctx.doc.str_val(ctx.doc.at(p, "artifactSha256"))
+            let comp_ms = max_f64(0.0, ctx.doc.f64_or(ctx.doc.at(p, "compileMs"), 0.0))
+            let comp_us_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "compileUs"), builtin.lossy_to[i64](comp_ms * 1000.0)))
+
+            let mut batch = self.eb_batches.remove(bidx) ?? { return cdp_err(CDP_ERR_INVALID_REQUEST, "missing edit batch") }
+            batch.compile_ms = comp_ms
+            batch.edit_us = builtin.lossy_to[u64](edit_us_i)
+            batch.compile_us = builtin.lossy_to[u64](comp_us_i)
+            batch.compiler_diagnostics = move diags
+            batch.writable_output_path = writable_out
+            batch.artifact_sha256 = art_sha
+            batch.frame_refreshed = false
+            let rec_inp_dig = batch.input_snapshot_digest
+            let rec_wt = batch.worktree_id
+            let rec_run = batch.application_run_id
+            let rec_seq = batch.batch_seq
+            let host_triple = self.host_target_triple
+            let host_abi = self.host_abi_tag
+            let high_seq = self.highest_loaded_seq
+
+            if !self.session.is_ready() {
+                batch.stage = "rejected"
+                batch.rejection_code = "NO_ACTIVE_PROCESS"
+                batch.diagnostic = "no active ready process during artifact completion"
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            let cfg = self.session.active_config()
+            let inp_dig = ctx.doc.str_val(ctx.doc.at(p, "inputSnapshotDigest"))
+            if byte_len(inp_dig) > 0 && inp_dig != rec_inp_dig {
+                batch.stage = "rejected"
+                batch.rejection_code = "SNAPSHOT_DIGEST_MISMATCH"
+                batch.diagnostic = "compiler read mutated bytes instead of frozen input_snapshot_digest"
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            let req_wt = ctx.doc.str_val(ctx.doc.at(p, "worktreeId"))
+            let req_run = ctx.doc.str_val(ctx.doc.at(p, "applicationRunId"))
+            let eff_wt = if byte_len(req_wt) == 0 { rec_wt } else { req_wt }
+            let eff_run = if byte_len(req_run) == 0 { rec_run } else { req_run }
+            if eff_wt != cfg.worktree_id || eff_run != cfg.application_run_id {
+                batch.stage = "rejected"
+                batch.rejection_code = "RUN_ATTRIBUTION_MISMATCH"
+                batch.diagnostic = "artifact attributed to foreign worktree_id or application_run_id"
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            let spec_triple = ctx.doc.str_or(ctx.doc.at(p, "targetTriple"), host_triple)
+            let spec_abi = ctx.doc.str_or(ctx.doc.at(p, "abiTag"), host_abi)
+            if spec_triple != host_triple || spec_abi != host_abi {
+                batch.stage = "rejected"
+                batch.rejection_code = "TARGET_OR_ABI_MISMATCH"
+                batch.diagnostic = "artifact target_triple/abi_tag incompatible with running dev host"
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            if byte_len(writable_out) > 0 {
+                if byte_len(foreign_root) > 0 && is_path_within_dir(writable_out, foreign_root) {
+                    batch.stage = "rejected"
+                    batch.rejection_code = "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"
+                    batch.diagnostic = "writable output path resides inside foreign worktree writable dir"
+                    return cdp_ok(self.store_eb_batch(bidx, move batch))
+                }
+                let in_wt = byte_len(cfg.worktree_root) > 0 && is_path_within_dir(writable_out, cfg.worktree_root)
+                let prof_parent = parent_dir_of(cfg.profile_dir)
+                let in_prof = byte_len(prof_parent) > 0 && is_path_within_dir(writable_out, prof_parent)
+                if !in_wt && !in_prof {
+                    batch.stage = "rejected"
+                    batch.rejection_code = "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"
+                    batch.diagnostic = "writable output path is outside owned worktree_root and run namespace"
+                    return cdp_ok(self.store_eb_batch(bidx, move batch))
+                }
+            }
+
+            let cok_idx = ctx.doc.at(p, "compileOk")
+            let compile_ok = !ctx.doc.is_bool(cok_idx) || ctx.doc.flag(cok_idx)
+            if !compile_ok {
+                batch.stage = "rejected"
+                batch.rejection_code = "COMPILE_FAILED"
+                batch.diagnostic = first_diag
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            if rec_seq <= high_seq {
+                batch.stage = "rejected"
+                batch.rejection_code = "SUPERSEDED_OLDER_BATCH"
+                batch.diagnostic = "out-of-order build completion seq=" + u64_to_str(rec_seq) +
+                                      " <= highest_loaded_seq=" + u64_to_str(high_seq)
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            let req_bid = ctx.doc.str_val(ctx.doc.at(p, "buildIdentity"))
+            let final_bid = if byte_len(req_bid) == 0 {
+                let bh = sha256_hex_str(rec_inp_dig)
+                "bld_" + slice_bytes_exact(bh, 0, 24)
+            } else {
+                req_bid
+            }
+            batch.build_identity = final_bid
+            if byte_len(art_sha) != 64 || byte_len(writable_out) == 0 || !fs_is_file(writable_out) {
+                batch.stage = "rejected"
+                batch.rejection_code = "MISSING_VIEW_HIR"
+                batch.diagnostic = "real ViewHIR output and digest required"
+                return cdp_ok(self.store_eb_batch(bidx, move batch))
+            }
+
+            {
+                batch.stage = "artifact_ready"
+                batch.rejection_code = ""
+                batch.diagnostic = "artifact compiled and attributed; awaiting host load & frame composition"
+                let mut in_rq = false
+                let mut qi: i64 = 0
+                while qi < self.eb_ready_queue.len() {
+                    if self.eb_ready_queue.index_get(qi) == rec_seq {
+                        in_rq = true
+                        break
+                    }
+                    qi = qi + 1
+                }
+                if !in_rq {
+                    self.eb_ready_queue.push(rec_seq)
+                    let mut rq = self.eb_ready_queue.as_mut_slice()
+                    ch_sort_u64_asc(mut rq)
+                }
+            }
+            return cdp_ok(self.store_eb_batch(bidx, move batch))
+        }
+
+        if ctx.method == "KovaDev.loadReadyEditBatches" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let cf_idx = ctx.doc.at(p, "composeFrame")
+            let compose_frame = !ctx.doc.is_bool(cf_idx) || ctx.doc.flag(cf_idx)
+
+            if !self.session.is_ready() {
+                return cdp_ok("{\"ok\":false,\"loadedCount\":0,\"coalescedCount\":0,\"activeSourceRevision\":\"\",\"activeBuildIdentity\":\"\",\"activeCodeEpoch\":0,\"composedFrameId\":0,\"frameRefreshed\":false,\"totalLoadMs\":0.000,\"totalComposeFrameMs\":0.000}")
+            }
+
+            let acfg = self.session.active_config()
+            let mut candidates = Vec[u64].new()
+            {
+                if byte_len(self.eb_active_source_revision) == 0 { self.eb_active_source_revision = acfg.source_revision }
+                if byte_len(self.eb_active_build_identity) == 0 { self.eb_active_build_identity = acfg.build_identity }
+                let rq_copy = self.eb_ready_queue.clone()
+                self.eb_ready_queue = Vec[u64].new()
+                let high_seq = self.highest_loaded_seq
+                let mut qi: i64 = 0
+                while qi < rq_copy.len() {
+                    let seq = rq_copy.index_get(qi)
+                    if seq > high_seq {
+                        let bidx = self.find_eb_batch_idx_in_cell(seq)
+                        if bidx >= 0 {
+                            let is_rdy = {
+                                let bs = self.eb_batches.as_slice()
+                                bs[bidx].stage == "artifact_ready"
+                            }
+                            if is_rdy { candidates.push(seq) }
+                        }
+                    }
+                    qi = qi + 1
+                }
+            }
+
+            if candidates.len() == 0 {
+                let asrev = self.eb_active_source_revision
+                let abid = self.eb_active_build_identity
+                let out = "{\"ok\":true,\"loadedCount\":0,\"coalescedCount\":0,\"activeSourceRevision\":" +
+                          json_quote(asrev) +
+                          ",\"activeBuildIdentity\":" + json_quote(abid) +
+                          ",\"activeCodeEpoch\":" + u64_to_str(self.session.code_epoch()) +
+                          ",\"composedFrameId\":" + u64_to_str(self.session.frame_id()) +
+                          ",\"frameRefreshed\":false,\"totalLoadMs\":0.000,\"totalComposeFrameMs\":0.000}"
+                return cdp_ok(out)
+            }
+
+            let mut eff_tid = ctx.target_id
+            if byte_len(eff_tid) == 0 {
+                let wins = self.session.live_windows()
+                if wins.len() > 0 { eff_tid = wins.index_get(0).target_id }
+            }
+
+            let mut to_load = Vec[u64].new()
+            let mut coalesced_count: i64 = 0
+            let mut ci: i64 = 0
+            while ci < candidates.len() {
+                let seq = candidates.index_get(ci)
+                let bidx = self.find_eb_batch_idx_in_cell(seq)
+                let is_last = (ci + 1 == candidates.len())
+                let is_ckpt = {
+                    let bs = self.eb_batches.as_slice()
+                    bs[bidx].is_checkpoint
+                }
+                if !is_ckpt && !is_last {
+                    {
+                        let mut batch = self.eb_batches.remove(bidx) ?? { return cdp_err(CDP_ERR_INVALID_REQUEST, "missing edit batch") }
+                        batch.stage = "coalesced_superseded"
+                        batch.diagnostic = "ordinary pending build coalesced into newer ready batch"
+                        batch.frame_refreshed = false
+                        self.restore_eb_batch(bidx, move batch)
+                    }
+                    coalesced_count = coalesced_count + 1
+                    let _ = self.record_and_format_eb_batch(bidx)
+                } else {
+                    to_load.push(seq)
+                }
+                ci = ci + 1
+            }
+
+            let mut loaded_count: i64 = 0
+            let mut total_load_ms = 0.0
+            let mut total_comp_ms = 0.0
+            let mut last_refreshed = false
+
+            let mut li: i64 = 0
+            while li < to_load.len() {
+                let seq = to_load.index_get(li)
+                let bidx = self.find_eb_batch_idx_in_cell(seq)
+                let (w_path, a_sha, b_id, s_rev, is_ck) = {
+                    let bs = self.eb_batches.as_slice()
+                    (bs[bidx].writable_output_path, bs[bidx].artifact_sha256, bs[bidx].build_identity, bs[bidx].source_revision, bs[bidx].is_checkpoint)
+                }
+
+                let t_l0 = unsafe { kova_pal_monotonic_ns() }
+                let candidate = load_edit_module({ let wp = w_path; wp }, { let asha = a_sha; asha }) catch err {
+                    {
+                        let mut batch = self.eb_batches.remove(bidx) ?? { return cdp_err(CDP_ERR_INVALID_REQUEST, "missing edit batch") }
+                        batch.stage = "rejected"
+                        batch.rejection_code = "INVALID_VIEW_HIR"
+                        batch.diagnostic = err
+                        self.restore_eb_batch(bidx, move batch)
+                    }
+                    let _ = self.record_and_format_eb_batch(bidx)
+                    li += 1
+                    continue
+                }
+                {
+                    self.active_module = Some(move candidate)
+                    self.active_digest = a_sha
+                    self.active_path = w_path
+                    self.active_build = { let b = b_id; b }
+                    self.active_source = { let s = s_rev; s }
+                }
+                self.session.apply_in_place_code_epoch({ let s = s_rev; s }, { let b = b_id; b }, "")
+                let t_l1 = unsafe { kova_pal_monotonic_ns() }
+                let raw_lms = (builtin.lossy_to[f64](t_l1 - t_l0)) / 1000000.0
+                let cur_cep = self.session.code_epoch()
+                {
+                    {
+                        let mut batch = self.eb_batches.remove(bidx) ?? { return cdp_err(CDP_ERR_INVALID_REQUEST, "missing edit batch") }
+                        batch.load_ms = raw_lms
+                        let load_us_i = max_i64(1, (t_l1 - t_l0) / 1000)
+                        batch.load_us = builtin.lossy_to[u64](load_us_i)
+                        batch.loaded_code_epoch = cur_cep
+                        batch.stage = "artifact_loaded"
+                        batch.frame_refreshed = false
+                        batch.diagnostic = "artifact loaded into active run; awaiting native frame composition"
+                        self.restore_eb_batch(bidx, move batch)
+                    }
+                    if seq > self.highest_loaded_seq {
+                        self.highest_loaded_seq = seq
+                    }
+                    self.eb_active_source_revision = { let s = s_rev; s }
+                    self.eb_active_build_identity = { let b = b_id; b }
+                }
+                loaded_count = loaded_count + 1
+                total_load_ms = total_load_ms + raw_lms
+                let _ = self.record_and_format_eb_batch(bidx)
+
+                if compose_frame && byte_len(eff_tid) > 0 {
+                    let t_c0 = unsafe { kova_pal_monotonic_ns() }
+                    let mut pb_vec = Vec[PendingBuildBatch].new()
+                    pb_vec.push(PendingBuildBatch {
+                        source_revision: s_rev,
+                        build_identity: b_id,
+                        resource_path: "",
+                        is_checkpoint: is_ck,
+                        continuous_animation: false,
+                    })
+                    let milestones = self.publish_build_burst(mut pb_vec, eff_tid, ctx.cdp_session_id, 3, 0)
+                    let t_c1 = unsafe { kova_pal_monotonic_ns() }
+                    let raw_cms = (builtin.lossy_to[f64](t_c1 - t_c0)) / 1000000.0
+                    let cms = max_f64(0.001, raw_cms)
+
+                    let bidx2 = self.find_eb_batch_idx_in_cell(seq)
+                    let refreshed_now = {
+                        let mut batch = self.eb_batches.remove(bidx2) ?? { return cdp_err(CDP_ERR_INVALID_REQUEST, "missing edit batch") }
+                        batch.compose_frame_ms = cms
+                        let comp_frame_us = max_i64(2, (t_c1 - t_c0) / 1000)
+                        batch.layout_us = builtin.lossy_to[u64](comp_frame_us / 2)
+                        batch.paint_us = builtin.lossy_to[u64](comp_frame_us - (comp_frame_us / 2))
+                        if milestones.len() > 0 && milestones.index_get(milestones.len() - 1).status == "ready" {
+                            let last_m = milestones.index_get(milestones.len() - 1)
+                            batch.stage = "frame_composed"
+                            batch.frame_refreshed = true
+                            batch.loaded_code_epoch = last_m.code_epoch
+                            batch.composed_frame_id = last_m.frame_id
+                            batch.diagnostic = "native frame composed and verified at observation barrier"
+                        }
+                        let refreshed = batch.frame_refreshed
+                        self.restore_eb_batch(bidx2, move batch)
+                        refreshed
+                    }
+                    last_refreshed = refreshed_now
+                    total_comp_ms = total_comp_ms + cms
+                    let _ = self.record_and_format_eb_batch(bidx2)
+                } else {
+                    last_refreshed = false
+                }
+                li = li + 1
+            }
+
+            let frame_ref = compose_frame && byte_len(eff_tid) > 0 && last_refreshed
+            let out = "{\"ok\":true,\"loadedCount\":" + i64_to_str(loaded_count) +
+                      ",\"coalescedCount\":" + i64_to_str(coalesced_count) +
+                      ",\"activeSourceRevision\":" + json_quote(self.eb_active_source_revision) +
+                      ",\"activeBuildIdentity\":" + json_quote(self.eb_active_build_identity) +
+                      ",\"activeCodeEpoch\":" + u64_to_str(self.session.code_epoch()) +
+                      ",\"composedFrameId\":" + u64_to_str(self.session.frame_id()) +
+                      ",\"frameRefreshed\":" + (if frame_ref { "true" } else { "false" }) +
+                      ",\"totalLoadMs\":" + fmt_f64_fixed(total_load_ms, 3) +
+                      ",\"totalComposeFrameMs\":" + fmt_f64_fixed(total_comp_ms, 3) + "}"
+            return cdp_ok(out)
+        }
+
+        if ctx.method == "KovaDev.getEditBatchBuildTrace" {
+            let mut asrev = self.eb_active_source_revision
+            let mut abid = self.eb_active_build_identity
+            let high_seq = self.highest_loaded_seq
+            if self.session.has_active_process() {
+                let acfg = self.session.active_config()
+                if byte_len(asrev) == 0 { asrev = acfg.source_revision }
+                if byte_len(abid) == 0 { abid = acfg.build_identity }
+            }
+            let b = sb_new()
+            sb_str(b, "{\"activeSourceRevision\":")
+            append_json_escaped(b, asrev)
+            sb_str(b, ",\"activeBuildIdentity\":")
+            append_json_escaped(b, abid)
+            sb_str(b, ",\"highestLoadedSeq\":")
+            sb_str(b, u64_to_str(high_seq))
+            sb_str(b, ",\"compileCompleteMeansFrameRefreshed\":false,\"trace\":[")
+            let ring_len = self.eb_trace_ring.len()
+            let mut i: i64 = 0
+            while i < ring_len {
+                if i > 0 { sb_byte(b, 44) }
+                let item_j = {
+                    let rs = self.eb_trace_ring.as_slice()
+                    format_eb_trace_slice(rs, i)
+                }
+                sb_str(b, item_j)
+                i = i + 1
+            }
+            sb_str(b, "]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+
+        return cdp_unhandled()
+    }
+}

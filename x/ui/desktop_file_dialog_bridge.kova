@@ -1,0 +1,676 @@
+//! Cross-platform native desktop file/directory dialog bridge (KOV-1777).
+//!
+//! Consumes the frozen `x.ui.platform_services` contract (`FileDialogMode`,
+//! `FileFilter`, `FileDialogRequest`, `FileDialogResult`) and bridges it to
+//! the unified zero-exception C ABI across macOS (AppKit `NSOpenPanel` /
+//! `NSSavePanel`), Windows (COM `IFileOpenDialog` / `IFileSaveDialog`), and
+//! Linux (GTK4 `GtkFileDialog` / `GtkFileChooserNative`), automatically
+//! falling back to `HeadlessPlatformMock` when no GUI display server is available.
+
+package x.ui.desktop_file_dialog_bridge
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{Buf}
+import std.text.{byte_at, byte_len}
+import x.ui.platform_services.{
+    FileDialogMode,
+    FileDialogRequest,
+    FileDialogResult,
+    FileFilter,
+    HeadlessPlatformMock,
+}
+
+// =============================================================================
+// Unified C ABI Wire Constants
+// =============================================================================
+
+pub const FILE_DIALOG_MODE_OPEN_FILE: u32 = 0
+pub const FILE_DIALOG_MODE_OPEN_MULTIPLE: u32 = 1
+pub const FILE_DIALOG_MODE_OPEN_DIRECTORY: u32 = 2
+pub const FILE_DIALOG_MODE_SAVE_FILE: u32 = 3
+
+pub const FILE_DIALOG_FLAG_NONE: u32 = 0
+pub const FILE_DIALOG_FLAG_SHOW_HIDDEN: u32 = 1
+
+pub const FILE_DIALOG_STATUS_ACCEPTED: i32 = 0
+pub const FILE_DIALOG_STATUS_CANCELLED: i32 = 1
+pub const FILE_DIALOG_STATUS_UNAVAILABLE: i32 = 2
+pub const FILE_DIALOG_STATUS_ERROR: i32 = -1
+pub const FILE_DIALOG_STATUS_BUFFER_TOO_SMALL: i32 = -2
+
+pub const DEFAULT_NATIVE_OUTPUT_CAP: i64 = 65536
+
+// =============================================================================
+// Platform Native C ABI Declarations (Pointer-Width `usize` Handles)
+// =============================================================================
+
+@cfg(target_os: "macos")
+@no_suspend
+extern "C" fn kova_macos_show_file_dialog(
+    mode: u32,
+    title_utf8: usize,
+    default_dir_utf8: usize,
+    default_name_utf8: usize,
+    filters_spec_utf8: usize,
+    flags: u32,
+    out_buf: usize,
+    out_cap: usize,
+    out_len: usize,
+) -> i32
+
+@cfg(target_os: "windows")
+@no_suspend
+extern "C" fn kova_win32_show_file_dialog(
+    mode: u32,
+    title_utf8: usize,
+    default_dir_utf8: usize,
+    default_name_utf8: usize,
+    filters_spec_utf8: usize,
+    flags: u32,
+    out_buf: usize,
+    out_cap: usize,
+    out_len: usize,
+) -> i32
+
+@cfg(target_os: "linux")
+@no_suspend
+extern "C" fn kova_gtk4_show_file_dialog(
+    mode: u32,
+    title_utf8: usize,
+    default_dir_utf8: usize,
+    default_name_utf8: usize,
+    filters_spec_utf8: usize,
+    flags: u32,
+    out_buf: usize,
+    out_cap: usize,
+    out_len: usize,
+) -> i32
+
+// =============================================================================
+// Wire Encoding / Decoding Helpers (Pure Kova, Strict UTF-8 Validation)
+// =============================================================================
+
+pub struct FileDialogWireCall {
+    pub mode: u32,
+    pub title: String,
+    pub default_dir: String,
+    pub default_name: String,
+    pub filters_spec: String,
+    pub flags: u32,
+}
+
+pub struct FileDialogWireResponse {
+    pub status: i32,
+    pub payload: Vec[u8],
+    pub required_len: usize,
+}
+
+impl FileDialogWireResponse {
+    pub fn accepted(move payload: Vec[u8]) -> FileDialogWireResponse {
+        let len = builtin.lossy_to[usize](payload.len())
+        return FileDialogWireResponse {
+            status: FILE_DIALOG_STATUS_ACCEPTED,
+            payload: move payload,
+            required_len: len,
+        }
+    }
+
+    pub fn cancelled() -> FileDialogWireResponse {
+        return FileDialogWireResponse {
+            status: FILE_DIALOG_STATUS_CANCELLED,
+            payload: Vec[u8].new(),
+            required_len: 0,
+        }
+    }
+
+    pub fn unavailable() -> FileDialogWireResponse {
+        return FileDialogWireResponse {
+            status: FILE_DIALOG_STATUS_UNAVAILABLE,
+            payload: Vec[u8].new(),
+            required_len: 0,
+        }
+    }
+
+    pub fn error_msg(msg: String) -> FileDialogWireResponse {
+        let bytes = string_to_utf8_bytes(msg)
+        let len = builtin.lossy_to[usize](bytes.len())
+        return FileDialogWireResponse {
+            status: FILE_DIALOG_STATUS_ERROR,
+            payload: move bytes,
+            required_len: len,
+        }
+    }
+
+    pub fn buffer_too_small(required_len: usize) -> FileDialogWireResponse {
+        return FileDialogWireResponse {
+            status: FILE_DIALOG_STATUS_BUFFER_TOO_SMALL,
+            payload: Vec[u8].new(),
+            required_len: required_len,
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn encode_file_dialog_mode(mode: FileDialogMode) -> u32 {
+    return match mode {
+        .OpenFile => FILE_DIALOG_MODE_OPEN_FILE,
+        .OpenMultiple => FILE_DIALOG_MODE_OPEN_MULTIPLE,
+        .OpenDirectory => FILE_DIALOG_MODE_OPEN_DIRECTORY,
+        .SaveFile => FILE_DIALOG_MODE_SAVE_FILE,
+    }
+}
+
+/// Normalizes a single file-filter extension token in pure Kova before crossing
+/// the C ABI boundary:
+/// - `"*"` / `"*.*"` / `".*"` -> `"*"` (wildcard allow-all)
+/// - strips leading `"*."` and any leading `"."` prefixes
+/// - rejects tokens containing `;`, `*`, `?`, or `:` (prevents Win32/glob injection)
+pub fn normalize_filter_extension(raw: String) -> String {
+    if raw == "*" || raw == "*.*" || raw == ".*" {
+        return "*"
+    }
+    let n = byte_len(raw)
+    if n == 0 {
+        return ""
+    }
+    let mut start: i64 = 0
+    if n >= 2 && byte_at(raw, 0) == 42 && byte_at(raw, 1) == 46 {
+        start = 2
+    }
+    while start < n && byte_at(raw, start) == 46 {
+        start += 1
+    }
+    if start >= n {
+        return ""
+    }
+    let mut buf = Bytes.new()
+    let mut i: i64 = start
+    while i < n {
+        let b = byte_at(raw, i)
+        // Reject ';'(59), '*'(42), '?'(63), ':'(58), and control/whitespace bytes.
+        if b == 59 || b == 42 || b == 63 || b == 58 || b <= 32 || b == 127 {
+            return ""
+        }
+        buf.push_byte(builtin.truncate[u8](b)) catch { return "" }
+        i += 1
+    }
+    let out = buf.to_str() catch { return "" }
+    return out
+}
+
+/// Encodes `FileFilter` entries into a collision-free `\n` / `\t` wire string:
+/// `<name>\t<ext1>\t<ext2>\n<name2>\t<ext3>`.
+/// `FileFilter.validate()` forbids all control bytes (< 32), so `\t` and `\n`
+/// never collide with filter names or extensions.
+pub fn encode_file_filters_spec(filters: []FileFilter) -> String {
+    if filters.len() == 0 {
+        return ""
+    }
+    let mut buf = Buf.new()
+    let mut first = true
+    for filter in filters {
+        if !first {
+            buf.push_str("\n")
+        }
+        first = false
+        buf.push_str(filter.name)
+        let exts = filter.extensions.as_slice()
+        let mut e: i64 = 0
+        while e < exts.len() {
+            let norm = normalize_filter_extension(exts[e])
+            if byte_len(norm) > 0 {
+                buf.push_str("\t")
+                buf.push_str(norm)
+            }
+            e += 1
+        }
+    }
+    return buf.into_string()
+}
+
+pub fn string_to_utf8_bytes(s: String) -> Vec[u8] {
+    let n = byte_len(s)
+    let mut out = Vec[u8].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        out.push(builtin.truncate[u8](byte_at(s, i)))
+        i += 1
+    }
+    return out
+}
+
+fn string_to_c_bytes(s: String) -> Vec[u8] {
+    let n = byte_len(s)
+    let mut out = Vec[u8].with_capacity(n + 1)
+    let mut i: i64 = 0
+    while i < n {
+        out.push(builtin.truncate[u8](byte_at(s, i)))
+        i += 1
+    }
+    out.push(0)
+    return out
+}
+
+/// Strictly decodes `bytes[start..end]` as valid UTF-8 without embedded NUL bytes.
+pub fn utf8_bytes_slice_to_string(bytes: []u8, start: i64, end: i64) -> Result[String, String] {
+    if start < 0 || end < start || end > bytes.len() {
+        return Err("invalid byte slice bounds")
+    }
+    if start == end {
+        return Ok("")
+    }
+    let mut buf = Bytes.new()
+    let mut i: i64 = start
+    while i < end {
+        let ch = bytes[i]
+        if ch == 0 {
+            return Err("unexpected NUL byte in UTF-8 string")
+        }
+        buf.push_byte(ch) catch {
+            return Err("failed to allocate UTF-8 decode buffer")
+        }
+        i += 1
+    }
+    let out = buf.to_str() catch {
+        return Err("invalid UTF-8 byte sequence")
+    }
+    return Ok(out)
+}
+
+/// Decodes a NUL (`0x00`)-delimited UTF-8 byte buffer returned by native backends
+/// into a `Vec[String]` of selected paths, rejecting invalid UTF-8 sequences.
+pub fn decode_nul_separated_paths(bytes: []u8) -> Result[Vec[String], String] {
+    let mut paths = Vec[String].new()
+    let n = bytes.len()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        let is_sep = if i == n { true } else { bytes[i] == 0 }
+        if is_sep {
+            if i > start {
+                let path = utf8_bytes_slice_to_string(bytes, start, i)?
+                paths.push(path)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return Ok(move paths)
+}
+
+/// Encodes a slice of UTF-8 paths into the NUL-separated wire payload format.
+pub fn encode_nul_separated_paths(paths: []String) -> Vec[u8] {
+    let mut out = Vec[u8].new()
+    let mut i: i64 = 0
+    while i < paths.len() {
+        if i > 0 {
+            out.push(0)
+        }
+        let s = paths[i]
+        let n = byte_len(s)
+        let mut j: i64 = 0
+        while j < n {
+            out.push(builtin.truncate[u8](byte_at(s, j)))
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Translates a low-level C ABI `FileDialogWireResponse` into a contract
+/// `FileDialogResult`. Returns `None` specifically when the native host reports
+/// `FILE_DIALOG_STATUS_UNAVAILABLE` so the bridge falls back to `HeadlessPlatformMock`.
+pub fn decode_wire_response(
+    mode: FileDialogMode,
+    move resp: FileDialogWireResponse,
+) -> Option[FileDialogResult] {
+    if resp.status == FILE_DIALOG_STATUS_UNAVAILABLE {
+        return None
+    }
+    if resp.status == FILE_DIALOG_STATUS_CANCELLED {
+        return Some(FileDialogResult.Cancelled)
+    }
+    if resp.status == FILE_DIALOG_STATUS_BUFFER_TOO_SMALL {
+        return Some(FileDialogResult.Error("native file dialog output exceeded buffer capacity"))
+    }
+    if resp.status == FILE_DIALOG_STATUS_ACCEPTED {
+        return match decode_nul_separated_paths(resp.payload.as_slice()) {
+            Err(_) => Some(FileDialogResult.Error("native file dialog returned invalid UTF-8 path")),
+            Ok(move paths) => {
+                if paths.len() == 0 {
+                    Some(FileDialogResult.Error("native file dialog returned no paths"))
+                } else {
+                    let single_only = match mode {
+                        .OpenMultiple => false,
+                        _ => true,
+                    }
+                    if single_only && paths.len() > 1 {
+                        Some(FileDialogResult.Error("single-selection dialog returned multiple paths"))
+                    } else {
+                        Some(FileDialogResult.Accepted(move paths))
+                    }
+                }
+            },
+        }
+    }
+    match utf8_bytes_slice_to_string(resp.payload.as_slice(), 0, resp.payload.len()) {
+        Ok(err_str) => {
+            if byte_len(err_str) > 0 {
+                return Some(FileDialogResult.Error(err_str))
+            }
+        },
+        Err(_) => {},
+    }
+    return Some(FileDialogResult.Error("native file dialog failed"))
+}
+
+// =============================================================================
+// Platform Native FFI Dispatcher
+// =============================================================================
+
+@cfg(target_os: "macos")
+@io
+fn call_platform_file_dialog(
+    mode: u32,
+    title_addr: usize,
+    dir_addr: usize,
+    name_addr: usize,
+    filters_addr: usize,
+    flags: u32,
+    out_addr: usize,
+    out_cap: usize,
+    out_len_addr: usize,
+) -> i32 {
+    return unsafe {
+        kova_macos_show_file_dialog(
+            mode, title_addr, dir_addr, name_addr, filters_addr, flags, out_addr, out_cap, out_len_addr,
+        )
+    }
+}
+
+@cfg(target_os: "windows")
+@io
+fn call_platform_file_dialog(
+    mode: u32,
+    title_addr: usize,
+    dir_addr: usize,
+    name_addr: usize,
+    filters_addr: usize,
+    flags: u32,
+    out_addr: usize,
+    out_cap: usize,
+    out_len_addr: usize,
+) -> i32 {
+    return unsafe {
+        kova_win32_show_file_dialog(
+            mode, title_addr, dir_addr, name_addr, filters_addr, flags, out_addr, out_cap, out_len_addr,
+        )
+    }
+}
+
+@cfg(target_os: "linux")
+@io
+fn call_platform_file_dialog(
+    mode: u32,
+    title_addr: usize,
+    dir_addr: usize,
+    name_addr: usize,
+    filters_addr: usize,
+    flags: u32,
+    out_addr: usize,
+    out_cap: usize,
+    out_len_addr: usize,
+) -> i32 {
+    return unsafe {
+        kova_gtk4_show_file_dialog(
+            mode, title_addr, dir_addr, name_addr, filters_addr, flags, out_addr, out_cap, out_len_addr,
+        )
+    }
+}
+
+@cfg(target_os: "ios")
+@io
+fn call_platform_file_dialog(
+    _mode: u32,
+    _title_addr: usize,
+    _dir_addr: usize,
+    _name_addr: usize,
+    _filters_addr: usize,
+    _flags: u32,
+    _out_addr: usize,
+    _out_cap: usize,
+    _out_len_addr: usize,
+) -> i32 {
+    return FILE_DIALOG_STATUS_UNAVAILABLE
+}
+
+@cfg(target_os: "android")
+@io
+fn call_platform_file_dialog(
+    _mode: u32,
+    _title_addr: usize,
+    _dir_addr: usize,
+    _name_addr: usize,
+    _filters_addr: usize,
+    _flags: u32,
+    _out_addr: usize,
+    _out_cap: usize,
+    _out_len_addr: usize,
+) -> i32 {
+    return FILE_DIALOG_STATUS_UNAVAILABLE
+}
+
+@cfg(target_family: "wasm")
+@io
+pub fn dispatch_native_file_dialog(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.unavailable()
+}
+
+@cfg(target_family: "native")
+@io
+pub fn dispatch_native_file_dialog(call: FileDialogWireCall) -> FileDialogWireResponse {
+    let title_c = string_to_c_bytes(call.title)
+    let dir_c = string_to_c_bytes(call.default_dir)
+    let name_c = string_to_c_bytes(call.default_name)
+    let filters_c = string_to_c_bytes(call.filters_spec)
+
+    let mut out_buf = Vec[u8].with_capacity(DEFAULT_NATIVE_OUTPUT_CAP)
+    let mut k: i64 = 0
+    while k < DEFAULT_NATIVE_OUTPUT_CAP {
+        out_buf.push(0)
+        k += 1
+    }
+    let mut out_len_buf = Vec[usize].with_capacity(2)
+    out_len_buf.push(0)
+    out_len_buf.push(0)
+
+    let ts = title_c.as_slice()
+    let ds = dir_c.as_slice()
+    let ns = name_c.as_slice()
+    let fs = filters_c.as_slice()
+    let os = out_buf.as_slice()
+    let ls = out_len_buf.as_slice()
+
+    let status = call_platform_file_dialog(
+        call.mode,
+        builtin.addr(ts.as_ptr()),
+        builtin.addr(ds.as_ptr()),
+        builtin.addr(ns.as_ptr()),
+        builtin.addr(fs.as_ptr()),
+        call.flags,
+        builtin.addr(os.as_ptr()),
+        builtin.lossy_to[usize](DEFAULT_NATIVE_OUTPUT_CAP),
+        builtin.addr(ls.as_ptr()),
+    )
+    let reported_len = out_len_buf.index_get(0)
+    let copy_len_raw = builtin.lossy_to[i64](reported_len)
+    let copy_len = if copy_len_raw > DEFAULT_NATIVE_OUTPUT_CAP {
+        DEFAULT_NATIVE_OUTPUT_CAP
+    } else if copy_len_raw < 0 {
+        0
+    } else {
+        copy_len_raw
+    }
+
+    let mut payload = Vec[u8].with_capacity(copy_len)
+    let mut i: i64 = 0
+    while i < copy_len {
+        payload.push(out_buf.index_get(i))
+        i += 1
+    }
+    return FileDialogWireResponse {
+        status: status,
+        payload: move payload,
+        required_len: reported_len,
+    }
+}
+
+// =============================================================================
+// High-Level Cross-Platform File Dialog Bridge with Automatic Headless Fallback
+// =============================================================================
+
+pub enum FileDialogBackendKind {
+    AutoNative,
+    HeadlessOnly,
+}
+
+pub struct DesktopFileDialogBridge {
+    pub backend: FileDialogBackendKind,
+    pub show_hidden: bool = false,
+    pub mock: HeadlessPlatformMock,
+    pub native_calls: u64 = 0,
+    pub fallback_calls: u64 = 0,
+}
+
+impl DesktopFileDialogBridge {
+    pub fn new() -> DesktopFileDialogBridge {
+        return DesktopFileDialogBridge {
+            backend: FileDialogBackendKind.AutoNative,
+            show_hidden: false,
+            mock: HeadlessPlatformMock.new(),
+            native_calls: 0,
+            fallback_calls: 0,
+        }
+    }
+
+    pub fn headless() -> DesktopFileDialogBridge {
+        return DesktopFileDialogBridge {
+            backend: FileDialogBackendKind.HeadlessOnly,
+            show_hidden: false,
+            mock: HeadlessPlatformMock.new(),
+            native_calls: 0,
+            fallback_calls: 0,
+        }
+    }
+
+    pub fn set_show_hidden(mut self, show_hidden: bool) -> void {
+        self.show_hidden = show_hidden
+    }
+
+    pub fn enqueue_mock_result(mut self, move result: FileDialogResult) -> void {
+        self.mock.enqueue_file_dialog_result(move result)
+    }
+
+    fn build_wire_call(
+        self,
+        mode: FileDialogMode,
+        title: String,
+        default_dir: String,
+        default_name: String,
+        filters: []FileFilter,
+    ) -> FileDialogWireCall {
+        let flags: u32 = if self.show_hidden { FILE_DIALOG_FLAG_SHOW_HIDDEN } else { FILE_DIALOG_FLAG_NONE }
+        return FileDialogWireCall {
+            mode: encode_file_dialog_mode(mode),
+            title: title,
+            default_dir: default_dir,
+            default_name: default_name,
+            filters_spec: encode_file_filters_spec(filters),
+            flags: flags,
+        }
+    }
+
+    fn run_mock_fallback(mut self, move req: FileDialogRequest) -> FileDialogResult {
+        self.fallback_calls += 1
+        return match self.mock.show_file_dialog(move req) {
+            .Accepted(move paths) => {
+                if paths.len() == 0 {
+                    FileDialogResult.Error("file dialog returned no paths")
+                } else {
+                    FileDialogResult.Accepted(move paths)
+                }
+            },
+            .Cancelled => FileDialogResult.Cancelled,
+            .Error(msg) => FileDialogResult.Error(msg),
+        }
+    }
+
+    /// Executes a file dialog request via an injectable wire dispatcher (useful for
+    /// deterministic pure-Kova unit tests without spawning OS UI). Automatically
+    /// falls back to `self.mock` whenever `HeadlessOnly` is active or the dispatcher
+    /// returns `FILE_DIALOG_STATUS_UNAVAILABLE`.
+    pub fn show_with_dispatcher(
+        mut self,
+        move req: FileDialogRequest,
+        dispatch: fn(FileDialogWireCall) -> FileDialogWireResponse,
+    ) -> FileDialogResult {
+        if let Err(msg) = req.validate() {
+            return FileDialogResult.Error(msg)
+        }
+        let use_native = match self.backend {
+            .AutoNative => true,
+            .HeadlessOnly => false,
+        }
+        if !use_native {
+            return self.run_mock_fallback(move req)
+        }
+        let mode = req.mode
+        let call = self.build_wire_call(
+            mode,
+            req.title,
+            req.default_dir,
+            req.default_name,
+            req.filters.as_slice(),
+        )
+        self.native_calls += 1
+        let resp = dispatch(call)
+        return match decode_wire_response(mode, move resp) {
+            Some(move res) => res,
+            None => self.run_mock_fallback(move req),
+        }
+    }
+
+    /// Shows the native OS file/directory dialog on macOS/Windows/Linux, falling back
+    /// automatically to `HeadlessPlatformMock` in headless/CI environments.
+    @io
+    pub fn show(mut self, move req: FileDialogRequest) -> FileDialogResult {
+        if let Err(msg) = req.validate() {
+            return FileDialogResult.Error(msg)
+        }
+        let use_native = match self.backend {
+            .AutoNative => true,
+            .HeadlessOnly => false,
+        }
+        if !use_native {
+            return self.run_mock_fallback(move req)
+        }
+        let mode = req.mode
+        let call = self.build_wire_call(
+            mode,
+            req.title,
+            req.default_dir,
+            req.default_name,
+            req.filters.as_slice(),
+        )
+        self.native_calls += 1
+        let resp = dispatch_native_file_dialog(call)
+        return match decode_wire_response(mode, move resp) {
+            Some(move res) => res,
+            None => self.run_mock_fallback(move req),
+        }
+    }
+}

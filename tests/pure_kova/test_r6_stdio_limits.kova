@@ -1,0 +1,376 @@
+//! Unit tests for R6-03a & R6-03b: bounded MCP stdio input frames
+//! and bounded pending cancellation storage across Modern and Legacy modes.
+package tests.pure_kova.test_r6_stdio_limits
+
+import std.collections.{Vec}
+import std.json.{json_get_i64, json_get_string}
+import x.app.mcp.legacy.{LegacyMcpAdapter}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.stdio.{
+    MAX_PENDING_CANCELS, MAX_PENDING_CANCEL_BYTES, MAX_STDIO_LINE_BYTES,
+    StdioCancelTracker, StdioLineReadStatus,
+    process_stdio_line_legacy, process_stdio_line_modern, read_stdio_line_from_str,
+}
+import x.app.mcp.types.{
+    CallBudget, CallContext, EffectKind, MCP_ERR_CANCELLED,
+    McpError, Principal, ToolOutput, ToolSpec, TrustOrigin,
+}
+
+struct DummySvc {
+    tag: i64,
+}
+
+fn handler_echo(_svc: DummySvc, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    return Ok(ToolOutput.ok("application/json", "{\"ok\":true}", "ok", 1))
+}
+
+@io
+fn build_dummy_host() -> AppMcpHost[DummySvc] {
+    let mut host = AppMcpHost[DummySvc].create("stdio-limit-test", "1.0.0", DummySvc { tag: 1 }, CallBudget.defaults())
+    host.register_allowed_tool(ToolSpec {
+        namespace: "demo",
+        name: "ping",
+        description: "Minimal read tool for stdio limit tests",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_echo)
+    return host
+}
+
+fn make_principal(subject: String) -> Principal {
+    let mut scopes = Vec[String].new()
+    scopes.push("app.read")
+    return Principal.create(subject, "kova-app-mcp", move scopes, TrustOrigin.StdioCredentials)
+}
+
+fn assert_status_ok(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .Ok => {},
+        _ => assert_msg(false, "expected Ok: " + label),
+    }
+}
+
+fn assert_status_eof(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .Eof => {},
+        _ => assert_msg(false, "expected Eof: " + label),
+    }
+}
+
+fn assert_status_too_long(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .TooLong => {},
+        _ => assert_msg(false, "expected TooLong: " + label),
+    }
+}
+
+fn test_line_frame_exact_and_over_limit() -> void {
+    assert_eq(MAX_STDIO_LINE_BYTES, 4194304)
+
+    // LF-terminated: exact limit (7 payload + 1 LF = 8 bytes) -> Ok.
+    let lf_exact = read_stdio_line_from_str("1234567\n", 0, 8)
+    assert_status_ok(lf_exact.status, "lf_exact")
+    assert_eq(lf_exact.line, "1234567")
+    assert_eq(lf_exact.bytes_read, 8)
+    assert_eq(lf_exact.next_offset, 8)
+
+    // LF-terminated: 1 byte over limit (8 payload + 1 LF = 9 > 8) -> TooLong.
+    let lf_over = read_stdio_line_from_str("12345678\n", 0, 8)
+    assert_status_too_long(lf_over.status, "lf_over")
+    assert_eq(lf_over.bytes_read, 9)
+
+    // CRLF-terminated: exact limit (6 payload + 2 CRLF = 8 bytes) -> Ok, CRLF stripped.
+    let crlf_exact = read_stdio_line_from_str("123456\r\n", 0, 8)
+    assert_status_ok(crlf_exact.status, "crlf_exact")
+    assert_eq(crlf_exact.line, "123456")
+    assert_eq(crlf_exact.bytes_read, 8)
+    assert_eq(crlf_exact.next_offset, 8)
+
+    // CRLF-terminated: 1 byte over limit (7 payload + 2 CRLF = 9 > 8) -> TooLong.
+    let crlf_over = read_stdio_line_from_str("1234567\r\n", 0, 8)
+    assert_status_too_long(crlf_over.status, "crlf_over")
+    assert_eq(crlf_over.bytes_read, 9)
+
+    // EOF-terminated (no trailing LF): exact limit (8 bytes) -> Ok, followed by Eof.
+    let eof_exact = read_stdio_line_from_str("12345678", 0, 8)
+    assert_status_ok(eof_exact.status, "eof_exact")
+    assert_eq(eof_exact.line, "12345678")
+    assert_eq(eof_exact.bytes_read, 8)
+    assert_eq(eof_exact.next_offset, 8)
+    let eof_after = read_stdio_line_from_str("12345678", eof_exact.next_offset, 8)
+    assert_status_eof(eof_after.status, "eof_after")
+    assert_eq(eof_after.bytes_read, 0)
+
+    // EOF-terminated: 1 byte over limit (9 > 8) -> TooLong.
+    let eof_over = read_stdio_line_from_str("123456789", 0, 8)
+    assert_status_too_long(eof_over.status, "eof_over")
+    assert_eq(eof_over.bytes_read, 9)
+
+    // Empty input -> Eof; non-empty with zero limit -> TooLong on first byte.
+    let empty_eof = read_stdio_line_from_str("", 0, 8)
+    assert_status_eof(empty_eof.status, "empty_eof")
+    let zero_lim = read_stdio_line_from_str("a", 0, 0)
+    assert_status_too_long(zero_lim.status, "zero_lim")
+    assert_eq(zero_lim.bytes_read, 1)
+}
+
+fn test_line_frame_cr_crlf_eof_and_multiline() -> void {
+    // Bare CR flood MUST count against raw read bytes and stop immediately at limit + 1.
+    let cr_flood = read_stdio_line_from_str("\r\r\r\r\r\r\r\r\r\r\r\r", 0, 8)
+    assert_status_too_long(cr_flood.status, "cr_flood")
+    assert_eq(cr_flood.bytes_read, 9)
+    assert_eq(cr_flood.next_offset, 9)
+
+    // Bare CRs within limit terminated by EOF are accounted and returned verbatim.
+    let cr_eof = read_stdio_line_from_str("\r\r\r\r", 0, 4)
+    assert_status_ok(cr_eof.status, "cr_eof")
+    assert_eq(cr_eof.line, "\r\r\r\r")
+    assert_eq(cr_eof.bytes_read, 4)
+
+    // Embedded CR is preserved and counted; only trailing CRLF is stripped.
+    let embedded_cr = read_stdio_line_from_str("ab\rcd\r\n", 0, 8)
+    assert_status_ok(embedded_cr.status, "embedded_cr")
+    assert_eq(embedded_cr.line, "ab\rcd")
+    assert_eq(embedded_cr.bytes_read, 7)
+
+    // Multi-line stream with LF, blank LF, blank CRLF, CRLF, and final EOF line.
+    let stream = "{\"id\":1}\n\n\r\n{\"id\":2}\r\n{\"id\":3}"
+    let r1 = read_stdio_line_from_str(stream, 0, 32)
+    assert_status_ok(r1.status, "multi_1")
+    assert_eq(r1.line, "{\"id\":1}")
+    assert_eq(r1.bytes_read, 9)
+
+    let r2 = read_stdio_line_from_str(stream, r1.next_offset, 32)
+    assert_status_ok(r2.status, "multi_2_blank_lf")
+    assert_eq(r2.line, "")
+    assert_eq(r2.bytes_read, 1)
+
+    let r3 = read_stdio_line_from_str(stream, r2.next_offset, 32)
+    assert_status_ok(r3.status, "multi_3_blank_crlf")
+    assert_eq(r3.line, "")
+    assert_eq(r3.bytes_read, 2)
+
+    let r4 = read_stdio_line_from_str(stream, r3.next_offset, 32)
+    assert_status_ok(r4.status, "multi_4_crlf")
+    assert_eq(r4.line, "{\"id\":2}")
+    assert_eq(r4.bytes_read, 10)
+
+    let r5 = read_stdio_line_from_str(stream, r4.next_offset, 32)
+    assert_status_ok(r5.status, "multi_5_eof")
+    assert_eq(r5.line, "{\"id\":3}")
+    assert_eq(r5.bytes_read, 8)
+
+    let r6 = read_stdio_line_from_str(stream, r5.next_offset, 32)
+    assert_status_eof(r6.status, "multi_6_eof")
+    assert_eq(r6.bytes_read, 0)
+}
+
+fn test_cancel_tracker_count_and_byte_limits() -> void {
+    let def_tracker = StdioCancelTracker.create()
+    assert_eq(def_tracker.max_entries(), MAX_PENDING_CANCELS)
+    assert_eq(def_tracker.max_total_bytes(), MAX_PENDING_CANCEL_BYTES)
+    assert_eq(def_tracker.len(), 0)
+    assert_eq(def_tracker.total_bytes(), 0)
+
+    // 1. Deterministic entry count cap with FIFO eviction.
+    let mut t_cnt = StdioCancelTracker.with_limits(3, 1024)
+    assert(!t_cnt.try_record_cancel("", "ignored"))
+    assert_eq(t_cnt.len(), 0)
+    assert_eq(t_cnt.total_bytes(), 0)
+
+    assert(t_cnt.try_record_cancel("1", "r1")) // 3 bytes
+    assert(t_cnt.try_record_cancel("2", "r2")) // 3 bytes
+    assert(t_cnt.try_record_cancel("3", "r3")) // 3 bytes
+    assert_eq(t_cnt.len(), 3)
+    assert_eq(t_cnt.total_bytes(), 9)
+    assert_eq(t_cnt.evicted_count(), 0)
+
+    // 4th distinct ID evicts oldest ("1").
+    assert(t_cnt.try_record_cancel("4", "r4")) // 3 bytes
+    assert_eq(t_cnt.len(), 3)
+    assert_eq(t_cnt.total_bytes(), 9)
+    assert_eq(t_cnt.evicted_count(), 1)
+    assert(t_cnt.consume_cancel("1").is_none())
+
+    let Some(c2) = t_cnt.consume_cancel("2") else { assert_msg(false, "expected cancel 2"); return }
+    assert_eq(c2, "r2")
+    assert_eq(t_cnt.len(), 2)
+    assert_eq(t_cnt.total_bytes(), 6)
+
+    // 2. Cumulative request_id + reason byte budget with multi-entry FIFO eviction.
+    let mut t_bytes = StdioCancelTracker.with_limits(10, 12)
+    assert(t_bytes.try_record_cancel("a", "12345")) // 6 bytes
+    assert(t_bytes.try_record_cancel("b", "12345")) // 6 bytes -> exact 12 bytes
+    assert_eq(t_bytes.len(), 2)
+    assert_eq(t_bytes.total_bytes(), 12)
+    assert_eq(t_bytes.evicted_count(), 0)
+
+    // Inserting 8 bytes must evict both "a" and "b" (12 - 6 = 6, 6 + 8 = 14 > 12 -> evict "b" too).
+    assert(t_bytes.try_record_cancel("c", "1234567")) // 8 bytes
+    assert_eq(t_bytes.len(), 1)
+    assert_eq(t_bytes.total_bytes(), 8)
+    assert_eq(t_bytes.evicted_count(), 2)
+    assert(t_bytes.consume_cancel("a").is_none())
+    assert(t_bytes.consume_cancel("b").is_none())
+
+    // 3. Single entry exceeding max_total_bytes is rejected WITHOUT evicting existing entries.
+    assert(!t_bytes.try_record_cancel("huge", "0123456789abcdef")) // 20 > 12
+    assert_eq(t_bytes.rejected_count(), 1)
+    assert_eq(t_bytes.evicted_count(), 2)
+    assert_eq(t_bytes.len(), 1)
+    assert_eq(t_bytes.total_bytes(), 8)
+
+    let Some(cc) = t_bytes.consume_cancel("c") else { assert_msg(false, "expected cancel c"); return }
+    assert_eq(cc, "1234567")
+    assert_eq(t_bytes.len(), 0)
+    assert_eq(t_bytes.total_bytes(), 0)
+}
+
+fn test_cancel_tracker_dedup_and_accounting_consistency() -> void {
+    let mut tracker = StdioCancelTracker.with_limits(2, 20)
+    assert(tracker.try_record_cancel("1", "old")) // 4 bytes
+    assert(tracker.try_record_cancel("2", "two")) // 4 bytes
+    assert_eq(tracker.len(), 2)
+    assert_eq(tracker.total_bytes(), 8)
+
+    // Duplicate ID replaces reason and refreshes recency without creating a duplicate entry.
+    assert(tracker.try_record_cancel("1", "updated")) // 8 bytes -> total = 4 + 8 = 12
+    assert_eq(tracker.len(), 2)
+    assert_eq(tracker.total_bytes(), 12)
+    assert_eq(tracker.evicted_count(), 0)
+
+    // Next distinct ID evicts oldest ("2"), keeping refreshed "1" and new "3".
+    assert(tracker.try_record_cancel("3", "three")) // 6 bytes -> total = 8 + 6 = 14
+    assert_eq(tracker.len(), 2)
+    assert_eq(tracker.total_bytes(), 14)
+    assert_eq(tracker.evicted_count(), 1)
+    assert(tracker.consume_cancel("2").is_none())
+
+    // Oversized duplicate update is rejected without corrupting existing "1".
+    assert(!tracker.try_record_cancel("1", "reason_longer_than_twenty_bytes"))
+    assert_eq(tracker.rejected_count(), 1)
+    assert_eq(tracker.len(), 2)
+    assert_eq(tracker.total_bytes(), 14)
+
+    // Consuming "1" returns updated reason once and clears it completely.
+    let Some(r1) = tracker.consume_cancel("1") else { assert_msg(false, "expected cancel 1"); return }
+    assert_eq(r1, "updated")
+    assert_eq(tracker.len(), 1)
+    assert_eq(tracker.total_bytes(), 6)
+    assert(tracker.consume_cancel("1").is_none())
+
+    let Some(r3) = tracker.consume_cancel("3") else { assert_msg(false, "expected cancel 3"); return }
+    assert_eq(r3, "three")
+    assert_eq(tracker.len(), 0)
+    assert_eq(tracker.total_bytes(), 0)
+}
+
+@io
+fn test_modern_and_legacy_share_stdio_limits() -> void {
+    // Modern mode
+    let mut host = build_dummy_host()
+    let mut principal = make_principal("alice")
+    let mut m_tracker = StdioCancelTracker.with_limits(2, 64)
+
+    // Blank lines are ignored.
+    assert(process_stdio_line_modern[DummySvc](mut host, mut principal, mut m_tracker, "   \r\n").is_none())
+
+    // Duplicate cancel for id=10 deduplicates; id=11 & id=12 trigger FIFO eviction of id=10.
+    assert(process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10,\"reason\":\"r1\"}}").is_none())
+    assert(process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10,\"reason\":\"r1_dup\"}}").is_none())
+    assert_eq(m_tracker.len(), 1)
+    assert_eq(m_tracker.total_bytes(), 8) // "10" (2) + "r1_dup" (6)
+
+    assert(process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":11,\"reason\":\"r2\"}}").is_none())
+    assert(process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":12,\"reason\":\"r3\"}}").is_none())
+    assert_eq(m_tracker.len(), 2)
+    assert_eq(m_tracker.evicted_count(), 1)
+
+    // Evicted id=10 succeeds; retained id=11 is cancelled and consumed.
+    let ok10 = process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{}}}")
+    let Some(r10) = ok10 else { assert_msg(false, "expected modern reply 10"); return }
+    assert(!r10.is_protocol_error)
+
+    let c11 = process_stdio_line_modern[DummySvc](
+        mut host, mut principal, mut m_tracker,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{}}}")
+    let Some(r11) = c11 else { assert_msg(false, "expected modern cancel reply 11"); return }
+    assert(r11.is_protocol_error)
+    assert_eq((json_get_i64(r11.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_CANCELLED)
+    assert_eq(m_tracker.len(), 1)
+    assert_eq(m_tracker.total_bytes(), 4) // "12" (2) + "r3" (2)
+
+    // Legacy mode shares identical cancellation limits and semantics.
+    let legacy_host = build_dummy_host()
+    let mut adapter = LegacyMcpAdapter[DummySvc].create(move legacy_host)
+    let mut l_principal = make_principal("bob")
+    let mut l_tracker = StdioCancelTracker.with_limits(2, 64)
+
+    let init_opt = process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"r6-test\"}}}")
+    let Some(init_rep) = init_opt else { assert_msg(false, "expected legacy init reply"); return }
+    assert(!init_rep.is_protocol_error)
+    assert_eq((json_get_string(init_rep.json_body, "result.protocolVersion") catch { None }) ?? "", "2025-06-18")
+
+    assert(process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":20,\"reason\":\"l1\"}}").is_none())
+    assert(process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":20,\"reason\":\"l1_dup\"}}").is_none())
+    assert_eq(l_tracker.len(), 1)
+    assert_eq(l_tracker.total_bytes(), 8)
+
+    assert(process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":21,\"reason\":\"l2\"}}").is_none())
+    assert(process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":22,\"reason\":\"l3\"}}").is_none())
+    assert_eq(l_tracker.len(), 2)
+    assert_eq(l_tracker.evicted_count(), 1)
+
+    // Evicted id=20 succeeds; retained id=21 is cancelled and consumed.
+    let lok20 = process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{}}}")
+    let Some(lr20) = lok20 else { assert_msg(false, "expected legacy reply 20"); return }
+    assert(!lr20.is_protocol_error)
+
+    let lc21 = process_stdio_line_legacy[DummySvc](
+        mut adapter, mut l_principal, mut l_tracker,
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{}}}")
+    let Some(lr21) = lc21 else { assert_msg(false, "expected legacy cancel reply 21"); return }
+    assert(lr21.is_protocol_error)
+    assert_eq((json_get_i64(lr21.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_CANCELLED)
+    assert_eq(l_tracker.len(), 1)
+    assert_eq(l_tracker.total_bytes(), 4) // "22" (2) + "l3" (2)
+}
+
+fn main() -> void {
+    test_line_frame_exact_and_over_limit()
+    println("  [1/5] line-frame-exact-and-over-limit: PASS")
+    test_line_frame_cr_crlf_eof_and_multiline()
+    println("  [2/5] line-frame-cr-crlf-eof-and-multiline: PASS")
+    test_cancel_tracker_count_and_byte_limits()
+    println("  [3/5] cancel-tracker-count-and-byte-limits: PASS")
+    test_cancel_tracker_dedup_and_accounting_consistency()
+    println("  [4/5] cancel-tracker-dedup-and-accounting-consistency: PASS")
+    test_modern_and_legacy_share_stdio_limits()
+    println("  [5/5] modern-and-legacy-share-stdio-limits: PASS")
+    println("test_r6_stdio_limits: ALL 5 SUITES PASSED")
+}

@@ -8,13 +8,14 @@
 //! - Native code calls typed service `S` directly; registry is strictly for external discovery/invocation.
 package x.app.mcp.registry
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
 import x.app.mcp.handle.{HandleRegistry}
 import x.app.mcp.types.{
     ApprovalDecision, AuditEvent, CallBudget, CallContext, EffectKind, McpError,
-    MutationIntent, Principal, ToolOutput, ToolSpec, escape_json_str, mcp_monotonic_now_ns,
+    MutationIntent, Principal, ToolOutput, ToolSpec, mcp_monotonic_now_ns,
 }
 
 pub type ToolHandler[S] = fn(S, CallContext, String) -> Result[ToolOutput, McpError]
@@ -33,6 +34,8 @@ struct Hooks[S] {
     audit_hook: Option[AuditHook[S]],
 }
 
+/// Owns the registries and audit log. S is a service handle passed by value
+/// to callbacks. Its owner keeps the service alive until serving stops.
 pub struct AppMcpHost[S] {
     pub server_name: String,
     pub server_version: String,
@@ -41,7 +44,7 @@ pub struct AppMcpHost[S] {
     pub default_budget: CallBudget,
     tools: Vec[RegisteredTool[S]],
     allowlist: Vec[String],
-    hooks: Vec[Hooks[S]],
+    hooks: Hooks[S],
     audit_log: Vec[AuditEvent],
 }
 
@@ -59,27 +62,174 @@ fn str_less(a: String, b: String) -> bool {
     return la < lb
 }
 
+/// Validate a multi-byte UTF-8 sequence starting at `pos` (RFC 3629).
+/// Returns its byte length (2, 3, or 4) when valid, or 0 if invalid/incomplete.
+fn valid_utf8_multibyte_len(input: String, pos: i64, n: i64) -> i64 {
+    let lead = byte_at(input, pos)
+    if lead >= 194 && lead <= 223 {
+        if pos + 2 > n { return 0 }
+        let b1 = byte_at(input, pos + 1)
+        if b1 < 128 || b1 >= 192 { return 0 }
+        return 2
+    }
+    if lead >= 224 && lead <= 239 {
+        if pos + 3 > n { return 0 }
+        let b1 = byte_at(input, pos + 1)
+        let b2 = byte_at(input, pos + 2)
+        if b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 { return 0 }
+        if lead == 224 && b1 < 160 { return 0 }
+        if lead == 237 && b1 >= 160 { return 0 }
+        return 3
+    }
+    if lead >= 240 && lead <= 244 {
+        if pos + 4 > n { return 0 }
+        let b1 = byte_at(input, pos + 1)
+        let b2 = byte_at(input, pos + 2)
+        let b3 = byte_at(input, pos + 3)
+        if b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192 { return 0 }
+        if lead == 240 && b1 < 144 { return 0 }
+        if lead == 244 && b1 >= 144 { return 0 }
+        return 4
+    }
+    return 0
+}
+
+/// Serialized JSON string byte cost for a single ASCII byte emitted by `JsonBuilder.field_str`.
+fn json_text_ascii_cost(b: i64) -> i64 {
+    if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 || b == 8 || b == 12 {
+        return 2
+    }
+    if b >= 0 && b < 32 {
+        return 6
+    }
+    return 1
+}
+
+/// Compute the serialized JSON-escaped payload byte length of `output.text`
+/// (excluding outer quotes and JSON-RPC envelope framing).
+pub fn json_serialized_text_bytes(input: String) -> i64 {
+    let n = byte_len(input)
+    let mut i: i64 = 0
+    let mut total: i64 = 0
+    while i < n {
+        let b = byte_at(input, i)
+        if b < 128 {
+            total += json_text_ascii_cost(b)
+        } else {
+            total += 1
+        }
+        i += 1
+    }
+    return total
+}
+
+/// Unified MCP tool output payload byte budget accounting:
+///
+///   `payload_bytes = effective_structured_json_bytes + json_serialized_text_bytes(output.text)`
+///
+/// - `structured_json` is emitted raw as `structuredContent` (empty string defaults to `{}` = 2 bytes).
+/// - `text` is emitted as a JSON string in `content[0].text`, so its escaped UTF-8 payload length
+///   is accounted directly toward `max_bytes`.
+/// - Fixed JSON-RPC / MCP response envelope framing is intentionally excluded from the tool payload budget.
+/// - Audit `AuditEvent.byte_count` uses this exact same accounting function.
+pub fn tool_output_payload_bytes(output: ToolOutput) -> i64 {
+    let structured_bytes = if byte_len(output.structured_json) == 0 {
+        2
+    } else {
+        byte_len(output.structured_json)
+    }
+    return structured_bytes + json_serialized_text_bytes(output.text)
+}
+
+/// Truncate `input` in a single O(min(n, max_escaped_bytes)) pass on UTF-8 codepoint boundaries,
+/// returning a JSON-escaped string whose byte length is strictly `<= max_escaped_bytes`.
+fn truncate_utf8_json_escaped(input: String, max_escaped_bytes: i64) -> String {
+    if max_escaped_bytes <= 0 { return "" }
+    let n = byte_len(input)
+    if n <= 0 { return "" }
+    let init_cap = if n < max_escaped_bytes { n } else { max_escaped_bytes }
+    let mut buf = Bytes.with_capacity(init_cap)
+    let mut i: i64 = 0
+    let mut out_len: i64 = 0
+    while i < n && out_len < max_escaped_bytes {
+        let b = byte_at(input, i)
+        if b < 128 {
+            let cost = if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 { 2 } else { 1 }
+            if out_len + cost > max_escaped_bytes { break }
+            if b == 34 { buf.append_str("\\\"") catch { break } }
+            else if b == 92 { buf.append_str("\\\\") catch { break } }
+            else if b == 10 { buf.append_str("\\n") catch { break } }
+            else if b == 13 { buf.append_str("\\r") catch { break } }
+            else if b == 9 { buf.append_str("\\t") catch { break } }
+            else if b >= 0 && b < 32 { buf.push_byte(32) catch { break } }
+            else { buf.push_byte(builtin.lossy_to[u8](b)) catch { break } }
+            out_len += cost
+            i += 1
+        } else {
+            let cp_len = valid_utf8_multibyte_len(input, i, n)
+            if cp_len <= 0 { break }
+            if out_len + cp_len > max_escaped_bytes { break }
+            let mut k: i64 = 0
+            while k < cp_len {
+                let cb = byte_at(input, i + k)
+                buf.push_byte(builtin.lossy_to[u8](cb)) catch { return "" }
+                k += 1
+            }
+            out_len += cp_len
+            i += cp_len
+        }
+    }
+    return buf.to_str() catch { "" }
+}
+
+/// Truncate unescaped `output.text` in a single pass on UTF-8 codepoint boundaries
+/// so that `json_serialized_text_bytes(result) <= max_escaped_bytes`.
+fn truncate_utf8_for_json_text(input: String, max_escaped_bytes: i64) -> String {
+    if max_escaped_bytes <= 0 { return "" }
+    let n = byte_len(input)
+    if n <= 0 { return "" }
+    let mut i: i64 = 0
+    let mut escaped_len: i64 = 0
+    while i < n && escaped_len < max_escaped_bytes {
+        let b = byte_at(input, i)
+        if b < 128 {
+            let cost = json_text_ascii_cost(b)
+            if escaped_len + cost > max_escaped_bytes { break }
+            escaped_len += cost
+            i += 1
+        } else {
+            let cp_len = valid_utf8_multibyte_len(input, i, n)
+            if cp_len <= 0 { break }
+            if escaped_len + cp_len > max_escaped_bytes { break }
+            escaped_len += cp_len
+            i += cp_len
+        }
+    }
+    if i <= 0 { return "" }
+    if i >= n { return input }
+    return byte_slice(input, 0, i)
+}
+
 impl[S] AppMcpHost[S] {
     @io
     pub fn create(server_name: String, server_version: String, service: S,
                   budget: CallBudget) -> AppMcpHost[S] {
         let handles = HandleRegistry.create(1)
-        return AppMcpHost[S].with_handles(server_name, server_version, service, budget, handles)
+        return AppMcpHost[S].with_handles(server_name, server_version, service, budget, move handles)
     }
 
     pub fn with_handles(server_name: String, server_version: String, service: S,
-                        budget: CallBudget, handles: HandleRegistry) -> AppMcpHost[S] {
-        let hooks = Vec[Hooks[S]].with_capacity(1)
-        hooks.push(Hooks[S] {
+                        budget: CallBudget, move handles: HandleRegistry) -> AppMcpHost[S] {
+        let hooks = Hooks[S] {
             write_hook: None,
             permission_hook: None,
             audit_hook: None,
-        })
+        }
         return AppMcpHost[S] {
             server_name: server_name,
             server_version: server_version,
             service: service,
-            handles: handles,
+            handles: move handles,
             default_budget: budget,
             tools: Vec[RegisteredTool[S]].new(),
             allowlist: Vec[String].new(),
@@ -88,27 +238,21 @@ impl[S] AppMcpHost[S] {
         }
     }
 
-    pub fn set_write_hook(self, hook: WriteApprovalHook[S]) -> void {
-        let mut h = self.hooks.index_get(0)
-        h.write_hook = Some(hook)
-        let _ = self.hooks.set(0, h)
+    pub fn set_write_hook(mut self, hook: WriteApprovalHook[S]) -> void {
+        self.hooks.write_hook = Some(hook)
     }
 
-    pub fn set_permission_hook(self, hook: PermissionHook[S]) -> void {
-        let mut h = self.hooks.index_get(0)
-        h.permission_hook = Some(hook)
-        let _ = self.hooks.set(0, h)
+    pub fn set_permission_hook(mut self, hook: PermissionHook[S]) -> void {
+        self.hooks.permission_hook = Some(hook)
     }
 
-    pub fn set_audit_hook(self, hook: AuditHook[S]) -> void {
-        let mut h = self.hooks.index_get(0)
-        h.audit_hook = Some(hook)
-        let _ = self.hooks.set(0, h)
+    pub fn set_audit_hook(mut self, hook: AuditHook[S]) -> void {
+        self.hooks.audit_hook = Some(hook)
     }
 
     /// Register a tool WITHOUT exposing it. It only becomes discoverable and callable
     /// once explicitly added to the allowlist via `allow_tool`.
-    pub fn register_tool(self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
+    pub fn register_tool(mut self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
         let full = spec.full_name()
         let mut i: i64 = 0
         while i < self.tools.len() {
@@ -122,13 +266,13 @@ impl[S] AppMcpHost[S] {
     }
 
     /// Explicitly add a tool full name (`namespace.name`) to the allowlist.
-    pub fn allow_tool(self, full_name: String) -> void {
+    pub fn allow_tool(mut self, full_name: String) -> void {
         if self.is_allowlisted(full_name) { return }
         self.allowlist.push(full_name)
     }
 
     /// Convenience helper to register and explicitly allowlist a tool in one step.
-    pub fn register_allowed_tool(self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
+    pub fn register_allowed_tool(mut self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
         let full = spec.full_name()
         self.register_tool(spec, handler)
         self.allow_tool(full)
@@ -154,9 +298,9 @@ impl[S] AppMcpHost[S] {
     }
 
     @io
-    fn is_permitted(self, principal: Principal, spec: ToolSpec) -> bool {
+    fn is_permitted(mut self, mut principal: Principal, spec: ToolSpec) -> bool {
         if !principal.has_scope(spec.required_scope) { return false }
-        let h = self.hooks.index_get(0)
+        let h = self.hooks
         if let Some(perm_fn) = h.permission_hook {
             return perm_fn(self.service, principal, spec)
         }
@@ -165,12 +309,12 @@ impl[S] AppMcpHost[S] {
 
     /// Return allowlisted, principal-authorized tools in deterministic lexicographical order.
     @io
-    pub fn list_tools_for(self, principal: Principal) -> Vec[ToolSpec] {
-        let result = Vec[ToolSpec].new()
+    pub fn list_tools_for(mut self, mut principal: Principal) -> Vec[ToolSpec] {
+        let mut result = Vec[ToolSpec].new()
         let mut i: i64 = 0
         while i < self.tools.len() {
             let entry = self.tools.index_get(i)
-            if self.is_allowlisted(entry.spec.full_name()) && self.is_permitted(principal, entry.spec) {
+            if self.is_allowlisted(entry.spec.full_name()) && self.is_permitted(mut principal, entry.spec) {
                 result.push(entry.spec)
             }
             i += 1
@@ -182,7 +326,8 @@ impl[S] AppMcpHost[S] {
             let cur_name = cur.full_name()
             let mut b = a - 1
             while b >= 0 && str_less(cur_name, result.index_get(b).full_name()) {
-                let _ = result.set(b + 1, result.index_get(b))
+                let previous = result.index_get(b)
+                let _ = result.set(b + 1, previous)
                 b -= 1
             }
             let _ = result.set(b + 1, cur)
@@ -193,10 +338,9 @@ impl[S] AppMcpHost[S] {
 
     /// Return distinct namespaces visible to the given principal, deterministically sorted.
     @io
-    pub fn list_namespaces_for(self, principal: Principal) -> Vec[String] {
-        let specs = self.list_tools_for(principal)
-        defer specs.destroy()
-        let ns = Vec[String].new()
+    pub fn list_namespaces_for(mut self, mut principal: Principal) -> Vec[String] {
+        let specs = self.list_tools_for(mut principal)
+        let mut ns = Vec[String].new()
         let mut i: i64 = 0
         while i < specs.len() {
             let cur = specs.index_get(i).namespace
@@ -215,11 +359,11 @@ impl[S] AppMcpHost[S] {
     }
 
     @io
-    fn record_audit(self, ev: AuditEvent) -> void {
+    fn record_audit(mut self, ev: AuditEvent) -> void {
         self.audit_log.push(ev)
-        let h = self.hooks.index_get(0)
+        let h = self.hooks
         if let Some(audit_fn) = h.audit_hook {
-            audit_fn(self.service, ev)
+            audit_fn(self.service, self.audit_log.index_get(self.audit_log.len() - 1))
         }
     }
 
@@ -233,33 +377,105 @@ impl[S] AppMcpHost[S] {
     }
 
     /// Enforce output row & byte budgets deterministically with explicit truncation metadata.
-    pub fn enforce_budget(self, mut output: ToolOutput, budget: CallBudget) -> ToolOutput {
+    ///
+    /// Uses `tool_output_payload_bytes` (`effective_structured_json_bytes + json_serialized_text_bytes`).
+    /// When the byte budget is exceeded:
+    /// 1. If `structured_json` fits within `max_bytes`, `output.text` is truncated on a UTF-8
+    ///    codepoint boundary to fit the remaining budget while preserving structured business data.
+    /// 2. Otherwise `structured_json` is replaced with dynamically sized truncation metadata:
+    ///    full metadata + UTF-8/escape-bounded `preview` -> full metadata without `preview` ->
+    ///    `{"truncated":true}` (18 bytes) -> `{}` (2 bytes).
+    /// 3. Budgets `< 2` bytes cannot fit minimal valid JSON (`{}`): `enforce_budget` degrades to
+    ///    `{}` with `is_error = true` and `invoke_tool` rejects the call deterministically.
+    pub fn enforce_budget(self, raw: ToolOutput, budget: CallBudget) -> ToolOutput {
+        let mut output = raw
         let max_bytes = if budget.max_bytes > 0 { budget.max_bytes } else { self.default_budget.max_bytes }
         let max_rows = if budget.max_rows > 0 { budget.max_rows } else { self.default_budget.max_rows }
 
-        if output.row_count > max_rows {
+        if max_rows > 0 && output.row_count > max_rows {
             output.truncated = true
             if output.truncation_reason == "" {
                 output.truncation_reason = "max_rows_exceeded"
             }
         }
-        let cur_bytes = byte_len(output.structured_json)
-        if cur_bytes > max_bytes {
-            let preview_cap = if max_bytes > 160 { max_bytes - 160 } else { 32 }
-            let preview_len = if cur_bytes < preview_cap { cur_bytes } else { preview_cap }
-            let preview = byte_slice(output.structured_json, 0, preview_len)
-            output.structured_json = "{\"truncated\":true,\"truncationReason\":\"max_bytes_exceeded\",\"maxBytes\":" +
-                fmt_i64(max_bytes) + ",\"originalBytes\":" + fmt_i64(cur_bytes) +
-                ",\"preview\":\"" + escape_json_str(preview) + "\"}"
-            output.truncated = true
-            output.truncation_reason = "max_bytes_exceeded"
+
+        if max_bytes <= 0 {
+            return output
         }
+
+        let raw_structured = if byte_len(output.structured_json) == 0 { "{}" } else { output.structured_json }
+        let orig_structured_bytes = byte_len(raw_structured)
+        let orig_text_bytes = json_serialized_text_bytes(output.text)
+        let orig_total_bytes = orig_structured_bytes + orig_text_bytes
+
+        if orig_total_bytes <= max_bytes {
+            return output
+        }
+
+        output.truncated = true
+        output.truncation_reason = "max_bytes_exceeded"
+
+        // Impossible budget: cannot even fit minimal valid JSON object `{}` (2 bytes).
+        if max_bytes < 2 {
+            output.structured_json = "{}"
+            output.text = ""
+            output.is_error = true
+            return output
+        }
+
+        // Case 1: structured_json already fits; only output.text pushed payload over max_bytes.
+        if orig_structured_bytes <= max_bytes {
+            let text_cap = max_bytes - orig_structured_bytes
+            output.text = truncate_utf8_for_json_text(output.text, text_cap)
+            return output
+        }
+
+        // Case 2: structured_json itself exceeds max_bytes.
+        let meta_head = "{\"truncated\":true,\"truncationReason\":\"max_bytes_exceeded\",\"maxBytes\":" +
+            fmt_i64(max_bytes) + ",\"originalBytes\":" + fmt_i64(orig_total_bytes)
+        let tier2_json = meta_head + "}"
+        let tier2_bytes = byte_len(tier2_json)
+
+        let mut structured_budget = max_bytes
+        if orig_text_bytes > 0 {
+            if tier2_bytes + orig_text_bytes <= max_bytes {
+                structured_budget = max_bytes - orig_text_bytes
+            } else {
+                output.text = ""
+            }
+        }
+
+        let preview_prefix = ",\"preview\":\""
+        let preview_suffix = "\"}"
+        let tier1_min_bytes = byte_len(meta_head) + byte_len(preview_prefix) + byte_len(preview_suffix)
+
+        if structured_budget > tier1_min_bytes {
+            let preview_cap = structured_budget - tier1_min_bytes
+            let escaped_preview = truncate_utf8_json_escaped(raw_structured, preview_cap)
+            if byte_len(escaped_preview) > 0 {
+                output.structured_json = meta_head + preview_prefix + escaped_preview + preview_suffix
+                return output
+            }
+        }
+
+        if tier2_bytes <= structured_budget {
+            output.structured_json = tier2_json
+            return output
+        }
+
+        let compact_json = "{\"truncated\":true}"
+        if byte_len(compact_json) <= structured_budget {
+            output.structured_json = compact_json
+            return output
+        }
+
+        output.structured_json = "{}"
         return output
     }
 
     /// Invoke an allowlisted business command with full security, effect, deadline, cancel, budget, and audit checks.
     @io
-    pub fn invoke_tool(self, ctx: CallContext, tool_name: String,
+    pub fn invoke_tool(mut self, mut ctx: CallContext, tool_name: String,
                        arguments_json: String) -> Result[ToolOutput, McpError] {
         let start_ns = mcp_monotonic_now_ns()
 
@@ -298,7 +514,7 @@ impl[S] AppMcpHost[S] {
         }
 
         // 3. Principal scope & custom permission hook check.
-        if !self.is_permitted(ctx.principal, entry.spec) {
+        if !self.is_permitted(mut ctx.principal, entry.spec) {
             let err = McpError.forbidden("principal lacks permission for tool: " + tool_name)
             self.record_audit(AuditEvent {
                 request_id: ctx.request_id, principal: ctx.principal.subject,
@@ -311,7 +527,7 @@ impl[S] AppMcpHost[S] {
 
         // 4. Write effect approval hook (fail-closed; request payload cannot self-approve).
         if entry.spec.effect == EffectKind.Write {
-            let h = self.hooks.index_get(0)
+            let h = self.hooks
             let Some(write_fn) = h.write_hook else {
                 let err = McpError.approval_required("write tool requires configured approval policy: " + tool_name)
                 self.record_audit(AuditEvent {
@@ -392,11 +608,26 @@ impl[S] AppMcpHost[S] {
                     })
                     return Err(active_err)
                 }
+                let effective_max_bytes = if ctx.budget.max_bytes > 0 {
+                    ctx.budget.max_bytes
+                } else {
+                    self.default_budget.max_bytes
+                }
                 let mut bounded = self.enforce_budget(raw_output, ctx.budget)
                 if bounded.result_type == "" {
                     bounded.result_type = entry.spec.result_type
                 }
-                let out_bytes = byte_len(bounded.structured_json)
+                let out_bytes = tool_output_payload_bytes(bounded)
+                if effective_max_bytes > 0 && out_bytes > effective_max_bytes {
+                    let err = McpError.invalid_params("max_bytes budget too small to encode minimal valid JSON output")
+                    self.record_audit(AuditEvent {
+                        request_id: ctx.request_id, principal: ctx.principal.subject,
+                        method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                        outcome: "error", error_code: err.code, duration_us: dur_us,
+                        row_count: 0, byte_count: 0, truncated: false,
+                    })
+                    return Err(err)
+                }
                 let outcome = if bounded.is_error { "business_error" } else { "ok" }
                 self.record_audit(AuditEvent {
                     request_id: ctx.request_id, principal: ctx.principal.subject,
@@ -407,18 +638,5 @@ impl[S] AppMcpHost[S] {
                 return Ok(bounded)
             },
         }
-    }
-
-    pub fn destroy(self) -> void {
-        let handles = self.handles
-        let tools = self.tools
-        let allowlist = self.allowlist
-        let hooks = self.hooks
-        let audit_log = self.audit_log
-        handles.destroy()
-        tools.destroy()
-        allowlist.destroy()
-        hooks.destroy()
-        audit_log.destroy()
     }
 }

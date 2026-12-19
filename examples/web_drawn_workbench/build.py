@@ -36,6 +36,8 @@ def build_workbench(out_dir: Path, wasm_path: Path | None = None, json_out: bool
         "--include-lazy",
         "kova-ui-a11y.mjs",
         "--include-lazy",
+        "kova-ui-shader.mjs",
+        "--include-lazy",
         "kova-ui-agent.mjs",
         "--include-lazy",
         "web_transfer.mjs",

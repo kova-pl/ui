@@ -2,7 +2,7 @@
 
 package x.ui.behaviors.slider
 
-import std.collections.{BoundedVec}
+import std.mem.{UnsafeCell}
 
 import x.ui.behaviors.form.{FieldFlags}
 import x.ui.controller.{ChangeMeta, Controller}
@@ -18,6 +18,26 @@ fn slider_round(value: f64) -> f64 {
     } else {
         -(builtin.lossy_to[f64](builtin.lossy_to[i64](-value + 0.5)))
     }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn slider_floor(value: f64) -> f64 {
+    if slider_is_nan(value) || slider_is_inf(value) { return value }
+    if slider_abs_f64(value) >= 4503599627370496.0 { return value }
+    let truncated = builtin.lossy_to[f64](builtin.lossy_to[i64](value))
+    return if truncated > value { truncated - 1.0 } else { truncated }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn slider_ceil(value: f64) -> f64 {
+    if slider_is_nan(value) || slider_is_inf(value) { return value }
+    if slider_abs_f64(value) >= 4503599627370496.0 { return value }
+    let truncated = builtin.lossy_to[f64](builtin.lossy_to[i64](value))
+    return if truncated < value { truncated + 1.0 } else { truncated }
 }
 
 @pure
@@ -57,6 +77,28 @@ fn slider_max_f64(a: f64, b: f64) -> f64 {
     if slider_is_nan(a) { return a }
     if slider_is_nan(b) { return b }
     return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn slider_gap_tol(lower: f64, upper: f64, min_gap: f64) -> f64 {
+    let scale = slider_max_f64(
+        slider_abs_f64(lower),
+        slider_max_f64(slider_abs_f64(upper), slider_abs_f64(min_gap)),
+    )
+    // Allow cancellation noise, but never let a large coordinate offset
+    // turn a positive gap into a valid overlap.
+    return slider_min_f64(scale * 0.00000000000001, min_gap * 0.000000001)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn slider_gap_satisfied(lower: f64, upper: f64, min_gap: f64) -> bool {
+    if slider_is_nan(lower) || slider_is_nan(upper) || slider_is_nan(min_gap) { return false }
+    if lower > upper { return false }
+    return (upper - lower) + slider_gap_tol(lower, upper, min_gap) >= min_gap
 }
 
 pub enum SliderKey {
@@ -163,10 +205,11 @@ impl SliderSpec {
     }
 }
 
+@thread_bound
 pub struct SliderControl {
     pub spec: SliderSpec,
     controller: Controller[f64],
-    local_flags: BoundedVec[FieldFlags],
+    local_flags: UnsafeCell[FieldFlags],
 }
 
 impl SliderControl {
@@ -175,8 +218,7 @@ impl SliderControl {
         controller: Controller[f64],
         flags: FieldFlags,
     ) -> SliderControl {
-        let local_flags = BoundedVec[FieldFlags].new(1)
-        let _ = local_flags.try_push(flags)
+        let local_flags = UnsafeCell[FieldFlags].new(flags)
         return SliderControl { spec: spec, controller: controller, local_flags: local_flags }
     }
 
@@ -184,9 +226,9 @@ impl SliderControl {
 
     pub fn ratio(self) -> f64 { return self.spec.ratio(self.value()) }
 
-    pub fn flags(self) -> FieldFlags { return self.local_flags.iter_get(0) }
+    pub fn flags(self) -> FieldFlags { return self.local_flags.get() }
 
-    pub fn set_flags(self, flags: FieldFlags) -> void { if let Ok(_) = self.local_flags.replace(0, flags) {} }
+    pub fn set_flags(self, flags: FieldFlags) -> void { self.local_flags.set(flags) }
 
     fn check_writable(self, change: ChangeMeta) -> Result[void, String] {
         if !change.committed { return Err("uncommitted") }
@@ -218,7 +260,7 @@ impl SliderControl {
     }
 
     pub fn destroy(self) -> void {
-        self.local_flags.destroy()
+        self.local_flags.set(FieldFlags { disabled: true })
     }
 }
 
@@ -232,11 +274,12 @@ pub enum RangeThumb {
     Upper,
 }
 
+@thread_bound
 pub struct RangeSliderControl {
     pub spec: SliderSpec,
     pub min_gap: f64 = 0.0,
     controller: Controller[RangeValue],
-    local_flags: BoundedVec[FieldFlags],
+    local_flags: UnsafeCell[FieldFlags],
 }
 
 impl RangeSliderControl {
@@ -246,8 +289,7 @@ impl RangeSliderControl {
         controller: Controller[RangeValue],
         flags: FieldFlags,
     ) -> RangeSliderControl {
-        let local_flags = BoundedVec[FieldFlags].new(1)
-        let _ = local_flags.try_push(flags)
+        let local_flags = UnsafeCell[FieldFlags].new(flags)
         let safe_gap = if slider_is_nan(min_gap) || slider_is_inf(min_gap) || min_gap < 0.0 { 0.0 } else { min_gap }
         return RangeSliderControl {
             spec: spec,
@@ -264,7 +306,97 @@ impl RangeSliderControl {
         return RangeValue { lower: low, upper: high }
     }
 
-    pub fn set_flags(self, flags: FieldFlags) -> void { if let Ok(_) = self.local_flags.replace(0, flags) {} }
+    pub fn set_flags(self, flags: FieldFlags) -> void { self.local_flags.set(flags) }
+
+    fn valid_range_pair(self, lower: f64, upper: f64) -> bool {
+        let (bound_low, bound_high) = self.spec.ordered_bounds()
+        let settled_low = self.spec.normalize(lower)
+        let settled_high = self.spec.normalize(upper)
+        if settled_low < bound_low || settled_high > bound_high || settled_low > settled_high {
+            return false
+        }
+        return slider_gap_satisfied(settled_low, settled_high, self.min_gap)
+    }
+
+    fn snap_lower_constrained(self, upper: f64, raw: f64) -> Result[f64, String] {
+        let (bound_low, bound_high) = self.spec.ordered_bounds()
+        let low_norm = self.spec.normalize(bound_low)
+        if !self.valid_range_pair(low_norm, upper) {
+            return Err("range min_gap unsatisfiable")
+        }
+        let snapped = self.spec.normalize(raw)
+        if self.valid_range_pair(snapped, upper) {
+            return Ok(snapped)
+        }
+        let step = self.spec.step
+        if step <= 0.0 || slider_is_nan(step) || slider_is_inf(step) || bound_high <= bound_low {
+            let limit = slider_min_f64(upper, slider_max_f64(bound_low, upper - self.min_gap))
+            let cand = self.spec.normalize(slider_min_f64(snapped, limit))
+            if self.valid_range_pair(cand, upper) { return Ok(cand) }
+            return Err("range min_gap unsatisfiable")
+        }
+        let limit = upper - self.min_gap
+        let raw_steps = (limit - bound_low) / step
+        if slider_is_nan(raw_steps) || slider_is_inf(raw_steps) {
+            return Ok(low_norm)
+        }
+        let k_base = slider_floor(raw_steps)
+        let k_hi = k_base + 1.0
+        if k_hi >= 0.0 {
+            let cand_hi = self.spec.normalize(bound_low + k_hi * step)
+            if self.valid_range_pair(cand_hi, upper) { return Ok(cand_hi) }
+        }
+        if k_base >= 0.0 {
+            let cand_mid = self.spec.normalize(bound_low + k_base * step)
+            if self.valid_range_pair(cand_mid, upper) { return Ok(cand_mid) }
+        }
+        let k_lo = k_base - 1.0
+        if k_lo >= 0.0 {
+            let cand_lo = self.spec.normalize(bound_low + k_lo * step)
+            if self.valid_range_pair(cand_lo, upper) { return Ok(cand_lo) }
+        }
+        return Ok(low_norm)
+    }
+
+    fn snap_upper_constrained(self, lower: f64, raw: f64) -> Result[f64, String] {
+        let (bound_low, bound_high) = self.spec.ordered_bounds()
+        let high_norm = self.spec.normalize(bound_high)
+        if !self.valid_range_pair(lower, high_norm) {
+            return Err("range min_gap unsatisfiable")
+        }
+        let snapped = self.spec.normalize(raw)
+        if self.valid_range_pair(lower, snapped) {
+            return Ok(snapped)
+        }
+        let step = self.spec.step
+        if step <= 0.0 || slider_is_nan(step) || slider_is_inf(step) || bound_high <= bound_low {
+            let limit = slider_max_f64(lower, slider_min_f64(bound_high, lower + self.min_gap))
+            let cand = self.spec.normalize(slider_max_f64(snapped, limit))
+            if self.valid_range_pair(lower, cand) { return Ok(cand) }
+            return Err("range min_gap unsatisfiable")
+        }
+        let limit = lower + self.min_gap
+        let raw_steps = (limit - bound_low) / step
+        if slider_is_nan(raw_steps) || slider_is_inf(raw_steps) {
+            return Ok(high_norm)
+        }
+        let k_base = slider_ceil(raw_steps)
+        let k_lo = k_base - 1.0
+        if k_lo >= 0.0 {
+            let cand_lo = self.spec.normalize(bound_low + k_lo * step)
+            if self.valid_range_pair(lower, cand_lo) { return Ok(cand_lo) }
+        }
+        if k_base >= 0.0 {
+            let cand_mid = self.spec.normalize(bound_low + k_base * step)
+            if self.valid_range_pair(lower, cand_mid) { return Ok(cand_mid) }
+        }
+        let k_hi = k_base + 1.0
+        if k_hi >= 0.0 {
+            let cand_hi = self.spec.normalize(bound_low + k_hi * step)
+            if self.valid_range_pair(lower, cand_hi) { return Ok(cand_hi) }
+        }
+        return Ok(high_norm)
+    }
 
     // Choose the thumb closest to a pointer-down track ratio; when both thumbs
     // sit at the upper bound, favor Lower so the user can drag back down.
@@ -291,27 +423,23 @@ impl RangeSliderControl {
         change: ChangeMeta,
     ) -> Result[RangeValue, String] {
         if !change.committed { return Err("uncommitted") }
-        let flags = self.local_flags.iter_get(0)
+        let flags = self.local_flags.get()
         if flags.disabled { return Err("disabled") }
         if flags.read_only { return Err("read only") }
         if slider_is_nan(raw) || slider_is_inf(raw) { return Err("non-finite slider value") }
-        let (bound_low, bound_high) = self.spec.ordered_bounds()
         let current = self.value()
-        let snapped = self.spec.normalize(raw)
         let next = match thumb {
             .Lower => {
-                let limit = slider_max_f64(bound_low, current.upper - self.min_gap)
-                RangeValue {
-                    lower: self.spec.normalize(slider_min_f64(snapped, limit)),
-                    upper: current.upper,
+                let lower = self.snap_lower_constrained(current.upper, raw) catch err {
+                    return Err(err)
                 }
+                RangeValue { lower: lower, upper: current.upper }
             },
             .Upper => {
-                let limit = slider_min_f64(bound_high, current.lower + self.min_gap)
-                RangeValue {
-                    lower: current.lower,
-                    upper: self.spec.normalize(slider_max_f64(snapped, limit)),
+                let upper = self.snap_upper_constrained(current.lower, raw) catch err {
+                    return Err(err)
                 }
+                RangeValue { lower: current.lower, upper: upper }
             },
         }
         self.controller.apply_change(next, change) catch err { return Err(err) }
@@ -332,6 +460,6 @@ impl RangeSliderControl {
     }
 
     pub fn destroy(self) -> void {
-        self.local_flags.destroy()
+        self.local_flags.set(FieldFlags { disabled: true })
     }
 }

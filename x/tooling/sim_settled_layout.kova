@@ -1,0 +1,1206 @@
+//! Real 2-pass settled parent-child ViewHIR layout and focus derivation engine
+//! for `x.tooling.sim`.
+
+package x.tooling.sim
+
+import sim_hir_loader
+import sim_trace_workbench
+import sim_focus_layout
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.math.{is_inf, is_nan}
+import std.text.{byte_len}
+import x.tooling.fmt.{tl_str_contains, tl_str_starts_with}
+
+
+// ============================================================================
+// Real 2-Pass Settled Parent-Child ViewHIR Layout & Focus Derivation Engine
+// ============================================================================
+
+fn sim_decode_lit_f64(lit: SimLiteral) -> Option[f64] {
+    if lit.codec_id == 1 {
+        return Some(if lit.bits != 0 { 1.0 } else { 0.0 })
+    }
+    if lit.codec_id == 2 || lit.codec_id == 10 {
+        let v = if lit.bits > 2147483647 && lit.bits <= 4294967295 {
+            lit.bits - 4294967296
+        } else {
+            lit.bits
+        }
+        return Some(builtin.lossy_to[f64](v))
+    }
+    if lit.codec_id == 3 || lit.codec_id == 4 || lit.codec_id == 5 {
+        return Some(builtin.lossy_to[f64](lit.bits))
+    }
+    if lit.codec_id == 6 {
+        let u = lit.bits & 4294967295
+        if u == 0 || u == 2147483648 {
+            return Some(0.0)
+        }
+        let sign = if (u & 2147483648) != 0 { -1.0 } else { 1.0 }
+        let exp = (u >> 23) & 255
+        let frac = u & 8388607
+        if exp == 255 {
+            return None
+        }
+        if exp == 0 {
+            return Some(sign * (builtin.lossy_to[f64](frac) / 8388608.0) * (2.0).pow(-126.0))
+        }
+        return Some(sign * (1.0 + builtin.lossy_to[f64](frac) / 8388608.0) * (2.0).pow(builtin.lossy_to[f64](exp - 127)))
+    }
+    if lit.codec_id == 7 {
+        let d = builtin.bitcast[f64](lit.bits)
+        if !is_nan(d) && !is_inf(d) {
+            return Some(d)
+        }
+        return None
+    }
+    return None
+}
+
+fn sim_node_prop_i64(styles: []SimStyleConst, source: []SimViewNode, node_idx: i64, pid: i64) -> Option[i64] {
+    if let Some(pw) = node_prop_write_slices(styles, source, node_idx, pid) {
+        if let Some(fv) = sim_decode_lit_f64(pw.value) {
+            return Some(builtin.lossy_to[i64](fv.round()))
+        }
+    }
+    return None
+}
+
+fn sim_node_prop_f64(styles: []SimStyleConst, source: []SimViewNode, node_idx: i64, pid: i64) -> Option[f64] {
+    if let Some(pw) = node_prop_write_slices(styles, source, node_idx, pid) {
+        return sim_decode_lit_f64(pw.value)
+    }
+    return None
+}
+
+fn sim_node_has_interactive_event(source: []SimViewNode, node_idx: i64) -> bool {
+    let mut i: i64 = 0
+    while i < source[node_idx].props.len() {
+        let p = source[node_idx].props.index_get(i)
+        if p.property_id == SIM_PROP_SYNTH_EVENT_BINDING {
+            let eid = p.value.bits
+            if eid == 0 || eid == 1 || eid == 2 || eid == 7 || eid == 8 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sim_role_name_from_tag(tag: i64) -> String {
+    return match tag {
+        4 => "button",
+        5 => "link",
+        9 => "option",
+        10 => "textbox",
+        11 => "dialog",
+        14 => "menuitem",
+        15 => "tablist",
+        16 => "tab",
+        19 => "treeitem",
+        _ => "generic",
+    }
+}
+
+fn sim_is_interactive_role_tag(tag: i64) -> bool {
+    return tag == 4 || tag == 5 || tag == 9 || tag == 10 || tag == 14 || tag == 16 || tag == 19
+}
+
+fn sim_is_interactive_comp_kind(ck: String) -> bool {
+    let lc = ascii_lower_str(ck)
+    return lc == "button" || lc == "switch" || lc == "checkbox" || lc == "slider" ||
+        lc == "select" || lc == "input" || lc == "textinput" || lc == "combobox" ||
+        lc == "tab" || lc == "menuitem" || lc == "link" || lc == "radio" || lc == "disclosure"
+}
+
+fn sim_role_from_comp_kind(ck: String) -> String {
+    let lc = ascii_lower_str(ck)
+    if lc == "switch" { return "switch" }
+    if lc == "checkbox" { return "checkbox" }
+    if lc == "tab" { return "tab" }
+    if lc == "menuitem" { return "menuitem" }
+    if lc == "link" { return "link" }
+    if lc == "radio" { return "radio" }
+    if lc == "input" || lc == "textinput" || lc == "combobox" { return "textbox" }
+    return "button"
+}
+
+struct SimSettledNode {
+    id: String,
+    parent_idx: i64,
+    // Preorder stores a whole subtree contiguously. Skip to this offset for the next sibling.
+    subtree_end: i64,
+    primitive: i64,
+    display: i64,
+    dir: i64,
+    align: i64,
+    align_self: i64,
+    justify: i64,
+    has_width: bool,
+    width_px: i64,
+    has_height: bool,
+    height_px: i64,
+    has_min_w: bool,
+    min_w: i64,
+    has_min_h: bool,
+    min_h: i64,
+    has_max_w: bool,
+    max_w: i64,
+    has_max_h: bool,
+    max_h: i64,
+    has_basis: bool,
+    basis_px: i64,
+    flex_grow: f64,
+    padding: i64,
+    margin: i64,
+    border: i64,
+    row_gap: i64,
+    col_gap: i64,
+    opacity: f64,
+    eff_opacity: f64,
+    font_size: f32,
+    text: String,
+    dynamic_text: bool,
+    single_line: bool,
+    is_scroll: bool,
+    is_interactive: bool,
+    is_primary: bool,
+    is_disabled: bool,
+    is_hidden: bool,
+    focusable_authored: bool,
+    role: String,
+    scope: String,
+    group: String,
+    intr_w: i64,
+    intr_h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+struct SimSettledTree {
+    boxes: Vec[ComponentBox],
+    focus_nodes: Vec[SimFocusNode],
+    focus_groups: Vec[SimFocusGroup],
+    focus_scopes: Vec[SimFocusScope],
+    first_interactive_id: String,
+}
+
+fn sim_clamp_w(raw_w: i64, nd: SimSettledNode) -> i64 {
+    let mut w = raw_w
+    if nd.has_min_w && w < nd.min_w {
+        w = nd.min_w
+    }
+    if nd.has_max_w && w > nd.max_w {
+        w = nd.max_w
+    }
+    return w
+}
+
+fn sim_clamp_h(raw_h: i64, nd: SimSettledNode) -> i64 {
+    let mut h = raw_h
+    if nd.has_min_h && h < nd.min_h {
+        h = nd.min_h
+    }
+    if nd.has_max_h && h > nd.max_h {
+        h = nd.max_h
+    }
+    return h
+}
+
+fn expand_settled_template_roots(
+    mut views: SimLoadedViews,
+    unit_idx: i64,
+    tmpl_idx: i64,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    mut nodes: Vec[SimSettledNode],
+    mut scopes: Vec[SimFocusScope],
+    mut groups: Vec[SimFocusGroup],
+    mut id_counts: HashMap[String, i64],
+    depth: i64,
+) -> void {
+    if depth > 32 {
+        return
+    }
+    let records = views.records_slice()
+    let templates = records[unit_idx].unit.template_slice()
+    for template in templates[tmpl_idx..tmpl_idx + 1] {
+        expand_settled_template_roots_from_nodes(
+            mut views, unit_idx, tmpl_idx, parent_idx, parent_eff_opacity,
+            parent_hidden, cur_scope, cur_group, state_name, mut nodes,
+            mut scopes, mut groups, mut id_counts, depth, template.nodes.as_slice(),
+        )
+    }
+}
+
+fn expand_settled_template_roots_from_nodes(
+    mut views: SimLoadedViews,
+    unit_idx: i64,
+    tmpl_idx: i64,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    mut nodes: Vec[SimSettledNode],
+    mut scopes: Vec[SimFocusScope],
+    mut groups: Vec[SimFocusGroup],
+    mut id_counts: HashMap[String, i64],
+    depth: i64,
+    source: []SimViewNode,
+) -> void {
+    let mut has_parent = HashMap[i64, bool].new()
+    for node in source {
+        for edge in node.children.as_slice() {
+            if edge.kind == 0 {
+                let _ = has_parent.insert(edge.index, true)
+            }
+        }
+    }
+    let mut r: i64 = 0
+    while r < source.len() {
+        if !has_parent.contains(r) {
+            expand_settled_node(
+                mut views,
+                unit_idx,
+                tmpl_idx,
+                r,
+                parent_idx,
+                parent_eff_opacity,
+                parent_hidden,
+                cur_scope,
+                cur_group,
+                state_name,
+                mut nodes,
+                mut scopes,
+                mut groups,
+                mut id_counts,
+                depth,
+            )
+        }
+        r = r + 1
+    }
+}
+
+fn expand_settled_node(
+    mut views: SimLoadedViews,
+    unit_idx: i64,
+    tmpl_idx: i64,
+    node_idx: i64,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    mut nodes: Vec[SimSettledNode],
+    mut scopes: Vec[SimFocusScope],
+    mut groups: Vec[SimFocusGroup],
+    mut id_counts: HashMap[String, i64],
+    depth: i64,
+) -> void {
+    let records = views.records_slice()
+    let templates = records[unit_idx].unit.template_slice()
+    for template in templates[tmpl_idx..tmpl_idx + 1] {
+        expand_settled_node_from_nodes(
+            mut views, unit_idx, tmpl_idx, node_idx, parent_idx,
+            parent_eff_opacity, parent_hidden, cur_scope, cur_group, state_name,
+            mut nodes, mut scopes, mut groups, mut id_counts, depth, records, templates, template.nodes.as_slice(),
+        )
+    }
+}
+
+fn add_tab_member(mut groups: Vec[SimFocusGroup], child_group: String, nid: String) -> void {
+    let mut entries = groups.as_mut_slice()
+    let mut gi: i64 = 0
+    while gi < entries.len() {
+        if entries[gi].id == child_group {
+            if entries[gi].active == "" { entries[gi].active = nid }
+            entries[gi].members.push(nid)
+            break
+        }
+        gi += 1
+    }
+}
+
+fn expand_settled_node_from_nodes(
+    mut views: SimLoadedViews,
+    unit_idx: i64,
+    tmpl_idx: i64,
+    node_idx: i64,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    mut nodes: Vec[SimSettledNode],
+    mut scopes: Vec[SimFocusScope],
+    mut groups: Vec[SimFocusGroup],
+    mut id_counts: HashMap[String, i64],
+    depth: i64,
+    records: []SimLoadedViewRecord,
+    templates: []SimViewTemplate,
+    source: []SimViewNode,
+) -> void {
+    let styles = records[unit_idx].unit.style_slice()
+    let descriptors = records[unit_idx].unit.descriptor_slice()
+    if depth > 32 || node_idx < 0 || node_idx >= source.len() {
+        return
+    }
+    let template_id = templates[tmpl_idx].template_id
+    let slot = source[node_idx].structural_slot_id
+    let primitive = source[node_idx].primitive
+    let base_id = if unit_idx == views.root_index {
+        "node_" + fmt_i64(template_id) + "_" + fmt_i64(slot)
+    } else {
+        "v" + fmt_i64(records[unit_idx].unit.view_id) + "_node_" + fmt_i64(template_id) + "_" + fmt_i64(slot)
+    }
+    let prev_c = if id_counts.contains(base_id) { id_counts.index_get(base_id) } else { 0 }
+    let nid = if prev_c == 0 { base_id } else { base_id + "_" + fmt_i64(prev_c) }
+    let _ = id_counts.insert(base_id, prev_c + 1)
+
+    let opacity = sim_node_prop_f64(styles, source, node_idx, 1) ?? 1.0
+    let eff_opacity = parent_eff_opacity * opacity
+    let has_scroll_prop = node_prop_write_slices(styles, source, node_idx, 2).is_some() || node_prop_write_slices(styles, source, node_idx, 3).is_some()
+
+    let w_opt = sim_node_prop_i64(styles, source, node_idx, 10)
+    let h_opt = sim_node_prop_i64(styles, source, node_idx, 11)
+    let min_w_opt = sim_node_prop_i64(styles, source, node_idx, 12)
+    let min_h_opt = sim_node_prop_i64(styles, source, node_idx, 13)
+    let max_w_opt = sim_node_prop_i64(styles, source, node_idx, 14)
+    let max_h_opt = sim_node_prop_i64(styles, source, node_idx, 15)
+    let pad = sim_node_prop_i64(styles, source, node_idx, 16) ?? 0
+    let margin = sim_node_prop_i64(styles, source, node_idx, 17) ?? 0
+    let gap = sim_node_prop_i64(styles, source, node_idx, 18) ?? 0
+    let row_gap = sim_node_prop_i64(styles, source, node_idx, 40) ?? gap
+    let col_gap = sim_node_prop_i64(styles, source, node_idx, 41) ?? gap
+    let flex_shorthand = sim_node_prop_f64(styles, source, node_idx, 19) ?? 0.0
+    let flex_grow = sim_node_prop_f64(styles, source, node_idx, 35) ?? flex_shorthand
+    let basis_opt = sim_node_prop_i64(styles, source, node_idx, 37)
+    let dir = sim_node_prop_i64(styles, source, node_idx, 20) ?? 1
+    let align = sim_node_prop_i64(styles, source, node_idx, 21) ?? 0
+    let align_self = sim_node_prop_i64(styles, source, node_idx, 38) ?? 5
+    let justify = sim_node_prop_i64(styles, source, node_idx, 22) ?? 0
+    let font_sz_f = sim_node_prop_f64(styles, source, node_idx, 24) ?? 14.0
+    let font_size: f32 = if font_sz_f > 0.0 { builtin.lossy_to[f32](font_sz_f) } else { 14.0 }
+    let border = sim_node_prop_i64(styles, source, node_idx, 25) ?? 0
+    let display = sim_node_prop_i64(styles, source, node_idx, 33) ?? 1
+    let role_tag = sim_node_prop_i64(styles, source, node_idx, 53) ?? 0
+
+    let text_pw = node_prop_write_slices(styles, source, node_idx, 9)
+    let mut raw_text = match text_pw {
+        Some(p) => p.value.text,
+        None => "",
+    }
+    let mut dynamic_text = match text_pw {
+        Some(p) => p.dirty_tier != 0,
+        None => false,
+    }
+    let placeholder = node_prop_text_slices(styles, source, node_idx, 32) ?? ""
+    if raw_text == "" && placeholder != "" {
+        raw_text = placeholder
+        dynamic_text = true
+    }
+
+    let mut is_inter = false
+    let mut role = sim_role_name_from_tag(role_tag)
+    let mut is_disabled = false
+    let mut is_hidden = parent_hidden
+    let mut focusable_authored = true
+
+    if sim_is_interactive_role_tag(role_tag) {
+        is_inter = true
+    }
+    if sim_node_has_interactive_event(source, node_idx) {
+        is_inter = true
+        if role == "generic" { role = "button" }
+    }
+    if primitive == 5 && source[node_idx].children.len() == 0 {
+        is_inter = true
+        if role == "generic" { role = "textbox" }
+    }
+
+    let desc_idx = find_unit_desc_idx(descriptors, template_id, slot)
+    if desc_idx >= 0 {
+        if raw_text == "" && descriptors[desc_idx].label != "" {
+            raw_text = descriptors[desc_idx].label
+        }
+        if !descriptors[desc_idx].actions.is_empty() || sim_is_interactive_comp_kind(descriptors[desc_idx].component_kind) {
+            is_inter = true
+            if role == "generic" {
+                role = sim_role_from_comp_kind(descriptors[desc_idx].component_kind)
+            }
+        }
+        if descriptors[desc_idx].policy_kind == "Hidden" {
+            is_hidden = true
+            focusable_authored = false
+        } else if descriptors[desc_idx].policy_kind == "Deny" {
+            focusable_authored = false
+        }
+        if (descriptors[desc_idx].agent_flags & 8) != 0 {
+            is_disabled = true
+        }
+        if (descriptors[desc_idx].agent_flags & 4) != 0 {
+            focusable_authored = false
+        }
+    }
+
+    // Legacy synthetic leaf button/input convention: `primitive == 3` with no children and no scroll props
+    let is_legacy_leaf_ctrl = primitive == 3 && source[node_idx].children.len() == 0 && !has_scroll_prop &&
+        (raw_text != "" || is_inter)
+    if is_legacy_leaf_ctrl {
+        is_inter = true
+        if role == "generic" { role = "button" }
+    }
+
+    let is_scroll = primitive == 4 || has_scroll_prop ||
+        (primitive == 3 && !is_legacy_leaf_ctrl) ||
+        (primitive == 5 && source[node_idx].children.len() != 0)
+
+    let single_line = is_inter && !h_opt.is_some()
+    let mut settled_text = raw_text
+    if state_name == "empty_state" && dynamic_text && !is_inter {
+        settled_text = ""
+    } else if state_name == "long_text" && !is_inter && !h_opt.is_some() && settled_text != "" {
+        settled_text = settled_text + " - extended multi-line layout verification copy"
+    } else if state_name == "error_state" && !is_inter && primitive == 1 && !h_opt.is_some() && settled_text != "" {
+        settled_text = "Error: " + settled_text
+    }
+
+    // Scope & roving tablist group derivation
+    let mut child_scope = cur_scope
+    if primitive == 7 || primitive == 8 || role_tag == 11 {
+        let modal_id = "modal_" + nid
+        scopes.push(SimFocusScope {
+            id: modal_id,
+            parent: cur_scope,
+            modal: true,
+            restore: "",
+        })
+        child_scope = modal_id
+    }
+    let mut child_group = cur_group
+    if role_tag == 15 {
+        let gid = "group_" + nid
+        let orient = if dir == 0 || dir == 2 { "horizontal" } else { "vertical" }
+        groups.push(SimFocusGroup {
+            id: gid,
+            orientation: orient,
+            tab_stop: "active",
+            active: "",
+            members: Vec[String].new(),
+        })
+        child_group = gid
+    }
+
+    let my_idx = nodes.len()
+    nodes.push(SimSettledNode {
+        id: nid,
+        parent_idx: parent_idx,
+        subtree_end: my_idx + 1,
+        primitive: primitive,
+        display: display,
+        dir: dir,
+        align: align,
+        align_self: align_self,
+        justify: justify,
+        has_width: w_opt.is_some(),
+        width_px: w_opt ?? 0,
+        has_height: h_opt.is_some(),
+        height_px: h_opt ?? 0,
+        has_min_w: min_w_opt.is_some(),
+        min_w: min_w_opt ?? 0,
+        has_min_h: min_h_opt.is_some(),
+        min_h: min_h_opt ?? 0,
+        has_max_w: max_w_opt.is_some(),
+        max_w: max_w_opt ?? 0,
+        has_max_h: max_h_opt.is_some(),
+        max_h: max_h_opt ?? 0,
+        has_basis: basis_opt.is_some(),
+        basis_px: basis_opt ?? 0,
+        flex_grow: if flex_grow > 0.0 { flex_grow } else { 0.0 },
+        padding: if pad > 0 { pad } else { 0 },
+        margin: margin,
+        border: if border > 0 { border } else { 0 },
+        row_gap: row_gap,
+        col_gap: col_gap,
+        opacity: opacity,
+        eff_opacity: eff_opacity,
+        font_size: font_size,
+        text: settled_text,
+        dynamic_text: dynamic_text,
+        single_line: single_line,
+        is_scroll: is_scroll,
+        is_interactive: is_inter,
+        is_primary: false,
+        is_disabled: is_disabled,
+        is_hidden: is_hidden,
+        focusable_authored: focusable_authored,
+        role: role,
+        scope: child_scope,
+        group: if role == "tab" { child_group } else { "" },
+        intr_w: 0,
+        intr_h: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    })
+
+    if role == "tab" && child_group != "" {
+        add_tab_member(mut groups, child_group, nid)
+    }
+
+    let when_cond = (sim_node_prop_i64(styles, source, node_idx, 26) ?? 1) != 0
+    let each_count = sim_node_prop_i64(styles, source, node_idx, 27) ?? 1
+    let mut ci: i64 = 0
+    while ci < source[node_idx].children.len() {
+        let edge = source[node_idx].children.index_get(ci)
+        if edge.kind == 0 {
+            expand_settled_node(
+                mut views,
+                unit_idx,
+                tmpl_idx,
+                edge.index,
+                my_idx,
+                eff_opacity,
+                is_hidden,
+                child_scope,
+                child_group,
+                state_name,
+                mut nodes,
+                mut scopes,
+                mut groups,
+                mut id_counts,
+                depth + 1,
+            )
+        } else if edge.kind == 1 {
+            let target_tid = if when_cond {
+                edge.index
+            } else if edge.else_template != 4294967295 {
+                edge.else_template
+            } else {
+                -1
+            }
+            if target_tid >= 0 {
+                let sub_tmpl = find_template_idx(templates, target_tid)
+                if sub_tmpl >= 0 {
+                    expand_settled_template_roots(
+                        mut views,
+                        unit_idx,
+                        sub_tmpl,
+                        my_idx,
+                        eff_opacity,
+                        is_hidden,
+                        child_scope,
+                        child_group,
+                        state_name,
+                        mut nodes,
+                        mut scopes,
+                        mut groups,
+                        mut id_counts,
+                        depth + 1,
+                    )
+                }
+            }
+        } else if edge.kind == 2 {
+            let reps: i64 = if state_name == "empty_state" {
+                0
+            } else if each_count > 8 {
+                8
+            } else if each_count < 0 {
+                0
+            } else {
+                each_count
+            }
+            let sub_tmpl = find_template_idx(templates, edge.index)
+            if sub_tmpl >= 0 {
+                let mut ri: i64 = 0
+                while ri < reps {
+                    expand_settled_template_roots(
+                        mut views,
+                        unit_idx,
+                        sub_tmpl,
+                        my_idx,
+                        eff_opacity,
+                        is_hidden,
+                        child_scope,
+                        child_group,
+                        state_name,
+                        mut nodes,
+                        mut scopes,
+                        mut groups,
+                        mut id_counts,
+                        depth + 1,
+                    )
+                    ri = ri + 1
+                }
+            }
+        } else if edge.kind == 3 {
+            if edge.index >= 0 && edge.index < records[unit_idx].unit.child_imports.len() {
+                let cimp = records[unit_idx].unit.child_imports.index_get(edge.index)
+                if let Some(cidx) = views.lookup_by_id(cimp.child_view_id) {
+                    if !records[cidx].unit.templates.is_empty() {
+                        expand_settled_template_roots(
+                            mut views,
+                            cidx,
+                            0,
+                            my_idx,
+                            eff_opacity,
+                            is_hidden,
+                            child_scope,
+                            child_group,
+                            state_name,
+                            mut nodes,
+                            mut scopes,
+                            mut groups,
+                            mut id_counts,
+                            depth + 1,
+                        )
+                    }
+                }
+            }
+        }
+        ci = ci + 1
+    }
+    let mut complete = nodes.index_get(my_idx)
+    complete.subtree_end = nodes.len()
+    let _ = nodes.set(my_idx, complete)
+}
+
+@io
+fn measure_settled_subtree(
+    idx: i64,
+    mut nodes: Vec[SimSettledNode],
+    viewport: ComponentViewport,
+    mut cache: SimTextLayoutCache,
+) -> void {
+    let nd0 = nodes.index_get(idx)
+    let mut ci = idx + 1
+    while ci < nd0.subtree_end {
+        measure_settled_subtree(ci, mut nodes, viewport, mut cache)
+        ci = nodes.index_get(ci).subtree_end
+    }
+
+    let mut nd = nodes.index_get(idx)
+    let chrome = 2 * (nd.padding + nd.border)
+    let wrap_hint_px = if nd.has_width {
+        if nd.width_px > chrome { nd.width_px - chrome } else { 1 }
+    } else if nd.has_max_w {
+        if nd.max_w > chrome { nd.max_w - chrome } else { 1 }
+    } else {
+        if viewport.width > chrome + 32 { viewport.width - chrome - 32 } else { 64 }
+    }
+
+    let mut text_w: i64 = 0
+    let mut text_h: i64 = 0
+    if nd.text != "" {
+        let m = cache.measure(nd.text, builtin.lossy_to[f32](wrap_hint_px), nd.single_line)
+        let iw = builtin.lossy_to[i64](m.intrinsic_w.ceil())
+        let wh = builtin.lossy_to[i64](m.wrapped_h.ceil())
+        text_w = if nd.single_line { iw } else if iw < wrap_hint_px { iw } else { wrap_hint_px }
+        text_h = if wh > 0 { wh } else { 20 }
+    } else if nd.primitive == 1 {
+        text_h = builtin.lossy_to[i64]((nd.font_size * 1.4).ceil())
+    }
+
+    let mut children_w: i64 = 0
+    let mut children_h: i64 = 0
+    let mut vis_count: i64 = 0
+    ci = idx + 1
+    while ci < nd.subtree_end {
+        let ch = nodes.index_get(ci)
+        if !ch.is_hidden {
+            let cw = ch.intr_w + 2 * ch.margin
+            let ch_h = ch.intr_h + 2 * ch.margin
+            if nd.display == 0 {
+                if cw > children_w { children_w = cw }
+                if ch_h > children_h { children_h = ch_h }
+            } else if nd.dir == 0 || nd.dir == 2 {
+                children_w = children_w + cw
+                if ch_h > children_h { children_h = ch_h }
+            } else {
+                if cw > children_w { children_w = cw }
+                children_h = children_h + ch_h
+            }
+            vis_count = vis_count + 1
+        }
+        ci = ch.subtree_end
+    }
+    if vis_count > 1 && nd.display != 0 {
+        if nd.dir == 0 || nd.dir == 2 {
+            children_w = children_w + nd.col_gap * (vis_count - 1)
+        } else {
+            children_h = children_h + nd.row_gap * (vis_count - 1)
+        }
+    }
+
+    let btn_pad_x: i64 = if nd.is_interactive && nd.subtree_end == idx + 1 { 24 } else { 0 }
+    let btn_pad_y: i64 = if nd.is_interactive && nd.subtree_end == idx + 1 { 12 } else { 0 }
+    let content_w = if text_w + btn_pad_x > children_w { text_w + btn_pad_x } else { children_w }
+    let mut content_h = if text_h + btn_pad_y > children_h { text_h + btn_pad_y } else { children_h }
+    if content_h == 0 && nd.is_interactive && !nd.has_height {
+        content_h = 32
+    }
+    if content_h == 0 && nd.is_scroll && !nd.has_height {
+        content_h = 64
+    }
+
+    let raw_w = if nd.has_width { nd.width_px } else { content_w + chrome }
+    let raw_h = if nd.has_height { nd.height_px } else { content_h + chrome }
+    nd.intr_w = sim_clamp_w(raw_w, nd)
+    nd.intr_h = sim_clamp_h(raw_h, nd)
+    let _ = nodes.set(idx, nd)
+}
+
+@io
+fn layout_settled_children(
+    parent_idx: i64,
+    in_x: i64,
+    in_y: i64,
+    in_w: i64,
+    in_h: i64,
+    display: i64,
+    dir: i64,
+    align: i64,
+    justify: i64,
+    row_gap: i64,
+    col_gap: i64,
+    subtree_end: i64,
+    mut nodes: Vec[SimSettledNode],
+    mut cache: SimTextLayoutCache,
+) -> void {
+    let mut vis = Vec[i64].new()
+    let mut ci = parent_idx + 1
+    while ci < subtree_end {
+        let child = nodes.index_get(ci)
+        if !child.is_hidden { vis.push(ci + 0) }
+        ci = child.subtree_end
+    }
+    if vis.is_empty() {
+        return
+    }
+
+    if display == 0 {
+        let mut k: i64 = 0
+        while k < vis.len() {
+            let cidx = vis.index_get(k)
+            let mut ch = nodes.index_get(cidx)
+            let cw = sim_clamp_w(if ch.has_width { ch.width_px } else { ch.intr_w }, ch)
+            let ch_h = sim_clamp_h(if ch.has_height { ch.height_px } else { ch.intr_h }, ch)
+            ch.x = in_x + ch.margin
+            ch.y = in_y + ch.margin
+            ch.w = cw
+            ch.h = ch_h
+            let c_pad = ch.padding + ch.border
+            let placed = ch
+            let _ = nodes.set(cidx, placed)
+            layout_settled_children(
+                cidx,
+                ch.x + c_pad,
+                ch.y + c_pad,
+                if ch.w > 2 * c_pad { ch.w - 2 * c_pad } else { 0 },
+                if ch.h > 2 * c_pad { ch.h - 2 * c_pad } else { 0 },
+                ch.display,
+                ch.dir,
+                ch.align,
+                ch.justify,
+                ch.row_gap,
+                ch.col_gap,
+                ch.subtree_end,
+                mut nodes,
+                mut cache,
+            )
+            k = k + 1
+        }
+        return
+    }
+
+    let is_row = dir == 0 || dir == 2
+    let is_rev = dir == 2 || dir == 3
+    let mut ordered = Vec[i64].with_capacity(vis.len())
+    if is_rev {
+        let mut r = vis.len()
+        while r > 0 {
+            r = r - 1
+            ordered.push(vis.index_get(r))
+        }
+    } else {
+        let mut r: i64 = 0
+        while r < vis.len() {
+            ordered.push(vis.index_get(r))
+            r = r + 1
+        }
+    }
+
+    let main_avail = if is_row { in_w } else { in_h }
+    let cross_avail = if is_row { in_h } else { in_w }
+    let gap = if is_row { col_gap } else { row_gap }
+
+    let mut main_sizes = Vec[i64].with_capacity(ordered.len())
+    let mut cross_sizes = Vec[i64].with_capacity(ordered.len())
+    let mut total_main: i64 = 0
+    let mut sum_grow: f64 = 0.0
+
+    let mut k: i64 = 0
+    while k < ordered.len() {
+        let cidx = ordered.index_get(k)
+        let ch = nodes.index_get(cidx)
+        let eff_align = if ch.align_self != 5 { ch.align_self } else { align }
+        if is_row {
+            let base_m = if ch.has_basis { ch.basis_px } else if ch.has_width { ch.width_px } else { ch.intr_w }
+            let mw = sim_clamp_w(base_m, ch)
+            let raw_c = if ch.has_height {
+                ch.height_px
+            } else if eff_align == 0 && cross_avail > 2 * ch.margin && !ch.is_interactive {
+                cross_avail - 2 * ch.margin
+            } else {
+                ch.intr_h
+            }
+            let ch_h = sim_clamp_h(raw_c, ch)
+            cross_sizes.push(ch_h)
+            total_main = total_main + mw + 2 * ch.margin
+            main_sizes.push(mw)
+        } else {
+            let raw_c = if ch.has_width {
+                ch.width_px
+            } else if eff_align == 0 && cross_avail > 2 * ch.margin {
+                cross_avail - 2 * ch.margin
+            } else {
+                ch.intr_w
+            }
+            let cw = sim_clamp_w(raw_c, ch)
+            let mut intr_h_at_w = ch.intr_h
+            if !ch.has_height && !ch.single_line && ch.text != "" && cw > 2 * (ch.padding + ch.border) {
+                let inner_cw = cw - 2 * (ch.padding + ch.border)
+                let m = cache.measure(ch.text, builtin.lossy_to[f32](inner_cw), false)
+                let wh = builtin.lossy_to[i64](m.wrapped_h.ceil()) + 2 * (ch.padding + ch.border)
+                if wh > intr_h_at_w {
+                    intr_h_at_w = wh
+                }
+            }
+            let base_m = if ch.has_basis { ch.basis_px } else if ch.has_height { ch.height_px } else { intr_h_at_w }
+            let mh = sim_clamp_h(base_m, ch)
+            cross_sizes.push(cw)
+            total_main = total_main + mh + 2 * ch.margin
+            main_sizes.push(mh)
+        }
+        sum_grow = sum_grow + ch.flex_grow
+        k = k + 1
+    }
+    if ordered.len() > 1 {
+        total_main = total_main + gap * (ordered.len() - 1)
+    }
+
+    let rem = main_avail - total_main
+    if rem > 0 && sum_grow > 0.0 {
+        let mut g_idx: i64 = 0
+        while g_idx < ordered.len() {
+            let cidx = ordered.index_get(g_idx)
+            let ch = nodes.index_get(cidx)
+            if ch.flex_grow > 0.0 {
+                let share = builtin.lossy_to[i64]((builtin.lossy_to[f64](rem) * (ch.flex_grow / sum_grow)).round())
+                let grown = main_sizes.index_get(g_idx) + share
+                let clamped = if is_row { sim_clamp_w(grown, ch) } else { sim_clamp_h(grown, ch) }
+                let _ = main_sizes.set(g_idx, clamped)
+            }
+            g_idx = g_idx + 1
+        }
+    }
+
+    let mut settled_total: i64 = 0
+    k = 0
+    while k < ordered.len() {
+        let ch = nodes.index_get(ordered.index_get(k))
+        settled_total = settled_total + main_sizes.index_get(k) + 2 * ch.margin
+        k = k + 1
+    }
+    if ordered.len() > 1 {
+        settled_total = settled_total + gap * (ordered.len() - 1)
+    }
+
+    let free_space = if main_avail > settled_total { main_avail - settled_total } else { 0 }
+    let mut cursor_main = if is_row { in_x } else { in_y }
+    let mut extra_gap: i64 = 0
+    if justify == 1 {
+        cursor_main = cursor_main + free_space / 2
+    } else if justify == 2 {
+        cursor_main = cursor_main + free_space
+    } else if justify == 3 && ordered.len() > 1 {
+        extra_gap = free_space / (ordered.len() - 1)
+    } else if justify == 4 && !ordered.is_empty() {
+        extra_gap = free_space / ordered.len()
+        cursor_main = cursor_main + extra_gap / 2
+    } else if justify == 5 {
+        extra_gap = free_space / (ordered.len() + 1)
+        cursor_main = cursor_main + extra_gap
+    }
+
+    let _ = parent_idx
+    k = 0
+    while k < ordered.len() {
+        let cidx = ordered.index_get(k)
+        let mut ch = nodes.index_get(cidx)
+        let eff_align = if ch.align_self != 5 { ch.align_self } else { align }
+        let m_sz = main_sizes.index_get(k)
+        let c_sz = cross_sizes.index_get(k)
+        let cross_base = if is_row { in_y } else { in_x }
+        let cross_pos = if eff_align == 2 && cross_avail > c_sz {
+            cross_base + (cross_avail - c_sz) / 2
+        } else if eff_align == 3 && cross_avail > c_sz + ch.margin {
+            cross_base + cross_avail - c_sz - ch.margin
+        } else {
+            cross_base + ch.margin
+        }
+        let main_pos = cursor_main + ch.margin
+        if is_row {
+            ch.x = main_pos
+            ch.y = cross_pos
+            ch.w = m_sz
+            ch.h = c_sz
+        } else {
+            ch.x = cross_pos
+            ch.y = main_pos
+            ch.w = c_sz
+            ch.h = m_sz
+        }
+        let c_pad = ch.padding + ch.border
+        let placed = ch
+        let _ = nodes.set(cidx, placed)
+        layout_settled_children(
+            cidx,
+            ch.x + c_pad,
+            ch.y + c_pad,
+            if ch.w > 2 * c_pad { ch.w - 2 * c_pad } else { 0 },
+            if ch.h > 2 * c_pad { ch.h - 2 * c_pad } else { 0 },
+            ch.display,
+            ch.dir,
+            ch.align,
+            ch.justify,
+            ch.row_gap,
+            ch.col_gap,
+            ch.subtree_end,
+            mut nodes,
+            mut cache,
+        )
+        cursor_main = cursor_main + m_sz + 2 * ch.margin + gap + extra_gap
+        k = k + 1
+    }
+}
+
+@io
+pub fn settle_component_view_tree(
+    mut views: SimLoadedViews,
+    viewport: ComponentViewport,
+    state_name: String,
+) -> Result[SimSettledTree, String] {
+    validate_mountable_views(mut views)?
+
+    let mut nodes = Vec[SimSettledNode].new()
+    let mut scopes = Vec[SimFocusScope].new()
+    scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+    let mut groups = Vec[SimFocusGroup].new()
+    let mut id_counts = HashMap[String, i64].new()
+
+    expand_settled_template_roots(
+        mut views,
+        views.root_index,
+        0,
+        -1,
+        1.0,
+        false,
+        "root",
+        "",
+        state_name,
+        mut nodes,
+        mut scopes,
+        mut groups,
+        mut id_counts,
+        0,
+    )
+    if nodes.is_empty() {
+        return Err("ViewHIR entry template expanded 0 mountable nodes")
+    }
+
+    let mut top_roots = Vec[i64].new()
+    let mut ni: i64 = 0
+    while ni < nodes.len() {
+        if nodes.index_get(ni).parent_idx < 0 {
+            top_roots.push(ni + 0)
+        }
+        ni = ni + 1
+    }
+    if top_roots.is_empty() {
+        return Err("ViewHIR entry template has 0 top-level root nodes")
+    }
+
+    let mut cache = SimTextLayoutCache.create(14.0)
+    defer cache.destroy()
+
+    let mut ri: i64 = 0
+    while ri < top_roots.len() {
+        measure_settled_subtree(top_roots.index_get(ri), mut nodes, viewport, mut cache)
+        ri = ri + 1
+    }
+
+    if top_roots.len() == 1 {
+        let r_idx = top_roots.index_get(0)
+        let mut rnd = nodes.index_get(r_idx)
+        let avail_w = if viewport.width > 2 * rnd.margin { viewport.width - 2 * rnd.margin } else { viewport.width }
+        let rw = sim_clamp_w(if rnd.has_width { rnd.width_px } else { avail_w }, rnd)
+        rnd.x = rnd.margin
+        rnd.y = rnd.margin
+        rnd.w = rw
+        let c_pad = rnd.padding + rnd.border
+        // Re-compute children inside settled root width so wrapped text heights propagate to auto-height root
+        let prelim_h = sim_clamp_h(
+            if rnd.has_height {
+                rnd.height_px
+            } else if rnd.intr_h > 0 {
+                rnd.intr_h
+            } else {
+                viewport.height
+            },
+            rnd,
+        )
+        rnd.h = prelim_h
+        let placed = rnd
+        let _ = nodes.set(r_idx, placed)
+        layout_settled_children(
+            r_idx,
+            rnd.x + c_pad,
+            rnd.y + c_pad,
+            if rw > 2 * c_pad { rw - 2 * c_pad } else { 0 },
+            if prelim_h > 2 * c_pad { prelim_h - 2 * c_pad } else { 0 },
+            rnd.display,
+            rnd.dir,
+            rnd.align,
+            rnd.justify,
+            rnd.row_gap,
+            rnd.col_gap,
+            rnd.subtree_end,
+            mut nodes,
+            mut cache,
+        )
+        let mut rnd_after = nodes.index_get(r_idx)
+        if !rnd_after.has_height && rnd_after.subtree_end > r_idx + 1 {
+            let mut max_bottom = rnd_after.y + rnd_after.h
+            let mut ci = r_idx + 1
+            while ci < rnd_after.subtree_end {
+                let ch = nodes.index_get(ci)
+                if !ch.is_hidden {
+                    let bot = ch.y + ch.h + ch.margin + c_pad
+                    if bot > max_bottom {
+                        max_bottom = bot
+                    }
+                }
+                ci = ch.subtree_end
+            }
+            rnd_after.h = sim_clamp_h(max_bottom - rnd_after.y, rnd_after)
+            let _ = nodes.set(r_idx, rnd_after)
+        }
+    } else {
+        layout_settled_children(
+            -1,
+            0,
+            0,
+            viewport.width,
+            viewport.height,
+            1,
+            1,
+            0,
+            0,
+            8,
+            8,
+            nodes.len(),
+            mut nodes,
+            mut cache,
+        )
+    }
+
+    let mut boxes = Vec[ComponentBox].with_capacity(nodes.len())
+    let mut focus_nodes = Vec[SimFocusNode].new()
+    let mut first_inter = ""
+
+    let mut bi: i64 = 0
+    while bi < nodes.len() {
+        let mut sn = nodes.index_get(bi)
+        let mut clipped_zero = false
+        let mut p = sn.parent_idx
+        while p >= 0 {
+            let anc = nodes.index_get(p)
+            if !anc.is_scroll && (anc.w <= 0 || anc.h <= 0) {
+                clipped_zero = true
+                break
+            }
+            p = anc.parent_idx
+        }
+        let genuinely_focusable = sn.is_interactive && sn.focusable_authored && !sn.is_disabled &&
+            !sn.is_hidden && sn.eff_opacity > 0.0 && sn.w > 0 && sn.h > 0 && !clipped_zero
+
+        if sn.is_interactive && !sn.is_disabled && !sn.is_hidden && first_inter == "" {
+            sn.is_primary = true
+            if genuinely_focusable {
+                first_inter = sn.id
+            }
+        }
+        boxes.push(ComponentBox {
+            id: sn.id,
+            parent_idx: sn.parent_idx,
+            x: sn.x,
+            y: sn.y,
+            w: sn.w,
+            h: sn.h,
+            is_scroll: sn.is_scroll,
+            is_interactive: sn.is_interactive,
+            is_primary: sn.is_primary,
+            is_disabled: sn.is_disabled,
+            is_hidden: sn.is_hidden,
+            text: sn.text,
+            font_size: sn.font_size,
+            single_line: sn.single_line,
+        })
+        if sn.is_interactive {
+            let mut is_sel = false
+            if sn.group != "" {
+                let mut gi: i64 = 0
+                while gi < groups.len() {
+                    if groups.as_slice()[gi].id == sn.group && groups.as_slice()[gi].active == sn.id {
+                        is_sel = true
+                    }
+                    gi = gi + 1
+                }
+            }
+            focus_nodes.push(SimFocusNode {
+                id: sn.id,
+                role: sn.role,
+                scope: sn.scope,
+                group: sn.group,
+                focusable: genuinely_focusable,
+                disabled: sn.is_disabled,
+                hidden: sn.is_hidden,
+                selected: is_sel,
+            })
+        }
+        bi = bi + 1
+    }
+
+    return Ok(SimSettledTree {
+        boxes: move boxes,
+        focus_nodes: move focus_nodes,
+        focus_groups: move groups,
+        focus_scopes: move scopes,
+        first_interactive_id: first_inter,
+    })
+}
+

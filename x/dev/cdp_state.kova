@@ -1,0 +1,1150 @@
+//! Shared state definitions, geometry/tolerance helpers, and M25-backed cell storage
+//! for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import std.mem.shared_handle.{LocalHandle}
+import x.view_backend.view_hir.{ViewHirUnit, parse_view_hir_json}
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+// ============================================================================
+// Shared Geometry, Sorting & Formatting Helpers
+// ============================================================================
+
+fn ch_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn ch_str_gt_lex(a: String, b: String) -> bool {
+    let al = byte_len(a)
+    let bl = byte_len(b)
+    let m = if al < bl { al } else { bl }
+    let mut i: i64 = 0
+    while i < m {
+        let ca = byte_at(a, i)
+        let cb = byte_at(b, i)
+        if ca != cb { return ca > cb }
+        i = i + 1
+    }
+    return al > bl
+}
+
+fn ch_sort_strings_asc(mut arr: Vec[String]) -> void {
+    let n = arr.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = arr.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && ch_str_gt_lex(arr.index_get(j), key) {
+            let prev = arr.index_get(j)
+            let _ = arr.set(j + 1, prev)
+            j = j - 1
+        }
+        let _ = arr.set(j + 1, key)
+        i = i + 1
+    }
+}
+
+fn ch_sort_u64_asc(mut arr: []mut u64) -> void {
+    let n = arr.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = arr[i]
+        let mut j = i - 1
+        while j >= 0 && arr[j] > key {
+            arr[j + 1] = arr[j]
+            j = j - 1
+        }
+        arr[j + 1] = key
+        i = i + 1
+    }
+}
+
+fn build_ancestor_idx_chain(nodes: []DevSceneNodeSnapshot, target_idx: i64) -> Vec[i64] {
+    let mut rev_chain = Vec[i64].new()
+    let mut cur_idx = target_idx
+    while cur_idx >= 0 && cur_idx < nodes.len() {
+        rev_chain.push(cur_idx + 0)
+        let pbid = nodes[cur_idx].parent_backend_node_id
+        if pbid == 0 {
+            break
+        }
+        cur_idx = find_scene_node_idx(nodes, pbid)
+    }
+    rev_chain.reverse()
+    return rev_chain
+}
+
+struct ProjectedRect {
+    in_clip: bool,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+fn compute_viewport_clipped_box(
+    nodes: []DevSceneNodeSnapshot,
+    target_idx: i64,
+    viewport_w: f64,
+    viewport_h: f64,
+    scale: f64,
+) -> ProjectedRect {
+    let chain = build_ancestor_idx_chain(nodes, target_idx)
+    let mut origin_x = 0.0
+    let mut origin_y = 0.0
+    let mut clip_x0 = 0.0
+    let mut clip_y0 = 0.0
+    let mut clip_x1 = viewport_w
+    let mut clip_y1 = viewport_h
+
+    let mut i: i64 = 0
+    while i < chain.len() {
+        let cidx = chain.index_get(i)
+        let nx = origin_x + nodes[cidx].local_x
+        let ny = origin_y + nodes[cidx].local_y
+        let nw = nodes[cidx].width
+        let nh = nodes[cidx].height
+        if i + 1 == chain.len() {
+            let x0 = max_f64(nx, clip_x0) * scale
+            let y0 = max_f64(ny, clip_y0) * scale
+            let x1 = min_f64(nx + nw, clip_x1) * scale
+            let y1 = min_f64(ny + nh, clip_y1) * scale
+            if x1 <= x0 || y1 <= y0 {
+                return ProjectedRect { in_clip: false, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            }
+            return ProjectedRect { in_clip: true, x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        }
+        if nodes[cidx].clips_children {
+            clip_x0 = max_f64(clip_x0, nx)
+            clip_y0 = max_f64(clip_y0, ny)
+            clip_x1 = min_f64(clip_x1, nx + nw)
+            clip_y1 = min_f64(clip_y1, ny + nh)
+        }
+        origin_x = nx - nodes[cidx].scroll_x
+        origin_y = ny - nodes[cidx].scroll_y
+        i = i + 1
+    }
+    return ProjectedRect { in_clip: false, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// ============================================================================
+// Public Exported Evidence & Tolerance Types
+// ============================================================================
+
+pub enum CaptureEvidenceKind {
+    SimSemanticOnly,
+    SoftwareReference,
+    GpuOffscreen,
+    RealNativeWindow,
+}
+
+pub fn capture_evidence_kind_name(k: CaptureEvidenceKind) -> String {
+    return match k {
+        CaptureEvidenceKind.SimSemanticOnly => "sim_semantic_only",
+        CaptureEvidenceKind.SoftwareReference => "software_reference",
+        CaptureEvidenceKind.GpuOffscreen => "gpu_offscreen",
+        CaptureEvidenceKind.RealNativeWindow => "real_native_window",
+    }
+}
+
+pub struct CapturePixelToleranceReport {
+    pub ok: bool,
+    pub max_channel_diff: u32,
+    pub rmse: f64,
+    pub within_tolerance: bool,
+    pub detail: String,
+}
+
+pub fn evaluate_capture_pixel_tolerance_ptr(
+    base_ptr: usize,
+    base_len: usize,
+    cand_ptr: usize,
+    cand_len: usize,
+    max_allowed_channel_diff: u32,
+    max_allowed_rmse: f64,
+) -> CapturePixelToleranceReport {
+    if base_ptr == 0 || cand_ptr == 0 || base_len == 0 || base_len != cand_len {
+        return CapturePixelToleranceReport {
+            ok: false,
+            max_channel_diff: 0,
+            rmse: 0.0,
+            within_tolerance: false,
+            detail: "empty_or_mismatched_rgba_buffer_length",
+        }
+    }
+    let mut max_diff: u32 = 0
+    let mut sq_sum = 0.0
+    let mut i: usize = 0
+    while i < base_len {
+        let a = (unsafe { ptr_load[u8](builtin.lossy_to[i64](base_ptr.wrapping_add(i)), 0) }) as u32
+        let b = (unsafe { ptr_load[u8](builtin.lossy_to[i64](cand_ptr.wrapping_add(i)), 0) }) as u32
+        let d: u32 = if a >= b { a - b } else { b - a }
+        if d > max_diff { max_diff = d }
+        let df = d as f64
+        sq_sum = sq_sum + df * df
+        i = i.wrapping_add(1)
+    }
+    let rmse = (sq_sum / (builtin.lossy_to[f64](base_len))).sqrt()
+    let within = max_diff <= max_allowed_channel_diff && rmse <= max_allowed_rmse
+    return CapturePixelToleranceReport {
+        ok: true,
+        max_channel_diff: max_diff,
+        rmse: rmse,
+        within_tolerance: within,
+        detail: if within { "within_declared_tolerance" } else { "exceeded_declared_tolerance" },
+    }
+}
+
+// ============================================================================
+// State Definitions for All 10 Handler Subsystems
+// ============================================================================
+
+// 1. DOM/AX & Render Diagnostics
+struct DirtyComponentDiagnosticEntry {
+    backend_node_id: i64,
+    instance_id: String,
+    paint_invalidation_reason: String,
+    last_change_id: u64 = 0,
+    signal_name: String = "",
+    cpu_layout_us: u64,
+    cpu_raster_us: u64,
+    gpu_pass_us: u64,
+    atlas_bytes: u64,
+    buffer_bytes: u64,
+}
+
+// 2. Client Compat
+struct RemoteNodeObject {
+    object_id: String,
+    cdp_session_id: String,
+    target_id: String,
+    process_generation: u64,
+    backend_node_id: i64,
+}
+
+// 3. Reload Baseline & Fixtures
+pub struct DevSceneFixtureSpec {
+    pub fixture_id: String,
+    pub worktree_id: String,
+    pub entry_route: String,
+    pub initial_button_clicks: u64,
+    pub initial_input_text: String,
+    pub initial_scroll_y: f64,
+    pub initial_popup_open: bool,
+}
+
+struct DevArtifactUpdateSpec {
+    worktree_id: String,
+    application_run_id: String,
+    source_revision: String,
+    build_identity: String,
+    resource_path: String,
+    compile_verified: bool,
+    state_schema_compatible: bool,
+    allow_reset_fallback: bool,
+    simulate_startup_failure: bool,
+}
+
+struct DevReloadOutcome {
+    ok: bool,
+    cdp_error_code: i32,
+    error_code: String,
+    strategy: String,
+    diagnostic: String,
+    state_reset: bool,
+    fell_back_to_lkg: bool,
+    active_run_id: String,
+    active_source_revision: String,
+    active_build_identity: String,
+    code_epoch: u64,
+    state_revision: u64,
+    frame_id: u64,
+    active_fixture_id: String,
+}
+
+// 4. Targeted Input
+const MAX_DETACHED_GESTURE_EPOCH_RECORDS: i64 = 16
+
+struct DetachedGestureEpochRecord {
+    session_id: String,
+    cleanup_epochs: u64,
+}
+
+struct GestureSessionState {
+    session_id: String,
+    target_id: String,
+    pressed_buttons_mask: u32,
+    active_modifiers: u32,
+    active_press_backend_node_id: i64,
+    pressed_keys: Vec[String],
+    last_pointer_x: f64,
+    last_pointer_y: f64,
+    cleanup_epochs: u64,
+}
+
+
+struct TargetedInputReceipt {
+    ok: bool,
+    cdp_error_code: i32,
+    error_code: String,
+    method: String,
+    target_id: String,
+    cdp_session_id: String,
+    viewport_x: f64,
+    viewport_y: f64,
+    hit_backend_node_id: i64,
+    hit_role: String,
+    hit_instance_id: String,
+    action_delivered: String,
+    business_outcome: String,
+    state_revision: u64,
+    frame_id: u64,
+    detail: String,
+}
+
+// 5. Native Capture
+pub struct CaptureClipSpec {
+    pub has_clip: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+    pub device_scale_factor: f64,
+}
+
+pub fn default_capture_clip() -> CaptureClipSpec {
+    return CaptureClipSpec {
+        has_clip: false,
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+        scale: 1.0,
+        device_scale_factor: 1.0,
+    }
+}
+
+pub struct NativeIslandHoleSpec {
+    pub backend_node_id: i64,
+    pub native_peer_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub composited_by_host: bool,
+}
+
+pub struct OcclusionRegionSpec {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub reason: String,
+}
+
+pub struct HeadlessCaptureConfig {
+    pub force_offscreen_mode: bool,
+    pub gpu_available: bool,
+    pub has_unsupported_gpu_only_shader: bool,
+    pub require_real_native_window: bool,
+    pub host_composites_native_islands: bool,
+    pub ui_clock_ms: u64,
+    pub ui_clock_step_seq: u64,
+    pub has_drawn_surface: bool,
+    pub drawn_x: u32,
+    pub drawn_y: u32,
+    pub drawn_width: u32,
+    pub drawn_height: u32,
+    pub drawn_rgba_ptr: usize,
+    pub drawn_rgba_len: usize,
+}
+
+pub fn default_headless_capture_config() -> HeadlessCaptureConfig {
+    return HeadlessCaptureConfig {
+        force_offscreen_mode: false,
+        gpu_available: true,
+        has_unsupported_gpu_only_shader: false,
+        require_real_native_window: false,
+        host_composites_native_islands: true,
+        ui_clock_ms: 0,
+        ui_clock_step_seq: 0,
+        has_drawn_surface: false,
+        drawn_x: 0,
+        drawn_y: 0,
+        drawn_width: 0,
+        drawn_height: 0,
+        drawn_rgba_ptr: 0,
+        drawn_rgba_len: 0,
+    }
+}
+
+struct TargetTextureHistory {
+    hist_key: String,
+    width: u32,
+    height: u32,
+    code_epoch: u64,
+    state_revision: u64,
+    published_frame_id: u64,
+    rgba_sha256: String,
+    last_rgba_ptr: usize,
+    last_rgba_len: usize,
+}
+
+pub struct NativeCaptureFrame {
+    pub ok: bool,
+    pub cdp_error_code: i32,
+    pub error_code: String,
+    pub diagnostic: String,
+    pub capture_kind: CaptureEvidenceKind,
+    pub software_fallback_used: bool,
+    pub ui_clock_ms: u64,
+    pub build_epoch: u64,
+    pub gpu_device_generation: u64,
+    pub gpu_device_lost_recovered: bool,
+    pub unrendered_native_islands: Vec[NativeIslandHoleSpec],
+    pub occlusion_regions: Vec[OcclusionRegionSpec],
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+    pub damage_x: u32,
+    pub damage_y: u32,
+    pub damage_width: u32,
+    pub damage_height: u32,
+    pub base64_png: String,
+    pub rgba_sha256: String,
+    pub png_sha256: String,
+    pub worktree_id: String,
+    pub application_run_id: String,
+    pub source_revision: String,
+    pub build_identity: String,
+    pub target_id: String,
+    pub cdp_session_id: String,
+    pub code_epoch: u64,
+    pub state_revision: u64,
+    pub frame_id: u64,
+}
+
+fn empty_capture_frame() -> NativeCaptureFrame {
+    return NativeCaptureFrame {
+        ok: false,
+        cdp_error_code: 0,
+        error_code: "",
+        diagnostic: "",
+        capture_kind: CaptureEvidenceKind.SoftwareReference,
+        software_fallback_used: false,
+        ui_clock_ms: 0,
+        build_epoch: 1,
+        gpu_device_generation: 1,
+        gpu_device_lost_recovered: false,
+        unrendered_native_islands: Vec[NativeIslandHoleSpec].new(),
+        occlusion_regions: Vec[OcclusionRegionSpec].new(),
+        encoded_width: 0,
+        encoded_height: 0,
+        damage_x: 0,
+        damage_y: 0,
+        damage_width: 0,
+        damage_height: 0,
+        base64_png: "",
+        rgba_sha256: "",
+        png_sha256: "",
+        worktree_id: "",
+        application_run_id: "",
+        source_revision: "",
+        build_identity: "",
+        target_id: "",
+        cdp_session_id: "",
+        code_epoch: 1,
+        state_revision: 0,
+        frame_id: 0,
+    }
+}
+
+// 6. Screencast
+struct ScreencastStreamRecord {
+    cdp_session_id: String,
+    client_id: u64,
+    target_id: String,
+    active: bool,
+    max_width: u32,
+    max_height: u32,
+    every_nth_frame: u32,
+    max_unacked_frames: u32,
+    unacked_frame_ids: Vec[i64],
+    coalesced_dirty_pending: bool,
+    change_seq: u64,
+    frames_emitted: u64,
+    frames_acked: u64,
+    unchanged_skips: u64,
+    backpressure_coalesced: u64,
+    last_damage_x: u32,
+    last_damage_y: u32,
+    last_damage_width: u32,
+    last_damage_height: u32,
+    last_emitted_rgba_sha256: String,
+}
+
+// 7. Observation Barrier
+pub struct PendingBuildBatch {
+    pub source_revision: String,
+    pub build_identity: String,
+    pub resource_path: String,
+    pub is_checkpoint: bool,
+    pub continuous_animation: bool,
+}
+
+pub struct BarrierMilestoneRecord {
+    pub stage: String,
+    pub status: String,
+    pub is_checkpoint: bool,
+    pub continuous_animation: bool,
+    pub coherence_retries: u32,
+    pub coherence_mode: String,
+    pub worktree_id: String,
+    pub application_run_id: String,
+    pub source_revision: String,
+    pub build_identity: String,
+    pub target_id: String,
+    pub cdp_session_id: String,
+    pub code_epoch: u64,
+    pub state_revision: u64,
+    pub frame_id: u64,
+    pub content_sha256: String,
+    pub observation_envelope_json: String,
+}
+
+fn empty_barrier_record() -> BarrierMilestoneRecord {
+    return BarrierMilestoneRecord {
+        stage: "capture_ready",
+        status: "ready",
+        is_checkpoint: false,
+        continuous_animation: false,
+        coherence_retries: 0,
+        coherence_mode: "atomic",
+        worktree_id: "",
+        application_run_id: "",
+        source_revision: "",
+        build_identity: "",
+        target_id: "",
+        cdp_session_id: "",
+        code_epoch: 1,
+        state_revision: 0,
+        frame_id: 0,
+        content_sha256: "",
+        observation_envelope_json: "",
+    }
+}
+
+// 8. Incremental Refresh
+struct StableControlTriple {
+    stable_key: String,
+    widget_type: String,
+    schema_version: u32,
+}
+
+fn same_control_triple(a: StableControlTriple, b: StableControlTriple) -> bool {
+    return a.stable_key == b.stable_key &&
+           a.widget_type == b.widget_type &&
+           a.schema_version == b.schema_version
+}
+
+struct RefreshControlSpec {
+    identity: StableControlTriple,
+    child_index: u32,
+    source_line: u32,
+    label_or_initial_text: String,
+    width: f64,
+    derived_key: String,
+    derived_fn_fingerprint: u64,
+    derived_prefix: String,
+}
+
+struct RefreshBatchSpec {
+    source_revision: String,
+    build_identity: String,
+    edit_category: String,
+    requested_loader: String,
+    state_schema_version: u64,
+    initializer_fingerprint: u64,
+    abi_compatible: bool,
+    explicit_clean_reset: bool,
+    is_checkpoint: bool,
+    prepended_banner_text: String,
+}
+
+struct LiveControlStateSnapshot {
+    identity: StableControlTriple,
+    child_index: u32,
+    source_line: u32,
+    mount_generation: u64,
+    text_value: String,
+    selection_start: u32,
+    selection_end: u32,
+    scroll_y: f64,
+    width: f64,
+    derived_output: String,
+    ime_composing: bool,
+    ime_preedit_text: String,
+    ime_caret_start: u32,
+    ime_caret_end: u32,
+}
+
+struct DerivedCacheEntry {
+    fn_fingerprint: u64,
+    input_revision: u64,
+    cached_output: String,
+}
+
+struct HotRefreshResourceLedgerSnapshot {
+    shared_gpu_device_generation: u64,
+    glyph_atlas_generation: u64,
+    gpu_device_recreation_count: u32,
+    compatible_refresh_count: u32,
+    pending_retired_gpu_resources: u32,
+    retire_required_gpu_fence: u64,
+    completed_gpu_fence: u64,
+    reclaimed_gpu_resources_total: u32,
+}
+
+struct IncrementalRefreshReceipt {
+    ok: bool,
+    actual_strategy: String,
+    actual_loader: String,
+    blocked_unverified_function_patch: bool,
+    claims_sub_ms_compile_to_frame: bool,
+    state_reset: bool,
+    fallback_reason: String,
+    shared_gpu_device_generation: u64,
+    glyph_atlas_generation: u64,
+    gpu_device_recreation_count: u32,
+    pending_retired_gpu_resources: u32,
+    retire_required_gpu_fence: u64,
+    ime_preedit_preserved: bool,
+    ime_preedit_canceled_on_incompatibility: bool,
+    reused_keys: Vec[String],
+    remounted_keys: Vec[String],
+    unmounted_keys: Vec[String],
+    invalidated_derived_keys: Vec[String],
+    recomputed_derived_count: u32,
+    controls: Vec[LiveControlStateSnapshot],
+    barrier: BarrierMilestoneRecord,
+}
+
+// 9. Resource Budget
+pub struct HardResourceCaps {
+    pub max_windows: u32,
+    pub max_in_flight_requests: u32,
+    pub max_queue_depth: u32,
+    pub max_cached_frames_per_client: u32,
+    pub max_total_cached_frame_bytes: u64,
+    pub max_encode_concurrency: u32,
+    pub max_evidence_bytes: u64,
+}
+
+pub struct SoftResourceBudgets {
+    pub soft_readback_budget_bytes: u64,
+    pub soft_texture_budget_bytes: u64,
+    pub soft_snapshot_budget_bytes: u64,
+}
+
+struct ActivePermit {
+    permit_id: u64,
+    cdp_session_id: String,
+    queued: bool,
+    holds_encoder: bool,
+    readback_bytes: u64,
+}
+
+struct CachedFrameSlot {
+    cdp_session_id: String,
+    frame_id: u64,
+    frame_bytes: u64,
+    texture_bytes: u64,
+}
+
+pub struct ProcessOwnershipCandidate {
+    pub worktree_id: String,
+    pub application_run_id: String,
+    pub pid: i64,
+    pub start_time_ns: i64,
+    pub run_token: String,
+}
+
+// 10. Edit-Batch Build
+struct FrozenSnapshotFile {
+    relative_path: String,
+    content: String,
+    content_sha256: String,
+}
+
+struct EditBatchTraceRecord {
+    batch_seq: u64,
+    batch_id: String,
+    trigger_kind: String,
+    is_checkpoint: bool,
+    stage: String,
+    rejection_code: String,
+    diagnostic: String,
+    worktree_id: String,
+    application_run_id: String,
+    source_revision: String,
+    input_snapshot_digest: String,
+    resource_digest: String,
+    config_fingerprint: String,
+    target_triple: String,
+    abi_tag: String,
+    build_identity: String,
+    writable_output_path: String,
+    artifact_sha256: String = "",
+    frozen_files: Vec[FrozenSnapshotFile],
+    compiler_diagnostics: Vec[String],
+    compile_ms: f64,
+    load_ms: f64,
+    compose_frame_ms: f64,
+    edit_us: u64 = 0,
+    compile_us: u64 = 0,
+    load_us: u64 = 0,
+    layout_us: u64 = 0,
+    paint_us: u64 = 0,
+    capture_us: u64 = 0,
+    client_us: u64 = 0,
+    frame_refreshed: bool,
+    loaded_code_epoch: u64,
+    composed_frame_id: u64,
+}
+
+// Unified Mutable Suite Cell
+@io
+fn load_edit_module(path: String, digest: String) -> Result[ViewHirUnit, String] {
+    if byte_len(digest) != 64 { return Err("missing artifact digest") }
+    let Some(json) = fs_read_text(path) else { return Err("cannot open ViewHIR") }
+    if sha256_hex_str(json) != digest { return Err("ViewHIR changed since compilation") }
+    return parse_view_hir_json(json)
+}
+
+
+// ============================================================================
+// M25 Safe Cell Lifecycle Anchor & Typed State Accessor
+// ============================================================================
+
+@unique
+struct CdpSuiteOwner {
+    lifetime: LocalHandle[bool],
+    cell_addr: usize,
+    router_owner_id: u64,
+    accepting_dispatch: bool,
+}
+
+impl Drop for CdpSuiteOwner {
+    fn drop(move self) -> void {
+        let CdpSuiteOwner {
+            lifetime: move _lifetime,
+            cell_addr: cell_addr,
+            router_owner_id: _router_owner_id,
+            accepting_dispatch: _accepting_dispatch,
+        } = move self
+        if cell_addr != 0 {
+            let p = ch_cell_ptr(cell_addr)
+            unsafe {
+                builtin.drop_in_place[CdpHandlersCell](*p)
+                kova_pal_free(cell_addr)
+            }
+        }
+    }
+}
+
+@unique
+struct CdpHandlersCell {
+    session: DevSession,
+    router: CdpRouter,
+    active_module: Option[ViewHirUnit] = None,
+    active_path: String = "",
+    active_digest: String = "",
+    active_build: String = "",
+    active_source: String = "",
+    snapshot_session: String = "",
+    snapshot_target: String = "",
+    snapshot_run: String = "",
+    snapshot_revision: i64 = -1,
+    snapshot_hashes: HashMap[i64, String],
+    // 1. DOM/AX diagnostics
+    diagnostics_enabled: bool,
+    protected_instance_ids: HashMap[String, bool],
+    protected_backend_node_ids: HashMap[i64, bool],
+    dirty_entries: Vec[DirtyComponentDiagnosticEntry],
+
+    // 2. Client compat
+    enabled_session_domains: HashMap[String, bool], // key: session_id + "|" + domain
+    next_object_seq: u64,
+    remote_objects: Vec[RemoteNodeObject],
+
+    // 3. Reload baseline
+    fixtures: Vec[DevSceneFixtureSpec],
+    active_fixture_id: String,
+    has_lkg_config: bool,
+    lkg_config: DevHostLaunchConfig,
+    last_reload_outcome: DevReloadOutcome,
+
+    // 4. Targeted input
+    gestures: Vec[GestureSessionState],
+    detached_gesture_epochs: Vec[DetachedGestureEpochRecord],
+    gesture_cleanup_epochs: u64,
+    last_input_receipt: TargetedInputReceipt,
+
+    // 5. Native capture
+    inject_backend_failure: bool,
+    inject_stale_texture_reuse: bool,
+    drawn_rgba_owned: bool,
+    headless_cfg: HeadlessCaptureConfig,
+    explicit_native_islands: Vec[NativeIslandHoleSpec],
+    explicit_occlusions: Vec[OcclusionRegionSpec],
+    gpu_device_lost: bool,
+    auto_recover_device_loss: bool,
+    gpu_device_generation: u64,
+    texture_history: Vec[TargetTextureHistory],
+    last_capture_receipt: NativeCaptureFrame,
+
+    // 6. Screencast
+    next_screencast_frame_seq: i64,
+    streams: Vec[ScreencastStreamRecord],
+
+    // 7. Observation barrier
+    max_barrier_ring_size: i64,
+    barrier_ring: Vec[BarrierMilestoneRecord],
+
+    // 8. Incremental refresh
+    allow_verified_function_patch: bool,
+    refresh_seeded: bool,
+    active_state_schema_version: u64,
+    active_initializer_fingerprint: u64,
+    next_mount_generation: u64,
+    input_state_revision: u64,
+    active_prepended_banner: String,
+    last_applied_controls: Vec[RefreshControlSpec],
+    gpu_ledger: HotRefreshResourceLedgerSnapshot,
+    next_submit_gpu_fence: u64,
+    live_controls: Vec[LiveControlStateSnapshot],
+    derived_cache_keys: Vec[String],
+    derived_cache: HashMap[String, DerivedCacheEntry],
+
+    // 9. Resource budget
+    budget_ticket_id: String,
+    hard_caps: HardResourceCaps,
+    soft_budgets: SoftResourceBudgets,
+    lease_active: bool,
+    lease_converged: bool,
+    next_permit_id: u64,
+    business_clock_ticks: u64,
+    reserved_evidence_bytes: u64,
+    estimated_snapshot_bytes: u64,
+    evicted_slow_client_frames: u64,
+    degraded_admissions: u64,
+    queued_admissions: u64,
+    rejected_admissions: u64,
+    permits: Vec[ActivePermit],
+    cached_frames: Vec[CachedFrameSlot],
+
+    // 10. Edit-batch build
+    host_target_triple: String,
+    host_abi_tag: String,
+    max_trace_history: i64,
+    next_batch_seq: u64,
+    highest_loaded_seq: u64,
+    eb_active_source_revision: String,
+    eb_active_build_identity: String,
+    eb_batches: Vec[EditBatchTraceRecord],
+    eb_ready_queue: Vec[u64],
+    eb_trace_ring: Vec[EditBatchTraceRecord],
+
+    // 11. KovaUI violation overlay & token provenance (KOV-1661)
+    kovaui_overlay_enabled: bool,
+}
+
+
+impl Drop for CdpHandlersCell {
+    fn drop(move self) -> void {
+        let CdpHandlersCell {
+            session: _session,
+            router: _router,
+            active_module: move _active_module,
+            active_path: _active_path,
+            active_digest: _active_digest,
+            active_build: _active_build,
+            active_source: _active_source,
+            snapshot_session: _snapshot_session,
+            snapshot_target: _snapshot_target,
+            snapshot_run: _snapshot_run,
+            snapshot_revision: _snapshot_revision,
+            snapshot_hashes: move _snapshot_hashes,
+            diagnostics_enabled: _diagnostics_enabled,
+            protected_instance_ids: move _protected_instance_ids,
+            protected_backend_node_ids: move _protected_backend_node_ids,
+            dirty_entries: move _dirty_entries,
+            enabled_session_domains: move _enabled_session_domains,
+            next_object_seq: _next_object_seq,
+            remote_objects: move _remote_objects,
+            fixtures: move _fixtures,
+            active_fixture_id: _active_fixture_id,
+            has_lkg_config: _has_lkg_config,
+            lkg_config: _lkg_config,
+            last_reload_outcome: _last_reload_outcome,
+            gestures: move _gestures,
+            detached_gesture_epochs: move _detached_gesture_epochs,
+            gesture_cleanup_epochs: _gesture_cleanup_epochs,
+            last_input_receipt: _last_input_receipt,
+            inject_backend_failure: _inject_backend_failure,
+            inject_stale_texture_reuse: _inject_stale_texture_reuse,
+            drawn_rgba_owned: drawn_rgba_owned,
+            headless_cfg: headless_cfg,
+            explicit_native_islands: move _explicit_native_islands,
+            explicit_occlusions: move _explicit_occlusions,
+            gpu_device_lost: _gpu_device_lost,
+            auto_recover_device_loss: _auto_recover_device_loss,
+            gpu_device_generation: _gpu_device_generation,
+            texture_history: move texture_history,
+            last_capture_receipt: move _last_capture_receipt,
+            next_screencast_frame_seq: _next_screencast_frame_seq,
+            streams: move _streams,
+            max_barrier_ring_size: _max_barrier_ring_size,
+            barrier_ring: move _barrier_ring,
+            allow_verified_function_patch: _allow_verified_function_patch,
+            refresh_seeded: _refresh_seeded,
+            active_state_schema_version: _active_state_schema_version,
+            active_initializer_fingerprint: _active_initializer_fingerprint,
+            next_mount_generation: _next_mount_generation,
+            input_state_revision: _input_state_revision,
+            active_prepended_banner: _active_prepended_banner,
+            last_applied_controls: move _last_applied_controls,
+            gpu_ledger: _gpu_ledger,
+            next_submit_gpu_fence: _next_submit_gpu_fence,
+            live_controls: move _live_controls,
+            derived_cache_keys: move _derived_cache_keys,
+            derived_cache: move _derived_cache,
+            budget_ticket_id: _budget_ticket_id,
+            hard_caps: _hard_caps,
+            soft_budgets: _soft_budgets,
+            lease_active: _lease_active,
+            lease_converged: _lease_converged,
+            next_permit_id: _next_permit_id,
+            business_clock_ticks: _business_clock_ticks,
+            reserved_evidence_bytes: _reserved_evidence_bytes,
+            estimated_snapshot_bytes: _estimated_snapshot_bytes,
+            evicted_slow_client_frames: _evicted_slow_client_frames,
+            degraded_admissions: _degraded_admissions,
+            queued_admissions: _queued_admissions,
+            rejected_admissions: _rejected_admissions,
+            permits: move _permits,
+            cached_frames: move _cached_frames,
+            host_target_triple: _host_target_triple,
+            host_abi_tag: _host_abi_tag,
+            max_trace_history: _max_trace_history,
+            next_batch_seq: _next_batch_seq,
+            highest_loaded_seq: _highest_loaded_seq,
+            eb_active_source_revision: _eb_active_source_revision,
+            eb_active_build_identity: _eb_active_build_identity,
+            eb_batches: move _eb_batches,
+            eb_ready_queue: move _eb_ready_queue,
+            eb_trace_ring: move _eb_trace_ring,
+            kovaui_overlay_enabled: _kovaui_overlay_enabled,
+        } = move self
+        let mut ti: i64 = 0
+        while ti < texture_history.len() {
+            let h = texture_history.index_get(ti)
+            if h.last_rgba_ptr != 0 {
+                unsafe { kova_pal_free(h.last_rgba_ptr) }
+            }
+            ti = ti + 1
+        }
+        if drawn_rgba_owned && headless_cfg.drawn_rgba_ptr != 0 {
+            unsafe { kova_pal_free(headless_cfg.drawn_rgba_ptr) }
+        }
+    }
+}
+
+fn ch_cell_ptr(addr: usize) -> *mut CdpHandlersCell {
+    assert_msg(addr != 0, "null CdpHandlerSuite state handle")
+    return unsafe { ptr.from_addr[*mut CdpHandlersCell](addr) }
+}
+
+pub struct CdpHandlerSuite {
+    session: DevSession,
+    router: CdpRouter,
+    owner: LocalHandle[CdpSuiteOwner],
+}
+
+impl CdpHandlersCell {
+    @io
+    fn on_session_detached(mut self, sid: String, tid: String) -> void {
+
+        // 1. Client compat: purge enabled domains & remote objects for sid
+        let _ = self.enabled_session_domains.remove(sid + "|Page")
+        let _ = self.enabled_session_domains.remove(sid + "|DOM")
+        let _ = self.enabled_session_domains.remove(sid + "|Accessibility")
+        let _ = self.enabled_session_domains.remove(sid + "|Runtime")
+        let mut kept_objs = Vec[RemoteNodeObject].new()
+        let mut oi: i64 = 0
+        while oi < self.remote_objects.len() {
+            let ro = self.remote_objects.index_get(oi)
+            if ro.cdp_session_id != sid {
+                kept_objs.push(ro)
+            }
+            oi = oi + 1
+        }
+        self.remote_objects = move kept_objs
+
+        // 2. Targeted input: retire detached session gestures without creating
+        //    permanent records for sessions that never had gesture state.
+        let _ = tid
+        let mut detached_had_gesture = false
+        let mut detached_cleanup_epoch: u64 = 0
+        let mut gi: i64 = 0
+        while gi < self.gestures.len() {
+            let matched = {
+                let gs = self.gestures.as_slice()
+                if gs[gi].session_id == sid {
+                    detached_had_gesture = true
+                    detached_cleanup_epoch = gs[gi].cleanup_epochs + 1
+                    true
+                } else {
+                    false
+                }
+            }
+            if matched {
+                let _ = self.gestures.remove(gi)
+            } else {
+                gi = gi + 1
+            }
+        }
+        if detached_had_gesture {
+            self.gesture_cleanup_epochs = self.gesture_cleanup_epochs + 1
+            let mut updated_detached = false
+            let n_det = self.detached_gesture_epochs.len()
+            let mut di: i64 = 0
+            while di < n_det {
+                let mut ds = self.detached_gesture_epochs.as_mut_slice()
+                if ds[di].session_id == sid {
+                    ds[di].cleanup_epochs = detached_cleanup_epoch
+                    updated_detached = true
+                    break
+                }
+                di = di + 1
+            }
+            if !updated_detached {
+                if self.detached_gesture_epochs.len() >= MAX_DETACHED_GESTURE_EPOCH_RECORDS {
+                    let _ = self.detached_gesture_epochs.remove(0)
+                }
+                self.detached_gesture_epochs.push(DetachedGestureEpochRecord {
+                    session_id: { let s = sid; s },
+                    cleanup_epochs: detached_cleanup_epoch,
+                })
+            }
+        }
+
+        // 3. Screencast: stop session stream
+        let n_str = self.streams.len()
+        let mut si: i64 = 0
+        while si < n_str {
+            let mut ss = self.streams.as_mut_slice()
+            if ss[si].cdp_session_id == sid {
+                ss[si].active = false
+                ss[si].unacked_frame_ids = Vec[i64].new()
+                ss[si].coalesced_dirty_pending = false
+            }
+            si = si + 1
+        }
+
+        // 4. Resource budget: reclaim session cached frames & permits
+        let mut kept_frames = Vec[CachedFrameSlot].new()
+        let mut fi: i64 = 0
+        while fi < self.cached_frames.len() {
+            let cf = self.cached_frames.index_get(fi)
+            if cf.cdp_session_id != sid {
+                kept_frames.push(cf)
+            }
+            fi = fi + 1
+        }
+        self.cached_frames = move kept_frames
+
+        let mut kept_permits = Vec[ActivePermit].new()
+        let mut pi: i64 = 0
+        while pi < self.permits.len() {
+            let pm = self.permits.index_get(pi)
+            if pm.cdp_session_id != sid {
+                kept_permits.push(pm)
+            }
+            pi = pi + 1
+        }
+        self.permits = move kept_permits
+    }
+
+    fn is_domain_enabled(mut self, cdp_session_id: String, domain: String) -> bool {
+        return self.enabled_session_domains.contains(cdp_session_id + "|" + domain)
+    }
+
+    fn live_remote_object_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.remote_objects.len())
+    }
+
+    fn active_screencast_count(mut self) -> usize {
+        let ss = self.streams.as_slice()
+        let mut n: usize = 0
+        let mut i: i64 = 0
+        while i < ss.len() {
+            if ss[i].active {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    fn live_gesture_session_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.gestures.len())
+    }
+
+    fn detached_gesture_epoch_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.detached_gesture_epochs.len())
+    }
+
+    fn total_gesture_cleanup_epochs(mut self) -> u64 {
+        return self.gesture_cleanup_epochs
+    }
+
+    fn texture_history_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.texture_history.len())
+    }
+
+    fn has_owned_drawn_surface(mut self) -> bool {
+        return self.drawn_rgba_owned && self.headless_cfg.drawn_rgba_ptr != 0
+    }
+}

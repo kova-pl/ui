@@ -23,9 +23,9 @@ import x.ui.controller.{
 @pure
 @no_alloc
 @no_suspend
-fn validate_nonnegative(value: i64, _change: ChangeMeta) -> Result[void, String] {
+fn validate_nonnegative(value: i64, _change: ChangeMeta) -> Result[i64, String] {
     if value < 0 { return Err("value must be nonnegative") }
-    return Ok(void)
+    return Ok(value)
 }
 
 @unique
@@ -37,11 +37,12 @@ struct NonTrivialState {
 impl NonTrivialState {
     fn new(tag: String, seed: i64) -> NonTrivialState {
         let mut items = Vec[i64].new()
-        items.push(seed)
+        items.push(seed + 0)
         items.push(seed + 1)
         return NonTrivialState { tag: tag, items: move items }
     }
 
+    @no_suspend
     fn sum(self) -> i64 {
         let mut acc: i64 = 0
         let mut i: i64 = 0
@@ -60,9 +61,6 @@ impl Drop for NonTrivialState {
     }
 }
 
-fn read_i64(store: ControllerStore[i64], id: ControllerId) -> i64 {
-    return store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }
-}
 
 // 1. KOV-1515 out-of-order dual requests + validator rejection.
 fn test_out_of_order_epoch_and_validation() -> void {
@@ -71,7 +69,7 @@ fn test_out_of_order_epoch_and_validation() -> void {
     defer store.drop()
 
     let id = store.create(10, Some(validate_nonnegative), None)
-    assert_eq(read_i64(store, id), 10)
+    assert_eq((store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }), 10)
     assert_eq(store.current_epoch(id) catch _ { 99 }, builtin.lossy_to[u64](0))
 
     let stale = store.issue_epoch(id) catch { assert_msg(false, "issue stale failed"); return }
@@ -85,7 +83,7 @@ fn test_out_of_order_epoch_and_validation() -> void {
         Ok(_) => {},
         Err(msg) => assert_msg(false, "latest commit failed: " + msg),
     }
-    assert_eq(read_i64(store, id), 42)
+    assert_eq((store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }), 42)
     assert_eq(store.in_flight_count(), 1)
 
     // Stale arrives second and must be rejected without clobbering 42.
@@ -93,7 +91,7 @@ fn test_out_of_order_epoch_and_validation() -> void {
         Ok(_) => assert_msg(false, "stale commit must fail"),
         Err(msg) => assert_eq(msg, "stale_mutation"),
     }
-    assert_eq(read_i64(store, id), 42)
+    assert_eq((store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }), 42)
     assert_eq(store.in_flight_count(), 0)
 
     // Impure/invalid value rejected by pure validator leaves state intact.
@@ -102,7 +100,7 @@ fn test_out_of_order_epoch_and_validation() -> void {
         Ok(_) => assert_msg(false, "negative value must fail validation"),
         Err(msg) => assert_eq(msg, "value must be nonnegative"),
     }
-    assert_eq(read_i64(store, id), 42)
+    assert_eq((store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }), 42)
 }
 
 // 2. Post-unmount ticket refusal, destroy with in-flight tickets, and slot reuse isolation.
@@ -120,8 +118,9 @@ fn test_unmount_destroy_and_slot_reuse_fence() -> void {
     // Unmount blocks issuing any further tickets.
     assert(store.unmount(id_v1))
     assert(!store.is_mounted(id_v1))
-    match store.issue_epoch(id_v1) {
-        Ok(t) => {
+    let rejected = store.issue_epoch(id_v1)
+    match move rejected {
+        Ok(move t) => {
             t.discard()
             assert_msg(false, "unmounted controller must not issue tickets")
         },
@@ -145,37 +144,48 @@ fn test_unmount_destroy_and_slot_reuse_fence() -> void {
         Ok(_) => assert_msg(false, "late commit from destroyed instance must fail"),
         Err(msg) => assert_eq(msg, "unmounted"),
     }
-    assert_eq(read_i64(store, id_v2), 500)
+    assert_eq((store.read_value(id_v2, |v: i64| -> i64 { return v }) catch _ { -999999 }), 500)
 
     // Cancelling the remaining in-flight ticket is a clean no-op and does not disturb id_v2.
     store.cancel_ticket(move inflight_cancel)
     assert_eq(store.in_flight_count(), 0)
-    assert_eq(read_i64(store, id_v2), 500)
+    assert_eq((store.read_value(id_v2, |v: i64| -> i64 { return v }) catch _ { -999999 }), 500)
 }
 
 // 3. Store destroy/rebuild `store_epoch` guard prevents cross-store / rebuild collisions.
 fn test_store_epoch_isolation() -> void {
     let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
-    let mut old_ticket_opt: Option[MutationTicket] = None
-    {
+    let old_ticket = {
         let mut s1 = ControllerStore[i64].new(1)
         let id1 = s1.create(11, None, None)
         let t1 = s1.issue_epoch(id1) catch { assert_msg(false, "issue s1"); return }
-        old_ticket_opt = Some(move t1)
         s1.drop()
+        move t1
     }
 
     let mut s2 = ControllerStore[i64].new(2)
     defer s2.drop()
     let id2 = s2.create(22, None, None)
+    let own = s2.issue_epoch(id2) catch { assert_msg(false, "issue s2"); return }
+    {
+        let mut peer = ControllerStore[i64].new(2)
+        let other = peer.create(33, None, None)
+        let foreign = peer.issue_epoch(other) catch { assert_msg(false, "issue peer"); return }
+        peer.drop()
+        s2.cancel_ticket(move foreign)
+        assert_eq(s2.in_flight_count(), 1)
+    }
 
-    if let Some(old_ticket) = move old_ticket_opt {
+    {
         match s2.commit_ticket(move old_ticket, 999, meta) {
             Ok(_) => assert_msg(false, "ticket from destroyed store_epoch=1 must be rejected"),
             Err(msg) => assert_eq(msg, "unmounted"),
         }
     }
-    assert_eq(read_i64(s2, id2), 22)
+    assert_eq(s2.in_flight_count(), 1)
+    s2.cancel_ticket(move own)
+    assert_eq(s2.in_flight_count(), 0)
+    assert_eq((s2.read_value(id2, |v: i64| -> i64 { return v }) catch _ { -999999 }), 22)
 }
 
 // 4. Busy window + DeferredReclaimQueue deterministic reclamation.

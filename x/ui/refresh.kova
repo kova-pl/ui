@@ -1,0 +1,305 @@
+//! Bind latest requests directly to typed, mount-local state. Both the scope
+//! and the host live in the UI memory scope. Only jobs cross worker boundaries.
+//! Button closures submit via `EventCtx.run_latest_refresh` into a UI-thread
+//! deferred submission queue without borrowing `RefreshHost`.
+package x.ui.refresh
+
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+import std.sync.{Channel}
+import std.task.{TaskScope}
+import x.ui.binding.{UiScope, EventCtx, Bindable, State}
+import x.ui.controller.{ControllerId}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{OwnerJob, DeferredLauncher}
+
+/// A read/write state and its single request key. Never sent to a worker.
+@thread_bound
+pub struct Refresh[T] {
+    scope: UiScope,
+    id: ControllerId,
+    pub state: State[T],
+    pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]],
+    host_closing: UnsafeCell[bool],
+    host_queued: UnsafeCell[i64],
+}
+
+/// Copyable UI-thread submission trigger bound to a concrete `OwnerJob` type.
+/// Safe to capture inside `@no_suspend` `UiScope.action` button closures
+/// without borrowing `RefreshHost`.
+@thread_bound
+pub struct RefreshTrigger[J, T] {
+    pub target: Refresh[T],
+    arg: UnsafeCell[Option[J]],
+    launcher: DeferredLauncher[T],
+}
+
+impl[T: Send] Refresh[T] {
+    @no_suspend
+    @io
+    pub fn is_open(self) -> bool {
+        return !self.host_closing.get() && self.scope.is_open()
+    }
+
+    @no_suspend
+    pub fn has_pending_submit(self) -> bool {
+        return self.pending_launcher.get().is_some()
+    }
+
+    @io
+    fn spawn_job[J: OwnerJob[Output = T] + Send](tasks: TaskScope, replies: Channel[T], move job: J) -> bool {
+        return tasks.spawn(move || {
+            if let Some(move value) = job.run() {
+                let _sent = replies.send(move value).is_ok()
+            }
+        }).is_ok()
+    }
+
+    /// Build a reusable UI-thread trigger for submitting `J` jobs from
+    /// `@no_suspend` event closures via `EventCtx.run_latest_refresh`.
+    @io
+    pub fn trigger[J: OwnerJob[Output = T] + Send](self) -> RefreshTrigger[J, T] {
+        let arg = UnsafeCell[Option[J]].new(None)
+        let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
+            let Some(job) = arg.get() else { return false }
+            arg.set(None)
+            return Refresh[T].spawn_job(tasks, replies, move job)
+        }
+        return RefreshTrigger[J, T] {
+            target: self,
+            arg: arg,
+            launcher: launcher,
+        }
+    }
+}
+
+impl EventCtx {
+    /// Enqueue a latest-wins refresh job from an `@no_suspend` event closure
+    /// without borrowing `RefreshHost`. Validates that `self` is active, open,
+    /// and owns `trigger.target`. Newer calls before the next host `frame()`
+    /// cleanly supersede older queued jobs on the same target.
+    @no_suspend
+    @io
+    pub fn run_latest_refresh[J, T: Bindable](self, trigger: RefreshTrigger[J, T], job: J) -> bool {
+        if trigger.target.host_closing.get() { return false }
+        if self.get(trigger.target.state).is_none() { return false }
+        trigger.arg.set(Some(job))
+        if trigger.target.pending_launcher.get().is_none() {
+            trigger.target.host_queued.set(trigger.target.host_queued.get() + 1)
+        }
+        trigger.target.pending_launcher.set(Some(trigger.launcher))
+        return true
+    }
+}
+
+/// One host frame, tagged with the caller's refresh epoch.
+pub struct RefreshCycleObsStats {
+    pub epoch: u64,
+    pub promoted: u64,
+    pub retired_stale: u64,
+    pub budget_deferred: u64,
+}
+
+@thread_bound
+@unique
+pub struct RefreshHost[T] {
+    jobs: Latest[T],
+    slots: Vec[Option[Refresh[T]]],
+    next: i64,
+    drain_cursor: i64,
+    closing: bool,
+    closing_flag: UnsafeCell[bool],
+    queued_count: UnsafeCell[i64],
+}
+
+impl[T: Bindable + Send + Copy] RefreshHost[T] {
+    @io
+    pub fn new(workers: i64, capacity: i64) -> RefreshHost[T] {
+        return RefreshHost[T] {
+            jobs: Latest[T].new(workers, capacity),
+            slots: Vec[Option[Refresh[T]]].new(),
+            next: 0,
+            drain_cursor: 0,
+            closing: false,
+            closing_flag: UnsafeCell[bool].new(false),
+            queued_count: UnsafeCell[i64].new(0),
+        }
+    }
+
+    @io
+    pub fn bind(mut self, scope: UiScope, initial: T) -> Refresh[T] {
+        assert_msg(!self.closing && scope.is_open(), "refresh requires a live host and scope")
+        let state = scope.state(initial)
+        let id = self.jobs.mount(initial)
+        let target = Refresh[T] {
+            scope: scope,
+            id: id,
+            state: state,
+            pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]].new(None),
+            host_closing: self.closing_flag,
+            host_queued: self.queued_count,
+        }
+        let index = builtin.lossy_to[i64](id.index())
+        while self.slots.len() <= index { self.slots.push(None) }
+        assert(self.slots.set(index, Some(target)))
+        return target
+    }
+
+    @no_suspend
+    fn clear_deferred(self, target: Refresh[T]) -> bool {
+        if target.pending_launcher.get().is_some() {
+            target.pending_launcher.set(None)
+            let q = self.queued_count.get()
+            if q > 0 { self.queued_count.set(q - 1) }
+            return true
+        }
+        return false
+    }
+
+    @io
+    pub fn run_latest[J: OwnerJob[Output = T] + Send](mut self, target: Refresh[T], move job: J) -> bool {
+        if self.closing || !target.scope.is_open() { return false }
+        let admitted = self.jobs.run_latest(target.id, move job)
+        if admitted {
+            let _ = self.clear_deferred(target)
+        }
+        return admitted
+    }
+
+    fn target(self, index: i64) -> Option[Refresh[T]] {
+        return self.slots.as_slice()[index]
+    }
+
+    @io
+    fn retire(mut self, index: i64, id: ControllerId) {
+        if let Some(target) = self.target(index) {
+            let _ = self.clear_deferred(target)
+        }
+        assert(self.jobs.unmount(id))
+        assert(self.slots.set(index, None))
+    }
+
+    @io
+    fn drain_deferred(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        let mut scanned: i64 = 0
+        let mut launched: i64 = 0
+        while scanned < count && launched < budget && self.queued_count.get() > 0 {
+            let index = self.drain_cursor
+            self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            let Some(target) = self.target(index) else { continue }
+            let Some(launcher) = target.pending_launcher.get() else { continue }
+            if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+                continue
+            }
+            if self.jobs.pending() >= self.jobs.capacity() {
+                break
+            }
+            let _ = self.clear_deferred(target)
+            let _ = self.jobs.run_latest_launcher(target.id, launcher)
+            launched += 1
+        }
+        return launched
+    }
+
+    /// Call outside reactive computation. Scan at most budget mount slots,
+    /// drain up to budget deferred event submissions, and visit at most budget
+    /// pending replies. Return dispatched updates, including equal values.
+    /// Closed scopes never receive writes even if retirement is deferred.
+    @io
+    pub fn frame(mut self, budget: i64) -> i64 {
+        let _ = self.prepare_frame(budget)
+        return self.dispatch_replies(budget)
+    }
+
+    fn mounted_count(self) -> u64 {
+        let mut count: u64 = 0
+        for index in 0..self.slots.len() {
+            if self.target(index).is_some() { count += 1 }
+        }
+        return count
+    }
+
+    /// Run instead of frame. Only observed cycles scan mounts to count
+    /// stale targets retired. Deferred submissions include capacity stalls.
+    @io
+    pub fn frame_with_obs(mut self, epoch: u64, budget: i64) -> (i64, RefreshCycleObsStats) {
+        let before = self.mounted_count()
+        let promoted = self.prepare_frame(budget)
+        let deferred = self.queued()
+        let applied = self.dispatch_replies(budget)
+        return (applied, RefreshCycleObsStats {
+            epoch: epoch,
+            promoted: builtin.lossy_to[u64](promoted),
+            retired_stale: before - self.mounted_count(),
+            budget_deferred: builtin.lossy_to[u64](deferred),
+        })
+    }
+
+    @io
+    fn prepare_frame(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        let mut scanned = 0
+        while scanned < count && scanned < budget {
+            let index = self.next
+            self.next = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            if let Some(target) = self.target(index) {
+                if !target.scope.is_open() { self.retire(index, target.id) }
+            }
+        }
+        return self.drain_deferred(budget)
+    }
+
+    @io
+    fn dispatch_replies(mut self, budget: i64) -> i64 {
+        let limit = self.jobs.pending()
+        let mut visited = 0
+        let mut applied = 0
+        while visited < limit && visited < budget {
+            visited += 1
+            let Some(id) = self.jobs.visit() else { continue }
+            let index = builtin.lossy_to[i64](id.index())
+            let Some(target) = self.target(index) else { assert(false) }
+            assert(target.id.equals(id))
+            let Some(value) = self.jobs.value(id) else { assert(false) }
+            if target.scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(target.state, value) }) {
+                applied += 1
+            } else if !target.scope.is_open() {
+                self.retire(index, id)
+            } else {
+                assert_msg(false, "run refresh frames outside reactive computation")
+            }
+        }
+        return applied
+    }
+
+    pub fn pending(self) -> i64 { return self.jobs.pending() }
+    pub fn queued(self) -> i64 { return self.queued_count.get() }
+    pub fn has_work(self) -> bool { return self.jobs.pending() > 0 || self.queued_count.get() > 0 }
+
+    /// Stop admission, clear deferred submissions, retire every target and drain
+    /// workers at shutdown. A timeout leaves the host alive. Retry before destroying.
+    @io
+    pub fn shutdown(mut self, timeout_ns: i64) -> bool {
+        if !self.closing {
+            self.closing = true
+            self.closing_flag.set(true)
+            for index in 0..self.slots.len() {
+                if let Some(target) = self.target(index) { self.retire(index, target.id) }
+            }
+            self.queued_count.set(0)
+        }
+        return self.jobs.settle(timeout_ns)
+    }
+
+    @io
+    pub fn destroy(move self) {
+        let RefreshHost { jobs: move jobs, slots: move slots, .. } = move self
+        slots.drop()
+        jobs.destroy()
+    }
+}

@@ -5,12 +5,14 @@
 > **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
 Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.surfaces`), streaming Agent views (`x.ui.agent_views`), and thin C11 native platform host runtime for the Kova programming language.
+[UI dogfooding and acceptance guide (U1–U8)](docs/ui-dogfooding.md)
+
 
 ## Architecture Highlights
 
 - **100% Pure-Kova Core & Tooling (`x/**`, `cmd/**`)**: Declarative `@view`/`@state` reactive graph, dual-tier text layout cache with Pure-Kova Unicode UAX #9/#14/#29 segmentation (zero ICU), unified 2D `RenderTape` & `MonoGrid` scroll-blit surfaces, `SceneCore` + `VirtualAxSubtree` 64-bit CDP loop, and Pure-Kova `kova-ui` / `kova_ui_sim` / `kova_ui_dev_host` CLIs (zero `yyjson`).
 - **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline`, `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
-- **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, Android JNI, and GPUI/Web/Wasm.
+- **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, and Android JNI.
 
 See [Scope-bound hybrid components](docs/application-and-hybrid.md) for typed services, bounded work, native input overlays and executable examples.
 
@@ -18,9 +20,18 @@ See [Desktop SDK v1](docs/desktop-sdk.md) for the installed consumer, capability
 
 ## Agent quick start
 
-Use the locked `kova 0.5.0-breaking` (`stage1 self-hosted`, commit `c553379fedce012616b94531eed01b7945a6a616`,
-binary SHA-256 `9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`, UI baseline
-`9b7617ec1116a133e371e8c416058630cd9cf3b0`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`)
+For application code, start with [typed signals and events](docs/binding.md),
+[view constructors](docs/view.md) and [refresh jobs](docs/latest.md).
+The [desktop example](docs/business-desktop.md) exercises all three on macOS.
+
+The compiler still prints `0.5.0`. The development label below identifies the
+source revision, not a published SDK. The macOS arm64 hash is for the Release
+stage-3 executable after `scripts/verify_bootstrap.sh`. Install the SDK from
+that checkout and copy `build/kova-stage3` to its `bin/kova` to reproduce it.
+
+Use the locked `kova 0.5.1-dev-u18` (`stage1 self-hosted`, commit `31a509e26ae7907953bf3cd682dd403cb19461b5`,
+binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`, UI baseline
+`3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`)
 compiler and SDK. Older `0.4.5` archives (`653c414a...`) are incompatible and fail on `SlotMap.insert_reserved` and
 float bitcasts. From the checkout root, build the tools, write a small component and inspect its first simulated frame.
 
@@ -112,8 +123,8 @@ edit latency only from instrumented runs with the workload and build ID.
 ## Desktop Build & Verification
 
 Run the desktop build from the repository root with the locked Kova SDK
-(`kova 0.5.0-breaking` @ `c553379fedce012616b94531eed01b7945a6a616`, binary SHA-256
-`9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`; older `0.4.5` archive `653c414a...`
+(`kova 0.5.1-dev-u18` @ `31a509e26ae7907953bf3cd682dd403cb19461b5`, binary SHA-256
+`79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`; older `0.4.5` archive `653c414a...`
 fails on `SlotMap.insert_reserved` / float bitcast). Keep the compiler and SDK on the same version.
 
 ```sh

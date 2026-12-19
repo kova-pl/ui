@@ -1,0 +1,140 @@
+import std.os.{args}
+import std.time.{Instant}
+import std.collections.{Vec}
+import std.mem.{ByteSize, RetainPolicy, ScopeArena}
+import x.ui.runtime.asset_cache.{AssetCache}
+import x.ui.runtime.overlay_portal.{OverlayPortalStack, OverlaySpec, OverlayLayer, OverlayRect}
+import x.ui.state.signal.{StateRuntime}
+import x.ui.theme.theme_runtime.{ThemeRuntime, ThemeMode}
+
+fn mix(hash: u64, value: u64) -> u64 {
+    let mut h = hash
+    let mut v = value
+    for i in 0..8 {
+        h = (h ^ (v & 255)).wrapping_mul(1099511628211)
+        v = v >> 8
+    }
+    return h
+}
+
+struct Stats {
+    steady: i64, peak: i64, decay: i64, switches: i64, hash: u64, p99: f64,
+}
+
+fn failed(operation: String) -> Stats {
+    assert_msg(false, operation)
+    return Stats { steady: 0, peak: 0, decay: 0, switches: 0, hash: 0, p99: 0.0 }
+}
+
+fn overlay(id: u64, modal: bool) -> OverlaySpec {
+    return OverlaySpec {
+        overlay_id: id, root_node_id: id,
+        layer: if modal { OverlayLayer.Modal } else { OverlayLayer.Popover },
+        bounds: OverlayRect(0.0, 0.0, 320.0, 240.0),
+        modal_backdrop: modal, dismiss_on_outside_click: true, dismiss_on_esc: true,
+        trap_focus: modal, restore_focus_node_id: None, focusable_nodes: Vec[u64].new(),
+    }
+}
+
+@io
+fn run_policy(policy: RetainPolicy, steady: i64, burst: i64, mut samples: Vec[i64], seed: u64) -> Stats {
+    let mut arena = ScopeArena.with_policy("frame", ByteSize.b(16384), ByteSize.b(16777216), policy) catch { return failed("create arena") }
+    // Copy initialized 8 KiB slices so the burst touches its pages.
+    let mut block = Vec[u64].with_capacity(1024)
+    for i in 0..1024 { block.push(builtin.lossy_to[u64](i)) }
+    let mut rt = StateRuntime.new()
+    let mut theme = ThemeRuntime.new_default(mut rt)
+    let mut cache = AssetCache.new(16777216)
+    let mut portals = OverlayPortalStack.new()
+    let mut times = Vec[i64].with_capacity(steady * 2 + burst)
+    let mut base: i64 = 0
+    let mut peak: i64 = 0
+    let mut switches: i64 = 0
+    let mut h = seed
+    for frame in 0..(steady * 2 + burst) {
+        let heavy = frame >= steady && frame < steady + burst
+        let count = if heavy { 64 * (1 + frame % 4) } else { 1 + frame % 2 }
+        let t = Instant.now()
+        for j in 0..count {
+            let _ = arena.alloc_slice_copy[u64](block.as_slice()) catch { return failed("allocate scratch") }
+        }
+        if heavy {
+            if frame == steady {
+                for i in 0..200 {
+                    let inserted = cache.insert(f"image-{i}", 65536)
+                    assert(inserted)
+                }
+            }
+            let changed = theme.set_mode(mut rt, if frame % 2 == 0 { ThemeMode.Dark } else { ThemeMode.Light }) catch { return failed("switch theme") }
+            if changed { switches = switches + 1 }
+            let modal = portals.push_overlay(overlay(1, true))
+            let popover = portals.push_overlay(overlay(2, false))
+            assert(modal && popover && cache.len() == 200)
+            h = mix(mix(h, theme.revision()), builtin.lossy_to[u64](cache.used_bytes()))
+            h = mix(h, builtin.lossy_to[u64](portals.overlay_count()))
+            let _ = portals.dismiss_overlay(2)
+            let _ = portals.dismiss_overlay(1)
+            if frame == steady + burst - 1 {
+                for i in 0..200 {
+                    let removed = cache.remove(f"image-{i}")
+                    assert(removed)
+                }
+            }
+        }
+        let used = arena.bytes_used()
+        let retained = arena.retained_bytes()
+        arena.reset()
+        let ns = t.elapsed_ns()
+        times.push(ns)
+        samples.push(ns)
+        if frame == steady - 1 { base = arena.retained_bytes() }
+        if heavy && retained > peak { peak = retained }
+        h = mix(mix(h, builtin.lossy_to[u64](used)), builtin.lossy_to[u64](arena.retained_bytes()))
+    }
+    assert(switches == burst && cache.len() == 0 && portals.overlay_count() == 0)
+    theme.dispose(mut rt) catch { return failed("dispose theme") }
+    return Stats { steady: base, peak: peak, decay: arena.retained_bytes(), switches: switches, hash: h, p99: percentile(times.as_slice(), 990) }
+}
+
+// Nearest-rank quantiles without mutating the measured samples.
+fn percentile(samples: []i64, permille: i64) -> f64 {
+    let rank = (samples.len() * permille + 999) / 1000
+    let mut lo: i64 = 0
+    let mut hi: i64 = 0
+    for n in samples { if n > hi { hi = n } }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let mut count: i64 = 0
+        for n in samples { if n <= mid { count = count + 1 } }
+        if count < rank { lo = mid + 1 } else { hi = mid }
+    }
+    return builtin.lossy_to[f64](lo) / 1000.0
+}
+
+@io
+fn report(suite: String, scale: String, hash: u64, samples: []i64, metrics: String) -> void {
+    let mut ns: i64 = 0
+    for n in samples { ns = ns + n }
+    let ms = builtin.lossy_to[f64](ns) / 1000000.0
+    let rate = builtin.lossy_to[f64](samples.len()) * 1000.0 / ms
+    let median = percentile(samples, 500)
+    let p99 = percentile(samples, 990)
+    let p999 = percentile(samples, 999)
+    println("UI_BENCH_JSON {" + f"\"suite\":\"{suite}\",\"scale\":\"{scale}\",\"checksum\":{hash},\"total_ms\":{ms},\"p50_us\":{median},\"p99_us\":{p99},\"p999_us\":{p999},\"ops_per_sec\":{rate},\"metrics\":" + "{" + metrics + "}}")
+}
+
+@io
+fn main() -> void {
+    let argv = args()
+    let smoke = argv.len() >= 2 && argv.index_get(argv.len() - 1) == "smoke"
+    let scale = if smoke { "smoke" } else { "default" }
+    let steady: i64 = if smoke { 500 } else { 4000 }
+    let burst: i64 = if smoke { 20 } else { 120 }
+    let mut samples = Vec[i64].with_capacity(3 * (2 * steady + burst))
+    let a = run_policy(RetainPolicy.Adaptive, steady, burst, mut samples, 14695981039346656037)
+    let first = run_policy(RetainPolicy.FirstChunkOnly, steady, burst, mut samples, a.hash)
+    let keep = run_policy(RetainPolicy.KeepAll, steady, burst, mut samples, first.hash)
+    let ratio = builtin.lossy_to[f64](a.decay) / builtin.lossy_to[f64](a.peak)
+    let metrics = f"\"adaptive_retained_steady_peak_decay\":[{a.steady},{a.peak},{a.decay}],\"first_chunk_only_retained_post_decay\":{first.decay},\"keep_all_retained_post_decay\":{keep.decay},\"adaptive_p99_us\":{a.p99},\"first_chunk_only_p99_us\":{first.p99},\"keep_all_p99_us\":{keep.p99},\"decay_ratio\":{ratio},\"theme_switches\":{a.switches}"
+    report("u6-arena-burst-shell", scale, keep.hash, samples.as_slice(), metrics)
+}

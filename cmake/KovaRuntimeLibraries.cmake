@@ -22,3 +22,13 @@ if(KOVA_SDK_RUNTIME_CORE_LIB)
             "${KOVA_SDK_RUNTIME_CORE_LIB}" "${KOVA_SDK_RUNTIME_LIB}")
     endif()
 endif()
+
+# SDKs with the native crypto provider ship its dependencies as a separate
+# archive. Keep it after the runtime archives, as in kova print-link-args.
+find_library(KOVA_SDK_CRYPTO_RUNTIME
+    NAMES kova_crypto_rt keel_crypto_rt
+    PATHS "${KOVA_SDK_DIR}/lib"
+    NO_DEFAULT_PATH)
+if(KOVA_SDK_CRYPTO_RUNTIME)
+    list(APPEND KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_CRYPTO_RUNTIME}")
+endif()

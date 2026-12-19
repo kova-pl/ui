@@ -1,0 +1,450 @@
+//! Typed, owner-local view state and event access on the UI thread.
+//! Keep the mount, callbacks and borrowed string payloads in the host's
+//! memory scope. Close before releasing it. Retained callbacks are inert
+//! after close or graph destruction while that memory scope remains alive.
+package x.ui.binding
+
+import std.mem.{UnsafeCell}
+import x.ui.{BindingHandle, BindingSlot, BindingSource, OwnerHandle, Rx, SignalHandle, WriteCtx}
+
+// Adapters encode only a value. They never receive the graph writer.
+pub enum SignalValue {
+    Int(i64),
+    Real(f64),
+    Flag(bool),
+    Text(String),
+}
+
+pub trait Bindable: NoDrop {
+    @pure
+    @no_suspend
+    fn encode_signal(self) -> SignalValue
+    @pure
+    @no_suspend
+    fn decode_signal(value: SignalValue) -> Option[Self]
+}
+
+impl Bindable for i64 {
+    @pure
+    @no_suspend
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Int(self) }
+
+    @pure
+    @no_suspend
+    pub fn decode_signal(value: SignalValue) -> Option[i64] {
+        return match value { .Int(v) => Some(v), _ => None }
+    }
+}
+
+impl Bindable for f64 {
+    @pure
+    @no_suspend
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Real(self) }
+
+    @pure
+    @no_suspend
+    pub fn decode_signal(value: SignalValue) -> Option[f64] {
+        return match value { .Real(v) => Some(v), _ => None }
+    }
+}
+
+impl Bindable for bool {
+    @pure
+    @no_suspend
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Flag(self) }
+
+    @pure
+    @no_suspend
+    pub fn decode_signal(value: SignalValue) -> Option[bool] {
+        return match value { .Flag(v) => Some(v), _ => None }
+    }
+}
+
+impl Bindable for String {
+    @pure
+    @no_suspend
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Text(self) }
+
+    @pure
+    @no_suspend
+    pub fn decode_signal(value: SignalValue) -> Option[String] {
+        return match value { .Text(v) => Some(v), _ => None }
+    }
+}
+
+/// A read-only signal can be rendered and observed without granting write access.
+pub struct Signal[T] {
+    graph: u64,
+    owner: OwnerHandle,
+    handle: SignalHandle,
+    initial: T,
+}
+
+impl[T] Signal[T] {
+    /// Lower to a graph-local view property with a static first-frame fallback.
+    @no_suspend
+    pub fn rx(self) -> Rx[T] { return Rx[T].from_signal(self.handle, self.initial) }
+}
+
+pub struct State[T] {
+    source: Signal[T],
+}
+
+impl[T] State[T] {
+    @no_suspend
+    pub fn signal(self) -> Signal[T] { return self.source }
+    @no_suspend
+    pub fn rx(self) -> Rx[T] { return self.source.rx() }
+}
+
+struct DispatchState {
+    active: u64 = 0,
+    serial: u64 = 0,
+    closed: bool = false,
+}
+
+@thread_bound
+pub struct UiScope {
+    write: WriteCtx,
+    owner: OwnerHandle,
+    dispatch_state: UnsafeCell[DispatchState],
+}
+
+@thread_bound
+pub struct EventCtx {
+    scope: UiScope,
+    invocation: u64,
+}
+
+impl UiScope {
+    @io
+    pub fn mount(write: WriteCtx) -> UiScope {
+        let mut graph = write
+        assert_msg(graph.graph_is_live(), "cannot mount on a retired graph")
+        let owner = graph.push_owner()
+        graph.pop_owner()
+        return UiScope {
+            write: write, owner: owner,
+            dispatch_state: UnsafeCell[DispatchState].new(DispatchState {}),
+        }
+    }
+
+    @no_suspend
+    @io
+    pub fn is_open(self) -> bool {
+        return !self.dispatch_state.get().closed && self.write.graph_is_live() &&
+            self.write.owner_is_live(self.owner)
+    }
+
+    @no_suspend
+    pub fn owner_handle(self) -> OwnerHandle {
+        return self.owner
+    }
+
+    @no_suspend
+    pub fn graph_instance(self) -> u64 {
+        return self.write.graph_instance()
+    }
+
+    @no_suspend
+    pub fn is_dispatching(self) -> bool {
+        return self.dispatch_state.get().active != 0
+    }
+
+    /// Returns the scope's underlying `WriteCtx` only while the scope is open.
+    @no_suspend
+    @io
+    pub fn write_ctx(self) -> Option[WriteCtx] {
+        if !self.is_open() { return None }
+        return Some(self.write)
+    }
+
+    /// Revoke writes immediately, then reclaim on the outermost return.
+    @no_suspend
+    @io
+    pub fn close(self) -> void {
+        let mut status = self.dispatch_state.get()
+        if status.closed { return }
+        assert_msg(!self.write.graph_is_live() || !self.write.is_in_compute_phase(), "cannot close a mount during compute")
+        status.closed = true
+        self.dispatch_state.set(status)
+        if status.active == 0 { self.reclaim() }
+    }
+
+    @no_suspend
+    @io
+    fn reclaim(self) -> void {
+        let mut graph = self.write
+        if graph.graph_is_live() { let _ = graph.dispose_owner(self.owner) }
+    }
+
+    /// Allocate a slot in this mount even if another scope was mounted last.
+    @no_suspend
+    @io
+    pub fn state[T: Bindable](self, initial: T) -> State[T] {
+        let mut graph = self.write
+        assert_msg(self.is_open() && !graph.is_in_compute_phase(), "state requires a live UI mount outside compute")
+        let previous = graph.current_owner()
+        graph.restore_owner(Some(self.owner))
+        defer { graph.restore_owner(previous) }
+        let handle = match initial.encode_signal() {
+            .Int(v) => graph.create_i64(v),
+            .Real(v) => graph.create_f64(v),
+            .Flag(v) => graph.create_bool(v),
+            .Text(v) => graph.create_str(v),
+        }
+        return State[T] { source: Signal[T] {
+            graph: graph.graph_instance(), owner: self.owner, handle: handle, initial: initial,
+        } }
+    }
+
+    @no_suspend
+    @io
+    fn belongs[T](self, source: Signal[T]) -> bool {
+        return self.is_open() && self.write.graph_instance() == source.graph &&
+            self.owner.idx == source.owner.idx && self.owner.generation == source.owner.generation
+    }
+
+    /// Host-side snapshot between events. This grants no write capability
+    /// and creates no subscription. During dispatch use EventCtx.read instead.
+    @no_suspend
+    @io
+    pub fn read[T: Bindable](self, source: Signal[T]) -> Option[T] {
+        if !self.belongs(source) || self.dispatch_state.get().active != 0 || self.write.is_in_compute_phase() {
+            return None
+        }
+        return self.snapshot(source)
+    }
+
+    @no_suspend
+    @io
+    fn snapshot[T: Bindable](self, source: Signal[T]) -> Option[T] {
+        let graph = self.write
+        let id = source.handle
+        let value = match source.initial.encode_signal() {
+            .Int(_) => SignalValue.Int(graph.peek_i64(id) ?? { return None }),
+            .Real(_) => SignalValue.Real(graph.peek_f64(id) ?? { return None }),
+            .Flag(_) => SignalValue.Flag(graph.peek_bool(id) ?? { return None }),
+            .Text(_) => SignalValue.Text(graph.peek_str(id) ?? { return None }),
+        }
+        return T.decode_signal(value)
+    }
+
+    @no_suspend
+    @io
+    pub fn dispatch(self, callback: @no_suspend fn(EventCtx) -> void) -> bool {
+        if !self.is_open() || self.write.is_in_compute_phase() { return false }
+        let mut status = self.dispatch_state.get()
+        let previous = status.active
+        assert_msg(status.serial < 18446744073709551615, "dispatch sequence exhausted")
+        status.serial += 1
+        status.active = status.serial
+        self.dispatch_state.set(status)
+        callback(EventCtx { scope: self, invocation: status.active })
+        // Nested dispatch may have advanced the serial or closed the mount.
+        let mut current = self.dispatch_state.get()
+        current.active = previous
+        self.dispatch_state.set(current)
+        if previous == 0 && current.closed { self.reclaim() }
+        return true
+    }
+
+    @no_suspend
+    @io
+    pub fn action(self, callback: @no_suspend fn(EventCtx) -> void) -> fn() -> void {
+        return || { let _ = self.dispatch(callback) }
+    }
+
+    @no_suspend
+    @io
+    pub fn input(self, callback: @no_suspend fn(EventCtx, String) -> void) -> fn(String) -> void {
+        return |value: String| { let _ = self.dispatch(|ctx: EventCtx| { callback(ctx, value) }) }
+    }
+
+    /// Executes `callback` inside a reactive graph batch; nested batches coalesce and flush
+    /// once when the outermost batch exits.
+    @io
+    pub fn batch(self, callback: @no_suspend fn(EventCtx) -> void) -> bool {
+        if !self.is_open() || self.write.is_in_compute_phase() { return false }
+        let mut graph = self.write
+        graph.begin_batch()
+        let ok = self.dispatch(callback)
+        let _ = graph.end_batch()
+        return ok
+    }
+}
+
+impl EventCtx {
+    @no_suspend
+    @io
+    pub fn is_active(self) -> bool {
+        return self.scope.is_open() && self.scope.dispatch_state.get().active == self.invocation
+    }
+
+    @no_suspend
+    pub fn ui_scope(self) -> UiScope {
+        return self.scope
+    }
+
+    /// Returns the graph `WriteCtx` only while this `EventCtx` invocation is active.
+    /// Expired or superseded event contexts return `None`.
+    @no_suspend
+    @io
+    pub fn write_ctx(self) -> Option[WriteCtx] {
+        if !self.is_active() { return None }
+        return Some(self.scope.write)
+    }
+
+    /// Runs `callback` in a nested dispatch enclosed by a reactive batch.
+    @io
+    pub fn batch(self, callback: @no_suspend fn(EventCtx) -> void) -> bool {
+        if !self.is_active() || self.scope.write.is_in_compute_phase() { return false }
+        let mut graph = self.scope.write
+        graph.begin_batch()
+        let ok = self.scope.dispatch(callback)
+        let _ = graph.end_batch()
+        return ok
+    }
+    @no_suspend
+    @io
+    fn permits[T](self, source: Signal[T]) -> bool {
+        return self.scope.dispatch_state.get().active == self.invocation && self.scope.belongs(source)
+    }
+
+    @no_suspend
+    @io
+    pub fn read[T: Bindable](self, source: Signal[T]) -> Option[T] {
+        if !self.permits(source) { return None }
+        return self.scope.snapshot(source)
+    }
+
+    @no_suspend
+    @io
+    pub fn get[T: Bindable](self, state: State[T]) -> Option[T] {
+        return self.read(state.signal())
+    }
+
+    /// True only for a committed change. Equal values and expired writes return false.
+    @no_suspend
+    @io
+    pub fn set[T: Bindable](self, state: State[T], value: T) -> bool {
+        if !self.permits(state.source) { return false }
+        let mut graph = self.scope.write
+        let id = state.source.handle
+        return match value.encode_signal() {
+            .Int(v) => graph.set_i64(id, v),
+            .Real(v) => graph.set_f64(id, v),
+            .Flag(v) => graph.set_bool(id, v),
+            .Text(v) => graph.set_str(id, v),
+        }
+    }
+}
+
+/// A copyable cancellation handle. The mount owns the subscription,
+/// so callers only need to keep this for early cancellation.
+@thread_bound
+pub struct Subscription {
+    scope: UiScope,
+    child: OwnerHandle,
+}
+
+impl Subscription {
+    @no_suspend
+    @io
+    pub fn is_open(self) -> bool {
+        return self.scope.is_open() && self.scope.write.owner_is_live(self.child)
+    }
+
+    @no_suspend
+    @io
+    pub fn cancel(self) -> bool {
+        if !self.is_open() { return false }
+        let mut graph = self.scope.write
+        return graph.dispose_owner(self.child)
+    }
+}
+
+impl UiScope {
+    /// First delivery is the current value on the next frame. Subsequent
+    /// frames coalesce updates. Writes from a callback enter the next frame.
+    @io
+    pub fn subscribe[T: Bindable](
+        self, source: Signal[T], callback: @no_suspend fn(EventCtx, T) -> void,
+    ) -> Option[Subscription] {
+        if !self.belongs(source) || self.write.is_in_compute_phase() { return None }
+        let mut graph = self.write
+        let previous = graph.current_owner()
+        let child = graph.push_owner_under(self.owner) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        let sub = Subscription { scope: self, child: child }
+        let deliver = |value: SignalValue| {
+            if !sub.is_open() { return }
+            let decoded = T.decode_signal(value) ?? { return }
+            let _ = self.dispatch(|ctx: EventCtx| { callback(ctx, decoded) })
+        }
+        let input = BindingSource.Signal(source.handle)
+        let binding: Option[BindingHandle] = match source.initial.encode_signal() {
+            .Int(_) => graph.bind_i64(input, 0, 0, 0, |_slot: BindingSlot, v: i64, _ctx: i64| {
+                deliver(SignalValue.Int(v))
+            }, 0),
+            .Real(_) => graph.bind_f64(input, 0, 0, 0, |_slot: BindingSlot, v: f64, _ctx: i64| {
+                deliver(SignalValue.Real(v))
+            }, 0),
+            .Flag(_) => graph.bind_bool(input, 0, 0, 0, |_slot: BindingSlot, v: bool, _ctx: i64| {
+                deliver(SignalValue.Flag(v))
+            }, 0),
+            .Text(_) => graph.bind_str(input, 0, 0, 0, |_slot: BindingSlot, v: String, _ctx: i64| {
+                deliver(SignalValue.Text(v))
+            }, 0),
+        }
+        if binding.is_none() {
+            let _ = sub.cancel()
+            return None
+        }
+        return Some(sub)
+    }
+
+    /// Subscribes a child owner under this scope to any live graph-local `SignalHandle`
+    /// (such as a lazily allocated `Model[T]` field signal).
+    @io
+    pub fn subscribe_signal[T: Bindable](
+        self,
+        handle: SignalHandle,
+        initial: T,
+        dirty_tier: u8,
+        callback: @no_suspend fn(EventCtx, T) -> void,
+    ) -> Option[Subscription] {
+        if !self.is_open() || self.write.is_in_compute_phase() { return None }
+        let mut graph = self.write
+        if !graph.signal_is_live(handle) { return None }
+        let previous = graph.current_owner()
+        let child = graph.push_owner_under(self.owner) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        let sub = Subscription { scope: self, child: child }
+        let deliver = |value: SignalValue| {
+            if !sub.is_open() { return }
+            let decoded = T.decode_signal(value) ?? { return }
+            let _ = self.dispatch(|ctx: EventCtx| { callback(ctx, decoded) })
+        }
+        let input = BindingSource.Signal(handle)
+        let binding: Option[BindingHandle] = match initial.encode_signal() {
+            .Int(_) => graph.bind_i64(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: i64, _ctx: i64| {
+                deliver(SignalValue.Int(v))
+            }, 0),
+            .Real(_) => graph.bind_f64(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: f64, _ctx: i64| {
+                deliver(SignalValue.Real(v))
+            }, 0),
+            .Flag(_) => graph.bind_bool(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: bool, _ctx: i64| {
+                deliver(SignalValue.Flag(v))
+            }, 0),
+            .Text(_) => graph.bind_str(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: String, _ctx: i64| {
+                deliver(SignalValue.Text(v))
+            }, 0),
+        }
+        if binding.is_none() {
+            let _ = sub.cancel()
+            return None
+        }
+        return Some(sub)
+    }
+}

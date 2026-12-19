@@ -1,0 +1,185 @@
+//! Regression tests for PR-02:
+//! - Bounded decimal exponent parsing in `tape_svg_parse_num` without `i64` overflow
+//! - Full consumption of trailing exponent digits so cursor alignment stays exact
+//! - Correct handling of huge positive/negative exponents, zero mantissa, and subnormals
+//! - Finiteness validation for parsed `f32` numbers, out-of-range mantissas, relative
+//!   coordinate accumulation, and reflected `T`/`S` control points
+
+package tests.pure_kova.test_r14_svg_numbers
+
+import x.infra.render.tape.{
+    OP_LINE_TO,
+    OP_MOVE_TO,
+    OP_QUAD_TO,
+    TapeError,
+    parse_svg_path_to_tape,
+    tape_read_u32_slice,
+}
+
+fn is_finite_f32(v: f32) -> bool {
+    let bits: u32 = builtin.bitcast[u32](v)
+    let exp_mask: u32 = 0x7f800000
+    return (bits & exp_mask) != exp_mask
+}
+
+fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    if !is_finite_f32(a) || !is_finite_f32(b) { return false }
+    let d: f32 = if a >= b { a - b } else { b - a }
+    return d <= eps
+}
+
+fn read_u32_or_fail(s: []u8, pos: i64, label: String) -> u32 {
+    let v = tape_read_u32_slice(s, pos) catch {
+        assert_msg(false, label + ": failed to read u32")
+        return 0
+    }
+    return v
+}
+
+fn read_f32_or_fail(s: []u8, pos: i64, label: String) -> f32 {
+    let bits = read_u32_or_fail(s, pos, label)
+    return builtin.bitcast[f32](bits)
+}
+
+@io
+fn assert_invalid_path(svg: String, label: String) -> void {
+    match parse_svg_path_to_tape(svg) {
+        Err(TapeError.InvalidPath) => {},
+        _ => assert_msg(false, label + ": expected Err(TapeError.InvalidPath)"),
+    }
+}
+
+@io
+fn parse_and_assert_single_move(svg: String, exp_x: f32, exp_y: f32, eps: f32, label: String) -> void {
+    let tape = parse_svg_path_to_tape(svg) catch {
+        assert_msg(false, label + ": expected Ok tape")
+        return
+    }
+    let s = tape.as_slice()
+    assert_msg(s.len() == 12, label + ": expected 12 bytes for single OP_MOVE_TO")
+    let hdr = read_u32_or_fail(s, 0, label)
+    let op = hdr & 255
+    let argc = (hdr >> 8) & 255
+    let anim_mask = (hdr >> 16) & 255
+    let flags = (hdr >> 24) & 255
+    assert_msg(op == OP_MOVE_TO, label + ": expected OP_MOVE_TO")
+    assert_msg(argc == 2, label + ": expected argc == 2")
+    assert_msg(anim_mask == 0, label + ": expected anim_mask == 0")
+    assert_msg(flags == 0, label + ": expected flags == 0")
+    let x = read_f32_or_fail(s, 4, label)
+    let y = read_f32_or_fail(s, 8, label)
+    assert_msg(is_finite_f32(x) && is_finite_f32(y), label + ": decoded coords must be finite")
+    assert_msg(approx_eq(x, exp_x, eps), label + ": decoded x mismatch")
+    assert_msg(approx_eq(y, exp_y, eps), label + ": decoded y mismatch")
+}
+
+@io
+fn test_scientific_notation_and_subnormals() -> void {
+    parse_and_assert_single_move("M 1.5e2 -2.5e-1", 150.0, -0.25, 1e-5, "basic scientific notation")
+    parse_and_assert_single_move("M +1.5E+2 -2.5E-1", 150.0, -0.25, 1e-5, "uppercase scientific notation")
+
+    // Representable f32 subnormal values must remain non-zero and finite.
+    let sub_tape = parse_svg_path_to_tape("M 1e-45 1e-40") catch {
+        assert_msg(false, "subnormal parse expected Ok")
+        return
+    }
+    let s = sub_tape.as_slice()
+    assert_msg(s.len() == 12, "subnormal tape byte length")
+    let hdr = read_u32_or_fail(s, 0, "subnormal hdr")
+    assert_msg((hdr & 255) == OP_MOVE_TO && ((hdr >> 8) & 255) == 2, "subnormal OP_MOVE_TO header")
+    let sx = read_f32_or_fail(s, 4, "subnormal x")
+    let sy = read_f32_or_fail(s, 8, "subnormal y")
+    assert_msg(is_finite_f32(sx) && sx > 0.0, "1e-45 must stay positive subnormal f32")
+    assert_msg(is_finite_f32(sy) && sy > 0.0, "1e-40 must stay positive subnormal f32")
+}
+
+@io
+fn test_huge_exponents_and_zero_mantissa() -> void {
+    // Huge positive exponent with non-zero mantissa must reject as InvalidPath without i64 overflow.
+    assert_invalid_path("M 1e99999999999999999999 0", "huge positive exponent")
+    assert_invalid_path("M -1e99999999999999999999 0", "negative huge positive exponent")
+
+    // Huge negative exponent must underflow to 0 and consume all exponent digits accurately.
+    parse_and_assert_single_move("M 1e-99999999999999999999 0", 0.0, 0.0, 0.0, "huge negative exponent underflows to zero")
+    parse_and_assert_single_move("M 1e-99999999999999999999 42.5", 0.0, 42.5, 1e-5, "huge negative exponent cursor alignment")
+
+    // Zero mantissa with huge positive/negative exponent must stay zero and preserve cursor.
+    parse_and_assert_single_move("M 0e99999999999999999999 0", 0.0, 0.0, 0.0, "zero mantissa huge positive exponent")
+    parse_and_assert_single_move("M 0.0e99999999999999999999 7.25", 0.0, 7.25, 1e-5, "zero mantissa cursor alignment")
+    parse_and_assert_single_move("M -0e99999999999999999999 -3.5", 0.0, -3.5, 1e-5, "negative zero mantissa huge exponent")
+}
+
+@io
+fn test_malformed_exponents_and_mantissa_overflow() -> void {
+    assert_invalid_path("M 1e 0", "missing exponent digits")
+    assert_invalid_path("M 1e+ 0", "missing exponent digits after plus")
+    assert_invalid_path("M 1e- 0", "missing exponent digits after minus")
+
+    // Out-of-range mantissas (overflowing f32 and overflowing f64) must return InvalidPath.
+    assert_invalid_path("M 3.5e38 0", "just above f32 max")
+    assert_invalid_path("M 1000000000000000000000000000000000000000 0", "39-zero mantissa overflows f32")
+    assert_invalid_path(
+        "M 999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 0",
+        "312-digit mantissa overflows f64",
+    )
+}
+
+@io
+fn test_relative_and_reflected_derived_finiteness() -> void {
+    // Relative accumulation overflowing f32 must return InvalidPath across all relative commands.
+    assert_invalid_path("M 3e38 0 l 3e38 0", "relative l x overflow")
+    assert_invalid_path("M 0 -3e38 l 0 -3e38", "relative l y overflow")
+    assert_invalid_path("M 3e38 0 h 3e38", "relative h overflow")
+    assert_invalid_path("M 0 -3e38 v -3e38", "relative v overflow")
+    assert_invalid_path("M 3e38 0 q 3e38 0 0 0", "relative q control overflow")
+    assert_invalid_path("M 3e38 0 c 3e38 0 0 0 0 0", "relative c control overflow")
+    assert_invalid_path("M 3e38 0 a 10 10 0 0 0 3e38 0", "relative a endpoint overflow")
+
+    // Reflected control points overflowing f32 (`cx * 2.0 - last_qx` / `last_cx`) must return InvalidPath.
+    assert_invalid_path("M 0 0 Q -2e38 0 2e38 0 T 0 0", "reflected T control point overflow")
+    assert_invalid_path("M 0 0 C 0 0 -2e38 0 2e38 0 S 0 0 0 0", "reflected S control point overflow")
+
+    // Valid relative line and reflected quadratic commands must decode to exact expected coordinates.
+    let rel_tape = parse_svg_path_to_tape("M 10 20 l 5 -3.5") catch {
+        assert_msg(false, "valid relative path expected Ok")
+        return
+    }
+    let rs = rel_tape.as_slice()
+    assert_msg(rs.len() == 24, "M + l tape length")
+    let h0 = read_u32_or_fail(rs, 0, "rel h0")
+    assert_msg((h0 & 255) == OP_MOVE_TO && ((h0 >> 8) & 255) == 2, "rel OP_MOVE_TO")
+    assert_msg(approx_eq(read_f32_or_fail(rs, 4, "rel m.x"), 10.0, 1e-5), "rel m.x == 10")
+    assert_msg(approx_eq(read_f32_or_fail(rs, 8, "rel m.y"), 20.0, 1e-5), "rel m.y == 20")
+    let h1 = read_u32_or_fail(rs, 12, "rel h1")
+    assert_msg((h1 & 255) == OP_LINE_TO && ((h1 >> 8) & 255) == 2, "rel OP_LINE_TO")
+    assert_msg(approx_eq(read_f32_or_fail(rs, 16, "rel l.x"), 15.0, 1e-5), "rel l.x == 15")
+    assert_msg(approx_eq(read_f32_or_fail(rs, 20, "rel l.y"), 16.5, 1e-5), "rel l.y == 16.5")
+
+    let quad_tape = parse_svg_path_to_tape("M 0 0 Q 10 20 30 40 T 70 80") catch {
+        assert_msg(false, "valid Q+T path expected Ok")
+        return
+    }
+    let qs = quad_tape.as_slice()
+    assert_msg(qs.len() == 52, "M(12) + Q(20) + T(20) tape length")
+    let qt_hdr = read_u32_or_fail(qs, 32, "T header")
+    assert_msg((qt_hdr & 255) == OP_QUAD_TO && ((qt_hdr >> 8) & 255) == 4, "T emits OP_QUAD_TO")
+    assert_msg(approx_eq(read_f32_or_fail(qs, 36, "T qx"), 50.0, 1e-5), "reflected T qx == 50")
+    assert_msg(approx_eq(read_f32_or_fail(qs, 40, "T qy"), 60.0, 1e-5), "reflected T qy == 60")
+    assert_msg(approx_eq(read_f32_or_fail(qs, 44, "T nx"), 70.0, 1e-5), "reflected T nx == 70")
+    assert_msg(approx_eq(read_f32_or_fail(qs, 48, "T ny"), 80.0, 1e-5), "reflected T ny == 80")
+}
+
+@test
+@io
+fn test_r14_svg_numbers_suite() -> void {
+    test_scientific_notation_and_subnormals()
+    test_huge_exponents_and_zero_mantissa()
+    test_malformed_exponents_and_mantissa_overflow()
+    test_relative_and_reflected_derived_finiteness()
+}
+
+@io
+fn main() -> void {
+    test_r14_svg_numbers_suite()
+    println("test_r14_svg_numbers: PASS")
+}

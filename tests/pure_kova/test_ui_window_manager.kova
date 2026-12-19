@@ -1,0 +1,645 @@
+//! Pure-Kova unit tests for KOV-1778:
+//! - Multi-window DesktopWindowManager (Normal, Modal, Tool, Frameless)
+//! - Parent/child ownership, modal blocking, focus restoration, close-veto hook
+//! - Frameless custom titlebar drag regions, interactive button exclusions & 8-way resize hit-testing
+//! - DPI change event handling & display topology hot-unplug clamping
+//! - WindowBoundsStore geometry persistence & off-screen clamp protection
+//! - Regression tests for Carbon review findings (P1-1, P1-2, P1-3, P2-1)
+
+package tests.pure_kova.test_ui_window_manager
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import x.ui.desktop_window_manager.{
+    DEFAULT_BASE_DPI,
+    DesktopWindowEventKind,
+    DesktopWindowManager,
+    DragRegion,
+    FramelessChromeSpec,
+    NcHitZone,
+    WindowBoundsStore,
+    decode_window_bounds_store,
+    hit_test_frameless_window,
+}
+import x.ui.platform_services.{
+    CloseDecision,
+    DisplayMetrics,
+    WindowBounds,
+    WindowConfig,
+    WindowId,
+    WindowKind,
+    WindowManagerError,
+}
+
+@pure
+@no_suspend
+fn veto_window_1_hook(id: WindowId) -> CloseDecision {
+    if id.id == 1 {
+        return CloseDecision.Veto
+    }
+    return CloseDecision.Allow
+}
+
+fn dual_display_setup() -> Vec[DisplayMetrics] {
+    let mut displays = Vec[DisplayMetrics].new()
+    displays.push(DisplayMetrics {
+        display_id: 1,
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    displays.push(DisplayMetrics {
+        display_id: 2,
+        x: 1920.0,
+        y: 0.0,
+        w: 2560.0,
+        h: 1440.0,
+        scale_factor: 2.0,
+        primary: false,
+    })
+    return displays
+}
+
+fn single_primary_display() -> Vec[DisplayMetrics] {
+    let mut displays = Vec[DisplayMetrics].new()
+    displays.push(DisplayMetrics {
+        display_id: 1,
+        x: 0.0,
+        y: 0.0,
+        w: 1440.0,
+        h: 900.0,
+        scale_factor: 2.0,
+        primary: true,
+    })
+    return displays
+}
+
+fn single_1x_primary_display() -> Vec[DisplayMetrics] {
+    let mut displays = Vec[DisplayMetrics].new()
+    displays.push(DisplayMetrics {
+        display_id: 1,
+        x: 0.0,
+        y: 0.0,
+        w: 1440.0,
+        h: 900.0,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    return displays
+}
+
+// =============================================================================
+// 1. Multi-Window Lifecycle, Parent/Child, Modal Blocking & Close-Veto
+// =============================================================================
+
+@test("multi-window lifecycle, modal blocking, focus restore, and close-veto")
+fn test_multi_window_lifecycle_and_modal_blocking() -> void {
+    let mut mgr = DesktopWindowManager.new(dual_display_setup())
+
+    let main_id = mgr.open_window("main", WindowConfig {
+        title: "Kova Studio",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 100.0, y: 80.0, w: 1200.0, h: 800.0, maximized: false },
+        resizable: true,
+        min_w: 400.0,
+        min_h: 300.0,
+        visible: true,
+        close_veto_enabled: true,
+    }, false) catch { assert_msg(false, "open main failed"); return }
+
+    let tool_id = mgr.open_window("inspector", WindowConfig {
+        title: "Inspector",
+        kind: WindowKind.Tool,
+        bounds: WindowBounds { x: 2100.0, y: 120.0, w: 360.0, h: 640.0, maximized: false },
+        parent: Some(main_id),
+        resizable: true,
+        min_w: 240.0,
+        min_h: 200.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, false) catch { assert_msg(false, "open tool failed"); return }
+
+    // Tool window opened on display 2 inherits 2.0 scale (192 DPI).
+    let tool_meta = mgr.get_meta(tool_id) ?? { assert_msg(false, "tool meta missing"); return }
+    assert_eq(tool_meta.display_id, 2)
+    assert_eq(tool_meta.dpi, 192)
+    assert(tool_meta.scale_factor == 2.0)
+
+    // Open a modal child attached to main_id.
+    let modal_id = mgr.open_window("save_dialog", WindowConfig {
+        title: "Unsaved Changes",
+        kind: WindowKind.Modal,
+        bounds: WindowBounds { x: 400.0, y: 300.0, w: 480.0, h: 220.0, maximized: false },
+        parent: Some(main_id),
+        resizable: false,
+        min_w: 320.0,
+        min_h: 160.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, false) catch { assert_msg(false, "open modal failed"); return }
+
+    assert_eq(mgr.active_count(), 3)
+    assert(mgr.state.is_blocked_by_modal(main_id))
+
+    // Focusing or gracefully closing main_id must be blocked by modal_id.
+    match mgr.focus_window(main_id) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, modal_id.id) },
+        _ => { assert_msg(false, "expected BlockedByModal on focus") },
+    }
+    match mgr.request_close(main_id) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, modal_id.id) },
+        _ => { assert_msg(false, "expected BlockedByModal on close") },
+    }
+
+    // Closing modal restores focus to main_id and unblocks it.
+    mgr.request_close(modal_id) catch { assert_msg(false, "close modal failed"); return }
+    assert(!mgr.state.is_blocked_by_modal(main_id))
+    let foc = mgr.focused_window() ?? { assert_msg(false, "expected focus restored"); return }
+    assert_eq(foc.id, main_id.id)
+
+    // Per-window close_veto_enabled vetoes close and emits CloseVetoed event.
+    let _ = mgr.drain_events()
+    match mgr.request_close(main_id) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, main_id.id) },
+        _ => { assert_msg(false, "expected CloseVetoed") },
+    }
+    let rec_after_veto = mgr.get(main_id) ?? { assert_msg(false, "main missing"); return }
+    assert_eq(rec_after_veto.close_veto_count, 1)
+
+    let veto_events = mgr.drain_events()
+    assert_eq(veto_events.len(), 1)
+    assert(veto_events.index_get(0).kind.equals(DesktopWindowEventKind.CloseVetoed))
+
+    // Global close-veto hook also vetoes even when per-window flag is cleared.
+    mgr.set_close_veto(main_id, false) catch { assert_msg(false, "clear veto failed"); return }
+    mgr.set_close_veto_hook(Some(veto_window_1_hook))
+    match mgr.request_close(main_id) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, main_id.id) },
+        _ => { assert_msg(false, "expected hook CloseVetoed") },
+    }
+
+    // Force-close bypasses hook and cascades to child tool_id.
+    mgr.force_close(main_id) catch { assert_msg(false, "force_close failed"); return }
+    assert_eq(mgr.active_count(), 0)
+    assert(mgr.get(tool_id).is_none())
+}
+
+// =============================================================================
+// 2. Frameless Window Drag Region & 8-Way Resize Hit-Testing
+// =============================================================================
+
+@test("frameless window hit-testing handles caption drag, excludes, and 8-way resize")
+fn test_frameless_drag_and_resize_hit_testing() -> void {
+    let mut mgr = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 1.0)
+    let chrome = FramelessChromeSpec.standard_frameless(36.0, 6.0)
+    let fid = mgr.open_frameless(
+        "frameless_main",
+        "Custom Chrome",
+        WindowBounds { x: 100.0, y: 100.0, w: 800.0, h: 600.0, maximized: false },
+        true,
+        chrome,
+    ) catch { assert_msg(false, "open frameless failed"); return }
+
+    // Add interactive window control buttons (top-right close/max/min) as exclusions.
+    mgr.add_interactive_exclude(fid, DragRegion { x: 700.0, y: 0.0, w: 94.0, h: 36.0 }) catch {
+        assert_msg(false, "add exclude failed")
+        return
+    }
+
+    // 8-way resize edges and corners.
+    assert(mgr.hit_test_window(fid, 2.0, 2.0).equals(NcHitZone.TopLeft))
+    assert(mgr.hit_test_window(fid, 798.0, 2.0).equals(NcHitZone.TopRight))
+    assert(mgr.hit_test_window(fid, 2.0, 598.0).equals(NcHitZone.BottomLeft))
+    assert(mgr.hit_test_window(fid, 798.0, 598.0).equals(NcHitZone.BottomRight))
+    assert(mgr.hit_test_window(fid, 2.0, 300.0).equals(NcHitZone.Left))
+    assert(mgr.hit_test_window(fid, 797.0, 300.0).equals(NcHitZone.Right))
+    assert(mgr.hit_test_window(fid, 400.0, 2.0).equals(NcHitZone.Top))
+    assert(mgr.hit_test_window(fid, 400.0, 597.0).equals(NcHitZone.Bottom))
+
+    // Titlebar drag area returns Caption; excluded button area returns Client.
+    assert(mgr.hit_test_window(fid, 250.0, 18.0).equals(NcHitZone.Caption))
+    assert(mgr.hit_test_window(fid, 740.0, 18.0).equals(NcHitZone.Client))
+
+    // Content area below titlebar returns Client.
+    assert(mgr.hit_test_window(fid, 250.0, 120.0).equals(NcHitZone.Client))
+
+    // When maximized, resize borders are disabled so top edge behaves as Caption.
+    let _ = mgr.toggle_maximize(fid) catch { assert_msg(false, "maximize failed"); return }
+    assert(mgr.hit_test_window(fid, 400.0, 2.0).equals(NcHitZone.Caption))
+    assert(!mgr.hit_test_window(fid, 2.0, 300.0).is_resize_edge())
+
+    // Explicit custom drag regions restrict dragging to specified rects.
+    let mut custom_drags = Vec[DragRegion].new()
+    custom_drags.push(DragRegion { x: 80.0, y: 0.0, w: 300.0, h: 40.0 })
+    let empty_excludes = Vec[DragRegion].new()
+    let b = WindowBounds { x: 0.0, y: 0.0, w: 600.0, h: 400.0, maximized: false }
+    let z_in = hit_test_frameless_window(chrome, b, false, 150.0, 20.0, custom_drags.as_slice(), empty_excludes.as_slice())
+    let z_out = hit_test_frameless_window(chrome, b, false, 450.0, 20.0, custom_drags.as_slice(), empty_excludes.as_slice())
+    assert(z_in.equals(NcHitZone.Caption))
+    assert(z_out.equals(NcHitZone.Client))
+}
+
+// =============================================================================
+// 3. DPI Change Events & Display Hot-Unplug Clamping
+// =============================================================================
+
+@test("DPI change updates scale/bounds and display hot-unplug clamps off-screen windows")
+fn test_dpi_change_and_display_hot_unplug() -> void {
+    let mut mgr = DesktopWindowManager.new(dual_display_setup())
+    let wid = mgr.open_window("editor", WindowConfig {
+        title: "Editor",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 2200.0, y: 200.0, w: 1200.0, h: 800.0, maximized: false },
+        min_w: 320.0,
+        min_h: 240.0,
+    }, false) catch { assert_msg(false, "open editor failed"); return }
+
+    let _ = mgr.drain_events()
+
+    // Invalid DPI is rejected cleanly.
+    assert(mgr.handle_dpi_changed(wid, 10, None).is_err())
+
+    // Valid DPI change (144 DPI = 1.5x) with suggested bounds updates state & emits event.
+    let scale = mgr.handle_dpi_changed(
+        wid,
+        144,
+        Some(WindowBounds { x: 2220.0, y: 210.0, w: 1260.0, h: 840.0, maximized: false }),
+    ) catch { assert_msg(false, "dpi change failed"); return }
+    assert(scale == 1.5)
+
+    let wmeta = mgr.get_meta(wid) ?? { assert_msg(false, "meta missing"); return }
+    assert_eq(wmeta.dpi, 144)
+    assert(wmeta.scale_factor == 1.5)
+    assert(wmeta.restored_bounds.w == 1260.0 && wmeta.restored_bounds.h == 840.0)
+
+    let evs = mgr.drain_events()
+    assert_eq(evs.len(), 1)
+    assert(evs.index_get(0).kind.equals(DesktopWindowEventKind.DpiChanged))
+    assert_eq(evs.index_get(0).dpi, 144)
+
+    // Unplug external monitor (display 2): window at x=2220 must clamp onto 1440x900 primary.
+    let adjusted = mgr.update_displays(single_primary_display())
+    assert_eq(adjusted, 1)
+
+    let clamped_rec = mgr.get(wid) ?? { assert_msg(false, "rec missing"); return }
+    assert(clamped_rec.bounds.x >= 0.0)
+    assert(clamped_rec.bounds.y >= 0.0)
+    assert(clamped_rec.bounds.x + clamped_rec.bounds.w <= 1440.0)
+    assert(clamped_rec.bounds.y + clamped_rec.bounds.h <= 900.0)
+}
+
+// =============================================================================
+// 4. WindowBoundsStore Persistence & Off-Screen Recovery
+// =============================================================================
+
+@test("WindowBoundsStore persists geometry deterministically and guards off-screen restore")
+fn test_window_bounds_store_persistence_and_guard() -> void {
+    let mut store = WindowBoundsStore.new()
+    store.save_bounds(
+        "main",
+        WindowBounds { x: 2400.0, y: 180.0, w: 1800.0, h: 1100.0, maximized: false },
+        WindowKind.Normal,
+        400.0,
+        300.0,
+        2,
+    ) catch { assert_msg(false, "save main failed"); return }
+
+    store.save_bounds(
+        "palette",
+        WindowBounds { x: 2050.0, y: 80.0, w: 320.0, h: 500.0, maximized: true },
+        WindowKind.Tool,
+        200.0,
+        200.0,
+        2,
+    ) catch { assert_msg(false, "save palette failed"); return }
+
+    // Reject empty key or invalid bounds.
+    assert(store.save_bounds("", WindowBounds {}, WindowKind.Normal, 100.0, 100.0, 1).is_err())
+    assert(store.save_bounds("bad", WindowBounds { x: 0.0, y: 0.0, w: 0.0, h: 100.0, maximized: false }, WindowKind.Normal, 100.0, 100.0, 1).is_err())
+
+    // Deterministic wire round-trip.
+    let wire = store.encode_wire()
+    let decoded = decode_window_bounds_store(wire) catch { assert_msg(false, "decode store failed"); return }
+    assert_eq(decoded.len(), 2)
+    assert(decoded.encode_wire() == wire)
+
+    // Corrupt wire formats must fail cleanly.
+    assert(decode_window_bounds_store("WRONG\n").is_err())
+    assert(decode_window_bounds_store("KWBS1\nB main short\n").is_err())
+
+    // External monitor unplugged -> restore onto 1440x900 single primary display.
+    let small = single_primary_display()
+    let raw_main = decoded.get_raw("main") ?? { assert_msg(false, "raw main missing"); return }
+    assert(!WindowBoundsStore.is_bounds_on_displays(raw_main.bounds, small.as_slice()))
+
+    let restored_main = decoded.restore_bounds(
+        "main",
+        small.as_slice(),
+        WindowBounds { x: 40.0, y: 40.0, w: 800.0, h: 600.0, maximized: false },
+        400.0,
+        300.0,
+    )
+    assert(WindowBoundsStore.is_bounds_on_displays(restored_main, small.as_slice()))
+    assert(restored_main.x >= 0.0 && restored_main.y >= 0.0)
+    assert(restored_main.w <= 1440.0 && restored_main.h <= 900.0)
+
+    // Maximized window on unplugged display restores maximized on primary display bounds.
+    let restored_pal = decoded.restore_bounds(
+        "palette",
+        small.as_slice(),
+        WindowBounds {},
+        200.0,
+        200.0,
+    )
+    assert(restored_pal.maximized)
+    assert(restored_pal.x == 0.0 && restored_pal.y == 0.0)
+    assert(restored_pal.w == 1440.0 && restored_pal.h == 900.0)
+
+    // End-to-end reopen in DesktopWindowManager using persisted store.
+    let mut mgr2 = DesktopWindowManager.new(single_primary_display())
+    mgr2.load_bounds_store(wire) catch { assert_msg(false, "load_bounds_store failed"); return }
+    let reopened = mgr2.open_window("main", WindowConfig {
+        title: "Kova Studio",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 10.0, y: 10.0, w: 600.0, h: 400.0, maximized: false },
+        min_w: 400.0,
+        min_h: 300.0,
+    }, true) catch { assert_msg(false, "reopen main failed"); return }
+    let r = mgr2.get(reopened) ?? { assert_msg(false, "reopened missing"); return }
+    assert(r.bounds.w == 1440.0 && r.bounds.h == 900.0)
+    assert(!r.bounds.maximized)
+
+    // Snapshot restore onto smaller display also clamps cleanly.
+    let snap = mgr2.encode_snapshot()
+    let restored_mgr = DesktopWindowManager.restore_snapshot(snap, single_primary_display()) catch {
+        assert_msg(false, "restore_snapshot failed")
+        return
+    }
+    assert_eq(restored_mgr.active_count(), 1)
+    let rmeta = restored_mgr.get_meta(reopened) ?? { assert_msg(false, "rmeta missing"); return }
+    assert_eq(rmeta.dpi, 192)
+    assert(DEFAULT_BASE_DPI == 96)
+}
+
+// =============================================================================
+// 5. Regression: Maximize Restore Persistence & Unplug Clamp (P1-1 / P2-1)
+// =============================================================================
+
+@test("maximized window preserves pre-maximize restored bounds across persistence and monitor unplug")
+fn test_maximize_restore_persistence_and_unplug_clamp() -> void {
+    let mut mgr = DesktopWindowManager.new(dual_display_setup())
+    let wid = mgr.open_window("studio", WindowConfig {
+        title: "Studio",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 2100.0, y: 140.0, w: 920.0, h: 640.0, maximized: false },
+        min_w: 320.0,
+        min_h: 240.0,
+    }, false) catch { assert_msg(false, "open studio failed"); return }
+
+    // Maximize on display 2.
+    let maxed = mgr.toggle_maximize(wid) catch { assert_msg(false, "maximize failed"); return }
+    assert(maxed.maximized)
+    assert(maxed.w == 2560.0 && maxed.h == 1440.0)
+
+    // Persist bounds store and reopen in a new DesktopWindowManager on same displays.
+    let wire = mgr.encode_bounds_store()
+    let mut mgr2 = DesktopWindowManager.new(dual_display_setup())
+    mgr2.load_bounds_store(wire) catch { assert_msg(false, "load store failed"); return }
+    let wid2 = mgr2.open_window("studio", WindowConfig {
+        title: "Studio",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 10.0, y: 10.0, w: 500.0, h: 400.0, maximized: false },
+        min_w: 320.0,
+        min_h: 240.0,
+    }, true) catch { assert_msg(false, "reopen studio failed"); return }
+
+    let r2 = mgr2.get(wid2) ?? { assert_msg(false, "studio missing"); return }
+    assert(r2.bounds.maximized)
+
+    // Unmaximize restores exact pre-maximize normal dimensions (920x640 at 2100,140).
+    let unmaxed = mgr2.toggle_maximize(wid2) catch { assert_msg(false, "unmaximize failed"); return }
+    assert(!unmaxed.maximized)
+    assert(unmaxed.x == 2100.0 && unmaxed.y == 140.0)
+    assert(unmaxed.w == 920.0 && unmaxed.h == 640.0)
+
+    // Re-maximize, then unplug external display 2 -> unmaximize must clamp restored bounds onto 1440x900 primary.
+    let _ = mgr2.toggle_maximize(wid2) catch { assert_msg(false, "re-maximize failed"); return }
+    let _ = mgr2.update_displays(single_1x_primary_display())
+    let unmaxed_small = mgr2.toggle_maximize(wid2) catch { assert_msg(false, "unmaximize after unplug failed"); return }
+    assert(!unmaxed_small.maximized)
+    assert(unmaxed_small.x >= 0.0 && unmaxed_small.y >= 0.0)
+    assert(unmaxed_small.x + unmaxed_small.w <= 1440.0)
+    assert(unmaxed_small.y + unmaxed_small.h <= 900.0)
+    assert(unmaxed_small.w == 920.0 && unmaxed_small.h == 640.0)
+}
+
+// =============================================================================
+// 6. Regression: open_frameless Restores Persisted Position (P1-1 / P2-1)
+// =============================================================================
+
+@test("open_frameless restores saved bounds instead of overwriting with default bounds")
+fn test_open_frameless_restores_persisted_bounds() -> void {
+    let mut mgr = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 1.0)
+    let chrome = FramelessChromeSpec.standard_frameless(36.0, 6.0)
+    let fid1 = mgr.open_frameless(
+        "frameless_app",
+        "App",
+        WindowBounds { x: 100.0, y: 100.0, w: 800.0, h: 600.0, maximized: false },
+        true,
+        chrome,
+    ) catch { assert_msg(false, "open_frameless 1 failed"); return }
+
+    let moved = WindowBounds { x: 320.0, y: 210.0, w: 960.0, h: 700.0, maximized: false }
+    let _ = mgr.set_bounds(fid1, moved) catch { assert_msg(false, "move frameless failed"); return }
+    mgr.request_close(fid1) catch { assert_msg(false, "close frameless failed"); return }
+
+    // Reopen with same key and different initial default bounds -> must restore moved bounds.
+    let fid2 = mgr.open_frameless(
+        "frameless_app",
+        "App",
+        WindowBounds { x: 20.0, y: 20.0, w: 500.0, h: 400.0, maximized: false },
+        true,
+        chrome,
+    ) catch { assert_msg(false, "open_frameless 2 failed"); return }
+    let rec2 = mgr.get(fid2) ?? { assert_msg(false, "fid2 missing"); return }
+    assert(rec2.bounds.x == 320.0 && rec2.bounds.y == 210.0)
+    assert(rec2.bounds.w == 960.0 && rec2.bounds.h == 700.0)
+}
+
+// =============================================================================
+// 7. Regression: Cascade Close Persistence, Real Closed Bounds & CloseVetoed DPI (P1-2 / P2-1)
+// =============================================================================
+
+@test("cascade close persists child bounds, emits real closed bounds, and CloseVetoed carries real DPI")
+fn test_cascade_close_persistence_and_event_fidelity() -> void {
+    let mut mgr = DesktopWindowManager.new(dual_display_setup())
+    let main_id = mgr.open_window("main_win", WindowConfig {
+        title: "Main",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 2000.0, y: 100.0, w: 1000.0, h: 700.0, maximized: false },
+        close_veto_enabled: true,
+    }, false) catch { assert_msg(false, "open main failed"); return }
+
+    let child_id = mgr.open_window("child_tool", WindowConfig {
+        title: "Child",
+        kind: WindowKind.Tool,
+        bounds: WindowBounds { x: 2150.0, y: 180.0, w: 400.0, h: 500.0, maximized: false },
+        parent: Some(main_id),
+    }, false) catch { assert_msg(false, "open child failed"); return }
+
+    // Move child directly in state (simulating platform resize) and maximize main.
+    let _ = mgr.set_bounds(child_id, WindowBounds { x: 2300.0, y: 240.0, w: 460.0, h: 540.0, maximized: false }) catch {
+        assert_msg(false, "move child failed")
+        return
+    }
+    let _ = mgr.toggle_maximize(main_id) catch { assert_msg(false, "max main failed"); return }
+    let _ = mgr.drain_events()
+
+    // Vetoed request_close on display 2 (2.0x / 192 DPI) must emit CloseVetoed with real DPI & scale.
+    match mgr.request_close(main_id) {
+        Err(.CloseVetoed(_)) => {},
+        _ => { assert_msg(false, "expected CloseVetoed") },
+    }
+    let veto_evs = mgr.drain_events()
+    assert_eq(veto_evs.len(), 1)
+    assert(veto_evs.index_get(0).kind.equals(DesktopWindowEventKind.CloseVetoed))
+    assert_eq(veto_evs.index_get(0).dpi, 192)
+    assert(veto_evs.index_get(0).scale_factor == 2.0)
+
+    // Remove child entry from bounds_store to prove force_close cascade explicitly persists it.
+    assert(mgr.bounds_store.remove("child_tool"))
+    assert(mgr.bounds_store.get_raw("child_tool").is_none())
+
+    mgr.force_close(main_id) catch { assert_msg(false, "force_close failed"); return }
+
+    // Child bounds must have been persisted on cascade close.
+    let saved_child = mgr.bounds_store.get_raw("child_tool") ?? {
+        assert_msg(false, "child_tool not persisted on cascade close")
+        return
+    }
+    assert(saved_child.bounds.x == 2300.0 && saved_child.bounds.y == 240.0)
+    assert(saved_child.bounds.w == 460.0 && saved_child.bounds.h == 540.0)
+
+    // Closed event for main_id must carry actual maximized bounds at close time, not old restored_bounds.
+    let close_evs = mgr.drain_events()
+    let mut saw_main_closed = false
+    let mut i: i64 = 0
+    while i < close_evs.len() {
+        let ev = close_evs.index_get(i)
+        if ev.kind.equals(DesktopWindowEventKind.Closed) && ev.window_id.id == main_id.id {
+            saw_main_closed = true
+            assert(ev.bounds.maximized)
+            assert(ev.bounds.w == 2560.0 && ev.bounds.h == 1440.0)
+        }
+        i += 1
+    }
+    assert(saw_main_closed)
+}
+
+// =============================================================================
+// 8. Regression: High WindowId Snapshot Restore & Cross-Display DPI Migration (P1-2 / P1-3 / P2-1)
+// =============================================================================
+
+@test("restore_snapshot handles WindowId >= 65536 and update_displays syncs DPI on monitor unplug")
+fn test_high_window_id_snapshot_and_cross_display_dpi_sync() -> void {
+    // Build a valid KWM1 snapshot with WindowId = 100000 (>= 65536).
+    let x_f: f32 = 2100.0
+    let y_f: f32 = 150.0
+    let w_f: f32 = 800.0
+    let h_f: f32 = 600.0
+    let mw_f: f32 = 320.0
+    let mh_f: f32 = 240.0
+    let x_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](x_f)))
+    let y_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](y_f)))
+    let w_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](w_f)))
+    let h_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](h_f)))
+    let mw_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](mw_f)))
+    let mh_bits = fmt_u64(builtin.to[u64](builtin.bitcast[u32](mh_f)))
+    let wire = "KWM1\nM 100005 100000\nW 100000 0 0 " + x_bits + " " + y_bits + " " + w_bits + " " + h_bits +
+               " 0 1 " + mw_bits + " " + mh_bits + " 1 0 HighIdWin\n"
+
+    let mut mgr = DesktopWindowManager.restore_snapshot(wire, dual_display_setup()) catch {
+        assert_msg(false, "restore high id snapshot failed")
+        return
+    }
+    let high_id = WindowId { id: 100000 }
+    let wmeta = mgr.get_meta(high_id) ?? { assert_msg(false, "high_id meta missing"); return }
+    assert_eq(wmeta.display_id, 2)
+    assert_eq(wmeta.dpi, 192)
+    assert(wmeta.scale_factor == 2.0)
+
+    // toggle_maximize and handle_dpi_changed must work on WindowId >= 65536.
+    let maxed = mgr.toggle_maximize(high_id) catch { assert_msg(false, "toggle_maximize high_id failed"); return }
+    assert(maxed.maximized)
+    let _ = mgr.toggle_maximize(high_id) catch { assert_msg(false, "unmaximize high_id failed"); return }
+    let sc = mgr.handle_dpi_changed(high_id, 144, None) catch { assert_msg(false, "dpi high_id failed"); return }
+    assert(sc == 1.5)
+
+    // Unplug display 2 (2.0x) -> migrate onto 1.0x primary display; meta DPI & scale must update to 96 / 1.0.
+    let _ = mgr.drain_events()
+    let _ = mgr.update_displays(single_1x_primary_display())
+    let meta_after = mgr.get_meta(high_id) ?? { assert_msg(false, "meta_after missing"); return }
+    assert_eq(meta_after.display_id, 1)
+    assert_eq(meta_after.dpi, 96)
+    assert(meta_after.scale_factor == 1.0)
+
+    let evs = mgr.drain_events()
+    let mut saw_dpi_sync = false
+    let mut i: i64 = 0
+    while i < evs.len() {
+        let ev = evs.index_get(i)
+        if ev.kind.equals(DesktopWindowEventKind.DpiChanged) && ev.window_id.id == high_id.id && ev.dpi == 96 {
+            saw_dpi_sync = true
+        }
+        i += 1
+    }
+    assert(saw_dpi_sync)
+}
+
+// =============================================================================
+// 9. Regression: NaN/Inf & Huge Resize Border Hit-Test Safety (P1-3 / P2-1)
+// =============================================================================
+
+@test("hit_test_frameless_window safely guards NaN/Inf coordinates and huge resize_border")
+fn test_hit_test_nan_inf_and_border_guards() -> void {
+    let nan_bits: u32 = 2143289344
+    let inf_bits: u32 = 2139095040
+    let neg_inf_bits: u32 = 4286578688
+    let nan_v: f32 = builtin.bitcast[f32](nan_bits) // quiet NaN
+    let inf_v: f32 = builtin.bitcast[f32](inf_bits) // +Inf
+    let neg_inf_v: f32 = builtin.bitcast[f32](neg_inf_bits) // -Inf
+
+    let b = WindowBounds { x: 0.0, y: 0.0, w: 600.0, h: 400.0, maximized: false }
+    let empty_drags = Vec[DragRegion].new()
+    let empty_excludes = Vec[DragRegion].new()
+
+    // NaN / +Inf / -Inf coordinates must return Client even when draggable_background is true.
+    let bg_spec = FramelessChromeSpec {
+        enabled: true,
+        titlebar_height: 36.0,
+        resize_border: 6.0,
+        draggable_background: true,
+    }
+    assert(hit_test_frameless_window(bg_spec, b, true, nan_v, 10.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+    assert(hit_test_frameless_window(bg_spec, b, true, 10.0, nan_v, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+    assert(hit_test_frameless_window(bg_spec, b, true, inf_v, 10.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+    assert(hit_test_frameless_window(bg_spec, b, true, neg_inf_v, 10.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+
+    // +Inf resize_border is ignored (eff_border = 0.0); huge finite resize_border is capped to 25% of min(w,h) = 100.0.
+    let inf_border_spec = FramelessChromeSpec.standard_frameless(36.0, inf_v)
+    assert(hit_test_frameless_window(inf_border_spec, b, true, 300.0, 200.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+    assert(hit_test_frameless_window(inf_border_spec, b, true, 300.0, 18.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Caption))
+
+    let huge_border_spec = FramelessChromeSpec.standard_frameless(36.0, 500.0)
+    // Center point (300, 200) must remain Client, not swallowed by huge resize_border.
+    assert(hit_test_frameless_window(huge_border_spec, b, true, 300.0, 200.0, empty_drags.as_slice(), empty_excludes.as_slice()).equals(NcHitZone.Client))
+
+    // with_primary_display sanitizes invalid dimensions.
+    let mgr_safe = DesktopWindowManager.with_primary_display(nan_v, -10.0, 0.0)
+    let ds = mgr_safe.displays_slice()
+    assert_eq(ds.len(), 1)
+    assert(ds[0].w == 1920.0 && ds[0].h == 1080.0 && ds[0].scale_factor == 1.0)
+}

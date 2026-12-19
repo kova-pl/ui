@@ -98,14 +98,20 @@ let component = HybridComponent[Meter] {
 ## Moving results and draining work
 
 Use [OwnedReply](../x/app/handoff.kova) for byte results. Construct an
-independent buffer with `from_text`, or call `copy_from` while the source
+independent buffer with `from_text`, or call `OwnedReply.copy_from(bytes.as_slice(), budget)` while the source
 Arena is still live. Pass an ancestor as the destination of `transfer`.
 The call consumes its input on success and failure. Destroy the successful
 reply once. The per-transfer limit covers that payload only. The producer
 still owes a final receipt. See [the Arena test](../tests/pure_kova/test_handoff.kova).
 
 Use [Supervisor](../x/app/supervisor.kova) for batches attached to a
-TaskMgr. Give each independently drained group its own scope. Reserve slots
+TaskMgr. Give each independently drained group its own scope. Implement
+`SupervisorJob` with `@io fn run(move self) -> void` on a `Send` record.
+Call `supervisor.spawn(bytes, external, move job)`. Admission consumes the
+job even on failure, so cleanup cannot depend on `run` being called.
+Keep borrowed synchronization handles valid through join. Perform all
+scope transitions on the owner loop. See the [headless example](../examples/desktop_sdk/headless_app_sdk_consumer.kova).
+Reserve slots
 and estimated bytes before spawning. A failed spawn releases both. Inspect
 job state by handle and read group totals through `usage()`. Publish through
 `claim` before joining. A join closes the owner and waits for the batch.
@@ -161,27 +167,19 @@ Pass the resolved editor and its current target ID to `edit`. Observe IME
 updates on the shared DualFocusChannel. Agent edits return false during
 preedit. Retry only if the target and edit are still current.
 
-On the Web, import `bindHybrid` from `@kova-pl/ui-web-runtime/hybrid` or
-from the bundle's `kova-ui-hybrid.mjs`. Bind the foreground canvas after
-resume. Return true synchronously to consume an event and capture a pressed
+On the Web, import `bindCanvasInput` from `@kova-pl/ui-web-runtime/input` or
+from the bundle's `kova-ui-input.mjs`. Bind the foreground canvas after
+mount. Return true synchronously to consume an event and capture a pressed
 pointer. Call the returned disposer before removing the node. The adapter
 uses CSS pixels and preserves native wheel units. Leave transforms, native
 input and shader replay to their respective hosts.
 
-## Incremental updates
+## View artifacts
 
-[ViewPlan](../x/view_backend/incremental.kova) inspects a verified native
-KVW1 artifact in the compiler arena. Provide the props schema revision and
-the same host registry used during verification. At replacement, compare
-the new plan with `reusable`. Reject reuse if the digest, schema, UiKey
-or owner generation changed. Never retain a site past the module lifetime.
-
-Pass changed field import indices to `visit`. The synchronous consumer gets
-each affected site once, in program order. The counters describe selected
-bindings by dirty tier. Measure actual paint separately in the renderer.
-Unknown imports, structural changes, child invocation or instance replacement
-request a full rebuild before any callback. Web builds compare KVW1 bytes
-before writing. This preserves identical files but still runs lowering.
+The Web bundler serializes each view as `<view_id>.view.json` and publishes
+an agent sidecar for views with agent descriptors. Unchanged ViewHIR files
+retain their modification times. The dev host checks the artifact digest
+before parsing a replacement and again when reloading it.
 
 ## Running the checks
 

@@ -1,0 +1,101 @@
+//! Independent monospaced row estimates for virtual lists. Keep variable-width
+//! font shaping and the mutable prefix tree outside the measurement kernel.
+package x.ui.surfaces.line_layout
+
+import std.collections.{Vec}
+import std.iter.par.{ParErr, ParOptions, par_map_into}
+import x.infra.text.unicode_grapheme.{
+    Uax29State, classify_gcb, decode_utf8_at_str, is_east_asian_wide, step_uax29,
+}
+
+/// Each grapheme occupies one cell, or two for a wide leading scalar.
+/// CR, LF and CRLF start a fresh line. Empty text occupies one line.
+/// A narrow viewport still fits a single wide grapheme without splitting it.
+@no_suspend
+pub fn row_height(text: String, columns: i64, line_height: f32) -> f32 {
+    let width = if columns < 1 { 1 } else { columns }
+    let mut lines: i64 = 1
+    let mut used: i64 = 0
+    let mut state = Uax29State {}
+    let mut offset: i64 = 0
+    let len = text.as_bytes().len()
+    while offset < len {
+        let (cp, size) = decode_utf8_at_str(text, offset)
+        let (boundary, next) = step_uax29(state, classify_gcb(cp))
+        offset += size
+        state = next
+        if !boundary { continue }
+        if cp == 10 || cp == 13 {
+            lines += 1
+            used = 0
+            continue
+        }
+        let cells: i64 = if is_east_asian_wide(cp) { 2 } else { 1 }
+        if used > 0 && used + cells > width {
+            lines += 1
+            used = 0
+        }
+        used += cells
+    }
+    return builtin.lossy_to[f32](lines) * line_height
+}
+
+pub fn measure_rows_serial(texts: []String, columns: i64, line_height: f32) -> Vec[f32] {
+    let mut heights = Vec[f32].with_capacity(texts.len())
+    for i in 0..texts.len() {
+        heights.push(row_height(texts[i], columns, line_height))
+    }
+    return heights
+}
+
+/// Explicit worker budget for offline layout. An unsuccessful batch never
+/// publishes partially initialized heights to the list.
+@io
+pub fn measure_rows_parallel(texts: []String, columns: i64, line_height: f32,
+    workers: i64,
+) -> Result[Vec[f32], ParErr] {
+    let mut heights = Vec[f32].try_with_capacity(texts.len()) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..texts.len() { heights.push(0.0) }
+    let options = ParOptions { workers: workers, chunk_size: 64, scratch_bytes: 65536 }
+    par_map_into[String, f32](texts, heights.as_mut_slice(), options, |text| {
+        return row_height(text, columns, line_height)
+    })?
+    return Ok(move heights)
+}
+
+// A worker owns whole rows, so one oversized row cannot buy a parallel batch.
+// Discount short rows where the per-result evacuation dominates decoding.
+fn enough_work(texts: []String) -> bool {
+    if texts.len() < 2048 { return false }
+    // Inspect one row from each of 32 equal regions before doing a full
+    // scan. Missing sparse long rows only keeps the serial implementation.
+    let stride = texts.len() / 32
+    let mut short_only = true
+    for i in 0..32 {
+        let sample = texts[i * stride]
+        if sample.as_bytes().len() >= 8 {
+            short_only = false
+            break
+        }
+    }
+    if short_only { return false }
+    let mut remaining: i64 = 524288
+    for i in 0..texts.len() {
+        let text = texts[i]
+        let size = text.as_bytes().len()
+        if size < 8 { continue }
+        remaining -= if size > 512 { 512 } else { size }
+        if remaining <= 0 { return true }
+    }
+    return false
+}
+
+/// Measure one immutable batch before publishing heights on the UI thread.
+/// Synchronous. For large lists run at load or reflow, never on each scroll.
+@io
+pub fn measure_rows(texts: []String, columns: i64, line_height: f32) -> Result[Vec[f32], ParErr] {
+    if enough_work(texts) {
+        return measure_rows_parallel(texts, columns, line_height, 4)
+    }
+    return Ok(measure_rows_serial(texts, columns, line_height))
+}

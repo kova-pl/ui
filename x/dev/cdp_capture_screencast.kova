@@ -1,0 +1,1337 @@
+//! Native capture RGBA rasterizer, PAL PNG encoding, screencast streaming,
+//! and `KovaDev.*` capture/screencast handlers for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+// ============================================================================
+// Subsystem 5: RGBA Rasterizer & PAL PNG Capture Helpers
+// ============================================================================
+
+struct RgbaColor {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+fn fill_rect_rgba_ptr(
+    buf_ptr: usize,
+    img_w: i64,
+    img_h: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    c: RgbaColor,
+) -> void {
+    if buf_ptr == 0 || img_w <= 0 || img_h <= 0 { return }
+    let cx0 = ch_clamp_i64(x0, 0, img_w)
+    let cy0 = ch_clamp_i64(y0, 0, img_h)
+    let cx1 = ch_clamp_i64(x1, 0, img_w)
+    let cy1 = ch_clamp_i64(y1, 0, img_h)
+    let mut y = cy0
+    while y < cy1 {
+        let row_off = builtin.lossy_to[usize]((y * img_w) * 4)
+        let mut x = cx0
+        while x < cx1 {
+            let p = buf_ptr.wrapping_add(row_off).wrapping_add(builtin.lossy_to[usize](x * 4))
+            unsafe {
+                ptr_store[u8](builtin.lossy_to[i64](p), 0, c.r)
+                ptr_store[u8](builtin.lossy_to[i64](p.wrapping_add(1)), 0, c.g)
+                ptr_store[u8](builtin.lossy_to[i64](p.wrapping_add(2)), 0, c.b)
+                ptr_store[u8](builtin.lossy_to[i64](p.wrapping_add(3)), 0, c.a)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn stamp_text_glyphs_ptr(
+    buf_ptr: usize,
+    img_w: i64,
+    img_h: i64,
+    box_x0: i64,
+    box_y0: i64,
+    box_x1: i64,
+    box_y1: i64,
+    text: String,
+    scale: f64,
+    fg: RgbaColor,
+) -> void {
+    let cell_w = max_i64(1, builtin.lossy_to[i64]((5.0 * scale).round()))
+    let cell_h = max_i64(1, builtin.lossy_to[i64]((8.0 * scale).round()))
+    let pad = max_i64(1, builtin.lossy_to[i64]((4.0 * scale).round()))
+    let gap = max_i64(1, builtin.lossy_to[i64]((1.0 * scale).round()))
+    let mut pen_x = box_x0 + pad
+    let pen_y = box_y0 + pad
+    if pen_y + cell_h > box_y1 { return }
+
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        if pen_x + cell_w > box_x1 { break }
+        let ch = builtin.lossy_to[u32](byte_at(text, i))
+        if ch != 32 {
+            let bits = (ch.wrapping_mul(2654435761)) | 0x8001
+            let mut gy: i64 = 0
+            while gy < 4 {
+                let mut gx: i64 = 0
+                while gx < 4 {
+                    let shift = builtin.lossy_to[u32](gy * 4 + gx)
+                    if ((bits >> shift) & 1) != 0 {
+                        let px0 = pen_x + (gx * cell_w) / 4
+                        let py0 = pen_y + (gy * cell_h) / 4
+                        let px1 = min_i64(box_x1, px0 + max_i64(1, cell_w / 4))
+                        let py1 = min_i64(box_y1, py0 + max_i64(1, cell_h / 4))
+                        fill_rect_rgba_ptr(buf_ptr, img_w, img_h, px0, py0, px1, py1, fg)
+                    }
+                    gx = gx + 1
+                }
+                gy = gy + 1
+            }
+        }
+        pen_x = pen_x + cell_w + gap
+        i = i + 1
+    }
+}
+
+fn blit_drawn_surface_rgba_ptr(
+    dst_ptr: usize,
+    dst_w: u32,
+    dst_h: u32,
+    clip_x0: f64,
+    clip_y0: f64,
+    eff_scale: f64,
+    hcfg: HeadlessCaptureConfig,
+) -> void {
+    if !hcfg.has_drawn_surface || hcfg.drawn_width == 0 || hcfg.drawn_height == 0 || hcfg.drawn_rgba_ptr == 0 {
+        return
+    }
+    let expected = (hcfg.drawn_width as usize).wrapping_mul(hcfg.drawn_height as usize).wrapping_mul(4)
+    if hcfg.drawn_rgba_len < expected { return }
+    let dw = dst_w as i64
+    let dh = dst_h as i64
+
+    let mut sy: u32 = 0
+    while sy < hcfg.drawn_height {
+        let ly0 = (hcfg.drawn_y + sy) as f64
+        let ly1 = ly0 + 1.0
+        let py0 = ch_clamp_i64(builtin.lossy_to[i64](((ly0 - clip_y0) * eff_scale).floor()), 0, dh)
+        let py1 = ch_clamp_i64(builtin.lossy_to[i64](((ly1 - clip_y0) * eff_scale).ceil()), 0, dh)
+        if py1 > py0 {
+            let mut sx: u32 = 0
+            while sx < hcfg.drawn_width {
+                let lx0 = (hcfg.drawn_x + sx) as f64
+                let lx1 = lx0 + 1.0
+                let px0 = ch_clamp_i64(builtin.lossy_to[i64](((lx0 - clip_x0) * eff_scale).floor()), 0, dw)
+                let px1 = ch_clamp_i64(builtin.lossy_to[i64](((lx1 - clip_x0) * eff_scale).ceil()), 0, dw)
+                if px1 > px0 {
+                    let sidx = ((sy as usize).wrapping_mul(hcfg.drawn_width as usize).wrapping_add(sx as usize)).wrapping_mul(4)
+                    let sp = hcfg.drawn_rgba_ptr.wrapping_add(sidx)
+                    let r = unsafe { ptr_load[u8](builtin.lossy_to[i64](sp), 0) }
+                    let g = unsafe { ptr_load[u8](builtin.lossy_to[i64](sp.wrapping_add(1)), 0) }
+                    let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](sp.wrapping_add(2)), 0) }
+                    let a = unsafe { ptr_load[u8](builtin.lossy_to[i64](sp.wrapping_add(3)), 0) }
+                    fill_rect_rgba_ptr(dst_ptr, dw, dh, px0, py0, px1, py1, RgbaColor { r: r, g: g, b: b, a: a })
+                }
+                sx = sx + 1
+            }
+        }
+        sy = sy + 1
+    }
+}
+
+fn rasterize_paint_pass_ptr(
+    out_ptr: usize,
+    iw: i64,
+    ih: i64,
+    nodes: []DevSceneNodeSnapshot,
+    popup_open: bool,
+    clip_x0: f64,
+    clip_y0: f64,
+    eff_scale: f64,
+    hcfg: HeadlessCaptureConfig,
+    overlay_pass: bool,
+) -> void {
+    let mut t_idx: i64 = 0
+    while t_idx < nodes.len() {
+        let chain = build_ancestor_idx_chain(nodes, t_idx)
+        let mut inside_overlay = false
+        let mut ci: i64 = 0
+        while ci < chain.len() {
+            let cidx = chain.index_get(ci)
+            if nodes[cidx].primitive == "OVERLAY" || nodes[cidx].role == "dialog" {
+                inside_overlay = true
+            }
+            ci = ci + 1
+        }
+        if inside_overlay == overlay_pass && (!inside_overlay || popup_open) {
+            let mut origin_x = 0.0
+            let mut origin_y = 0.0
+            let mut anc_x0 = -1000000000.0
+            let mut anc_y0 = -1000000000.0
+            let mut anc_x1 = 1000000000.0
+            let mut anc_y1 = 1000000000.0
+
+            let mut i: i64 = 0
+            while i < chain.len() {
+                let nidx = chain.index_get(i)
+                let mut nx = origin_x + nodes[nidx].local_x
+                let mut ny = origin_y + nodes[nidx].local_y
+                let mut nw = nodes[nidx].width
+                let mut nh = nodes[nidx].height
+                if nodes[nidx].primitive == "OVERLAY" || nodes[nidx].role == "dialog" {
+                    nx = 0.0
+                    ny = 0.0
+                    nw = max_f64(nw, 320.0)
+                    nh = max_f64(nh, 160.0)
+                }
+                if i + 1 == chain.len() {
+                    let vx0 = max_f64(nx, anc_x0)
+                    let vy0 = max_f64(ny, anc_y0)
+                    let vx1 = min_f64(nx + nw, anc_x1)
+                    let vy1 = min_f64(ny + nh, anc_y1)
+                    if vx1 > vx0 && vy1 > vy0 {
+                        let px0 = builtin.lossy_to[i64](((vx0 - clip_x0) * eff_scale).floor())
+                        let py0 = builtin.lossy_to[i64](((vy0 - clip_y0) * eff_scale).floor())
+                        let px1 = builtin.lossy_to[i64](((vx1 - clip_x0) * eff_scale).ceil())
+                        let py1 = builtin.lossy_to[i64](((vy1 - clip_y0) * eff_scale).ceil())
+
+                        let t_peer = nodes[t_idx].native_peer_id
+                        let t_role = nodes[t_idx].role
+                        let t_prim = nodes[t_idx].primitive
+                        let t_val = nodes[t_idx].value
+                        if !hcfg.host_composites_native_islands && byte_len(t_peer) > 0 {
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1, RgbaColor { r: 226, g: 232, b: 240, a: 255 })
+                        } else if t_role == "button" {
+                            let bg = if nodes[t_idx].enabled {
+                                RgbaColor { r: 37, g: 99, b: 235, a: 255 }
+                            } else {
+                                RgbaColor { r: 148, g: 163, b: 184, a: 255 }
+                            }
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1, bg)
+                        } else if t_role == "textbox" || t_prim == "INPUT" {
+                            let border = if nodes[t_idx].focused {
+                                RgbaColor { r: 37, g: 99, b: 235, a: 255 }
+                            } else {
+                                RgbaColor { r: 203, g: 213, b: 225, a: 255 }
+                            }
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1, border)
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0 + 2, py0 + 2, px1 - 2, py1 - 2, RgbaColor { r: 255, g: 255, b: 255, a: 255 })
+                            stamp_text_glyphs_ptr(out_ptr, iw, ih, px0 + 2, py0 + 2, px1 - 2, py1 - 2, t_val, eff_scale, RgbaColor { r: 15, g: 23, b: 42, a: 255 })
+                        } else if t_prim == "SCROLL" {
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1, RgbaColor { r: 241, g: 245, b: 249, a: 255 })
+                        } else if t_role == "listitem" {
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1 - 1, RgbaColor { r: 255, g: 255, b: 255, a: 255 })
+                        } else if t_prim == "OVERLAY" || t_role == "dialog" {
+                            fill_rect_rgba_ptr(out_ptr, iw, ih, px0, py0, px1, py1, RgbaColor { r: 30, g: 41, b: 59, a: 255 })
+                        } else if t_prim == "TEXT" && byte_len(t_val) > 0 {
+                            let fg = if inside_overlay {
+                                RgbaColor { r: 255, g: 255, b: 255, a: 255 }
+                            } else {
+                                RgbaColor { r: 15, g: 23, b: 42, a: 255 }
+                            }
+                            stamp_text_glyphs_ptr(out_ptr, iw, ih, px0, py0, px1, py1, t_val, eff_scale, fg)
+                        }
+                    }
+                    break
+                }
+                if nodes[nidx].clips_children {
+                    anc_x0 = max_f64(anc_x0, nx)
+                    anc_y0 = max_f64(anc_y0, ny)
+                    anc_x1 = min_f64(anc_x1, nx + nw)
+                    anc_y1 = min_f64(anc_y1, ny + nh)
+                }
+                origin_x = nx - nodes[nidx].scroll_x
+                origin_y = ny - nodes[nidx].scroll_y
+                i = i + 1
+            }
+        }
+        t_idx = t_idx + 1
+    }
+}
+
+fn rasterize_scene_rgba_alloc(
+    mut scene_nodes: Vec[DevSceneNodeSnapshot],
+    popup_open: bool,
+    clip_x0: f64,
+    clip_y0: f64,
+    eff_scale: f64,
+    out_w: u32,
+    out_h: u32,
+    hcfg: HeadlessCaptureConfig,
+) -> (usize, usize) {
+    let total_bytes = (out_w as usize).wrapping_mul(out_h as usize).wrapping_mul(4)
+    let out_ptr = unsafe { kova_pal_calloc(total_bytes, 1) }
+    if out_ptr == 0 {
+        return (builtin.lossy_to[usize](0), builtin.lossy_to[usize](0))
+    }
+    let nodes = scene_nodes.as_slice()
+    let iw = out_w as i64
+    let ih = out_h as i64
+    fill_rect_rgba_ptr(out_ptr, iw, ih, 0, 0, iw, ih, RgbaColor { r: 248, g: 250, b: 252, a: 255 })
+    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, popup_open, clip_x0, clip_y0, eff_scale, hcfg, false)
+    blit_drawn_surface_rgba_ptr(out_ptr, out_w, out_h, clip_x0, clip_y0, eff_scale, hcfg)
+    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, popup_open, clip_x0, clip_y0, eff_scale, hcfg, true)
+    return (out_ptr, total_bytes)
+}
+
+fn format_capture_receipt_json(mut f: NativeCaptureFrame) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"ok\":")
+    sb_str(b, if f.ok { "true" } else { "false" })
+    sb_str(b, ",\"cdp_error_code\":")
+    sb_i64(b, f.cdp_error_code as i64)
+    sb_str(b, ",\"error_code\":")
+    append_json_escaped(b, f.error_code)
+    sb_str(b, ",\"diagnostic\":")
+    append_json_escaped(b, f.diagnostic)
+    sb_str(b, ",\"capture_kind\":")
+    append_json_escaped(b, capture_evidence_kind_name(f.capture_kind))
+    sb_str(b, ",\"software_fallback_used\":")
+    sb_str(b, if f.software_fallback_used { "true" } else { "false" })
+    sb_str(b, ",\"ui_clock_ms\":")
+    sb_str(b, u64_to_str(f.ui_clock_ms))
+    sb_str(b, ",\"build_epoch\":")
+    sb_str(b, u64_to_str(f.build_epoch))
+    sb_str(b, ",\"gpu_device_generation\":")
+    sb_str(b, u64_to_str(f.gpu_device_generation))
+    sb_str(b, ",\"gpu_device_lost_recovered\":")
+    sb_str(b, if f.gpu_device_lost_recovered { "true" } else { "false" })
+    sb_str(b, ",\"worktree_id\":")
+    append_json_escaped(b, f.worktree_id)
+    sb_str(b, ",\"application_run_id\":")
+    append_json_escaped(b, f.application_run_id)
+    sb_str(b, ",\"source_revision\":")
+    append_json_escaped(b, f.source_revision)
+    sb_str(b, ",\"build_identity\":")
+    append_json_escaped(b, f.build_identity)
+    sb_str(b, ",\"target_id\":")
+    append_json_escaped(b, f.target_id)
+    sb_str(b, ",\"cdp_session_id\":")
+    append_json_escaped(b, f.cdp_session_id)
+    sb_str(b, ",\"code_epoch\":")
+    sb_str(b, u64_to_str(f.code_epoch))
+    sb_str(b, ",\"state_revision\":")
+    sb_str(b, u64_to_str(f.state_revision))
+    sb_str(b, ",\"frame_id\":")
+    sb_str(b, u64_to_str(f.frame_id))
+    sb_str(b, ",\"encoded_width\":")
+    sb_str(b, u32_to_str(f.encoded_width))
+    sb_str(b, ",\"encoded_height\":")
+    sb_str(b, u32_to_str(f.encoded_height))
+    sb_str(b, ",\"damage_rect\":{\"x\":")
+    sb_str(b, u32_to_str(f.damage_x))
+    sb_str(b, ",\"y\":")
+    sb_str(b, u32_to_str(f.damage_y))
+    sb_str(b, ",\"width\":")
+    sb_str(b, u32_to_str(f.damage_width))
+    sb_str(b, ",\"height\":")
+    sb_str(b, u32_to_str(f.damage_height))
+    sb_str(b, "},\"content_sha256\":")
+    append_json_escaped(b, f.png_sha256)
+    sb_str(b, ",\"rgba_sha256\":")
+    append_json_escaped(b, f.rgba_sha256)
+    sb_str(b, ",\"coherence_mode\":\"atomic\",\"unrendered_native_islands\":[")
+    let mut i: i64 = 0
+    while i < f.unrendered_native_islands.len() {
+        if i > 0 { sb_byte(b, 44) }
+        let h = f.unrendered_native_islands.index_get(i)
+        sb_str(b, "{\"backend_node_id\":")
+        sb_i64(b, h.backend_node_id)
+        sb_str(b, ",\"native_peer_id\":")
+        append_json_escaped(b, h.native_peer_id)
+        sb_str(b, ",\"x\":")
+        sb_str(b, fmt_num(h.x))
+        sb_str(b, ",\"y\":")
+        sb_str(b, fmt_num(h.y))
+        sb_str(b, ",\"width\":")
+        sb_str(b, fmt_num(h.width))
+        sb_str(b, ",\"height\":")
+        sb_str(b, fmt_num(h.height))
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_str(b, "],\"occlusion_regions\":[")
+    let mut j: i64 = 0
+    while j < f.occlusion_regions.len() {
+        if j > 0 { sb_byte(b, 44) }
+        let oc = f.occlusion_regions.index_get(j)
+        sb_str(b, "{\"x\":")
+        sb_str(b, fmt_num(oc.x))
+        sb_str(b, ",\"y\":")
+        sb_str(b, fmt_num(oc.y))
+        sb_str(b, ",\"width\":")
+        sb_str(b, fmt_num(oc.width))
+        sb_str(b, ",\"height\":")
+        sb_str(b, fmt_num(oc.height))
+        sb_str(b, ",\"reason\":")
+        append_json_escaped(b, oc.reason)
+        sb_byte(b, 125)
+        j = j + 1
+    }
+    sb_str(b, "],\"missing_system_effects\":[\"system_window_shadow\",\"ime_candidate_window\",\"os_menu_bar\"]}")
+    return sb_finish(b)
+}
+
+
+
+impl CdpHandlersCell {
+    fn release_capture_buffers(mut self) -> void {
+        let mut i: i64 = 0
+        while i < self.texture_history.len() {
+            let h = self.texture_history.index_get(i)
+            if h.last_rgba_ptr != 0 {
+                unsafe { kova_pal_free(h.last_rgba_ptr) }
+            }
+            i = i + 1
+        }
+        self.texture_history = Vec[TargetTextureHistory].new()
+        if self.drawn_rgba_owned && self.headless_cfg.drawn_rgba_ptr != 0 {
+            unsafe { kova_pal_free(self.headless_cfg.drawn_rgba_ptr) }
+        }
+        self.drawn_rgba_owned = false
+        self.headless_cfg.has_drawn_surface = false
+        self.headless_cfg.drawn_x = 0
+        self.headless_cfg.drawn_y = 0
+        self.headless_cfg.drawn_width = 0
+        self.headless_cfg.drawn_height = 0
+        self.headless_cfg.drawn_rgba_ptr = 0
+        self.headless_cfg.drawn_rgba_len = 0
+    }
+
+    @io
+    fn attach_drawn_surface_readback(
+        mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba_ptr: usize,
+        rgba_len: usize,
+    ) -> void {
+        if self.drawn_rgba_owned && self.headless_cfg.drawn_rgba_ptr != 0 {
+            unsafe { kova_pal_free(self.headless_cfg.drawn_rgba_ptr) }
+        }
+        self.drawn_rgba_owned = false
+        self.headless_cfg.has_drawn_surface = false
+        self.headless_cfg.drawn_x = 0
+        self.headless_cfg.drawn_y = 0
+        self.headless_cfg.drawn_width = 0
+        self.headless_cfg.drawn_height = 0
+        self.headless_cfg.drawn_rgba_ptr = 0
+        self.headless_cfg.drawn_rgba_len = 0
+        let need = (width as usize).wrapping_mul(height as usize).wrapping_mul(4)
+        if width > 0 && height > 0 && rgba_ptr != 0 && rgba_len >= need {
+            let copy_p = unsafe { kova_pal_calloc(need, 1) }
+            if copy_p != 0 {
+                let mut i: usize = 0
+                while i < need {
+                    let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](rgba_ptr.wrapping_add(i)), 0) }
+                    unsafe { ptr_store[u8](builtin.lossy_to[i64](copy_p.wrapping_add(i)), 0, b) }
+                    i = i.wrapping_add(1)
+                }
+                self.drawn_rgba_owned = true
+                self.headless_cfg.has_drawn_surface = true
+                self.headless_cfg.drawn_x = x
+                self.headless_cfg.drawn_y = y
+                self.headless_cfg.drawn_width = width
+                self.headless_cfg.drawn_height = height
+                self.headless_cfg.drawn_rgba_ptr = copy_p
+                self.headless_cfg.drawn_rgba_len = need
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Core Native Frame Capture (`Page.captureScreenshot`, Screencast, Barrier)
+    // ------------------------------------------------------------------------
+
+    fn store_last_capture_receipt(
+        mut self,
+        ok: bool,
+        cdp_error_code: i32,
+        error_code: String,
+        diagnostic: String,
+        capture_kind: CaptureEvidenceKind,
+        software_fallback_used: bool,
+        ui_clock_ms: u64,
+        build_epoch: u64,
+        gpu_device_generation: u64,
+        gpu_device_lost_recovered: bool,
+        move islands: Vec[NativeIslandHoleSpec],
+        move occlusions: Vec[OcclusionRegionSpec],
+        encoded_width: u32,
+        encoded_height: u32,
+        damage_x: u32,
+        damage_y: u32,
+        damage_width: u32,
+        damage_height: u32,
+        rgba_sha256: String,
+        png_sha256: String,
+        worktree_id: String,
+        application_run_id: String,
+        source_revision: String,
+        build_identity: String,
+        target_id: String,
+        cdp_session_id: String,
+        code_epoch: u64,
+        state_revision: u64,
+        frame_id: u64,
+    ) -> void {
+        self.last_capture_receipt = NativeCaptureFrame {
+            ok: ok,
+            cdp_error_code: cdp_error_code,
+            error_code: error_code,
+            diagnostic: diagnostic,
+            capture_kind: capture_kind,
+            software_fallback_used: software_fallback_used,
+            ui_clock_ms: ui_clock_ms,
+            build_epoch: build_epoch,
+            gpu_device_generation: gpu_device_generation,
+            gpu_device_lost_recovered: gpu_device_lost_recovered,
+            unrendered_native_islands: move islands,
+            occlusion_regions: move occlusions,
+            encoded_width: encoded_width,
+            encoded_height: encoded_height,
+            damage_x: damage_x,
+            damage_y: damage_y,
+            damage_width: damage_width,
+            damage_height: damage_height,
+            base64_png: "",
+            rgba_sha256: rgba_sha256,
+            png_sha256: png_sha256,
+            worktree_id: worktree_id,
+            application_run_id: application_run_id,
+            source_revision: source_revision,
+            build_identity: build_identity,
+            target_id: target_id,
+            cdp_session_id: cdp_session_id,
+            code_epoch: code_epoch,
+            state_revision: state_revision,
+            frame_id: frame_id,
+        }
+    }
+
+    @io
+    fn capture_target_frame(
+        mut self,
+        target_id: String,
+        cdp_session_id: String,
+        clip: CaptureClipSpec,
+    ) -> NativeCaptureFrame {
+        let mut out = empty_capture_frame()
+        if !self.session.is_ready() {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_STALE_TARGET_OR_SESSION
+            out.error_code = "STALE_TARGET_OR_SESSION"
+            out.diagnostic = "no active dev host process"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        let cfg = self.session.active_config()
+        let caps = self.session.capabilities()
+        out.worktree_id = cfg.worktree_id
+        out.application_run_id = cfg.application_run_id
+        out.source_revision = cfg.source_revision
+        out.build_identity = cfg.build_identity
+        out.target_id = target_id
+        out.cdp_session_id = cdp_session_id
+        out.code_epoch = self.session.code_epoch()
+        out.build_epoch = self.session.code_epoch()
+        out.state_revision = self.session.state_revision()
+        out.ui_clock_ms = self.headless_cfg.ui_clock_ms
+        out.gpu_device_generation = self.gpu_device_generation
+
+        if caps.backend == "headless_cdp_harness" {
+            out.capture_kind = CaptureEvidenceKind.SimSemanticOnly
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+            out.error_code = "CAPTURE_BACKEND_FAILED"
+            out.diagnostic = "headless_cdp_harness is sim_semantic_only and has no mounted pixel surface"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        if self.inject_backend_failure {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+            out.error_code = "CAPTURE_BACKEND_FAILED"
+            out.diagnostic = "native capture backend readback failed (no silent placeholder)"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        if self.gpu_device_lost {
+            if !self.auto_recover_device_loss {
+                out.ok = false
+                out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+                out.error_code = "GPU_DEVICE_LOST"
+                out.diagnostic = "GPU device lost during capture and auto_recover_device_loss is disabled"
+                self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+                return out
+            }
+            self.gpu_device_lost = false
+            self.gpu_device_generation = self.gpu_device_generation + 1
+            out.gpu_device_generation = self.gpu_device_generation
+            out.gpu_device_lost_recovered = true
+        }
+
+        if !self.headless_cfg.gpu_available && self.headless_cfg.has_unsupported_gpu_only_shader {
+            out.capture_kind = CaptureEvidenceKind.SoftwareReference
+            out.software_fallback_used = true
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPABILITY_UNSUPPORTED
+            out.error_code = "UNSUPPORTED_GPU_ONLY_SHADER_IN_SOFTWARE_FALLBACK"
+            out.diagnostic = "fail-closed: scene requires GPU-only custom shader on runner without GPU"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        let mut nodes = self.session.inspect_scene_nodes(target_id)
+        if nodes.len() == 0 {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_STALE_TARGET_OR_SESSION
+            out.error_code = "STALE_TARGET_OR_SESSION"
+            out.diagnostic = "target window has no live mounted scene"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        let mut ei: i64 = 0
+        while ei < self.explicit_native_islands.len() {
+            let isl = self.explicit_native_islands.index_get(ei)
+            if !isl.composited_by_host || !self.headless_cfg.host_composites_native_islands ||
+               self.headless_cfg.force_offscreen_mode {
+                out.unrendered_native_islands.push(NativeIslandHoleSpec {
+                    backend_node_id: isl.backend_node_id,
+                    native_peer_id: isl.native_peer_id,
+                    x: isl.x,
+                    y: isl.y,
+                    width: isl.width,
+                    height: isl.height,
+                    composited_by_host: false,
+                })
+            }
+            ei = ei + 1
+        }
+
+        if !self.headless_cfg.host_composites_native_islands {
+            let mut ni: i64 = 0
+            let ns_isl = nodes.as_slice()
+            let n_cnt = ns_isl.len()
+            while ni < n_cnt {
+                let n_bid = ns_isl[ni].backend_node_id
+                let n_peer = ns_isl[ni].native_peer_id
+                let n_lx = ns_isl[ni].local_x
+                let n_ly = ns_isl[ni].local_y
+                let n_w = ns_isl[ni].width
+                let n_h = ns_isl[ni].height
+                if byte_len(n_peer) > 0 {
+                    let mut already = false
+                    let mut ui: i64 = 0
+                    while ui < out.unrendered_native_islands.len() {
+                        if out.unrendered_native_islands.index_get(ui).backend_node_id == n_bid {
+                            already = true
+                            break
+                        }
+                        ui = ui + 1
+                    }
+                    if !already {
+                        let (ox, oy) = {
+                            let ns = nodes.as_slice()
+                            let chain = build_ancestor_idx_chain(ns, ni)
+                            let mut acc_x = 0.0
+                            let mut acc_y = 0.0
+                            let mut ci: i64 = 0
+                            while ci + 1 < chain.len() {
+                                let aidx = chain.index_get(ci)
+                                acc_x = acc_x + ns[aidx].local_x - ns[aidx].scroll_x
+                                acc_y = acc_y + ns[aidx].local_y - ns[aidx].scroll_y
+                                ci = ci + 1
+                            }
+                            (acc_x, acc_y)
+                        }
+                        out.unrendered_native_islands.push(NativeIslandHoleSpec {
+                            backend_node_id: n_bid,
+                            native_peer_id: n_peer,
+                            x: ox + n_lx,
+                            y: oy + n_ly,
+                            width: n_w,
+                            height: n_h,
+                            composited_by_host: false,
+                        })
+                    }
+                }
+                ni = ni + 1
+            }
+        }
+        out.occlusion_regions = self.explicit_occlusions.clone()
+
+        let window_server_ok = caps.graphics_probe.window_server_available && !self.headless_cfg.force_offscreen_mode
+        let has_unrendered = out.unrendered_native_islands.len() > 0
+        if self.headless_cfg.require_real_native_window && (!window_server_ok || has_unrendered) {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPABILITY_UNSUPPORTED
+            out.error_code = if has_unrendered {
+                "HONESTY_VIOLATION_UNRENDERED_NATIVE_ISLANDS"
+            } else {
+                "WINDOW_SERVER_UNAVAILABLE_FOR_REAL_NATIVE"
+            }
+            out.diagnostic = if has_unrendered {
+                "refused to label hybrid snapshot with unrendered native islands as RealNativeWindow"
+            } else {
+                "RealNativeWindow requested without active WindowServer compositor"
+            }
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+
+        if window_server_ok && !has_unrendered && self.headless_cfg.gpu_available {
+            out.capture_kind = CaptureEvidenceKind.RealNativeWindow
+            out.software_fallback_used = false
+        } else if self.headless_cfg.gpu_available {
+            out.capture_kind = CaptureEvidenceKind.GpuOffscreen
+            out.software_fallback_used = false
+        } else {
+            out.capture_kind = CaptureEvidenceKind.SoftwareReference
+            out.software_fallback_used = true
+        }
+
+        let vw = if cfg.window_width > 0 { cfg.window_width as f64 } else { 720.0 }
+        let vh = if cfg.window_height > 0 { cfg.window_height as f64 } else { 520.0 }
+        let mut cx0 = 0.0
+        let mut cy0 = 0.0
+        let mut cx1 = vw
+        let mut cy1 = vh
+        let mut cscale = if clip.device_scale_factor > 0.0 { clip.device_scale_factor } else { 1.0 }
+
+        if clip.has_clip {
+            if clip.width <= 0.0 || clip.height <= 0.0 || clip.scale <= 0.0 {
+                out.ok = false
+                out.cdp_error_code = CDP_ERR_COORDINATE_OUT_OF_CLIP
+                out.error_code = "COORDINATE_OUT_OF_CLIP"
+                out.diagnostic = "clip width, height, and scale must be > 0"
+                self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+                return out
+            }
+            cx0 = max_f64(0.0, clip.x)
+            cy0 = max_f64(0.0, clip.y)
+            cx1 = min_f64(vw, clip.x + clip.width)
+            cy1 = min_f64(vh, clip.y + clip.height)
+            if cx1 <= cx0 || cy1 <= cy0 {
+                out.ok = false
+                out.cdp_error_code = CDP_ERR_COORDINATE_OUT_OF_CLIP
+                out.error_code = "COORDINATE_OUT_OF_CLIP"
+                out.diagnostic = "requested clip rect falls completely outside target viewport"
+                self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+                return out
+            }
+            cscale = cscale * clip.scale
+        }
+
+        let raw_ew = max_i64(1, builtin.lossy_to[i64](((cx1 - cx0) * cscale).ceil()))
+        let raw_eh = max_i64(1, builtin.lossy_to[i64](((cy1 - cy0) * cscale).ceil()))
+        let enc_w = builtin.lossy_to[u32](raw_ew)
+        let enc_h = builtin.lossy_to[u32](raw_eh)
+
+        let hist_key = cfg.application_run_id + ":" + target_id
+        let mut h_idx: i64 = -1
+        let mut hi: i64 = 0
+        while hi < self.texture_history.len() {
+            if self.texture_history.index_get(hi).hist_key == hist_key {
+                h_idx = hi
+                break
+            }
+            hi = hi + 1
+        }
+
+        if self.inject_stale_texture_reuse && h_idx >= 0 {
+            let prev_h = self.texture_history.index_get(h_idx)
+            if out.state_revision > prev_h.state_revision || out.code_epoch > prev_h.code_epoch {
+                out.ok = false
+                out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+                out.error_code = "CAPTURE_BACKEND_FAILED"
+                out.diagnostic = "STALE_TEXTURE_GUARD: refused old texture under advanced state/code revision"
+                self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+                return out
+            }
+        }
+
+        let snap = self.session.app_snapshot(target_id)
+        let (rgba_ptr, rgba_len) = rasterize_scene_rgba_alloc(
+            mut nodes, snap.popup_open, cx0, cy0, cscale, enc_w, enc_h, self.headless_cfg,
+        )
+        if rgba_ptr == 0 || rgba_len == 0 {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+            out.error_code = "CAPTURE_BACKEND_FAILED"
+            out.diagnostic = "RGBA raster buffer allocation failed"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return out
+        }
+        out.encoded_width = enc_w
+        out.encoded_height = enc_h
+        out.rgba_sha256 = sha256_hex_ptr(rgba_ptr, rgba_len)
+
+        if h_idx < 0 {
+            out.damage_x = 0
+            out.damage_y = 0
+            out.damage_width = enc_w
+            out.damage_height = enc_h
+        } else {
+            let prev_h = self.texture_history.index_get(h_idx)
+            if prev_h.width != enc_w || prev_h.height != enc_h || prev_h.last_rgba_len != rgba_len || prev_h.last_rgba_ptr == 0 {
+                out.damage_x = 0
+                out.damage_y = 0
+                out.damage_width = enc_w
+                out.damage_height = enc_h
+            } else if prev_h.rgba_sha256 == out.rgba_sha256 {
+                out.damage_x = 0
+                out.damage_y = 0
+                out.damage_width = 0
+                out.damage_height = 0
+            } else {
+                let mut min_x: u32 = enc_w
+                let mut min_y: u32 = enc_h
+                let mut max_x: u32 = 0
+                let mut max_y: u32 = 0
+                let mut any = false
+                let mut py: u32 = 0
+                while py < enc_h {
+                    let roff = (py as usize).wrapping_mul(enc_w as usize).wrapping_mul(4)
+                    let mut px: u32 = 0
+                    while px < enc_w {
+                        let p = roff.wrapping_add((px as usize).wrapping_mul(4))
+                        let c_px = unsafe { ptr_load[u32](builtin.lossy_to[i64](rgba_ptr.wrapping_add(p)), 0) }
+                        let o_px = unsafe { ptr_load[u32](builtin.lossy_to[i64](prev_h.last_rgba_ptr.wrapping_add(p)), 0) }
+                        if c_px != o_px {
+                            any = true
+                            if px < min_x { min_x = px }
+                            if py < min_y { min_y = py }
+                            if px > max_x { max_x = px }
+                            if py > max_y { max_y = py }
+                        }
+                        px = px + 1
+                    }
+                    py = py + 1
+                }
+                if any {
+                    out.damage_x = min_x
+                    out.damage_y = min_y
+                    out.damage_width = (max_x - min_x) + 1
+                    out.damage_height = (max_y - min_y) + 1
+                }
+            }
+        }
+
+        let proc_fid = self.session.frame_id()
+        let mut next_fid: u64 = if proc_fid > 1 { proc_fid } else { builtin.lossy_to[u64](1) }
+        if h_idx >= 0 {
+            let prev_h = self.texture_history.index_get(h_idx)
+            if prev_h.rgba_sha256 == out.rgba_sha256 &&
+               prev_h.code_epoch == out.code_epoch &&
+               prev_h.state_revision == out.state_revision &&
+               !out.gpu_device_lost_recovered {
+                next_fid = prev_h.published_frame_id
+            } else if prev_h.published_frame_id + 1 > next_fid {
+                next_fid = prev_h.published_frame_id + 1
+            }
+        }
+        out.frame_id = next_fid
+
+        let png_len_box = unsafe { kova_pal_calloc(1, 8) }
+        let png_ptr = unsafe { kova_pal_encode_png_rgba(rgba_ptr, enc_w, enc_h, png_len_box) }
+        let png_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](png_len_box), 0) }
+        unsafe { kova_pal_free(png_len_box) }
+        out.png_sha256 = sha256_hex_ptr(png_ptr, png_len)
+        out.base64_png = base64_encode_ptr(png_ptr, png_len)
+        if png_ptr != 0 {
+            unsafe { kova_pal_free(png_ptr) }
+        }
+
+        out.ok = true
+        out.diagnostic = match out.capture_kind {
+            CaptureEvidenceKind.RealNativeWindow => "captured_retained_host_surface",
+            CaptureEvidenceKind.GpuOffscreen => "captured_headless_gpu_offscreen_surface",
+            _ => "captured_headless_software_reference_surface",
+        }
+
+        if !clip.has_clip {
+            let new_hist = TargetTextureHistory {
+                hist_key: hist_key,
+                width: enc_w,
+                height: enc_h,
+                code_epoch: out.code_epoch,
+                state_revision: out.state_revision,
+                published_frame_id: out.frame_id,
+                rgba_sha256: out.rgba_sha256,
+                last_rgba_ptr: rgba_ptr,
+                last_rgba_len: rgba_len,
+            }
+            if h_idx >= 0 {
+                let old_h = self.texture_history.index_get(h_idx)
+                if old_h.last_rgba_ptr != 0 && old_h.last_rgba_ptr != rgba_ptr {
+                    unsafe { kova_pal_free(old_h.last_rgba_ptr) }
+                }
+                let _ = self.texture_history.set(h_idx, new_hist)
+            } else {
+                self.texture_history.push(new_hist)
+            }
+        } else if rgba_ptr != 0 {
+            unsafe { kova_pal_free(rgba_ptr) }
+        }
+
+        self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+        return out
+    }
+
+    // ------------------------------------------------------------------------
+    // Screencast Sampling & Pumping
+    // ------------------------------------------------------------------------
+
+    fn sample_stream_at_index(
+        mut self,
+        stream_idx: i64,
+        force_initial: bool,
+        mut out_events: Vec[CdpOutboundEvent],
+    ) -> (bool, i32, String) {
+        let (s0_act, s0_mw, s0_mh, s0_tid, s0_sid) = {
+            if stream_idx < 0 || stream_idx >= self.streams.len() {
+                return (true, 0, "")
+            }
+            let ss = self.streams.as_slice()
+            (ss[stream_idx].active, ss[stream_idx].max_width, ss[stream_idx].max_height, ss[stream_idx].target_id, ss[stream_idx].cdp_session_id)
+        }
+        if !s0_act {
+            return (true, 0, "")
+        }
+
+        let cfg = self.session.active_config()
+        let vw = if cfg.window_width > 0 { cfg.window_width as f64 } else { 720.0 }
+        let vh = if cfg.window_height > 0 { cfg.window_height as f64 } else { 520.0 }
+
+        let mut clip = default_capture_clip()
+        if s0_mw > 0 && s0_mh > 0 {
+            let sx = (s0_mw as f64) / vw
+            let sy = (s0_mh as f64) / vh
+            let scale = min_f64(1.0, min_f64(sx, sy))
+            if scale < 0.9999 {
+                clip.has_clip = true
+                clip.x = 0.0
+                clip.y = 0.0
+                clip.width = vw
+                clip.height = vh
+                clip.scale = scale
+            }
+        }
+
+        let prev_rec = {
+            NativeCaptureFrame {
+                ok: self.last_capture_receipt.ok,
+                cdp_error_code: self.last_capture_receipt.cdp_error_code,
+                error_code: self.last_capture_receipt.error_code,
+                diagnostic: self.last_capture_receipt.diagnostic,
+                capture_kind: self.last_capture_receipt.capture_kind,
+                software_fallback_used: self.last_capture_receipt.software_fallback_used,
+                ui_clock_ms: self.last_capture_receipt.ui_clock_ms,
+                build_epoch: self.last_capture_receipt.build_epoch,
+                gpu_device_generation: self.last_capture_receipt.gpu_device_generation,
+                gpu_device_lost_recovered: self.last_capture_receipt.gpu_device_lost_recovered,
+                unrendered_native_islands: self.last_capture_receipt.unrendered_native_islands.clone(),
+                occlusion_regions: self.last_capture_receipt.occlusion_regions.clone(),
+                encoded_width: self.last_capture_receipt.encoded_width,
+                encoded_height: self.last_capture_receipt.encoded_height,
+                damage_x: self.last_capture_receipt.damage_x,
+                damage_y: self.last_capture_receipt.damage_y,
+                damage_width: self.last_capture_receipt.damage_width,
+                damage_height: self.last_capture_receipt.damage_height,
+                base64_png: "",
+                rgba_sha256: self.last_capture_receipt.rgba_sha256,
+                png_sha256: self.last_capture_receipt.png_sha256,
+                worktree_id: self.last_capture_receipt.worktree_id,
+                application_run_id: self.last_capture_receipt.application_run_id,
+                source_revision: self.last_capture_receipt.source_revision,
+                build_identity: self.last_capture_receipt.build_identity,
+                target_id: self.last_capture_receipt.target_id,
+                cdp_session_id: self.last_capture_receipt.cdp_session_id,
+                code_epoch: self.last_capture_receipt.code_epoch,
+                state_revision: self.last_capture_receipt.state_revision,
+                frame_id: self.last_capture_receipt.frame_id,
+            }
+        }
+        let frame = self.capture_target_frame(s0_tid, s0_sid, clip)
+        if !frame.ok {
+            return (false, frame.cdp_error_code, frame.error_code + ": " + frame.diagnostic)
+        }
+
+        let seq = self.next_screencast_frame_seq
+        let mut restore_receipt = false
+        let (early_ret, fseq, s_tid, s_cid, s_sid) = {
+            let mut ss = self.streams.as_mut_slice()
+            let changed = frame.rgba_sha256 != ss[stream_idx].last_emitted_rgba_sha256
+            if !force_initial && !changed && !ss[stream_idx].coalesced_dirty_pending {
+                ss[stream_idx].unchanged_skips = ss[stream_idx].unchanged_skips + 1
+                restore_receipt = true
+                (true, builtin.lossy_to[i64](0), "", builtin.lossy_to[u64](0), "")
+            } else {
+                if changed {
+                    ss[stream_idx].change_seq = ss[stream_idx].change_seq + 1
+                    ss[stream_idx].last_damage_x = frame.damage_x
+                    ss[stream_idx].last_damage_y = frame.damage_y
+                    ss[stream_idx].last_damage_width = frame.damage_width
+                    ss[stream_idx].last_damage_height = frame.damage_height
+                }
+                if !force_initial && ss[stream_idx].every_nth_frame > 1 && (ss[stream_idx].change_seq % (ss[stream_idx].every_nth_frame as u64)) != 0 {
+                    (true, builtin.lossy_to[i64](0), "", builtin.lossy_to[u64](0), "")
+                } else if (builtin.lossy_to[u32](ss[stream_idx].unacked_frame_ids.len())) >= ss[stream_idx].max_unacked_frames {
+                    ss[stream_idx].coalesced_dirty_pending = true
+                    ss[stream_idx].backpressure_coalesced = ss[stream_idx].backpressure_coalesced + 1
+                    (true, builtin.lossy_to[i64](0), "", builtin.lossy_to[u64](0), "")
+                } else {
+                    ss[stream_idx].unacked_frame_ids.push(seq + 0)
+                    ss[stream_idx].coalesced_dirty_pending = false
+                    ss[stream_idx].last_emitted_rgba_sha256 = frame.rgba_sha256
+                    ss[stream_idx].frames_emitted = ss[stream_idx].frames_emitted + 1
+                    (false, seq, ss[stream_idx].target_id, ss[stream_idx].client_id, ss[stream_idx].cdp_session_id)
+                }
+            }
+        }
+        if restore_receipt { self.last_capture_receipt = move prev_rec }
+        if early_ret {
+            return (true, 0, "")
+        }
+
+        self.next_screencast_frame_seq = seq + 1
+        let snap = self.session.app_snapshot(s_tid)
+        let scroll_i = builtin.lossy_to[i64](snap.scroll_y.round())
+        let ts = (builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() })) / 1000000000.0
+        let params = "{\"data\":" + json_quote(frame.base64_png) +
+                     ",\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":" +
+                     u32_to_str(frame.encoded_width) +
+                     ",\"deviceHeight\":" + u32_to_str(frame.encoded_height) +
+                     ",\"scrollOffsetX\":0,\"scrollOffsetY\":" + i64_to_str(scroll_i) +
+                     ",\"timestamp\":" + fmt_f64_fixed(ts, 6) +
+                     "},\"sessionId\":" + i64_to_str(fseq) + "}"
+
+        out_events.push(CdpOutboundEvent {
+            client_id: s_cid,
+            json_payload: format_cdp_session_event("Page.screencastFrame", s_sid, params),
+        })
+        return (true, 0, "")
+    }
+
+    @io
+    fn pump_all_active_streams(mut self) -> Vec[CdpOutboundEvent] {
+        let mut events = Vec[CdpOutboundEvent].new()
+        if !self.session.is_ready() {
+            return events
+        }
+        let n = self.streams.len()
+        let mut i: i64 = 0
+        while i < n {
+            let is_act = {
+                let ss = self.streams.as_slice()
+                ss[i].active
+            }
+            if is_act {
+                let _ = self.sample_stream_at_index(i, false, mut events)
+            }
+            i = i + 1
+        }
+        return events
+    }
+
+
+    @io
+    fn dispatch_kovadev_capture_screencast(mut self, mut ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 5. Native Capture KovaDev Extensions ---
+        if ctx.method == "KovaDev.getLastCaptureReceipt" {
+            return cdp_ok(format_capture_receipt_json(mut self.last_capture_receipt))
+        }
+
+        if ctx.method == "KovaDev.setCaptureFaultInjection" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: controller role required")
+            }
+            self.inject_backend_failure = ctx.doc.flag(ctx.doc.at(p, "failBackend"))
+            self.inject_stale_texture_reuse = ctx.doc.flag(ctx.doc.at(p, "staleTextureReuse"))
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.configureHeadlessCapture" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: controller role required")
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "forceOffscreenMode")) {
+                self.headless_cfg.force_offscreen_mode = ctx.doc.flag(ctx.doc.at(p, "forceOffscreenMode"))
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "gpuAvailable")) {
+                self.headless_cfg.gpu_available = ctx.doc.flag(ctx.doc.at(p, "gpuAvailable"))
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "hasUnsupportedGpuOnlyShader")) {
+                self.headless_cfg.has_unsupported_gpu_only_shader = ctx.doc.flag(ctx.doc.at(p, "hasUnsupportedGpuOnlyShader"))
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "requireRealNativeWindow")) {
+                self.headless_cfg.require_real_native_window = ctx.doc.flag(ctx.doc.at(p, "requireRealNativeWindow"))
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "hostCompositesNativeIslands")) {
+                self.headless_cfg.host_composites_native_islands = ctx.doc.flag(ctx.doc.at(p, "hostCompositesNativeIslands"))
+            }
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.advanceUiClock" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: controller role required")
+            }
+            let target_ms_i = ctx.doc.i64_or(ctx.doc.at(p, "targetMs"), -1)
+            if target_ms_i < 0 || (builtin.lossy_to[u64](target_ms_i)) < self.headless_cfg.ui_clock_ms {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: monotonic non-negative targetMs required")
+            }
+            self.headless_cfg.ui_clock_ms = builtin.lossy_to[u64](target_ms_i)
+            self.headless_cfg.ui_clock_step_seq = self.headless_cfg.ui_clock_step_seq + 1
+            let ms = self.headless_cfg.ui_clock_ms
+            let sseq = self.headless_cfg.ui_clock_step_seq
+            return cdp_ok("{\"ok\":true,\"ui_clock_ms\":" + u64_to_str(ms) + ",\"step_seq\":" + u64_to_str(sseq) + "}")
+        }
+
+        if ctx.method == "KovaDev.setHybridHostEvidence" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: controller role required")
+            }
+            let hc_idx = ctx.doc.at(p, "hostCompositesNativeIslands")
+            let host_comp = !ctx.doc.is_bool(hc_idx) || ctx.doc.flag(hc_idx)
+            let mut islands = Vec[NativeIslandHoleSpec].new()
+            let ni_arr = ctx.doc.at(p, "nativeIslands")
+            if ctx.doc.is_arr(ni_arr) {
+                let items = ctx.doc.items(ni_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let it = items.index_get(i)
+                    let cb_idx = ctx.doc.at(it, "compositedByHost")
+                    islands.push(NativeIslandHoleSpec {
+                        backend_node_id: ctx.doc.i64_or(ctx.doc.at(it, "backendNodeId"), 0),
+                        native_peer_id: ctx.doc.str_or(ctx.doc.at(it, "nativePeerId"), "native_peer"),
+                        x: ctx.doc.f64_or(ctx.doc.at(it, "x"), 0.0),
+                        y: ctx.doc.f64_or(ctx.doc.at(it, "y"), 0.0),
+                        width: ctx.doc.f64_or(ctx.doc.at(it, "width"), 0.0),
+                        height: ctx.doc.f64_or(ctx.doc.at(it, "height"), 0.0),
+                        composited_by_host: !ctx.doc.is_bool(cb_idx) || ctx.doc.flag(cb_idx),
+                    })
+                    i = i + 1
+                }
+            }
+            let mut occlusions = Vec[OcclusionRegionSpec].new()
+            let oc_arr = ctx.doc.at(p, "occlusionRegions")
+            if ctx.doc.is_arr(oc_arr) {
+                let items = ctx.doc.items(oc_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let it = items.index_get(i)
+                    occlusions.push(OcclusionRegionSpec {
+                        x: ctx.doc.f64_or(ctx.doc.at(it, "x"), 0.0),
+                        y: ctx.doc.f64_or(ctx.doc.at(it, "y"), 0.0),
+                        width: ctx.doc.f64_or(ctx.doc.at(it, "width"), 0.0),
+                        height: ctx.doc.f64_or(ctx.doc.at(it, "height"), 0.0),
+                        reason: ctx.doc.str_or(ctx.doc.at(it, "reason"), "system_overlay"),
+                    })
+                    i = i + 1
+                }
+            }
+            self.explicit_native_islands = move islands
+            self.explicit_occlusions = move occlusions
+            self.headless_cfg.host_composites_native_islands = host_comp
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.injectGpuDeviceLoss" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: controller role required")
+            }
+            let ar_idx = ctx.doc.at(p, "autoRecover")
+            let auto_rec = !ctx.doc.is_bool(ar_idx) || ctx.doc.flag(ar_idx)
+            self.gpu_device_lost = true
+            self.auto_recover_device_loss = auto_rec
+            let ggen = self.gpu_device_generation
+            return cdp_ok("{\"ok\":true,\"gpu_device_generation\":" + u64_to_str(ggen) + "}")
+        }
+
+        // --- 6. Screencast KovaDev Extensions ---
+        if ctx.method == "KovaDev.pumpScreencast" {
+            let evs = self.pump_all_active_streams()
+            let cnt = i64_to_str(evs.len())
+            return cdp_ok_with_events("{\"emitted\":" + cnt + "}", evs)
+        }
+
+        if ctx.method == "KovaDev.getScreencastMetrics" {
+            let mut act = false
+            let mut max_unack: u32 = 2
+            let mut nth: u32 = 1
+            let mut unack_cnt: i64 = 0
+            let mut coal_pend = false
+            let mut emitted: u64 = 0
+            let mut acked: u64 = 0
+            let mut skips: u64 = 0
+            let mut bp_coal: u64 = 0
+            let mut dx: u32 = 0
+            let mut dy: u32 = 0
+            let mut dw: u32 = 0
+            let mut dh: u32 = 0
+            let ss_ro = self.streams.as_slice()
+            let mut i: i64 = 0
+            while i < ss_ro.len() {
+                if ss_ro[i].cdp_session_id == ctx.cdp_session_id {
+                    act = ss_ro[i].active
+                    max_unack = ss_ro[i].max_unacked_frames
+                    nth = ss_ro[i].every_nth_frame
+                    unack_cnt = ss_ro[i].unacked_frame_ids.len()
+                    coal_pend = ss_ro[i].coalesced_dirty_pending
+                    emitted = ss_ro[i].frames_emitted
+                    acked = ss_ro[i].frames_acked
+                    skips = ss_ro[i].unchanged_skips
+                    bp_coal = ss_ro[i].backpressure_coalesced
+                    dx = ss_ro[i].last_damage_x
+                    dy = ss_ro[i].last_damage_y
+                    dw = ss_ro[i].last_damage_width
+                    dh = ss_ro[i].last_damage_height
+                    break
+                }
+                i = i + 1
+            }
+            let out = "{\"active\":" + (if act { "true" } else { "false" }) +
+                      ",\"maxUnackedFrames\":" + u32_to_str(max_unack) +
+                      ",\"everyNthFrame\":" + u32_to_str(nth) +
+                      ",\"unackedCount\":" + i64_to_str(unack_cnt) +
+                      ",\"coalescedDirtyPending\":" + (if coal_pend { "true" } else { "false" }) +
+                      ",\"framesEmitted\":" + u64_to_str(emitted) +
+                      ",\"framesAcked\":" + u64_to_str(acked) +
+                      ",\"unchangedSkips\":" + u64_to_str(skips) +
+                      ",\"backpressureCoalesced\":" + u64_to_str(bp_coal) +
+                      ",\"damageRect\":{\"x\":" + u32_to_str(dx) + ",\"y\":" + u32_to_str(dy) +
+                      ",\"width\":" + u32_to_str(dw) + ",\"height\":" + u32_to_str(dh) + "}}"
+            return cdp_ok(out)
+        }
+
+
+        return cdp_unhandled()
+    }
+}
