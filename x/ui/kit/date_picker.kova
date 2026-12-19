@@ -1,0 +1,2515 @@
+//! Pure Kova Gregorian Calendar Engine, `KitDatePicker`, `KitDateRangePicker`,
+//! and `KitTimePicker` built directly on the M0 new core (`KOV-1781`).
+//!
+//! Architecture & M0 New-Core Alignment (zero legacy `UiNode` usage):
+//! - **Pure Kova Gregorian & Time Engine**: zero external dependencies; leap-year
+//!   calculation, days-in-month, Sakamoto weekday algorithm with Sunday/Monday
+//!   first-column toggle, O(1) civil serial-day arithmetic, 6x7 (42-cell) month
+//!   grid generation, cross-month/cross-year pagination, min/max date clamping,
+//!   custom disabled-day rules (weekends, explicit blackout dates, pure predicate),
+//!   range selection (`start` -> `hover_preview` -> `end` with auto-normalization),
+//!   and strict ISO-8601 (`YYYY-MM-DD` / `HH:MM:SS`) parsing & formatting.
+//! - **State (`x.ui.state.signal`)**: all picker state is driven by `SignalId`s
+//!   inside `StateRuntime` with equality-guard no-op suppression and clean disposal.
+//! - **Overlay Portal (`x.ui.runtime.overlay_portal`)**: popup panels mount into
+//!   `OverlayPortalStack` on `OverlayLayer.Popover` with `solve_portal_anchor`
+//!   viewport clamping, outside-click dismissal, Escape dismissal, and focus
+//!   restoration to the trigger node.
+//! - **Layout (`x.ui.layout.layout_contract`)**: calendar grid emits Taffy
+//!   `LayoutStyleC` with `LayoutDisplay.Grid` and `grid_cols: 7`.
+//! - **Events (`x.ui.runtime.event_router`)**: keyboard navigation (Arrow keys,
+//!   `PageUp`, `PageDown`, `Home`, `End`, `Enter`, `Escape`) routes through
+//!   M0 `EventRouter.dispatch_targeted`.
+//! - **Theme & Scene (`x.ui.theme.theme_runtime`, `x.ui.scene.retained_scene`)**:
+//!   all colors, spacing, radii, and typography come from `ThemeRuntime.tokens()`
+//!   and mount directly into `SceneGraph`.
+
+package x.ui.kit.date_picker
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+
+import x.ui.layout.layout_contract.{
+    LayoutAlign,
+    LayoutDimC,
+    LayoutDimensionKind,
+    LayoutDisplay,
+    LayoutFlexDir,
+    LayoutJustify,
+    LayoutSnapshot,
+    LayoutStyleC,
+}
+import x.ui.runtime.event_router.{
+    DispatchPlan,
+    EventRouter,
+    KEY_MOD_CTRL,
+    KEY_MOD_SHIFT,
+    UiEventKind,
+}
+import x.ui.runtime.overlay_portal.{
+    DismissedOverlay,
+    OverlayLayer,
+    OverlayPortalStack,
+    OverlayRect,
+    OverlaySpec,
+    solve_portal_anchor,
+}
+import x.ui.scene.retained_scene.{
+    NodePaintStyle,
+    SceneGraph,
+    SceneNode,
+}
+import x.ui.state.signal.{
+    SignalId,
+    StateError,
+    StateRuntime,
+}
+import x.ui.theme.theme_runtime.{
+    ThemeRuntime,
+    ThemeTokens,
+}
+
+// =============================================================================
+// Constants & Logical Key Codes (aligned with x.ui.events without legacy x.ui)
+// =============================================================================
+
+pub const NO_DATE_PACKED: i64 = 0
+pub const CALENDAR_GRID_COLS: i64 = 7
+pub const CALENDAR_GRID_ROWS: i64 = 6
+pub const CALENDAR_GRID_CELLS: i64 = 42
+
+pub const MIN_YEAR: i64 = 1
+pub const MAX_YEAR: i64 = 9999
+const MIN_SERIAL_DAYS: i64 = -719162 // 0001-01-01
+const MAX_SERIAL_DAYS: i64 = 2932896 // 9999-12-31
+const SECONDS_PER_DAY: i64 = 86400
+
+pub const KEY_ENTER: u32 = 0x110000
+pub const KEY_TAB: u32 = 0x110001
+pub const KEY_ESCAPE: u32 = 0x110002
+pub const KEY_HOME: u32 = 0x110006
+pub const KEY_END: u32 = 0x110007
+pub const KEY_PAGE_UP: u32 = 0x110008
+pub const KEY_PAGE_DOWN: u32 = 0x110009
+pub const KEY_ARROW_LEFT: u32 = 0x11000A
+pub const KEY_ARROW_RIGHT: u32 = 0x11000B
+pub const KEY_ARROW_UP: u32 = 0x11000C
+pub const KEY_ARROW_DOWN: u32 = 0x11000D
+
+pub const TIME_FIELD_HOUR: i64 = 0
+pub const TIME_FIELD_MINUTE: i64 = 1
+pub const TIME_FIELD_SECOND: i64 = 2
+
+// =============================================================================
+// 1. Pure Kova Gregorian Calendar Engine
+// =============================================================================
+
+pub enum WeekStart {
+    Sunday,
+    Monday,
+}
+
+impl WeekStart {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Sunday => 0,
+            .Monday => 1,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: WeekStart) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct CalendarDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+/// Returns true iff `year` is a proleptic Gregorian leap year.
+@pure
+@no_alloc
+@no_suspend
+pub fn is_leap_year(year: i64) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Returns the number of days in `(year, month)` for `month in 1..=12`, or `0`
+/// if `month` is out of range.
+@pure
+@no_alloc
+@no_suspend
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    return match month {
+        1 => 31,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        3 => 31,
+        4 => 30,
+        5 => 31,
+        6 => 30,
+        7 => 31,
+        8 => 31,
+        9 => 30,
+        10 => 31,
+        11 => 30,
+        12 => 31,
+        _ => 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sakamoto_month_offset(month: i64) -> i64 {
+    return match month {
+        1 => 0,
+        2 => 3,
+        3 => 2,
+        4 => 5,
+        5 => 0,
+        6 => 3,
+        7 => 5,
+        8 => 1,
+        9 => 4,
+        10 => 6,
+        11 => 2,
+        12 => 4,
+        _ => 0,
+    }
+}
+
+/// Sakamoto's algorithm: returns weekday `0 = Sunday .. 6 = Saturday`.
+@pure
+@no_alloc
+@no_suspend
+pub fn weekday_sunday0(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month < 3 { year - 1 } else { year }
+    let t = sakamoto_month_offset(month)
+    let raw = y + y / 4 - y / 100 + y / 400 + t + day
+    return ((raw % 7) + 7) % 7
+}
+
+/// Returns the 0-based column index (`0..=6`) in a 7-column calendar grid
+/// according to `week_start` (`Sunday` -> Sun=0..Sat=6; `Monday` -> Mon=0..Sun=6).
+@pure
+@no_alloc
+@no_suspend
+pub fn weekday_column(year: i64, month: i64, day: i64, week_start: WeekStart) -> i64 {
+    let sun0 = weekday_sunday0(year, month, day)
+    return match week_start {
+        .Sunday => sun0,
+        .Monday => (sun0 + 6) % 7,
+    }
+}
+
+/// Returns true for Saturday (`6`) or Sunday (`0`).
+@pure
+@no_alloc
+@no_suspend
+pub fn is_weekend(date: CalendarDate) -> bool {
+    let w = weekday_sunday0(date.year, date.month, date.day)
+    return w == 0 || w == 6
+}
+
+/// Converts a Gregorian date to days since Unix epoch `1970-01-01` (O(1)).
+@pure
+@no_alloc
+@no_suspend
+pub fn to_serial_days(date: CalendarDate) -> i64 {
+    let y = if date.month <= 2 { date.year - 1 } else { date.year }
+    let era = if y >= 0 { y / 400 } else { -((-y + 399) / 400) }
+    let yoe = y - era * 400
+    let m_adj = if date.month > 2 { date.month - 3 } else { date.month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + date.day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+/// Converts days since Unix epoch `1970-01-01` back to a Gregorian `CalendarDate`
+/// clamped to `0001-01-01..=9999-12-31`.
+@pure
+@no_alloc
+@no_suspend
+pub fn from_serial_days(serial: i64) -> CalendarDate {
+    let clamped = if serial < MIN_SERIAL_DAYS {
+        MIN_SERIAL_DAYS
+    } else if serial > MAX_SERIAL_DAYS {
+        MAX_SERIAL_DAYS
+    } else {
+        serial
+    }
+    let z = clamped + 719468
+    let era = if z >= 0 { z / 146097 } else { -((-z + 146096) / 146097) }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y_base = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y_base + 1 } else { y_base }
+    return CalendarDate { year: y, month: m, day: d }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn add_days(date: CalendarDate, delta: i64) -> CalendarDate {
+    return from_serial_days(to_serial_days(date) + delta)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn diff_days(a: CalendarDate, b: CalendarDate) -> i64 {
+    return to_serial_days(a) - to_serial_days(b)
+}
+
+/// Adds `delta_months` (positive or negative) to `date`, rolling years across
+/// boundaries and clamping `day` to the target month's length.
+@pure
+@no_alloc
+@no_suspend
+pub fn add_months(date: CalendarDate, delta_months: i64) -> CalendarDate {
+    let zero_based = (date.year - 1) * 12 + (date.month - 1) + delta_months
+    let min_zero: i64 = 0
+    let max_zero: i64 = (MAX_YEAR - 1) * 12 + 11
+    let clamped = if zero_based < min_zero {
+        min_zero
+    } else if zero_based > max_zero {
+        max_zero
+    } else {
+        zero_based
+    }
+    let next_year = clamped / 12 + 1
+    let next_month = (clamped % 12) + 1
+    let max_day = days_in_month(next_year, next_month)
+    let next_day = if date.day > max_day { max_day } else if date.day < 1 { 1 } else { date.day }
+    return CalendarDate { year: next_year, month: next_month, day: next_day }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn add_years(date: CalendarDate, delta_years: i64) -> CalendarDate {
+    return add_months(date, delta_years * 12)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn prev_month(year: i64, month: i64) -> (i64, i64) {
+    if month <= 1 {
+        if year <= MIN_YEAR {
+            return (MIN_YEAR, 1)
+        }
+        return (year - 1, 12)
+    }
+    return (year, month - 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn next_month(year: i64, month: i64) -> (i64, i64) {
+    if month >= 12 {
+        if year >= MAX_YEAR {
+            return (MAX_YEAR, 12)
+        }
+        return (year + 1, 1)
+    }
+    return (year, month + 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn month_first_day(year: i64, month: i64) -> CalendarDate {
+    let y = if year < MIN_YEAR { MIN_YEAR } else if year > MAX_YEAR { MAX_YEAR } else { year }
+    let m = if month < 1 { 1 } else if month > 12 { 12 } else { month }
+    return CalendarDate { year: y, month: m, day: 1 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn month_last_day(year: i64, month: i64) -> CalendarDate {
+    let y = if year < MIN_YEAR { MIN_YEAR } else if year > MAX_YEAR { MAX_YEAR } else { year }
+    let m = if month < 1 { 1 } else if month > 12 { 12 } else { month }
+    return CalendarDate { year: y, month: m, day: days_in_month(y, m) }
+}
+
+impl CalendarDate {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(year: i64, month: i64, day: i64) -> Option[CalendarDate] {
+        if year < MIN_YEAR || year > MAX_YEAR {
+            return None
+        }
+        if month < 1 || month > 12 {
+            return None
+        }
+        let max_d = days_in_month(year, month)
+        if day < 1 || day > max_d {
+            return None
+        }
+        return Some(CalendarDate { year: year, month: month, day: day })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        if self.year < MIN_YEAR || self.year > MAX_YEAR { return false }
+        if self.month < 1 || self.month > 12 { return false }
+        return self.day >= 1 && self.day <= days_in_month(self.year, self.month)
+    }
+
+    /// Monotonic packed integer `YYYYMMDD` suitable for `StateRuntime` `i64` signals.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_packed(self) -> i64 {
+        return self.year * 10000 + self.month * 100 + self.day
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_packed(packed: i64) -> Option[CalendarDate] {
+        if packed <= NO_DATE_PACKED {
+            return None
+        }
+        let year = packed / 10000
+        let rem = packed % 10000
+        let month = rem / 100
+        let day = rem % 100
+        return CalendarDate.new(year, month, day)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: CalendarDate) -> bool {
+        return self.year == other.year && self.month == other.month && self.day == other.day
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn compare(self, other: CalendarDate) -> i64 {
+        let a = self.to_packed()
+        let b = other.to_packed()
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_before(self, other: CalendarDate) -> bool {
+        return self.to_packed() < other.to_packed()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_after(self, other: CalendarDate) -> bool {
+        return self.to_packed() > other.to_packed()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_between_inclusive(self, a: CalendarDate, b: CalendarDate) -> bool {
+        let lo = if a.to_packed() <= b.to_packed() { a.to_packed() } else { b.to_packed() }
+        let hi = if a.to_packed() <= b.to_packed() { b.to_packed() } else { a.to_packed() }
+        let cur = self.to_packed()
+        return cur >= lo && cur <= hi
+    }
+
+    pub fn to_iso(self) -> String {
+        return format_iso_date(self)
+    }
+}
+
+// =============================================================================
+// ISO-8601 Formatting & Strict Parsing (YYYY-MM-DD / HH:MM:SS)
+// =============================================================================
+
+fn pad2(n: i64) -> String {
+    if n < 0 { return "00" }
+    if n < 10 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn pad4(n: i64) -> String {
+    if n < 0 { return "0000" }
+    if n < 10 { return "000" + fmt_i64(n) }
+    if n < 100 { return "00" + fmt_i64(n) }
+    if n < 1000 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn parse_ascii_digits(s: String, start: i64, count: i64) -> Option[i64] {
+    if start < 0 || count <= 0 || start + count > byte_len(s) {
+        return None
+    }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < count {
+        let b = byte_at(s, start + i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    return Some(acc)
+}
+
+pub fn format_iso_date(date: CalendarDate) -> String {
+    return pad4(date.year) + "-" + pad2(date.month) + "-" + pad2(date.day)
+}
+
+/// Strictly parses an ISO-8601 date `"YYYY-MM-DD"`.
+pub fn parse_iso_date(text: String) -> Option[CalendarDate] {
+    if byte_len(text) != 10 {
+        return None
+    }
+    if byte_at(text, 4) != 45 || byte_at(text, 7) != 45 {
+        return None
+    }
+    let year = parse_ascii_digits(text, 0, 4) ?? { return None }
+    let month = parse_ascii_digits(text, 5, 2) ?? { return None }
+    let day = parse_ascii_digits(text, 8, 2) ?? { return None }
+    return CalendarDate.new(year, month, day)
+}
+
+/// Returns human-readable weekday header labels for the 7 columns according to `week_start`.
+pub fn weekday_headers(week_start: WeekStart) -> Vec[String] {
+    let mut out = Vec[String].with_capacity(7)
+    match week_start {
+        .Sunday => {
+            out.push("Su")
+            out.push("Mo")
+            out.push("Tu")
+            out.push("We")
+            out.push("Th")
+            out.push("Fr")
+            out.push("Sa")
+        },
+        .Monday => {
+            out.push("Mo")
+            out.push("Tu")
+            out.push("We")
+            out.push("Th")
+            out.push("Fr")
+            out.push("Sa")
+            out.push("Su")
+        },
+    }
+    return move out
+}
+
+pub fn format_year_month_header(year: i64, month: i64) -> String {
+    return pad4(year) + "-" + pad2(month)
+}
+
+// =============================================================================
+// 2. Date Constraints (Min/Max Clamp, Weekends, Blackout Dates & Predicate)
+// =============================================================================
+
+@pure
+@no_suspend
+fn default_never_disabled(_date: CalendarDate) -> bool {
+    return false
+}
+
+pub struct DateConstraints {
+    pub min_date: Option[CalendarDate] = None,
+    pub max_date: Option[CalendarDate] = None,
+    pub disable_weekends: bool = false,
+    pub disabled_dates: Vec[CalendarDate],
+    pub has_custom_filter: bool = false,
+    pub custom_disabled: @pure @no_suspend fn(CalendarDate) -> bool,
+}
+
+impl DateConstraints {
+    pub fn none() -> DateConstraints {
+        return DateConstraints {
+            min_date: None,
+            max_date: None,
+            disable_weekends: false,
+            disabled_dates: Vec[CalendarDate].new(),
+            has_custom_filter: false,
+            custom_disabled: default_never_disabled,
+        }
+    }
+
+    pub fn with_bounds(
+        min_date: Option[CalendarDate],
+        max_date: Option[CalendarDate],
+        disable_weekends: bool,
+    ) -> DateConstraints {
+        return DateConstraints {
+            min_date: min_date,
+            max_date: max_date,
+            disable_weekends: disable_weekends,
+            disabled_dates: Vec[CalendarDate].new(),
+            has_custom_filter: false,
+            custom_disabled: default_never_disabled,
+        }
+    }
+
+    pub fn add_disabled_date(mut self, date: CalendarDate) -> void {
+        if !date.is_valid() {
+            return
+        }
+        let mut i: i64 = 0
+        while i < self.disabled_dates.len() {
+            if self.disabled_dates.index_get(i).equals(date) {
+                return
+            }
+            i += 1
+        }
+        self.disabled_dates.push(date)
+    }
+
+    pub fn set_custom_filter(
+        mut self,
+        filter: @pure @no_suspend fn(CalendarDate) -> bool,
+    ) -> void {
+        self.has_custom_filter = true
+        self.custom_disabled = filter
+    }
+
+    pub fn is_out_of_bounds(self, date: CalendarDate) -> bool {
+        if let Some(lo) = self.min_date {
+            if date.is_before(lo) {
+                return true
+            }
+        }
+        if let Some(hi) = self.max_date {
+            if date.is_after(hi) {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn is_disabled(self, date: CalendarDate) -> bool {
+        if !date.is_valid() {
+            return true
+        }
+        if self.is_out_of_bounds(date) {
+            return true
+        }
+        if self.disable_weekends && is_weekend(date) {
+            return true
+        }
+        let mut i: i64 = 0
+        while i < self.disabled_dates.len() {
+            if self.disabled_dates.index_get(i).equals(date) {
+                return true
+            }
+            i += 1
+        }
+        if self.has_custom_filter {
+            let f = self.custom_disabled
+            if f(date) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Clamps `date` into `[min_date, max_date]` when bounds are configured.
+    pub fn clamp(self, date: CalendarDate) -> CalendarDate {
+        let mut out = date
+        if let Some(lo) = self.min_date {
+            if out.is_before(lo) {
+                out = lo
+            }
+        }
+        if let Some(hi) = self.max_date {
+            if out.is_after(hi) {
+                out = hi
+            }
+        }
+        return out
+    }
+
+    /// Returns true if any date in `[a, b]` (inclusive) is disabled.
+    pub fn range_contains_disabled(self, a: CalendarDate, b: CalendarDate) -> bool {
+        let lo = if a.to_packed() <= b.to_packed() { a } else { b }
+        let hi = if a.to_packed() <= b.to_packed() { b } else { a }
+        let total = diff_days(hi, lo)
+        let mut step: i64 = 0
+        while step <= total {
+            let cur = add_days(lo, step)
+            if self.is_disabled(cur) {
+                return true
+            }
+            step += 1
+        }
+        return false
+    }
+}
+
+// =============================================================================
+// 3. Month View 6x7 (42-Cell) Grid Generation
+// =============================================================================
+
+pub struct CalendarCell {
+    pub date: CalendarDate,
+    pub row: i64,
+    pub col: i64,
+    pub index: i64,
+    pub in_current_month: bool,
+    pub is_today: bool,
+    pub is_selected: bool,
+    pub is_focused: bool,
+    pub is_disabled: bool,
+    pub is_range_start: bool,
+    pub is_range_end: bool,
+    pub is_in_range: bool,
+    pub is_in_preview_range: bool,
+}
+
+/// Generates a deterministic 6x7 (42-cell) month view grid for `(view_year, view_month)`.
+pub fn generate_month_grid(
+    view_year: i64,
+    view_month: i64,
+    week_start: WeekStart,
+    today: CalendarDate,
+    selected: Option[CalendarDate],
+    focused: Option[CalendarDate],
+    range_start: Option[CalendarDate],
+    range_end: Option[CalendarDate],
+    preview_range: Option[(CalendarDate, CalendarDate)],
+    constraints: DateConstraints,
+) -> Vec[CalendarCell] {
+    let first = month_first_day(view_year, view_month)
+    let leading_cols = weekday_column(first.year, first.month, 1, week_start)
+    let grid_start = add_days(first, -leading_cols)
+
+    let mut cells = Vec[CalendarCell].with_capacity(CALENDAR_GRID_CELLS)
+    let mut idx: i64 = 0
+    while idx < CALENDAR_GRID_CELLS {
+        let d = add_days(grid_start, idx)
+        let in_month = d.year == first.year && d.month == first.month
+        let is_today_cell = d.equals(today)
+        let is_selected_cell = match selected {
+            Some(s) => d.equals(s),
+            None => false,
+        }
+        let is_focused_cell = match focused {
+            Some(f) => d.equals(f),
+            None => false,
+        }
+        let is_disabled_cell = constraints.is_disabled(d)
+
+        let is_r_start = match range_start {
+            Some(rs) => d.equals(rs),
+            None => false,
+        }
+        let is_r_end = match range_end {
+            Some(re) => d.equals(re),
+            None => false,
+        }
+        let is_in_committed = match range_start {
+            Some(rs) => match range_end {
+                Some(re) => d.is_between_inclusive(rs, re),
+                None => false,
+            },
+            None => false,
+        }
+        let is_in_preview = match preview_range {
+            Some((ps, pe)) => d.is_between_inclusive(ps, pe),
+            None => false,
+        }
+
+        cells.push(CalendarCell {
+            date: d,
+            row: idx / CALENDAR_GRID_COLS,
+            col: idx % CALENDAR_GRID_COLS,
+            index: idx,
+            in_current_month: in_month,
+            is_today: is_today_cell,
+            is_selected: is_selected_cell,
+            is_focused: is_focused_cell,
+            is_disabled: is_disabled_cell,
+            is_range_start: is_r_start,
+            is_range_end: is_r_end,
+            is_in_range: is_in_committed,
+            is_in_preview_range: is_in_preview,
+        })
+        idx += 1
+    }
+    return move cells
+}
+
+// =============================================================================
+// 4. Pure Kova ClockTime Engine
+// =============================================================================
+
+pub struct ClockTime {
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+}
+
+impl ClockTime {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(hour: i64, minute: i64, second: i64) -> Option[ClockTime] {
+        if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+            return None
+        }
+        return Some(ClockTime { hour: hour, minute: minute, second: second })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn midnight() -> ClockTime {
+        return ClockTime { hour: 0, minute: 0, second: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.hour >= 0 && self.hour <= 23 &&
+            self.minute >= 0 && self.minute <= 59 &&
+            self.second >= 0 && self.second <= 59
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_seconds(self) -> i64 {
+        return self.hour * 3600 + self.minute * 60 + self.second
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_seconds(total_seconds: i64) -> ClockTime {
+        let wrapped = ((total_seconds % SECONDS_PER_DAY) + SECONDS_PER_DAY) % SECONDS_PER_DAY
+        let h = wrapped / 3600
+        let rem = wrapped % 3600
+        let m = rem / 60
+        let s = rem % 60
+        return ClockTime { hour: h, minute: m, second: s }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: ClockTime) -> bool {
+        return self.hour == other.hour && self.minute == other.minute && self.second == other.second
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn compare(self, other: ClockTime) -> i64 {
+        let a = self.to_seconds()
+        let b = other.to_seconds()
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn add_seconds(self, delta: i64) -> ClockTime {
+        return ClockTime.from_seconds(self.to_seconds() + delta)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn clamp(self, min_time: Option[ClockTime], max_time: Option[ClockTime]) -> ClockTime {
+        let mut out = self
+        if let Some(lo) = min_time {
+            if out.to_seconds() < lo.to_seconds() {
+                out = lo
+            }
+        }
+        if let Some(hi) = max_time {
+            if out.to_seconds() > hi.to_seconds() {
+                out = hi
+            }
+        }
+        return out
+    }
+
+    pub fn to_iso(self) -> String {
+        return format_iso_time(self)
+    }
+
+    pub fn to_hm(self) -> String {
+        return pad2(self.hour) + ":" + pad2(self.minute)
+    }
+}
+
+pub fn format_iso_time(t: ClockTime) -> String {
+    return pad2(t.hour) + ":" + pad2(t.minute) + ":" + pad2(t.second)
+}
+
+/// Strictly parses ISO-8601 time `"HH:MM:SS"` or `"HH:MM"`.
+pub fn parse_iso_time(text: String) -> Option[ClockTime] {
+    let n = byte_len(text)
+    if n == 5 {
+        if byte_at(text, 2) != 58 { return None }
+        let h = parse_ascii_digits(text, 0, 2) ?? { return None }
+        let m = parse_ascii_digits(text, 3, 2) ?? { return None }
+        return ClockTime.new(h, m, 0)
+    }
+    if n == 8 {
+        if byte_at(text, 2) != 58 || byte_at(text, 5) != 58 { return None }
+        let h = parse_ascii_digits(text, 0, 2) ?? { return None }
+        let m = parse_ascii_digits(text, 3, 2) ?? { return None }
+        let s = parse_ascii_digits(text, 6, 2) ?? { return None }
+        return ClockTime.new(h, m, s)
+    }
+    return None
+}
+
+pub struct TimeStepConfig {
+    pub hour_step: i64 = 1,
+    pub minute_step: i64 = 1,
+    pub second_step: i64 = 1,
+    pub use_24h: bool = true,
+    pub show_seconds: bool = true,
+}
+
+// =============================================================================
+// 5. Internal StateRuntime Signal Helpers
+// =============================================================================
+
+fn read_bool_sig(rt: StateRuntime, sig: SignalId) -> Result[bool, StateError] {
+    let v = rt.get_signal(sig)?
+    return match v.as_bool() {
+        Some(b) => Ok(b),
+        None => Err(StateError.InvalidArgument),
+    }
+}
+
+fn read_text_sig(rt: StateRuntime, sig: SignalId) -> Result[String, StateError] {
+    let v = rt.get_signal(sig)?
+    return match v.as_text() {
+        Some(s) => Ok(s),
+        None => Err(StateError.InvalidArgument),
+    }
+}
+
+fn read_opt_date_sig(rt: StateRuntime, sig: SignalId) -> Result[Option[CalendarDate], StateError] {
+    let packed = rt.get_signal_i64(sig)?
+    return Ok(CalendarDate.from_packed(packed))
+}
+
+fn write_opt_date_sig(
+    mut rt: StateRuntime,
+    sig: SignalId,
+    date: Option[CalendarDate],
+) -> Result[bool, StateError] {
+    let packed = match date {
+        Some(d) => d.to_packed(),
+        None => NO_DATE_PACKED,
+    }
+    return rt.set_signal_i64(sig, packed)
+}
+
+// =============================================================================
+// 6. Theme Tokens, Taffy Grid Styles & Retained Scene Mounting (Zero UiNode)
+// =============================================================================
+
+pub struct DatePickerPalette {
+    pub popup_bg: u32,
+    pub popup_border: u32,
+    pub cell_bg: u32,
+    pub cell_selected_bg: u32,
+    pub cell_range_bg: u32,
+    pub cell_today_border: u32,
+    pub cell_focus_ring: u32,
+    pub text_primary: u32,
+    pub text_muted: u32,
+    pub text_on_accent: u32,
+    pub danger_rgba: u32,
+    pub space_xs: f32,
+    pub space_sm: f32,
+    pub space_md: f32,
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub font_sm: f32,
+    pub font_md: f32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn with_alpha(rgba: u32, alpha: u32) -> u32 {
+    return (rgba & 0xFFFFFF00) | (alpha & 0xFF)
+}
+
+/// Resolves `DatePickerPalette` strictly from M0 `ThemeRuntime.tokens()`.
+@pure
+@no_alloc
+@no_suspend
+pub fn resolve_date_picker_palette(theme: ThemeRuntime) -> DatePickerPalette {
+    let t = theme.tokens()
+    return DatePickerPalette {
+        popup_bg: t.surface_elevated,
+        popup_border: t.border,
+        cell_bg: t.surface,
+        cell_selected_bg: t.accent,
+        cell_range_bg: with_alpha(t.accent, 0x33),
+        cell_today_border: t.accent,
+        cell_focus_ring: t.focus_ring,
+        text_primary: t.text_primary,
+        text_muted: t.text_muted,
+        text_on_accent: t.surface_elevated,
+        danger_rgba: t.danger,
+        space_xs: t.space_xs,
+        space_sm: t.space_sm,
+        space_md: t.space_md,
+        radius_sm: t.radius_sm,
+        radius_md: t.radius_md,
+        font_sm: t.font_sm,
+        font_md: t.font_md,
+    }
+}
+
+fn dim_points(v: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Points.code(), value: v }
+}
+
+/// Outer popup container layout (Flex column with token padding & gap).
+pub fn calendar_popup_style(tokens: ThemeTokens) -> LayoutStyleC {
+    let pad = tokens.space_md
+    return LayoutStyleC {
+        display: LayoutDisplay.Flex.code(),
+        flex_dir: LayoutFlexDir.Column.code(),
+        align_items: LayoutAlign.Stretch.code(),
+        padding: [pad, pad, pad, pad],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: tokens.space_sm,
+        gap_y: tokens.space_sm,
+    }
+}
+
+/// Month navigation header row layout (Flex row, SpaceBetween).
+pub fn calendar_header_style(tokens: ThemeTokens) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Flex.code(),
+        flex_dir: LayoutFlexDir.Row.code(),
+        align_items: LayoutAlign.Center.code(),
+        justify_content: LayoutJustify.SpaceBetween.code(),
+        padding: [tokens.space_xs, tokens.space_xs, tokens.space_xs, tokens.space_xs],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: tokens.space_sm,
+        gap_y: 0.0,
+    }
+}
+
+/// 7-column Taffy CSS Grid layout for the 6x7 day matrix (`LayoutDisplay.Grid`, `grid_cols: 7`).
+pub fn calendar_grid_style(tokens: ThemeTokens) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Grid.code(),
+        padding: [tokens.space_xs, tokens.space_xs, tokens.space_xs, tokens.space_xs],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: tokens.space_xs,
+        gap_y: tokens.space_xs,
+        grid_cols: 7,
+    }
+}
+
+/// Individual day cell layout sized from active density typography & spacing tokens.
+pub fn calendar_cell_style(tokens: ThemeTokens) -> LayoutStyleC {
+    let size = tokens.font_md + tokens.space_lg
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        width: dim_points(size),
+        height: dim_points(size),
+        padding: [0.0, 0.0, 0.0, 0.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// Time picker horizontal spin-column row layout.
+pub fn time_picker_row_style(tokens: ThemeTokens) -> LayoutStyleC {
+    let pad = tokens.space_sm
+    return LayoutStyleC {
+        display: LayoutDisplay.Flex.code(),
+        flex_dir: LayoutFlexDir.Row.code(),
+        align_items: LayoutAlign.Center.code(),
+        justify_content: LayoutJustify.Center.code(),
+        padding: [pad, pad, pad, pad],
+        margin: [0.0, 0.0, 0.0, 0.0],
+        gap_x: tokens.space_sm,
+        gap_y: tokens.space_xs,
+    }
+}
+
+/// Time field (Hour / Minute / Second) spin-box cell layout.
+pub fn time_field_cell_style(tokens: ThemeTokens) -> LayoutStyleC {
+    let w = tokens.font_md * 3.0 + tokens.space_md
+    let h = tokens.font_md + tokens.space_lg
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        width: dim_points(w),
+        height: dim_points(h),
+        padding: [0.0, 0.0, 0.0, 0.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// Computes popup dimensions from active `ThemeTokens` for `solve_portal_anchor`.
+@pure
+@no_alloc
+@no_suspend
+pub fn calendar_popup_size(tokens: ThemeTokens) -> (f32, f32) {
+    let cell = tokens.font_md + tokens.space_lg
+    let grid_w = cell * 7.0 + tokens.space_xs * 8.0
+    let grid_h = cell * 6.0 + tokens.space_xs * 7.0
+    let header_h = tokens.font_md + tokens.space_lg
+    let w = grid_w + tokens.space_md * 2.0
+    let h = header_h + grid_h + tokens.space_md * 2.0 + tokens.space_sm
+    return (w, h)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn time_popup_size(tokens: ThemeTokens, show_seconds: bool) -> (f32, f32) {
+    let cols: f32 = if show_seconds { 3.0 } else { 2.0 }
+    let cell_w = tokens.font_md * 3.0 + tokens.space_md
+    let cell_h = tokens.font_md + tokens.space_lg
+    let w = cell_w * cols + tokens.space_sm * (cols + 1.0) + tokens.space_md * 2.0
+    let h = cell_h + tokens.space_md * 2.0 + tokens.space_sm * 2.0
+    return (w, h)
+}
+
+/// Derives a `NodePaintStyle` for a single `CalendarCell` from `DatePickerPalette`.
+pub fn cell_paint_style(cell: CalendarCell, palette: DatePickerPalette) -> NodePaintStyle {
+    let is_endpoint = cell.is_selected || cell.is_range_start || cell.is_range_end
+    let bg = if is_endpoint {
+        palette.cell_selected_bg
+    } else if cell.is_in_range || cell.is_in_preview_range {
+        palette.cell_range_bg
+    } else {
+        palette.cell_bg
+    }
+
+    let border = if cell.is_focused {
+        palette.cell_focus_ring
+    } else if cell.is_today {
+        palette.cell_today_border
+    } else {
+        palette.popup_border
+    }
+
+    let border_w: f32 = if cell.is_focused { 2.0 } else if cell.is_today { 1.5 } else { 0.0 }
+
+    let text_rgba = if cell.is_disabled {
+        palette.text_muted
+    } else if is_endpoint {
+        palette.text_on_accent
+    } else if !cell.in_current_month {
+        palette.text_muted
+    } else {
+        palette.text_primary
+    }
+
+    return NodePaintStyle {
+        background_rgba: bg,
+        border_rgba: border,
+        border_width: border_w,
+        corner_radius: palette.radius_sm,
+        text: fmt_i64(cell.date.day),
+        text_color_rgba: text_rgba,
+        font_size: palette.font_sm,
+        text_offset_x: 6.0,
+        text_offset_y: 6.0,
+    }
+}
+
+pub struct CalendarPopupMount {
+    pub root_node_id: u64,
+    pub header_node_id: u64,
+    pub grid_node_id: u64,
+    pub popup_style: LayoutStyleC,
+    pub header_style: LayoutStyleC,
+    pub grid_style: LayoutStyleC,
+    pub cell_style: LayoutStyleC,
+    pub cell_node_ids: Vec[u64],
+}
+
+fn mount_scene_node(
+    mut scene: SceneGraph,
+    node_id: u64,
+    parent_id: u64,
+    paint: NodePaintStyle,
+) -> Result[void, String] {
+    if node_id == 0 {
+        return Err("date_picker: node_id must be nonzero")
+    }
+    if scene.contains(node_id) {
+        let _ = scene.set_style(node_id, paint)
+        return Ok(void)
+    }
+    if parent_id != 0 && !scene.contains(parent_id) {
+        return Err("date_picker: parent node is not mounted")
+    }
+    let mut node = SceneNode.new(node_id, parent_id)
+    node.style = paint
+    if !scene.insert_node(node) {
+        return Err("date_picker: scene rejected node")
+    }
+    return Ok(void)
+}
+
+/// Mounts (or updates in place) a 6x7 calendar popup subtree directly into
+/// `SceneGraph` using `ThemeRuntime` tokens and Taffy 7-column `LayoutStyleC`.
+pub fn mount_calendar_grid_into_scene(
+    mut scene: SceneGraph,
+    popup_root_id: u64,
+    view_year: i64,
+    view_month: i64,
+    cells: []CalendarCell,
+    theme: ThemeRuntime,
+) -> Result[CalendarPopupMount, String] {
+    if popup_root_id == 0 {
+        return Err("date_picker: popup_root_id must be nonzero")
+    }
+    let tokens = theme.tokens()
+    let palette = resolve_date_picker_palette(theme)
+
+    let root_paint = NodePaintStyle {
+        background_rgba: palette.popup_bg,
+        border_rgba: palette.popup_border,
+        border_width: 1.0,
+        corner_radius: palette.radius_md,
+    }
+    mount_scene_node(mut scene, popup_root_id, 0, root_paint)?
+
+    let header_id = popup_root_id + 1
+    let header_paint = NodePaintStyle {
+        background_rgba: palette.popup_bg,
+        border_rgba: palette.popup_border,
+        border_width: 0.0,
+        corner_radius: palette.radius_sm,
+        text: format_year_month_header(view_year, view_month),
+        text_color_rgba: palette.text_primary,
+        font_size: palette.font_md,
+        text_offset_x: 8.0,
+        text_offset_y: 6.0,
+    }
+    mount_scene_node(mut scene, header_id, popup_root_id, header_paint)?
+
+    let grid_id = popup_root_id + 2
+    let grid_paint = NodePaintStyle {
+        background_rgba: palette.popup_bg,
+        border_rgba: 0,
+        border_width: 0.0,
+        corner_radius: 0.0,
+    }
+    mount_scene_node(mut scene, grid_id, popup_root_id, grid_paint)?
+
+    let mut cell_ids = Vec[u64].with_capacity(cells.len())
+    let mut i: i64 = 0
+    while i < cells.len() {
+        let cell_id = popup_root_id + 10 + builtin.lossy_to[u64](i)
+        let paint = cell_paint_style(cells[i], palette)
+        mount_scene_node(mut scene, cell_id, grid_id, paint)?
+        cell_ids.push(cell_id)
+        i += 1
+    }
+
+    return Ok(CalendarPopupMount {
+        root_node_id: popup_root_id,
+        header_node_id: header_id,
+        grid_node_id: grid_id,
+        popup_style: calendar_popup_style(tokens),
+        header_style: calendar_header_style(tokens),
+        grid_style: calendar_grid_style(tokens),
+        cell_style: calendar_cell_style(tokens),
+        cell_node_ids: move cell_ids,
+    })
+}
+
+// =============================================================================
+// 7. Keyboard Navigation Outcomes
+// =============================================================================
+
+pub enum DatePickerKeyOutcome {
+    Ignored,
+    MovedFocus(CalendarDate),
+    ChangedMonth(i64, i64),
+    Selected(CalendarDate),
+    RangeUpdated(Option[CalendarDate], Option[CalendarDate]),
+    Dismissed,
+}
+
+fn compute_keyboard_focus_target(
+    focused: CalendarDate,
+    week_start: WeekStart,
+    key: u32,
+    mods: u8,
+) -> Option[CalendarDate] {
+    if key == KEY_ARROW_LEFT {
+        return Some(add_days(focused, -1))
+    }
+    if key == KEY_ARROW_RIGHT {
+        return Some(add_days(focused, 1))
+    }
+    if key == KEY_ARROW_UP {
+        return Some(add_days(focused, -7))
+    }
+    if key == KEY_ARROW_DOWN {
+        return Some(add_days(focused, 7))
+    }
+    if key == KEY_PAGE_UP {
+        if (mods & KEY_MOD_SHIFT) != 0 {
+            return Some(add_years(focused, -1))
+        }
+        return Some(add_months(focused, -1))
+    }
+    if key == KEY_PAGE_DOWN {
+        if (mods & KEY_MOD_SHIFT) != 0 {
+            return Some(add_years(focused, 1))
+        }
+        return Some(add_months(focused, 1))
+    }
+    if key == KEY_HOME {
+        if (mods & KEY_MOD_CTRL) != 0 {
+            return Some(month_first_day(focused.year, focused.month))
+        }
+        let col = weekday_column(focused.year, focused.month, focused.day, week_start)
+        return Some(add_days(focused, -col))
+    }
+    if key == KEY_END {
+        if (mods & KEY_MOD_CTRL) != 0 {
+            return Some(month_last_day(focused.year, focused.month))
+        }
+        let col = weekday_column(focused.year, focused.month, focused.day, week_start)
+        return Some(add_days(focused, 6 - col))
+    }
+    return None
+}
+
+fn build_calendar_focusable_ids(popup_root_id: u64) -> Vec[u64] {
+    let mut ids = Vec[u64].with_capacity(CALENDAR_GRID_CELLS)
+    let mut i: i64 = 0
+    while i < CALENDAR_GRID_CELLS {
+        ids.push(popup_root_id + 10 + builtin.lossy_to[u64](i))
+        i += 1
+    }
+    return move ids
+}
+
+// =============================================================================
+// 8. KitDatePicker (Single-Date Picker on M0 New Core)
+// =============================================================================
+
+pub struct KitDatePicker {
+    pub overlay_id: u64,
+    pub trigger_node_id: u64,
+    pub popup_root_node_id: u64,
+    pub selected_date_sig: SignalId,
+    pub focused_date_sig: SignalId,
+    pub view_year_sig: SignalId,
+    pub view_month_sig: SignalId,
+    pub open_sig: SignalId,
+    pub iso_text_sig: SignalId,
+    pub week_start: WeekStart,
+    pub today: CalendarDate,
+    pub constraints: DateConstraints,
+}
+
+impl KitDatePicker {
+    pub fn new(
+        mut rt: StateRuntime,
+        overlay_id: u64,
+        trigger_node_id: u64,
+        popup_root_node_id: u64,
+        today: CalendarDate,
+        initial: Option[CalendarDate],
+        week_start: WeekStart,
+        move constraints: DateConstraints,
+    ) -> KitDatePicker {
+        let initial_valid = match initial {
+            Some(d) => if constraints.is_disabled(d) { None } else { Some(d) },
+            None => None,
+        }
+        let focus_init = match initial_valid {
+            Some(d) => d,
+            None => constraints.clamp(today),
+        }
+        let selected_packed = match initial_valid {
+            Some(d) => d.to_packed(),
+            None => NO_DATE_PACKED,
+        }
+        let iso_init = match initial_valid {
+            Some(d) => d.to_iso(),
+            None => "",
+        }
+        let selected_date_sig = rt.create_signal_i64(selected_packed)
+        let focused_date_sig = rt.create_signal_i64(focus_init.to_packed())
+        let view_year_sig = rt.create_signal_i64(focus_init.year)
+        let view_month_sig = rt.create_signal_i64(focus_init.month)
+        let open_sig = rt.create_signal_bool(false)
+        let iso_text_sig = rt.create_signal_text(iso_init)
+
+        return KitDatePicker {
+            overlay_id: overlay_id,
+            trigger_node_id: trigger_node_id,
+            popup_root_node_id: popup_root_node_id,
+            selected_date_sig: selected_date_sig,
+            focused_date_sig: focused_date_sig,
+            view_year_sig: view_year_sig,
+            view_month_sig: view_month_sig,
+            open_sig: open_sig,
+            iso_text_sig: iso_text_sig,
+            week_start: week_start,
+            today: today,
+            constraints: move constraints,
+        }
+    }
+
+    pub fn is_open(self, rt: StateRuntime) -> Result[bool, StateError] {
+        return read_bool_sig(rt, self.open_sig)
+    }
+
+    pub fn selected_date(self, rt: StateRuntime) -> Result[Option[CalendarDate], StateError] {
+        return read_opt_date_sig(rt, self.selected_date_sig)
+    }
+
+    pub fn focused_date(self, rt: StateRuntime) -> Result[CalendarDate, StateError] {
+        let opt = read_opt_date_sig(rt, self.focused_date_sig)?
+        return Ok(opt ?? self.today)
+    }
+
+    pub fn view_year_month(self, rt: StateRuntime) -> Result[(i64, i64), StateError] {
+        let y = rt.get_signal_i64(self.view_year_sig)?
+        let m = rt.get_signal_i64(self.view_month_sig)?
+        return Ok((y, m))
+    }
+
+    pub fn iso_text(self, rt: StateRuntime) -> Result[String, StateError] {
+        return read_text_sig(rt, self.iso_text_sig)
+    }
+
+    pub fn set_week_start(mut self, week_start: WeekStart) -> void {
+        self.week_start = week_start
+    }
+
+    /// Selects `date` after validating constraints. Returns `Ok(false)` if disabled.
+    pub fn select_date(
+        mut self,
+        mut rt: StateRuntime,
+        date: CalendarDate,
+    ) -> Result[bool, StateError] {
+        if self.constraints.is_disabled(date) {
+            return Ok(false)
+        }
+        let _ = rt.begin_batch()
+        let _ = write_opt_date_sig(mut rt, self.selected_date_sig, Some(date))?
+        let _ = rt.set_signal_i64(self.focused_date_sig, date.to_packed())?
+        let _ = rt.set_signal_i64(self.view_year_sig, date.year)?
+        let _ = rt.set_signal_i64(self.view_month_sig, date.month)?
+        let _ = rt.set_signal_text(self.iso_text_sig, date.to_iso())?
+        let _ = rt.end_batch()?
+        return Ok(true)
+    }
+
+    /// Parses an ISO-8601 date string (`YYYY-MM-DD`) and selects it if valid and enabled.
+    pub fn set_from_iso(
+        mut self,
+        mut rt: StateRuntime,
+        iso: String,
+    ) -> Result[bool, StateError] {
+        let parsed = parse_iso_date(iso) ?? { return Ok(false) }
+        return self.select_date(mut rt, parsed)
+    }
+
+    pub fn clear_selection(mut self, mut rt: StateRuntime) -> Result[void, StateError] {
+        let _ = rt.begin_batch()
+        let _ = write_opt_date_sig(mut rt, self.selected_date_sig, None)?
+        let _ = rt.set_signal_text(self.iso_text_sig, "")?
+        let _ = rt.end_batch()?
+        return Ok(void)
+    }
+
+    /// Moves the visible month by `delta_months`, clamping focused date into constraints.
+    pub fn page_months(
+        mut self,
+        mut rt: StateRuntime,
+        delta_months: i64,
+    ) -> Result[(i64, i64), StateError] {
+        let focused = self.focused_date(rt)?
+        let moved = self.constraints.clamp(add_months(focused, delta_months))
+        let _ = rt.begin_batch()
+        let _ = rt.set_signal_i64(self.focused_date_sig, moved.to_packed())?
+        let _ = rt.set_signal_i64(self.view_year_sig, moved.year)?
+        let _ = rt.set_signal_i64(self.view_month_sig, moved.month)?
+        let _ = rt.end_batch()?
+        return Ok((moved.year, moved.month))
+    }
+
+    pub fn prev_month_page(mut self, mut rt: StateRuntime) -> Result[(i64, i64), StateError] {
+        return self.page_months(mut rt, -1)
+    }
+
+    pub fn next_month_page(mut self, mut rt: StateRuntime) -> Result[(i64, i64), StateError] {
+        return self.page_months(mut rt, 1)
+    }
+
+    /// Builds the 6x7 (42-cell) calendar grid for the current reactive view state.
+    pub fn build_grid(self, rt: StateRuntime) -> Result[Vec[CalendarCell], StateError] {
+        let (y, m) = self.view_year_month(rt)?
+        let sel = self.selected_date(rt)?
+        let foc = self.focused_date(rt)?
+        return Ok(generate_month_grid(
+            y,
+            m,
+            self.week_start,
+            self.today,
+            sel,
+            Some(foc),
+            None,
+            None,
+            None,
+            self.constraints,
+        ))
+    }
+
+    /// Opens the calendar popup in M0 `OverlayPortalStack` with viewport-clamped
+    /// anchor positioning (prevents scroll-container clipping).
+    pub fn open_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        theme: ThemeRuntime,
+        anchor: OverlayRect,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Result[OverlayRect, StateError] {
+        let tokens = theme.tokens()
+        let (popup_w, popup_h) = calendar_popup_size(tokens)
+        let bounds = solve_portal_anchor(anchor, popup_w, popup_h, viewport_w, viewport_h, true, tokens.space_xs)
+        let already_open = self.is_open(rt)?
+        if !already_open {
+            let spec = OverlaySpec {
+                overlay_id: self.overlay_id,
+                root_node_id: self.popup_root_node_id,
+                layer: OverlayLayer.Popover,
+                bounds: bounds,
+                modal_backdrop: true,
+                dismiss_on_outside_click: true,
+                dismiss_on_esc: true,
+                trap_focus: true,
+                restore_focus_node_id: Some(self.trigger_node_id),
+                focusable_nodes: build_calendar_focusable_ids(self.popup_root_node_id),
+            }
+            if portal.push_overlay(move spec) {
+                let _ = rt.set_signal_bool(self.open_sig, true)?
+            }
+        }
+        return Ok(bounds)
+    }
+
+    pub fn close_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[u64], StateError] {
+        let restored = portal.dismiss_overlay(self.overlay_id)
+        let _ = rt.set_signal_bool(self.open_sig, false)?
+        return Ok(restored)
+    }
+
+    /// Handles a pointer click against `OverlayPortalStack`; dismisses the popup
+    /// when the click lands outside the popup bounds.
+    pub fn handle_pointer_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        move base_snapshot: LayoutSnapshot,
+        px: f32,
+        py: f32,
+    ) -> Result[bool, StateError] {
+        if !self.is_open(rt)? {
+            return Ok(false)
+        }
+        let hit = portal.hit_test_with_overlays(move base_snapshot, px, py)
+        match hit {
+            .HitOverlay(id, _root) => {
+                return Ok(id != self.overlay_id)
+            },
+            .BlockedByBackdrop(id, should_dismiss) => {
+                if id == self.overlay_id && should_dismiss {
+                    let _ = portal.dismiss_overlay(self.overlay_id)
+                    let _ = rt.set_signal_bool(self.open_sig, false)?
+                    return Ok(true)
+                }
+                return Ok(false)
+            },
+            .BaseNode(_) => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+            .Miss => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+        }
+    }
+
+    /// Handles Escape via `OverlayPortalStack.dismiss_top_on_esc()`.
+    pub fn handle_escape_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[DismissedOverlay], StateError] {
+        if !self.is_open(rt)? {
+            return Ok(None)
+        }
+        let dismissed = portal.dismiss_top_on_esc()
+        if let Some(d) = dismissed {
+            if d.overlay_id == self.overlay_id {
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+            }
+            return Ok(Some(d))
+        }
+        return Ok(None)
+    }
+
+    /// Processes a keyboard navigation key (`Arrow*`, `PageUp`/`PageDown`,
+    /// `Home`/`End`, `Enter`, `Escape`).
+    pub fn handle_key(
+        mut self,
+        mut rt: StateRuntime,
+        key: u32,
+        mods: u8,
+    ) -> Result[DatePickerKeyOutcome, StateError] {
+        if key == KEY_ESCAPE {
+            let _ = rt.set_signal_bool(self.open_sig, false)?
+            return Ok(DatePickerKeyOutcome.Dismissed)
+        }
+        if key == KEY_ENTER {
+            let focused = self.focused_date(rt)?
+            if self.select_date(mut rt, focused)? {
+                return Ok(DatePickerKeyOutcome.Selected(focused))
+            }
+            return Ok(DatePickerKeyOutcome.Ignored)
+        }
+        let focused = self.focused_date(rt)?
+        let raw_next = compute_keyboard_focus_target(focused, self.week_start, key, mods) ?? {
+            return Ok(DatePickerKeyOutcome.Ignored)
+        }
+        let clamped = self.constraints.clamp(raw_next)
+        let (old_y, old_m) = self.view_year_month(rt)?
+        let _ = rt.begin_batch()
+        let _ = rt.set_signal_i64(self.focused_date_sig, clamped.to_packed())?
+        let _ = rt.set_signal_i64(self.view_year_sig, clamped.year)?
+        let _ = rt.set_signal_i64(self.view_month_sig, clamped.month)?
+        let _ = rt.end_batch()?
+        if clamped.year != old_y || clamped.month != old_m {
+            if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN {
+                return Ok(DatePickerKeyOutcome.ChangedMonth(clamped.year, clamped.month))
+            }
+        }
+        return Ok(DatePickerKeyOutcome.MovedFocus(clamped))
+    }
+
+    /// Routes `UiEventKind.KeyDown` through M0 `EventRouter.dispatch_targeted`
+    /// and applies calendar keyboard navigation.
+    pub fn dispatch_key_event(
+        mut self,
+        mut rt: StateRuntime,
+        router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        target_node_id: u64,
+        key: u32,
+        mods: u8,
+    ) -> Result[(DispatchPlan, DatePickerKeyOutcome), StateError] {
+        let plan = router.dispatch_targeted(mut snapshot, target_node_id, UiEventKind.KeyDown)
+        let outcome = self.handle_key(mut rt, key, mods)?
+        return Ok((move plan, outcome))
+    }
+
+    /// Mounts the popup calendar directly into M0 `SceneGraph`.
+    pub fn mount_popup(
+        self,
+        rt: StateRuntime,
+        theme: ThemeRuntime,
+        mut scene: SceneGraph,
+    ) -> Result[CalendarPopupMount, String] {
+        let (y, m) = match self.view_year_month(rt) {
+            .Ok(ym) => ym,
+            .Err(_) => { return Err("date_picker: invalid view state") },
+        }
+        let cells = match self.build_grid(rt) {
+            .Ok(move c) => c,
+            .Err(_) => { return Err("date_picker: failed to build calendar grid") },
+        }
+        return mount_calendar_grid_into_scene(
+            mut scene,
+            self.popup_root_node_id,
+            y,
+            m,
+            cells.as_slice(),
+            theme,
+        )
+    }
+
+    pub fn dispose(self, mut rt: StateRuntime) -> Result[void, StateError] {
+        let _ = rt.dispose_signal(self.selected_date_sig)?
+        let _ = rt.dispose_signal(self.focused_date_sig)?
+        let _ = rt.dispose_signal(self.view_year_sig)?
+        let _ = rt.dispose_signal(self.view_month_sig)?
+        let _ = rt.dispose_signal(self.open_sig)?
+        let _ = rt.dispose_signal(self.iso_text_sig)?
+        return Ok(void)
+    }
+}
+
+// =============================================================================
+// 9. KitDateRangePicker (Start -> Hover Preview -> End Auto-Normalization)
+// =============================================================================
+
+pub struct KitDateRangePicker {
+    pub overlay_id: u64,
+    pub trigger_node_id: u64,
+    pub popup_root_node_id: u64,
+    pub start_date_sig: SignalId,
+    pub end_date_sig: SignalId,
+    pub hover_date_sig: SignalId,
+    pub focused_date_sig: SignalId,
+    pub view_year_sig: SignalId,
+    pub view_month_sig: SignalId,
+    pub open_sig: SignalId,
+    pub selecting_end_sig: SignalId,
+    pub week_start: WeekStart,
+    pub today: CalendarDate,
+    pub allow_disabled_in_range: bool,
+    pub constraints: DateConstraints,
+}
+
+impl KitDateRangePicker {
+    pub fn new(
+        mut rt: StateRuntime,
+        overlay_id: u64,
+        trigger_node_id: u64,
+        popup_root_node_id: u64,
+        today: CalendarDate,
+        week_start: WeekStart,
+        allow_disabled_in_range: bool,
+        move constraints: DateConstraints,
+    ) -> KitDateRangePicker {
+        let focus_init = constraints.clamp(today)
+        let start_date_sig = rt.create_signal_i64(NO_DATE_PACKED)
+        let end_date_sig = rt.create_signal_i64(NO_DATE_PACKED)
+        let hover_date_sig = rt.create_signal_i64(NO_DATE_PACKED)
+        let focused_date_sig = rt.create_signal_i64(focus_init.to_packed())
+        let view_year_sig = rt.create_signal_i64(focus_init.year)
+        let view_month_sig = rt.create_signal_i64(focus_init.month)
+        let open_sig = rt.create_signal_bool(false)
+        let selecting_end_sig = rt.create_signal_bool(false)
+
+        return KitDateRangePicker {
+            overlay_id: overlay_id,
+            trigger_node_id: trigger_node_id,
+            popup_root_node_id: popup_root_node_id,
+            start_date_sig: start_date_sig,
+            end_date_sig: end_date_sig,
+            hover_date_sig: hover_date_sig,
+            focused_date_sig: focused_date_sig,
+            view_year_sig: view_year_sig,
+            view_month_sig: view_month_sig,
+            open_sig: open_sig,
+            selecting_end_sig: selecting_end_sig,
+            week_start: week_start,
+            today: today,
+            allow_disabled_in_range: allow_disabled_in_range,
+            constraints: move constraints,
+        }
+    }
+
+    pub fn is_open(self, rt: StateRuntime) -> Result[bool, StateError] {
+        return read_bool_sig(rt, self.open_sig)
+    }
+
+    pub fn is_selecting_end(self, rt: StateRuntime) -> Result[bool, StateError] {
+        return read_bool_sig(rt, self.selecting_end_sig)
+    }
+
+    pub fn start_date(self, rt: StateRuntime) -> Result[Option[CalendarDate], StateError] {
+        return read_opt_date_sig(rt, self.start_date_sig)
+    }
+
+    pub fn end_date(self, rt: StateRuntime) -> Result[Option[CalendarDate], StateError] {
+        return read_opt_date_sig(rt, self.end_date_sig)
+    }
+
+    pub fn hover_date(self, rt: StateRuntime) -> Result[Option[CalendarDate], StateError] {
+        return read_opt_date_sig(rt, self.hover_date_sig)
+    }
+
+    pub fn focused_date(self, rt: StateRuntime) -> Result[CalendarDate, StateError] {
+        let opt = read_opt_date_sig(rt, self.focused_date_sig)?
+        return Ok(opt ?? self.today)
+    }
+
+    pub fn view_year_month(self, rt: StateRuntime) -> Result[(i64, i64), StateError] {
+        let y = rt.get_signal_i64(self.view_year_sig)?
+        let m = rt.get_signal_i64(self.view_month_sig)?
+        return Ok((y, m))
+    }
+
+    /// Returns the normalized `(lo, hi)` preview range while selecting the end date.
+    pub fn preview_range(
+        self,
+        rt: StateRuntime,
+    ) -> Result[Option[(CalendarDate, CalendarDate)], StateError] {
+        if !self.is_selecting_end(rt)? {
+            return Ok(None)
+        }
+        let s = self.start_date(rt)? ?? { return Ok(None) }
+        let h = self.hover_date(rt)? ?? { return Ok(None) }
+        if h.to_packed() < s.to_packed() {
+            return Ok(Some((h, s)))
+        }
+        return Ok(Some((s, h)))
+    }
+
+    /// Updates the hover preview anchor while selecting the end date.
+    pub fn set_hover_preview(
+        mut self,
+        mut rt: StateRuntime,
+        date: Option[CalendarDate],
+    ) -> Result[bool, StateError] {
+        if !self.is_selecting_end(rt)? {
+            return write_opt_date_sig(mut rt, self.hover_date_sig, None)
+        }
+        if let Some(d) = date {
+            if self.constraints.is_disabled(d) {
+                return Ok(false)
+            }
+        }
+        return write_opt_date_sig(mut rt, self.hover_date_sig, date)
+    }
+
+    /// Handles a date pick in `start -> hover_preview -> end` flow.
+    /// Automatically normalizes `(start, end)` so `start <= end` even when the
+    /// user picks an earlier second date.
+    pub fn pick_date(
+        mut self,
+        mut rt: StateRuntime,
+        date: CalendarDate,
+    ) -> Result[bool, StateError] {
+        if self.constraints.is_disabled(date) {
+            return Ok(false)
+        }
+        let selecting_end = self.is_selecting_end(rt)?
+        if !selecting_end {
+            let _ = rt.begin_batch()
+            let _ = write_opt_date_sig(mut rt, self.start_date_sig, Some(date))?
+            let _ = write_opt_date_sig(mut rt, self.end_date_sig, None)?
+            let _ = write_opt_date_sig(mut rt, self.hover_date_sig, None)?
+            let _ = rt.set_signal_i64(self.focused_date_sig, date.to_packed())?
+            let _ = rt.set_signal_i64(self.view_year_sig, date.year)?
+            let _ = rt.set_signal_i64(self.view_month_sig, date.month)?
+            let _ = rt.set_signal_bool(self.selecting_end_sig, true)?
+            let _ = rt.end_batch()?
+            return Ok(true)
+        }
+
+        let start = self.start_date(rt)? ?? date
+        let lo = if date.to_packed() < start.to_packed() { date } else { start }
+        let hi = if date.to_packed() < start.to_packed() { start } else { date }
+
+        if !self.allow_disabled_in_range && self.constraints.range_contains_disabled(lo, hi) {
+            return Ok(false)
+        }
+
+        let _ = rt.begin_batch()
+        let _ = write_opt_date_sig(mut rt, self.start_date_sig, Some(lo))?
+        let _ = write_opt_date_sig(mut rt, self.end_date_sig, Some(hi))?
+        let _ = write_opt_date_sig(mut rt, self.hover_date_sig, None)?
+        let _ = rt.set_signal_i64(self.focused_date_sig, date.to_packed())?
+        let _ = rt.set_signal_i64(self.view_year_sig, date.year)?
+        let _ = rt.set_signal_i64(self.view_month_sig, date.month)?
+        let _ = rt.set_signal_bool(self.selecting_end_sig, false)?
+        let _ = rt.end_batch()?
+        return Ok(true)
+    }
+
+    pub fn clear_range(mut self, mut rt: StateRuntime) -> Result[void, StateError] {
+        let _ = rt.begin_batch()
+        let _ = write_opt_date_sig(mut rt, self.start_date_sig, None)?
+        let _ = write_opt_date_sig(mut rt, self.end_date_sig, None)?
+        let _ = write_opt_date_sig(mut rt, self.hover_date_sig, None)?
+        let _ = rt.set_signal_bool(self.selecting_end_sig, false)?
+        let _ = rt.end_batch()?
+        return Ok(void)
+    }
+
+    /// Formats the active range as `"YYYY-MM-DD..YYYY-MM-DD"`, `"YYYY-MM-DD.."`, or `""`.
+    pub fn format_iso_range(self, rt: StateRuntime) -> Result[String, StateError] {
+        let s = self.start_date(rt)?
+        let e = self.end_date(rt)?
+        return match s {
+            Some(sd) => match e {
+                Some(ed) => Ok(sd.to_iso() + ".." + ed.to_iso()),
+                None => Ok(sd.to_iso() + ".."),
+            },
+            None => Ok(""),
+        }
+    }
+
+    pub fn build_grid(self, rt: StateRuntime) -> Result[Vec[CalendarCell], StateError] {
+        let (y, m) = self.view_year_month(rt)?
+        let rs = self.start_date(rt)?
+        let re = self.end_date(rt)?
+        let foc = self.focused_date(rt)?
+        let preview = self.preview_range(rt)?
+        return Ok(generate_month_grid(
+            y,
+            m,
+            self.week_start,
+            self.today,
+            None,
+            Some(foc),
+            rs,
+            re,
+            preview,
+            self.constraints,
+        ))
+    }
+
+    pub fn open_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        theme: ThemeRuntime,
+        anchor: OverlayRect,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Result[OverlayRect, StateError] {
+        let tokens = theme.tokens()
+        let (popup_w, popup_h) = calendar_popup_size(tokens)
+        let bounds = solve_portal_anchor(anchor, popup_w, popup_h, viewport_w, viewport_h, true, tokens.space_xs)
+        if !self.is_open(rt)? {
+            let spec = OverlaySpec {
+                overlay_id: self.overlay_id,
+                root_node_id: self.popup_root_node_id,
+                layer: OverlayLayer.Popover,
+                bounds: bounds,
+                modal_backdrop: true,
+                dismiss_on_outside_click: true,
+                dismiss_on_esc: true,
+                trap_focus: true,
+                restore_focus_node_id: Some(self.trigger_node_id),
+                focusable_nodes: build_calendar_focusable_ids(self.popup_root_node_id),
+            }
+            if portal.push_overlay(move spec) {
+                let _ = rt.set_signal_bool(self.open_sig, true)?
+            }
+        }
+        return Ok(bounds)
+    }
+
+    pub fn close_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[u64], StateError] {
+        let restored = portal.dismiss_overlay(self.overlay_id)
+        let _ = rt.set_signal_bool(self.open_sig, false)?
+        return Ok(restored)
+    }
+
+    pub fn handle_pointer_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        move base_snapshot: LayoutSnapshot,
+        px: f32,
+        py: f32,
+    ) -> Result[bool, StateError] {
+        if !self.is_open(rt)? {
+            return Ok(false)
+        }
+        let hit = portal.hit_test_with_overlays(move base_snapshot, px, py)
+        match hit {
+            .HitOverlay(id, _root) => {
+                return Ok(id != self.overlay_id)
+            },
+            .BlockedByBackdrop(id, should_dismiss) => {
+                if id == self.overlay_id && should_dismiss {
+                    let _ = portal.dismiss_overlay(self.overlay_id)
+                    let _ = rt.set_signal_bool(self.open_sig, false)?
+                    return Ok(true)
+                }
+                return Ok(false)
+            },
+            .BaseNode(_) => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+            .Miss => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+        }
+    }
+
+    pub fn handle_escape_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[DismissedOverlay], StateError] {
+        if !self.is_open(rt)? {
+            return Ok(None)
+        }
+        let dismissed = portal.dismiss_top_on_esc()
+        if let Some(d) = dismissed {
+            if d.overlay_id == self.overlay_id {
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+            }
+            return Ok(Some(d))
+        }
+        return Ok(None)
+    }
+
+    pub fn handle_key(
+        mut self,
+        mut rt: StateRuntime,
+        key: u32,
+        mods: u8,
+    ) -> Result[DatePickerKeyOutcome, StateError] {
+        if key == KEY_ESCAPE {
+            let _ = rt.set_signal_bool(self.open_sig, false)?
+            return Ok(DatePickerKeyOutcome.Dismissed)
+        }
+        if key == KEY_ENTER {
+            let focused = self.focused_date(rt)?
+            if self.pick_date(mut rt, focused)? {
+                let s = self.start_date(rt)?
+                let e = self.end_date(rt)?
+                return Ok(DatePickerKeyOutcome.RangeUpdated(s, e))
+            }
+            return Ok(DatePickerKeyOutcome.Ignored)
+        }
+        let focused = self.focused_date(rt)?
+        let raw_next = compute_keyboard_focus_target(focused, self.week_start, key, mods) ?? {
+            return Ok(DatePickerKeyOutcome.Ignored)
+        }
+        let clamped = self.constraints.clamp(raw_next)
+        let _ = rt.begin_batch()
+        let _ = rt.set_signal_i64(self.focused_date_sig, clamped.to_packed())?
+        let _ = rt.set_signal_i64(self.view_year_sig, clamped.year)?
+        let _ = rt.set_signal_i64(self.view_month_sig, clamped.month)?
+        if self.is_selecting_end(rt)? && !self.constraints.is_disabled(clamped) {
+            let _ = write_opt_date_sig(mut rt, self.hover_date_sig, Some(clamped))?
+        }
+        let _ = rt.end_batch()?
+        return Ok(DatePickerKeyOutcome.MovedFocus(clamped))
+    }
+
+    pub fn dispatch_key_event(
+        mut self,
+        mut rt: StateRuntime,
+        router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        target_node_id: u64,
+        key: u32,
+        mods: u8,
+    ) -> Result[(DispatchPlan, DatePickerKeyOutcome), StateError] {
+        let plan = router.dispatch_targeted(mut snapshot, target_node_id, UiEventKind.KeyDown)
+        let outcome = self.handle_key(mut rt, key, mods)?
+        return Ok((move plan, outcome))
+    }
+
+    pub fn mount_popup(
+        self,
+        rt: StateRuntime,
+        theme: ThemeRuntime,
+        mut scene: SceneGraph,
+    ) -> Result[CalendarPopupMount, String] {
+        let (y, m) = match self.view_year_month(rt) {
+            .Ok(ym) => ym,
+            .Err(_) => { return Err("date_range_picker: invalid view state") },
+        }
+        let cells = match self.build_grid(rt) {
+            .Ok(move c) => c,
+            .Err(_) => { return Err("date_range_picker: failed to build calendar grid") },
+        }
+        return mount_calendar_grid_into_scene(
+            mut scene,
+            self.popup_root_node_id,
+            y,
+            m,
+            cells.as_slice(),
+            theme,
+        )
+    }
+
+    pub fn dispose(self, mut rt: StateRuntime) -> Result[void, StateError] {
+        let _ = rt.dispose_signal(self.start_date_sig)?
+        let _ = rt.dispose_signal(self.end_date_sig)?
+        let _ = rt.dispose_signal(self.hover_date_sig)?
+        let _ = rt.dispose_signal(self.focused_date_sig)?
+        let _ = rt.dispose_signal(self.view_year_sig)?
+        let _ = rt.dispose_signal(self.view_month_sig)?
+        let _ = rt.dispose_signal(self.open_sig)?
+        let _ = rt.dispose_signal(self.selecting_end_sig)?
+        return Ok(void)
+    }
+}
+
+// =============================================================================
+// 10. KitTimePicker (Signal-Driven Time Picker on M0 New Core)
+// =============================================================================
+
+pub enum TimePickerKeyOutcome {
+    Ignored,
+    ChangedField(i64),
+    UpdatedTime(ClockTime),
+    Committed(ClockTime),
+    Dismissed,
+}
+
+pub struct TimePickerPopupMount {
+    pub root_node_id: u64,
+    pub hour_node_id: u64,
+    pub minute_node_id: u64,
+    pub second_node_id: Option[u64],
+    pub row_style: LayoutStyleC,
+    pub cell_style: LayoutStyleC,
+}
+
+pub struct KitTimePicker {
+    pub overlay_id: u64,
+    pub trigger_node_id: u64,
+    pub popup_root_node_id: u64,
+    pub hour_sig: SignalId,
+    pub minute_sig: SignalId,
+    pub second_sig: SignalId,
+    pub active_field_sig: SignalId,
+    pub open_sig: SignalId,
+    pub iso_text_sig: SignalId,
+    pub min_time: Option[ClockTime],
+    pub max_time: Option[ClockTime],
+    pub config: TimeStepConfig,
+}
+
+impl KitTimePicker {
+    pub fn new(
+        mut rt: StateRuntime,
+        overlay_id: u64,
+        trigger_node_id: u64,
+        popup_root_node_id: u64,
+        initial: ClockTime,
+        min_time: Option[ClockTime],
+        max_time: Option[ClockTime],
+        config: TimeStepConfig,
+    ) -> KitTimePicker {
+        let clamped = initial.clamp(min_time, max_time)
+        let hour_sig = rt.create_signal_i64(clamped.hour)
+        let minute_sig = rt.create_signal_i64(clamped.minute)
+        let second_sig = rt.create_signal_i64(clamped.second)
+        let active_field_sig = rt.create_signal_i64(TIME_FIELD_HOUR)
+        let open_sig = rt.create_signal_bool(false)
+        let iso_text_sig = rt.create_signal_text(clamped.to_iso())
+
+        return KitTimePicker {
+            overlay_id: overlay_id,
+            trigger_node_id: trigger_node_id,
+            popup_root_node_id: popup_root_node_id,
+            hour_sig: hour_sig,
+            minute_sig: minute_sig,
+            second_sig: second_sig,
+            active_field_sig: active_field_sig,
+            open_sig: open_sig,
+            iso_text_sig: iso_text_sig,
+            min_time: min_time,
+            max_time: max_time,
+            config: config,
+        }
+    }
+
+    pub fn is_open(self, rt: StateRuntime) -> Result[bool, StateError] {
+        return read_bool_sig(rt, self.open_sig)
+    }
+
+    pub fn current_time(self, rt: StateRuntime) -> Result[ClockTime, StateError] {
+        let h = rt.get_signal_i64(self.hour_sig)?
+        let m = rt.get_signal_i64(self.minute_sig)?
+        let s = rt.get_signal_i64(self.second_sig)?
+        return Ok(ClockTime { hour: h, minute: m, second: s })
+    }
+
+    pub fn active_field(self, rt: StateRuntime) -> Result[i64, StateError] {
+        return rt.get_signal_i64(self.active_field_sig)
+    }
+
+    pub fn iso_text(self, rt: StateRuntime) -> Result[String, StateError] {
+        return read_text_sig(rt, self.iso_text_sig)
+    }
+
+    pub fn set_time(
+        mut self,
+        mut rt: StateRuntime,
+        next: ClockTime,
+    ) -> Result[ClockTime, StateError] {
+        let clamped = next.clamp(self.min_time, self.max_time)
+        let _ = rt.begin_batch()
+        let _ = rt.set_signal_i64(self.hour_sig, clamped.hour)?
+        let _ = rt.set_signal_i64(self.minute_sig, clamped.minute)?
+        let _ = rt.set_signal_i64(self.second_sig, clamped.second)?
+        let _ = rt.set_signal_text(self.iso_text_sig, clamped.to_iso())?
+        let _ = rt.end_batch()?
+        return Ok(clamped)
+    }
+
+    pub fn set_from_iso(
+        mut self,
+        mut rt: StateRuntime,
+        text: String,
+    ) -> Result[bool, StateError] {
+        let parsed = parse_iso_time(text) ?? { return Ok(false) }
+        let _ = self.set_time(mut rt, parsed)?
+        return Ok(true)
+    }
+
+    pub fn step_active_field(
+        mut self,
+        mut rt: StateRuntime,
+        direction: i64,
+        large_step: bool,
+    ) -> Result[ClockTime, StateError] {
+        let cur = self.current_time(rt)?
+        let field = self.active_field(rt)?
+        let h_step = if self.config.hour_step > 0 { self.config.hour_step } else { 1 }
+        let m_step = if self.config.minute_step > 0 { self.config.minute_step } else { 1 }
+        let s_step = if self.config.second_step > 0 { self.config.second_step } else { 1 }
+
+        let next = if field == TIME_FIELD_HOUR {
+            let delta = if large_step { direction * 6 } else { direction * h_step }
+            let next_h = (((cur.hour + delta) % 24) + 24) % 24
+            ClockTime { hour: next_h, minute: cur.minute, second: cur.second }
+        } else if field == TIME_FIELD_MINUTE {
+            let delta = if large_step { direction * 15 } else { direction * m_step }
+            let next_m = (((cur.minute + delta) % 60) + 60) % 60
+            ClockTime { hour: cur.hour, minute: next_m, second: cur.second }
+        } else {
+            let delta = if large_step { direction * 15 } else { direction * s_step }
+            let next_s = (((cur.second + delta) % 60) + 60) % 60
+            ClockTime { hour: cur.hour, minute: cur.minute, second: next_s }
+        }
+        return self.set_time(mut rt, next)
+    }
+
+    pub fn open_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        theme: ThemeRuntime,
+        anchor: OverlayRect,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Result[OverlayRect, StateError] {
+        let tokens = theme.tokens()
+        let (popup_w, popup_h) = time_popup_size(tokens, self.config.show_seconds)
+        let bounds = solve_portal_anchor(anchor, popup_w, popup_h, viewport_w, viewport_h, true, tokens.space_xs)
+        if !self.is_open(rt)? {
+            let mut focusables = Vec[u64].with_capacity(3)
+            focusables.push(self.popup_root_node_id + 1)
+            focusables.push(self.popup_root_node_id + 2)
+            if self.config.show_seconds {
+                focusables.push(self.popup_root_node_id + 3)
+            }
+            let spec = OverlaySpec {
+                overlay_id: self.overlay_id,
+                root_node_id: self.popup_root_node_id,
+                layer: OverlayLayer.Popover,
+                bounds: bounds,
+                modal_backdrop: true,
+                dismiss_on_outside_click: true,
+                dismiss_on_esc: true,
+                trap_focus: true,
+                restore_focus_node_id: Some(self.trigger_node_id),
+                focusable_nodes: move focusables,
+            }
+            if portal.push_overlay(move spec) {
+                let _ = rt.set_signal_bool(self.open_sig, true)?
+            }
+        }
+        return Ok(bounds)
+    }
+
+    pub fn close_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[u64], StateError] {
+        let restored = portal.dismiss_overlay(self.overlay_id)
+        let _ = rt.set_signal_bool(self.open_sig, false)?
+        return Ok(restored)
+    }
+
+    pub fn handle_pointer_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+        move base_snapshot: LayoutSnapshot,
+        px: f32,
+        py: f32,
+    ) -> Result[bool, StateError] {
+        if !self.is_open(rt)? {
+            return Ok(false)
+        }
+        let hit = portal.hit_test_with_overlays(move base_snapshot, px, py)
+        match hit {
+            .HitOverlay(id, _root) => {
+                return Ok(id != self.overlay_id)
+            },
+            .BlockedByBackdrop(id, should_dismiss) => {
+                if id == self.overlay_id && should_dismiss {
+                    let _ = portal.dismiss_overlay(self.overlay_id)
+                    let _ = rt.set_signal_bool(self.open_sig, false)?
+                    return Ok(true)
+                }
+                return Ok(false)
+            },
+            .BaseNode(_) => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+            .Miss => {
+                let _ = portal.dismiss_overlay(self.overlay_id)
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+                return Ok(true)
+            },
+        }
+    }
+
+    pub fn handle_escape_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portal: OverlayPortalStack,
+    ) -> Result[Option[DismissedOverlay], StateError] {
+        if !self.is_open(rt)? {
+            return Ok(None)
+        }
+        let dismissed = portal.dismiss_top_on_esc()
+        if let Some(d) = dismissed {
+            if d.overlay_id == self.overlay_id {
+                let _ = rt.set_signal_bool(self.open_sig, false)?
+            }
+            return Ok(Some(d))
+        }
+        return Ok(None)
+    }
+
+    pub fn handle_key(
+        mut self,
+        mut rt: StateRuntime,
+        key: u32,
+    ) -> Result[TimePickerKeyOutcome, StateError] {
+        let max_field: i64 = if self.config.show_seconds { TIME_FIELD_SECOND } else { TIME_FIELD_MINUTE }
+        if key == KEY_ESCAPE {
+            let _ = rt.set_signal_bool(self.open_sig, false)?
+            return Ok(TimePickerKeyOutcome.Dismissed)
+        }
+        if key == KEY_ENTER {
+            let t = self.current_time(rt)?
+            let _ = rt.set_signal_bool(self.open_sig, false)?
+            return Ok(TimePickerKeyOutcome.Committed(t))
+        }
+        if key == KEY_ARROW_LEFT {
+            let f = self.active_field(rt)?
+            let next_f = if f > 0 { f - 1 } else { max_field }
+            let _ = rt.set_signal_i64(self.active_field_sig, next_f)?
+            return Ok(TimePickerKeyOutcome.ChangedField(next_f))
+        }
+        if key == KEY_ARROW_RIGHT {
+            let f = self.active_field(rt)?
+            let next_f = if f < max_field { f + 1 } else { 0 }
+            let _ = rt.set_signal_i64(self.active_field_sig, next_f)?
+            return Ok(TimePickerKeyOutcome.ChangedField(next_f))
+        }
+        if key == KEY_ARROW_UP {
+            let t = self.step_active_field(mut rt, 1, false)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        if key == KEY_ARROW_DOWN {
+            let t = self.step_active_field(mut rt, -1, false)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        if key == KEY_PAGE_UP {
+            let t = self.step_active_field(mut rt, 1, true)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        if key == KEY_PAGE_DOWN {
+            let t = self.step_active_field(mut rt, -1, true)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        if key == KEY_HOME {
+            let cur = self.current_time(rt)?
+            let f = self.active_field(rt)?
+            let next = if f == TIME_FIELD_HOUR {
+                ClockTime { hour: 0, minute: cur.minute, second: cur.second }
+            } else if f == TIME_FIELD_MINUTE {
+                ClockTime { hour: cur.hour, minute: 0, second: cur.second }
+            } else {
+                ClockTime { hour: cur.hour, minute: cur.minute, second: 0 }
+            }
+            let t = self.set_time(mut rt, next)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        if key == KEY_END {
+            let cur = self.current_time(rt)?
+            let f = self.active_field(rt)?
+            let next = if f == TIME_FIELD_HOUR {
+                ClockTime { hour: 23, minute: cur.minute, second: cur.second }
+            } else if f == TIME_FIELD_MINUTE {
+                ClockTime { hour: cur.hour, minute: 59, second: cur.second }
+            } else {
+                ClockTime { hour: cur.hour, minute: cur.minute, second: 59 }
+            }
+            let t = self.set_time(mut rt, next)?
+            return Ok(TimePickerKeyOutcome.UpdatedTime(t))
+        }
+        return Ok(TimePickerKeyOutcome.Ignored)
+    }
+
+    pub fn dispatch_key_event(
+        mut self,
+        mut rt: StateRuntime,
+        router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        target_node_id: u64,
+        key: u32,
+    ) -> Result[(DispatchPlan, TimePickerKeyOutcome), StateError] {
+        let plan = router.dispatch_targeted(mut snapshot, target_node_id, UiEventKind.KeyDown)
+        let outcome = self.handle_key(mut rt, key)?
+        return Ok((move plan, outcome))
+    }
+
+    pub fn mount_popup(
+        self,
+        rt: StateRuntime,
+        theme: ThemeRuntime,
+        mut scene: SceneGraph,
+    ) -> Result[TimePickerPopupMount, String] {
+        let cur = match self.current_time(rt) {
+            .Ok(t) => t,
+            .Err(_) => { return Err("time_picker: invalid time state") },
+        }
+        let active = match self.active_field(rt) {
+            .Ok(f) => f,
+            .Err(_) => TIME_FIELD_HOUR,
+        }
+        let tokens = theme.tokens()
+        let palette = resolve_date_picker_palette(theme)
+
+        let root_paint = NodePaintStyle {
+            background_rgba: palette.popup_bg,
+            border_rgba: palette.popup_border,
+            border_width: 1.0,
+            corner_radius: palette.radius_md,
+        }
+        mount_scene_node(mut scene, self.popup_root_node_id, 0, root_paint)?
+
+        let hour_id = self.popup_root_node_id + 1
+        let min_id = self.popup_root_node_id + 2
+        let hour_paint = NodePaintStyle {
+            background_rgba: if active == TIME_FIELD_HOUR { palette.cell_range_bg } else { palette.cell_bg },
+            border_rgba: if active == TIME_FIELD_HOUR { palette.cell_focus_ring } else { palette.popup_border },
+            border_width: if active == TIME_FIELD_HOUR { 2.0 } else { 1.0 },
+            corner_radius: palette.radius_sm,
+            text: pad2(cur.hour),
+            text_color_rgba: palette.text_primary,
+            font_size: palette.font_md,
+            text_offset_x: 10.0,
+            text_offset_y: 8.0,
+        }
+        mount_scene_node(mut scene, hour_id, self.popup_root_node_id, hour_paint)?
+
+        let min_paint = NodePaintStyle {
+            background_rgba: if active == TIME_FIELD_MINUTE { palette.cell_range_bg } else { palette.cell_bg },
+            border_rgba: if active == TIME_FIELD_MINUTE { palette.cell_focus_ring } else { palette.popup_border },
+            border_width: if active == TIME_FIELD_MINUTE { 2.0 } else { 1.0 },
+            corner_radius: palette.radius_sm,
+            text: pad2(cur.minute),
+            text_color_rgba: palette.text_primary,
+            font_size: palette.font_md,
+            text_offset_x: 10.0,
+            text_offset_y: 8.0,
+        }
+        mount_scene_node(mut scene, min_id, self.popup_root_node_id, min_paint)?
+
+        let mut sec_opt: Option[u64] = None
+        if self.config.show_seconds {
+            let sec_id = self.popup_root_node_id + 3
+            let sec_paint = NodePaintStyle {
+                background_rgba: if active == TIME_FIELD_SECOND { palette.cell_range_bg } else { palette.cell_bg },
+                border_rgba: if active == TIME_FIELD_SECOND { palette.cell_focus_ring } else { palette.popup_border },
+                border_width: if active == TIME_FIELD_SECOND { 2.0 } else { 1.0 },
+                corner_radius: palette.radius_sm,
+                text: pad2(cur.second),
+                text_color_rgba: palette.text_primary,
+                font_size: palette.font_md,
+                text_offset_x: 10.0,
+                text_offset_y: 8.0,
+            }
+            mount_scene_node(mut scene, sec_id, self.popup_root_node_id, sec_paint)?
+            sec_opt = Some(sec_id)
+        }
+
+        return Ok(TimePickerPopupMount {
+            root_node_id: self.popup_root_node_id,
+            hour_node_id: hour_id,
+            minute_node_id: min_id,
+            second_node_id: sec_opt,
+            row_style: time_picker_row_style(tokens),
+            cell_style: time_field_cell_style(tokens),
+        })
+    }
+
+    pub fn dispose(self, mut rt: StateRuntime) -> Result[void, StateError] {
+        let _ = rt.dispose_signal(self.hour_sig)?
+        let _ = rt.dispose_signal(self.minute_sig)?
+        let _ = rt.dispose_signal(self.second_sig)?
+        let _ = rt.dispose_signal(self.active_field_sig)?
+        let _ = rt.dispose_signal(self.open_sig)?
+        let _ = rt.dispose_signal(self.iso_text_sig)?
+        return Ok(void)
+    }
+}
