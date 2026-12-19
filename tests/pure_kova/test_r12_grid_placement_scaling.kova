@@ -1,0 +1,699 @@
+//! R12 PR-06: Verify Grid auto-placement occupancy index correctness and scaling
+//! against the baseline full-packed-scan reference across all placement modes.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr, ByteSize}
+import std.task.{monotonic_now_ns}
+import x.ui.{Style}
+import x.ui.layout.grid.grid_layout.{
+    Dimension, GridItem, GridPlacement, GridTemplate, GridWorkspace,
+    LayoutError, LayoutRect, TrackSize,
+}
+
+struct RefPackedItem {
+    placement: GridPlacement,
+    placed: bool,
+    auto_column: bool,
+}
+
+struct RefCollision {
+    found: bool,
+    placement: GridPlacement,
+    checks: i64,
+}
+
+struct RefSolveResult {
+    ok: bool,
+    placements: Vec[GridPlacement],
+    checks: i64,
+}
+
+fn ref_last_track(start: i64, span: i64) -> i64 {
+    return (if start > 0 { start - 1 } else { 0 }) + span
+}
+
+fn ref_max_count(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+fn ref_collision(items: []RefPackedItem, item: GridPlacement) -> RefCollision {
+    let mut oi = 0
+    let mut checks: i64 = 0
+    while oi < items.len() {
+        let other = items[oi]
+        oi += 1
+        checks += 1
+        if other.placed {
+            let p = other.placement
+            if item.col_start < p.col_start + p.col_span && p.col_start < item.col_start + item.col_span &&
+                item.row_start < p.row_start + p.row_span && p.row_start < item.row_start + item.row_span {
+                return RefCollision { found: true, placement: p, checks: checks }
+            }
+        }
+    }
+    return RefCollision { found: false, placement: GridPlacement {}, checks: checks }
+}
+
+// Baseline reference implementation preserving the original full-packed-scan
+// placement semantics and counting real runtime collision checks.
+fn ref_place_baseline(
+    template_cols: i64,
+    template_rows: i64,
+    col_cap: i64,
+    row_cap: i64,
+    items: []GridItem,
+) -> RefSolveResult {
+    let mut packed = Vec[RefPackedItem].with_capacity(items.len())
+    let mut cols = ref_max_count(1, template_cols)
+    let mut rows = ref_max_count(1, template_rows)
+    let mut i = 0
+    while i < items.len() {
+        let p = items[i].placement
+        cols = ref_max_count(cols, ref_last_track(p.col_start, p.col_span))
+        rows = ref_max_count(rows, ref_last_track(p.row_start, p.row_span))
+        packed.push(RefPackedItem {
+            placement: p,
+            placed: p.col_start > 0 && p.row_start > 0,
+            auto_column: p.col_start == 0,
+        })
+        i += 1
+    }
+
+    let mut row_starts = Vec[i64].with_capacity(rows)
+    while row_starts.len() < rows {
+        row_starts.push(1)
+    }
+
+    let mut total_checks: i64 = 0
+
+    // Phase 1: fixed-row, auto-column (pack_rows)
+    let mut width: i64 = 1
+    let mut index: i64 = 0
+    let count = packed.len()
+    while index < count {
+        let mut item = packed.index_get(index)
+        let mut p = item.placement
+        if !item.placed && p.row_start != 0 {
+            p.col_start = if p.row_start - 1 >= 0 && p.row_start - 1 < row_starts.len() {
+                row_starts.index_get(p.row_start - 1)
+            } else {
+                1
+            }
+            while true {
+                if p.col_start > col_cap - p.col_span + 1 {
+                    return RefSolveResult {
+                        ok: false,
+                        placements: Vec[GridPlacement].with_capacity(0),
+                        checks: total_checks,
+                    }
+                }
+                let hit = ref_collision(packed.as_slice(), p)
+                total_checks += hit.checks
+                if !hit.found { break }
+                p.col_start = hit.placement.col_start + hit.placement.col_span
+            }
+            let after = p.col_start + p.col_span
+            width = ref_max_count(width, after - 1)
+            let _ = row_starts.set(p.row_start - 1, after)
+            item.placement = p
+            item.placed = true
+            let _ = packed.set(index, item)
+        }
+        index += 1
+    }
+    cols = ref_max_count(cols, width)
+
+    // Phase 2: fixed-column auto-row and full-auto (pack_cursor)
+    let mut col: i64 = 1
+    let mut row: i64 = 1
+    index = 0
+    while index < count {
+        let mut item = packed.index_get(index)
+        if !item.placed {
+            let mut p = item.placement
+            if !item.auto_column {
+                if p.col_start < col { row += 1 }
+                col = p.col_start
+            }
+            while true {
+                if col > cols - p.col_span + 1 {
+                    col = 1
+                    row += 1
+                }
+                if row > row_cap - p.row_span + 1 {
+                    return RefSolveResult {
+                        ok: false,
+                        placements: Vec[GridPlacement].with_capacity(0),
+                        checks: total_checks,
+                    }
+                }
+                p.col_start = col
+                p.row_start = row
+                let hit = ref_collision(packed.as_slice(), p)
+                total_checks += hit.checks
+                if !hit.found { break }
+                if item.auto_column {
+                    col = hit.placement.col_start + hit.placement.col_span
+                } else {
+                    row = hit.placement.row_start + hit.placement.row_span
+                }
+            }
+            item.placement = p
+            item.placed = true
+            let _ = packed.set(index, item)
+        }
+        index += 1
+    }
+
+    let mut out = Vec[GridPlacement].with_capacity(count)
+    index = 0
+    while index < count {
+        out.push(packed.index_get(index).placement)
+        index += 1
+    }
+    return RefSolveResult { ok: true, placements: out, checks: total_checks }
+}
+
+fn make_px_tracks(count: i64, size: f32) -> Vec[TrackSize] {
+    let mut v = Vec[TrackSize].with_capacity(count)
+    let mut i = 0
+    while i < count {
+        v.push(Dimension.Px(size))
+        i += 1
+    }
+    return v
+}
+
+fn verify_against_baseline(
+    label: String,
+    grid: GridWorkspace,
+    expected: []GridPlacement,
+    col_px: f64,
+    row_px: f64,
+    col_gap: f64,
+    row_gap: f64,
+    origin_x: f64,
+    origin_y: f64,
+) {
+    let mut i = 0
+    while i < expected.len() {
+        let want = expected[i]
+        let got = grid.placement_at(i) ?? {
+            assert_msg(false, label + ": missing placement_at " + fmt_i64(i))
+            return
+        }
+        assert_eq(got.col_start, want.col_start)
+        assert_eq(got.col_span, want.col_span)
+        assert_eq(got.row_start, want.row_start)
+        assert_eq(got.row_span, want.row_span)
+
+        let rect = grid.rect_at(i) ?? {
+            assert_msg(false, label + ": missing rect_at " + fmt_i64(i))
+            return
+        }
+        let exp_x = origin_x + builtin.lossy_to[f64](want.col_start - 1) * (col_px + col_gap)
+        let exp_y = origin_y + builtin.lossy_to[f64](want.row_start - 1) * (row_px + row_gap)
+        let exp_w = builtin.lossy_to[f64](want.col_span) * col_px + builtin.lossy_to[f64](want.col_span - 1) * col_gap
+        let exp_h = builtin.lossy_to[f64](want.row_span) * row_px + builtin.lossy_to[f64](want.row_span - 1) * row_gap
+        if !(rect.x == exp_x && rect.y == exp_y && rect.width == exp_w && rect.height == exp_h) {
+            assert_msg(false, label + ": rect mismatch at item " + fmt_i64(i))
+            return
+        }
+        i += 1
+    }
+}
+
+fn run_auto_single_cell(n: i64) -> i64 {
+    let cols: i64 = 8
+    let rows: i64 = (n + cols - 1) / cols + 2
+    let grid = GridWorkspace.with_capacity(cols, rows, n)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(cols, 20.0),
+        rows: make_px_tracks(rows, 10.0),
+    }
+    defer { template.destroy() }
+
+    let mut items = Vec[GridItem].with_capacity(n)
+    let mut i = 0
+    while i < n {
+        items.push(GridItem {})
+        i += 1
+    }
+
+    let bounds = LayoutRect { x: 4.0, y: 8.0, width: 10000.0, height: 100000.0 }
+    let style = Style { column_gap: 2, row_gap: 3 }
+
+    let t0_ref = monotonic_now_ns()
+    let baseline = ref_place_baseline(cols, rows, cols, rows, items.as_slice())
+    let ref_ns = monotonic_now_ns() - t0_ref
+    assert(baseline.ok)
+
+    let t0_solve = monotonic_now_ns()
+    grid.solve(mut template, items.as_slice(), bounds, style, 0) catch _err {
+        assert_msg(false, "auto_single_cell solve failed")
+        return 0
+    }
+    let solve_ns = monotonic_now_ns() - t0_solve
+    let indexed_checks = grid.last_placement_checks()
+
+    verify_against_baseline(
+        "auto_single_cell(" + fmt_i64(n) + ")",
+        grid,
+        baseline.placements.as_slice(),
+        20.0, 10.0, 2.0, 3.0, 4.0, 8.0,
+    )
+
+    println(
+        "  [auto_single_cell] N=" + fmt_i64(n) +
+        " baseline_checks=" + fmt_i64(baseline.checks) +
+        " indexed_checks=" + fmt_i64(indexed_checks) +
+        " baseline_place_ns=" + fmt_i64(ref_ns) +
+        " indexed_solve_ns=" + fmt_i64(solve_ns),
+    )
+
+    assert_msg(indexed_checks <= n * 4, "auto_single_cell checks must stay linear in N")
+    assert_msg(baseline.checks > indexed_checks * 50, "auto_single_cell must avoid quadratic full scans")
+    return indexed_checks
+}
+
+fn run_fixed_row_auto_col(n: i64) {
+    let num_rows: i64 = 4
+    let col_cap: i64 = (n / num_rows) + 16
+    let grid = GridWorkspace.with_capacity(col_cap, num_rows, n)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(col_cap, 12.0),
+        rows: make_px_tracks(num_rows, 15.0),
+    }
+    defer { template.destroy() }
+
+    let mut items = Vec[GridItem].with_capacity(n)
+    // Add explicit obstacles across rows to verify row_starts skips them cleanly.
+    items.push(GridItem { placement: GridPlacement { col_start: 5, row_start: 1, col_span: 2, row_span: 1 } })
+    items.push(GridItem { placement: GridPlacement { col_start: 11, row_start: 2, col_span: 1, row_span: 2 } })
+    items.push(GridItem { placement: GridPlacement { col_start: 20, row_start: 4, col_span: 3, row_span: 1 } })
+    let mut i: i64 = 3
+    while i < n {
+        let r = (i % num_rows) + 1
+        items.push(GridItem { placement: GridPlacement { row_start: r } })
+        i += 1
+    }
+
+    let bounds = LayoutRect { x: 0.0, y: 0.0, width: 100000.0, height: 1000.0 }
+    let style = Style { column_gap: 1, row_gap: 2 }
+
+    let baseline = ref_place_baseline(col_cap, num_rows, col_cap, num_rows, items.as_slice())
+    assert(baseline.ok)
+
+    let t0_solve = monotonic_now_ns()
+    grid.solve(mut template, items.as_slice(), bounds, style, 0) catch _err {
+        assert_msg(false, "fixed_row_auto_col solve failed")
+        return
+    }
+    let solve_ns = monotonic_now_ns() - t0_solve
+    let indexed_checks = grid.last_placement_checks()
+
+    verify_against_baseline(
+        "fixed_row_auto_col(" + fmt_i64(n) + ")",
+        grid,
+        baseline.placements.as_slice(),
+        12.0, 15.0, 1.0, 2.0, 0.0, 0.0,
+    )
+
+    println(
+        "  [fixed_row_auto_col] N=" + fmt_i64(n) +
+        " baseline_checks=" + fmt_i64(baseline.checks) +
+        " indexed_checks=" + fmt_i64(indexed_checks) +
+        " indexed_solve_ns=" + fmt_i64(solve_ns),
+    )
+
+    assert_msg(indexed_checks <= n * 4, "fixed_row_auto_col checks must stay linear in N")
+    assert_msg(baseline.checks > indexed_checks * 50, "fixed_row_auto_col must avoid full packed scans")
+}
+
+fn run_fixed_col_auto_row(n: i64) {
+    let cols: i64 = 4
+    let row_cap: i64 = n + 32
+    let grid = GridWorkspace.with_capacity(cols, row_cap, n)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(cols, 25.0),
+        rows: make_px_tracks(row_cap, 10.0),
+    }
+    defer { template.destroy() }
+
+    let mut items = Vec[GridItem].with_capacity(n)
+    // Place multi-row obstacles in columns 2 and 3 to verify row-skipping semantics.
+    items.push(GridItem { placement: GridPlacement { col_start: 2, row_start: 2, col_span: 1, row_span: 5 } })
+    items.push(GridItem { placement: GridPlacement { col_start: 3, row_start: 4, col_span: 2, row_span: 4 } })
+    let mut i: i64 = 2
+    while i < n {
+        let c = (i % cols) + 1
+        items.push(GridItem { placement: GridPlacement { col_start: c } })
+        i += 1
+    }
+
+    let bounds = LayoutRect { x: 2.0, y: 3.0, width: 1000.0, height: 100000.0 }
+    let style = Style { column_gap: 4, row_gap: 2 }
+
+    let baseline = ref_place_baseline(cols, row_cap, cols, row_cap, items.as_slice())
+    assert(baseline.ok)
+
+    let t0_solve = monotonic_now_ns()
+    grid.solve(mut template, items.as_slice(), bounds, style, 0) catch _err {
+        assert_msg(false, "fixed_col_auto_row solve failed")
+        return
+    }
+    let solve_ns = monotonic_now_ns() - t0_solve
+    let indexed_checks = grid.last_placement_checks()
+
+    verify_against_baseline(
+        "fixed_col_auto_row(" + fmt_i64(n) + ")",
+        grid,
+        baseline.placements.as_slice(),
+        25.0, 10.0, 4.0, 2.0, 2.0, 3.0,
+    )
+
+    println(
+        "  [fixed_col_auto_row] N=" + fmt_i64(n) +
+        " baseline_checks=" + fmt_i64(baseline.checks) +
+        " indexed_checks=" + fmt_i64(indexed_checks) +
+        " indexed_solve_ns=" + fmt_i64(solve_ns),
+    )
+
+    assert_msg(indexed_checks <= n * 8, "fixed_col_auto_row checks must stay linear in N")
+    assert_msg(baseline.checks > indexed_checks * 30, "fixed_col_auto_row must avoid full packed scans")
+}
+
+fn run_interleaved_spans(n: i64) {
+    let cols: i64 = 12
+    let row_cap: i64 = n + 64
+    let grid = GridWorkspace.with_capacity(cols, row_cap, n)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(cols, 16.0),
+        rows: make_px_tracks(row_cap, 12.0),
+    }
+    defer { template.destroy() }
+
+    let mut items = Vec[GridItem].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        let mode = i % 7
+        let c_span = (i % 3) + 1
+        let r_span = ((i / 3) % 3) + 1
+        if mode == 0 && i < 40 {
+            let c_start = (i % (cols - c_span + 1)) + 1
+            let r_start = (i / 2) + 1
+            items.push(GridItem {
+                placement: GridPlacement {
+                    col_start: c_start, col_span: c_span, row_start: r_start, row_span: r_span,
+                },
+            })
+        } else if mode == 1 && i < 60 {
+            let r_start = (i % 20) + 1
+            items.push(GridItem {
+                placement: GridPlacement {
+                    col_start: 0, col_span: c_span, row_start: r_start, row_span: r_span,
+                },
+            })
+        } else if mode == 2 {
+            let c_start = (i % (cols - c_span + 1)) + 1
+            items.push(GridItem {
+                placement: GridPlacement {
+                    col_start: c_start, col_span: c_span, row_start: 0, row_span: r_span,
+                },
+            })
+        } else {
+            items.push(GridItem {
+                placement: GridPlacement {
+                    col_start: 0, col_span: c_span, row_start: 0, row_span: r_span,
+                },
+            })
+        }
+        i += 1
+    }
+
+    let bounds = LayoutRect { x: 1.0, y: 2.0, width: 10000.0, height: 100000.0 }
+    let style = Style { column_gap: 2, row_gap: 2 }
+
+    let baseline = ref_place_baseline(cols, row_cap, cols, row_cap, items.as_slice())
+    assert(baseline.ok)
+
+    let t0_solve = monotonic_now_ns()
+    grid.solve(mut template, items.as_slice(), bounds, style, 0) catch _err {
+        assert_msg(false, "interleaved_spans solve failed")
+        return
+    }
+    let solve_ns = monotonic_now_ns() - t0_solve
+    let indexed_checks = grid.last_placement_checks()
+
+    verify_against_baseline(
+        "interleaved_spans(" + fmt_i64(n) + ")",
+        grid,
+        baseline.placements.as_slice(),
+        16.0, 12.0, 2.0, 2.0, 1.0, 2.0,
+    )
+
+    println(
+        "  [interleaved_spans] N=" + fmt_i64(n) +
+        " baseline_checks=" + fmt_i64(baseline.checks) +
+        " indexed_checks=" + fmt_i64(indexed_checks) +
+        " indexed_solve_ns=" + fmt_i64(solve_ns),
+    )
+
+    assert_msg(baseline.checks > indexed_checks * 10, "interleaved_spans must significantly reduce checks")
+}
+
+fn run_tall_row_obstacles(n: i64) {
+    let cols: i64 = 10
+    let row_cap: i64 = n + 32
+    let grid = GridWorkspace.with_capacity(cols, row_cap, n)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(cols, 18.0),
+        rows: make_px_tracks(row_cap, 10.0),
+    }
+    defer { template.destroy() }
+
+    let mut items = Vec[GridItem].with_capacity(n)
+    // Tall explicit fixed obstacles exceeding ROW_INDEX_SPAN_LIMIT (16 rows).
+    let tall_span = if n / 4 > 25 { n / 4 } else { 25 }
+    items.push(GridItem {
+        placement: GridPlacement { col_start: 1, col_span: 2, row_start: 1, row_span: tall_span },
+    })
+    items.push(GridItem {
+        placement: GridPlacement { col_start: 6, col_span: 1, row_start: 3, row_span: tall_span },
+    })
+    items.push(GridItem {
+        placement: GridPlacement { col_start: 9, col_span: 2, row_start: 1, row_span: tall_span / 2 },
+    })
+    let mut i: i64 = 3
+    while i < n {
+        if i % 9 == 0 {
+            items.push(GridItem {
+                placement: GridPlacement { col_start: 4, col_span: 1, row_start: 0, row_span: 1 },
+            })
+        } else {
+            items.push(GridItem {})
+        }
+        i += 1
+    }
+
+    let bounds = LayoutRect { x: 0.0, y: 0.0, width: 10000.0, height: 100000.0 }
+    let style = Style { column_gap: 2, row_gap: 1 }
+
+    let baseline = ref_place_baseline(cols, row_cap, cols, row_cap, items.as_slice())
+    assert(baseline.ok)
+
+    let t0_solve = monotonic_now_ns()
+    grid.solve(mut template, items.as_slice(), bounds, style, 0) catch _err {
+        assert_msg(false, "tall_row_obstacles solve failed")
+        return
+    }
+    let solve_ns = monotonic_now_ns() - t0_solve
+    let indexed_checks = grid.last_placement_checks()
+
+    verify_against_baseline(
+        "tall_row_obstacles(" + fmt_i64(n) + ")",
+        grid,
+        baseline.placements.as_slice(),
+        18.0, 10.0, 2.0, 1.0, 0.0, 0.0,
+    )
+
+    println(
+        "  [tall_row_obstacles] N=" + fmt_i64(n) +
+        " baseline_checks=" + fmt_i64(baseline.checks) +
+        " indexed_checks=" + fmt_i64(indexed_checks) +
+        " indexed_solve_ns=" + fmt_i64(solve_ns),
+    )
+
+    assert_msg(baseline.checks > indexed_checks * 15, "tall_row_obstacles must avoid quadratic scans")
+}
+
+fn test_capacity_and_invalid_contracts() {
+    // 1. Row-cursor capacity overflow in pack_rows
+    let grid_row_cap = GridWorkspace.with_capacity(2, 2, 3)
+    defer { grid_row_cap.destroy() }
+    let mut tmpl_2x2 = GridTemplate {
+        cols: make_px_tracks(2, 10.0),
+        rows: make_px_tracks(2, 10.0),
+    }
+    defer { tmpl_2x2.destroy() }
+    let row_overflow_items: []GridItem = [
+        GridItem { placement: GridPlacement { row_start: 1 } },
+        GridItem { placement: GridPlacement { row_start: 1 } },
+        GridItem { placement: GridPlacement { row_start: 1 } },
+    ]
+    let bounds = LayoutRect { width: 100.0, height: 100.0 }
+    match grid_row_cap.solve(mut tmpl_2x2, row_overflow_items, bounds, Style {}, 0) {
+        Err(.CapacityExceeded) => {},
+        _ => { assert_msg(false, "expected CapacityExceeded in pack_rows") },
+    }
+    assert(grid_row_cap.rect_at(0).is_none() && grid_row_cap.placement_at(0).is_none())
+
+    // 2. Auto-cursor row capacity overflow in pack_cursor
+    let grid_auto_cap = GridWorkspace.with_capacity(2, 2, 5)
+    defer { grid_auto_cap.destroy() }
+    let auto_overflow_items: []GridItem = [
+        GridItem {}, GridItem {}, GridItem {}, GridItem {}, GridItem {},
+    ]
+    match grid_auto_cap.solve(mut tmpl_2x2, auto_overflow_items, bounds, Style {}, 0) {
+        Err(.CapacityExceeded) => {},
+        _ => { assert_msg(false, "expected CapacityExceeded in pack_cursor") },
+    }
+    assert(grid_auto_cap.rect_at(0).is_none() && grid_auto_cap.placement_at(0).is_none())
+
+    // 3. InvalidInput contracts (negative start, zero span, unknown area)
+    let bad_start: []GridItem = [GridItem { placement: GridPlacement { col_start: -1 } }]
+    match grid_auto_cap.solve(mut tmpl_2x2, bad_start, bounds, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for negative col_start") },
+    }
+    let bad_span: []GridItem = [GridItem { placement: GridPlacement { col_span: 0 } }]
+    match grid_auto_cap.solve(mut tmpl_2x2, bad_span, bounds, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for zero col_span") },
+    }
+    let bad_area: []GridItem = [GridItem { area: Some("unknown") }]
+    match grid_auto_cap.solve(mut tmpl_2x2, bad_area, bounds, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for unknown named area") },
+    }
+}
+
+fn test_workspace_reuse_isolation(arena: ArenaMgr) {
+    let cols: i64 = 6
+    let rows: i64 = 40
+    let max_items: i64 = 80
+    let grid = GridWorkspace.with_capacity(cols, rows, max_items)
+    defer { grid.destroy() }
+
+    let mut template = GridTemplate {
+        cols: make_px_tracks(cols, 20.0),
+        rows: make_px_tracks(rows, 10.0),
+    }
+    defer { template.destroy() }
+
+    let bounds = LayoutRect { x: 0.0, y: 0.0, width: 1000.0, height: 1000.0 }
+    let style = Style { gap: 2 }
+
+    // Round 1: tall obstacle + spanning items
+    let round1: []GridItem = [
+        GridItem { placement: GridPlacement { col_start: 1, col_span: 2, row_start: 1, row_span: 25 } },
+        GridItem { placement: GridPlacement { col_start: 4, col_span: 2, row_start: 2, row_span: 3 } },
+        GridItem {},
+        GridItem {},
+    ]
+    grid.solve(mut template, round1, bounds, style, 0) catch _err {
+        assert_msg(false, "workspace reuse round 1 should succeed")
+        return
+    }
+
+    // Round 2: failed solve should clear results and not leak occupancy
+    let round2_fail: []GridItem = [
+        GridItem { placement: GridPlacement { col_start: 7, row_start: 1 } },
+    ]
+    match grid.solve(mut template, round2_fail, bounds, style, 0) {
+        Err(.CapacityExceeded) => {},
+        _ => { assert_msg(false, "workspace reuse round 2 should fail with CapacityExceeded") },
+    }
+    assert(grid.rect_at(0).is_none() && grid.placement_at(0).is_none())
+
+    // Round 3: clean auto-placed grid must start at (1, 1) with zero leftover obstacles
+    let mut round3 = Vec[GridItem].with_capacity(24)
+    let mut i = 0
+    while i < 24 {
+        round3.push(GridItem {})
+        i += 1
+    }
+    let baseline = ref_place_baseline(cols, rows, cols, rows, round3.as_slice())
+    assert(baseline.ok)
+
+    let used_before = arena.used()
+    let mut pass = 0
+    while pass < 16 {
+        grid.solve(mut template, round3.as_slice(), bounds, style, 0) catch _err {
+            assert_msg(false, "workspace reuse round 3 should succeed")
+            return
+        }
+        verify_against_baseline(
+            "workspace_reuse",
+            grid,
+            baseline.placements.as_slice(),
+            20.0, 10.0, 2.0, 2.0, 0.0, 0.0,
+        )
+        pass += 1
+    }
+    assert_eq(arena.used(), used_before)
+}
+
+fn main() {
+    let arena = ArenaMgr.create(ByteSize.b(67108864))
+    defer { arena.destroy() }
+    with (mem: arena) {
+        println("R12 PR-06 Grid placement scaling & equivalence suite:")
+
+        // 1. Full-auto single-cell scaling (500 / 1000 / 2000)
+        let c500 = run_auto_single_cell(500)
+        let c1000 = run_auto_single_cell(1000)
+        let c2000 = run_auto_single_cell(2000)
+        assert_msg(c1000 <= c500 * 3, "N=1000 checks should scale linearly vs N=500")
+        assert_msg(c2000 <= c500 * 5, "N=2000 checks should scale linearly vs N=500")
+
+        // 2. Fixed-row auto-column (500 / 1000 / 2000)
+        run_fixed_row_auto_col(500)
+        run_fixed_row_auto_col(1000)
+        run_fixed_row_auto_col(2000)
+
+        // 3. Fixed-column auto-row (500 / 1000 / 2000)
+        run_fixed_col_auto_row(500)
+        run_fixed_col_auto_row(1000)
+        run_fixed_col_auto_row(2000)
+
+        // 4. Interleaved spans (500 / 1000 / 2000)
+        run_interleaved_spans(500)
+        run_interleaved_spans(1000)
+        run_interleaved_spans(2000)
+
+        // 5. Tall fixed obstacles across rows (200 / 500 / 1000)
+        run_tall_row_obstacles(200)
+        run_tall_row_obstacles(500)
+        run_tall_row_obstacles(1000)
+
+        // 6. Capacity & InvalidInput contracts
+        test_capacity_and_invalid_contracts()
+
+        // 7. Workspace reuse & state isolation
+        test_workspace_reuse_isolation(arena)
+
+        println("PASS: test_r12_grid_placement_scaling")
+    }
+}
