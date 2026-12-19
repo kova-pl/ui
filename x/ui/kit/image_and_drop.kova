@@ -15,6 +15,7 @@
 
 package x.ui.kit.image_and_drop
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len, byte_slice, split_vec, starts_with, to_lower, trim_ascii}
 import x.ui.{
@@ -84,14 +85,38 @@ fn sanitize_positive(value: f32, fallback: f32) -> f32 {
     return value
 }
 
+fn is_finite_f64(v: f64) -> bool {
+    let d: f64 = v - v
+    return d == 0.0
+}
+
+fn sanitize_scale_factor(value: f32, fallback: f32) -> f32 {
+    if !is_finite_f32(value) || value < 0.01 || value > 64.0 {
+        return fallback
+    }
+    return value
+}
+
 fn kit_img_min_f32(a: f32, b: f32) -> f32 {
+    if !is_finite_f32(a) {
+        return if is_finite_f32(b) { b } else { 0.0 }
+    }
+    if !is_finite_f32(b) { return a }
     if a < b { return a }
     return b
 }
 
 fn kit_img_max_f32(a: f32, b: f32) -> f32 {
+    if !is_finite_f32(a) {
+        return if is_finite_f32(b) { b } else { 0.0 }
+    }
+    if !is_finite_f32(b) { return a }
     if a > b { return a }
     return b
+}
+
+fn kit_img_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    return kit_img_min_f32(kit_img_max_f32(v, lo), hi)
 }
 
 fn fixed_layout_style(w: f32, h: f32) -> LayoutStyleC {
@@ -181,6 +206,7 @@ pub struct KitImage {
     pub byte_size: usize = 0,
     pub cached: bool = false,
     pub pinned: bool = false,
+    pinned_key: String = "",
     pub retry_count: u32 = 0,
     pub last_error_code: i32 = 0,
     pub last_error_msg: String = "",
@@ -231,6 +257,38 @@ impl KitImage {
         return Ok(req_gen)
     }
 
+    fn release_pin(mut self, mut cache: AssetCache) -> void {
+        if self.pinned_key != "" {
+            let _ = cache.unpin(self.pinned_key)
+            self.pinned_key = ""
+        }
+        self.pinned = false
+    }
+
+    fn acquire_pin(mut self, mut cache: AssetCache, key: String) -> bool {
+        if self.pinned_key != "" && self.pinned_key != key {
+            let _ = cache.unpin(self.pinned_key)
+            self.pinned_key = ""
+            self.pinned = false
+        }
+        if self.pinned_key == key {
+            if cache.contains(key) && cache.ref_count(key) > 0 {
+                self.pinned = true
+                return true
+            }
+            self.pinned_key = ""
+            self.pinned = false
+        }
+        if cache.pin(key) {
+            self.pinned_key = key
+            self.pinned = true
+            return true
+        }
+        self.pinned_key = ""
+        self.pinned = false
+        return false
+    }
+
     /// Completes an in-flight image load. Stale generations are ignored without
     /// mutating cached dimensions or pinning obsolete assets.
     pub fn complete_load(
@@ -257,11 +315,13 @@ impl KitImage {
                 self.last_error_msg = ""
                 if cache.insert(self.dpi_key, byte_size) {
                     self.cached = true
-                    if !self.pinned {
-                        self.pinned = cache.pin(self.dpi_key)
-                    }
+                    let _ = self.acquire_pin(mut cache, self.dpi_key)
+                } else if cache.contains(self.dpi_key) {
+                    self.cached = true
+                    let _ = self.acquire_pin(mut cache, self.dpi_key)
                 } else {
-                    self.cached = cache.contains(self.dpi_key)
+                    self.cached = false
+                    self.release_pin(mut cache)
                 }
             },
             .IgnoredStale(_) => {},
@@ -312,19 +372,20 @@ impl KitImage {
     }
 
     /// Updates DPI scale factor and re-selects the `@1x`/`@2x`/`@3x` cache key.
-    /// Unpins the previous variant if the key changed. Returns `true` if key changed.
+    /// Unpins the previous variant if the key changed and pins the new variant if resident.
+    /// Returns `true` if key changed.
     pub fn set_scale_factor(mut self, scale_factor: f32, mut cache: AssetCache) -> bool {
         let next_key = select_dpi_variant(self.props.asset_key, scale_factor)
         self.props.scale_factor = scale_factor
         if next_key == self.dpi_key {
             return false
         }
-        if self.pinned {
-            let _ = cache.unpin(self.dpi_key)
-            self.pinned = false
-        }
+        self.release_pin(mut cache)
         self.dpi_key = next_key
         self.cached = cache.contains(self.dpi_key)
+        if self.cached {
+            let _ = self.acquire_pin(mut cache, self.dpi_key)
+        }
         return true
     }
 
@@ -346,7 +407,14 @@ impl KitImage {
     ) -> KitImageRenderPlan {
         let tokens = theme.tokens()
         let ph = self.phase(mut tracker)
-        let stale = tracker.is_stale(self.resource_id)
+        let mut stale = tracker.is_stale(self.resource_id)
+        if ph == KitImagePhase.Ready {
+            if let Some(rd) = tracker.ready_data(self.resource_id) {
+                if rd.payload != self.dpi_key {
+                    stale = true
+                }
+            }
+        }
         let radius = sanitize_non_neg(self.props.corner_radius, tokens.radius_sm)
 
         let rects = match ph {
@@ -435,6 +503,49 @@ impl KitImage {
         let h = sanitize_non_neg(self.props.height, 0.0)
         let radius = plan.paint_style.corner_radius
 
+        if !is_finite_f32(x) || !is_finite_f32(y) || !is_finite_f32(w) ||
+            !is_finite_f32(h) || !is_finite_f32(radius) {
+            return Err(DisplayListError.NonFiniteGeometry)
+        }
+
+        // Pre-compute and validate all phase-specific coordinates before mutating DisplayList.
+        let bar_w = kit_img_max_f32(0.0, w - tokens.space_md * 2.0)
+        let bar_h = kit_img_min_f32(tokens.font_md, kit_img_max_f32(0.0, h - tokens.space_md * 2.0))
+        let load_x = x + tokens.space_md
+        let load_y = y + tokens.space_md
+        let ready_x = x + plan.fit_rects.dst_x
+        let ready_y = y + plan.fit_rects.dst_y
+        let fail_x = x + tokens.space_sm
+        let fail_y = y + tokens.space_sm
+
+        match plan.phase {
+            .Idle => {},
+            .Loading => {
+                if (bar_w > 0.0 && bar_h > 0.0) || plan.paint_style.text != "" {
+                    if !is_finite_f32(load_x) || !is_finite_f32(load_y) ||
+                        !is_finite_f32(bar_w) || !is_finite_f32(bar_h) ||
+                        !is_finite_f32(tokens.radius_sm) || !is_finite_f32(tokens.font_sm) {
+                        return Err(DisplayListError.NonFiniteGeometry)
+                    }
+                }
+            },
+            .Ready => {
+                if plan.fit_rects.dst_w > 0.0 && plan.fit_rects.dst_h > 0.0 {
+                    if !is_finite_f32(ready_x) || !is_finite_f32(ready_y) ||
+                        !is_finite_f32(plan.fit_rects.dst_w) || !is_finite_f32(plan.fit_rects.dst_h) {
+                        return Err(DisplayListError.NonFiniteGeometry)
+                    }
+                }
+            },
+            .Failed => {
+                if plan.paint_style.text != "" {
+                    if !is_finite_f32(fail_x) || !is_finite_f32(fail_y) || !is_finite_f32(tokens.font_sm) {
+                        return Err(DisplayListError.NonFiniteGeometry)
+                    }
+                }
+            },
+        }
+
         dl.push_clip(PaintClip {
             x: x,
             y: y,
@@ -443,108 +554,144 @@ impl KitImage {
             corner_radius: radius,
         })?
 
+        let mut emit_err: Option[DisplayListError] = None
         match plan.phase {
             .Idle => {
-                dl.fill_rect(PaintRect {
+                match dl.fill_rect(PaintRect {
                     x: x,
                     y: y,
                     width: w,
                     height: h,
                     color_rgba: plan.paint_style.background_rgba,
                     corner_radius: radius,
-                })?
-                dl.stroke_rect(PaintBorder {
-                    x: x,
-                    y: y,
-                    width: w,
-                    height: h,
-                    color_rgba: plan.paint_style.border_rgba,
-                    stroke_width: 1.0,
-                    corner_radius: radius,
-                })?
+                }) {
+                    Ok(_) => {},
+                    Err(e) => { emit_err = Some(e) },
+                }
+                if emit_err.is_none() {
+                    match dl.stroke_rect(PaintBorder {
+                        x: x,
+                        y: y,
+                        width: w,
+                        height: h,
+                        color_rgba: plan.paint_style.border_rgba,
+                        stroke_width: 1.0,
+                        corner_radius: radius,
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
+                }
             },
             .Loading => {
-                // Skeleton container + inner shimmer bar.
-                dl.fill_rect(PaintRect {
+                match dl.fill_rect(PaintRect {
                     x: x,
                     y: y,
                     width: w,
                     height: h,
                     color_rgba: tokens.surface_elevated,
                     corner_radius: radius,
-                })?
-                let bar_w = kit_img_max_f32(0.0, w - tokens.space_md * 2.0)
-                let bar_h = kit_img_min_f32(tokens.font_md, kit_img_max_f32(0.0, h - tokens.space_md * 2.0))
-                if bar_w > 0.0 && bar_h > 0.0 {
-                    dl.fill_rect(PaintRect {
-                        x: x + tokens.space_md,
-                        y: y + tokens.space_md,
+                }) {
+                    Ok(_) => {},
+                    Err(e) => { emit_err = Some(e) },
+                }
+                if emit_err.is_none() && bar_w > 0.0 && bar_h > 0.0 {
+                    match dl.fill_rect(PaintRect {
+                        x: load_x,
+                        y: load_y,
                         width: bar_w,
                         height: bar_h,
                         color_rgba: tokens.border,
                         corner_radius: tokens.radius_sm,
-                    })?
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
                 }
-                if plan.paint_style.text != "" {
-                    dl.draw_text_run(PaintTextRun {
-                        x: x + tokens.space_md,
-                        y: y + tokens.space_md,
+                if emit_err.is_none() && plan.paint_style.text != "" {
+                    match dl.draw_text_run(PaintTextRun {
+                        x: load_x,
+                        y: load_y,
                         color_rgba: tokens.text_muted,
                         font_size: tokens.font_sm,
                         text: plan.paint_style.text,
-                    })?
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
                 }
             },
             .Ready => {
-                dl.fill_rect(PaintRect {
+                match dl.fill_rect(PaintRect {
                     x: x,
                     y: y,
                     width: w,
                     height: h,
                     color_rgba: tokens.surface,
                     corner_radius: radius,
-                })?
-                if plan.fit_rects.dst_w > 0.0 && plan.fit_rects.dst_h > 0.0 {
-                    dl.fill_rect(PaintRect {
-                        x: x + plan.fit_rects.dst_x,
-                        y: y + plan.fit_rects.dst_y,
+                }) {
+                    Ok(_) => {},
+                    Err(e) => { emit_err = Some(e) },
+                }
+                if emit_err.is_none() && plan.fit_rects.dst_w > 0.0 && plan.fit_rects.dst_h > 0.0 {
+                    match dl.fill_rect(PaintRect {
+                        x: ready_x,
+                        y: ready_y,
                         width: plan.fit_rects.dst_w,
                         height: plan.fit_rects.dst_h,
                         color_rgba: tokens.accent,
                         corner_radius: 0.0,
-                    })?
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
                 }
             },
             .Failed => {
-                dl.fill_rect(PaintRect {
+                match dl.fill_rect(PaintRect {
                     x: x,
                     y: y,
                     width: w,
                     height: h,
                     color_rgba: plan.paint_style.background_rgba,
                     corner_radius: radius,
-                })?
-                dl.stroke_rect(PaintBorder {
-                    x: x,
-                    y: y,
-                    width: w,
-                    height: h,
-                    color_rgba: tokens.danger,
-                    stroke_width: 1.5,
-                    corner_radius: radius,
-                })?
-                if plan.paint_style.text != "" {
-                    dl.draw_text_run(PaintTextRun {
-                        x: x + tokens.space_sm,
-                        y: y + tokens.space_sm,
+                }) {
+                    Ok(_) => {},
+                    Err(e) => { emit_err = Some(e) },
+                }
+                if emit_err.is_none() {
+                    match dl.stroke_rect(PaintBorder {
+                        x: x,
+                        y: y,
+                        width: w,
+                        height: h,
+                        color_rgba: tokens.danger,
+                        stroke_width: 1.5,
+                        corner_radius: radius,
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
+                }
+                if emit_err.is_none() && plan.paint_style.text != "" {
+                    match dl.draw_text_run(PaintTextRun {
+                        x: fail_x,
+                        y: fail_y,
                         color_rgba: tokens.danger,
                         font_size: tokens.font_sm,
                         text: plan.paint_style.text,
-                    })?
+                    }) {
+                        Ok(_) => {},
+                        Err(e) => { emit_err = Some(e) },
+                    }
                 }
             },
         }
 
+        if let Some(e) = emit_err {
+            let _ = dl.pop_clip().is_ok()
+            return Err(e)
+        }
         dl.pop_clip()?
         return Ok(plan)
     }
@@ -575,10 +722,7 @@ impl KitImage {
         mut tracker: ResourceTracker,
         mut cache: AssetCache,
     ) -> Result[void, ResourceError] {
-        if self.pinned {
-            let _ = cache.unpin(self.dpi_key)
-            self.pinned = false
-        }
+        self.release_pin(mut cache)
         return tracker.dispose_resource(mut rt, self.resource_id)
     }
 }
@@ -640,8 +784,10 @@ impl SvgBounds {
     }
 }
 
-fn is_svg_sep(b: u8) -> bool {
-    return b == 32 || b == 9 || b == 10 || b == 13 || b == 44 // ' ', '\t', '\n', '\r', ','
+const SVG_EXP_CAP: i64 = 1000
+
+fn is_svg_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 // ' ', '\t', '\n', '\r'
 }
 
 fn is_ascii_digit(b: u8) -> bool {
@@ -649,13 +795,15 @@ fn is_ascii_digit(b: u8) -> bool {
 }
 
 fn is_svg_cmd_char(b: u8) -> bool {
-    // M/m, L/l, H/h, V/v, Q/q, C/c, Z/z
+    // M/m, L/l, H/h, V/v, Q/q, T/t, C/c, S/s, Z/z
     return b == 77 || b == 109 ||
            b == 76 || b == 108 ||
            b == 72 || b == 104 ||
            b == 86 || b == 118 ||
            b == 81 || b == 113 ||
+           b == 84 || b == 116 ||
            b == 67 || b == 99 ||
+           b == 83 || b == 115 ||
            b == 90 || b == 122
 }
 
@@ -672,69 +820,138 @@ struct SvgNumResult {
     next_pos: i64,
 }
 
-fn skip_svg_seps(src: String, start: i64, n: i64) -> i64 {
+fn skip_svg_ws(src: String, start: i64, n: i64) -> i64 {
     let mut i = start
     while i < n {
         let b = builtin.truncate[u8](byte_at(src, i))
-        if !is_svg_sep(b) { break }
+        if !is_svg_ws(b) { break }
         i += 1
     }
     return i
 }
 
-fn parse_svg_f32(src: String, start: i64, n: i64) -> Result[SvgNumResult, SvgParseError] {
-    let mut i = skip_svg_seps(src, start, n)
+fn skip_svg_comma_wsp(src: String, start: i64, n: i64) -> i64 {
+    let mut i = skip_svg_ws(src, start, n)
+    if i < n && builtin.truncate[u8](byte_at(src, i)) == 44 {
+        i += 1
+        i = skip_svg_ws(src, i, n)
+    }
+    return i
+}
+
+fn parse_svg_f32(src: String, start: i64, n: i64, allow_comma: bool) -> Result[SvgNumResult, SvgParseError] {
+    let mut i = if allow_comma {
+        skip_svg_comma_wsp(src, start, n)
+    } else {
+        skip_svg_ws(src, start, n)
+    }
     if i >= n { return Err(SvgParseError.UnexpectedEnd) }
 
-    let mut sign: f32 = 1.0
+    let mut neg = false
     let b0 = builtin.truncate[u8](byte_at(src, i))
     if b0 == 45 {
-        sign = -1.0
+        neg = true
         i += 1
     } else if b0 == 43 {
         i += 1
     }
 
-    let mut int_part: f32 = 0.0
+    let mut val: f64 = 0.0
     let mut digits: i64 = 0
     while i < n {
         let b = builtin.truncate[u8](byte_at(src, i))
         if !is_ascii_digit(b) { break }
-        int_part = int_part * 10.0 + builtin.lossy_to[f32](b - 48)
+        val = val * 10.0 + builtin.lossy_to[f64](b - 48)
         digits += 1
         i += 1
     }
 
-    let mut frac_part: f32 = 0.0
-    let mut frac_scale: f32 = 0.1
     if i < n && builtin.truncate[u8](byte_at(src, i)) == 46 {
         i += 1
+        let mut frac_scale: f64 = 0.1
         while i < n {
             let b = builtin.truncate[u8](byte_at(src, i))
             if !is_ascii_digit(b) { break }
-            frac_part = frac_part + builtin.lossy_to[f32](b - 48) * frac_scale
+            val = val + builtin.lossy_to[f64](b - 48) * frac_scale
             frac_scale = frac_scale * 0.1
             digits += 1
             i += 1
         }
     }
 
-    if digits == 0 {
+    if digits == 0 || !is_finite_f64(val) {
         return Err(SvgParseError.InvalidNumber)
     }
 
-    let val = sign * (int_part + frac_part)
-    if !is_finite_f32(val) {
+    if i < n {
+        let eb = builtin.truncate[u8](byte_at(src, i))
+        if eb == 101 || eb == 69 { // 'e' or 'E'
+            i += 1
+            let mut exp_neg = false
+            if i < n {
+                let sb = builtin.truncate[u8](byte_at(src, i))
+                if sb == 45 {
+                    exp_neg = true
+                    i += 1
+                } else if sb == 43 {
+                    i += 1
+                }
+            }
+            let mut has_exp = false
+            let mut exp_v: i64 = 0
+            while i < n {
+                let db = builtin.truncate[u8](byte_at(src, i))
+                if !is_ascii_digit(db) { break }
+                has_exp = true
+                let digit = builtin.to[i64](db - 48)
+                if exp_v < SVG_EXP_CAP {
+                    exp_v = exp_v * 10 + digit
+                    if exp_v > SVG_EXP_CAP {
+                        exp_v = SVG_EXP_CAP
+                    }
+                }
+                i += 1
+            }
+            if !has_exp {
+                return Err(SvgParseError.InvalidNumber)
+            }
+            if val != 0.0 {
+                let mut k: i64 = 0
+                if exp_neg {
+                    while k < exp_v && val != 0.0 {
+                        val = val / 10.0
+                        if val < 1.0e-50 {
+                            val = 0.0
+                            break
+                        }
+                        k += 1
+                    }
+                } else {
+                    while k < exp_v {
+                        val = val * 10.0
+                        if !is_finite_f64(val) || val > 1.0e40 {
+                            return Err(SvgParseError.InvalidNumber)
+                        }
+                        k += 1
+                    }
+                }
+            }
+        }
+    }
+
+    let signed_val: f64 = if neg { 0.0 - val } else { val }
+    let out_f: f32 = builtin.lossy_to[f32](signed_val)
+    if !is_finite_f32(out_f) {
         return Err(SvgParseError.InvalidNumber)
     }
-    return Ok(SvgNumResult { value: val, next_pos: i })
+    return Ok(SvgNumResult { value: out_f, next_pos: i })
 }
 
 /// Parses an SVG path `d` string into absolute `VectorPathCmd` commands.
-/// Supports `M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `Q`/`q`, `C`/`c`, and `Z`/`z`.
+/// Supports `M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `Q`/`q`, `T`/`t`, `C`/`c`, `S`/`s`, and `Z`/`z`.
 pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
     let n = byte_len(d)
-    let mut i = skip_svg_seps(d, 0, n)
+    let mut i = skip_svg_ws(d, 0, n)
     if i >= n {
         return Err(SvgParseError.EmptyPath)
     }
@@ -745,18 +962,35 @@ pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
     let mut sub_x: f32 = 0.0
     let mut sub_y: f32 = 0.0
     let mut active_cmd: u8 = 0
+    let mut last_cmd: u8 = 0
+    let mut last_ctrl_x: f32 = 0.0
+    let mut last_ctrl_y: f32 = 0.0
+    let mut has_moveto = false
 
     while i < n {
-        i = skip_svg_seps(d, i, n)
+        i = skip_svg_ws(d, i, n)
         if i >= n { break }
 
         let b = builtin.truncate[u8](byte_at(d, i))
+        let first_param_allow_comma = false
         if is_ascii_alpha(b) {
             if !is_svg_cmd_char(b) {
                 return Err(SvgParseError.UnknownCommand)
             }
+            if !has_moveto && b != 77 && b != 109 {
+                return Err(SvgParseError.UnknownCommand)
+            }
             active_cmd = b
             i += 1
+        } else if b == 44 {
+            // A comma is only valid between implicit repeated parameter tuples of an active command.
+            if active_cmd == 0 || active_cmd == 90 || active_cmd == 122 {
+                return Err(SvgParseError.UnknownCommand)
+            }
+            i = skip_svg_ws(d, i + 1, n)
+            if i >= n || !is_number_start(builtin.truncate[u8](byte_at(d, i))) {
+                return Err(SvgParseError.InvalidNumber)
+            }
         } else if active_cmd == 0 || !is_number_start(b) {
             return Err(SvgParseError.UnknownCommand)
         }
@@ -766,63 +1000,68 @@ pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
             cmds.push(VectorPathCmd.Close)
             cur_x = sub_x
             cur_y = sub_y
+            last_cmd = active_cmd
             active_cmd = 0
         } else if active_cmd == 77 || active_cmd == 109 {
             // M / m
-            let r1 = parse_svg_f32(d, i, n)?
-            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
             i = r2.next_pos
-            if active_cmd == 109 {
-                cur_x += r1.value
-                cur_y += r2.value
-                active_cmd = 108 // subsequent pairs after 'm' are implicit 'l'
-            } else {
-                cur_x = r1.value
-                cur_y = r2.value
-                active_cmd = 76 // subsequent pairs after 'M' are implicit 'L'
+            let next_x = if active_cmd == 109 { cur_x + r1.value } else { r1.value }
+            let next_y = if active_cmd == 109 { cur_y + r2.value } else { r2.value }
+            if !is_finite_f32(next_x) || !is_finite_f32(next_y) {
+                return Err(SvgParseError.InvalidNumber)
             }
+            cur_x = next_x
+            cur_y = next_y
+            last_cmd = active_cmd
+            active_cmd = if active_cmd == 109 { 108 } else { 76 }
             sub_x = cur_x
             sub_y = cur_y
+            has_moveto = true
             cmds.push(VectorPathCmd.MoveTo(cur_x, cur_y))
         } else if active_cmd == 76 || active_cmd == 108 {
             // L / l
-            let r1 = parse_svg_f32(d, i, n)?
-            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
             i = r2.next_pos
-            if active_cmd == 108 {
-                cur_x += r1.value
-                cur_y += r2.value
-            } else {
-                cur_x = r1.value
-                cur_y = r2.value
+            let next_x = if active_cmd == 108 { cur_x + r1.value } else { r1.value }
+            let next_y = if active_cmd == 108 { cur_y + r2.value } else { r2.value }
+            if !is_finite_f32(next_x) || !is_finite_f32(next_y) {
+                return Err(SvgParseError.InvalidNumber)
             }
+            cur_x = next_x
+            cur_y = next_y
+            last_cmd = active_cmd
             cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
         } else if active_cmd == 72 || active_cmd == 104 {
             // H / h
-            let r1 = parse_svg_f32(d, i, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
             i = r1.next_pos
-            if active_cmd == 104 {
-                cur_x += r1.value
-            } else {
-                cur_x = r1.value
+            let next_x = if active_cmd == 104 { cur_x + r1.value } else { r1.value }
+            if !is_finite_f32(next_x) {
+                return Err(SvgParseError.InvalidNumber)
             }
+            cur_x = next_x
+            last_cmd = active_cmd
             cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
         } else if active_cmd == 86 || active_cmd == 118 {
             // V / v
-            let r1 = parse_svg_f32(d, i, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
             i = r1.next_pos
-            if active_cmd == 118 {
-                cur_y += r1.value
-            } else {
-                cur_y = r1.value
+            let next_y = if active_cmd == 118 { cur_y + r1.value } else { r1.value }
+            if !is_finite_f32(next_y) {
+                return Err(SvgParseError.InvalidNumber)
             }
+            cur_y = next_y
+            last_cmd = active_cmd
             cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
         } else if active_cmd == 81 || active_cmd == 113 {
             // Q / q
-            let r1 = parse_svg_f32(d, i, n)?
-            let r2 = parse_svg_f32(d, r1.next_pos, n)?
-            let r3 = parse_svg_f32(d, r2.next_pos, n)?
-            let r4 = parse_svg_f32(d, r3.next_pos, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
+            let r3 = parse_svg_f32(d, r2.next_pos, n, true)?
+            let r4 = parse_svg_f32(d, r3.next_pos, n, true)?
             i = r4.next_pos
             let mut cx = r1.value
             let mut cy = r2.value
@@ -834,17 +1073,53 @@ pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
                 ex += cur_x
                 ey += cur_y
             }
+            if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(ex) || !is_finite_f32(ey) {
+                return Err(SvgParseError.InvalidNumber)
+            }
+            last_ctrl_x = cx
+            last_ctrl_y = cy
             cur_x = ex
             cur_y = ey
+            last_cmd = active_cmd
+            cmds.push(VectorPathCmd.QuadTo(cx, cy, ex, ey))
+        } else if active_cmd == 84 || active_cmd == 116 {
+            // T / t (smooth quadratic Bezier)
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
+            i = r2.next_pos
+            let cx = if last_cmd == 81 || last_cmd == 113 || last_cmd == 84 || last_cmd == 116 {
+                2.0 * cur_x - last_ctrl_x
+            } else {
+                cur_x
+            }
+            let cy = if last_cmd == 81 || last_cmd == 113 || last_cmd == 84 || last_cmd == 116 {
+                2.0 * cur_y - last_ctrl_y
+            } else {
+                cur_y
+            }
+            let mut ex = r1.value
+            let mut ey = r2.value
+            if active_cmd == 116 {
+                ex += cur_x
+                ey += cur_y
+            }
+            if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(ex) || !is_finite_f32(ey) {
+                return Err(SvgParseError.InvalidNumber)
+            }
+            last_ctrl_x = cx
+            last_ctrl_y = cy
+            cur_x = ex
+            cur_y = ey
+            last_cmd = active_cmd
             cmds.push(VectorPathCmd.QuadTo(cx, cy, ex, ey))
         } else if active_cmd == 67 || active_cmd == 99 {
             // C / c
-            let r1 = parse_svg_f32(d, i, n)?
-            let r2 = parse_svg_f32(d, r1.next_pos, n)?
-            let r3 = parse_svg_f32(d, r2.next_pos, n)?
-            let r4 = parse_svg_f32(d, r3.next_pos, n)?
-            let r5 = parse_svg_f32(d, r4.next_pos, n)?
-            let r6 = parse_svg_f32(d, r5.next_pos, n)?
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
+            let r3 = parse_svg_f32(d, r2.next_pos, n, true)?
+            let r4 = parse_svg_f32(d, r3.next_pos, n, true)?
+            let r5 = parse_svg_f32(d, r4.next_pos, n, true)?
+            let r6 = parse_svg_f32(d, r5.next_pos, n, true)?
             i = r6.next_pos
             let mut c1x = r1.value
             let mut c1y = r2.value
@@ -860,8 +1135,54 @@ pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
                 ex += cur_x
                 ey += cur_y
             }
+            if !is_finite_f32(c1x) || !is_finite_f32(c1y) ||
+                !is_finite_f32(c2x) || !is_finite_f32(c2y) ||
+                !is_finite_f32(ex) || !is_finite_f32(ey) {
+                return Err(SvgParseError.InvalidNumber)
+            }
+            last_ctrl_x = c2x
+            last_ctrl_y = c2y
             cur_x = ex
             cur_y = ey
+            last_cmd = active_cmd
+            cmds.push(VectorPathCmd.CubicTo(c1x, c1y, c2x, c2y, ex, ey))
+        } else if active_cmd == 83 || active_cmd == 115 {
+            // S / s (smooth cubic Bezier)
+            let r1 = parse_svg_f32(d, i, n, first_param_allow_comma)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n, true)?
+            let r3 = parse_svg_f32(d, r2.next_pos, n, true)?
+            let r4 = parse_svg_f32(d, r3.next_pos, n, true)?
+            i = r4.next_pos
+            let c1x = if last_cmd == 67 || last_cmd == 99 || last_cmd == 83 || last_cmd == 115 {
+                2.0 * cur_x - last_ctrl_x
+            } else {
+                cur_x
+            }
+            let c1y = if last_cmd == 67 || last_cmd == 99 || last_cmd == 83 || last_cmd == 115 {
+                2.0 * cur_y - last_ctrl_y
+            } else {
+                cur_y
+            }
+            let mut c2x = r1.value
+            let mut c2y = r2.value
+            let mut ex = r3.value
+            let mut ey = r4.value
+            if active_cmd == 115 {
+                c2x += cur_x
+                c2y += cur_y
+                ex += cur_x
+                ey += cur_y
+            }
+            if !is_finite_f32(c1x) || !is_finite_f32(c1y) ||
+                !is_finite_f32(c2x) || !is_finite_f32(c2y) ||
+                !is_finite_f32(ex) || !is_finite_f32(ey) {
+                return Err(SvgParseError.InvalidNumber)
+            }
+            last_ctrl_x = c2x
+            last_ctrl_y = c2y
+            cur_x = ex
+            cur_y = ey
+            last_cmd = active_cmd
             cmds.push(VectorPathCmd.CubicTo(c1x, c1y, c2x, c2y, ex, ey))
         } else {
             return Err(SvgParseError.UnknownCommand)
@@ -1040,7 +1361,7 @@ impl KitSvgIcon {
         return Ok(KitSvgIcon {
             name: name,
             size: sanitize_positive(size, 20.0),
-            scale_factor: sanitize_positive(scale_factor, 1.0),
+            scale_factor: sanitize_scale_factor(scale_factor, 1.0),
             tone: tone,
             stroke_width: 1.5,
             viewbox_w: sanitize_positive(viewbox_w, 24.0),
@@ -1060,7 +1381,7 @@ impl KitSvgIcon {
         return Some(KitSvgIcon {
             name: def.name,
             size: sanitize_positive(size, 20.0),
-            scale_factor: sanitize_positive(scale_factor, 1.0),
+            scale_factor: sanitize_scale_factor(scale_factor, 1.0),
             tone: tone,
             stroke_width: 1.5,
             viewbox_w: def.viewbox_w,
@@ -1070,7 +1391,7 @@ impl KitSvgIcon {
     }
 
     pub fn set_scale_factor(mut self, scale_factor: f32) -> void {
-        self.scale_factor = sanitize_positive(scale_factor, 1.0)
+        self.scale_factor = sanitize_scale_factor(scale_factor, 1.0)
     }
 
     pub fn set_tone(mut self, tone: IconColorTone) -> void {
@@ -1083,7 +1404,7 @@ impl KitSvgIcon {
     }
 
     /// Resolves foreground color from `ThemeRuntime` and transforms all `VectorPathCmd`
-    /// coordinates to DPI-scaled physical pixel space.
+    /// coordinates to DPI-scaled physical pixel space using uniform `xMidYMid meet` scaling.
     pub fn render(
         self,
         theme: ThemeRuntime,
@@ -1092,59 +1413,78 @@ impl KitSvgIcon {
     ) -> KitSvgRenderOutput {
         let fg = resolve_icon_color(theme, self.tone)
         let logical = sanitize_positive(self.size, 20.0)
-        let dpi = sanitize_positive(self.scale_factor, 1.0)
-        let physical = logical * dpi
+        let dpi = sanitize_scale_factor(self.scale_factor, 1.0)
+        let raw_physical = logical * dpi
+        let physical = if is_finite_f32(raw_physical) { raw_physical } else { logical }
         let vbw = sanitize_positive(self.viewbox_w, 24.0)
         let vbh = sanitize_positive(self.viewbox_h, 24.0)
-        let sx = physical / vbw
-        let sy = physical / vbh
-        let ox = if is_finite_f32(origin_x) { origin_x * dpi } else { 0.0 }
-        let oy = if is_finite_f32(origin_y) { origin_y * dpi } else { 0.0 }
+        let scale = kit_img_min_f32(physical / vbw, physical / vbh)
+        let pad_x = (physical - vbw * scale) * 0.5
+        let pad_y = (physical - vbh * scale) * 0.5
+        let raw_ox = if is_finite_f32(origin_x) { origin_x * dpi } else { 0.0 }
+        let raw_oy = if is_finite_f32(origin_y) { origin_y * dpi } else { 0.0 }
+        let ox = if is_finite_f32(raw_ox) { raw_ox } else { 0.0 }
+        let oy = if is_finite_f32(raw_oy) { raw_oy } else { 0.0 }
+        let base_stroke = sanitize_positive(self.stroke_width, 1.5)
+        let raw_stroke = base_stroke * dpi
+        let stroke_w = if is_finite_f32(raw_stroke) { raw_stroke } else { base_stroke }
 
         let mut scaled = Vec[VectorPathCmd].with_capacity(self.commands.len())
         let mut bounds = SvgBounds {}
-        let mut i: i64 = 0
-        while i < self.commands.len() {
-            let cmd = self.commands.index_get(i)
-            match cmd {
-                .MoveTo(x, y) => {
-                    let tx = ox + x * sx
-                    let ty = oy + y * sy
-                    bounds.include(tx, ty)
-                    scaled.push(VectorPathCmd.MoveTo(tx, ty))
-                },
-                .LineTo(x, y) => {
-                    let tx = ox + x * sx
-                    let ty = oy + y * sy
-                    bounds.include(tx, ty)
-                    scaled.push(VectorPathCmd.LineTo(tx, ty))
-                },
-                .QuadTo(cx, cy, x, y) => {
-                    let tcx = ox + cx * sx
-                    let tcy = oy + cy * sy
-                    let tx = ox + x * sx
-                    let ty = oy + y * sy
-                    bounds.include(tcx, tcy)
-                    bounds.include(tx, ty)
-                    scaled.push(VectorPathCmd.QuadTo(tcx, tcy, tx, ty))
-                },
-                .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                    let tc1x = ox + c1x * sx
-                    let tc1y = oy + c1y * sy
-                    let tc2x = ox + c2x * sx
-                    let tc2y = oy + c2y * sy
-                    let tx = ox + x * sx
-                    let ty = oy + y * sy
-                    bounds.include(tc1x, tc1y)
-                    bounds.include(tc2x, tc2y)
-                    bounds.include(tx, ty)
-                    scaled.push(VectorPathCmd.CubicTo(tc1x, tc1y, tc2x, tc2y, tx, ty))
-                },
-                .Close => {
-                    scaled.push(VectorPathCmd.Close)
-                },
+        if is_finite_f32(scale) && scale > 0.0 && is_finite_f32(pad_x) && is_finite_f32(pad_y) {
+            let mut i: i64 = 0
+            while i < self.commands.len() {
+                let cmd = self.commands.index_get(i)
+                match cmd {
+                    .MoveTo(x, y) => {
+                        let tx = ox + pad_x + x * scale
+                        let ty = oy + pad_y + y * scale
+                        if is_finite_f32(tx) && is_finite_f32(ty) {
+                            bounds.include(tx, ty)
+                            scaled.push(VectorPathCmd.MoveTo(tx, ty))
+                        }
+                    },
+                    .LineTo(x, y) => {
+                        let tx = ox + pad_x + x * scale
+                        let ty = oy + pad_y + y * scale
+                        if is_finite_f32(tx) && is_finite_f32(ty) {
+                            bounds.include(tx, ty)
+                            scaled.push(VectorPathCmd.LineTo(tx, ty))
+                        }
+                    },
+                    .QuadTo(cx, cy, x, y) => {
+                        let tcx = ox + pad_x + cx * scale
+                        let tcy = oy + pad_y + cy * scale
+                        let tx = ox + pad_x + x * scale
+                        let ty = oy + pad_y + y * scale
+                        if is_finite_f32(tcx) && is_finite_f32(tcy) && is_finite_f32(tx) && is_finite_f32(ty) {
+                            bounds.include(tcx, tcy)
+                            bounds.include(tx, ty)
+                            scaled.push(VectorPathCmd.QuadTo(tcx, tcy, tx, ty))
+                        }
+                    },
+                    .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                        let tc1x = ox + pad_x + c1x * scale
+                        let tc1y = oy + pad_y + c1y * scale
+                        let tc2x = ox + pad_x + c2x * scale
+                        let tc2y = oy + pad_y + c2y * scale
+                        let tx = ox + pad_x + x * scale
+                        let ty = oy + pad_y + y * scale
+                        if is_finite_f32(tc1x) && is_finite_f32(tc1y) &&
+                            is_finite_f32(tc2x) && is_finite_f32(tc2y) &&
+                            is_finite_f32(tx) && is_finite_f32(ty) {
+                            bounds.include(tc1x, tc1y)
+                            bounds.include(tc2x, tc2y)
+                            bounds.include(tx, ty)
+                            scaled.push(VectorPathCmd.CubicTo(tc1x, tc1y, tc2x, tc2y, tx, ty))
+                        }
+                    },
+                    .Close => {
+                        scaled.push(VectorPathCmd.Close)
+                    },
+                }
+                i += 1
             }
-            i += 1
         }
 
         return KitSvgRenderOutput {
@@ -1153,7 +1493,7 @@ impl KitSvgIcon {
             logical_size: logical,
             physical_size: physical,
             scale_factor: dpi,
-            stroke_width: sanitize_positive(self.stroke_width, 1.5) * dpi,
+            stroke_width: stroke_w,
             commands: move scaled,
             bounds: bounds,
         }
@@ -1167,36 +1507,103 @@ impl KitSvgIcon {
         origin_y: f32,
         mut dl: DisplayList,
     ) -> Result[KitSvgRenderOutput, DisplayListError] {
+        let logical = sanitize_positive(self.size, 20.0)
+        let dpi = sanitize_scale_factor(self.scale_factor, 1.0)
+        let stroke_w = sanitize_positive(self.stroke_width, 1.5)
+        if !is_finite_f32(origin_x) || !is_finite_f32(origin_y) ||
+            !is_finite_f32(origin_x * dpi) || !is_finite_f32(origin_y * dpi) ||
+            !is_finite_f32(logical * dpi) || !is_finite_f32(stroke_w * dpi) {
+            return Err(DisplayListError.NonFiniteGeometry)
+        }
+
+        // Compute logical-space bounds directly (avoiding 1.0 / scale_factor and large origin subtraction).
+        let vbw = sanitize_positive(self.viewbox_w, 24.0)
+        let vbh = sanitize_positive(self.viewbox_h, 24.0)
+        let lscale = kit_img_min_f32(logical / vbw, logical / vbh)
+        let lpad_x = (logical - vbw * lscale) * 0.5
+        let lpad_y = (logical - vbh * lscale) * 0.5
+        if !is_finite_f32(lscale) || lscale <= 0.0 || !is_finite_f32(lpad_x) || !is_finite_f32(lpad_y) {
+            return Err(DisplayListError.NonFiniteGeometry)
+        }
+
+        let mut logical_bounds = SvgBounds {}
+        let mut ci: i64 = 0
+        while ci < self.commands.len() {
+            match self.commands.index_get(ci) {
+                .MoveTo(x, y) => {
+                    logical_bounds.include(lpad_x + x * lscale, lpad_y + y * lscale)
+                },
+                .LineTo(x, y) => {
+                    logical_bounds.include(lpad_x + x * lscale, lpad_y + y * lscale)
+                },
+                .QuadTo(cx, cy, x, y) => {
+                    logical_bounds.include(lpad_x + cx * lscale, lpad_y + cy * lscale)
+                    logical_bounds.include(lpad_x + x * lscale, lpad_y + y * lscale)
+                },
+                .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    logical_bounds.include(lpad_x + c1x * lscale, lpad_y + c1y * lscale)
+                    logical_bounds.include(lpad_x + c2x * lscale, lpad_y + c2y * lscale)
+                    logical_bounds.include(lpad_x + x * lscale, lpad_y + y * lscale)
+                },
+                .Close => {},
+            }
+            ci += 1
+        }
+
+        let mut bx: f32 = 0.0
+        let mut by: f32 = 0.0
+        let mut bw: f32 = 0.0
+        let mut bh: f32 = 0.0
+        if logical_bounds.valid {
+            let x0 = kit_img_clamp_f32(logical_bounds.min_x, 0.0, logical)
+            let y0 = kit_img_clamp_f32(logical_bounds.min_y, 0.0, logical)
+            let x1 = kit_img_clamp_f32(logical_bounds.max_x, 0.0, logical)
+            let y1 = kit_img_clamp_f32(logical_bounds.max_y, 0.0, logical)
+            bx = x0
+            by = y0
+            bw = kit_img_max_f32(0.0, x1 - x0)
+            bh = kit_img_max_f32(0.0, y1 - y0)
+            if !is_finite_f32(bx) || !is_finite_f32(by) || !is_finite_f32(bw) || !is_finite_f32(bh) {
+                return Err(DisplayListError.NonFiniteGeometry)
+            }
+        }
+
         let out = self.render(theme, origin_x, origin_y)
-        let ox = if is_finite_f32(origin_x) { origin_x } else { 0.0 }
-        let oy = if is_finite_f32(origin_y) { origin_y } else { 0.0 }
-        dl.push_transform(ox, oy, out.scale_factor, out.scale_factor)?
-        dl.push_clip(PaintClip {
+        dl.push_transform(origin_x, origin_y, out.scale_factor, out.scale_factor)?
+        match dl.push_clip(PaintClip {
             x: 0.0,
             y: 0.0,
             width: out.logical_size,
             height: out.logical_size,
             corner_radius: 0.0,
-        })?
-        if out.bounds.valid {
-            let inv = 1.0 / out.scale_factor
-            let bx = kit_img_max_f32(0.0, out.bounds.min_x * inv - ox)
-            let by = kit_img_max_f32(0.0, out.bounds.min_y * inv - oy)
-            let bw = kit_img_max_f32(0.0, out.bounds.width() * inv)
-            let bh = kit_img_max_f32(0.0, out.bounds.height() * inv)
-            dl.stroke_rect(PaintBorder {
+        }) {
+            Ok(_) => {},
+            Err(e) => {
+                let _ = dl.pop_transform().is_ok()
+                return Err(e)
+            },
+        }
+        if logical_bounds.valid {
+            match dl.stroke_rect(PaintBorder {
                 x: bx,
                 y: by,
                 width: bw,
                 height: bh,
                 color_rgba: out.foreground_rgba,
-                stroke_width: sanitize_positive(self.stroke_width, 1.5),
+                stroke_width: stroke_w,
                 corner_radius: 0.0,
-            })?
+            }) {
+                Ok(_) => {},
+                Err(e) => {
+                    let _ = dl.pop_clip().is_ok()
+                    let _ = dl.pop_transform().is_ok()
+                    return Err(e)
+                },
+            }
         }
         dl.pop_clip()?
         dl.pop_transform()?
-        return Ok(out)
+        return Ok(move out)
     }
 
     pub fn mount(
@@ -1327,9 +1734,47 @@ fn normalize_mime(mime: String) -> String {
     return trimmed
 }
 
-fn extract_basename(uri: String) -> String {
+fn hex_nibble(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return builtin.to[i32](b - 48) }
+    if b >= 65 && b <= 70 { return builtin.to[i32](b - 55) }
+    if b >= 97 && b <= 102 { return builtin.to[i32](b - 87) }
+    return -1
+}
+
+fn percent_decode_segment(raw: String) -> Option[String] {
+    let n = byte_len(raw)
+    let mut out = Bytes.try_with_capacity(n) catch { return None }
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(raw, i))
+        let mut decoded_b: u8 = b
+        if b == 37 { // '%'
+            if i + 2 >= n { return None }
+            let hi = hex_nibble(builtin.truncate[u8](byte_at(raw, i + 1)))
+            let lo = hex_nibble(builtin.truncate[u8](byte_at(raw, i + 2)))
+            if hi < 0 || lo < 0 { return None }
+            decoded_b = builtin.truncate[u8](hi * 16 + lo)
+            i += 3
+        } else {
+            i += 1
+        }
+        if decoded_b < 32 || decoded_b == 127 || decoded_b == 47 || decoded_b == 92 {
+            return None
+        }
+        out.push_byte(decoded_b) catch { return None }
+    }
+    let decoded = out.to_str() catch { return None }
+    return Some(decoded)
+}
+
+/// Validates a `text/uri-list` line (requiring `file://` if a scheme is present,
+/// rejecting directory URIs, traversal segments, control chars, and invalid `%XX`),
+/// and returns the percent-decoded basename.
+fn parse_file_uri_basename(uri: String) -> Option[String] {
     let cleaned = trim_ascii(uri)
     let n = byte_len(cleaned)
+    if n == 0 { return None }
+
     let mut end = n
     let mut i: i64 = 0
     while i < n {
@@ -1340,16 +1785,78 @@ fn extract_basename(uri: String) -> String {
         }
         i += 1
     }
-    let mut last_slash: i64 = -1
+    if end == 0 { return None }
+    let no_query = byte_slice(cleaned, 0, end)
+
+    // Detect URI scheme before any '/' or '\'.
+    let mut colon_idx: i64 = -1
     i = 0
     while i < end {
-        let b = builtin.truncate[u8](byte_at(cleaned, i))
-        if b == 47 || b == 92 { // '/' or '\\'
-            last_slash = i
+        let b = builtin.truncate[u8](byte_at(no_query, i))
+        if b == 47 || b == 92 { break }
+        if b == 58 { // ':'
+            colon_idx = i
+            break
         }
         i += 1
     }
-    return byte_slice(cleaned, last_slash + 1, end)
+
+    let mut path_start: i64 = 0
+    if colon_idx >= 0 {
+        let lower_prefix = to_lower(no_query)
+        if !starts_with(lower_prefix, "file://") {
+            return None
+        }
+        // Advance past "file://" and optional authority up to the leading '/'.
+        let mut slash_pos: i64 = -1
+        let mut k: i64 = 7
+        while k < end {
+            if builtin.truncate[u8](byte_at(no_query, k)) == 47 {
+                slash_pos = k
+                break
+            }
+            k += 1
+        }
+        if slash_pos < 0 {
+            return None
+        }
+        path_start = slash_pos
+    }
+
+    let path = byte_slice(no_query, path_start, end)
+    let plen = byte_len(path)
+    if plen == 0 { return None }
+    let last_b = builtin.truncate[u8](byte_at(path, plen - 1))
+    if last_b == 47 || last_b == 92 {
+        return None // directory URI
+    }
+
+    // Validate every path segment against traversal (".."), control bytes, and invalid escapes.
+    let mut seg_start: i64 = 0
+    let mut last_decoded: String = ""
+    i = 0
+    while i <= plen {
+        let is_sep = i == plen ||
+            builtin.truncate[u8](byte_at(path, i)) == 47 ||
+            builtin.truncate[u8](byte_at(path, i)) == 92
+        if is_sep {
+            if i > seg_start {
+                let raw_seg = byte_slice(path, seg_start, i)
+                let dec_seg = percent_decode_segment(raw_seg) ?? { return None }
+                if dec_seg == ".." {
+                    return None
+                }
+                last_decoded = dec_seg
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+
+    if last_decoded == "" || last_decoded == "." || last_decoded == ".." {
+        return None
+    }
+    return Some(last_decoded)
 }
 
 fn extract_extension(name: String) -> String {
@@ -1465,8 +1972,22 @@ fn entry_matches_policy_type(
     return mime_ok
 }
 
-fn extract_entries_from_transfer(move data: TransferData) -> Vec[DroppedFileEntry] {
-    let mut out = Vec[DroppedFileEntry].new()
+struct PayloadFormatInfo {
+    mime: String,
+    bytes: i64,
+    used: bool = false,
+}
+
+struct ExtractedEntry {
+    entry: DroppedFileEntry,
+    invalid: bool = false,
+    hover_uri_placeholder: bool = false,
+}
+
+const DROP_I64_MAX: i64 = 9223372036854775807
+
+fn extract_entries_from_transfer(move data: TransferData, phase: DropPhase) -> Vec[ExtractedEntry] {
+    let mut out = Vec[ExtractedEntry].new()
     let mut items_in = move data.items
     let mut rev_items = Vec[TransferItem].with_capacity(items_in.len())
     while let Some(move it) = items_in.pop() {
@@ -1479,9 +2000,7 @@ fn extract_entries_from_transfer(move data: TransferData) -> Vec[DroppedFileEntr
             rev_formats.push(move fm)
         }
         let mut uri_lines = Vec[String].new()
-        let mut payload_mime: String = ""
-        let mut payload_bytes: i64 = 0
-        let mut has_payload_fmt = false
+        let mut payloads = Vec[PayloadFormatInfo].new()
         let mut saw_uri_list = false
 
         while let Some(move fmt) = rev_formats.pop() {
@@ -1499,46 +2018,147 @@ fn extract_entries_from_transfer(move data: TransferData) -> Vec[DroppedFileEntr
                     }
                     pi += 1
                 }
-            } else if !has_payload_fmt {
-                has_payload_fmt = true
-                payload_mime = raw_mime
-                payload_bytes = blen
+            } else {
+                payloads.push(PayloadFormatInfo {
+                    mime: raw_mime,
+                    bytes: blen,
+                    used: false,
+                })
             }
         }
 
         if uri_lines.len() > 0 {
+            let uri_count = uri_lines.len()
+            let pay_count = payloads.len()
             let mut ui: i64 = 0
-            while ui < uri_lines.len() {
-                let name = extract_basename(uri_lines.index_get(ui))
-                let ext = extract_extension(name)
-                let mime = if has_payload_fmt && ui == 0 {
-                    payload_mime
-                } else {
-                    infer_mime_from_extension(ext)
+            while ui < uri_count {
+                let maybe_name = parse_file_uri_basename(uri_lines.index_get(ui))
+                match maybe_name {
+                    None => {
+                        out.push(ExtractedEntry {
+                            entry: DroppedFileEntry {
+                                name: "",
+                                extension: "",
+                                mime: "",
+                                size_bytes: 0,
+                            },
+                            invalid: true,
+                            hover_uri_placeholder: false,
+                        })
+                    },
+                    Some(name) => {
+                        let ext = extract_extension(name)
+                        let inferred_mime = infer_mime_from_extension(ext)
+                        let mut matched_idx: i64 = -1
+
+                        // 1. Prefer exact MIME match with extension-inferred MIME.
+                        if inferred_mime != "" {
+                            if pay_count == uri_count &&
+                                !payloads.index_get(ui).used &&
+                                payloads.index_get(ui).mime == inferred_mime {
+                                matched_idx = ui
+                            } else {
+                                let mut pj: i64 = 0
+                                while pj < pay_count {
+                                    let pf = payloads.index_get(pj)
+                                    if !pf.used && pf.mime == inferred_mime {
+                                        matched_idx = pj
+                                        break
+                                    }
+                                    pj += 1
+                                }
+                            }
+                        }
+
+                        // 2. Fallback to 1:1 positional payload if count matches and not text/plain overriding known type.
+                        if matched_idx < 0 && pay_count == uri_count && !payloads.index_get(ui).used {
+                            let pf = payloads.index_get(ui)
+                            if inferred_mime == "" || pf.mime != "text/plain" {
+                                matched_idx = ui
+                            }
+                        }
+
+                        // 3. For single-file URI items, prefer largest non-text/plain binary payload.
+                        if matched_idx < 0 && uri_count == 1 && pay_count > 0 {
+                            let mut best_idx: i64 = -1
+                            let mut best_bytes: i64 = -1
+                            let mut pj: i64 = 0
+                            while pj < pay_count {
+                                let pf = payloads.index_get(pj)
+                                if pf.mime != "text/plain" && pf.bytes > best_bytes {
+                                    best_idx = pj
+                                    best_bytes = pf.bytes
+                                }
+                                pj += 1
+                            }
+                            if best_idx >= 0 {
+                                matched_idx = best_idx
+                            } else if inferred_mime == "" {
+                                matched_idx = 0
+                            }
+                        }
+
+                        let mut final_mime = inferred_mime
+                        let mut final_bytes: i64 = 0
+                        if matched_idx >= 0 {
+                            let mut pf = payloads.index_get(matched_idx)
+                            pf.used = true
+                            let _ = payloads.set(matched_idx, pf)
+                            final_bytes = pf.bytes
+                            if final_mime == "" {
+                                final_mime = pf.mime
+                            } else if pf.mime != "" && pf.mime != "text/plain" {
+                                final_mime = pf.mime
+                            }
+                        }
+
+                        out.push(ExtractedEntry {
+                            entry: DroppedFileEntry {
+                                name: name,
+                                extension: ext,
+                                mime: final_mime,
+                                size_bytes: final_bytes,
+                            },
+                            invalid: false,
+                            hover_uri_placeholder: false,
+                        })
+                    },
                 }
-                let sz: i64 = if has_payload_fmt && ui == 0 { payload_bytes } else { 0 }
-                out.push(DroppedFileEntry {
-                    name: name,
-                    extension: ext,
-                    mime: mime,
-                    size_bytes: sz,
-                })
                 ui += 1
             }
-        } else if has_payload_fmt {
-            let ext = infer_extension_from_mime(payload_mime)
-            out.push(DroppedFileEntry {
-                name: if ext != "" { "dropped." + ext } else { "dropped" },
-                extension: ext,
-                mime: payload_mime,
-                size_bytes: payload_bytes,
+        } else if payloads.len() > 0 {
+            let mut pick_idx: i64 = 0
+            let mut pj: i64 = 0
+            while pj < payloads.len() {
+                if payloads.index_get(pj).mime != "text/plain" {
+                    pick_idx = pj
+                    break
+                }
+                pj += 1
+            }
+            let pf = payloads.index_get(pick_idx)
+            let ext = infer_extension_from_mime(pf.mime)
+            out.push(ExtractedEntry {
+                entry: DroppedFileEntry {
+                    name: if ext != "" { "dropped." + ext } else { "dropped" },
+                    extension: ext,
+                    mime: pf.mime,
+                    size_bytes: pf.bytes,
+                },
+                invalid: false,
+                hover_uri_placeholder: false,
             })
-        } else if saw_uri_list {
-            out.push(DroppedFileEntry {
-                name: "",
-                extension: "",
-                mime: MIME_URI_LIST,
-                size_bytes: 0,
+        } else if saw_uri_list && phase == DropPhase.Hover {
+            // Native OS file drags offer empty-buffer text/uri-list during Hover.
+            out.push(ExtractedEntry {
+                entry: DroppedFileEntry {
+                    name: "",
+                    extension: "",
+                    mime: "",
+                    size_bytes: 0,
+                },
+                invalid: false,
+                hover_uri_placeholder: true,
             })
         }
     }
@@ -1586,10 +2206,15 @@ impl KitFileDropZone {
         self.hovered_y = if is_finite_f32(event.y) { event.y } else { 0.0 }
 
         if event.phase == DropPhase.Leave {
-            self.visual_state = DropZoneVisualState.Idle
+            let restored = if self.accepted_files.len() > 0 && self.last_reject.is_none() {
+                DropZoneVisualState.Accepted
+            } else {
+                DropZoneVisualState.Idle
+            }
+            self.visual_state = restored
             return DropValidationReport {
                 phase: DropPhase.Leave,
-                visual_state: DropZoneVisualState.Idle,
+                visual_state: restored,
                 accepted_count: 0,
                 rejected_count: 0,
                 first_reject: None,
@@ -1597,14 +2222,18 @@ impl KitFileDropZone {
             }
         }
 
+        let is_hover = event.phase == DropPhase.Hover
+
         if self.policy.disabled {
-            let next_state = if event.phase == DropPhase.Hover {
+            let next_state = if is_hover {
                 DropZoneVisualState.HoverInvalid
             } else {
                 DropZoneVisualState.Rejected
             }
             self.visual_state = next_state
-            self.last_reject = Some(DropRejectReason.Disabled)
+            if !is_hover {
+                self.last_reject = Some(DropRejectReason.Disabled)
+            }
             return DropValidationReport {
                 phase: event.phase,
                 visual_state: next_state,
@@ -1615,16 +2244,18 @@ impl KitFileDropZone {
             }
         }
 
-        let entries = extract_entries_from_transfer(move event.items)
-        let count = entries.len()
+        let extracted = extract_entries_from_transfer(move event.items, event.phase)
+        let count = extracted.len()
         if count == 0 {
-            let next_state = if event.phase == DropPhase.Hover {
+            let next_state = if is_hover {
                 DropZoneVisualState.HoverInvalid
             } else {
                 DropZoneVisualState.Rejected
             }
             self.visual_state = next_state
-            self.last_reject = Some(DropRejectReason.EmptyDrop)
+            if !is_hover {
+                self.last_reject = Some(DropRejectReason.EmptyDrop)
+            }
             return DropValidationReport {
                 phase: event.phase,
                 visual_state: next_state,
@@ -1637,13 +2268,15 @@ impl KitFileDropZone {
 
         let max_allowed = self.policy.effective_max_files()
         if count > max_allowed {
-            let next_state = if event.phase == DropPhase.Hover {
+            let next_state = if is_hover {
                 DropZoneVisualState.HoverInvalid
             } else {
                 DropZoneVisualState.Rejected
             }
             self.visual_state = next_state
-            self.last_reject = Some(DropRejectReason.TooManyFiles)
+            if !is_hover {
+                self.last_reject = Some(DropRejectReason.TooManyFiles)
+            }
             return DropValidationReport {
                 phase: event.phase,
                 visual_state: next_state,
@@ -1654,34 +2287,58 @@ impl KitFileDropZone {
             }
         }
 
-        let is_hover = event.phase == DropPhase.Hover
         let mut total_bytes: i64 = 0
         let mut rejected: i64 = 0
         let mut first_reject: Option[DropRejectReason] = None
+        let mut accepted = Vec[DroppedFileEntry].with_capacity(count)
         let mut i: i64 = 0
         while i < count {
-            let entry = entries.index_get(i)
-            total_bytes += entry.size_bytes
-            if !entry_matches_policy_type(
-                self.policy.allowed_extensions.as_slice(),
-                self.policy.allowed_mimes.as_slice(),
-                entry,
-            ) {
+            let ex = extracted.index_get(i)
+            let entry = ex.entry
+            if ex.invalid {
                 rejected += 1
                 if first_reject.is_none() {
                     first_reject = Some(DropRejectReason.UnsupportedType)
                 }
-            } else if !is_hover && self.policy.max_file_bytes > 0 &&
-                entry.size_bytes > self.policy.max_file_bytes {
+            } else if entry.size_bytes < 0 {
                 rejected += 1
                 if first_reject.is_none() {
                     first_reject = Some(DropRejectReason.FileTooLarge)
+                }
+            } else {
+                if entry.size_bytes > DROP_I64_MAX - total_bytes {
+                    total_bytes = DROP_I64_MAX
+                } else {
+                    total_bytes += entry.size_bytes
+                }
+                let type_ok = if is_hover && ex.hover_uri_placeholder {
+                    true
+                } else {
+                    entry_matches_policy_type(
+                        self.policy.allowed_extensions.as_slice(),
+                        self.policy.allowed_mimes.as_slice(),
+                        entry,
+                    )
+                }
+                if !type_ok {
+                    rejected += 1
+                    if first_reject.is_none() {
+                        first_reject = Some(DropRejectReason.UnsupportedType)
+                    }
+                } else if self.policy.max_file_bytes > 0 &&
+                    entry.size_bytes > self.policy.max_file_bytes {
+                    rejected += 1
+                    if first_reject.is_none() {
+                        first_reject = Some(DropRejectReason.FileTooLarge)
+                    }
+                } else {
+                    accepted.push(entry)
                 }
             }
             i += 1
         }
 
-        if !is_hover && first_reject.is_none() &&
+        if first_reject.is_none() &&
             self.policy.max_total_bytes > 0 && total_bytes > self.policy.max_total_bytes {
             rejected = count
             first_reject = Some(DropRejectReason.TotalSizeExceeded)
@@ -1694,7 +2351,9 @@ impl KitFileDropZone {
                 DropZoneVisualState.Rejected
             }
             self.visual_state = next_state
-            self.last_reject = first_reject
+            if !is_hover {
+                self.last_reject = first_reject
+            }
             return DropValidationReport {
                 phase: event.phase,
                 visual_state: next_state,
@@ -1707,7 +2366,6 @@ impl KitFileDropZone {
 
         if is_hover {
             self.visual_state = DropZoneVisualState.HoverValid
-            self.last_reject = None
             return DropValidationReport {
                 phase: DropPhase.Hover,
                 visual_state: DropZoneVisualState.HoverValid,
@@ -1718,7 +2376,7 @@ impl KitFileDropZone {
             }
         }
 
-        self.accepted_files = move entries
+        self.accepted_files = move accepted
         self.last_total_bytes = total_bytes
         self.last_reject = None
         self.visual_state = DropZoneVisualState.Accepted
@@ -1813,6 +2471,20 @@ impl KitFileDropZone {
         let cw = sanitize_non_neg(w, 0.0)
         let ch = sanitize_non_neg(h, 0.0)
         let radius = snap.paint_style.corner_radius
+        let tx = x + snap.paint_style.text_offset_x
+        let ty = y + snap.paint_style.text_offset_y
+
+        if !is_finite_f32(x) || !is_finite_f32(y) || !is_finite_f32(cw) ||
+            !is_finite_f32(ch) || !is_finite_f32(radius) ||
+            !is_finite_f32(snap.paint_style.border_width) {
+            return Err(DisplayListError.NonFiniteGeometry)
+        }
+        if snap.paint_style.text != "" {
+            if !is_finite_f32(tx) || !is_finite_f32(ty) || !is_finite_f32(snap.paint_style.font_size) {
+                return Err(DisplayListError.NonFiniteGeometry)
+            }
+        }
+
         dl.push_clip(PaintClip {
             x: x,
             y: y,
@@ -1820,31 +2492,49 @@ impl KitFileDropZone {
             height: ch,
             corner_radius: radius,
         })?
-        dl.fill_rect(PaintRect {
+
+        let mut emit_err: Option[DisplayListError] = None
+        match dl.fill_rect(PaintRect {
             x: x,
             y: y,
             width: cw,
             height: ch,
             color_rgba: snap.paint_style.background_rgba,
             corner_radius: radius,
-        })?
-        dl.stroke_rect(PaintBorder {
-            x: x,
-            y: y,
-            width: cw,
-            height: ch,
-            color_rgba: snap.paint_style.border_rgba,
-            stroke_width: snap.paint_style.border_width,
-            corner_radius: radius,
-        })?
-        if snap.paint_style.text != "" {
-            dl.draw_text_run(PaintTextRun {
-                x: x + snap.paint_style.text_offset_x,
-                y: y + snap.paint_style.text_offset_y,
+        }) {
+            Ok(_) => {},
+            Err(e) => { emit_err = Some(e) },
+        }
+        if emit_err.is_none() {
+            match dl.stroke_rect(PaintBorder {
+                x: x,
+                y: y,
+                width: cw,
+                height: ch,
+                color_rgba: snap.paint_style.border_rgba,
+                stroke_width: snap.paint_style.border_width,
+                corner_radius: radius,
+            }) {
+                Ok(_) => {},
+                Err(e) => { emit_err = Some(e) },
+            }
+        }
+        if emit_err.is_none() && snap.paint_style.text != "" {
+            match dl.draw_text_run(PaintTextRun {
+                x: tx,
+                y: ty,
                 color_rgba: snap.paint_style.text_color_rgba,
                 font_size: snap.paint_style.font_size,
                 text: snap.paint_style.text,
-            })?
+            }) {
+                Ok(_) => {},
+                Err(e) => { emit_err = Some(e) },
+            }
+        }
+
+        if let Some(e) = emit_err {
+            let _ = dl.pop_clip().is_ok()
+            return Err(e)
         }
         dl.pop_clip()?
         return Ok(snap)
