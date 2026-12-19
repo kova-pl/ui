@@ -1,0 +1,339 @@
+//! Regression tests for SceneAnnotationOverlay numerical stability, AX snapshot lifetime,
+//! post-destroy callback guards, and duplicate destroy safety (R10 PR-03).
+
+package tests.surfaces.test_r10_annotation_overlay
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{contains}
+import x.ui.{Role}
+import x.ui.hybrid.{Extent}
+import x.ui.paint.{Painter}
+import x.ui.surfaces.annotation_overlay.{
+    AnnotationArrowCurve,
+    AnnotationBoxItem,
+    AnnotationPaintProps,
+    OverlayViewportTransform,
+    SceneAnnotationOverlay,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+fn r10_is_finite_f32(v: f32) -> bool {
+    let z: f32 = 0.0
+    return v == v && (v - v) == z
+}
+
+fn r10_abs_f32(v: f32) -> f32 {
+    let z: f32 = 0.0
+    return if v < z { z - v } else { v }
+}
+
+fn test_spring_dt_sanitization() -> void {
+    let ov = SceneAnnotationOverlay.create()
+    defer ov.destroy()
+
+    let xf = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 200.0,
+        height_px: 160.0,
+        dpi_scale: 1.0,
+    }
+
+    ov.trigger_click_ripple(10, 0.5, 0.5, "Spring Target", 0xf43f5eff)
+
+    let zero_f64: f64 = 0.0
+    let one_f64: f64 = 1.0
+    let nan_dt: f64 = zero_f64 / zero_f64
+    let pos_inf_dt: f64 = one_f64 / zero_f64
+    let neg_inf_dt: f64 = (0.0 - one_f64) / zero_f64
+
+    // Non-finite and zero dt must be filtered without corrupting ripple state.
+    assert_msg(ov.step_springs(nan_dt), "NaN dt preserves active ripple")
+    assert_msg(ov.step_springs(pos_inf_dt), "+Inf dt preserves active ripple")
+    assert_msg(ov.step_springs(neg_inf_dt), "-Inf dt preserves active ripple")
+    assert_msg(ov.step_springs(0.0), "0.0 dt preserves active ripple")
+
+    let (rec0, drawn0) = ov.record_painting(xf, None) catch {
+        assert_msg(false, "record painting after invalid dt")
+        return
+    }
+    defer rec0.destroy()
+    assert_eq(drawn0, 1)
+    let b0 = ov.ax_badge_at(0)
+    assert_msg(
+        r10_is_finite_f32(b0.local_bounds.x) && r10_is_finite_f32(b0.local_bounds.y) &&
+        r10_is_finite_f32(b0.local_bounds.w) && r10_is_finite_f32(b0.local_bounds.h),
+        "ripple bounds stay finite after non-finite and zero dt",
+    )
+    // Initial progress is 0.0 -> radius = 4.0 -> diameter = 8.0.
+    assert_msg(r10_abs_f32(b0.local_bounds.w - 8.0) <= 0.01, "invalid dt does not advance ripple progress")
+
+    // Normal finite dt advances the spring smoothly.
+    assert_msg(ov.step_springs(0.016), "normal 16ms dt keeps spring animating")
+    let (rec1, _) = ov.record_painting(xf, None) catch {
+        assert_msg(false, "record painting after normal dt")
+        return
+    }
+    defer rec1.destroy()
+    let b1 = ov.ax_badge_at(0)
+    assert_msg(
+        r10_is_finite_f32(b1.local_bounds.w) && b1.local_bounds.w > 8.5,
+        "normal dt advances ripple radius",
+    )
+
+    // Huge finite dt must settle cleanly to rest without integer angle-reduction overflow or NaN.
+    assert_msg(!ov.step_springs(1.0e20), "huge finite dt settles spring to rest")
+    let (rec2, _) = ov.record_painting(xf, None) catch {
+        assert_msg(false, "record painting after huge finite dt")
+        return
+    }
+    defer rec2.destroy()
+    let b2 = ov.ax_badge_at(0)
+    assert_msg(
+        r10_is_finite_f32(b2.local_bounds.x) && r10_is_finite_f32(b2.local_bounds.y) &&
+        r10_is_finite_f32(b2.local_bounds.w) && r10_is_finite_f32(b2.local_bounds.h),
+        "huge finite dt keeps ripple bounds finite",
+    )
+    // Settled progress is 1.0 -> radius = 4.0 + 24.0 * 1.0 = 28.0 -> diameter = 56.0.
+    assert_msg(r10_abs_f32(b2.local_bounds.w - 56.0) <= 0.01, "huge finite dt settles at progress=1.0")
+}
+
+fn test_projection_symmetry_and_sanitization() -> void {
+    let xf_1x = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 100.0,
+        height_px: 100.0,
+        dpi_scale: 1.0,
+    }
+    let (px1, py1) = xf_1x.norm_to_screen_point(0.015, 0.016)
+    let (nx1, ny1) = xf_1x.norm_to_screen_point(-0.015, -0.016)
+    assert_msg(r10_abs_f32(px1 - 2.0) <= 0.001 && r10_abs_f32(nx1 + 2.0) <= 0.001, "1x half-away-from-zero symmetry on x")
+    assert_msg(r10_abs_f32(py1 - 2.0) <= 0.001 && r10_abs_f32(ny1 + 2.0) <= 0.001, "1x symmetric rounding on y")
+
+    let xf_2x = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 100.0,
+        height_px: 100.0,
+        dpi_scale: 2.0,
+    }
+    let (px2, py2) = xf_2x.norm_to_screen_point(0.123, 0.125)
+    let (nx2, ny2) = xf_2x.norm_to_screen_point(-0.123, -0.125)
+    assert_msg(r10_abs_f32(px2 + nx2) <= 0.001, "2x symmetric projection on x")
+    assert_msg(r10_abs_f32(py2 + ny2) <= 0.001, "2x symmetric projection on y")
+
+    // Normal positive HiDPI + cropped projection parity.
+    let xf_crop = OverlayViewportTransform {
+        origin_x_px: 15.25,
+        origin_y_px: 24.75,
+        width_px: 400.0,
+        height_px: 300.0,
+        dpi_scale: 2.0,
+        crop_norm: SurfaceRect { x: 0.10, y: 0.10, w: 0.50, h: 0.50 },
+    }
+    let sr_crop = xf_crop.norm_to_screen_rect(SurfaceRect { x: 0.25, y: 0.20, w: 0.30, h: 0.25 })
+    assert_msg(r10_abs_f32(sr_crop.x - 135.25) <= 0.5 && r10_abs_f32(sr_crop.y - 84.75) <= 0.5, "normal HiDPI cropped projection preserved")
+
+    // Non-finite DPI, crop, and extreme coordinates must stay finite.
+    let zf: f32 = 0.0
+    let onef: f32 = 1.0
+    let nan_f32: f32 = zf / zf
+    let inf_f32: f32 = onef / zf
+    let xf_bad = OverlayViewportTransform {
+        origin_x_px: 10.0,
+        origin_y_px: 20.0,
+        width_px: 400.0,
+        height_px: 300.0,
+        dpi_scale: nan_f32,
+        crop_norm: SurfaceRect { x: nan_f32, y: inf_f32, w: nan_f32, h: inf_f32 },
+    }
+    let (bx, by) = xf_bad.norm_to_screen_point(0.5, 0.5)
+    assert_msg(r10_is_finite_f32(bx) && r10_is_finite_f32(by), "NaN/Inf DPI and crop produce finite screen coordinates")
+
+    let xf_inf_dpi = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 400.0,
+        height_px: 300.0,
+        dpi_scale: inf_f32,
+    }
+    let (ix, iy) = xf_inf_dpi.norm_to_screen_point(0.25, 0.5)
+    assert_msg(r10_is_finite_f32(ix) && r10_is_finite_f32(iy), "+Inf DPI falls back to finite projection")
+
+    let (hx, hy) = xf_1x.norm_to_screen_point(1.0e35, nan_f32)
+    assert_msg(r10_is_finite_f32(hx) && r10_is_finite_f32(hy), "huge and NaN normalized inputs stay finite")
+}
+
+fn test_ax_snapshot_lifetime_and_post_destroy_safety() -> void {
+    let ov = SceneAnnotationOverlay.create()
+    let xf = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 200.0,
+        height_px: 160.0,
+        dpi_scale: 1.0,
+    }
+    let comp = SceneAnnotationOverlay.paint_component()
+    let props = AnnotationPaintProps {
+        overlay: ov,
+        transform: xf,
+    }
+
+    // 1. Create surface BEFORE painting, then paint, then read AX.
+    let canvas_props = (comp.surface)(props)
+    let provider = canvas_props.virtual_accessibility ?? {
+        assert_msg(false, "surface must expose virtual_accessibility provider")
+        ov.destroy()
+        return
+    }
+    let empty_before_paint = provider()
+    assert_eq(empty_before_paint.len, 0)
+
+    ov.add_box(AnnotationBoxItem {
+        item_id: 1,
+        badge_number: 1,
+        norm_rect: SurfaceRect { x: 0.1, y: 0.1, w: 0.3, h: 0.2 },
+        label: "Primary Action",
+    })
+    ov.add_bezier_arrow(AnnotationArrowCurve {
+        arrow_id: 2,
+        start_nx: 0.1,
+        start_ny: 0.1,
+        ctrl1_nx: 0.2,
+        ctrl1_ny: 0.1,
+        ctrl2_nx: 0.3,
+        ctrl2_ny: 0.3,
+        end_nx: 0.4,
+        end_ny: 0.4,
+        label: "Pointer Path",
+    })
+    ov.trigger_click_ripple(3, 0.5, 0.5, "Tap Target", 0xf43f5eff)
+
+    let painter1 = Painter.create(200.0, 160.0) catch {
+        assert_msg(false, "create painter1")
+        ov.destroy()
+        return
+    }
+    (comp.draw)(props, Extent { width: 200, height: 160 }, painter1)
+    let rec1 = painter1.finish() catch {
+        painter1.destroy()
+        assert_msg(false, "finish painter1")
+        ov.destroy()
+        return
+    }
+    rec1.destroy()
+
+    let snap_full = provider()
+    assert_eq(snap_full.len, 3)
+    let n0 = (snap_full.at)(0)
+    let n1 = (snap_full.at)(1)
+    let n2 = (snap_full.at)(2)
+    assert_eq(n0.stable_key, "ann-box-1")
+    assert_msg(contains(n0.label, "Primary Action"), "box label preserved")
+    assert_msg(n0.role == Role.Button && n0.clickable, "box role and clickable semantics preserved")
+    assert_msg(n0.bounds_in_surface.w > 0.0 && n0.bounds_in_surface.h > 0.0, "box bounds preserved")
+    assert_eq(n1.stable_key, "ann-arrow-2")
+    assert_msg(n1.role == Role.Image && !n1.clickable, "arrow role and non-clickable semantics preserved")
+    assert_eq(n2.stable_key, "ann-ripple-3")
+    assert_msg(n2.role == Role.Button && n2.clickable, "ripple role and clickable semantics preserved")
+
+    // 2. Call clear() AFTER obtaining ListItems; existing snapshot must stay valid and consistent.
+    ov.clear()
+    assert_eq(ov.ax_badge_count(), 0)
+    assert_eq(snap_full.len, 3)
+    assert_eq((snap_full.at)(0).stable_key, "ann-box-1")
+    assert_eq((snap_full.at)(1).stable_key, "ann-arrow-2")
+    assert_eq((snap_full.at)(2).stable_key, "ann-ripple-3")
+    let snap_cleared = provider()
+    assert_eq(snap_cleared.len, 0)
+
+    // 3. Repaint with fewer badges AFTER obtaining a 3-badge snapshot.
+    ov.add_box(AnnotationBoxItem {
+        item_id: 11,
+        badge_number: 1,
+        norm_rect: SurfaceRect { x: 0.1, y: 0.1, w: 0.2, h: 0.2 },
+        label: "First",
+    })
+    ov.add_box(AnnotationBoxItem {
+        item_id: 12,
+        badge_number: 2,
+        norm_rect: SurfaceRect { x: 0.4, y: 0.1, w: 0.2, h: 0.2 },
+        label: "Second",
+    })
+    ov.add_box(AnnotationBoxItem {
+        item_id: 13,
+        badge_number: 3,
+        norm_rect: SurfaceRect { x: 0.7, y: 0.1, w: 0.2, h: 0.2 },
+        label: "Third",
+    })
+    let (rec_three, _) = ov.record_painting(xf, None) catch {
+        assert_msg(false, "record three boxes")
+        ov.destroy()
+        return
+    }
+    rec_three.destroy()
+
+    let snap_three = provider()
+    assert_eq(snap_three.len, 3)
+
+    ov.clear()
+    ov.add_box(AnnotationBoxItem {
+        item_id: 99,
+        badge_number: 1,
+        norm_rect: SurfaceRect { x: 0.2, y: 0.2, w: 0.3, h: 0.3 },
+        label: "Only Remaining",
+    })
+    let (rec_one, _) = ov.record_painting(xf, None) catch {
+        assert_msg(false, "record one box")
+        ov.destroy()
+        return
+    }
+    rec_one.destroy()
+
+    // Old 3-badge snapshot must still return all 3 original items safely.
+    assert_eq(snap_three.len, 3)
+    assert_eq((snap_three.at)(0).stable_key, "ann-box-11")
+    assert_eq((snap_three.at)(1).stable_key, "ann-box-12")
+    assert_eq((snap_three.at)(2).stable_key, "ann-box-13")
+
+    // Fresh snapshot reflects the single repainted badge.
+    let snap_one = provider()
+    assert_eq(snap_one.len, 1)
+    assert_eq((snap_one.at)(0).stable_key, "ann-box-99")
+
+    // 4. Destroy overlay (twice, verifying duplicate destroy safety) AFTER obtaining ListItems.
+    ov.destroy()
+    ov.destroy()
+
+    // Previously obtained ListItems must remain safely readable after overlay destruction.
+    assert_eq(snap_one.len, 1)
+    assert_eq((snap_one.at)(0).stable_key, "ann-box-99")
+    assert_msg((snap_one.at)(0).clickable, "snapshot clickable preserved after destroy")
+    assert_eq(snap_three.len, 3)
+    assert_eq((snap_three.at)(2).stable_key, "ann-box-13")
+
+    // 5. Invoking previously retained AX provider and deferred surface callback AFTER destroy must be safe.
+    let after_destroy = provider()
+    assert_eq(after_destroy.len, 0)
+
+    let late_surface = (comp.surface)(props)
+    if let Some(late_provider) = late_surface.virtual_accessibility {
+        let late_items = late_provider()
+        assert_eq(late_items.len, 0)
+    } else {
+        assert_msg(false, "late surface returns safe empty provider")
+    }
+    assert_eq(ov.ax_badge_count(), 0)
+    assert_msg(!ov.step_springs(0.016), "step_springs after destroy returns false")
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        test_spring_dt_sanitization()
+        test_projection_symmetry_and_sanitization()
+        test_ax_snapshot_lifetime_and_post_destroy_safety()
+    }
+}
