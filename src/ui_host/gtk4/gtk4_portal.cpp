@@ -65,8 +65,8 @@ if (const auto* rgb = portal_val<std::array<double, 3>>(s, "accent-color"); rgb 
 } // namespace kova::ui_host
 
 namespace {
-constexpr uint32_t kKovaDialogOpenFile = 0, kKovaDialogOpenMultiple = 1, kKovaDialogOpenDirectory = 2, kKovaDialogSaveFile = 3;
-constexpr int32_t kKovaDialogAccepted = 0, kKovaDialogCancelled = 1, kKovaDialogUnavailable = 2, kKovaDialogError = -1, kKovaDialogBufferTooSmall = -2;
+[[maybe_unused]] constexpr uint32_t kKovaDialogOpenFile = 0, kKovaDialogOpenMultiple = 1, kKovaDialogOpenDirectory = 2, kKovaDialogSaveFile = 3;
+[[maybe_unused]] constexpr int32_t kKovaDialogAccepted = 0, kKovaDialogCancelled = 1, kKovaDialogUnavailable = 2, kKovaDialogError = -1, kKovaDialogBufferTooSmall = -2;
 
 int32_t gtk4_write_dialog_payload(std::string_view payload, char* out_buf, size_t out_cap, size_t* out_len, int32_t ok_status) noexcept {
     if (payload.empty()) {

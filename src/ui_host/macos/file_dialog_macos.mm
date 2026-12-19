@@ -24,9 +24,9 @@
 
 namespace {
 
-constexpr uint32_t kModeOpenFile = 0, kModeOpenMultiple = 1, kModeOpenDirectory = 2, kModeSaveFile = 3;
-constexpr uint32_t kFlagShowHidden = 1u << 0;
-constexpr int32_t kStatusAccepted = 0, kStatusCancelled = 1, kStatusUnavailable = 2, kStatusError = -1, kStatusBufferTooSmall = -2;
+[[maybe_unused]] constexpr uint32_t kModeOpenFile = 0, kModeOpenMultiple = 1, kModeOpenDirectory = 2, kModeSaveFile = 3;
+[[maybe_unused]] constexpr uint32_t kFlagShowHidden = 1u << 0;
+[[maybe_unused]] constexpr int32_t kStatusAccepted = 0, kStatusCancelled = 1, kStatusUnavailable = 2, kStatusError = -1, kStatusBufferTooSmall = -2;
 
 int32_t write_payload(std::string_view payload, char* out_buf, size_t out_cap, size_t* out_len, int32_t ok_status) noexcept {
     if (payload.empty()) {
