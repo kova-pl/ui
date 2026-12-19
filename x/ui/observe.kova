@@ -2,7 +2,7 @@
 
 package x.ui
 
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.json.{JsonBuilder}
 import std.sync.{Mutex}
@@ -331,6 +331,14 @@ pub fn format_reactive_telemetry_json(move snap: ReactiveTelemetrySnapshot) -> S
     return snap.to_json()
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn signal_identity_key(signal_idx: u32, signal_generation: u32) -> u64 {
+    return (builtin.lossy_to[u64](signal_idx) << builtin.lossy_to[u64](32)) |
+        builtin.lossy_to[u64](signal_generation)
+}
+
 struct TelemetryState {
     epoch: u64 = 0,
     active_bindings: i64 = 0,
@@ -339,9 +347,27 @@ struct TelemetryState {
     active_owners: i64 = 0,
     totals: ReactiveTelemetryCounters = ReactiveTelemetryCounters {},
     signals: Vec[SignalTelemetryRecord],
+    identity_index: HashMap[u64, i64],
+    named_index: HashMap[String, i64],
 }
 
 impl TelemetryState {
+    fn create() -> TelemetryState {
+        return TelemetryState {
+            signals: Vec[SignalTelemetryRecord].new(),
+            identity_index: HashMap[u64, i64].new(),
+            named_index: HashMap[String, i64].new(),
+        }
+    }
+
+    fn reset_window(mut self) -> void {
+        self.epoch = self.epoch + 1
+        self.totals = ReactiveTelemetryCounters.zero()
+        self.signals = Vec[SignalTelemetryRecord].new()
+        self.identity_index.clear()
+        self.named_index.clear()
+    }
+
     fn clone_signals(self) -> Vec[SignalTelemetryRecord] {
         let mut out = Vec[SignalTelemetryRecord].with_capacity(self.signals.len())
         let mut i: i64 = 0
@@ -350,6 +376,17 @@ impl TelemetryState {
             i = i + 1
         }
         return out
+    }
+
+    fn lookup_identity(self, signal_idx: u32, signal_generation: u32) -> Option[i64] {
+        let key = signal_identity_key(signal_idx, signal_generation)
+        let entry = self.identity_index.get(key) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn lookup_named(self, signal_name: String) -> Option[i64] {
+        let entry = self.named_index.get(signal_name) ?? { return None }
+        return Some(entry[0])
     }
 
     fn record_delta(
@@ -363,30 +400,30 @@ impl TelemetryState {
         delta: ReactiveTelemetryCounters,
     ) -> void {
         self.totals = self.totals.add(delta)
-        let mut i: i64 = 0
-        while i < self.signals.len() {
-            let cur = self.signals.index_get(i)
-            let same_id = cur.signal_idx == signal_idx && cur.signal_generation == signal_generation
-            let same_named = signal_idx == 0 && signal_generation == 0 && cur.signal_idx == 0 &&
-                cur.signal_generation == 0 && cur.signal_name == signal_name
-            if (signal_idx != 0 || signal_generation != 0) && same_id || same_named {
-                let next_name = if cur.signal_name == "" { signal_name } else { cur.signal_name }
-                let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
-                let next_ver = if version > cur.version { version } else { cur.version }
-                let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
-                let _ = self.signals.set(i, SignalTelemetryRecord {
-                    signal_idx: cur.signal_idx,
-                    signal_generation: cur.signal_generation,
-                    signal_name: next_name,
-                    last_change_id: next_cid,
-                    version: next_ver,
-                    max_dirty_tier: next_tier,
-                    counters: cur.counters.add(delta),
-                })
-                return
-            }
-            i = i + 1
+        let is_non_zero_id = signal_idx != 0 || signal_generation != 0
+        let existing_pos = if is_non_zero_id {
+            self.lookup_identity(signal_idx, signal_generation)
+        } else {
+            self.lookup_named(signal_name)
         }
+        if let Some(pos) = existing_pos {
+            let cur = self.signals.index_get(pos)
+            let next_name = if cur.signal_name == "" { signal_name } else { cur.signal_name }
+            let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
+            let next_ver = if version > cur.version { version } else { cur.version }
+            let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
+            let _ = self.signals.set(pos, SignalTelemetryRecord {
+                signal_idx: cur.signal_idx,
+                signal_generation: cur.signal_generation,
+                signal_name: next_name,
+                last_change_id: next_cid,
+                version: next_ver,
+                max_dirty_tier: next_tier,
+                counters: cur.counters.add(delta),
+            })
+            return
+        }
+        let pos = self.signals.len()
         self.signals.push(SignalTelemetryRecord {
             signal_idx: signal_idx,
             signal_generation: signal_generation,
@@ -396,6 +433,11 @@ impl TelemetryState {
             max_dirty_tier: dirty_tier,
             counters: delta,
         })
+        if is_non_zero_id {
+            let _ = self.identity_index.insert(signal_identity_key(signal_idx, signal_generation), pos)
+        } else {
+            let _ = self.named_index.insert(signal_name, pos)
+        }
     }
 
     fn make_snapshot(self) -> ReactiveTelemetrySnapshot {
@@ -420,9 +462,7 @@ pub struct ReactiveTelemetryCollector {
 impl ReactiveTelemetryCollector {
     @io
     pub fn create() -> ReactiveTelemetryCollector {
-        let st = TelemetryState {
-            signals: Vec[SignalTelemetryRecord].new(),
-        }
+        let st = TelemetryState.create()
         return ReactiveTelemetryCollector {
             inner: Mutex[Option[TelemetryState]].new(Some(move st)),
         }
@@ -581,9 +621,7 @@ impl ReactiveTelemetryCollector {
         let mut st = move state
         defer self.restore(move st)
         let snap = st.make_snapshot()
-        st.epoch = st.epoch + 1
-        st.totals = ReactiveTelemetryCounters.zero()
-        st.signals = Vec[SignalTelemetryRecord].new()
+        st.reset_window()
         return snap
     }
 
@@ -592,9 +630,7 @@ impl ReactiveTelemetryCollector {
         let Some(move state) = self.take() else { return }
         let mut st = move state
         defer self.restore(move st)
-        st.epoch = st.epoch + 1
-        st.totals = ReactiveTelemetryCounters.zero()
-        st.signals = Vec[SignalTelemetryRecord].new()
+        st.reset_window()
     }
 
     @io
@@ -602,10 +638,14 @@ impl ReactiveTelemetryCollector {
         let Some(move state) = self.take() else { return None }
         let st = move state
         defer self.restore(move st)
+        if signal.idx != 0 || signal.generation != 0 {
+            let pos = st.lookup_identity(signal.idx, signal.generation) ?? { return None }
+            return Some(st.signals.index_get(pos))
+        }
         let mut i: i64 = 0
         while i < st.signals.len() {
             let rec = st.signals.index_get(i)
-            if rec.signal_idx == signal.idx && rec.signal_generation == signal.generation {
+            if rec.signal_idx == 0 && rec.signal_generation == 0 {
                 return Some(rec)
             }
             i = i + 1
