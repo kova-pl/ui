@@ -39,6 +39,8 @@ impl FormResetsInner {
 pub struct FormScope {
     state: UnsafeCell[FieldFlags],
     parent_flags: Option[fn() -> FieldFlags],
+    // Shared host-scope liveness flag independent of the FormResetsInner pool.
+    alive: UnsafeCell[bool],
     pool: PoolMgr,
     ptr: *mut FormResetsInner,
 }
@@ -47,6 +49,7 @@ impl FormScope {
     @io
     pub fn create(flags: FieldFlags) -> FormScope {
         let state = UnsafeCell[FieldFlags].new(flags)
+        let alive = UnsafeCell[bool].new(true)
         let pool = PoolMgr.new(sizeof[FormResetsInner](), 1)
         let slot = pool.alloc_slot()
         let p = unsafe { ptr.from_addr[*mut FormResetsInner](builtin.lossy_to[usize](slot)) }
@@ -55,12 +58,23 @@ impl FormScope {
                 resets: SlotMap[Option[fn(ChangeMeta) -> void]].new(),
             }
         }
-        return FormScope { state: state, parent_flags: None, pool: pool, ptr: p }
+        return FormScope { state: state, parent_flags: None, alive: alive, pool: pool, ptr: p }
     }
 
     pub fn child(self, flags: FieldFlags) -> FormScope {
         let state = UnsafeCell[FieldFlags].new(flags)
-        return FormScope { parent_flags: Some(|| self.flags()), pool: self.pool, ptr: self.ptr, state: state }
+        return FormScope {
+            parent_flags: Some(|| self.flags()),
+            alive: self.alive,
+            pool: self.pool,
+            ptr: self.ptr,
+            state: state,
+        }
+    }
+
+    @no_suspend
+    fn is_live(self) -> bool {
+        return self.alive.get() && builtin.addr(self.ptr) != 0
     }
 
     pub fn set_flags(self, flags: FieldFlags) -> void {
@@ -78,7 +92,7 @@ impl FormScope {
     // generation-checked snapshot so callbacks can unmount fields safely.
     @io
     pub fn reset(self, change: ChangeMeta) -> void {
-        if !change.committed { return }
+        if !change.committed || !self.is_live() { return }
         let reset = ChangeMeta { reason: ChangeReason.Reset, ..change }
         let mut fields = Vec[SlotKey].with_capacity(unsafe { (*self.ptr).resets.len() })
         let mut index = 0
@@ -89,22 +103,26 @@ impl FormScope {
         }
         let mut fi = 0
         while fi < fields.len() {
+            if !self.is_live() { break }
             let key = fields.index_get(fi)
             if let Some(apply) = unsafe { (*self.ptr).lookup_reset(key) } {
                 apply(reset)
+                if !self.is_live() { break }
             }
             fi += 1
         }
     }
 
     @io
+    @no_suspend
     pub fn destroy(self) -> void {
-        if self.parent_flags.is_none() {
-            if builtin.addr(self.ptr) != 0 {
-                unsafe { builtin.drop_in_place[FormResetsInner](*self.ptr) }
-            }
-            unsafe { self.pool.destroy() }
+        if self.parent_flags.is_some() { return }
+        if !self.alive.get() { return }
+        self.alive.set(false)
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[FormResetsInner](*self.ptr) }
         }
+        unsafe { self.pool.destroy() }
     }
 }
 
@@ -123,7 +141,7 @@ pub struct FieldControl[T] {
     local: UnsafeCell[FieldFlags],
     controller: Controller[T],
     validate: Option[ValidateFn[T]],
-    reset_key: SlotKey,
+    reset_key: Option[SlotKey],
 }
 
 impl[T] FieldControl[T] {
@@ -134,10 +152,13 @@ impl[T] FieldControl[T] {
     ) -> FieldControl[T] {
         let controller = Controller[T].create(default_value, None, notify)
         let local = UnsafeCell[FieldFlags].new(flags)
-        let key = unsafe {
-            (*scope.ptr).resets.insert(Some(|change: ChangeMeta| {
-                controller.apply_change(default_value, change) catch {}
-            }))
+        let mut key: Option[SlotKey] = None
+        if scope.is_live() {
+            key = Some(unsafe {
+                (*scope.ptr).resets.insert(Some(|change: ChangeMeta| {
+                    controller.apply_change(default_value, change) catch {}
+                }))
+            })
         }
         return FieldControl[T] {
             info: info, scope: scope, local: local, controller: controller,
@@ -166,15 +187,20 @@ impl[T] FieldControl[T] {
     }
 
     @io
+    @no_suspend
     pub fn unmount(self) -> void {
         self.controller.unmount()
-        if unsafe { (*self.scope.ptr).resets.set(self.reset_key, None) } {
-            let _ = unsafe { (*self.scope.ptr).resets.remove(self.reset_key) }
+        if !self.scope.is_live() { return }
+        if let Some(key) = self.reset_key {
+            if unsafe { (*self.scope.ptr).resets.set(key, None) } {
+                let _ = unsafe { (*self.scope.ptr).resets.remove(key) }
+            }
         }
     }
 
     // Destroy after callers holding a field handle have finished.
     @io
+    @no_suspend
     pub fn destroy(self) -> void {
         self.unmount()
         self.controller.destroy()
