@@ -308,8 +308,6 @@ endif()
 
 add_test(NAME kova_ui_gpu_view COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.kova")
-add_test(NAME kova_ui_hatch_check COMMAND "${KOVA_UI_KOVA_BIN}" check
-    "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.kova")
 add_test(NAME kova_ui_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench.kova")
 add_test(NAME kova_ui_workbench_table COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -335,7 +333,6 @@ add_test(NAME kova_stage1_ui_motion_spring COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_motion_spring.kova")
 set_tests_properties(
     kova_ui_gpu_view
-    kova_ui_hatch_check
     kova_ui_workbench
     kova_ui_workbench_table
     kova_stage1_ui_rx_selector
@@ -370,11 +367,11 @@ find_program(KOVA_NODE_EXECUTABLE NAMES node nodejs)
 if(KOVA_NODE_EXECUTABLE)
     add_test(NAME kova_wasm_ui_shader COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
-    add_test(NAME kova_wasm_ui_resume COMMAND "${KOVA_NODE_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
+    add_test(NAME kova_wasm_ui_a11y_agent COMMAND "${KOVA_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_a11y_agent.mjs")
     add_test(NAME kova_web_transfer COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
-    set_tests_properties(kova_wasm_ui_resume PROPERTIES
+    set_tests_properties(kova_wasm_ui_a11y_agent PROPERTIES
         TIMEOUT 120
         ENVIRONMENT "KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()

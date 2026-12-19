@@ -1,4 +1,4 @@
-// Bind an existing SSR/SPA or self-drawn surface. The emitter owns shader and tape replay.
+// Bind an existing self-drawn surface. The emitter owns shader and tape replay.
 // Leave native controls above the surface in the ordinary DOM tab order.
 const bindings = new WeakMap()
 
@@ -164,7 +164,7 @@ export function normalizeWheelEvent(event, { lineHeightPx = 16, pageHeightPx = 4
     }
 }
 
-export function bindHybrid(canvas, dispatch, options = {}) {
+export function bindCanvasInput(canvas, dispatch, options = {}) {
     const isCanvas = typeof HTMLCanvasElement !== 'undefined'
         ? canvas instanceof HTMLCanvasElement
         : Boolean(canvas && typeof canvas.getBoundingClientRect === 'function' && typeof canvas.addEventListener === 'function')

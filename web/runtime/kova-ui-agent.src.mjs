@@ -4,7 +4,7 @@ import {
   WEB_MCP_DESCRIPTIONS as descriptions,
   WEB_MCP_SCHEMAS as schemas,
   validWebMcpSearch,
-} from "./kova-ui-resume.mjs"
+} from "./kova-ui-webmcp.mjs"
 
 const bridges = new WeakMap()
 const failure = code => ({ok: false, code})

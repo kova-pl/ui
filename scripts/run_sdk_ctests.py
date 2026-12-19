@@ -31,7 +31,6 @@ SDK_TESTS = {
     "kova_ui_clock_controller_tests",
     "kova_ui_fmt_lint_tests",
     "kova_ui_gpu_view",
-    "kova_ui_hatch_check",
     "kova_ui_reactive_10k_bench",
     "kova_ui_workbench",
     "kova_ui_workbench_table",

@@ -76,8 +76,8 @@ test('web/runtime/package.json unifies all W0/W1/W2/W3 subpath exports and every
     './agent/src',
     './transfer',
     './wasm-mem',
-    './resume',
-    './hybrid',
+    './canvas',
+    './input',
     './fonts/*',
   ];
   for (const sub of requiredSubpaths) {

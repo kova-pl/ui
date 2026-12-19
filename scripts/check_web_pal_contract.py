@@ -359,7 +359,7 @@ FROZEN_V1_CONSISTENCY_MATRIX: dict[
         "Clipboard/Transfer",
         "browser_host_pal",
         "protocol_fenced_host_delegated",
-        ("src/view_backend/web_transfer.mjs",),
+        ("web/runtime/web_transfer.mjs",),
         ("AsyncClipboardService", "64 KiB", "EmptySelectionCopyPolicy.NoOp"),
         ("navigator.clipboard", "KVT1"),
     ),

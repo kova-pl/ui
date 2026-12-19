@@ -250,7 +250,7 @@ const FROZEN_V1_CONSISTENCY_MATRIX = Object.freeze({
     name: "Clipboard/Transfer",
     owner: "browser_host_pal",
     tier: "protocol_fenced_host_delegated",
-    modules: ["src/view_backend/web_transfer.mjs"],
+    modules: ["web/runtime/web_transfer.mjs"],
     kovaTokens: ["AsyncClipboardService", "64 KiB", "EmptySelectionCopyPolicy.NoOp"],
     hostTokens: ["navigator.clipboard", "KVT1"],
   },

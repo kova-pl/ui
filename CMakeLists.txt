@@ -355,11 +355,7 @@ install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" "${KOVA_UI_DEV_HOST_EXE}"
 add_subdirectory(benchmarks)
 
 install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
-install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
-    web/runtime/kova-ui-agent.mjs web/runtime/kova-ui-agent.src.mjs
-    web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
-    web/runtime/kova-ui-hatch.c
-    DESTINATION web/runtime)
+install(DIRECTORY web/runtime/ DESTINATION web/runtime FILES_MATCHING PATTERN "*.mjs" PATTERN "kova-ui-pal.c")
 install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/app DESTINATION x)
 
 if(BUILD_TESTING)

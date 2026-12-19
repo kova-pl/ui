@@ -251,7 +251,7 @@ def main():
         run("build", SOURCE, "--target=web", "-o", web)
         html = (web / "index.html").read_text()
         assert html.count("<canvas") == 1 and '<canvas id="kova-canvas">' in html
-        assert 'src="./kova-ui-resume.mjs"' in html
+        assert 'src="./kova-ui-boot.mjs"' in html
         assert "background-color:light-dark(#f5f7fbff,#111827ff)" in html
         assert not (web / "app.css").exists()
         assert not re.search(r"<(?:input|button|span|div)\b|data-kova-(?:on-|wgsl)", html, re.I)

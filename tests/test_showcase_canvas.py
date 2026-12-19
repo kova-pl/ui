@@ -12,7 +12,7 @@ def build(output, cache):
     run("build", SOURCE, "--target=web", "-o", output, env={"KOVA_CACHE_DIR": str(cache)})
     html = (output / "index.html").read_text()
     assert '<canvas id="kova-canvas">' in html
-    assert 'src="./kova-ui-resume.mjs"' in html
+    assert 'src="./kova-ui-boot.mjs"' in html
     assert "data-kova-on-" not in html
     for name in ("resume", "shader", "a11y", "agent", "hybrid"):
         assert (output / f"kova-ui-{name}.mjs").stat().st_size > 0

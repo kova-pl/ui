@@ -291,7 +291,8 @@ function createMockBrowserDom(width = 1280, height = 720) {
 }
 
 test('1. Public DataProvider / EditIntent parity with KOV-1718, zero DBX SQL/driver leaks, and KOV-1617/1619 reuse', () => {
-  const kovaTypes = fs.readFileSync(path.join(REPO_ROOT, 'x/ui/surfaces/types.kova'), 'utf8');
+  const kovaTypes = ['types.kova', 'data_grid_state.kova']
+    .map(name => fs.readFileSync(path.join(REPO_ROOT, 'x/ui/surfaces', name), 'utf8')).join('\n');
   const requiredKovaSymbols = [
     'pub struct RowKey',
     'pub struct ColumnKey',
@@ -303,7 +304,7 @@ test('1. Public DataProvider / EditIntent parity with KOV-1718, zero DBX SQL/dri
     'pub const DATA_DENSE_VAX_MAX_NODES: i64 = 256',
   ];
   for (const sym of requiredKovaSymbols) {
-    assert.ok(kovaTypes.includes(sym), `Missing KOV-1718 public symbol in x/ui/surfaces/types.kova: ${sym}`);
+    assert.ok(kovaTypes.includes(sym), `Missing KOV-1718 public symbol in x/ui/surfaces: ${sym}`);
   }
 
   const clientSrc = fs.readFileSync(path.join(__dirname, 'kov1721_data_dense_client.mjs'), 'utf8');

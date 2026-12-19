@@ -1,4 +1,4 @@
-// KOVA_CHROMIUM=/path/to/chromium node --test tests/wasm/test_hybrid_browser.mjs
+// KOVA_CHROMIUM=/path/to/chromium node --test tests/wasm/test_input_browser.mjs
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
@@ -35,9 +35,9 @@ test('native input over Canvas, capture, scrolling, context menu and teardown', 
         const src = await readFile(new URL('../../web/runtime/kova-ui-' + name + '.mjs', import.meta.url))
         return 'data:text/javascript;base64,' + src.toString('base64')
     }
-    await page.evaluate(async ([shader, hybrid]) => {
+    await page.evaluate(async ([shader, input]) => {
         await import(shader)
-        const { bindHybrid } = await import(hybrid)
+        const { bindCanvasInput } = await import(input)
         const canvas = document.querySelector('[data-kova-canvas-2d]')
         const ctx = canvas.getContext('2d')
         ctx.fillStyle = '#16706e'
@@ -46,14 +46,14 @@ test('native input over Canvas, capture, scrolling, context menu and teardown', 
         button.onclick = () => { button.hidden = true }
         window.events = []
         canvas.addEventListener("wheel", event => { window.nativeDelta = event.deltaY })
-        const old = bindHybrid(canvas, () => { throw Error('stale handler') })
-        window.dispose = bindHybrid(canvas, event => {
+        const old = bindCanvasInput(canvas, () => { throw Error('stale handler') })
+        window.dispose = bindCanvasInput(canvas, event => {
             window.events.push(event)
             if (event.type === 'contextmenu') button.hidden = false
             return event.button !== 2 || event.type === 'contextmenu'
         })
         old()
-    }, [await script('shader'), await script('hybrid')])
+    }, [await script('shader'), await script('input')])
     const editor = page.getByRole('textbox', { name: 'Threshold' })
     await editor.click()
     await editor.fill('75')

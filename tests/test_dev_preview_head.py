@@ -214,7 +214,7 @@ fn page() -> UiNode {
                 )
 
                 # Runtime JS routes
-                for js_route in ("/kova-ui-resume.mjs", "/kova-ui-a11y.mjs", "/kova-ui-shader.mjs"):
+                for js_route in ("/kova-ui-boot.mjs", "/kova-ui-a11y.mjs", "/kova-ui-shader.mjs"):
                     check_route_head_matches_get(
                         port, js_route, "HTTP/1.1 200 OK", "text/javascript; charset=utf-8", generation
                     )
