@@ -1,0 +1,404 @@
+//! Regression tests for AgentBridge.diagnostics_view_json() complete JSON validation.
+//! Verifies full JSON parsing, root type restriction (object/array for snapshot;
+//! object/array/null for accessibility), whitespace handling, malformed/trailing-garbage
+//! fallback to JSON strings, default null accessibility, and reactive_telemetry semantics.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.json.{JsonCursor}
+import std.mem.{ArenaMgr}
+import x.ui.{
+    BindingSlot, BindingSource, DIRTY_PAINT, ReactiveGraph, WriteCtx,
+}
+import x.ui.agent.{AgentBridge, AgentHost}
+import x.ui.history.{History, UndoRestoration, UndoResult, UndoSkip, UndoSource}
+import x.ui.observe.{
+    Observation, ObservedChange, ReactiveTelemetryCollector, bind_observed_i64,
+}
+
+struct ParsedDiagnosticsRoot {
+    snapshot_raw: String,
+    accessibility_raw: String,
+    telemetry_raw: String,
+}
+
+fn empty_changes(_after_id: u64) -> []ObservedChange {
+    return []
+}
+
+fn empty_history() -> History {
+    return History.create(
+        || {
+            return []
+        },
+        |_src: UndoSource| UndoResult {
+            reverted_entry_ids: Vec[u64].new(),
+            skipped: Vec[UndoSkip].new(),
+            restored_keyed_items: Vec[UndoRestoration].new(),
+        },
+    )
+}
+
+fn make_bridge(
+    snapshot_fn: fn() -> String,
+    inspect_ax: Option[fn() -> String],
+    obs: Observation,
+) -> AgentBridge {
+    return AgentBridge.create(AgentHost {
+        snapshot: snapshot_fn,
+        query: |_q: String| "{}",
+        act: |_a: String| "{\"ok\":true}",
+        observe: obs,
+        history: empty_history(),
+        inspect_accessibility: inspect_ax,
+    })
+}
+
+fn parse_diagnostics_root(diag_json: String) -> ParsedDiagnosticsRoot {
+    let cur = JsonCursor.new(diag_json)
+    cur.expect_object_start() catch {
+        assert_msg(false, "diagnostics_view_json must be a JSON object")
+        return ParsedDiagnosticsRoot {
+            snapshot_raw: "",
+            accessibility_raw: "",
+            telemetry_raw: "",
+        }
+    }
+    let mut snap_raw = ""
+    let mut ax_raw = ""
+    let mut tel_raw = ""
+    let mut has_snap = false
+    let mut has_ax = false
+    let mut has_tel = false
+    let mut field_count: i64 = 0
+
+    while true {
+        let key_opt = cur.next_object_field() catch {
+            assert_msg(false, "failed reading top-level diagnostics field")
+            break
+        }
+        let Some(key) = key_opt else { break }
+        field_count = field_count + 1
+        let raw_val = cur.read_raw_value() catch {
+            assert_msg(false, "failed reading top-level diagnostics value")
+            break
+        }
+        if key == "snapshot" {
+            assert_msg(!has_snap, "duplicate snapshot field")
+            snap_raw = raw_val
+            has_snap = true
+        } else if key == "accessibility" {
+            assert_msg(!has_ax, "duplicate accessibility field")
+            ax_raw = raw_val
+            has_ax = true
+        } else if key == "reactive_telemetry" {
+            assert_msg(!has_tel, "duplicate reactive_telemetry field")
+            tel_raw = raw_val
+            has_tel = true
+        } else {
+            assert_msg(false, "unexpected top-level field in diagnostics_view_json")
+        }
+    }
+    cur.expect_eof() catch {
+        assert_msg(false, "trailing garbage after diagnostics_view_json")
+    }
+    assert_eq(field_count, 3)
+    assert_msg(has_snap, "missing snapshot field")
+    assert_msg(has_ax, "missing accessibility field")
+    assert_msg(has_tel, "missing reactive_telemetry field")
+    return ParsedDiagnosticsRoot {
+        snapshot_raw: snap_raw,
+        accessibility_raw: ax_raw,
+        telemetry_raw: tel_raw,
+    }
+}
+
+fn assert_json_string_eq(raw_json: String, expected: String, label: String) -> void {
+    let cur = JsonCursor.new(raw_json)
+    let actual = cur.read_string() catch {
+        assert_msg(false, label + ": expected JSON string")
+        return
+    }
+    cur.expect_eof() catch {
+        assert_msg(false, label + ": trailing data after JSON string")
+    }
+    assert_eq(actual, expected)
+}
+
+fn assert_json_null(raw_json: String, label: String) -> void {
+    let cur = JsonCursor.new(raw_json)
+    cur.read_null() catch {
+        assert_msg(false, label + ": expected JSON null")
+        return
+    }
+    cur.expect_eof() catch {
+        assert_msg(false, label + ": trailing data after JSON null")
+    }
+}
+
+@io
+fn test_valid_object_array_and_default_null() -> void {
+    let bridge = make_bridge(
+        || "{\"mount\":\"ok\",\"count\":2}",
+        None,
+        Observation.create(empty_changes),
+    )
+    let root = parse_diagnostics_root(bridge.diagnostics_view_json())
+
+    // Verify snapshot is a JSON object with exact typed fields
+    let sc = JsonCursor.new(root.snapshot_raw)
+    sc.expect_object_start() catch { assert_msg(false, "snapshot must be object"); return }
+    let mut mount_val = ""
+    let mut count_val: i64 = 0
+    let mut sc_fields: i64 = 0
+    while true {
+        let kopt = sc.next_object_field() catch { assert(false); break }
+        let Some(k) = kopt else { break }
+        sc_fields = sc_fields + 1
+        if k == "mount" {
+            mount_val = sc.read_string() catch { assert(false); "" }
+        } else if k == "count" {
+            count_val = sc.read_i64() catch { assert(false); -1 }
+        } else {
+            assert_msg(false, "unexpected snapshot field")
+        }
+    }
+    sc.expect_eof() catch { assert(false) }
+    assert_eq(sc_fields, 2)
+    assert_eq(mount_val, "ok")
+    assert_eq(count_val, 2)
+
+    // Default accessibility and empty telemetry must be JSON null
+    assert_json_null(root.accessibility_raw, "default accessibility")
+    assert_json_null(root.telemetry_raw, "empty reactive_telemetry")
+
+    // Verify valid array for both snapshot and accessibility
+    let arr_bridge = make_bridge(
+        || "[\"node-a\",42,true]",
+        Some(|| "[{\"role\":\"button\"}]"),
+        Observation.create(empty_changes),
+    )
+    let arr_root = parse_diagnostics_root(arr_bridge.diagnostics_view_json())
+
+    let ac = JsonCursor.new(arr_root.snapshot_raw)
+    ac.expect_array_start() catch { assert_msg(false, "snapshot must be array"); return }
+    assert(ac.next_array_elem() catch { false })
+    assert_eq(ac.read_string() catch { "" }, "node-a")
+    assert(ac.next_array_elem() catch { false })
+    assert_eq(ac.read_i64() catch { -1 }, 42)
+    assert(ac.next_array_elem() catch { false })
+    assert_eq(ac.read_bool() catch { false }, true)
+    assert(!(ac.next_array_elem() catch { true }))
+    ac.expect_eof() catch { assert(false) }
+
+    let axc = JsonCursor.new(arr_root.accessibility_raw)
+    axc.expect_array_start() catch { assert_msg(false, "accessibility must be array"); return }
+    assert(axc.next_array_elem() catch { false })
+    axc.expect_object_start() catch { assert(false); return }
+    let ax_key_opt = axc.next_object_field() catch { assert(false); return }
+    let Some(ax_key) = ax_key_opt else { assert(false); return }
+    assert_eq(ax_key, "role")
+    assert_eq(axc.read_string() catch { "" }, "button")
+    let ax_end_opt = axc.next_object_field() catch { assert(false); return }
+    assert(ax_end_opt.is_none())
+    assert(!(axc.next_array_elem() catch { true }))
+    axc.expect_eof() catch { assert(false) }
+}
+
+@io
+fn test_whitespace_wrapped_valid_json() -> void {
+    let bridge = make_bridge(
+        || "  \n\t {\"view\":\"trimmed\",\"ready\":true} \r\n ",
+        Some(|| "\t [10, 20] \n"),
+        Observation.create(empty_changes),
+    )
+    let root = parse_diagnostics_root(bridge.diagnostics_view_json())
+
+    let sc = JsonCursor.new(root.snapshot_raw)
+    sc.expect_object_start() catch { assert_msg(false, "trimmed snapshot must be object"); return }
+    let mut view_val = ""
+    let mut ready_val = false
+    while true {
+        let kopt = sc.next_object_field() catch { assert(false); break }
+        let Some(k) = kopt else { break }
+        if k == "view" {
+            view_val = sc.read_string() catch { assert(false); "" }
+        } else if k == "ready" {
+            ready_val = sc.read_bool() catch { assert(false); false }
+        } else {
+            assert(false)
+        }
+    }
+    sc.expect_eof() catch { assert(false) }
+    assert_eq(view_val, "trimmed")
+    assert(ready_val)
+
+    let axc = JsonCursor.new(root.accessibility_raw)
+    axc.expect_array_start() catch { assert_msg(false, "trimmed accessibility must be array"); return }
+    assert(axc.next_array_elem() catch { false })
+    assert_eq(axc.read_i64() catch { -1 }, 10)
+    assert(axc.next_array_elem() catch { false })
+    assert_eq(axc.read_i64() catch { -1 }, 20)
+    assert(!(axc.next_array_elem() catch { true }))
+    axc.expect_eof() catch { assert(false) }
+
+    // Whitespace-wrapped null for accessibility remains JSON null
+    let null_bridge = make_bridge(
+        || "{}",
+        Some(|| "  null \n"),
+        Observation.create(empty_changes),
+    )
+    let null_root = parse_diagnostics_root(null_bridge.diagnostics_view_json())
+    assert_json_null(null_root.accessibility_raw, "whitespace-wrapped null accessibility")
+}
+
+@io
+fn test_plain_text_scalars_malformed_and_trailing_garbage_fallback() -> void {
+    // 1) Plain text & disallowed root scalar ("null" / number) for snapshot
+    let plain_bridge = make_bridge(
+        || "plain diagnostic text",
+        Some(|| "plain accessibility note"),
+        Observation.create(empty_changes),
+    )
+    let plain_root = parse_diagnostics_root(plain_bridge.diagnostics_view_json())
+    assert_json_string_eq(plain_root.snapshot_raw, "plain diagnostic text", "plain snapshot")
+    assert_json_string_eq(plain_root.accessibility_raw, "plain accessibility note", "plain accessibility")
+
+    let scalar_bridge = make_bridge(
+        || "null",
+        Some(|| "42"),
+        Observation.create(empty_changes),
+    )
+    let scalar_root = parse_diagnostics_root(scalar_bridge.diagnostics_view_json())
+    assert_json_string_eq(scalar_root.snapshot_raw, "null", "snapshot null scalar must stay string")
+    assert_json_string_eq(scalar_root.accessibility_raw, "42", "accessibility number scalar must stay string")
+
+    // 2) Incomplete JSON (leading '{' or '[' must not bypass validation)
+    let incomplete_snap = "{\"mount\":\"ok\""
+    let incomplete_ax = "[1, 2"
+    let incomplete_bridge = make_bridge(
+        || "{\"mount\":\"ok\"",
+        Some(|| "[1, 2"),
+        Observation.create(empty_changes),
+    )
+    let incomplete_root = parse_diagnostics_root(incomplete_bridge.diagnostics_view_json())
+    assert_json_string_eq(incomplete_root.snapshot_raw, incomplete_snap, "incomplete object snapshot")
+    assert_json_string_eq(incomplete_root.accessibility_raw, incomplete_ax, "incomplete array accessibility")
+
+    // 3) Trailing non-whitespace after a valid JSON value
+    let trailing_snap = "{\"a\":1} trailing"
+    let trailing_ax = "[1,2]{\"b\":3}"
+    let trailing_bridge = make_bridge(
+        || "{\"a\":1} trailing",
+        Some(|| "[1,2]{\"b\":3}"),
+        Observation.create(empty_changes),
+    )
+    let trailing_root = parse_diagnostics_root(trailing_bridge.diagnostics_view_json())
+    assert_json_string_eq(trailing_root.snapshot_raw, trailing_snap, "trailing garbage snapshot")
+    assert_json_string_eq(trailing_root.accessibility_raw, trailing_ax, "trailing second value accessibility")
+
+    // 4) Trailing garbage after accessibility null literal
+    let trailing_null_bridge = make_bridge(
+        || "{}",
+        Some(|| "null extra"),
+        Observation.create(empty_changes),
+    )
+    let trailing_null_root = parse_diagnostics_root(trailing_null_bridge.diagnostics_view_json())
+    assert_json_string_eq(trailing_null_root.accessibility_raw, "null extra", "trailing garbage after null")
+}
+
+@io
+fn test_internal_reactive_telemetry_semantics_preserved() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        graph.with_write(|write: WriteCtx| {
+            let mut mw = write
+            let s = mw.create_i64(1)
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(s), 40, 2, DIRTY_PAINT, "diag_badge",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| {}, 0,
+            ).is_some())
+            assert(mw.flush_frame())
+            let _ = collector.snapshot_and_reset()
+
+            assert(mw.set_i64(s, 2))
+            assert(mw.flush_frame())
+            collector.sync_graph_counts(mw)
+            collector.record_flush()
+        })
+
+        let bridge = make_bridge(
+            || "{\"broken\":",
+            None,
+            collector.as_observation(empty_changes),
+        )
+        let root = parse_diagnostics_root(bridge.diagnostics_view_json())
+        assert_json_string_eq(root.snapshot_raw, "{\"broken\":", "broken snapshot with active telemetry")
+        assert_json_null(root.accessibility_raw, "default accessibility with active telemetry")
+
+        // Parse reactive_telemetry object and check typed totals + signal name
+        let tc = JsonCursor.new(root.telemetry_raw)
+        tc.expect_object_start() catch { assert_msg(false, "reactive_telemetry must be object"); return }
+        let mut affected: i64 = -1
+        let mut layout_free = false
+        let mut found_signal = false
+        while true {
+            let kopt = tc.next_object_field() catch { assert(false); break }
+            let Some(k) = kopt else { break }
+            if k == "totals" {
+                tc.expect_object_start() catch { assert(false); break }
+                while true {
+                    let tkopt = tc.next_object_field() catch { assert(false); break }
+                    let Some(tk) = tkopt else { break }
+                    if tk == "affected_bindings" {
+                        affected = tc.read_i64() catch { assert(false); -1 }
+                    } else if tk == "layout_free" {
+                        layout_free = tc.read_bool() catch { assert(false); false }
+                    } else {
+                        tc.skip_value() catch { assert(false); break }
+                    }
+                }
+            } else if k == "signals" {
+                tc.expect_array_start() catch { assert(false); break }
+                while (tc.next_array_elem() catch { assert(false); false }) {
+                    tc.expect_object_start() catch { assert(false); break }
+                    while true {
+                        let skopt = tc.next_object_field() catch { assert(false); break }
+                        let Some(sk) = skopt else { break }
+                        if sk == "signal_name" {
+                            let sname = tc.read_string() catch { assert(false); "" }
+                            if sname == "diag_badge" {
+                                found_signal = true
+                            }
+                        } else {
+                            tc.skip_value() catch { assert(false); break }
+                        }
+                    }
+                }
+            } else {
+                tc.skip_value() catch { assert(false); break }
+            }
+        }
+        tc.expect_eof() catch { assert(false) }
+        assert_eq(affected, 1)
+        assert_msg(layout_free, "telemetry layout_free should be true")
+        assert_msg(found_signal, "telemetry signals should include diag_badge")
+
+        graph.destroy()
+    }
+}
+
+fn main() -> void {
+    test_valid_object_array_and_default_null()
+    test_whitespace_wrapped_valid_json()
+    test_plain_text_scalars_malformed_and_trailing_garbage_fallback()
+    test_internal_reactive_telemetry_semantics_preserved()
+    println("PASS: test_r12_agent_diagnostics_json")
+}
