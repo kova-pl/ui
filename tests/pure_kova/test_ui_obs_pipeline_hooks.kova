@@ -1,0 +1,124 @@
+package tests.pure_kova.test_ui_obs_pipeline_hooks
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr}
+import x.ui.{DIRTY_TREE, ReactiveGraph, SignalHandle, WriteCtx}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.hybrid.{DamageRectPx, FrameTelemetry, FullRepaintReason, SurfaceBackendCaps, is_jank_frame}
+import x.ui.observe.{ReactiveTelemetryCollector, ReactiveTelemetryCounters}
+import x.ui.paragraph_cache_lease.{ParagraphCacheTelemetry}
+import x.ui.refresh.{RefreshHost}
+import x.ui.scroll_domain.{IndependentScrollDomain, scroll_plan_damage_rect_count, scroll_plan_fallback_reason}
+import x.ui.task_owner.{OwnerJob}
+
+fn check_flush() {
+    let collector = ReactiveTelemetryCollector.create()
+    defer collector.destroy()
+    assert(!collector.sample_obs_flush(0).over_budget)
+    collector.record_signal_update(SignalHandle { idx: 0, generation: 1 }, "tree", 1, 1, DIRTY_TREE,
+        ReactiveTelemetryCounters { tree_updates: 1, paint_updates: 2, rebuilt_components: 1 })
+    collector.record_flush()
+    let sample = collector.sample_obs_flush(2)
+    assert(sample.dirty_nodes == 3 && sample.cascade_depth == 4)
+    assert(sample.recomputations == 1 && sample.over_budget)
+    assert(!collector.sample_obs_flush(3).over_budget)
+    assert(collector.snapshot_totals().flush_count == 1)
+    collector.reset()
+    assert(collector.sample_obs_flush(0).cascade_depth == 0)
+}
+
+fn check_scroll() {
+    let viewport = DamageRectPx { x: 0, y: 0, width: 80, height: 60 }
+    let dom = IndependentScrollDomain.create(1, viewport, 0, 0, 1000)
+    defer dom.destroy()
+    let empty: [0]DamageRectPx = []
+    let overlays: [1]DamageRectPx = [viewport]
+    let caps = SurfaceBackendCaps {}
+    let none = FullRepaintReason.None
+    let mut idle = dom.plan_scroll_frame(0, 80, 60, caps, none, empty[0..0], empty[0..0], 8)
+    assert(scroll_plan_fallback_reason(mut idle) == 0)
+    assert(scroll_plan_damage_rect_count(mut idle) == 0)
+    idle.destroy()
+    let mut fast = dom.plan_scroll_frame(2, 80, 60, caps, none, empty[0..0], empty[0..0], 8)
+    assert(scroll_plan_fallback_reason(mut fast) == 0)
+    assert(scroll_plan_damage_rect_count(mut fast) == 1)
+    fast.destroy()
+    let mut pane = dom.plan_scroll_frame(2, 90, 60, caps, none, empty[0..0], empty[0..0], 8)
+    assert(scroll_plan_fallback_reason(mut pane) == 1)
+    pane.destroy()
+    let mut wrap = dom.plan_scroll_frame(60, 80, 60, caps, none, empty[0..0], empty[0..0], 8)
+    assert(scroll_plan_fallback_reason(mut wrap) == 2)
+    wrap.destroy()
+    let mut overlay = dom.plan_scroll_frame(2, 80, 60, caps, none, empty[0..0], overlays[0..1], 8)
+    assert(scroll_plan_fallback_reason(mut overlay) == 3)
+    overlay.destroy()
+    let mut full = dom.plan_scroll_frame(2, 80, 60, caps, FullRepaintReason.ResizeOrScale, empty[0..0], empty[0..0], 8)
+    assert(scroll_plan_fallback_reason(mut full) == 3)
+    full.destroy()
+}
+
+fn check_budget_and_cache() {
+    let frame = FrameTelemetry { frame_id: 7, generation: 2 }
+    assert(!is_jank_frame(10, 0) && !is_jank_frame(10, 10))
+    let slow = frame.sample_obs_budget(11, 10)
+    assert(slow.frame_id == 7 && slow.generation == 2)
+    assert(slow.frame_budget_ns == 10 && slow.over_budget_count == 1)
+    assert(frame.sample_obs_budget(9, 10).over_budget_count == 0)
+
+    let base = ParagraphCacheTelemetry { retained_hits: 1, retained_misses: 1 }
+    let current = ParagraphCacheTelemetry { retained_hits: 4, retained_misses: 2, retained_evictions: 1 }
+    let pressure = current.sample_obs_pressure(base, 5)
+    assert(pressure.evictions == 1 && pressure.misses == 1)
+    assert(pressure.hit_rate_permille == 750 && pressure.under_pressure)
+    assert(!current.sample_obs_pressure(current, 1).under_pressure)
+    let burst = ParagraphCacheTelemetry { retained_hits: 1, retained_misses: 3 }
+    assert(burst.sample_obs_pressure(base, 2).under_pressure)
+    assert(!burst.sample_obs_pressure(base, 3).under_pressure)
+}
+
+struct RefreshJob { value: i64 }
+impl OwnerJob for RefreshJob {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] { return Some(self.value) }
+}
+
+@io
+fn check_refresh(write: WriteCtx) {
+    let mut host = RefreshHost[i64].new(1, 2)
+    defer host.destroy()
+    let page = UiScope.mount(write)
+    let target = host.bind(page, 0)
+    let trigger = target.trigger[RefreshJob]()
+    let click = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trigger, RefreshJob { value: 42 }))
+    })
+    click()
+    let (applied, blocked) = host.frame_with_obs(8, 0)
+    assert(applied == 0 && blocked.epoch == 8)
+    assert(blocked.promoted == 0 && blocked.budget_deferred == 1)
+    let (_, active) = host.frame_with_obs(9, 1)
+    assert(active.promoted == 1 && active.budget_deferred == 0)
+    page.close()
+    let (_, closed) = host.frame_with_obs(10, 1)
+    assert(closed.retired_stale == 1)
+    assert(host.shutdown(5000000000))
+}
+
+@test("UI pipeline observation hooks")
+fn test_pipeline_hooks() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        check_flush()
+        check_scroll()
+        check_budget_and_cache()
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| { check_refresh(write) })
+        graph.destroy()
+    }
+}
+
+fn main() {
+    test_pipeline_hooks()
+}
