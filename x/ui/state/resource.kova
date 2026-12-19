@@ -1,0 +1,481 @@
+//! Deterministic async/IO resource state machine with generation-counter
+//! stale-response cancellation, stale-while-revalidate, explicit invalidation,
+//! and reactive `StateRuntime` signal notification.
+
+package x.ui.state.resource
+
+import std.collections.{Vec}
+import x.ui.state.signal.{SignalId, StateRuntime}
+
+pub struct ResourceId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+pub enum ResourceError {
+    NotFound,
+    Disposed,
+    DuplicateKey,
+    SignalError,
+}
+
+pub enum ResourceState {
+    Idle,
+    Loading(u64),
+    Ready(u64, bool),
+    Failed(i32, String),
+}
+
+pub enum CompletionResult {
+    Applied(u64),
+    IgnoredStale(u64),
+}
+
+pub struct ReadyData {
+    pub data_rev: u64,
+    pub stale: bool,
+    pub payload: String,
+}
+
+pub struct ResourceStats {
+    pub active_resources: u64 = 0,
+    pub loads_started: u64 = 0,
+    pub revalidations: u64 = 0,
+    pub completions_ok: u64 = 0,
+    pub completions_err: u64 = 0,
+    pub stale_completions_dropped: u64 = 0,
+    pub invalidations: u64 = 0,
+    pub cancellations: u64 = 0,
+}
+
+struct ResourceSlot {
+    alive: bool = false,
+    generation: u32 = 1,
+    key: String = "",
+    state: ResourceState = ResourceState.Idle,
+    active_request_gen: u64 = 0,
+    in_flight: bool = false,
+    has_ready_data: bool = false,
+    last_ready_rev: u64 = 0,
+    last_ready_payload: String = "",
+    last_err_code: i32 = 0,
+    last_err_msg: String = "",
+    transition_rev: u64 = 1,
+    signal_id: SignalId,
+}
+
+pub struct ResourceTracker {
+    slots: Vec[ResourceSlot],
+    counters: ResourceStats,
+}
+
+impl ResourceTracker {
+    pub fn new() -> ResourceTracker {
+        return ResourceTracker {
+            slots: Vec[ResourceSlot].new(),
+            counters: ResourceStats {},
+        }
+    }
+
+    pub fn stats(self) -> ResourceStats {
+        return self.counters
+    }
+
+    pub fn create_resource(
+        mut self,
+        mut rt: StateRuntime,
+        key: String,
+    ) -> Result[ResourceId, ResourceError] {
+        if key != "" {
+            if let Some(_) = self.find_resource(key) {
+                return Err(ResourceError.DuplicateKey)
+            }
+        }
+
+        let sig = rt.create_signal_u64(1)
+        let mut slot_idx: i64 = -1
+        let mut slot_gen: u32 = 1
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let existing = self.slots.index_get(i)
+            if !existing.alive {
+                slot_idx = i
+                slot_gen = existing.generation
+                break
+            }
+            i += 1
+        }
+
+        let slot = ResourceSlot {
+            alive: true,
+            generation: slot_gen,
+            key: key,
+            state: ResourceState.Idle,
+            active_request_gen: 0,
+            in_flight: false,
+            has_ready_data: false,
+            last_ready_rev: 0,
+            last_ready_payload: "",
+            last_err_code: 0,
+            last_err_msg: "",
+            transition_rev: 1,
+            signal_id: sig,
+        }
+        if slot_idx >= 0 {
+            let _ = self.slots.set(slot_idx, slot)
+        } else {
+            slot_idx = self.slots.len()
+            self.slots.push(slot)
+        }
+        self.counters.active_resources += 1
+        return Ok(ResourceId {
+            index: builtin.lossy_to[u32](slot_idx),
+            generation: slot_gen,
+        })
+    }
+
+    pub fn find_resource(self, key: String) -> Option[ResourceId] {
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let slot = self.slots.index_get(i)
+            if slot.alive && slot.key == key {
+                return Some(ResourceId {
+                    index: builtin.lossy_to[u32](i),
+                    generation: slot.generation,
+                })
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn resource_signal(self, id: ResourceId) -> Result[SignalId, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).signal_id)
+    }
+
+    pub fn state(self, id: ResourceId) -> Result[ResourceState, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).state)
+    }
+
+    pub fn active_request_gen(self, id: ResourceId) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).active_request_gen)
+    }
+
+    pub fn is_loading(self, id: ResourceId) -> bool {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        return match self.slots.index_get(idx).state {
+            .Loading(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_stale(self, id: ResourceId) -> bool {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        let slot = self.slots.index_get(idx)
+        return match slot.state {
+            .Ready(_, stale) => stale,
+            .Loading(_) => slot.has_ready_data,
+            _ => false,
+        }
+    }
+
+    /// Returns readable ready data when the resource is `Ready`, or while
+    /// `Loading` during stale-while-revalidate (`reload()`).
+    pub fn ready_data(self, id: ResourceId) -> Option[ReadyData] {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return None },
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.has_ready_data {
+            return None
+        }
+        return match slot.state {
+            .Ready(rev, stale) => Some(ReadyData {
+                data_rev: rev,
+                stale: stale,
+                payload: slot.last_ready_payload,
+            }),
+            .Loading(_) => Some(ReadyData {
+                data_rev: slot.last_ready_rev,
+                stale: true,
+                payload: slot.last_ready_payload,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the last committed ready data even if the most recent load
+    /// failed, allowing callers to render degraded fallback UI if desired.
+    pub fn last_known_data(self, id: ResourceId) -> Option[ReadyData] {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return None },
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.has_ready_data {
+            return None
+        }
+        let stale = match slot.state {
+            .Ready(_, s) => s,
+            _ => true,
+        }
+        return Some(ReadyData {
+            data_rev: slot.last_ready_rev,
+            stale: stale,
+            payload: slot.last_ready_payload,
+        })
+    }
+
+    /// Begins a new load request, advancing `active_request_gen` (cancelling
+    /// any earlier in-flight generation) and transitioning to `Loading(gen)`.
+    pub fn begin_load(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let req_gen = slot.active_request_gen + 1
+        slot.active_request_gen = req_gen
+        slot.in_flight = true
+        slot.state = ResourceState.Loading(req_gen)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.loads_started += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(req_gen)
+    }
+
+    /// Starts a stale-while-revalidate reload. Keeps any previously committed
+    /// `Ready` revision and payload readable via `ready_data()` while `state()`
+    /// transitions to `Loading(next_gen)`.
+    pub fn reload(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let req_gen = slot.active_request_gen + 1
+        slot.active_request_gen = req_gen
+        slot.in_flight = true
+        slot.state = ResourceState.Loading(req_gen)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.loads_started += 1
+        self.counters.revalidations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(req_gen)
+    }
+
+    /// Completes an in-flight request with `payload`. If `request_gen` does not
+    /// match the active in-flight generation, the response is dropped as stale
+    /// with zero state mutation or signal notification.
+    pub fn complete_ok(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+        request_gen: u64,
+        payload: String,
+    ) -> Result[CompletionResult, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight || request_gen != slot.active_request_gen {
+            self.counters.stale_completions_dropped += 1
+            return Ok(CompletionResult.IgnoredStale(slot.active_request_gen))
+        }
+
+        slot.in_flight = false
+        slot.last_ready_rev += 1
+        slot.last_ready_payload = payload
+        slot.has_ready_data = true
+        slot.state = ResourceState.Ready(slot.last_ready_rev, false)
+        slot.transition_rev += 1
+        let data_rev = slot.last_ready_rev
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.completions_ok += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(CompletionResult.Applied(data_rev))
+    }
+
+    /// Completes an in-flight request with an error. Stale generations are
+    /// dropped safely without overwriting newer state.
+    pub fn complete_err(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+        request_gen: u64,
+        err_code: i32,
+        err_msg: String,
+    ) -> Result[CompletionResult, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight || request_gen != slot.active_request_gen {
+            self.counters.stale_completions_dropped += 1
+            return Ok(CompletionResult.IgnoredStale(slot.active_request_gen))
+        }
+
+        slot.in_flight = false
+        slot.last_err_code = err_code
+        slot.last_err_msg = err_msg
+        slot.state = ResourceState.Failed(err_code, err_msg)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.completions_err += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(CompletionResult.Applied(request_gen))
+    }
+
+    /// Marks the resource stale, invalidates any in-flight generation, and
+    /// bumps its reactive signal so observers can schedule a refresh.
+    pub fn invalidate(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if slot.in_flight {
+            slot.active_request_gen += 1
+            slot.in_flight = false
+        }
+        if slot.has_ready_data {
+            slot.state = ResourceState.Ready(slot.last_ready_rev, true)
+        } else {
+            slot.state = ResourceState.Idle
+        }
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.invalidations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    /// Cancels an active in-flight load if one exists. Returns `Ok(true)` if an
+    /// in-flight request was cancelled, `Ok(false)` otherwise.
+    pub fn cancel(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[bool, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight {
+            return Ok(false)
+        }
+        slot.active_request_gen += 1
+        slot.in_flight = false
+        if slot.has_ready_data {
+            slot.state = ResourceState.Ready(slot.last_ready_rev, true)
+        } else {
+            slot.state = ResourceState.Idle
+        }
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.cancellations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(true)
+    }
+
+    /// Resets the resource back to `Idle`, clearing cached ready data and
+    /// superseding any in-flight request generation.
+    pub fn reset(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        slot.active_request_gen += 1
+        slot.in_flight = false
+        slot.has_ready_data = false
+        slot.last_ready_payload = ""
+        slot.state = ResourceState.Idle
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    pub fn dispose_resource(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let sig = slot.signal_id
+        slot.alive = false
+        slot.generation += 1
+        slot.in_flight = false
+        slot.has_ready_data = false
+        slot.last_ready_payload = ""
+        slot.key = ""
+        slot.state = ResourceState.Idle
+        let _ = self.slots.set(idx, slot)
+        if self.counters.active_resources > 0 {
+            self.counters.active_resources -= 1
+        }
+        if let Err(_) = rt.dispose_signal(sig) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    fn resolve_index(self, id: ResourceId) -> Result[i64, ResourceError] {
+        let idx = builtin.to[i64](id.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(ResourceError.NotFound)
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.alive || slot.generation != id.generation {
+            return Err(ResourceError.Disposed)
+        }
+        return Ok(idx)
+    }
+}
