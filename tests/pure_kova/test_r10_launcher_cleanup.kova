@@ -1,0 +1,356 @@
+//! Regression tests for DeferredLauncher rejection cleanup in TaskOwner.
+//! Verifies that partially admitted launchers settle spawned tasks before
+//! destroying reply channels across both local and isolated TaskMgr instances.
+package tests.pure_kova.test_r10_launcher_cleanup
+
+import std.sync.{Channel, Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, is_canceled}
+import std.time.{Deadline}
+import x.ui.task_owner.{TaskOwner, OwnerJob, DeferredLauncher}
+
+fn limit() -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + 5000000000)
+}
+
+struct ValueJob { value: i64 }
+
+impl OwnerJob for ValueJob {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.value)
+    }
+}
+
+struct GatedJob {
+    entered: Completion,
+    release: Completion,
+    value: i64,
+}
+
+impl OwnerJob for GatedJob {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] {
+        self.entered.complete()
+        assert(self.release.wait_deadline(limit()).is_ok())
+        assert(!is_canceled())
+        return Some(self.value)
+    }
+}
+
+// 1. Launcher returns false without spawning any task (local & isolated).
+@io
+fn reject_without_spawning(manager: TaskMgr) {
+    let mut owner = TaskOwner[i64].new(1)
+    defer owner.drop()
+    let id = owner.mount(10)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert(!owner.run_latest_launcher(id, manager, launcher))
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.value(id) ?? -1, 10)
+    assert(owner.unmount(id))
+}
+
+// 2a. Local manager: launcher spawns a task using replies, then returns false.
+@io
+fn local_spawn_then_reject() {
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let mut owner = TaskOwner[i64].new(2)
+    defer owner.drop()
+    let id = owner.mount(11)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        assert(tasks.spawn(move || {
+            let _sent = replies.send(999).is_ok()
+        }).is_ok())
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.value(id) ?? -1, 11)
+    assert(manager.join(limit()))
+    assert_eq(owner.pump(1), 0)
+    assert(owner.unmount(id))
+}
+
+// 2b. Isolated manager: launcher spawns a live worker that waits until canceled
+// and touches replies before exiting, then launcher returns false.
+@io
+fn isolated_spawn_then_reject() {
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let exited = Completion.new()
+    defer exited.destroy()
+
+    let mut owner = TaskOwner[i64].new(3)
+    defer owner.drop()
+    let id = owner.mount(12)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        assert(tasks.spawn(move || {
+            entered.complete()
+            assert(gate.wait_deadline(limit()).is_err())
+            assert(is_canceled())
+            let _sent = replies.send(888).is_ok()
+            exited.complete()
+        }).is_ok())
+        assert(entered.wait_deadline(limit()).is_ok())
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert(exited.wait_deadline(limit()).is_ok())
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.value(id) ?? -1, 12)
+    assert(manager.join(limit()))
+    assert(owner.unmount(id))
+}
+
+// 3a. Local manager: launcher spawns first task successfully, second spawn fails
+// due to capacity=1, then returns false; capacity must be released cleanly.
+@io
+fn local_partial_spawn_second_fails() {
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    let mut owner = TaskOwner[i64].new(4)
+    defer owner.drop()
+    let id = owner.mount(13)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        if tasks.spawn(move || {
+            let _sent = replies.send(101).is_ok()
+        }).is_err() {
+            return false
+        }
+        let second = tasks.spawn(move || {
+            let _sent = replies.send(102).is_ok()
+        })
+        assert(second.is_err())
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+
+    // Subsequent valid admission must succeed on the same 1-slot manager.
+    assert(owner.submit(id, manager, ValueJob { value: 42 }))
+    assert_eq(owner.pending_for(id), 1)
+    assert_eq(owner.in_flight(), 1)
+    assert(manager.join(limit()))
+    assert_eq(owner.pump(1), 1)
+    assert_eq(owner.value(id) ?? -1, 42)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert(owner.unmount(id))
+}
+
+// 3b. Isolated manager: launcher spawns first task (occupying capacity=1),
+// second spawn fails, launcher returns false; first task settles and frees slot.
+@io
+fn isolated_partial_spawn_second_fails() {
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let exited = Completion.new()
+    defer exited.destroy()
+
+    let mut owner = TaskOwner[i64].new(5)
+    defer owner.drop()
+    let id = owner.mount(14)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        if tasks.spawn(move || {
+            entered.complete()
+            assert(gate.wait_deadline(limit()).is_err())
+            assert(is_canceled())
+            let _sent = replies.send(201).is_ok()
+            exited.complete()
+        }).is_err() {
+            return false
+        }
+        assert(entered.wait_deadline(limit()).is_ok())
+        let second = tasks.spawn(move || {
+            let _sent = replies.send(202).is_ok()
+        })
+        assert(second.is_err())
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert(exited.wait_deadline(limit()).is_ok())
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+
+    // Verify the single slot is free and usable after cleanup.
+    assert(owner.submit(id, manager, ValueJob { value: 55 }))
+    assert(manager.join(limit()))
+    assert_eq(owner.pump(1), 1)
+    assert_eq(owner.value(id) ?? -1, 55)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert(owner.unmount(id))
+}
+
+// 4a. Local manager: existing accepted job must survive a rejected replacement
+// launcher without cancellation, epoch bump, or discarded count increment.
+@io
+fn local_existing_work_survives_rejected_replacement() {
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let mut owner = TaskOwner[i64].new(6)
+    defer owner.drop()
+    let id = owner.mount(15)
+
+    assert(owner.submit(id, manager, ValueJob { value: 77 }))
+    assert_eq(owner.pending_for(id), 1)
+    assert_eq(owner.in_flight(), 1)
+
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        assert(tasks.spawn(move || {
+            let _sent = replies.send(999).is_ok()
+        }).is_ok())
+        return false
+    }
+    assert(!owner.run_latest_launcher(id, manager, launcher))
+    assert_eq(owner.pending_for(id), 1)
+    assert_eq(owner.in_flight(), 1)
+    assert_eq(owner.discarded(), 0)
+
+    assert(manager.join(limit()))
+    assert_eq(owner.pump(1), 1)
+    assert_eq(owner.value(id) ?? -1, 77)
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert(owner.unmount(id))
+}
+
+// 4b. Isolated manager: running accepted job must not be canceled or fenced
+// when a replacement launcher spawns a task and rejects admission.
+@io
+fn isolated_existing_work_survives_rejected_replacement() {
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let first_entered = Completion.new()
+    defer first_entered.destroy()
+    let first_release = Completion.new()
+    defer first_release.destroy()
+    let rejected_entered = Completion.new()
+    defer rejected_entered.destroy()
+    let rejected_gate = Completion.new()
+    defer rejected_gate.destroy()
+    let rejected_exited = Completion.new()
+    defer rejected_exited.destroy()
+
+    let mut owner = TaskOwner[i64].new(7)
+    defer owner.drop()
+    let id = owner.mount(16)
+
+    assert(owner.run_latest(id, manager, GatedJob {
+        entered: first_entered,
+        release: first_release,
+        value: 84,
+    }))
+    assert(first_entered.wait_deadline(limit()).is_ok())
+    assert_eq(owner.pending_for(id), 1)
+    assert_eq(owner.in_flight(), 1)
+
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        assert(tasks.spawn(move || {
+            rejected_entered.complete()
+            assert(rejected_gate.wait_deadline(limit()).is_err())
+            assert(is_canceled())
+            let _sent = replies.send(999).is_ok()
+            rejected_exited.complete()
+        }).is_ok())
+        assert(rejected_entered.wait_deadline(limit()).is_ok())
+        return false
+    }
+    assert(!owner.run_latest_launcher(id, manager, launcher))
+    assert(rejected_exited.wait_deadline(limit()).is_ok())
+    assert_eq(owner.pending_for(id), 1)
+    assert_eq(owner.in_flight(), 1)
+    assert_eq(owner.discarded(), 0)
+
+    first_release.complete()
+    assert(manager.join(limit()))
+    assert_eq(owner.pump(1), 1)
+    assert_eq(owner.value(id) ?? -1, 84)
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert(owner.unmount(id))
+}
+
+// 5. Cleanup must not hang when spawned tasks fill the 1-slot reply channel
+// with no consumer and a second task attempts to send.
+@io
+fn isolated_full_reply_channel_unblocks_on_reject() {
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let filled = Completion.new()
+    defer filled.destroy()
+    let second_entered = Completion.new()
+    defer second_entered.destroy()
+    let second_exited = Completion.new()
+    defer second_exited.destroy()
+
+    let mut owner = TaskOwner[i64].new(8)
+    defer owner.drop()
+    let id = owner.mount(17)
+    let launcher: DeferredLauncher[i64] = |tasks: TaskScope, replies: Channel[i64]| -> bool {
+        assert(tasks.spawn(move || {
+            let _sent = replies.send(301).is_ok()
+            filled.complete()
+        }).is_ok())
+        assert(filled.wait_deadline(limit()).is_ok())
+        assert(tasks.spawn(move || {
+            second_entered.complete()
+            let _sent = replies.send(302).is_ok()
+            second_exited.complete()
+        }).is_ok())
+        assert(second_entered.wait_deadline(limit()).is_ok())
+        return false
+    }
+    assert(!owner.submit_launcher(id, manager, launcher))
+    assert(second_exited.wait_deadline(limit()).is_ok())
+    assert_eq(owner.pending_for(id), 0)
+    assert_eq(owner.in_flight(), 0)
+    assert_eq(owner.discarded(), 0)
+    assert_eq(owner.value(id) ?? -1, 17)
+    assert(manager.join(limit()))
+    assert(owner.unmount(id))
+}
+
+fn main() -> i64 {
+    let local = TaskMgr.local(2)
+    defer local.destroy()
+    reject_without_spawning(local)
+
+    let isolated = TaskMgr.isolated(1, 2)
+    defer isolated.destroy()
+    reject_without_spawning(isolated)
+
+    local_spawn_then_reject()
+    isolated_spawn_then_reject()
+    local_partial_spawn_second_fails()
+    isolated_partial_spawn_second_fails()
+    local_existing_work_survives_rejected_replacement()
+    isolated_existing_work_survives_rejected_replacement()
+    isolated_full_reply_channel_unblocks_on_reject()
+    return 0
+}
