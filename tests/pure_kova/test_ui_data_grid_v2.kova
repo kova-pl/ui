@@ -1,0 +1,573 @@
+//! Unit tests for Enterprise `KitDataGridV2` (`KOV-1787`):
+//! - 100,000-row 2D virtual scrolling & `SceneGraph` viewport culling
+//! - M0 `EventRouter` Pointer Capture column resize with min/max clamping & cancel
+//! - `pin_left` / `pin_right` frozen columns with independent `clips_children` panes
+//! - Tri-state header sort (`None -> Asc -> Desc -> None`), multi-column composite sort & filtering
+//! - Inline cell editing (double-click, `Enter`, `Esc`, IME preedit guard, read-only check)
+//! - Shift & pointer-drag rectangular selection + TSV/CSV export via `x.ui.transfer`
+
+package tests.pure_kova.test_ui_data_grid_v2
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.ui.{
+    AsyncClipboardService,
+    ClipboardBackendMode,
+    ClipboardReadSpec,
+    MIME_TEXT,
+    MIME_TSV,
+    TransferError,
+}
+import x.ui.effects.{io}
+import x.ui.kit.data_grid_v2.{
+    CopyExportFormat,
+    KitDataGridV2,
+    KitDataGridV2Config,
+    MIME_CSV,
+    SortDirection,
+    default_data_grid_theme,
+}
+import x.ui.runtime.event_router.{EventRouter, UiEventKind}
+import x.ui.scene.retained_scene.{SceneGraph}
+import x.ui.surfaces.types.{
+    ColumnKey,
+    ColumnPin,
+    DataBudgetConfig,
+    DataGridColumnSpec,
+    DataWindowStore,
+    GridNavKey,
+    GridViewport2D,
+    RowKey,
+}
+
+fn approx(a: f32, b: f32) -> bool {
+    let d = a - b
+    return d >= -0.01 && d <= 0.01
+}
+
+fn make_enterprise_columns(col_count: i64) -> Vec[DataGridColumnSpec] {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(col_count)
+    let mut i: i64 = 0
+    while i < col_count {
+        let pin = if i < 2 {
+            ColumnPin.Left
+        } else if i >= col_count - 2 {
+            ColumnPin.Right
+        } else {
+            ColumnPin.None
+        }
+        let editable = i != 0 && i != col_count - 1
+        let sortable = i != col_count - 1
+        let w: f32 = if i == 0 { 100.0 } else if i == 1 { 120.0 } else { 110.0 }
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: "col_" + fmt_i64(i) },
+            title: "Col " + fmt_i64(i),
+            width_px: w,
+            pin: pin,
+            editable: editable,
+            sortable: sortable,
+        })
+        i += 1
+    }
+    return move cols
+}
+
+@io
+fn seed_store_rows(
+    mut store: DataWindowStore,
+    snap_gen: u64,
+    start_row: i64,
+    count: i64,
+    col_count: i64,
+    total_hint: Option[i64],
+) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        let r = start_row + i
+        let mut cells = Vec[String].with_capacity(col_count)
+        let mut c: i64 = 0
+        while c < col_count {
+            cells.push("r" + fmt_i64(r) + "_c" + fmt_i64(c))
+            c += 1
+        }
+        let res = store.apply_snapshot_row(
+            snap_gen,
+            r,
+            RowKey { value: 1000 + builtin.lossy_to[u64](r) },
+            move cells,
+            total_hint,
+        )
+        assert(res.is_ok())
+        i += 1
+    }
+}
+
+@test("100k-row virtual scrolling culls 2D viewport into SceneGraph with independent frozen clip panes")
+@io
+fn test_100k_rows_virtual_scrolling_and_scene_culling() -> void {
+    let cols = make_enterprise_columns(24)
+    let cfg = KitDataGridV2Config {
+        root_node_id: 1000,
+        initial_row_count: 100000,
+        header_height_px: 32.0,
+        resize_handle_width_px: 6.0,
+        vlist_slot_cap: 64,
+        viewport: GridViewport2D {
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_w: 1000.0,
+            viewport_h: 480.0,
+            row_height_px: 24.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    assert(grid.effective_row_count() == 100000)
+    assert(grid.vlist.len() == 100000)
+
+    let mut store = DataWindowStore.create(DataBudgetConfig {
+        max_cached_rows: 128,
+        max_cached_bytes: 524288,
+        page_size: 32,
+        max_copy_bytes: 65536,
+    }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(100000))
+    seed_store_rows(mut store, gen, 0, 30, 24, Some(100000))
+
+    let mut scene = SceneGraph.new()
+    let theme = default_data_grid_theme()
+
+    // Top of 100,000-row grid: only visible rows & visible columns mounted.
+    let s0 = grid.mount_scene(mut scene, mut store, theme)
+    assert(s0.visible_row_begin == 0 && s0.visible_row_end == 20)
+    assert(s0.left_pinned_col_count == 2)
+    assert(s0.right_pinned_col_count == 2)
+    assert(s0.scrollable_col_count > 0 && s0.scrollable_col_count < 20)
+    let total_vis_cols_0 = s0.left_pinned_col_count + s0.scrollable_col_count + s0.right_pinned_col_count
+    assert(s0.mounted_header_nodes == total_vis_cols_0)
+    assert(s0.mounted_handle_nodes == total_vis_cols_0)
+    assert(s0.mounted_cell_nodes == (s0.visible_row_end - s0.visible_row_begin) * total_vis_cols_0)
+    assert(scene.node_count() == 4 + s0.mounted_header_nodes + s0.mounted_handle_nodes + s0.mounted_cell_nodes)
+    assert(scene.node_count() < 400)
+
+    // Verify independent clip panes for left-pinned, center-scrollable, and right-pinned layers.
+    let left_pane = scene.get_node(grid.left_pane_node_id()) ?? { assert(false); return }
+    let center_pane = scene.get_node(grid.center_pane_node_id()) ?? { assert(false); return }
+    let right_pane = scene.get_node(grid.right_pane_node_id()) ?? { assert(false); return }
+    assert(left_pane.clips_children && center_pane.clips_children && right_pane.clips_children)
+    assert(left_pane.z_order == 2 && center_pane.z_order == 1 && right_pane.z_order == 2)
+
+    // Scroll deep to row 50,000 and horizontal offset 900px.
+    grid.scroll_to(900.0, 50000.0 * 24.0)
+    assert(approx(grid.vlist.scroll_y(), 50000.0 * 24.0))
+    seed_store_rows(mut store, gen, 49998, 30, 24, Some(100000))
+    let s_mid = grid.mount_scene(mut scene, mut store, theme)
+    assert(s_mid.visible_row_begin == 50000 && s_mid.visible_row_end == 50020)
+    assert(s_mid.left_pinned_col_count == 2 && s_mid.right_pinned_col_count == 2)
+    // SceneGraph must NOT leak old row-0 nodes after scrolling to row 50,000.
+    assert(scene.node_count() == 4 + s_mid.mounted_header_nodes + s_mid.mounted_handle_nodes + s_mid.mounted_cell_nodes)
+    assert(scene.node_count() < 400)
+
+    let center_scrolled = scene.get_node(grid.center_pane_node_id()) ?? { assert(false); return }
+    let left_scrolled = scene.get_node(grid.left_pane_node_id()) ?? { assert(false); return }
+    let right_scrolled = scene.get_node(grid.right_pane_node_id()) ?? { assert(false); return }
+    assert(approx(center_scrolled.scroll_x, 900.0))
+    assert(approx(left_scrolled.scroll_x, 0.0))
+    assert(approx(right_scrolled.scroll_x, 0.0))
+
+    grid.destroy()
+}
+
+@test("column width drag resize uses EventRouter pointer capture with min/max clamping and cancel")
+@io
+fn test_column_resize_pointer_capture_and_clamping() -> void {
+    let cols = make_enterprise_columns(6)
+    let cfg = KitDataGridV2Config {
+        root_node_id: 2000,
+        initial_row_count: 50,
+        viewport: GridViewport2D {
+            viewport_w: 800.0,
+            viewport_h: 360.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    assert(grid.set_column_resize_bounds(1, 60.0, 240.0).is_ok())
+
+    let mut router = EventRouter.new()
+    let mut snap = grid.build_layout_snapshot()
+    let ptr_id: u32 = 7
+
+    // Begin drag on column 1 (initial width = 120px) at x = 220px.
+    let handle_id = grid.begin_column_resize(mut router, ptr_id, 1, 220.0) catch { assert(false); return }
+    assert(handle_id == grid.resize_handle_node_id(1))
+    let cap = router.captured_node(ptr_id) ?? 0
+    assert(cap == handle_id)
+
+    // Drag far outside handle bounds (x = 900, y = 300) -> pointer capture still routes & clamps to max 240.
+    let w_max = grid.update_column_resize(mut router, mut snap, ptr_id, 900.0, 300.0) catch { assert(false); return }
+    assert(approx(w_max, 240.0))
+    assert(approx(grid.column_width(1) ?? 0.0, 240.0))
+
+    // Drag far left (x = -100, y = 300) -> clamps to min 60.
+    let w_min = grid.update_column_resize(mut router, mut snap, ptr_id, -100.0, 300.0) catch { assert(false); return }
+    assert(approx(w_min, 60.0))
+    assert(approx(grid.column_width(1) ?? 0.0, 60.0))
+
+    // Drag to +55px -> 120 + 55 = 175px, then end drag and verify LostPointerCapture cleanup.
+    let w_ok = grid.update_column_resize(mut router, mut snap, ptr_id, 275.0, 12.0) catch { assert(false); return }
+    assert(approx(w_ok, 175.0))
+    let lost = grid.end_column_resize(mut router, ptr_id)
+    assert(lost.is_some())
+    if let Some(step) = lost {
+        assert(step.kind.equals(UiEventKind.LostPointerCapture))
+        assert(step.node_id == handle_id)
+    }
+    assert(router.captured_node(ptr_id).is_none())
+    assert(approx(grid.column_width(1) ?? 0.0, 175.0))
+
+    // Start a second drag and cancel it -> restores 175px and releases capture.
+    let _ = grid.begin_column_resize(mut router, ptr_id, 1, 275.0) catch { assert(false); return }
+    let _ = grid.update_column_resize(mut router, mut snap, ptr_id, 315.0, 12.0) catch { assert(false); return }
+    assert(approx(grid.column_width(1) ?? 0.0, 215.0))
+    let cancelled = grid.cancel_column_resize(mut router, ptr_id)
+    assert(cancelled.is_some())
+    assert(approx(grid.column_width(1) ?? 0.0, 175.0))
+    assert(router.captured_node(ptr_id).is_none())
+
+    grid.destroy()
+}
+
+@test("pin_left, pin_right, and unpin dynamically move columns between independent clip panes")
+@io
+fn test_dynamic_column_pinning() -> void {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(4)
+    let mut i: i64 = 0
+    while i < 4 {
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: "c" + fmt_i64(i) },
+            title: "C" + fmt_i64(i),
+            width_px: 100.0,
+            pin: ColumnPin.None,
+            editable: true,
+            sortable: true,
+        })
+        i += 1
+    }
+    let cfg = KitDataGridV2Config {
+        root_node_id: 3000,
+        initial_row_count: 10,
+        viewport: GridViewport2D { viewport_w: 500.0, viewport_h: 240.0, row_height_px: 24.0 },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+
+    let w0 = grid.compute_visible_window()
+    assert(w0.left_pinned_cols.len() == 0 && w0.scrollable_cols.len() == 4 && w0.right_pinned_cols.len() == 0)
+
+    assert(grid.pin_left(0))
+    assert(grid.pin_right(3))
+    let w1 = grid.compute_visible_window()
+    assert(w1.left_pinned_cols.len() == 1 && w1.left_pinned_cols.index_get(0) == 0)
+    assert(w1.scrollable_cols.len() == 2)
+    assert(w1.right_pinned_cols.len() == 1 && w1.right_pinned_cols.index_get(0) == 3)
+
+    assert(grid.unpin_column(0))
+    let w2 = grid.compute_visible_window()
+    assert(w2.left_pinned_cols.len() == 0 && w2.scrollable_cols.len() == 3 && w2.right_pinned_cols.len() == 1)
+
+    grid.destroy()
+}
+
+@test("tri-state header sort cycle, multi-column composite sort, and quick text filtering")
+@io
+fn test_sort_cycle_composite_sort_and_quick_filter() -> void {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(3)
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 1, name: "dept" },
+        title: "Dept",
+        width_px: 120.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 2, name: "name" },
+        title: "Name",
+        width_px: 140.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 3, name: "actions" },
+        title: "Actions",
+        width_px: 80.0,
+        pin: ColumnPin.Right,
+        editable: false,
+        sortable: false,
+    })
+    let cfg = KitDataGridV2Config {
+        root_node_id: 4000,
+        initial_row_count: 5,
+        viewport: GridViewport2D { viewport_w: 400.0, viewport_h: 200.0, row_height_px: 24.0 },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+
+    // Non-sortable column rejects click.
+    assert(grid.click_column_header_sort(2, false).is_err())
+
+    // Tri-state cycle: None -> Asc -> Desc -> None.
+    assert(grid.column_sort_direction(0).equals(SortDirection.None))
+    let d1 = grid.click_column_header_sort(0, false) catch { assert(false); return }
+    assert(d1.equals(SortDirection.Asc))
+    let d2 = grid.click_column_header_sort(0, false) catch { assert(false); return }
+    assert(d2.equals(SortDirection.Desc))
+    let d3 = grid.click_column_header_sort(0, false) catch { assert(false); return }
+    assert(d3.equals(SortDirection.None))
+    assert(grid.sort_specs.len() == 0)
+
+    // Populate store with 5 rows.
+    let mut store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(5))
+
+    let mut r0 = Vec[String].with_capacity(3); r0.push("Eng"); r0.push("Zoe"); r0.push("ok")
+    let mut r1 = Vec[String].with_capacity(3); r1.push("Ops"); r1.push("Amy"); r1.push("ok")
+    let mut r2 = Vec[String].with_capacity(3); r2.push("Eng"); r2.push("Bob"); r2.push("ok")
+    let mut r3 = Vec[String].with_capacity(3); r3.push("Eng"); r3.push("Kai"); r3.push("ok")
+    let mut r4 = Vec[String].with_capacity(3); r4.push("Ops"); r4.push("Dan"); r4.push("ok")
+    assert(store.apply_snapshot_row(gen, 0, RowKey { value: 10 }, move r0, Some(5)).is_ok())
+    assert(store.apply_snapshot_row(gen, 1, RowKey { value: 11 }, move r1, Some(5)).is_ok())
+    assert(store.apply_snapshot_row(gen, 2, RowKey { value: 12 }, move r2, Some(5)).is_ok())
+    assert(store.apply_snapshot_row(gen, 3, RowKey { value: 13 }, move r3, Some(5)).is_ok())
+    assert(store.apply_snapshot_row(gen, 4, RowKey { value: 14 }, move r4, Some(5)).is_ok())
+
+    let mut all_rows = Vec[i64].with_capacity(5)
+    all_rows.push(0); all_rows.push(1); all_rows.push(2); all_rows.push(3); all_rows.push(4)
+
+    // Multi-column composite sort: col 0 (Dept) Asc, then col 1 (Name) Desc.
+    let _ = grid.click_column_header_sort(0, false) catch { assert(false); return } // Dept Asc
+    let _ = grid.click_column_header_sort(1, true) catch { assert(false); return }  // Name Asc
+    let _ = grid.click_column_header_sort(1, true) catch { assert(false); return }  // Name Desc
+    assert(grid.sort_specs.len() == 2)
+
+    let count_sorted = grid.refresh_view_projection(mut store, all_rows.as_slice())
+    assert(count_sorted == 5)
+    // Expected order: (Eng, Zoe)=0, (Eng, Kai)=3, (Eng, Bob)=2, (Ops, Dan)=4, (Ops, Amy)=1
+    assert(grid.resolve_source_row(0) == 0)
+    assert(grid.resolve_source_row(1) == 3)
+    assert(grid.resolve_source_row(2) == 2)
+    assert(grid.resolve_source_row(3) == 4)
+    assert(grid.resolve_source_row(4) == 1)
+
+    // Add case-insensitive quick text filter on Dept = "  eng ".
+    assert(grid.set_column_filter(0, "  eng ").is_ok())
+    let count_filtered = grid.refresh_view_projection(mut store, all_rows.as_slice())
+    assert(count_filtered == 3)
+    assert(grid.resolve_source_row(0) == 0)
+    assert(grid.resolve_source_row(1) == 3)
+    assert(grid.resolve_source_row(2) == 2)
+
+    // Verify SceneGraph header indicators show sort direction & filter marker.
+    let mut scene = SceneGraph.new()
+    let _ = grid.mount_scene(mut scene, mut store, default_data_grid_theme())
+    let h0 = scene.get_node(grid.header_node_id(0)) ?? { assert(false); return }
+    let h1 = scene.get_node(grid.header_node_id(1)) ?? { assert(false); return }
+    assert(h0.style.text == "Dept ^ [F]")
+    assert(h1.style.text == "Name v")
+
+    grid.clear_all_filters()
+    grid.clear_view_projection()
+    assert(grid.effective_row_count() == 5)
+    grid.destroy()
+}
+
+@test("inline edit supports double-click, Enter commit, Esc cancel, IME guard, and read-only check")
+@io
+fn test_inline_editing_and_ime_guard() -> void {
+    let cols = make_enterprise_columns(4)
+    let cfg = KitDataGridV2Config {
+        root_node_id: 5000,
+        initial_row_count: 10,
+        viewport: GridViewport2D { viewport_w: 500.0, viewport_h: 240.0, row_height_px: 24.0 },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(10))
+    grid.grid.sync_generation(gen)
+    seed_store_rows(mut store, gen, 0, 10, 4, Some(10))
+
+    // Read-only column 0 rejects double-click edit.
+    match grid.double_click_cell(mut store, 1, 0) {
+        Err(e) => {
+            let is_ro = match e { .ReadOnlyCell => true, _ => false }
+            assert(is_ro)
+        },
+        Ok(_) => { assert(false) },
+    }
+
+    // Double-click editable cell (1, 1) -> edit draft initialized, Esc cancels & reverts.
+    assert(grid.double_click_cell(mut store, 1, 1).is_ok())
+    assert(grid.is_editing())
+    assert(grid.grid.edit_draft == "r1_c1")
+    grid.update_edit_draft("changed")
+    assert(grid.press_escape())
+    assert(!grid.is_editing())
+    assert(grid.grid.edit_draft == "r1_c1")
+
+    // Press Enter to enter edit mode -> IME composition blocks Enter commit -> Esc clears IME only.
+    let entered = grid.press_enter(mut store) catch { assert(false); return }
+    assert(entered.is_none())
+    assert(grid.is_editing())
+    grid.update_edit_draft("hello_")
+    grid.ime_composition_update("shijie")
+    match grid.press_enter(mut store) {
+        Err(e) => {
+            let is_ime = match e { .ImeComposing => true, _ => false }
+            assert(is_ime)
+        },
+        Ok(_) => { assert(false) },
+    }
+    // Esc while composing clears preedit but stays in inline edit mode.
+    assert(grid.press_escape())
+    assert(grid.is_editing())
+    assert(grid.grid.ime_preedit == "")
+
+    // Commit IME text and press Enter to commit EditIntent.
+    grid.ime_composition_commit("world")
+    let committed = grid.press_enter(mut store) catch { assert(false); return }
+    assert(!grid.is_editing())
+    assert(committed.is_some())
+    if let Some(intent) = committed {
+        assert(intent.row_index == 1)
+        assert(intent.col_index == 1)
+        assert(intent.row_key.value == 1001)
+        assert(intent.old_value == "r1_c1")
+        assert(intent.new_value == "hello_world")
+        assert(intent.snapshot_gen == gen)
+        assert(intent.intent_seq == 1)
+    }
+
+    grid.destroy()
+}
+
+@test("rectangular selection via Shift and pointer drag exports TSV/CSV to x.ui.transfer clipboard")
+@io
+fn test_rectangular_selection_and_tsv_csv_clipboard_transfer() -> void {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(3)
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 1, name: "id" },
+        title: "ID",
+        width_px: 80.0,
+        pin: ColumnPin.Left,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 2, name: "label" },
+        title: "Label",
+        width_px: 140.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 3, name: "note" },
+        title: "Note",
+        width_px: 160.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    let cfg = KitDataGridV2Config {
+        root_node_id: 6000,
+        initial_row_count: 3,
+        viewport: GridViewport2D { viewport_w: 480.0, viewport_h: 200.0, row_height_px: 24.0 },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(3))
+
+    let mut r0 = Vec[String].with_capacity(3); r0.push("1"); r0.push("Alpha, Inc"); r0.push("plain")
+    let mut r1 = Vec[String].with_capacity(3); r1.push("2"); r1.push("Beta \"Pro\""); r1.push("ok")
+    let mut r2 = Vec[String].with_capacity(3); r2.push("3"); r2.push("Gamma"); r2.push("end")
+    assert(store.apply_snapshot_row(gen, 0, RowKey { value: 1 }, move r0, Some(3)).is_ok())
+    assert(store.apply_snapshot_row(gen, 1, RowKey { value: 2 }, move r1, Some(3)).is_ok())
+    assert(store.apply_snapshot_row(gen, 2, RowKey { value: 3 }, move r2, Some(3)).is_ok())
+
+    // 1. Shift + keyboard selection: (0, 0) -> Shift+Right -> Shift+Down => (0,0)..(1,1).
+    assert(grid.select_cell(0, 0).is_ok())
+    assert(grid.handle_key(GridNavKey.Right, true).is_ok())
+    assert(grid.handle_key(GridNavKey.Down, true).is_ok())
+    let tsv = grid.export_selection_tsv(mut store, 4096) catch { assert(false); return }
+    assert(tsv == "1\tAlpha, Inc\n2\tBeta \"Pro\"")
+
+    // 2. Pointer drag selection with EventRouter capture: (0, 1) -> (1, 2).
+    let mut router = EventRouter.new()
+    assert(grid.begin_cell_drag_selection(mut router, 1, 0, 1).is_ok())
+    assert(grid.update_cell_drag_selection(mut router, 1, 1, 2).is_ok())
+    let released = grid.end_cell_drag_selection(mut router, 1)
+    assert(released.is_some())
+    assert(router.captured_node(1).is_none())
+
+    let csv = grid.export_selection_csv(mut store, 4096) catch { assert(false); return }
+    assert(csv == "\"Alpha, Inc\",plain\n\"Beta \"\"Pro\"\"\",ok")
+
+    // 3. Build x.ui.TransferData envelope (structured MIME + text/plain fallback).
+    let td = grid.build_clipboard_transfer_data(mut store, CopyExportFormat.Csv, 4096) catch { assert(false); return }
+    assert(td.items.len() == 1)
+
+    // 4. One-click copy into AsyncClipboardService & verified snapshot readback.
+    let clipboard = AsyncClipboardService.create(ClipboardBackendMode.ExplicitMemoryTest, true)
+    let copied_csv = grid.copy_selection_to_clipboard(mut store, clipboard, CopyExportFormat.Csv, 4096) catch {
+        assert(false)
+        clipboard.destroy()
+        grid.destroy()
+        return
+    }
+    assert(copied_csv == csv)
+
+    let req = clipboard.begin_read(ClipboardReadSpec {
+        mime: MIME_CSV,
+        max_bytes: 4096,
+        owner_token: 42,
+        generation: 1,
+    }) catch { assert(false); clipboard.destroy(); grid.destroy(); return }
+    assert(clipboard.pump_memory_test(req).is_ok())
+    let snap_opt = clipboard.poll_snapshot(req, 42, 1) catch { assert(false); clipboard.destroy(); grid.destroy(); return }
+    assert(snap_opt.is_some())
+    if let Some(snap) = snap_opt {
+        assert(snap.mime == MIME_CSV)
+        assert(snap.text == csv)
+    }
+
+    // TSV clipboard copy + byte budget enforcement.
+    let copied_tsv = grid.copy_selection_to_clipboard(mut store, clipboard, CopyExportFormat.Tsv, 4096) catch {
+        assert(false)
+        clipboard.destroy()
+        grid.destroy()
+        return
+    }
+    assert(copied_tsv == "Alpha, Inc\tplain\nBeta \"Pro\"\tok")
+    let req_tsv = clipboard.begin_read(ClipboardReadSpec {
+        mime: MIME_TSV,
+        max_bytes: 4096,
+        owner_token: 42,
+        generation: 2,
+    }) catch { assert(false); clipboard.destroy(); grid.destroy(); return }
+    assert(clipboard.pump_memory_test(req_tsv).is_ok())
+    let snap_tsv = clipboard.poll_snapshot(req_tsv, 42, 2) catch { assert(false); clipboard.destroy(); grid.destroy(); return }
+    assert(snap_tsv.is_some())
+
+    // Exceeding byte limit must fail deterministically with TransferError.ExceedsLimit.
+    match grid.copy_selection_to_clipboard(mut store, clipboard, CopyExportFormat.Csv, 8) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Verify MIME_TEXT constant imported & valid.
+    assert(MIME_TEXT == "text/plain")
+
+    clipboard.destroy()
+    grid.destroy()
+}
