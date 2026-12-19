@@ -1,0 +1,1818 @@
+//! Media & Transfer UI Kit: `KitImage`, `KitSvgIcon`, and `KitFileDropZone` (`KOV-1786`).
+//!
+//! Pure-Kova M0 components built directly on `x.ui.runtime.asset_cache`,
+//! `x.ui.state.resource`, `x.ui.theme.theme_runtime`, `x.ui.scene.{display_list,retained_scene}`,
+//! `x.ui.layout.layout_contract`, and `x.ui.transfer` (zero legacy `UiNode` dependency):
+//! - **`KitImage`**: Reuses `AssetCache` (budgeted LRU + ref-counted pinning) and
+//!   `compute_image_fit_rects` (`Contain`/`Cover`/`Fill`/`ScaleDown`/`None`), backed by
+//!   `ResourceTracker` for deterministic async transitions (`Idle` -> `Loading` skeleton ->
+//!   `Ready` fitted render -> `Failed` fallback + `retry()`).
+//! - **`KitSvgIcon` / `KitSvgIconSet`**: Parses SVG path `d` commands (`M/m/L/l/H/h/V/v/Q/q/C/c/Z/z`)
+//!   into `VectorPathCmd`, inherits foreground colors from `ThemeRuntime`, and applies DPI scaling.
+//! - **`KitFileDropZone`**: Consumes `DropEvent` (`Hover`/`Drop`/`Leave`) from `x.ui.transfer`,
+//!   enforcing extension/MIME allowlists, single/multi-file count limits, per-file and total byte
+//!   size caps, and semantic drag-highlight visual feedback states.
+
+package x.ui.kit.image_and_drop
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, split_vec, starts_with, to_lower, trim_ascii}
+import x.ui.{
+    DropEvent,
+    DropPhase,
+    MIME_URI_LIST,
+    TransferData,
+    TransferFormat,
+    TransferItem,
+}
+import x.ui.layout.layout_contract.{
+    LayoutDimC,
+    LayoutDimensionKind,
+    LayoutDisplay,
+    LayoutStyleC,
+}
+import x.ui.runtime.asset_cache.{
+    AssetCache,
+    ImageFitMode,
+    ImageRects,
+    VectorPathCmd,
+    compute_image_fit_rects,
+    select_dpi_variant,
+}
+import x.ui.scene.display_list.{
+    DisplayList,
+    DisplayListError,
+    PaintBorder,
+    PaintClip,
+    PaintRect,
+    PaintTextRun,
+}
+import x.ui.scene.retained_scene.{
+    NodePaintStyle,
+    SceneGraph,
+    SceneNode,
+}
+import x.ui.state.resource.{
+    CompletionResult,
+    ResourceError,
+    ResourceId,
+    ResourceState,
+    ResourceTracker,
+}
+import x.ui.state.signal.{StateRuntime}
+import x.ui.theme.theme_runtime.{ThemeRuntime, ThemeTokens}
+
+// ============================================================================
+// Shared Geometry & Layout Helpers
+// ============================================================================
+
+fn is_finite_f32(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+fn sanitize_non_neg(value: f32, fallback: f32) -> f32 {
+    if !is_finite_f32(value) || value < 0.0 {
+        return fallback
+    }
+    return value
+}
+
+fn sanitize_positive(value: f32, fallback: f32) -> f32 {
+    if !is_finite_f32(value) || value <= 0.0 {
+        return fallback
+    }
+    return value
+}
+
+fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { return a }
+    return b
+}
+
+fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { return a }
+    return b
+}
+
+fn fixed_layout_style(w: f32, h: f32) -> LayoutStyleC {
+    return LayoutStyleC {
+        display: LayoutDisplay.Block.code(),
+        width: LayoutDimC {
+            kind: LayoutDimensionKind.Points.code(),
+            value: sanitize_non_neg(w, 0.0),
+        },
+        height: LayoutDimC {
+            kind: LayoutDimensionKind.Points.code(),
+            value: sanitize_non_neg(h, 0.0),
+        },
+        padding: [0.0, 0.0, 0.0, 0.0],
+        margin: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn mount_scene_node(
+    mut scene: SceneGraph,
+    id: u64,
+    parent: u64,
+    paint: NodePaintStyle,
+    w: f32,
+    h: f32,
+) -> Result[LayoutStyleC, String] {
+    if id == 0 {
+        return Err("kit node id must be nonzero")
+    }
+    if scene.contains(id) {
+        return Err("kit node id already mounted")
+    }
+    if parent != 0 && !scene.contains(parent) {
+        return Err("kit parent is not mounted")
+    }
+    let mut node = SceneNode.new(id, parent)
+    node.style = paint
+    if !scene.insert_node(node) {
+        return Err("kit scene rejected node")
+    }
+    return Ok(fixed_layout_style(w, h))
+}
+
+// ============================================================================
+// 1. KitImage: AssetCache + compute_image_fit_rects + ResourceTracker
+// ============================================================================
+
+pub enum KitImagePhase {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+pub struct KitImageProps {
+    pub asset_key: String,
+    pub alt: String = "",
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub fit: ImageFitMode = ImageFitMode.Contain,
+    pub scale_factor: f32 = 1.0,
+    pub corner_radius: f32 = 0.0,
+    pub loading_label: String = "Loading...",
+    pub fallback_label: String = "Image unavailable",
+}
+
+pub struct KitImageRenderPlan {
+    pub phase: KitImagePhase,
+    pub dpi_key: String,
+    pub fit_rects: ImageRects,
+    pub stale: bool = false,
+    pub cached: bool = false,
+    pub pinned: bool = false,
+    pub retry_count: u32 = 0,
+    pub error_code: i32 = 0,
+    pub error_message: String = "",
+    pub paint_style: NodePaintStyle,
+}
+
+pub struct KitImage {
+    pub props: KitImageProps,
+    pub resource_id: ResourceId,
+    pub dpi_key: String,
+    pub active_request_gen: u64 = 0,
+    pub intrinsic_w: f32 = 0.0,
+    pub intrinsic_h: f32 = 0.0,
+    pub byte_size: usize = 0,
+    pub cached: bool = false,
+    pub pinned: bool = false,
+    pub retry_count: u32 = 0,
+    pub last_error_code: i32 = 0,
+    pub last_error_msg: String = "",
+}
+
+impl KitImage {
+    pub fn new(
+        props: KitImageProps,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+    ) -> Result[KitImage, ResourceError] {
+        let dpi_key = select_dpi_variant(props.asset_key, props.scale_factor)
+        let rid = tracker.create_resource(mut rt, "")?
+        return Ok(KitImage {
+            props: props,
+            resource_id: rid,
+            dpi_key: dpi_key,
+        })
+    }
+
+    pub fn phase(self, tracker: ResourceTracker) -> KitImagePhase {
+        let st = match tracker.state(self.resource_id) {
+            Ok(s) => s,
+            Err(_) => { return KitImagePhase.Failed },
+        }
+        return match st {
+            .Idle => KitImagePhase.Idle,
+            .Loading(_) => KitImagePhase.Loading,
+            .Ready(_, _) => KitImagePhase.Ready,
+            .Failed(_, _) => KitImagePhase.Failed,
+        }
+    }
+
+    /// Starts an async load via `ResourceTracker` (`Idle` -> `Loading`).
+    /// Touches the `AssetCache` entry if the DPI variant is already resident.
+    pub fn start_load(
+        mut self,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+        mut cache: AssetCache,
+    ) -> Result[u64, ResourceError] {
+        let req_gen = tracker.begin_load(mut rt, self.resource_id)?
+        self.active_request_gen = req_gen
+        if cache.contains(self.dpi_key) {
+            let _ = cache.touch(self.dpi_key)
+            self.cached = true
+        }
+        return Ok(req_gen)
+    }
+
+    /// Completes an in-flight image load. Stale generations are ignored without
+    /// mutating cached dimensions or pinning obsolete assets.
+    pub fn complete_load(
+        mut self,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+        mut cache: AssetCache,
+        request_gen: u64,
+        intrinsic_w: f32,
+        intrinsic_h: f32,
+        byte_size: usize,
+    ) -> Result[CompletionResult, ResourceError] {
+        if !is_finite_f32(intrinsic_w) || !is_finite_f32(intrinsic_h) ||
+            intrinsic_w <= 0.0 || intrinsic_h <= 0.0 {
+            return self.fail_load(mut rt, mut tracker, request_gen, -1, "invalid image dimensions")
+        }
+        let outcome = tracker.complete_ok(mut rt, self.resource_id, request_gen, self.dpi_key)?
+        match outcome {
+            .Applied(_) => {
+                self.intrinsic_w = intrinsic_w
+                self.intrinsic_h = intrinsic_h
+                self.byte_size = byte_size
+                self.last_error_code = 0
+                self.last_error_msg = ""
+                if cache.insert(self.dpi_key, byte_size) {
+                    self.cached = true
+                    if !self.pinned {
+                        self.pinned = cache.pin(self.dpi_key)
+                    }
+                } else {
+                    self.cached = cache.contains(self.dpi_key)
+                }
+            },
+            .IgnoredStale(_) => {},
+        }
+        return Ok(outcome)
+    }
+
+    /// Marks an in-flight image load as failed, transitioning to `Failed` fallback state.
+    pub fn fail_load(
+        mut self,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+        request_gen: u64,
+        err_code: i32,
+        err_msg: String,
+    ) -> Result[CompletionResult, ResourceError] {
+        let outcome = tracker.complete_err(mut rt, self.resource_id, request_gen, err_code, err_msg)?
+        match outcome {
+            .Applied(_) => {
+                self.last_error_code = err_code
+                self.last_error_msg = err_msg
+            },
+            .IgnoredStale(_) => {},
+        }
+        return Ok(outcome)
+    }
+
+    /// Retries a failed or stale image load via `ResourceTracker.reload`,
+    /// bumping `retry_count` and superseding any prior in-flight generation.
+    pub fn retry(
+        mut self,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+        mut cache: AssetCache,
+    ) -> Result[u64, ResourceError] {
+        let req_gen = tracker.reload(mut rt, self.resource_id)?
+        self.retry_count += 1
+        self.active_request_gen = req_gen
+        if cache.contains(self.dpi_key) {
+            let _ = cache.touch(self.dpi_key)
+            self.cached = true
+        }
+        return Ok(req_gen)
+    }
+
+    pub fn set_fit(mut self, fit: ImageFitMode) -> void {
+        self.props.fit = fit
+    }
+
+    /// Updates DPI scale factor and re-selects the `@1x`/`@2x`/`@3x` cache key.
+    /// Unpins the previous variant if the key changed. Returns `true` if key changed.
+    pub fn set_scale_factor(mut self, scale_factor: f32, mut cache: AssetCache) -> bool {
+        let next_key = select_dpi_variant(self.props.asset_key, scale_factor)
+        self.props.scale_factor = scale_factor
+        if next_key == self.dpi_key {
+            return false
+        }
+        if self.pinned {
+            let _ = cache.unpin(self.dpi_key)
+            self.pinned = false
+        }
+        self.dpi_key = next_key
+        self.cached = cache.contains(self.dpi_key)
+        return true
+    }
+
+    pub fn compute_fit_rects(self) -> ImageRects {
+        return compute_image_fit_rects(
+            self.intrinsic_w,
+            self.intrinsic_h,
+            self.props.width,
+            self.props.height,
+            self.props.fit,
+        )
+    }
+
+    /// Computes the semantic render plan for the current resource phase using `ThemeRuntime`.
+    pub fn render_plan(
+        self,
+        tracker: ResourceTracker,
+        theme: ThemeRuntime,
+    ) -> KitImageRenderPlan {
+        let tokens = theme.tokens()
+        let ph = self.phase(tracker)
+        let stale = tracker.is_stale(self.resource_id)
+        let radius = sanitize_non_neg(self.props.corner_radius, tokens.radius_sm)
+
+        let rects = match ph {
+            .Ready => self.compute_fit_rects(),
+            _ => ImageRects {},
+        }
+
+        let paint = match ph {
+            .Idle => NodePaintStyle {
+                background_rgba: tokens.surface_elevated,
+                border_rgba: tokens.border,
+                border_width: 1.0,
+                corner_radius: radius,
+                text: self.props.alt,
+                text_color_rgba: tokens.text_muted,
+                font_size: tokens.font_sm,
+                text_offset_x: tokens.space_sm,
+                text_offset_y: tokens.space_sm,
+            },
+            .Loading => NodePaintStyle {
+                background_rgba: tokens.surface_elevated,
+                border_rgba: tokens.border,
+                border_width: 1.0,
+                corner_radius: radius,
+                text: self.props.loading_label,
+                text_color_rgba: tokens.text_muted,
+                font_size: tokens.font_sm,
+                text_offset_x: tokens.space_sm,
+                text_offset_y: tokens.space_sm,
+            },
+            .Ready => NodePaintStyle {
+                background_rgba: tokens.surface,
+                border_rgba: tokens.border,
+                border_width: 0.0,
+                corner_radius: radius,
+                text: self.dpi_key,
+                text_color_rgba: tokens.text_primary,
+                font_size: tokens.font_sm,
+                text_offset_x: rects.dst_x,
+                text_offset_y: rects.dst_y,
+            },
+            .Failed => NodePaintStyle {
+                background_rgba: tokens.surface_elevated,
+                border_rgba: tokens.danger,
+                border_width: 1.5,
+                corner_radius: radius,
+                text: if self.props.fallback_label != "" {
+                    self.props.fallback_label
+                } else {
+                    self.props.alt
+                },
+                text_color_rgba: tokens.danger,
+                font_size: tokens.font_sm,
+                text_offset_x: tokens.space_sm,
+                text_offset_y: tokens.space_sm,
+            },
+        }
+
+        return KitImageRenderPlan {
+            phase: ph,
+            dpi_key: self.dpi_key,
+            fit_rects: rects,
+            stale: stale,
+            cached: self.cached,
+            pinned: self.pinned,
+            retry_count: self.retry_count,
+            error_code: self.last_error_code,
+            error_message: self.last_error_msg,
+            paint_style: paint,
+        }
+    }
+
+    /// Emits balanced `DisplayList` ops for skeleton (`Loading`), fitted image frame (`Ready`),
+    /// or error fallback (`Failed`).
+    pub fn emit_display_list(
+        self,
+        tracker: ResourceTracker,
+        theme: ThemeRuntime,
+        x: f32,
+        y: f32,
+        mut dl: DisplayList,
+    ) -> Result[KitImageRenderPlan, DisplayListError] {
+        let plan = self.render_plan(tracker, theme)
+        let tokens = theme.tokens()
+        let w = sanitize_non_neg(self.props.width, 0.0)
+        let h = sanitize_non_neg(self.props.height, 0.0)
+        let radius = plan.paint_style.corner_radius
+
+        dl.push_clip(PaintClip {
+            x: x,
+            y: y,
+            width: w,
+            height: h,
+            corner_radius: radius,
+        })?
+
+        match plan.phase {
+            .Idle => {
+                dl.fill_rect(PaintRect {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: plan.paint_style.background_rgba,
+                    corner_radius: radius,
+                })?
+                dl.stroke_rect(PaintBorder {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: plan.paint_style.border_rgba,
+                    stroke_width: 1.0,
+                    corner_radius: radius,
+                })?
+            },
+            .Loading => {
+                // Skeleton container + inner shimmer bar.
+                dl.fill_rect(PaintRect {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: tokens.surface_elevated,
+                    corner_radius: radius,
+                })?
+                let bar_w = max_f32(0.0, w - tokens.space_md * 2.0)
+                let bar_h = min_f32(tokens.font_md, max_f32(0.0, h - tokens.space_md * 2.0))
+                if bar_w > 0.0 && bar_h > 0.0 {
+                    dl.fill_rect(PaintRect {
+                        x: x + tokens.space_md,
+                        y: y + tokens.space_md,
+                        width: bar_w,
+                        height: bar_h,
+                        color_rgba: tokens.border,
+                        corner_radius: tokens.radius_sm,
+                    })?
+                }
+                if plan.paint_style.text != "" {
+                    dl.draw_text_run(PaintTextRun {
+                        x: x + tokens.space_md,
+                        y: y + tokens.space_md,
+                        color_rgba: tokens.text_muted,
+                        font_size: tokens.font_sm,
+                        text: plan.paint_style.text,
+                    })?
+                }
+            },
+            .Ready => {
+                dl.fill_rect(PaintRect {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: tokens.surface,
+                    corner_radius: radius,
+                })?
+                if plan.fit_rects.dst_w > 0.0 && plan.fit_rects.dst_h > 0.0 {
+                    dl.fill_rect(PaintRect {
+                        x: x + plan.fit_rects.dst_x,
+                        y: y + plan.fit_rects.dst_y,
+                        width: plan.fit_rects.dst_w,
+                        height: plan.fit_rects.dst_h,
+                        color_rgba: tokens.accent,
+                        corner_radius: 0.0,
+                    })?
+                }
+            },
+            .Failed => {
+                dl.fill_rect(PaintRect {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: plan.paint_style.background_rgba,
+                    corner_radius: radius,
+                })?
+                dl.stroke_rect(PaintBorder {
+                    x: x,
+                    y: y,
+                    width: w,
+                    height: h,
+                    color_rgba: tokens.danger,
+                    stroke_width: 1.5,
+                    corner_radius: radius,
+                })?
+                if plan.paint_style.text != "" {
+                    dl.draw_text_run(PaintTextRun {
+                        x: x + tokens.space_sm,
+                        y: y + tokens.space_sm,
+                        color_rgba: tokens.danger,
+                        font_size: tokens.font_sm,
+                        text: plan.paint_style.text,
+                    })?
+                }
+            },
+        }
+
+        dl.pop_clip()?
+        return Ok(plan)
+    }
+
+    pub fn mount(
+        self,
+        mut scene: SceneGraph,
+        id: u64,
+        parent: u64,
+        tracker: ResourceTracker,
+        theme: ThemeRuntime,
+    ) -> Result[LayoutStyleC, String] {
+        let plan = self.render_plan(tracker, theme)
+        return mount_scene_node(
+            mut scene,
+            id,
+            parent,
+            plan.paint_style,
+            self.props.width,
+            self.props.height,
+        )
+    }
+
+    /// Unpins any pinned asset in `AssetCache` and disposes the backing resource slot.
+    pub fn dispose(
+        mut self,
+        mut rt: StateRuntime,
+        mut tracker: ResourceTracker,
+        mut cache: AssetCache,
+    ) -> Result[void, ResourceError] {
+        if self.pinned {
+            let _ = cache.unpin(self.dpi_key)
+            self.pinned = false
+        }
+        return tracker.dispose_resource(mut rt, self.resource_id)
+    }
+}
+
+// ============================================================================
+// 2. KitSvgIcon: VectorPathCmd Parser, Icon Set, Theme Foreground & DPI Scale
+// ============================================================================
+
+pub enum IconColorTone {
+    Primary,
+    Muted,
+    Accent,
+    Danger,
+    Warning,
+    Success,
+    Custom(u32),
+}
+
+pub enum SvgParseError {
+    EmptyPath,
+    UnknownCommand,
+    InvalidNumber,
+    UnexpectedEnd,
+}
+
+pub struct SvgBounds {
+    pub min_x: f32 = 0.0,
+    pub min_y: f32 = 0.0,
+    pub max_x: f32 = 0.0,
+    pub max_y: f32 = 0.0,
+    pub valid: bool = false,
+}
+
+impl SvgBounds {
+    fn include(mut self, x: f32, y: f32) -> void {
+        if !is_finite_f32(x) || !is_finite_f32(y) { return }
+        if !self.valid {
+            self.min_x = x
+            self.min_y = y
+            self.max_x = x
+            self.max_y = y
+            self.valid = true
+            return
+        }
+        self.min_x = min_f32(self.min_x, x)
+        self.min_y = min_f32(self.min_y, y)
+        self.max_x = max_f32(self.max_x, x)
+        self.max_y = max_f32(self.max_y, y)
+    }
+
+    pub fn width(self) -> f32 {
+        if !self.valid { return 0.0 }
+        return self.max_x - self.min_x
+    }
+
+    pub fn height(self) -> f32 {
+        if !self.valid { return 0.0 }
+        return self.max_y - self.min_y
+    }
+}
+
+fn is_svg_sep(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 44 // ' ', '\t', '\n', '\r', ','
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    return b >= 48 && b <= 57
+}
+
+fn is_svg_cmd_char(b: u8) -> bool {
+    // M/m, L/l, H/h, V/v, Q/q, C/c, Z/z
+    return b == 77 || b == 109 ||
+           b == 76 || b == 108 ||
+           b == 72 || b == 104 ||
+           b == 86 || b == 118 ||
+           b == 81 || b == 113 ||
+           b == 67 || b == 99 ||
+           b == 90 || b == 122
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_number_start(b: u8) -> bool {
+    return is_ascii_digit(b) || b == 45 || b == 43 || b == 46 // digit, '-', '+', '.'
+}
+
+struct SvgNumResult {
+    value: f32,
+    next_pos: i64,
+}
+
+fn skip_svg_seps(src: String, start: i64, n: i64) -> i64 {
+    let mut i = start
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(src, i))
+        if !is_svg_sep(b) { break }
+        i += 1
+    }
+    return i
+}
+
+fn parse_svg_f32(src: String, start: i64, n: i64) -> Result[SvgNumResult, SvgParseError] {
+    let mut i = skip_svg_seps(src, start, n)
+    if i >= n { return Err(SvgParseError.UnexpectedEnd) }
+
+    let mut sign: f32 = 1.0
+    let b0 = builtin.truncate[u8](byte_at(src, i))
+    if b0 == 45 {
+        sign = -1.0
+        i += 1
+    } else if b0 == 43 {
+        i += 1
+    }
+
+    let mut int_part: f32 = 0.0
+    let mut digits: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(src, i))
+        if !is_ascii_digit(b) { break }
+        int_part = int_part * 10.0 + builtin.lossy_to[f32](b - 48)
+        digits += 1
+        i += 1
+    }
+
+    let mut frac_part: f32 = 0.0
+    let mut frac_scale: f32 = 0.1
+    if i < n && builtin.truncate[u8](byte_at(src, i)) == 46 {
+        i += 1
+        while i < n {
+            let b = builtin.truncate[u8](byte_at(src, i))
+            if !is_ascii_digit(b) { break }
+            frac_part = frac_part + builtin.lossy_to[f32](b - 48) * frac_scale
+            frac_scale = frac_scale * 0.1
+            digits += 1
+            i += 1
+        }
+    }
+
+    if digits == 0 {
+        return Err(SvgParseError.InvalidNumber)
+    }
+
+    let val = sign * (int_part + frac_part)
+    if !is_finite_f32(val) {
+        return Err(SvgParseError.InvalidNumber)
+    }
+    return Ok(SvgNumResult { value: val, next_pos: i })
+}
+
+/// Parses an SVG path `d` string into absolute `VectorPathCmd` commands.
+/// Supports `M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `Q`/`q`, `C`/`c`, and `Z`/`z`.
+pub fn parse_svg_path(d: String) -> Result[Vec[VectorPathCmd], SvgParseError] {
+    let n = byte_len(d)
+    let mut i = skip_svg_seps(d, 0, n)
+    if i >= n {
+        return Err(SvgParseError.EmptyPath)
+    }
+
+    let mut cmds = Vec[VectorPathCmd].new()
+    let mut cur_x: f32 = 0.0
+    let mut cur_y: f32 = 0.0
+    let mut sub_x: f32 = 0.0
+    let mut sub_y: f32 = 0.0
+    let mut active_cmd: u8 = 0
+
+    while i < n {
+        i = skip_svg_seps(d, i, n)
+        if i >= n { break }
+
+        let b = builtin.truncate[u8](byte_at(d, i))
+        if is_ascii_alpha(b) {
+            if !is_svg_cmd_char(b) {
+                return Err(SvgParseError.UnknownCommand)
+            }
+            active_cmd = b
+            i += 1
+        } else if active_cmd == 0 || !is_number_start(b) {
+            return Err(SvgParseError.UnknownCommand)
+        }
+
+        if active_cmd == 90 || active_cmd == 122 {
+            // Z / z
+            cmds.push(VectorPathCmd.Close)
+            cur_x = sub_x
+            cur_y = sub_y
+            active_cmd = 0
+        } else if active_cmd == 77 || active_cmd == 109 {
+            // M / m
+            let r1 = parse_svg_f32(d, i, n)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            i = r2.next_pos
+            if active_cmd == 109 {
+                cur_x += r1.value
+                cur_y += r2.value
+                active_cmd = 108 // subsequent pairs after 'm' are implicit 'l'
+            } else {
+                cur_x = r1.value
+                cur_y = r2.value
+                active_cmd = 76 // subsequent pairs after 'M' are implicit 'L'
+            }
+            sub_x = cur_x
+            sub_y = cur_y
+            cmds.push(VectorPathCmd.MoveTo(cur_x, cur_y))
+        } else if active_cmd == 76 || active_cmd == 108 {
+            // L / l
+            let r1 = parse_svg_f32(d, i, n)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            i = r2.next_pos
+            if active_cmd == 108 {
+                cur_x += r1.value
+                cur_y += r2.value
+            } else {
+                cur_x = r1.value
+                cur_y = r2.value
+            }
+            cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
+        } else if active_cmd == 72 || active_cmd == 104 {
+            // H / h
+            let r1 = parse_svg_f32(d, i, n)?
+            i = r1.next_pos
+            if active_cmd == 104 {
+                cur_x += r1.value
+            } else {
+                cur_x = r1.value
+            }
+            cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
+        } else if active_cmd == 86 || active_cmd == 118 {
+            // V / v
+            let r1 = parse_svg_f32(d, i, n)?
+            i = r1.next_pos
+            if active_cmd == 118 {
+                cur_y += r1.value
+            } else {
+                cur_y = r1.value
+            }
+            cmds.push(VectorPathCmd.LineTo(cur_x, cur_y))
+        } else if active_cmd == 81 || active_cmd == 113 {
+            // Q / q
+            let r1 = parse_svg_f32(d, i, n)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            let r3 = parse_svg_f32(d, r2.next_pos, n)?
+            let r4 = parse_svg_f32(d, r3.next_pos, n)?
+            i = r4.next_pos
+            let mut cx = r1.value
+            let mut cy = r2.value
+            let mut ex = r3.value
+            let mut ey = r4.value
+            if active_cmd == 113 {
+                cx += cur_x
+                cy += cur_y
+                ex += cur_x
+                ey += cur_y
+            }
+            cur_x = ex
+            cur_y = ey
+            cmds.push(VectorPathCmd.QuadTo(cx, cy, ex, ey))
+        } else if active_cmd == 67 || active_cmd == 99 {
+            // C / c
+            let r1 = parse_svg_f32(d, i, n)?
+            let r2 = parse_svg_f32(d, r1.next_pos, n)?
+            let r3 = parse_svg_f32(d, r2.next_pos, n)?
+            let r4 = parse_svg_f32(d, r3.next_pos, n)?
+            let r5 = parse_svg_f32(d, r4.next_pos, n)?
+            let r6 = parse_svg_f32(d, r5.next_pos, n)?
+            i = r6.next_pos
+            let mut c1x = r1.value
+            let mut c1y = r2.value
+            let mut c2x = r3.value
+            let mut c2y = r4.value
+            let mut ex = r5.value
+            let mut ey = r6.value
+            if active_cmd == 99 {
+                c1x += cur_x
+                c1y += cur_y
+                c2x += cur_x
+                c2y += cur_y
+                ex += cur_x
+                ey += cur_y
+            }
+            cur_x = ex
+            cur_y = ey
+            cmds.push(VectorPathCmd.CubicTo(c1x, c1y, c2x, c2y, ex, ey))
+        } else {
+            return Err(SvgParseError.UnknownCommand)
+        }
+    }
+
+    if cmds.len() == 0 {
+        return Err(SvgParseError.EmptyPath)
+    }
+    return Ok(cmds)
+}
+
+/// Resolves foreground RGBA8 color inherited from `ThemeRuntime`.
+pub fn resolve_icon_color(theme: ThemeRuntime, tone: IconColorTone) -> u32 {
+    let tokens = theme.tokens()
+    return match tone {
+        .Primary => tokens.text_primary,
+        .Muted => tokens.text_muted,
+        .Accent => tokens.accent,
+        .Danger => tokens.danger,
+        .Warning => tokens.warning,
+        .Success => tokens.success,
+        .Custom(rgba) => rgba,
+    }
+}
+
+pub struct SvgIconDef {
+    pub name: String,
+    pub viewbox_w: f32 = 24.0,
+    pub viewbox_h: f32 = 24.0,
+    pub commands: Vec[VectorPathCmd],
+}
+
+pub struct KitSvgIconSet {
+    icons: Vec[SvgIconDef],
+}
+
+impl KitSvgIconSet {
+    pub fn new() -> KitSvgIconSet {
+        return KitSvgIconSet { icons: Vec[SvgIconDef].new() }
+    }
+
+    pub fn with_builtins() -> KitSvgIconSet {
+        let mut set = KitSvgIconSet.new()
+        let _ = set.register("upload", 24.0, 24.0, "M12 16 V4 M7 9 L12 4 L17 9 M4 20 H20")
+        let _ = set.register("image", 24.0, 24.0, "M3 5 H21 V19 H3 Z M3 15 L8 10 L13 15 L17 12 L21 16")
+        let _ = set.register("alert", 24.0, 24.0, "M12 3 L22 20 H2 Z M12 9 V14 M12 17 V18")
+        let _ = set.register("check", 24.0, 24.0, "M4 12 L9 17 L20 6")
+        let _ = set.register("close", 24.0, 24.0, "M6 6 L18 18 M18 6 L6 18")
+        let _ = set.register("file", 24.0, 24.0, "M6 2 H14 L20 8 V22 H6 Z M14 2 V8 H20")
+        let _ = set.register("refresh", 24.0, 24.0, "M20 12 C20 16.4 16.4 20 12 20 C7.6 20 4 16.4 4 12 C4 7.6 7.6 4 12 4 L16 4")
+        return set
+    }
+
+    pub fn len(self) -> i64 {
+        return self.icons.len()
+    }
+
+    pub fn find(self, name: String) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.icons.len() {
+            if self.icons.index_get(i).name == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn register(
+        mut self,
+        name: String,
+        viewbox_w: f32,
+        viewbox_h: f32,
+        path_data: String,
+    ) -> Result[void, SvgParseError] {
+        let cmds = parse_svg_path(path_data)?
+        let def = SvgIconDef {
+            name: name,
+            viewbox_w: sanitize_positive(viewbox_w, 24.0),
+            viewbox_h: sanitize_positive(viewbox_h, 24.0),
+            commands: cmds,
+        }
+        self.register_def(def)
+        return Ok(void)
+    }
+
+    pub fn register_def(mut self, def: SvgIconDef) -> void {
+        if let Some(idx) = self.find(def.name) {
+            let _ = self.icons.set(idx, def)
+        } else {
+            self.icons.push(def)
+        }
+    }
+
+    pub fn get(self, name: String) -> Option[SvgIconDef] {
+        let idx = self.find(name) ?? { return None }
+        return Some(self.icons.index_get(idx))
+    }
+}
+
+pub struct KitSvgRenderOutput {
+    pub name: String,
+    pub foreground_rgba: u32,
+    pub logical_size: f32,
+    pub physical_size: f32,
+    pub scale_factor: f32,
+    pub stroke_width: f32,
+    pub commands: Vec[VectorPathCmd],
+    pub bounds: SvgBounds,
+}
+
+pub struct KitSvgIcon {
+    pub name: String,
+    pub size: f32 = 20.0,
+    pub scale_factor: f32 = 1.0,
+    pub tone: IconColorTone = IconColorTone.Primary,
+    pub stroke_width: f32 = 1.5,
+    pub viewbox_w: f32 = 24.0,
+    pub viewbox_h: f32 = 24.0,
+    pub commands: Vec[VectorPathCmd],
+}
+
+impl KitSvgIcon {
+    pub fn from_path(
+        name: String,
+        path_data: String,
+        viewbox_w: f32,
+        viewbox_h: f32,
+        size: f32,
+        scale_factor: f32,
+        tone: IconColorTone,
+    ) -> Result[KitSvgIcon, SvgParseError] {
+        let cmds = parse_svg_path(path_data)?
+        return Ok(KitSvgIcon {
+            name: name,
+            size: sanitize_positive(size, 20.0),
+            scale_factor: sanitize_positive(scale_factor, 1.0),
+            tone: tone,
+            stroke_width: 1.5,
+            viewbox_w: sanitize_positive(viewbox_w, 24.0),
+            viewbox_h: sanitize_positive(viewbox_h, 24.0),
+            commands: cmds,
+        })
+    }
+
+    pub fn from_set(
+        set: KitSvgIconSet,
+        name: String,
+        size: f32,
+        scale_factor: f32,
+        tone: IconColorTone,
+    ) -> Option[KitSvgIcon] {
+        let def = set.get(name) ?? { return None }
+        return Some(KitSvgIcon {
+            name: def.name,
+            size: sanitize_positive(size, 20.0),
+            scale_factor: sanitize_positive(scale_factor, 1.0),
+            tone: tone,
+            stroke_width: 1.5,
+            viewbox_w: def.viewbox_w,
+            viewbox_h: def.viewbox_h,
+            commands: def.commands,
+        })
+    }
+
+    pub fn set_scale_factor(mut self, scale_factor: f32) -> void {
+        self.scale_factor = sanitize_positive(scale_factor, 1.0)
+    }
+
+    pub fn set_tone(mut self, tone: IconColorTone) -> void {
+        self.tone = tone
+    }
+
+    pub fn layout_style(self) -> LayoutStyleC {
+        let s = sanitize_positive(self.size, 20.0)
+        return fixed_layout_style(s, s)
+    }
+
+    /// Resolves foreground color from `ThemeRuntime` and transforms all `VectorPathCmd`
+    /// coordinates to DPI-scaled physical pixel space.
+    pub fn render(
+        self,
+        theme: ThemeRuntime,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> KitSvgRenderOutput {
+        let fg = resolve_icon_color(theme, self.tone)
+        let logical = sanitize_positive(self.size, 20.0)
+        let dpi = sanitize_positive(self.scale_factor, 1.0)
+        let physical = logical * dpi
+        let vbw = sanitize_positive(self.viewbox_w, 24.0)
+        let vbh = sanitize_positive(self.viewbox_h, 24.0)
+        let sx = physical / vbw
+        let sy = physical / vbh
+        let ox = if is_finite_f32(origin_x) { origin_x * dpi } else { 0.0 }
+        let oy = if is_finite_f32(origin_y) { origin_y * dpi } else { 0.0 }
+
+        let mut scaled = Vec[VectorPathCmd].with_capacity(self.commands.len())
+        let mut bounds = SvgBounds {}
+        let mut i: i64 = 0
+        while i < self.commands.len() {
+            let cmd = self.commands.index_get(i)
+            match cmd {
+                .MoveTo(x, y) => {
+                    let tx = ox + x * sx
+                    let ty = oy + y * sy
+                    bounds.include(tx, ty)
+                    scaled.push(VectorPathCmd.MoveTo(tx, ty))
+                },
+                .LineTo(x, y) => {
+                    let tx = ox + x * sx
+                    let ty = oy + y * sy
+                    bounds.include(tx, ty)
+                    scaled.push(VectorPathCmd.LineTo(tx, ty))
+                },
+                .QuadTo(cx, cy, x, y) => {
+                    let tcx = ox + cx * sx
+                    let tcy = oy + cy * sy
+                    let tx = ox + x * sx
+                    let ty = oy + y * sy
+                    bounds.include(tcx, tcy)
+                    bounds.include(tx, ty)
+                    scaled.push(VectorPathCmd.QuadTo(tcx, tcy, tx, ty))
+                },
+                .CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    let tc1x = ox + c1x * sx
+                    let tc1y = oy + c1y * sy
+                    let tc2x = ox + c2x * sx
+                    let tc2y = oy + c2y * sy
+                    let tx = ox + x * sx
+                    let ty = oy + y * sy
+                    bounds.include(tc1x, tc1y)
+                    bounds.include(tc2x, tc2y)
+                    bounds.include(tx, ty)
+                    scaled.push(VectorPathCmd.CubicTo(tc1x, tc1y, tc2x, tc2y, tx, ty))
+                },
+                .Close => {
+                    scaled.push(VectorPathCmd.Close)
+                },
+            }
+            i += 1
+        }
+
+        return KitSvgRenderOutput {
+            name: self.name,
+            foreground_rgba: fg,
+            logical_size: logical,
+            physical_size: physical,
+            scale_factor: dpi,
+            stroke_width: sanitize_positive(self.stroke_width, 1.5) * dpi,
+            commands: scaled,
+            bounds: bounds,
+        }
+    }
+
+    /// Emits a DPI-scaled transform/clip envelope and icon stroke box into `DisplayList`.
+    pub fn emit_display_list(
+        self,
+        theme: ThemeRuntime,
+        origin_x: f32,
+        origin_y: f32,
+        mut dl: DisplayList,
+    ) -> Result[KitSvgRenderOutput, DisplayListError] {
+        let out = self.render(theme, origin_x, origin_y)
+        let ox = if is_finite_f32(origin_x) { origin_x } else { 0.0 }
+        let oy = if is_finite_f32(origin_y) { origin_y } else { 0.0 }
+        dl.push_transform(ox, oy, out.scale_factor, out.scale_factor)?
+        dl.push_clip(PaintClip {
+            x: 0.0,
+            y: 0.0,
+            width: out.logical_size,
+            height: out.logical_size,
+            corner_radius: 0.0,
+        })?
+        if out.bounds.valid {
+            let inv = 1.0 / out.scale_factor
+            let bx = max_f32(0.0, out.bounds.min_x * inv - ox)
+            let by = max_f32(0.0, out.bounds.min_y * inv - oy)
+            let bw = max_f32(0.0, out.bounds.width() * inv)
+            let bh = max_f32(0.0, out.bounds.height() * inv)
+            dl.stroke_rect(PaintBorder {
+                x: bx,
+                y: by,
+                width: bw,
+                height: bh,
+                color_rgba: out.foreground_rgba,
+                stroke_width: sanitize_positive(self.stroke_width, 1.5),
+                corner_radius: 0.0,
+            })?
+        }
+        dl.pop_clip()?
+        dl.pop_transform()?
+        return Ok(out)
+    }
+
+    pub fn mount(
+        self,
+        mut scene: SceneGraph,
+        id: u64,
+        parent: u64,
+        theme: ThemeRuntime,
+    ) -> Result[LayoutStyleC, String] {
+        let fg = resolve_icon_color(theme, self.tone)
+        let paint = NodePaintStyle {
+            background_rgba: 0,
+            border_rgba: fg,
+            border_width: sanitize_positive(self.stroke_width, 1.5),
+            corner_radius: 0.0,
+            text: self.name,
+            text_color_rgba: fg,
+            font_size: sanitize_positive(self.size, 20.0),
+        }
+        return mount_scene_node(mut scene, id, parent, paint, self.size, self.size)
+    }
+}
+
+// ============================================================================
+// 3. KitFileDropZone: DropEvent (Hover/Drop/Leave) + Filters + Size/Count Caps
+// ============================================================================
+
+pub enum DropZoneVisualState {
+    Idle,
+    HoverValid,
+    HoverInvalid,
+    Accepted,
+    Rejected,
+}
+
+pub enum DropRejectReason {
+    EmptyDrop,
+    TooManyFiles,
+    FileTooLarge,
+    TotalSizeExceeded,
+    UnsupportedType,
+    Disabled,
+}
+
+pub struct DroppedFileEntry {
+    pub name: String,
+    pub extension: String,
+    pub mime: String,
+    pub size_bytes: i64,
+}
+
+pub struct DropZonePolicy {
+    pub allowed_extensions: Vec[String],
+    pub allowed_mimes: Vec[String],
+    pub allow_multiple: bool = false,
+    pub max_files: i64 = 1,
+    pub max_file_bytes: i64 = 10485760,
+    pub max_total_bytes: i64 = 0,
+    pub disabled: bool = false,
+}
+
+impl DropZonePolicy {
+    pub fn single_file(max_file_bytes: i64) -> DropZonePolicy {
+        return DropZonePolicy {
+            allowed_extensions: Vec[String].new(),
+            allowed_mimes: Vec[String].new(),
+            allow_multiple: false,
+            max_files: 1,
+            max_file_bytes: max_file_bytes,
+            max_total_bytes: 0,
+            disabled: false,
+        }
+    }
+
+    pub fn multi_file(max_files: i64, max_file_bytes: i64, max_total_bytes: i64) -> DropZonePolicy {
+        return DropZonePolicy {
+            allowed_extensions: Vec[String].new(),
+            allowed_mimes: Vec[String].new(),
+            allow_multiple: true,
+            max_files: if max_files > 0 { max_files } else { 1 },
+            max_file_bytes: max_file_bytes,
+            max_total_bytes: max_total_bytes,
+            disabled: false,
+        }
+    }
+
+    pub fn effective_max_files(self) -> i64 {
+        if !self.allow_multiple { return 1 }
+        if self.max_files <= 0 { return 1 }
+        return self.max_files
+    }
+}
+
+pub struct DropValidationReport {
+    pub phase: DropPhase,
+    pub visual_state: DropZoneVisualState,
+    pub accepted_count: i64 = 0,
+    pub rejected_count: i64 = 0,
+    pub first_reject: Option[DropRejectReason] = None,
+    pub total_bytes: i64 = 0,
+}
+
+pub struct DropZoneStyleSnapshot {
+    pub visual_state: DropZoneVisualState,
+    pub highlighted: bool,
+    pub paint_style: NodePaintStyle,
+}
+
+fn normalize_extension(ext: String) -> String {
+    let trimmed = to_lower(trim_ascii(ext))
+    let n = byte_len(trimmed)
+    if n > 0 && builtin.truncate[u8](byte_at(trimmed, 0)) == 46 {
+        return byte_slice(trimmed, 1, n)
+    }
+    return trimmed
+}
+
+fn normalize_mime(mime: String) -> String {
+    let trimmed = to_lower(trim_ascii(mime))
+    let n = byte_len(trimmed)
+    let mut i: i64 = 0
+    while i < n {
+        if builtin.truncate[u8](byte_at(trimmed, i)) == 59 { // ';' parameter separator
+            return trim_ascii(byte_slice(trimmed, 0, i))
+        }
+        i += 1
+    }
+    return trimmed
+}
+
+fn extract_basename(uri: String) -> String {
+    let cleaned = trim_ascii(uri)
+    let n = byte_len(cleaned)
+    let mut end = n
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(cleaned, i))
+        if b == 63 || b == 35 { // '?' or '#'
+            end = i
+            break
+        }
+        i += 1
+    }
+    let mut last_slash: i64 = -1
+    i = 0
+    while i < end {
+        let b = builtin.truncate[u8](byte_at(cleaned, i))
+        if b == 47 || b == 92 { // '/' or '\\'
+            last_slash = i
+        }
+        i += 1
+    }
+    return byte_slice(cleaned, last_slash + 1, end)
+}
+
+fn extract_extension(name: String) -> String {
+    let n = byte_len(name)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if builtin.truncate[u8](byte_at(name, i)) == 46 {
+            last_dot = i
+        }
+        i += 1
+    }
+    if last_dot <= 0 || last_dot + 1 >= n {
+        return ""
+    }
+    return to_lower(byte_slice(name, last_dot + 1, n))
+}
+
+fn infer_extension_from_mime(mime: String) -> String {
+    let m = normalize_mime(mime)
+    if m == "image/png" { return "png" }
+    if m == "image/jpeg" { return "jpg" }
+    if m == "image/webp" { return "webp" }
+    if m == "image/svg+xml" { return "svg" }
+    if m == "image/gif" { return "gif" }
+    if m == "application/pdf" { return "pdf" }
+    if m == "application/json" { return "json" }
+    if m == "text/plain" { return "txt" }
+    if m == "text/markdown" { return "md" }
+    if m == "text/csv" { return "csv" }
+    if m == "text/html" { return "html" }
+    return ""
+}
+
+fn infer_mime_from_extension(ext: String) -> String {
+    let e = normalize_extension(ext)
+    if e == "png" { return "image/png" }
+    if e == "jpg" || e == "jpeg" { return "image/jpeg" }
+    if e == "webp" { return "image/webp" }
+    if e == "svg" { return "image/svg+xml" }
+    if e == "gif" { return "image/gif" }
+    if e == "pdf" { return "application/pdf" }
+    if e == "json" { return "application/json" }
+    if e == "txt" { return "text/plain" }
+    if e == "md" { return "text/markdown" }
+    if e == "csv" { return "text/csv" }
+    if e == "html" || e == "htm" { return "text/html" }
+    return ""
+}
+
+fn mime_matches_pattern(mime: String, pattern: String) -> bool {
+    let m = normalize_mime(mime)
+    let p = normalize_mime(pattern)
+    if p == "" || p == "*/*" { return true }
+    if m == "" { return false }
+    if m == p { return true }
+    let plen = byte_len(p)
+    if plen >= 2 &&
+        builtin.truncate[u8](byte_at(p, plen - 1)) == 42 &&
+        builtin.truncate[u8](byte_at(p, plen - 2)) == 47 {
+        let prefix = byte_slice(p, 0, plen - 1) // e.g. "image/"
+        return starts_with(m, prefix)
+    }
+    return false
+}
+
+fn entry_matches_policy_type(policy: DropZonePolicy, entry: DroppedFileEntry) -> bool {
+    let has_ext_filter = policy.allowed_extensions.len() > 0
+    let has_mime_filter = policy.allowed_mimes.len() > 0
+    if !has_ext_filter && !has_mime_filter {
+        return true
+    }
+
+    let mut ext_ok = false
+    if has_ext_filter && entry.extension != "" {
+        let norm_entry_ext = normalize_extension(entry.extension)
+        let mut i: i64 = 0
+        while i < policy.allowed_extensions.len() {
+            if normalize_extension(policy.allowed_extensions.index_get(i)) == norm_entry_ext {
+                ext_ok = true
+                break
+            }
+            i += 1
+        }
+    }
+
+    let mut mime_ok = false
+    if has_mime_filter && entry.mime != "" {
+        let mut i: i64 = 0
+        while i < policy.allowed_mimes.len() {
+            if mime_matches_pattern(entry.mime, policy.allowed_mimes.index_get(i)) {
+                mime_ok = true
+                break
+            }
+            i += 1
+        }
+    }
+
+    if has_ext_filter && has_mime_filter {
+        // When both filters are configured: require both if both fields are known,
+        // or match whichever metadata is available (e.g. Hover with MIME-only offer).
+        if entry.extension != "" && entry.mime != "" {
+            return ext_ok && mime_ok
+        }
+        if entry.mime != "" { return mime_ok }
+        return ext_ok
+    }
+    if has_ext_filter { return ext_ok }
+    return mime_ok
+}
+
+fn extract_entries_from_transfer(data: TransferData) -> Vec[DroppedFileEntry] {
+    let mut out = Vec[DroppedFileEntry].new()
+    let item_count = data.items.len()
+    let mut item_idx: i64 = 0
+    while item_idx < item_count {
+        if let Some(item_slice) = data.items.get(item_idx) {
+            let ip = unsafe { ptr.from_addr[*const TransferItem](builtin.addr(item_slice.as_ptr())) }
+            let fmt_count = unsafe { (*ip).formats.len() }
+            let mut uri_lines = Vec[String].new()
+            let mut payload_mime: String = ""
+            let mut payload_bytes: i64 = 0
+            let mut has_payload_fmt = false
+            let mut saw_uri_list = false
+
+            let mut fi: i64 = 0
+            while fi < fmt_count {
+                if let Some(fmt_slice) = unsafe { (*ip).formats.get(fi) } {
+                    let fp = unsafe { ptr.from_addr[*const TransferFormat](builtin.addr(fmt_slice.as_ptr())) }
+                    let raw_mime = normalize_mime(unsafe { (*fp).mime })
+                    let blen = unsafe { (*fp).bytes.len() }
+                    if raw_mime == MIME_URI_LIST {
+                        saw_uri_list = true
+                        let uri_str = unsafe { (*fp).bytes.to_str() } catch { "" }
+                        let parts = split_vec(uri_str, "\n")
+                        let mut pi: i64 = 0
+                        while pi < parts.len() {
+                            let line = trim_ascii(parts.index_get(pi))
+                            if byte_len(line) > 0 && builtin.truncate[u8](byte_at(line, 0)) != 35 {
+                                uri_lines.push(line)
+                            }
+                            pi += 1
+                        }
+                    } else if !has_payload_fmt {
+                        has_payload_fmt = true
+                        payload_mime = raw_mime
+                        payload_bytes = blen
+                    }
+                }
+                fi += 1
+            }
+
+            if uri_lines.len() > 0 {
+                let mut ui: i64 = 0
+                while ui < uri_lines.len() {
+                    let name = extract_basename(uri_lines.index_get(ui))
+                    let ext = extract_extension(name)
+                    let mime = if has_payload_fmt && ui == 0 {
+                        payload_mime
+                    } else {
+                        infer_mime_from_extension(ext)
+                    }
+                    let sz: i64 = if has_payload_fmt && ui == 0 { payload_bytes } else { 0 }
+                    out.push(DroppedFileEntry {
+                        name: name,
+                        extension: ext,
+                        mime: mime,
+                        size_bytes: sz,
+                    })
+                    ui += 1
+                }
+            } else if has_payload_fmt {
+                let ext = infer_extension_from_mime(payload_mime)
+                out.push(DroppedFileEntry {
+                    name: if ext != "" { "dropped." + ext } else { "dropped" },
+                    extension: ext,
+                    mime: payload_mime,
+                    size_bytes: payload_bytes,
+                })
+            } else if saw_uri_list {
+                out.push(DroppedFileEntry {
+                    name: "",
+                    extension: "",
+                    mime: MIME_URI_LIST,
+                    size_bytes: 0,
+                })
+            }
+        }
+        item_idx += 1
+    }
+    return out
+}
+
+pub struct KitFileDropZone {
+    pub label: String,
+    pub policy: DropZonePolicy,
+    pub visual_state: DropZoneVisualState = DropZoneVisualState.Idle,
+    pub hovered_x: f32 = 0.0,
+    pub hovered_y: f32 = 0.0,
+    pub accepted_files: Vec[DroppedFileEntry],
+    pub last_reject: Option[DropRejectReason] = None,
+    pub last_total_bytes: i64 = 0,
+}
+
+impl KitFileDropZone {
+    pub fn new(label: String, policy: DropZonePolicy) -> KitFileDropZone {
+        return KitFileDropZone {
+            label: label,
+            policy: policy,
+            accepted_files: Vec[DroppedFileEntry].new(),
+        }
+    }
+
+    pub fn is_highlighted(self) -> bool {
+        return match self.visual_state {
+            .HoverValid => true,
+            .HoverInvalid => true,
+            _ => false,
+        }
+    }
+
+    pub fn clear_files(mut self) -> void {
+        self.accepted_files.clear()
+        self.last_total_bytes = 0
+        self.last_reject = None
+        self.visual_state = DropZoneVisualState.Idle
+    }
+
+    /// Processes a `DropEvent` (`Hover`, `Drop`, or `Leave`) from `x.ui.transfer`.
+    pub fn handle_drop_event(mut self, event: DropEvent) -> DropValidationReport {
+        self.hovered_x = if is_finite_f32(event.x) { event.x } else { 0.0 }
+        self.hovered_y = if is_finite_f32(event.y) { event.y } else { 0.0 }
+
+        if event.phase == DropPhase.Leave {
+            self.visual_state = DropZoneVisualState.Idle
+            return DropValidationReport {
+                phase: DropPhase.Leave,
+                visual_state: DropZoneVisualState.Idle,
+                accepted_count: 0,
+                rejected_count: 0,
+                first_reject: None,
+                total_bytes: 0,
+            }
+        }
+
+        if self.policy.disabled {
+            let next_state = if event.phase == DropPhase.Hover {
+                DropZoneVisualState.HoverInvalid
+            } else {
+                DropZoneVisualState.Rejected
+            }
+            self.visual_state = next_state
+            self.last_reject = Some(DropRejectReason.Disabled)
+            return DropValidationReport {
+                phase: event.phase,
+                visual_state: next_state,
+                accepted_count: 0,
+                rejected_count: 0,
+                first_reject: Some(DropRejectReason.Disabled),
+                total_bytes: 0,
+            }
+        }
+
+        let entries = extract_entries_from_transfer(event.items)
+        let count = entries.len()
+        if count == 0 {
+            let next_state = if event.phase == DropPhase.Hover {
+                DropZoneVisualState.HoverInvalid
+            } else {
+                DropZoneVisualState.Rejected
+            }
+            self.visual_state = next_state
+            self.last_reject = Some(DropRejectReason.EmptyDrop)
+            return DropValidationReport {
+                phase: event.phase,
+                visual_state: next_state,
+                accepted_count: 0,
+                rejected_count: 0,
+                first_reject: Some(DropRejectReason.EmptyDrop),
+                total_bytes: 0,
+            }
+        }
+
+        let max_allowed = self.policy.effective_max_files()
+        if count > max_allowed {
+            let next_state = if event.phase == DropPhase.Hover {
+                DropZoneVisualState.HoverInvalid
+            } else {
+                DropZoneVisualState.Rejected
+            }
+            self.visual_state = next_state
+            self.last_reject = Some(DropRejectReason.TooManyFiles)
+            return DropValidationReport {
+                phase: event.phase,
+                visual_state: next_state,
+                accepted_count: 0,
+                rejected_count: count,
+                first_reject: Some(DropRejectReason.TooManyFiles),
+                total_bytes: 0,
+            }
+        }
+
+        let is_hover = event.phase == DropPhase.Hover
+        let mut total_bytes: i64 = 0
+        let mut rejected: i64 = 0
+        let mut first_reject: Option[DropRejectReason] = None
+        let mut i: i64 = 0
+        while i < count {
+            let entry = entries.index_get(i)
+            total_bytes += entry.size_bytes
+            if !entry_matches_policy_type(self.policy, entry) {
+                rejected += 1
+                if first_reject.is_none() {
+                    first_reject = Some(DropRejectReason.UnsupportedType)
+                }
+            } else if !is_hover && self.policy.max_file_bytes > 0 &&
+                entry.size_bytes > self.policy.max_file_bytes {
+                rejected += 1
+                if first_reject.is_none() {
+                    first_reject = Some(DropRejectReason.FileTooLarge)
+                }
+            }
+            i += 1
+        }
+
+        if !is_hover && first_reject.is_none() &&
+            self.policy.max_total_bytes > 0 && total_bytes > self.policy.max_total_bytes {
+            rejected = count
+            first_reject = Some(DropRejectReason.TotalSizeExceeded)
+        }
+
+        if first_reject.is_some() {
+            let next_state = if is_hover {
+                DropZoneVisualState.HoverInvalid
+            } else {
+                DropZoneVisualState.Rejected
+            }
+            self.visual_state = next_state
+            self.last_reject = first_reject
+            return DropValidationReport {
+                phase: event.phase,
+                visual_state: next_state,
+                accepted_count: 0,
+                rejected_count: rejected,
+                first_reject: first_reject,
+                total_bytes: total_bytes,
+            }
+        }
+
+        if is_hover {
+            self.visual_state = DropZoneVisualState.HoverValid
+            self.last_reject = None
+            return DropValidationReport {
+                phase: DropPhase.Hover,
+                visual_state: DropZoneVisualState.HoverValid,
+                accepted_count: count,
+                rejected_count: 0,
+                first_reject: None,
+                total_bytes: total_bytes,
+            }
+        }
+
+        self.accepted_files = entries
+        self.last_total_bytes = total_bytes
+        self.last_reject = None
+        self.visual_state = DropZoneVisualState.Accepted
+        return DropValidationReport {
+            phase: DropPhase.Drop,
+            visual_state: DropZoneVisualState.Accepted,
+            accepted_count: count,
+            rejected_count: 0,
+            first_reject: None,
+            total_bytes: total_bytes,
+        }
+    }
+
+    /// Resolves semantic drag-highlight and status paint tokens from `ThemeRuntime`.
+    pub fn style_snapshot(self, theme: ThemeRuntime) -> DropZoneStyleSnapshot {
+        let tokens = theme.tokens()
+        let highlighted = self.is_highlighted()
+        let paint = match self.visual_state {
+            .Idle => NodePaintStyle {
+                background_rgba: tokens.surface,
+                border_rgba: tokens.border,
+                border_width: 1.0,
+                corner_radius: tokens.radius_md,
+                text: self.label,
+                text_color_rgba: tokens.text_muted,
+                font_size: tokens.font_md,
+                text_offset_x: tokens.space_md,
+                text_offset_y: tokens.space_md,
+            },
+            .HoverValid => NodePaintStyle {
+                background_rgba: tokens.surface_elevated,
+                border_rgba: tokens.accent,
+                border_width: 2.0,
+                corner_radius: tokens.radius_md,
+                text: self.label,
+                text_color_rgba: tokens.accent,
+                font_size: tokens.font_md,
+                text_offset_x: tokens.space_md,
+                text_offset_y: tokens.space_md,
+            },
+            .HoverInvalid => NodePaintStyle {
+                background_rgba: tokens.surface_elevated,
+                border_rgba: tokens.danger,
+                border_width: 2.0,
+                corner_radius: tokens.radius_md,
+                text: self.label,
+                text_color_rgba: tokens.danger,
+                font_size: tokens.font_md,
+                text_offset_x: tokens.space_md,
+                text_offset_y: tokens.space_md,
+            },
+            .Accepted => NodePaintStyle {
+                background_rgba: tokens.surface,
+                border_rgba: tokens.success,
+                border_width: 1.5,
+                corner_radius: tokens.radius_md,
+                text: self.label,
+                text_color_rgba: tokens.success,
+                font_size: tokens.font_md,
+                text_offset_x: tokens.space_md,
+                text_offset_y: tokens.space_md,
+            },
+            .Rejected => NodePaintStyle {
+                background_rgba: tokens.surface,
+                border_rgba: tokens.danger,
+                border_width: 1.5,
+                corner_radius: tokens.radius_md,
+                text: self.label,
+                text_color_rgba: tokens.danger,
+                font_size: tokens.font_md,
+                text_offset_x: tokens.space_md,
+                text_offset_y: tokens.space_md,
+            },
+        }
+        return DropZoneStyleSnapshot {
+            visual_state: self.visual_state,
+            highlighted: highlighted,
+            paint_style: paint,
+        }
+    }
+
+    pub fn emit_display_list(
+        self,
+        theme: ThemeRuntime,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        mut dl: DisplayList,
+    ) -> Result[DropZoneStyleSnapshot, DisplayListError] {
+        let snap = self.style_snapshot(theme)
+        let cw = sanitize_non_neg(w, 0.0)
+        let ch = sanitize_non_neg(h, 0.0)
+        let radius = snap.paint_style.corner_radius
+        dl.push_clip(PaintClip {
+            x: x,
+            y: y,
+            width: cw,
+            height: ch,
+            corner_radius: radius,
+        })?
+        dl.fill_rect(PaintRect {
+            x: x,
+            y: y,
+            width: cw,
+            height: ch,
+            color_rgba: snap.paint_style.background_rgba,
+            corner_radius: radius,
+        })?
+        dl.stroke_rect(PaintBorder {
+            x: x,
+            y: y,
+            width: cw,
+            height: ch,
+            color_rgba: snap.paint_style.border_rgba,
+            stroke_width: snap.paint_style.border_width,
+            corner_radius: radius,
+        })?
+        if snap.paint_style.text != "" {
+            dl.draw_text_run(PaintTextRun {
+                x: x + snap.paint_style.text_offset_x,
+                y: y + snap.paint_style.text_offset_y,
+                color_rgba: snap.paint_style.text_color_rgba,
+                font_size: snap.paint_style.font_size,
+                text: snap.paint_style.text,
+            })?
+        }
+        dl.pop_clip()?
+        return Ok(snap)
+    }
+
+    pub fn mount(
+        self,
+        mut scene: SceneGraph,
+        id: u64,
+        parent: u64,
+        w: f32,
+        h: f32,
+        theme: ThemeRuntime,
+    ) -> Result[LayoutStyleC, String] {
+        let snap = self.style_snapshot(theme)
+        return mount_scene_node(mut scene, id, parent, snap.paint_style, w, h)
+    }
+}
