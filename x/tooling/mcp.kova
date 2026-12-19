@@ -5,7 +5,7 @@
 //! A failed reload never replaces the last usable component.
 package x.tooling.mcp
 
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import x.view_backend.kview_wire.{read_kview_module_view}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -238,40 +238,78 @@ fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> Delta
 // node source span when the entire structural address is present and matches;
 // otherwise explicitly label fallback file-level precision.
 @io
-fn provenance(raw: String, target: String, fallback_file: String) -> String {
-    let fallback = "\"precision\":\"file\",\"span_precision\":\"fallback\",\"fallback_span\":{\"file\":" +
+fn provenance_fallback(fallback_file: String) -> String {
+    return "\"precision\":\"file\",\"span_precision\":\"fallback\",\"fallback_span\":{\"file\":" +
         json_quote_str(fallback_file) + ",\"line\":1,\"col\":1}"
-    if target == "" { return fallback }
-    let d = parse_json_doc(raw) catch { return fallback }
+}
+
+// Parse the active revision's root ViewHIR at most once per dev.diagnose call
+// and index complete structural addresses to their exact source spans, skipping
+// unrelated records that lack valid structural identifiers or spans.
+@io
+fn build_provenance_index(raw: String) -> HashMap[String, String] {
+    let mut index = HashMap[String, String].new()
+    let d = parse_json_doc(raw) catch { return index }
     let templates = d.at(d.root, "templates")
     let mut i: i64 = 0
     while i < d.arr_len(templates) {
         let tmpl = d.arr_at(templates, i)
-        let Some(tid) = d.u64_opt(d.at(tmpl, "template_id")) else { return fallback }
+        let Some(tid) = d.u64_opt(d.at(tmpl, "template_id")) else {
+            i += 1
+            continue
+        }
+        if tid > 4294967295 {
+            i += 1
+            continue
+        }
         let nodes = d.at(tmpl, "nodes")
         let mut j: i64 = 0
         while j < d.arr_len(nodes) {
             let node = d.arr_at(nodes, j)
-            let Some(slot) = d.u64_opt(d.at(node, "structural_slot_id")) else { return fallback }
-            if tid <= 4294967295 && slot <= 4294967295 && fmt_u64((tid << 32) | slot) == target {
+            let Some(slot) = d.u64_opt(d.at(node, "structural_slot_id")) else {
+                j += 1
+                continue
+            }
+            if slot > 4294967295 {
+                j += 1
+                continue
+            }
+            let key = fmt_u64((tid << 32) | slot)
+            if !index.contains(key) {
                 let span = d.at(node, "source_span")
                 let file = d.text(d.at(span, "file"))
                 let line = d.i64_opt(d.at(span, "line")) ?? 0
                 let col = d.i64_opt(d.at(span, "col")) ?? 0
-                if file == "" || line <= 0 { return fallback }
-                return "\"precision\":\"node\",\"span_precision\":\"exact\",\"span\":{\"file\":" +
-                    json_quote_str(file) + ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+                if file != "" && line > 0 {
+                    let exact = "\"precision\":\"node\",\"span_precision\":\"exact\",\"span\":{\"file\":" +
+                        json_quote_str(file) + ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+                    let _ = index.insert(key, exact)
+                }
             }
             j += 1
         }
         i += 1
     }
-    return fallback
+    return index
 }
 
 @io
-fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
-    let samples = agent_causal_samples(live.session, after)
+fn provenance_lookup(index: HashMap[String, String], target: String, fallback_file: String) -> String {
+    if target != "" {
+        if let Some(hit) = index.get(target) {
+            return hit[0]
+        }
+    }
+    return provenance_fallback(fallback_file)
+}
+
+@io
+fn causal_diagnostics_json(
+    live: Live,
+    opts: Options,
+    samples: Vec[SimCausalRenderSample],
+    prov_index: HashMap[String, String],
+) -> String {
     let sb = sb_new()
     let mut slowest_change: u64 = 0
     let mut slowest_entity = ""
@@ -298,7 +336,7 @@ fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
             ",\"cpu_layout_us\":" + fmt_u64(s.cpu_layout_us) +
             ",\"cpu_raster_us\":" + fmt_u64(s.cpu_raster_us) +
             ",\"gpu_pass_us\":" + fmt_u64(s.gpu_pass_us) + "," +
-            provenance(live.root, s.entity_id, opts.path) + "}")
+            provenance_lookup(prov_index, s.entity_id, opts.path) + "}")
         count += 1
         i += 1
     }
@@ -315,7 +353,7 @@ fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
         sb_str(items, "{\"last_change_id\":0,\"entity_id\":" + json_quote_str(eid) +
             ",\"ref_id\":\"\",\"signal\":\"source_edit.refresh\",\"reason\":\"SourceEditRefresh\",\"dirty\":true," +
             "\"cpu_layout_us\":" + fmt_i64(live.layout_us) + ",\"cpu_raster_us\":0,\"gpu_pass_us\":0," +
-            provenance(live.root, eid, opts.path) + "}")
+            provenance_lookup(prov_index, eid, opts.path) + "}")
         count += 1
         j += 1
     }
@@ -456,14 +494,20 @@ fn serve(opts: Options, move first: Live) -> i32 {
                 content(id, json, false)
             } else if name == "dev.diagnose" {
                 let target_eid = doc.text(doc.at(args, "entity_id"))
+                let samples = agent_causal_samples(live.session, after)
+                let prov_index = if target_eid != "" || samples.len() > 0 || live.last_refresh_dirty.len() > 0 {
+                    build_provenance_index(live.root)
+                } else {
+                    HashMap[String, String].new()
+                }
                 content(id, "{\"source\":" + json_quote_str(opts.path) + "," +
-                    provenance(live.root, target_eid, opts.path) +
+                    provenance_lookup(prov_index, target_eid, opts.path) +
                     ",\"full_browser_compatible\":false" +
                     ",\"artifact_sha256\":" + json_quote_str(live.artifact) +
                     ",\"state_revision\":" + fmt_i64(live.revision) +
                     ",\"frame_seq\":" + fmt_i64(live.frame_seq) +
                     ",\"digest\":" + json_quote_str(live.digest) +
-                    ",\"causal_diagnostics\":" + causal_diagnostics_json(live, opts, after) +
+                    ",\"causal_diagnostics\":" + causal_diagnostics_json(live, opts, samples, prov_index) +
                     ",\"changes\":" + agent_changes_json(live.session, after, false) + "}", false)
             } else {
                 reply(id, "\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}")
