@@ -1,0 +1,167 @@
+import x.ui.state.signal.{StateRuntime, StateValue, DepId}
+import x.ui.state.resource.{ResourceTracker}
+import std.collections.{Vec}
+import std.os.{args}
+import std.time.{Instant}
+
+@io
+fn full_scale() -> bool {
+    let argv = args()
+    let mut i: i64 = 0
+    while i + 1 < argv.len() {
+        if argv[i] == "--scale" {
+            assert(argv[i + 1] == "default" || argv[i + 1] == "smoke")
+            return argv[i + 1] == "default"
+        }
+        i += 1
+    }
+    return false
+}
+
+// FNV-1a over little-endian words.
+fn mix(hash: u64, word: u64) -> u64 {
+    let mut h = hash
+    let mut x = word
+    let mut i = 0
+    while i < 8 {
+        h = (h ^ (x & 255)).wrapping_mul(1099511628211)
+        x = x >> 8
+        i += 1
+    }
+    return h
+}
+
+fn percentile(mut samples: Vec[u64], rank: i64) -> f64 {
+    let mut i: i64 = 1
+    while i < samples.len() {
+        let value = samples[i]
+        let mut j = i
+        while j > 0 && samples[j - 1] > value {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = value
+        i += 1
+    }
+    return builtin.lossy_to[f64](samples[(samples.len() * rank - 1) / 1000]) / 1000.0
+}
+
+@io
+fn report(suite: String, full: bool, hash: u64, mut samples: Vec[u64], metrics: String) {
+    let scale = if full { "default" } else { "smoke" }
+    let mut ns: u64 = 0
+    let mut i: i64 = 0
+    while i < samples.len() {
+        ns += samples[i]
+        i += 1
+    }
+    assert(hash != 0 && ns > 0)
+    let ms = builtin.lossy_to[f64](ns) / 1000000.0
+    let rate = builtin.lossy_to[f64](i) * 1000.0 / ms
+    let p50 = percentile(samples, 500)
+    let p99 = percentile(samples, 990)
+    let p999 = percentile(samples, 999)
+    let open = "{"
+    let close = "}"
+    println(f"UI_BENCH_JSON {open}\"suite\":\"{suite}\",\"scale\":\"{scale}\",\"checksum\":{hash},\"total_ms\":{ms},\"p50_us\":{p50},\"p99_us\":{p99},\"p999_us\":{p999},\"ops_per_sec\":{rate},\"metrics\":{open}{metrics}{close}{close}")
+}
+
+@pure
+@no_suspend
+fn increment(values: []StateValue) -> StateValue {
+    return StateValue.Int((values[0].as_i64() ?? { 0 }) + 1)
+}
+
+@pure
+@no_suspend
+fn join_branches(values: []StateValue) -> StateValue {
+    let a = values[0].as_i64() ?? { 0 }
+    let b = values[1].as_i64() ?? { 0 }
+    return StateValue.Int(a + b)
+}
+
+@io
+fn main() {
+    let full = full_scale()
+    let width: i64 = if full { 10000 } else { 1000 }
+    let depth: i64 = if full { 32 } else { 12 }
+    let loads: i64 = if full { 1000 } else { 200 }
+    let mut samples = Vec[u64].new()
+    let mut hash: u64 = 14695981039346656037
+    let mut rt = StateRuntime.new()
+    let source = rt.create_signal_i64(0)
+    let mut deps = Vec[DepId].new()
+    deps.push(DepId.Signal(source))
+    let _ = rt.begin_batch()
+    let mut i: i64 = 0
+    while i < width {
+        let _ = rt.create_effect(deps.as_slice(), None) catch { assert(false); return }
+        i += 1
+    }
+    let mut tip = rt.create_computed(deps.as_slice(), increment) catch { assert(false); return }
+    i = 0
+    while i < depth {
+        let mut branch = Vec[DepId].new()
+        branch.push(DepId.Computed(tip))
+        let a = rt.create_computed(branch.as_slice(), increment) catch { assert(false); return }
+        let b = rt.create_computed(branch.as_slice(), increment) catch { assert(false); return }
+        let mut pair = Vec[DepId].new()
+        pair.push(DepId.Computed(a))
+        pair.push(DepId.Computed(b))
+        tip = rt.create_computed(pair.as_slice(), join_branches) catch { assert(false); return }
+        i += 1
+    }
+    let _ = rt.end_batch() catch { assert(false); return }
+    let mut redundant: u64 = 0
+    let waves: i64 = 20
+    i = 1
+    while i <= waves {
+        let before = rt.stats()
+        let start = Instant.now()
+        let changed = rt.set_signal_i64(source, i) catch { assert(false); return }
+        let value = rt.get_computed_i64(tip) catch { assert(false); return }
+        samples.push(builtin.bitcast[u64](start.elapsed_ns()))
+        let after = rt.stats()
+        assert(changed && after.effect_flushes - before.effect_flushes == builtin.bitcast[u64](width))
+        redundant += after.computed_recomputes - before.computed_recomputes - after.active_computeds
+        let mut expected = i + 1
+        let mut j: i64 = 0
+        while j < depth {
+            expected = 2 * (expected + 1)
+            j += 1
+        }
+        assert(value == expected && redundant == 0)
+        hash = mix(mix(hash, builtin.bitcast[u64](value)), after.effect_flushes)
+        i += 1
+    }
+
+    let mut resources = ResourceTracker.new()
+    let mut state = StateRuntime.new()
+    let id = resources.create_resource(mut state, "request") catch { assert(false); return }
+    let mut generations = Vec[u64].new()
+    let clock = Instant.now()
+    i = 0
+    while i < loads {
+        let gen = resources.begin_load(mut state, id) catch { assert(false); return }
+        generations.push(gen)
+        if i % 4 == 0 {
+            let cancelled = resources.cancel(mut state, id) catch { assert(false); return }
+            assert(cancelled)
+        }
+        i += 1
+    }
+    let _ = resources.complete_ok(mut state, id, generations[loads - 1], "latest") catch { assert(false); return }
+    i = 0
+    while i < loads - 1 {
+        let _ = resources.complete_ok(mut state, id, generations[i], "late") catch { assert(false); return }
+        let data = resources.ready_data(id) ?? { assert(false); return }
+        assert(data.payload == "latest")
+        hash = mix(hash, data.data_rev)
+        i += 1
+    }
+    let resource_ns = clock.elapsed_ns()
+    let stale = resources.stats().stale_completions_dropped
+    assert(stale == builtin.bitcast[u64](loads - 1))
+    report("u1-reactive-dag", full, hash, samples,
+        f"\"fan_out\":{width},\"depth\":{depth},\"redundant_evals\":{redundant},\"stale_dropped\":{stale},\"resource_ns\":{resource_ns}")
+}
