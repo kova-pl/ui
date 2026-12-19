@@ -34,7 +34,7 @@ kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_c
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
-    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android kova_ui_host_gpui Threads::Threads)
+    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android Threads::Threads)
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
