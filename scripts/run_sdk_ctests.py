@@ -31,7 +31,6 @@ SDK_TESTS = {
     "kova_ui_clock_controller_tests",
     "kova_ui_fmt_lint_tests",
     "kova_ui_gpu_view",
-    "kova_ui_hatch_check",
     "kova_ui_reactive_10k_bench",
     "kova_ui_workbench",
     "kova_ui_workbench_table",
@@ -39,13 +38,8 @@ SDK_TESTS = {
 
 
 def main() -> int:
-    require_kview = "--require-kview" in sys.argv
-    args = [arg for arg in sys.argv[1:] if arg != "--require-kview"]
+    args = sys.argv[1:]
     required = set(SDK_TESTS)
-    if require_kview:
-        required.add("kova_kview_package_opt_in")
-        required.add("kova_kview_runtime_link")
-        required.add("kova_ed25519_sandbox_tests")
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "ctest.xml"
         result = subprocess.run([

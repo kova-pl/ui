@@ -55,9 +55,3 @@ authorization of the copyright holder.
 ## Optional Dynamically-Linked Host Dependencies (Not Vendored)
 
 - **GTK 4 / PangoCairo**: `LGPL-2.1-or-later`. GTK 4 widget hosting is optional and disabled by default (`-DKOVA_UI_ENABLE_GTK4=OFF`). On Linux, PangoCairo and optional `libwebp` (`BSD-3-Clause`) are dynamically linked via `pkg-config` and are never vendored or statically bundled.
-
-## Monocypher (v4.0.2)
-
-- Path: `third_party/monocypher/`
-- Copyright: Copyright (c) 2017-2023 Loup Vaillant
-- License: Dual-licensed under `BSD-2-Clause OR CC0-1.0`

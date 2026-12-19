@@ -1,6 +1,6 @@
 # `kova-pl/ui` Pure-Kova UI & Independent App SDK Architecture
 
-`kova-pl/ui` implements a **Pure-Kova-first, frozen C11 thin-PAL/host, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). The UI has one authoritative, forward-only path from its declarative semantic tree through scene computation to platform output. Layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). The rendering-independent App SDK lives separately in `x/app/**`. Native C/C++/ObjC++ is strictly confined to thin OS widget shells (`src/ui_host/*`), stateless OS raster/shaping PAL backends (`src/pal/*`), and the frozen 69-LOC Ed25519 `.kview` signature shim (`src/runtime/rt_ed25519.c` + `third_party/monocypher/`).
+`kova-pl/ui` implements a **Pure-Kova-first, frozen C11 thin-PAL/host, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). The UI has one authoritative, forward-only path from its declarative semantic tree through scene computation to platform output. Layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). The rendering-independent App SDK lives separately in `x/app/**`. Native C/C++/ObjC++ is strictly confined to thin OS widget shells (`src/ui_host/*`) and stateless OS raster/shaping PAL backends (`src/pal/*`).
 
 ## 1. UI Rendering Data Flow and Source of Truth
 
@@ -42,6 +42,5 @@ Layer 4: x/app/ App SDK (independent of the rendering pipeline)
 | Target | Path | Role & Budget Constraint |
 | :--- | :--- | :--- |
 | `kova_ui` | `src/pal/*` + Pure-Kova `@export` `.o` archives | Stateless platform raster & glyph shaping PAL (`CoreGraphics`/`CoreText` on Apple, `Direct2D`/`DirectWrite` on Windows, `Cairo`/`Pango` on Linux) + `sys_pal.c`; zero `src/ui/`, zero `ICU`, zero `yyjson` |
-| `kova_kview_rt` | `x/runtime/*.kova` + `src/runtime/rt_ed25519.c` + `third_party/monocypher/` | Pure-Kova `.kview` bytecode VM & egress sandbox + frozen 69-LOC Monocypher Ed25519 signature verifier |
 | `kova_ui_host_*` | `src/ui_host/{macos,ios,win32,gtk4,android,gpui}/*` | Thin native OS window/input/IME shells & 5-OS `VirtualAX` bridges (`NSAccessibilityElement`, `UIAccessibilityElement`, Win32 UIA, GTK4 AT-SPI, Android `AccessibilityNodeProvider` JNI) |
 | Frozen C11 Host ABI | `include/kova/ffi/kova_ui_host_abi.h`, `include/kova/pal/kova_mount_wire.h` | SHA-256-locked (`KOVA_UI_ABI_VERSION == 1u`) C11 host boundary & POD mount wire contract enforced in CI by `scripts/check_decpp_budget.py --strict` |

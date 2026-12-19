@@ -177,78 +177,6 @@ if(WIN32)
     target_link_libraries(kova_pal_sys INTERFACE ws2_32)
 endif()
 
-# Optional Pure-Kova KView VM + Ed25519 signature verifier archive.
-option(KOVA_UI_ENABLE_KVIEW_RT "Build and test the optional KView runtime package" OFF)
-if(KOVA_UI_ENABLE_KVIEW_RT)
-    kova_import_object(KOVA_KVIEW_RT_OBJ "kova_kview_rt_pure.o")
-    add_library(kova_kview_rt STATIC
-        "${KOVA_KVIEW_RT_OBJ}"
-        src/runtime/rt_ed25519.c
-        third_party/monocypher/monocypher.c
-        third_party/monocypher/monocypher-ed25519.c
-    )
-    target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/monocypher)
-    target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
-    set_target_properties(kova_kview_rt PROPERTIES
-        OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
-    if(MSVC)
-        set_property(TARGET kova_kview_rt PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    endif()
-    if(UNIX)
-        target_link_libraries(kova_kview_rt PRIVATE m)
-    elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-        target_compile_options(kova_kview_rt PRIVATE /experimental:c11atomics)
-    endif()
-endif()
-
-set(KOVA_UI_RUNTIME_TARGET "" CACHE STRING "Override the target triple of the KView runtime archive")
-if(KOVA_UI_RUNTIME_TARGET)
-    set(kova_runtime_targets "${KOVA_UI_RUNTIME_TARGET}")
-elseif(CMAKE_C_COMPILER_TARGET)
-    set(kova_runtime_targets "${CMAKE_C_COMPILER_TARGET}")
-else()
-    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-        set(kova_runtime_archs ${CMAKE_OSX_ARCHITECTURES})
-    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID)
-        set(kova_runtime_archs "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
-    else()
-        set(kova_runtime_archs "${CMAKE_SYSTEM_PROCESSOR}")
-    endif()
-    if(APPLE)
-        set(kova_runtime_platform apple-darwin)
-    elseif(MINGW)
-        set(kova_runtime_platform pc-windows-gnu)
-    elseif(WIN32)
-        set(kova_runtime_platform pc-windows-msvc)
-    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        set(kova_runtime_platform unknown-linux-gnu)
-    else()
-        string(TOLOWER "unknown-${CMAKE_SYSTEM_NAME}" kova_runtime_platform)
-    endif()
-    foreach(arch IN LISTS kova_runtime_archs)
-        string(TOLOWER "${arch}" arch)
-        if(arch MATCHES "^(amd64|x64)$")
-            set(arch x86_64)
-        elseif(arch STREQUAL "x86")
-            set(arch i686)
-        endif()
-        list(APPEND kova_runtime_targets "${arch}-${kova_runtime_platform}")
-    endforeach()
-endif()
-if(NOT kova_runtime_targets)
-    message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
-endif()
-list(TRANSFORM kova_runtime_targets REPLACE "^arm64-" "aarch64-")
-list(REMOVE_DUPLICATES kova_runtime_targets)
-if(KOVA_UI_ENABLE_KVIEW_RT)
-    foreach(triple IN LISTS kova_runtime_targets)
-        if(NOT triple MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$" OR NOT triple MATCHES "-")
-            message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
-        endif()
-        install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
-    endforeach()
-endif()
-
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
 set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cg cairo)
 
@@ -355,12 +283,8 @@ install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" "${KOVA_UI_DEV_HOST_EXE}"
 add_subdirectory(benchmarks)
 
 install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
-install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
-    web/runtime/kova-ui-agent.mjs web/runtime/kova-ui-agent.src.mjs
-    web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
-    web/runtime/kova-ui-hatch.c
-    DESTINATION web/runtime)
-install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/app DESTINATION x)
+install(DIRECTORY web/runtime/ DESTINATION web/runtime FILES_MATCHING PATTERN "*.mjs" PATTERN "kova-ui-pal.c")
+install(DIRECTORY x/ui x/pal x/infra x/view_backend x/app DESTINATION x)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

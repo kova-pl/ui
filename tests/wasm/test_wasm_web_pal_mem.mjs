@@ -31,7 +31,7 @@ const FORBIDDEN_MODULES = new Set([
   "wasi_unstable",
   "emscripten",
 ])
-const ALLOWED_MODULES = new Set(["kova:web_pal", "kova:ui"])
+const ALLOWED_MODULES = new Set(["kova:web_pal"])
 
 function encodeTapeOps(ops) {
   let words = 0

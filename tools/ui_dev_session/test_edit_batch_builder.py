@@ -2,7 +2,7 @@
 """KOV-616 (UI F1): Dual-Worktree Multi-File Edit Batch, Out-of-Order & Attribution E2E Test.
 
 Verifies against two live `kova_ui_dev_host` processes (`wt_alpha`, `wt_beta`):
-  1. Multi-file atomic snapshot freeze + real `kova check` and KVW1 compilation: mutating
+  1. Multi-file atomic snapshot freeze + real `kova check` and ViewHIR compilation: mutating
      workspace files right after batch submission cannot corrupt the frozen snapshot or digest.
   2. Incomplete multi-file batches (missing file or `<<<KOV_PARTIAL_WRITE_IN_PROGRESS>>>` during
      file-watcher debounce) and syntax/type compile errors are rejected while keeping the previous
@@ -30,7 +30,7 @@ import edit_batch_builder as ebb  # noqa: E402
 
 
 def panel_source(spacing: int) -> str:
-    # The host only accepts a real KVW1 module with a single root view.
+    # The host only accepts a real ViewHIR module with a single root view.
     return f"""package app.panel
 import x.ui
 @x.ui.view

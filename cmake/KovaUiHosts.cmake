@@ -44,7 +44,3 @@ if(APPLE)
         PRIVATE kova_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework CoreGraphics" "-framework IOSurface")
     kova_add_apple_public_api_gate(kova_ui_host_macos macosx)
 endif()
-
-add_library(kova_ui_host_gpui STATIC "${PROJECT_SOURCE_DIR}/src/ui_host/gpui/gpui_embed.cpp")
-add_library(kova::ui_host_gpui ALIAS kova_ui_host_gpui)
-target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui kova_ui_host_core PRIVATE Threads::Threads)

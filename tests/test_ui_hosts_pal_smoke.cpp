@@ -1,6 +1,5 @@
 #include "kova/ui_host/android_host.hpp"
 #include "kova/ui_host/apple_common.hpp"
-#include "kova/ui_host/gpui_embed.hpp"
 #include "kova/ui_host/gtk4_host.hpp"
 #include "kova/ui_host/ios_host.hpp"
 #include "kova/ui_host/macos_host.hpp"
@@ -299,72 +298,12 @@ void test_android_host() {
     assert(vkids.size() == 2 && vkids[0].descriptor.metadata.heading_level == uint8_t(2) && vkids[1].bounds.x == 250.0f);
     assert(host.accessibility_tree_json().find("Copy Line") != std::string::npos && host.agent_query(R"({"text":"Submit"})").find("Run") != std::string::npos);
 }
-
-void test_gpui_host() {
-    FrameArena arena;
-    KovaGpuiView* view = kova_gpui_view_create(KOVA_GPUI_ABI_VERSION);
-    assert(view != nullptr);
-    assert(kova_gpui_view_set_bounds(view, {10, 20, 640, 480}) == KOVA_GPUI_OK);
-    auto batch = build_sample_batch(arena);
-    assert(kova_gpui_view_apply(view, batch.bytes().data(), batch.bytes().size()) == KOVA_GPUI_OK);
-
-    auto& surf = gpui_embed_surface(*view);
-    assert(surf.hit_test(260, 45) == 4);
-    assert(surf.focus(2) && surf.focused_node() == 2);
-
-    constexpr std::string_view kAct = R"({"ref":"n2","action":"set_text","args":"reentrant query"})";
-    struct PaintState {
-        KovaGpuiView* view;
-        std::string_view act_json;
-        bool try_reenter = true;
-        size_t boxes = 0, texts = 0, reentrant_sink_calls = 0;
-        int reentrant_rc = KOVA_GPUI_OK;
-        std::string node2_text{};
-    } st{view, kAct};
-    KovaGpuiPainter painter{};
-    painter.context = &st;
-    painter.box = [](void* c, const KovaGpuiPaintContext* ctx, const KovaMountPaint*, float) {
-        auto* s = static_cast<PaintState*>(c);
-        ++s->boxes;
-        if (s->try_reenter && ctx->node == 2) {
-            s->reentrant_rc = kova_gpui_view_act(
-                s->view, s->act_json.data(), s->act_json.size(),
-                [](void* out, const char*, size_t) { ++(*static_cast<size_t*>(out)); },
-                &s->reentrant_sink_calls);
-        }
-    };
-    painter.text = [](void* c, const KovaGpuiPaintContext* ctx, const KovaGpuiText* t) {
-        auto* s = static_cast<PaintState*>(c);
-        ++s->texts;
-        if (ctx->node == 2) { s->node2_text.assign(t->utf8, t->len); }
-        if (t->span_count > 0) { assert(t->spans[0].color == 0x2563ebff); }
-    };
-    assert(kova_gpui_view_paint(view, &painter) == KOVA_GPUI_OK);
-    assert(st.boxes == 1 && st.texts == 2);
-    assert(st.reentrant_rc == KOVA_GPUI_INVALID && st.reentrant_sink_calls == 0);
-    assert(st.node2_text == "initial query");
-    assert(surf.agent_snapshot().find("Modal") != std::string::npos);
-
-    std::string act_reply;
-    assert(kova_gpui_view_act(
-               view, kAct.data(), kAct.size(),
-               [](void* out, const char* j, size_t n) { static_cast<std::string*>(out)->assign(j, n); },
-               &act_reply) == KOVA_GPUI_OK);
-    assert(act_reply.find("\"ok\":true") != std::string::npos);
-    st.try_reenter = false;
-    st.node2_text.clear();
-    assert(kova_gpui_view_paint(view, &painter) == KOVA_GPUI_OK);
-    assert(st.node2_text == "reentrant query");
-    assert(surf.agent_snapshot().find("reentrant query") != std::string::npos);
-    kova_gpui_view_destroy(view);
-}
 } // namespace
 
 int main() {
     test_gtk4_host();
     test_win32_host();
     test_android_host();
-    test_gpui_host();
-    std::printf("PASS smoke_hosts (gtk4, win32, android, gpui over Pure-Kova scene_core.o + host_abi_exports.o)\n");
+    std::printf("PASS smoke_hosts (gtk4, win32, android over Pure-Kova scene_core.o + host_abi_exports.o)\n");
     return 0;
 }

@@ -22,7 +22,7 @@ function(kova_ui_test target source)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
-# Native OS Host Handle, PAL C11 ABI, Font Fallback & Ed25519 Sandbox Tests (<= 2,200 LOC native budget).
+# Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
 kova_ui_test(kova_pal_png_tests test_pal_png.cpp kova_ui)
@@ -34,13 +34,7 @@ kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_c
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
-    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android kova_ui_host_gpui Threads::Threads)
-if(TARGET kova_kview_rt)
-    kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
-    if(MSVC)
-        set_property(TARGET kova_ed25519_sandbox_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    endif()
-endif()
+    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android Threads::Threads)
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
@@ -273,15 +267,6 @@ set_tests_properties(kova_ui_canvas kova_stage1_ui_shaped_paragraph kova_pure_m1
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
-set(kview_runtime_tests)
-if(TARGET kova_kview_rt)
-    add_test(NAME kova_kview_runtime_link COMMAND "${KOVA_UI_KOVA_BIN}" run
-        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.kova"
-        "--link-lib=$<TARGET_FILE:kova_kview_rt>")
-    add_test(NAME kova_kview_package_opt_in COMMAND "${KOVA_UI_KOVA_BIN}" run
-        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_package_opt_in.kova")
-    list(APPEND kview_runtime_tests kova_kview_runtime_link kova_kview_package_opt_in)
-endif()
 set(view_tests_script "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${view_tests_script}")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}" --list-groups
@@ -297,7 +282,7 @@ endforeach()
 add_test(NAME kova_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
     "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova_stage1_state_snap_migration>" "${KOVA_UI_EXE}")
-set_tests_properties(${kview_runtime_tests} ${view_tests} kova_stage1_state_snap PROPERTIES
+set_tests_properties(${view_tests} kova_stage1_state_snap PROPERTIES
     TIMEOUT 180
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -308,8 +293,6 @@ endif()
 
 add_test(NAME kova_ui_gpu_view COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.kova")
-add_test(NAME kova_ui_hatch_check COMMAND "${KOVA_UI_KOVA_BIN}" check
-    "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.kova")
 add_test(NAME kova_ui_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench.kova")
 add_test(NAME kova_ui_workbench_table COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -335,7 +318,6 @@ add_test(NAME kova_stage1_ui_motion_spring COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_motion_spring.kova")
 set_tests_properties(
     kova_ui_gpu_view
-    kova_ui_hatch_check
     kova_ui_workbench
     kova_ui_workbench_table
     kova_stage1_ui_rx_selector
@@ -370,11 +352,11 @@ find_program(KOVA_NODE_EXECUTABLE NAMES node nodejs)
 if(KOVA_NODE_EXECUTABLE)
     add_test(NAME kova_wasm_ui_shader COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
-    add_test(NAME kova_wasm_ui_resume COMMAND "${KOVA_NODE_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
+    add_test(NAME kova_wasm_ui_a11y_agent COMMAND "${KOVA_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_a11y_agent.mjs")
     add_test(NAME kova_web_transfer COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
-    set_tests_properties(kova_wasm_ui_resume PROPERTIES
+    set_tests_properties(kova_wasm_ui_a11y_agent PROPERTIES
         TIMEOUT 120
         ENVIRONMENT "KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()

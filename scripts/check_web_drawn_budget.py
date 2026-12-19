@@ -47,6 +47,7 @@ OPTIONAL_LAZY_MODULES = (
     "kova-ui-shader.mjs",
     "kova-ui-a11y.mjs",
     "kova-ui-agent.mjs",
+    "kova-ui-webmcp.mjs",
     "web_transfer.mjs",
 )
 
@@ -236,6 +237,8 @@ def pack_web_drawn_bundle(
         copied_core.append(mod)
 
     copied_lazy: list[str] = []
+    if "kova-ui-agent.mjs" in include_lazy and "kova-ui-webmcp.mjs" not in include_lazy:
+        include_lazy += ("kova-ui-webmcp.mjs",)
     for mod in include_lazy:
         src = RUNTIME_DIR / mod
         if not src.is_file():

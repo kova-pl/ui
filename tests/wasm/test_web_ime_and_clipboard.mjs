@@ -11,7 +11,7 @@ import {
 } from '../../web/runtime/kova-ui-ime.mjs'
 
 import {
-    bindHybrid,
+    bindCanvasInput,
     computeModifierMask,
     isPrimaryShortcut,
     LogicalKey,
@@ -21,7 +21,7 @@ import {
     normalizeKeyEvent,
     normalizeWheelEvent,
     PhysicalKey,
-} from '../../web/runtime/kova-ui-hybrid.mjs'
+} from '../../web/runtime/kova-ui-input.mjs'
 
 import {
     createAsyncClipboardBridge,
@@ -324,11 +324,11 @@ test('Dock sash drag out-of-bounds, window.blur, visibilitychange, and lostpoint
         window: win,
         document: doc,
         router,
-        bindWindowLifecycle: false, // bindHybrid coordinates lifecycle
+        bindWindowLifecycle: false, // bindCanvasInput coordinates lifecycle
     })
     const dispatched = []
     const focusLostReasons = []
-    const dispose = bindHybrid(canvas, ev => {
+    const dispose = bindCanvasInput(canvas, ev => {
         dispatched.push(ev)
         return true
     }, {
