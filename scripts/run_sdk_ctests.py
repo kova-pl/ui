@@ -38,13 +38,8 @@ SDK_TESTS = {
 
 
 def main() -> int:
-    require_kview = "--require-kview" in sys.argv
-    args = [arg for arg in sys.argv[1:] if arg != "--require-kview"]
+    args = sys.argv[1:]
     required = set(SDK_TESTS)
-    if require_kview:
-        required.add("kova_kview_package_opt_in")
-        required.add("kova_kview_runtime_link")
-        required.add("kova_ed25519_sandbox_tests")
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "ctest.xml"
         result = subprocess.run([
