@@ -1,30 +1,33 @@
 //! Enterprise KitDataGrid v2 (`KOV-1787`):
 //! Built on M0 `SceneGraph`, `EventRouter` (Pointer Capture), `x.ui.surfaces.types.DataGridState`,
-//! `x.ui.surfaces.variable_list.VariableVirtualList`, and `x.ui.transfer` (`AsyncClipboardService`
-//! / `TransferData`).
+//! `x.ui.surfaces.variable_list.VariableVirtualList`, and `x.ui.transfer` (`Transfer` /
+//! `TransferData` / `AsyncClipboardService`).
 //!
 //! Capabilities:
 //! - 100,000+ row 2D virtual scrolling: row & column viewport culling emitting ONLY visible
-//!   headers, resize handles, and cells into `SceneGraph` (zero full-dataset scene materialization).
+//!   headers, resize handles, and cells into `SceneGraph` with in-place node reuse (zero
+//!   tombstone leak across frames).
 //! - Column width drag resize via M0 `EventRouter` Pointer Capture with per-column min/max clamping.
 //! - Left/right frozen columns (`pin_left` / `pin_right`) with independent `clips_children` pane
 //!   layers in `SceneGraph` and `LayoutSnapshot`.
 //! - Tri-state header sort cycling (`None -> Asc -> Desc -> None`), multi-column composite sort,
 //!   and per-column case-insensitive quick text filtering.
 //! - Inline cell editing (double-click / `Enter` to enter & commit, `Esc` to cancel, IME preedit
-//!   guard) and rectangular cell selection (Shift + keyboard or pointer drag) with one-click
-//!   TSV / CSV export bridged to `x.ui.transfer`.
+//!   guard, locked source row/col) and rectangular cell selection (Shift + keyboard or pointer drag)
+//!   with one-click TSV / CSV export bridged to `x.ui.transfer`.
 
 package x.ui.kit.data_grid_v2
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.fmt.{Buf}
 import std.text.{byte_at, byte_len, contains, to_lower, trim_ascii}
 import x.ui.{
     AsyncClipboardService,
+    ClipboardWrite,
     MIME_TEXT,
     MIME_TSV,
+    Transfer,
     TransferData,
     TransferError,
     TransferFormat,
@@ -37,6 +40,7 @@ import x.ui.runtime.event_router.{EventDispatchStep, EventRouter, UiEventKind}
 import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode}
 import x.ui.surfaces.types.{
     CellCoord,
+    CellRange,
     ColumnPin,
     DataDenseError,
     DataGridColumnSpec,
@@ -66,7 +70,16 @@ const PANE_OFFSET_RIGHT: u64 = 3
 const HEADER_NODE_OFFSET: u64 = 10
 const RESIZE_HANDLE_OFFSET: u64 = 2000
 const CELL_NODE_OFFSET: u64 = 4000
+const CELL_PANE_STRIDE: i64 = 100000
+const CELL_NODE_OFFSET_LEFT: u64 = 4000
+const CELL_NODE_OFFSET_CENTER: u64 = 104000
+const CELL_NODE_OFFSET_RIGHT: u64 = 204000
 const MAX_COLUMNS_PER_GRID: i64 = 1000
+const MAX_ROOT_NODE_ID: u64 = 4000000000
+
+const Z_CELL: i32 = 1
+const Z_HEADER: i32 = 4
+const Z_RESIZE_HANDLE: i32 = 5
 
 /// Tri-state column sort direction (`None -> Asc -> Desc -> None`).
 pub enum SortDirection {
@@ -170,6 +183,9 @@ pub struct GridSceneMountSummary {
     pub mounted_header_nodes: i64 = 0,
     pub mounted_handle_nodes: i64 = 0,
     pub mounted_cell_nodes: i64 = 0,
+    pub reused_dynamic_nodes: i64 = 0,
+    pub inserted_dynamic_nodes: i64 = 0,
+    pub removed_dynamic_nodes: i64 = 0,
 }
 
 /// Configuration for creating a `KitDataGridV2`.
@@ -182,13 +198,31 @@ pub struct KitDataGridV2Config {
     pub viewport: GridViewport2D = GridViewport2D {},
 }
 
+@pure
+@no_suspend
+fn is_finite_f32(v: f32) -> bool {
+    return (builtin.bitcast[u32](v) & 2139095040) != 2139095040
+}
+
+@pure
+@no_suspend
 fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
-    if v != v { return lo }
+    if !is_finite_f32(v) { return lo }
     if v < lo { return lo }
     if v > hi { return hi }
     return v
 }
 
+@pure
+@no_suspend
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+@pure
+@no_suspend
 fn pin_code(pin: ColumnPin) -> u8 {
     return match pin {
         .Left => 1,
@@ -255,6 +289,7 @@ fn format_csv_field(val: String) -> String {
 /// `DataGridState`, `VariableVirtualList`, and `x.ui.transfer`.
 pub struct KitDataGridV2 {
     pub root_node_id: u64,
+    pub outer_viewport_h: f32,
     pub header_height_px: f32,
     pub resize_handle_width_px: f32,
     pub grid: DataGridState,
@@ -267,6 +302,9 @@ pub struct KitDataGridV2 {
     pub view_row_map: Vec[i64],
     pub has_view_projection: bool = false,
     pub total_logical_rows: i64 = 0,
+    editing_source_row: i64 = -1,
+    editing_row_key: RowKey = RowKey { value: 0 },
+    editing_col: i64 = -1,
     mounted_panes: bool = false,
     mounted_dynamic_ids: Vec[u64],
     next_edit_seq: u64 = 0,
@@ -274,23 +312,48 @@ pub struct KitDataGridV2 {
 
 impl KitDataGridV2 {
     /// Creates a new `KitDataGridV2` reusing `DataGridState` and `VariableVirtualList`.
+    /// `cfg.viewport.viewport_h` represents the outer grid height (header + body); both
+    /// `DataGridState.viewport.viewport_h` and `VariableVirtualList` use the body height
+    /// `max(1.0, outer_viewport_h - header_height_px)` so vertical scrolling stays strictly synced.
     @io
     pub fn create(
         move columns: Vec[DataGridColumnSpec],
         cfg: KitDataGridV2Config,
     ) -> Result[KitDataGridV2, DataDenseError] {
         let col_count = columns.len()
-        if cfg.root_node_id == 0 || cfg.root_node_id > 4000000000 ||
+        if cfg.root_node_id == 0 || cfg.root_node_id > MAX_ROOT_NODE_ID ||
             col_count <= 0 || col_count > MAX_COLUMNS_PER_GRID ||
-            cfg.header_height_px <= 0.0 || cfg.resize_handle_width_px <= 0.0 ||
+            !is_finite_f32(cfg.header_height_px) || cfg.header_height_px <= 0.0 ||
+            !is_finite_f32(cfg.resize_handle_width_px) || cfg.resize_handle_width_px <= 0.0 ||
+            !is_finite_f32(cfg.viewport.viewport_w) || cfg.viewport.viewport_w <= 0.0 ||
+            !is_finite_f32(cfg.viewport.viewport_h) || cfg.viewport.viewport_h <= 0.0 ||
+            !is_finite_f32(cfg.viewport.row_height_px) || cfg.viewport.row_height_px <= 0.0 ||
+            !is_finite_f32(cfg.viewport.scroll_x) || !is_finite_f32(cfg.viewport.scroll_y) ||
+            cfg.viewport.overscan_rows < 0 || cfg.viewport.overscan_cols < 0 ||
             cfg.initial_row_count < 0 {
             return Err(DataDenseError.InvalidConfig)
         }
-        let grid = DataGridState.create(move columns, cfg.viewport) catch {
+        let mut ci: i64 = 0
+        while ci < col_count {
+            let cw = columns.index_get(ci).width_px
+            if !is_finite_f32(cw) || cw <= 0.0 {
+                return Err(DataDenseError.InvalidConfig)
+            }
+            ci += 1
+        }
+        let outer_h = cfg.viewport.viewport_h
+        let body_h_raw = outer_h - cfg.header_height_px
+        let body_h = if body_h_raw > 1.0 { body_h_raw } else { 1.0 }
+        let mut grid_vp = cfg.viewport
+        grid_vp.viewport_h = body_h
+        grid_vp.scroll_x = if cfg.viewport.scroll_x < 0.0 { 0.0 } else { cfg.viewport.scroll_x }
+        grid_vp.scroll_y = if cfg.viewport.scroll_y < 0.0 { 0.0 } else { cfg.viewport.scroll_y }
+
+        let mut grid = DataGridState.create(move columns, grid_vp) catch {
             return Err(DataDenseError.InvalidConfig)
         }
-        let body_h_raw = cfg.viewport.viewport_h - cfg.header_height_px
-        let body_h = if body_h_raw > 1.0 { body_h_raw } else { cfg.viewport.viewport_h }
+        grid.scroll_to(grid_vp.scroll_x, grid_vp.scroll_y, cfg.initial_row_count)
+
         let overscan_px = builtin.lossy_to[f32](cfg.viewport.overscan_rows) * cfg.viewport.row_height_px
         let vlist = VariableVirtualList.create(
             cfg.initial_row_count,
@@ -299,7 +362,7 @@ impl KitDataGridV2 {
             body_h,
             overscan_px,
             cfg.vlist_slot_cap,
-            ScrollAnchorMode.FreeScroll { scroll_y: cfg.viewport.scroll_y },
+            ScrollAnchorMode.FreeScroll { scroll_y: grid.viewport.scroll_y },
         )
         let mut bounds = Vec[ColumnResizeBounds].with_capacity(col_count)
         let mut i: i64 = 0
@@ -307,8 +370,9 @@ impl KitDataGridV2 {
             bounds.push(ColumnResizeBounds {})
             i += 1
         }
-        return Ok(KitDataGridV2 {
+        let mut out = KitDataGridV2 {
             root_node_id: cfg.root_node_id,
+            outer_viewport_h: outer_h,
             header_height_px: cfg.header_height_px,
             resize_handle_width_px: cfg.resize_handle_width_px,
             grid: move grid,
@@ -319,15 +383,20 @@ impl KitDataGridV2 {
             view_row_map: Vec[i64].new(),
             has_view_projection: false,
             total_logical_rows: cfg.initial_row_count,
+            editing_source_row: -1,
+            editing_row_key: RowKey { value: 0 },
+            editing_col: -1,
             mounted_panes: false,
             mounted_dynamic_ids: Vec[u64].new(),
             next_edit_seq: 0,
-        })
+        }
+        out.clamp_grid_scroll_offsets()
+        return Ok(move out)
     }
 
-    /// Releases underlying `VariableVirtualList` resources cleanly.
+    /// Consumes this grid and releases underlying `VariableVirtualList` resources cleanly.
     @io
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.vlist.destroy()
     }
 
@@ -356,19 +425,35 @@ impl KitDataGridV2 {
     @pure
     @no_suspend
     pub fn header_node_id(self, col_index: i64) -> u64 {
-        return self.root_node_id + HEADER_NODE_OFFSET + builtin.lossy_to[u64](col_index)
+        let clamped = clamp_i64(col_index, 0, MAX_COLUMNS_PER_GRID)
+        return self.root_node_id + HEADER_NODE_OFFSET + builtin.lossy_to[u64](clamped)
     }
 
     @pure
     @no_suspend
     pub fn resize_handle_node_id(self, col_index: i64) -> u64 {
-        return self.root_node_id + RESIZE_HANDLE_OFFSET + builtin.lossy_to[u64](col_index)
+        let clamped = clamp_i64(col_index, 0, MAX_COLUMNS_PER_GRID)
+        return self.root_node_id + RESIZE_HANDLE_OFFSET + builtin.lossy_to[u64](clamped)
     }
 
     @pure
     @no_suspend
     pub fn cell_node_id(self, slot_index: i64) -> u64 {
-        return self.root_node_id + CELL_NODE_OFFSET + builtin.lossy_to[u64](slot_index)
+        let clamped = clamp_i64(slot_index, 0, CELL_PANE_STRIDE - 1)
+        return self.root_node_id + CELL_NODE_OFFSET + builtin.lossy_to[u64](clamped)
+    }
+
+    /// Partitioned cell node ID per pane so a cell slot's `parent_id` never mutates across frames.
+    @pure
+    @no_suspend
+    pub fn pane_cell_node_id(self, pin: ColumnPin, slot_index: i64) -> u64 {
+        let clamped = clamp_i64(slot_index, 0, CELL_PANE_STRIDE - 1)
+        let base = match pin {
+            .Left => CELL_NODE_OFFSET_LEFT,
+            .None => CELL_NODE_OFFSET_CENTER,
+            .Right => CELL_NODE_OFFSET_RIGHT,
+        }
+        return self.root_node_id + base + builtin.lossy_to[u64](clamped)
     }
 
     pub fn column_count(self) -> i64 {
@@ -378,10 +463,6 @@ impl KitDataGridV2 {
     pub fn effective_row_count(self) -> i64 {
         if self.has_view_projection {
             return self.view_row_map.len()
-        }
-        let vl_len = self.vlist.len()
-        if vl_len > self.total_logical_rows {
-            return vl_len
         }
         return self.total_logical_rows
     }
@@ -393,7 +474,76 @@ impl KitDataGridV2 {
             }
             return -1
         }
+        let total = self.effective_row_count()
+        if visual_row < 0 || visual_row >= total {
+            return -1
+        }
         return visual_row
+    }
+
+    fn use_vlist_vertical(self) -> bool {
+        let total = self.effective_row_count()
+        return !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total
+    }
+
+    fn max_scroll_x(self) -> f32 {
+        let mut left_w: f32 = 0.0
+        let mut right_w: f32 = 0.0
+        let mut scroll_total_w: f32 = 0.0
+        let n = self.grid.columns.len()
+        let mut i: i64 = 0
+        while i < n {
+            let c = self.grid.columns.index_get(i)
+            match c.pin {
+                .Left => { left_w += c.width_px },
+                .Right => { right_w += c.width_px },
+                .None => { scroll_total_w += c.width_px },
+            }
+            i += 1
+        }
+        let center_w_raw = self.grid.viewport.viewport_w - left_w - right_w
+        let center_w = if center_w_raw > 0.0 { center_w_raw } else { 0.0 }
+        let max_x_raw = scroll_total_w - center_w
+        return if max_x_raw > 0.0 { max_x_raw } else { 0.0 }
+    }
+
+    fn clamp_grid_scroll_offsets(mut self) -> void {
+        let clamped_x = clamp_f32(self.grid.viewport.scroll_x, 0.0, self.max_scroll_x())
+        let safe_y = if is_finite_f32(self.grid.viewport.scroll_y) { self.grid.viewport.scroll_y } else { 0.0 }
+        self.grid.scroll_to(clamped_x, safe_y, self.effective_row_count())
+    }
+
+    fn clear_edit_state(mut self) -> void {
+        if self.grid.editing {
+            self.grid.cancel_edit()
+        }
+        self.editing_source_row = -1
+        self.editing_row_key = RowKey { value: 0 }
+        self.editing_col = -1
+    }
+
+    fn clamp_selection_to_bounds(mut self) -> void {
+        let total = self.effective_row_count()
+        let cols = self.grid.columns.len()
+        if total <= 0 || cols <= 0 {
+            let zero = CellCoord { row: 0, col: 0 }
+            self.grid.active_cell = zero
+            self.grid.selection = CellRange { anchor: zero, focus: zero }
+            return
+        }
+        let max_r = total - 1
+        let max_c = cols - 1
+        let ar = clamp_i64(self.grid.active_cell.row, 0, max_r)
+        let ac = clamp_i64(self.grid.active_cell.col, 0, max_c)
+        let an_r = clamp_i64(self.grid.selection.anchor.row, 0, max_r)
+        let an_c = clamp_i64(self.grid.selection.anchor.col, 0, max_c)
+        let fo_r = clamp_i64(self.grid.selection.focus.row, 0, max_r)
+        let fo_c = clamp_i64(self.grid.selection.focus.col, 0, max_c)
+        self.grid.active_cell = CellCoord { row: ar, col: ac }
+        self.grid.selection = CellRange {
+            anchor: CellCoord { row: an_r, col: an_c },
+            focus: CellCoord { row: fo_r, col: fo_c },
+        }
     }
 
     // =========================================================================
@@ -402,55 +552,76 @@ impl KitDataGridV2 {
 
     pub fn set_total_logical_rows(mut self, total_rows: i64) -> void {
         if total_rows >= 0 {
+            self.clear_edit_state()
             self.total_logical_rows = total_rows
+            self.clamp_selection_to_bounds()
+            self.clamp_grid_scroll_offsets()
         }
     }
 
-    /// Scrolls both X and Y axes, keeping `DataGridState` and `VariableVirtualList` synchronized.
+    /// Scrolls both X and Y axes, keeping `DataGridState` and `VariableVirtualList` synchronized
+    /// when `vlist` matches the active row domain. Non-finite inputs are ignored.
     @io
     pub fn scroll_to(mut self, scroll_x: f32, scroll_y: f32) -> void {
+        if !is_finite_f32(scroll_x) || !is_finite_f32(scroll_y) {
+            return
+        }
         let total = self.effective_row_count()
-        self.grid.scroll_to(scroll_x, scroll_y, total)
-        if self.vlist.len() > 0 {
+        let clamped_x = clamp_f32(scroll_x, 0.0, self.max_scroll_x())
+        self.grid.scroll_to(clamped_x, scroll_y, total)
+        if self.use_vlist_vertical() {
             self.vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll { scroll_y: self.grid.viewport.scroll_y })
             self.grid.viewport.scroll_y = self.vlist.scroll_y()
         }
     }
 
-    /// Applies vertical wheel scroll via `VariableVirtualList` and syncs `DataGridState.viewport.scroll_y`.
+    /// Applies vertical wheel scroll via `VariableVirtualList` when active row domain matches,
+    /// otherwise scrolls `DataGridState` directly with strict bounds clamping.
     @io
     pub fn scroll_by_wheel(mut self, delta_y: f32) -> f32 {
-        if self.vlist.len() > 0 {
+        if !is_finite_f32(delta_y) {
+            return self.grid.viewport.scroll_y
+        }
+        if self.use_vlist_vertical() {
+            if self.vlist.scroll_y() != self.grid.viewport.scroll_y {
+                self.vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll { scroll_y: self.grid.viewport.scroll_y })
+            }
             let next_y = self.vlist.scroll_by_wheel(delta_y)
             self.grid.viewport.scroll_y = next_y
             return next_y
         }
         let next_y = self.grid.viewport.scroll_y + delta_y
-        self.grid.scroll_to(self.grid.viewport.scroll_x, next_y, self.effective_row_count())
+        let clamped_x = clamp_f32(self.grid.viewport.scroll_x, 0.0, self.max_scroll_x())
+        self.grid.scroll_to(clamped_x, next_y, self.effective_row_count())
         return self.grid.viewport.scroll_y
     }
 
-    /// Resizes the grid viewport and propagates body dimensions to `VariableVirtualList`.
+    /// Resizes the outer grid viewport and propagates body dimensions to `DataGridState` and
+    /// `VariableVirtualList`. Non-finite or non-positive dimensions are rejected.
     @io
     pub fn resize_viewport(mut self, width: f32, height: f32) -> void {
-        if width <= 0.0 || height <= 0.0 {
+        if !is_finite_f32(width) || !is_finite_f32(height) || width <= 0.0 || height <= 0.0 {
             return
         }
-        self.grid.viewport.viewport_w = width
-        self.grid.viewport.viewport_h = height
+        self.outer_viewport_h = height
         let body_h_raw = height - self.header_height_px
-        let body_h = if body_h_raw > 1.0 { body_h_raw } else { height }
+        let body_h = if body_h_raw > 1.0 { body_h_raw } else { 1.0 }
+        self.grid.viewport.viewport_w = width
+        self.grid.viewport.viewport_h = body_h
         self.vlist.resize_viewport(width, body_h)
-        self.grid.scroll_to(self.grid.viewport.scroll_x, self.grid.viewport.scroll_y, self.effective_row_count())
+        self.scroll_to(self.grid.viewport.scroll_x, self.grid.viewport.scroll_y)
     }
 
     /// Computes the 2D virtualized window combining `DataGridState` column culling with
-    /// `VariableVirtualList` O(log N) row windowing when available.
+    /// `VariableVirtualList` O(log N) row windowing when synchronized.
     @io
     pub fn compute_visible_window(self) -> GridWindow2D {
         let total = self.effective_row_count()
         let mut win = self.grid.compute_window_2d(total)
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
+        if self.use_vlist_vertical() {
+            if self.vlist.scroll_y() != self.grid.viewport.scroll_y {
+                self.vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll { scroll_y: self.grid.viewport.scroll_y })
+            }
             let vr = self.vlist.visible_range()
             if vr.end_index > vr.first_index {
                 win.render_row_begin = vr.first_index
@@ -479,7 +650,8 @@ impl KitDataGridV2 {
         if col_index < 0 || col_index >= self.resize_bounds.len() {
             return Err(DataDenseError.OutOfBounds)
         }
-        if min_width_px <= 0.0 || max_width_px < min_width_px {
+        if !is_finite_f32(min_width_px) || !is_finite_f32(max_width_px) ||
+            min_width_px <= 0.0 || max_width_px < min_width_px {
             return Err(DataDenseError.InvalidConfig)
         }
         let _ = self.resize_bounds.set(col_index, ColumnResizeBounds {
@@ -489,6 +661,7 @@ impl KitDataGridV2 {
         let mut col = self.grid.columns.index_get(col_index)
         col.width_px = clamp_f32(col.width_px, min_width_px, max_width_px)
         let _ = self.grid.columns.set(col_index, col)
+        self.clamp_grid_scroll_offsets()
         return Ok(void)
     }
 
@@ -506,6 +679,7 @@ impl KitDataGridV2 {
         let mut col = self.grid.columns.index_get(col_index)
         col.pin = pin
         let _ = self.grid.columns.set(col_index, col)
+        self.clamp_grid_scroll_offsets()
         return true
     }
 
@@ -521,6 +695,31 @@ impl KitDataGridV2 {
         return self.set_column_pin(col_index, ColumnPin.None)
     }
 
+    fn abort_active_resize_drag(mut self, mut router: EventRouter) -> void {
+        if !self.resize_drag.active {
+            return
+        }
+        let col_idx = self.resize_drag.col_index
+        let prev_ptr = self.resize_drag.pointer_id
+        if col_idx >= 0 && col_idx < self.grid.columns.len() {
+            let mut col = self.grid.columns.index_get(col_idx)
+            col.width_px = self.resize_drag.initial_width_px
+            let _ = self.grid.columns.set(col_idx, col)
+        }
+        self.resize_drag = ColumnResizeDragState {}
+        let _ = router.release_capture(prev_ptr)
+        self.clamp_grid_scroll_offsets()
+    }
+
+    fn abort_active_cell_drag(mut self, mut router: EventRouter) -> void {
+        if !self.cell_drag.active {
+            return
+        }
+        let prev_ptr = self.cell_drag.pointer_id
+        self.cell_drag = CellDragSelectionState {}
+        let _ = router.release_capture(prev_ptr)
+    }
+
     /// Starts a column-width drag resize by acquiring Pointer Capture on the column's
     /// divider handle node through M0 `EventRouter`.
     pub fn begin_column_resize(
@@ -533,6 +732,11 @@ impl KitDataGridV2 {
         if col_index < 0 || col_index >= self.grid.columns.len() {
             return Err(DataDenseError.OutOfBounds)
         }
+        if !is_finite_f32(start_x) {
+            return Err(DataDenseError.InvalidConfig)
+        }
+        self.abort_active_cell_drag(mut router)
+        self.abort_active_resize_drag(mut router)
         let handle_id = self.resize_handle_node_id(col_index)
         let col = self.grid.columns.index_get(col_index)
         let _ = router.set_capture(pointer_id, handle_id)
@@ -561,6 +765,9 @@ impl KitDataGridV2 {
         if !self.resize_drag.active || self.resize_drag.pointer_id != pointer_id {
             return Err(DataDenseError.InvalidConfig)
         }
+        if !is_finite_f32(pointer_x) || !is_finite_f32(pointer_y) {
+            return Err(DataDenseError.InvalidConfig)
+        }
         let plan = router.dispatch_pointer(
             mut snapshot,
             pointer_id,
@@ -573,6 +780,14 @@ impl KitDataGridV2 {
             None => false,
         }
         if !target_matches {
+            let col_idx = self.resize_drag.col_index
+            if col_idx >= 0 && col_idx < self.grid.columns.len() {
+                let mut col = self.grid.columns.index_get(col_idx)
+                col.width_px = self.resize_drag.initial_width_px
+                let _ = self.grid.columns.set(col_idx, col)
+            }
+            self.resize_drag = ColumnResizeDragState {}
+            self.clamp_grid_scroll_offsets()
             return Err(DataDenseError.Cancelled)
         }
         let col_idx = self.resize_drag.col_index
@@ -582,6 +797,7 @@ impl KitDataGridV2 {
         let mut col = self.grid.columns.index_get(col_idx)
         col.width_px = next_w
         let _ = self.grid.columns.set(col_idx, col)
+        self.clamp_grid_scroll_offsets()
         return Ok(next_w)
     }
 
@@ -614,6 +830,7 @@ impl KitDataGridV2 {
             let _ = self.grid.columns.set(col_idx, col)
         }
         self.resize_drag = ColumnResizeDragState {}
+        self.clamp_grid_scroll_offsets()
         return router.release_capture(pointer_id)
     }
 
@@ -752,15 +969,19 @@ impl KitDataGridV2 {
         self.filter_specs.clear()
     }
 
-    fn row_matches_filters(self, mut store: DataWindowStore, row_index: i64) -> bool {
-        let fn_count = self.filter_specs.len()
+    fn row_matches_lower_filters(
+        self,
+        mut store: DataWindowStore,
+        lower_filters: []ColumnFilterSpec,
+        row_index: i64,
+    ) -> bool {
+        let fn_count = lower_filters.len()
         let mut fi: i64 = 0
         while fi < fn_count {
-            let spec = self.filter_specs.index_get(fi)
-            let needle = to_lower(spec.query)
-            if needle.len() > 0 {
+            let spec = lower_filters[fi]
+            if spec.query.len() > 0 {
                 let val = store.read_cell_direct(row_index, spec.col_index) ?? ""
-                if !contains(to_lower(val), needle) {
+                if !contains(to_lower(val), spec.query) {
                     return false
                 }
             }
@@ -774,6 +995,10 @@ impl KitDataGridV2 {
         let mut si: i64 = 0
         while si < sn {
             let spec = self.sort_specs.index_get(si)
+            if spec.direction.equals(SortDirection.None) {
+                si += 1
+                continue
+            }
             let va = store.read_cell_direct(row_a, spec.col_index) ?? ""
             let vb = store.read_cell_direct(row_b, spec.col_index) ?? ""
             let cmp = cmp_str_lex(va, vb)
@@ -786,7 +1011,13 @@ impl KitDataGridV2 {
             }
             si += 1
         }
-        return row_a - row_b
+        if row_a < row_b {
+            return -1
+        }
+        if row_a > row_b {
+            return 1
+        }
+        return 0
     }
 
     /// Computes filtered and multi-column stably sorted row indices over `candidate_rows`
@@ -796,11 +1027,26 @@ impl KitDataGridV2 {
         mut store: DataWindowStore,
         candidate_rows: []i64,
     ) -> Vec[i64] {
+        // Precompute lowercase filter queries once before scanning rows.
+        let mut lower_filters = Vec[ColumnFilterSpec].with_capacity(self.filter_specs.len())
+        let mut fi: i64 = 0
+        while fi < self.filter_specs.len() {
+            let f = self.filter_specs.index_get(fi)
+            let q = to_lower(f.query)
+            if q.len() > 0 {
+                lower_filters.push(ColumnFilterSpec {
+                    col_index: f.col_index,
+                    query: q,
+                })
+            }
+            fi += 1
+        }
+
         let mut out = Vec[i64].with_capacity(candidate_rows.len())
         let mut i: i64 = 0
         while i < candidate_rows.len() {
             let r = candidate_rows[i]
-            if self.row_matches_filters(mut store, r) {
+            if self.row_matches_lower_filters(mut store, lower_filters.as_slice(), r) {
                 out.push(r)
             }
             i += 1
@@ -861,20 +1107,28 @@ impl KitDataGridV2 {
     }
 
     /// Applies active sort + filter specs to `candidate_rows` and stores the projected view map.
+    /// Clears any uncommitted inline edit and clamps selection & scroll offsets to the new row count.
     pub fn refresh_view_projection(
         mut self,
         mut store: DataWindowStore,
         candidate_rows: []i64,
     ) -> i64 {
+        self.clear_edit_state()
         self.view_row_map = self.compute_view_row_indices(mut store, candidate_rows)
         self.has_view_projection = true
+        self.clamp_selection_to_bounds()
+        self.clamp_grid_scroll_offsets()
         return self.view_row_map.len()
     }
 
     /// Clears the materialized view projection and returns to direct 1:1 virtual row indexing.
+    /// Clears any uncommitted inline edit and clamps selection & scroll offsets to logical rows.
     pub fn clear_view_projection(mut self) -> void {
+        self.clear_edit_state()
         self.view_row_map.clear()
         self.has_view_projection = false
+        self.clamp_selection_to_bounds()
+        self.clamp_grid_scroll_offsets()
     }
 
     // =========================================================================
@@ -885,7 +1139,8 @@ impl KitDataGridV2 {
         return self.grid.editing
     }
 
-    /// Begins inline editing on the currently active cell without moving `store`.
+    /// Begins inline editing on the currently active cell without moving `store`,
+    /// locking the resolved source row, row key, and column index for commit safety.
     pub fn begin_edit(mut self, mut store: DataWindowStore) -> Result[void, DataDenseError] {
         let col_idx = self.grid.active_cell.col
         if col_idx < 0 || col_idx >= self.grid.columns.len() {
@@ -900,21 +1155,26 @@ impl KitDataGridV2 {
             return Err(DataDenseError.OutOfBounds)
         }
         let cur = store.read_cell_direct(src_row, col_idx) ?? ""
+        let rkey = store.row_key_at(src_row) ?? RowKey { value: builtin.lossy_to[u64](src_row) }
         self.grid.editing = true
         self.grid.edit_original = cur
         self.grid.edit_draft = cur
         self.grid.ime_phase = ImeEditPhase.Idle
         self.grid.ime_preedit = ""
+        self.editing_source_row = src_row
+        self.editing_row_key = rkey
+        self.editing_col = col_idx
         return Ok(void)
     }
 
-    /// Double-clicks `(row, col)`: selects the cell and immediately enters inline edit mode.
+    /// Double-clicks `(row, col)`: clears any prior edit, selects the cell, and enters inline edit mode.
     pub fn double_click_cell(
         mut self,
         mut store: DataWindowStore,
         row: i64,
         col: i64,
     ) -> Result[void, DataDenseError] {
+        self.clear_edit_state()
         let total = self.effective_row_count()
         self.grid.select_cell(row, col, total)?
         return self.begin_edit(mut store)
@@ -936,7 +1196,8 @@ impl KitDataGridV2 {
         self.grid.ime_composition_cancel()
     }
 
-    /// Commits the active inline edit and emits a generation-fenced `EditIntent`.
+    /// Commits the active inline edit against the source row/column locked at `begin_edit`
+    /// and emits a generation-fenced `EditIntent`.
     pub fn commit_edit(mut self, mut store: DataWindowStore) -> Result[EditIntent, DataDenseError] {
         if !self.grid.editing {
             return Err(DataDenseError.InvalidConfig)
@@ -945,13 +1206,18 @@ impl KitDataGridV2 {
         if is_composing {
             return Err(DataDenseError.ImeComposing)
         }
-        let src_row = self.resolve_source_row(self.grid.active_cell.row)
-        if src_row < 0 {
+        let src_row = self.editing_source_row
+        let col_idx = self.editing_col
+        if src_row < 0 || col_idx < 0 || col_idx >= self.grid.columns.len() {
+            self.clear_edit_state()
             return Err(DataDenseError.OutOfBounds)
         }
-        let col_idx = self.grid.active_cell.col
-        let rkey = store.row_key_at(src_row) ?? RowKey { value: builtin.lossy_to[u64](src_row) }
         let col = self.grid.columns.index_get(col_idx)
+        if !col.editable {
+            self.clear_edit_state()
+            return Err(DataDenseError.ReadOnlyCell)
+        }
+        let rkey = store.row_key_at(src_row) ?? self.editing_row_key
         self.next_edit_seq += 1
         let seq = self.next_edit_seq
         let intent = EditIntent {
@@ -967,6 +1233,9 @@ impl KitDataGridV2 {
         self.grid.editing = false
         self.grid.ime_phase = ImeEditPhase.Idle
         self.grid.ime_preedit = ""
+        self.editing_source_row = -1
+        self.editing_row_key = RowKey { value: 0 }
+        self.editing_col = -1
         self.grid.validation = ValidationOutcome {
             intent_seq: seq,
             snapshot_gen: self.grid.snapshot_gen,
@@ -998,7 +1267,7 @@ impl KitDataGridV2 {
             self.grid.ime_composition_cancel()
             return true
         }
-        self.grid.cancel_edit()
+        self.clear_edit_state()
         return true
     }
 
@@ -1007,15 +1276,24 @@ impl KitDataGridV2 {
     // =========================================================================
 
     pub fn select_cell(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.clear_edit_state()
         return self.grid.select_cell(row, col, self.effective_row_count())
     }
 
     pub fn extend_selection_to(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.clear_edit_state()
         return self.grid.extend_selection_to(row, col, self.effective_row_count())
     }
 
     pub fn handle_key(mut self, key: GridNavKey, shift: bool) -> Result[bool, DataDenseError] {
-        return self.grid.handle_key(key, shift, self.effective_row_count())
+        let was_editing = self.grid.editing
+        let res = self.grid.handle_key(key, shift, self.effective_row_count())
+        if was_editing && !self.grid.editing {
+            self.editing_source_row = -1
+            self.editing_row_key = RowKey { value: 0 }
+            self.editing_col = -1
+        }
+        return res
     }
 
     /// Starts a pointer-drag rectangular cell selection using M0 `EventRouter` Pointer Capture.
@@ -1026,6 +1304,9 @@ impl KitDataGridV2 {
         row: i64,
         col: i64,
     ) -> Result[void, DataDenseError] {
+        self.clear_edit_state()
+        self.abort_active_resize_drag(mut router)
+        self.abort_active_cell_drag(mut router)
         self.grid.select_cell(row, col, self.effective_row_count())?
         let _ = router.set_capture(pointer_id, self.root_node_id)
         self.cell_drag = CellDragSelectionState {
@@ -1052,6 +1333,7 @@ impl KitDataGridV2 {
             None => false,
         }
         if !cap_ok {
+            self.cell_drag = CellDragSelectionState {}
             return Err(DataDenseError.Cancelled)
         }
         return self.grid.extend_selection_to(row, col, self.effective_row_count())
@@ -1071,6 +1353,7 @@ impl KitDataGridV2 {
     }
 
     /// Exports the active rectangular selection as TSV, respecting `max_bytes` and view projection.
+    /// Returns `Ok("")` on an empty grid (`effective_row_count() <= 0`).
     pub fn export_selection_tsv(
         self,
         mut store: DataWindowStore,
@@ -1079,14 +1362,23 @@ impl KitDataGridV2 {
         if max_bytes <= 0 {
             return Err(DataDenseError.InvalidConfig)
         }
-        let (tl, br) = self.grid.selection.normalized()
+        let total = self.effective_row_count()
+        let cols = self.grid.columns.len()
+        if total <= 0 || cols <= 0 {
+            return Ok("")
+        }
+        let (tl_raw, br_raw) = self.grid.selection.normalized()
+        let r0 = clamp_i64(tl_raw.row, 0, total - 1)
+        let r1 = clamp_i64(br_raw.row, 0, total - 1)
+        let c0 = clamp_i64(tl_raw.col, 0, cols - 1)
+        let c1 = clamp_i64(br_raw.col, 0, cols - 1)
         let mut buf = Buf.new()
-        let mut r = tl.row
-        while r <= br.row {
+        let mut r = r0
+        while r <= r1 {
             let src_row = self.resolve_source_row(r)
-            let mut c = tl.col
-            while c <= br.col {
-                if c > tl.col { buf.push_str("\t") }
+            let mut c = c0
+            while c <= c1 {
+                if c > c0 { buf.push_str("\t") }
                 let val = if src_row >= 0 { store.read_cell_direct(src_row, c) ?? "" } else { "" }
                 buf.push_str(val)
                 if buf.len() > max_bytes {
@@ -1094,7 +1386,7 @@ impl KitDataGridV2 {
                 }
                 c += 1
             }
-            if r < br.row { buf.push_str("\n") }
+            if r < r1 { buf.push_str("\n") }
             r += 1
         }
         let out = buf.finish()
@@ -1102,6 +1394,7 @@ impl KitDataGridV2 {
     }
 
     /// Exports the active rectangular selection as RFC 4180 CSV, respecting `max_bytes`.
+    /// Returns `Ok("")` on an empty grid (`effective_row_count() <= 0`).
     pub fn export_selection_csv(
         self,
         mut store: DataWindowStore,
@@ -1110,14 +1403,23 @@ impl KitDataGridV2 {
         if max_bytes <= 0 {
             return Err(DataDenseError.InvalidConfig)
         }
-        let (tl, br) = self.grid.selection.normalized()
+        let total = self.effective_row_count()
+        let cols = self.grid.columns.len()
+        if total <= 0 || cols <= 0 {
+            return Ok("")
+        }
+        let (tl_raw, br_raw) = self.grid.selection.normalized()
+        let r0 = clamp_i64(tl_raw.row, 0, total - 1)
+        let r1 = clamp_i64(br_raw.row, 0, total - 1)
+        let c0 = clamp_i64(tl_raw.col, 0, cols - 1)
+        let c1 = clamp_i64(br_raw.col, 0, cols - 1)
         let mut buf = Buf.new()
-        let mut r = tl.row
-        while r <= br.row {
+        let mut r = r0
+        while r <= r1 {
             let src_row = self.resolve_source_row(r)
-            let mut c = tl.col
-            while c <= br.col {
-                if c > tl.col { buf.push_str(",") }
+            let mut c = c0
+            while c <= c1 {
+                if c > c0 { buf.push_str(",") }
                 let val = if src_row >= 0 { store.read_cell_direct(src_row, c) ?? "" } else { "" }
                 buf.push_str(format_csv_field(val))
                 if buf.len() > max_bytes {
@@ -1125,7 +1427,7 @@ impl KitDataGridV2 {
                 }
                 c += 1
             }
-            if r < br.row { buf.push_str("\n") }
+            if r < r1 { buf.push_str("\n") }
             r += 1
         }
         let out = buf.finish()
@@ -1134,15 +1436,22 @@ impl KitDataGridV2 {
 
     /// Packages the active rectangular selection into `x.ui.TransferData` with both the structured
     /// MIME (`text/tab-separated-values` or `text/csv`) and `text/plain` fallback.
+    /// Rejects empty grids or empty payloads.
     pub fn build_clipboard_transfer_data(
         self,
         mut store: DataWindowStore,
         format: CopyExportFormat,
         max_bytes: i64,
     ) -> Result[TransferData, DataDenseError] {
+        if self.effective_row_count() <= 0 {
+            return Err(DataDenseError.OutOfBounds)
+        }
         let payload = match format {
             .Tsv => self.export_selection_tsv(mut store, max_bytes)?,
             .Csv => self.export_selection_csv(mut store, max_bytes)?,
+        }
+        if payload.len() == 0 {
+            return Err(DataDenseError.InvalidConfig)
         }
         let primary_bytes = Bytes.from_str(payload) catch {
             return Err(DataDenseError.BudgetExceeded)
@@ -1164,7 +1473,54 @@ impl KitDataGridV2 {
         return Ok(TransferData { items: move items })
     }
 
-    /// One-click copy of the rectangular selection as TSV or CSV into `AsyncClipboardService`.
+    /// Production clipboard write path: builds a dual-MIME (`format.mime()` + `text/plain`)
+    /// `TransferData` envelope and writes it to the host `x.ui.Transfer` endpoint.
+    @io
+    pub fn write_selection_to_transfer(
+        self,
+        mut store: DataWindowStore,
+        transfer: Transfer,
+        format: CopyExportFormat,
+        max_bytes: i64,
+    ) -> Result[ClipboardWrite, TransferError] {
+        if max_bytes <= 0 {
+            return Err(TransferError.InvalidData)
+        }
+        if self.effective_row_count() <= 0 {
+            return Err(TransferError.Empty)
+        }
+        let payload_res = match format {
+            .Tsv => self.export_selection_tsv(mut store, max_bytes),
+            .Csv => self.export_selection_csv(mut store, max_bytes),
+        }
+        let payload = match payload_res {
+            Ok(s) => s,
+            Err(e) => {
+                return match e {
+                    .BudgetExceeded => Err(TransferError.ExceedsLimit),
+                    _ => Err(TransferError.InvalidData),
+                }
+            },
+        }
+        if payload.len() == 0 {
+            return Err(TransferError.Empty)
+        }
+        let td = match self.build_clipboard_transfer_data(mut store, format, max_bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                return match e {
+                    .BudgetExceeded => Err(TransferError.ExceedsLimit),
+                    _ => Err(TransferError.InvalidData),
+                }
+            },
+        }
+        return transfer.write_clipboard(move td)
+    }
+
+    /// Headless unit-test helper (`ClipboardBackendMode.ExplicitMemoryTest` only):
+    /// seeds `AsyncClipboardService` memory test storage with the exported selection.
+    /// In `ClipboardBackendMode.NativeHost`, returns `Err(TransferError.Unavailable)` by design;
+    /// production code MUST use `write_selection_to_transfer`.
     @io
     pub fn copy_selection_to_clipboard(
         self,
@@ -1173,6 +1529,12 @@ impl KitDataGridV2 {
         format: CopyExportFormat,
         max_bytes: i64,
     ) -> Result[String, TransferError] {
+        if max_bytes <= 0 {
+            return Err(TransferError.InvalidData)
+        }
+        if self.effective_row_count() <= 0 {
+            return Err(TransferError.Empty)
+        }
         let payload_res = match format {
             .Tsv => self.export_selection_tsv(mut store, max_bytes),
             .Csv => self.export_selection_csv(mut store, max_bytes),
@@ -1211,104 +1573,147 @@ impl KitDataGridV2 {
     }
 
     fn ensure_pane_nodes(mut self, mut scene: SceneGraph, theme: KitThemeTokens) -> bool {
-        if self.mounted_panes && scene.contains(self.root_node_id) {
-            let _ = scene.set_scroll_offset(self.center_pane_node_id(), self.grid.viewport.scroll_x, 0.0)
-            return true
+        let root_style = NodePaintStyle {
+            background_rgba: theme.canvas_rgba,
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
         }
+        let side_pane_style = NodePaintStyle {
+            background_rgba: theme.surface_rgba,
+            border_rgba: theme.border_rgba,
+            border_width: 1.0,
+        }
+        let center_pane_style = NodePaintStyle {
+            background_rgba: theme.canvas_rgba,
+        }
+
         if !scene.contains(self.root_node_id) {
             let mut root = SceneNode.new(self.root_node_id, 0)
             root.clips_children = true
-            root.style = NodePaintStyle {
-                background_rgba: theme.canvas_rgba,
-                border_rgba: theme.border_rgba,
-                border_width: 1.0,
-            }
+            root.style = root_style
             if !scene.insert_node(root) {
                 return false
             }
+        } else {
+            let _ = scene.set_style(self.root_node_id, root_style)
         }
+
         let left_id = self.left_pane_node_id()
         if !scene.contains(left_id) {
             let mut left = SceneNode.new(left_id, self.root_node_id)
             left.clips_children = true
             left.z_order = 2
             left.has_explicit_z = true
-            left.style = NodePaintStyle {
-                background_rgba: theme.surface_rgba,
-                border_rgba: theme.border_rgba,
-                border_width: 1.0,
-            }
+            left.style = side_pane_style
             if !scene.insert_node(left) {
                 return false
             }
+        } else {
+            let _ = scene.set_style(left_id, side_pane_style)
         }
+
+        // Center pane keeps scroll_x = 0.0 / scroll_y = 0.0 because LayoutSnapshot already
+        // emits viewport-space logical coordinates for direct EventRouter hit-testing and
+        // single-pass SceneRenderer painting (avoiding double scroll subtraction).
         let center_id = self.center_pane_node_id()
         if !scene.contains(center_id) {
             let mut center = SceneNode.new(center_id, self.root_node_id)
             center.clips_children = true
             center.z_order = 1
             center.has_explicit_z = true
-            center.scroll_x = self.grid.viewport.scroll_x
-            center.style = NodePaintStyle {
-                background_rgba: theme.canvas_rgba,
-            }
+            center.scroll_x = 0.0
+            center.scroll_y = 0.0
+            center.style = center_pane_style
             if !scene.insert_node(center) {
                 return false
             }
         } else {
-            let _ = scene.set_scroll_offset(center_id, self.grid.viewport.scroll_x, 0.0)
+            let _ = scene.set_style(center_id, center_pane_style)
+            if let Some(existing_center) = scene.get_node(center_id) {
+                if existing_center.scroll_x != 0.0 || existing_center.scroll_y != 0.0 {
+                    let _ = scene.set_scroll_offset(center_id, 0.0, 0.0)
+                }
+            }
         }
+
         let right_id = self.right_pane_node_id()
         if !scene.contains(right_id) {
             let mut right = SceneNode.new(right_id, self.root_node_id)
             right.clips_children = true
             right.z_order = 2
             right.has_explicit_z = true
-            right.style = NodePaintStyle {
-                background_rgba: theme.surface_rgba,
-                border_rgba: theme.border_rgba,
-                border_width: 1.0,
-            }
+            right.style = side_pane_style
             if !scene.insert_node(right) {
                 return false
             }
+        } else {
+            let _ = scene.set_style(right_id, side_pane_style)
         }
+
         self.mounted_panes = true
         return true
     }
 
-    fn clear_dynamic_scene_nodes(mut self, mut scene: SceneGraph) -> void {
-        let mut i: i64 = 0
-        while i < self.mounted_dynamic_ids.len() {
-            let nid = self.mounted_dynamic_ids.index_get(i)
+    /// Updates an existing dynamic node in place when its `parent_id` is unchanged (zero
+    /// tombstone allocation), or inserts/re-parents only when new or moved across panes.
+    /// Returns `(mounted_ok, was_reused)`.
+    fn upsert_dynamic_node(
+        self,
+        mut scene: SceneGraph,
+        node: SceneNode,
+        mut next_active: Vec[u64],
+        mut active_set: HashSet[u64],
+    ) -> (bool, bool) {
+        let nid = node.node_id
+        if let Some(existing) = scene.get_node(nid) {
+            if existing.parent_id == node.parent_id {
+                let _ = scene.set_style(nid, node.style)
+                if existing.z_order != node.z_order || !existing.has_explicit_z {
+                    let _ = scene.set_z_order(nid, node.z_order)
+                }
+                next_active.push(nid)
+                let _ = active_set.insert(nid)
+                return (true, true)
+            }
             let _ = scene.remove_node(nid)
-            i += 1
         }
-        self.mounted_dynamic_ids.clear()
+        if scene.insert_node(node) {
+            next_active.push(nid)
+            let _ = active_set.insert(nid)
+            return (true, false)
+        }
+        return (false, false)
     }
 
     fn mount_pane_columns(
-        mut self,
+        self,
         mut scene: SceneGraph,
         mut store: DataWindowStore,
         pane_id: u64,
+        pin: ColumnPin,
         col_indices: []i64,
         row_begin: i64,
         row_end: i64,
         sel_tl: CellCoord,
         sel_br: CellCoord,
+        has_selection: bool,
         theme: KitThemeTokens,
-        start_cell_slot: i64,
-    ) -> (i64, i64, i64, i64) {
-        let mut next_cell_slot = start_cell_slot
+        mut next_active: Vec[u64],
+        mut active_set: HashSet[u64],
+    ) -> (i64, i64, i64, i64, i64) {
+        let mut cell_slot: i64 = 0
         let mut headers: i64 = 0
         let mut handles: i64 = 0
         let mut cells: i64 = 0
+        let mut reused: i64 = 0
+        let mut inserted: i64 = 0
         let mut ci: i64 = 0
         while ci < col_indices.len() {
             let col_idx = col_indices[ci]
             let hid = self.header_node_id(col_idx)
             let mut hnode = SceneNode.new(hid, pane_id)
+            hnode.z_order = Z_HEADER
+            hnode.has_explicit_z = true
             hnode.style = NodePaintStyle {
                 background_rgba: theme.raised_rgba,
                 border_rgba: theme.border_rgba,
@@ -1319,32 +1724,35 @@ impl KitDataGridV2 {
                 text_offset_x: 8.0,
                 text_offset_y: 8.0,
             }
-            if scene.insert_node(hnode) {
-                self.mounted_dynamic_ids.push(hid)
+            let (h_ok, h_reused) = self.upsert_dynamic_node(mut scene, hnode, mut next_active, mut active_set)
+            if h_ok {
                 headers += 1
+                if h_reused { reused += 1 } else { inserted += 1 }
             }
 
             let rid = self.resize_handle_node_id(col_idx)
             let mut rnode = SceneNode.new(rid, pane_id)
-            rnode.z_order = 3
+            rnode.z_order = Z_RESIZE_HANDLE
             rnode.has_explicit_z = true
             let is_resizing = self.resize_drag.active && self.resize_drag.col_index == col_idx
             rnode.style = NodePaintStyle {
                 background_rgba: if is_resizing { theme.focus_ring_rgba } else { theme.border_rgba },
             }
-            if scene.insert_node(rnode) {
-                self.mounted_dynamic_ids.push(rid)
+            let (r_ok, r_reused) = self.upsert_dynamic_node(mut scene, rnode, mut next_active, mut active_set)
+            if r_ok {
                 handles += 1
+                if r_reused { reused += 1 } else { inserted += 1 }
             }
 
             let col = self.grid.columns.index_get(col_idx)
             let mut r = row_begin
             while r < row_end {
                 let src_row = self.resolve_source_row(r)
-                let is_active = r == self.grid.active_cell.row && col_idx == self.grid.active_cell.col
-                let is_selected = r >= sel_tl.row && r <= sel_br.row &&
+                let is_active = has_selection && r == self.grid.active_cell.row && col_idx == self.grid.active_cell.col
+                let is_selected = has_selection && r >= sel_tl.row && r <= sel_br.row &&
                     col_idx >= sel_tl.col && col_idx <= sel_br.col
-                let is_editing_cell = is_active && self.grid.editing
+                let is_editing_cell = self.grid.editing &&
+                    src_row >= 0 && src_row == self.editing_source_row && col_idx == self.editing_col
                 let raw_text = if is_editing_cell {
                     self.grid.edit_draft + self.grid.ime_preedit
                 } else if src_row >= 0 {
@@ -1365,8 +1773,10 @@ impl KitDataGridV2 {
                 let bw: f32 = if is_active { 2.0 } else { 1.0 }
                 let fg = if !col.editable { theme.muted_text_rgba } else { theme.text_rgba }
 
-                let cid = self.cell_node_id(next_cell_slot)
+                let cid = self.pane_cell_node_id(pin, cell_slot)
                 let mut cnode = SceneNode.new(cid, pane_id)
+                cnode.z_order = Z_CELL
+                cnode.has_explicit_z = true
                 cnode.style = NodePaintStyle {
                     background_rgba: bg,
                     border_rgba: border,
@@ -1377,21 +1787,22 @@ impl KitDataGridV2 {
                     text_offset_x: 8.0,
                     text_offset_y: 4.0,
                 }
-                if scene.insert_node(cnode) {
-                    self.mounted_dynamic_ids.push(cid)
+                let (c_ok, c_reused) = self.upsert_dynamic_node(mut scene, cnode, mut next_active, mut active_set)
+                if c_ok {
                     cells += 1
+                    if c_reused { reused += 1 } else { inserted += 1 }
                 }
-                next_cell_slot += 1
+                cell_slot += 1
                 r += 1
             }
             ci += 1
         }
-        return (headers, handles, cells, next_cell_slot)
+        return (headers, handles, cells, reused, inserted)
     }
 
     /// Emits ONLY the visible 2D viewport slice (visible rows × left-pinned/visible-scrollable/
     /// right-pinned columns) into `SceneGraph` with independent `clips_children` layers for
-    /// left-pinned, center-scrollable, and right-pinned panes.
+    /// left-pinned, center-scrollable, and right-pinned panes, reusing existing slots in place.
     @io
     pub fn mount_scene(
         mut self,
@@ -1402,49 +1813,72 @@ impl KitDataGridV2 {
         if !self.ensure_pane_nodes(mut scene, theme) {
             return GridSceneMountSummary {}
         }
-        self.clear_dynamic_scene_nodes(mut scene)
         let win = self.compute_visible_window()
         let (sel_tl, sel_br) = self.grid.selection.normalized()
+        let has_selection = self.effective_row_count() > 0
 
-        let mut next_slot: i64 = 0
-        let (lh, lr, lc, s1) = self.mount_pane_columns(
+        let mut next_active = Vec[u64].with_capacity(self.mounted_dynamic_ids.len() + 32)
+        let mut active_set = HashSet[u64].new()
+
+        let (lh, lr, lc, l_reused, l_ins) = self.mount_pane_columns(
             mut scene,
             mut store,
             self.left_pane_node_id(),
+            ColumnPin.Left,
             win.left_pinned_cols.as_slice(),
             win.visible_row_begin,
             win.visible_row_end,
             sel_tl,
             sel_br,
+            has_selection,
             theme,
-            next_slot,
+            mut next_active,
+            mut active_set,
         )
-        next_slot = s1
-        let (ch, cr, cc, s2) = self.mount_pane_columns(
+        let (ch, cr, cc, c_reused, c_ins) = self.mount_pane_columns(
             mut scene,
             mut store,
             self.center_pane_node_id(),
+            ColumnPin.None,
             win.scrollable_cols.as_slice(),
             win.visible_row_begin,
             win.visible_row_end,
             sel_tl,
             sel_br,
+            has_selection,
             theme,
-            next_slot,
+            mut next_active,
+            mut active_set,
         )
-        next_slot = s2
-        let (rh, rr, rc, _) = self.mount_pane_columns(
+        let (rh, rr, rc, r_reused, r_ins) = self.mount_pane_columns(
             mut scene,
             mut store,
             self.right_pane_node_id(),
+            ColumnPin.Right,
             win.right_pinned_cols.as_slice(),
             win.visible_row_begin,
             win.visible_row_end,
             sel_tl,
             sel_br,
+            has_selection,
             theme,
-            next_slot,
+            mut next_active,
+            mut active_set,
         )
+
+        // Remove only nodes from the previous frame that are no longer visible.
+        let mut removed: i64 = 0
+        let mut i: i64 = 0
+        while i < self.mounted_dynamic_ids.len() {
+            let old_id = self.mounted_dynamic_ids.index_get(i)
+            if !active_set.contains(old_id) {
+                if scene.remove_node(old_id) {
+                    removed += 1
+                }
+            }
+            i += 1
+        }
+        self.mounted_dynamic_ids = move next_active
 
         return GridSceneMountSummary {
             root_node_id: self.root_node_id,
@@ -1459,11 +1893,91 @@ impl KitDataGridV2 {
             mounted_header_nodes: lh + ch + rh,
             mounted_handle_nodes: lr + cr + rr,
             mounted_cell_nodes: lc + cc + rc,
+            reused_dynamic_nodes: l_reused + c_reused + r_reused,
+            inserted_dynamic_nodes: l_ins + c_ins + r_ins,
+            removed_dynamic_nodes: removed,
         }
     }
 
-    /// Builds a matching `LayoutSnapshot` with clipped pane boxes, header boxes, and column
-    /// resize divider handles for M0 `EventRouter` hit-testing and Pointer Capture.
+    fn emit_pane_layout_boxes(
+        self,
+        mut snap: LayoutSnapshot,
+        pane_u32: u32,
+        pin: ColumnPin,
+        col_indices: []i64,
+        start_x: f32,
+        row_begin: i64,
+        row_end: i64,
+    ) -> void {
+        let hw = self.resize_handle_width_px
+        let hh = self.header_height_px
+        let row_h = self.grid.viewport.row_height_px
+        let scroll_y = self.grid.viewport.scroll_y
+
+        let mut x_cursor = start_x
+        let mut cell_slot: i64 = 0
+        let mut i: i64 = 0
+        while i < col_indices.len() {
+            let ci = col_indices[i]
+            let w = self.grid.columns.index_get(ci).width_px
+            let _ = snap.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](self.header_node_id(ci)),
+                parent_id: pane_u32,
+                flags: 1,
+                z_index: Z_HEADER,
+                x: x_cursor,
+                y: 0.0,
+                width: w,
+                height: hh,
+                content_x: x_cursor,
+                content_y: 0.0,
+                content_width: w,
+                content_height: hh,
+            })
+            let hx = if x_cursor + w - hw > x_cursor { x_cursor + w - hw } else { x_cursor }
+            let _ = snap.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](self.resize_handle_node_id(ci)),
+                parent_id: pane_u32,
+                flags: 1,
+                z_index: Z_RESIZE_HANDLE,
+                x: hx,
+                y: 0.0,
+                width: hw,
+                height: hh,
+                content_x: hx,
+                content_y: 0.0,
+                content_width: hw,
+                content_height: hh,
+            })
+            let mut r = row_begin
+            while r < row_end {
+                let row_top_y = builtin.lossy_to[f32](r) * row_h
+                let cell_y = hh + row_top_y - scroll_y
+                let _ = snap.push(LayoutBoxC {
+                    node_id: builtin.lossy_to[u32](self.pane_cell_node_id(pin, cell_slot)),
+                    parent_id: pane_u32,
+                    flags: 1,
+                    z_index: Z_CELL,
+                    x: x_cursor,
+                    y: cell_y,
+                    width: w,
+                    height: row_h,
+                    content_x: x_cursor,
+                    content_y: cell_y,
+                    content_width: w,
+                    content_height: row_h,
+                })
+                cell_slot += 1
+                r += 1
+            }
+            x_cursor += w
+            i += 1
+        }
+    }
+
+    /// Builds a matching `LayoutSnapshot` with clipped pane boxes, header boxes, column
+    /// resize divider handles, and all visible cell boxes in viewport logical coordinates
+    /// for M0 `SceneRenderer` painting and `EventRouter` hit-testing / Pointer Capture.
     @io
     pub fn build_layout_snapshot(self) -> LayoutSnapshot {
         let mut snap = LayoutSnapshot.new()
@@ -1474,7 +1988,7 @@ impl KitDataGridV2 {
         let right_u32 = builtin.lossy_to[u32](self.right_pane_node_id())
 
         let vp_w = self.grid.viewport.viewport_w
-        let vp_h = self.grid.viewport.viewport_h
+        let vp_h = self.outer_viewport_h
         let left_w = win.left_pinned_width_px
         let right_w = win.right_pinned_width_px
         let center_w_raw = vp_w - left_w - right_w
@@ -1538,41 +2052,18 @@ impl KitDataGridV2 {
             content_height: vp_h,
         })
 
-        // Emit header + resize handle boxes for each pane.
-        let hw = self.resize_handle_width_px
-        let hh = self.header_height_px
+        // Left-pinned pane headers, resize handles, and visible cells.
+        self.emit_pane_layout_boxes(
+            mut snap,
+            left_u32,
+            ColumnPin.Left,
+            win.left_pinned_cols.as_slice(),
+            0.0,
+            win.visible_row_begin,
+            win.visible_row_end,
+        )
 
-        let mut x_cursor: f32 = 0.0
-        let mut i: i64 = 0
-        while i < win.left_pinned_cols.len() {
-            let ci = win.left_pinned_cols.index_get(i)
-            let w = self.grid.columns.index_get(ci).width_px
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.header_node_id(ci)),
-                parent_id: left_u32,
-                flags: 1,
-                z_index: 2,
-                x: x_cursor,
-                y: 0.0,
-                width: w,
-                height: hh,
-            })
-            let hx = if x_cursor + w - hw > x_cursor { x_cursor + w - hw } else { x_cursor }
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.resize_handle_node_id(ci)),
-                parent_id: left_u32,
-                flags: 1,
-                z_index: 3,
-                x: hx,
-                y: 0.0,
-                width: hw,
-                height: hh,
-            })
-            x_cursor += w
-            i += 1
-        }
-
-        // Scrollable columns: compute cumulative offset in scrollable track, shifted by scroll_x.
+        // Scrollable columns: cumulative offset in scrollable track shifted by scroll_x.
         let mut scroll_offset_x: f32 = 0.0
         let mut c_all: i64 = 0
         let first_vis_scroll = if win.scrollable_cols.len() > 0 { win.scrollable_cols.index_get(0) } else { -1 }
@@ -1586,65 +2077,27 @@ impl KitDataGridV2 {
             }
             c_all += 1
         }
-        x_cursor = left_w + scroll_offset_x - self.grid.viewport.scroll_x
-        i = 0
-        while i < win.scrollable_cols.len() {
-            let ci = win.scrollable_cols.index_get(i)
-            let w = self.grid.columns.index_get(ci).width_px
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.header_node_id(ci)),
-                parent_id: center_u32,
-                flags: 1,
-                z_index: 1,
-                x: x_cursor,
-                y: 0.0,
-                width: w,
-                height: hh,
-            })
-            let hx = if x_cursor + w - hw > x_cursor { x_cursor + w - hw } else { x_cursor }
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.resize_handle_node_id(ci)),
-                parent_id: center_u32,
-                flags: 1,
-                z_index: 3,
-                x: hx,
-                y: 0.0,
-                width: hw,
-                height: hh,
-            })
-            x_cursor += w
-            i += 1
-        }
+        let center_start_x = left_w + scroll_offset_x - self.grid.viewport.scroll_x
+        self.emit_pane_layout_boxes(
+            mut snap,
+            center_u32,
+            ColumnPin.None,
+            win.scrollable_cols.as_slice(),
+            center_start_x,
+            win.visible_row_begin,
+            win.visible_row_end,
+        )
 
-        x_cursor = left_w + center_w
-        i = 0
-        while i < win.right_pinned_cols.len() {
-            let ci = win.right_pinned_cols.index_get(i)
-            let w = self.grid.columns.index_get(ci).width_px
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.header_node_id(ci)),
-                parent_id: right_u32,
-                flags: 1,
-                z_index: 2,
-                x: x_cursor,
-                y: 0.0,
-                width: w,
-                height: hh,
-            })
-            let hx = if x_cursor + w - hw > x_cursor { x_cursor + w - hw } else { x_cursor }
-            let _ = snap.push(LayoutBoxC {
-                node_id: builtin.lossy_to[u32](self.resize_handle_node_id(ci)),
-                parent_id: right_u32,
-                flags: 1,
-                z_index: 3,
-                x: hx,
-                y: 0.0,
-                width: hw,
-                height: hh,
-            })
-            x_cursor += w
-            i += 1
-        }
+        // Right-pinned pane headers, resize handles, and visible cells.
+        self.emit_pane_layout_boxes(
+            mut snap,
+            right_u32,
+            ColumnPin.Right,
+            win.right_pinned_cols.as_slice(),
+            left_w + center_w,
+            win.visible_row_begin,
+            win.visible_row_end,
+        )
 
         return move snap
     }
