@@ -64,7 +64,7 @@ def ui_env(ui_tool: Path, scratch: Path) -> dict[str, str]:
 
 
 def send_raw_request(port: int, raw_request: bytes) -> tuple[str, dict[str, str], bytes, bytes]:
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+    with socket.create_connection(("localhost", port), timeout=10) as sock:
         sock.settimeout(10)
         sock.sendall(raw_request)
         chunks = []
@@ -87,7 +87,7 @@ def send_raw_request(port: int, raw_request: bytes) -> tuple[str, dict[str, str]
 
 
 def http_request(port: int, method: str, target: str) -> tuple[str, dict[str, str], bytes, bytes]:
-    payload = f"{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+    payload = f"{method} {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
     return send_raw_request(port, payload)
 
 
