@@ -160,6 +160,8 @@ struct SignalSlot {
     generation: u32 = 1,
     revision: u64 = 1,
     value: StateValue = StateValue.Empty,
+    first_out_edge: i64 = -1,
+    out_edge_count: i64 = 0,
 }
 
 struct ComputedSlot {
@@ -173,6 +175,10 @@ struct ComputedSlot {
     last_eval_epoch: u64 = 0,
     value: StateValue = StateValue.Empty,
     eval: @pure @no_suspend fn([]StateValue) -> StateValue,
+    first_out_edge: i64 = -1,
+    out_edge_count: i64 = 0,
+    first_in_edge: i64 = -1,
+    in_edge_count: i64 = 0,
 }
 
 struct EffectSlot {
@@ -183,6 +189,8 @@ struct EffectSlot {
     last_run_epoch: u64 = 0,
     has_callback: bool = false,
     callback: @pure @no_suspend fn(EffectId, u64, []StateValue) -> void,
+    first_in_edge: i64 = -1,
+    in_edge_count: i64 = 0,
 }
 
 struct ScopeSlot {
@@ -203,6 +211,10 @@ struct DepEdge {
     dst_gen: u32 = 0,
     arg_pos: i64 = 0,
     seen_rev: u64 = 0,
+    next_out_edge: i64 = -1,
+    prev_out_edge: i64 = -1,
+    next_in_edge: i64 = -1,
+    prev_in_edge: i64 = -1,
 }
 
 struct ScopeMember {
@@ -804,19 +816,7 @@ impl StateRuntime {
 
     /// Returns the number of live downstream subscribers attached to `dep`.
     pub fn subscriber_count(self, dep: DepId) -> i64 {
-        let kind = dep_kind(dep)
-        let idx = dep_index(dep)
-        let dep_gen = dep_generation(dep)
-        let mut count: i64 = 0
-        let mut i: i64 = 0
-        while i < self.edges.len() {
-            let e = self.edges.index_get(i)
-            if e.alive && e.src_kind == kind && e.src_idx == idx && e.src_gen == dep_gen {
-                count += 1
-            }
-            i += 1
-        }
-        return count
+        return self.source_out_edge_count(dep)
     }
 
     // -------------------------------------------------------------------------
@@ -885,6 +885,12 @@ impl StateRuntime {
     }
 
     fn add_edge_unchecked(mut self, src: DepId, dst_kind: u8, dst_idx: u32, dst_gen: u32, arg_pos: i64) {
+        let mut edge_idx = self.edges.len()
+        if let Some(free_idx) = self.free_edges.pop() {
+            edge_idx = free_idx
+        }
+        let out_head = self.source_first_out_edge(src)
+        let in_head = self.dest_first_in_edge(dst_kind, dst_idx, dst_gen)
         let edge = DepEdge {
             alive: true,
             src_kind: dep_kind(src),
@@ -895,51 +901,245 @@ impl StateRuntime {
             dst_gen: dst_gen,
             arg_pos: arg_pos,
             seen_rev: 0,
+            next_out_edge: out_head,
+            prev_out_edge: -1,
+            next_in_edge: in_head,
+            prev_in_edge: -1,
         }
-        if let Some(free_idx) = self.free_edges.pop() {
-            let _ = self.edges.set(free_idx, edge)
-            return
+        if edge_idx < self.edges.len() {
+            let _ = self.edges.set(edge_idx, edge)
+        } else {
+            self.edges.push(edge)
         }
-        self.edges.push(edge)
+        if out_head >= 0 {
+            let mut old = self.edges.index_get(out_head)
+            old.prev_out_edge = edge_idx
+            let _ = self.edges.set(out_head, old)
+        }
+        self.set_source_first_out_edge(src, edge_idx)
+        self.increment_source_out_edge_count(src)
+        if in_head >= 0 {
+            let mut old = self.edges.index_get(in_head)
+            old.prev_in_edge = edge_idx
+            let _ = self.edges.set(in_head, old)
+        }
+        self.set_dest_first_in_edge(dst_kind, dst_idx, dst_gen, edge_idx)
+        self.increment_dest_in_edge_count(dst_kind, dst_idx, dst_gen)
     }
 
     fn count_dest_edges(self, dst_kind: u8, dst_idx: u32, dst_gen: u32) -> i64 {
-        let mut count: i64 = 0
-        let mut i: i64 = 0
-        while i < self.edges.len() {
-            let e = self.edges.index_get(i)
-            if e.alive && e.dst_kind == dst_kind && e.dst_idx == dst_idx && e.dst_gen == dst_gen {
-                count += 1
-            }
-            i += 1
-        }
-        return count
+        return self.dest_in_edge_count(dst_kind, dst_idx, dst_gen)
     }
 
     fn unlink_edges_for_dest(mut self, dst_kind: u8, dst_idx: u32, dst_gen: u32) {
-        let mut i: i64 = 0
-        while i < self.edges.len() {
-            let mut e = self.edges.index_get(i)
-            if e.alive && e.dst_kind == dst_kind && e.dst_idx == dst_idx && e.dst_gen == dst_gen {
-                e.alive = false
-                let _ = self.edges.set(i, e)
-                self.free_edges.push(i)
-            }
-            i += 1
+        let mut edge_idx = self.dest_first_in_edge(dst_kind, dst_idx, dst_gen)
+        while edge_idx >= 0 {
+            let next = self.edges.index_get(edge_idx).next_in_edge
+            self.unlink_edge(edge_idx)
+            edge_idx = next
         }
     }
 
     fn unlink_edges_for_source(mut self, src_kind: u8, src_idx: u32, src_gen: u32) {
-        let mut i: i64 = 0
-        while i < self.edges.len() {
-            let mut e = self.edges.index_get(i)
-            if e.alive && e.src_kind == src_kind && e.src_idx == src_idx && e.src_gen == src_gen {
-                e.alive = false
-                let _ = self.edges.set(i, e)
-                self.free_edges.push(i)
-            }
-            i += 1
+        let mut edge_idx = self.source_first_out_edge_by_parts(src_kind, src_idx, src_gen)
+        while edge_idx >= 0 {
+            let next = self.edges.index_get(edge_idx).next_out_edge
+            self.unlink_edge(edge_idx)
+            edge_idx = next
         }
+    }
+
+    fn source_first_out_edge(self, src: DepId) -> i64 {
+        return match src {
+            .Signal(id) => self.source_first_out_edge_by_parts(NODE_SIGNAL, id.index, id.generation),
+            .Computed(id) => self.source_first_out_edge_by_parts(NODE_COMPUTED, id.index, id.generation),
+        }
+    }
+
+    fn source_first_out_edge_by_parts(self, kind: u8, idx: u32, gen: u32) -> i64 {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_SIGNAL && i >= 0 && i < self.signals.len() {
+            let slot = self.signals.index_get(i)
+            if slot.alive && slot.generation == gen { return slot.first_out_edge }
+        }
+        if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            let slot = self.computeds.index_get(i)
+            if slot.alive && slot.generation == gen { return slot.first_out_edge }
+        }
+        return -1
+    }
+
+    fn source_out_edge_count(self, src: DepId) -> i64 {
+        return match src {
+            .Signal(id) => {
+                let i = builtin.to[i64](id.index)
+                if i >= 0 && i < self.signals.len() {
+                    return self.signals.index_get(i).out_edge_count
+                }
+                0
+            },
+            .Computed(id) => {
+                let i = builtin.to[i64](id.index)
+                if i >= 0 && i < self.computeds.len() {
+                    return self.computeds.index_get(i).out_edge_count
+                }
+                0
+            },
+        }
+    }
+
+    fn set_source_first_out_edge(mut self, src: DepId, edge_idx: i64) {
+        match src {
+            .Signal(id) => {
+                self.set_source_first_out_edge_by_parts(NODE_SIGNAL, id.index, id.generation, edge_idx)
+            },
+            .Computed(id) => {
+                self.set_source_first_out_edge_by_parts(NODE_COMPUTED, id.index, id.generation, edge_idx)
+            },
+        }
+    }
+
+    fn set_source_first_out_edge_by_parts(mut self, kind: u8, idx: u32, gen: u32, edge_idx: i64) {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_SIGNAL && i >= 0 && i < self.signals.len() {
+            let mut slot = self.signals.index_get(i)
+            slot.first_out_edge = edge_idx
+            let _ = self.signals.set(i, slot)
+        } else if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            let mut slot = self.computeds.index_get(i)
+            slot.first_out_edge = edge_idx
+            let _ = self.computeds.set(i, slot)
+        }
+    }
+
+    fn increment_source_out_edge_count(mut self, src: DepId) {
+        match src {
+            .Signal(id) => {
+                let i = builtin.to[i64](id.index)
+                let mut slot = self.signals.index_get(i)
+                slot.out_edge_count += 1
+                let _ = self.signals.set(i, slot)
+            },
+            .Computed(id) => {
+                let i = builtin.to[i64](id.index)
+                let mut slot = self.computeds.index_get(i)
+                slot.out_edge_count += 1
+                let _ = self.computeds.set(i, slot)
+            },
+        }
+    }
+
+    fn decrement_source_out_edge_count(mut self, kind: u8, idx: u32, gen: u32) {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_SIGNAL && i >= 0 && i < self.signals.len() {
+            let mut slot = self.signals.index_get(i)
+            if slot.out_edge_count > 0 { slot.out_edge_count -= 1 }
+            let _ = self.signals.set(i, slot)
+        } else if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            let mut slot = self.computeds.index_get(i)
+            if slot.out_edge_count > 0 { slot.out_edge_count -= 1 }
+            let _ = self.computeds.set(i, slot)
+        }
+    }
+
+    fn dest_first_in_edge(self, kind: u8, idx: u32, gen: u32) -> i64 {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            let slot = self.computeds.index_get(i)
+            if slot.alive && slot.generation == gen { return slot.first_in_edge }
+        } else if kind == NODE_EFFECT && i >= 0 && i < self.effects.len() {
+            let slot = self.effects.index_get(i)
+            if slot.alive && slot.generation == gen { return slot.first_in_edge }
+        }
+        return -1
+    }
+
+    fn dest_in_edge_count(self, kind: u8, idx: u32, gen: u32) -> i64 {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            return self.computeds.index_get(i).in_edge_count
+        } else if kind == NODE_EFFECT && i >= 0 && i < self.effects.len() {
+            return self.effects.index_get(i).in_edge_count
+        }
+        return 0
+    }
+
+    fn set_dest_first_in_edge(mut self, kind: u8, idx: u32, gen: u32, edge_idx: i64) {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_COMPUTED {
+            let mut slot = self.computeds.index_get(i)
+            slot.first_in_edge = edge_idx
+            let _ = self.computeds.set(i, slot)
+        } else if kind == NODE_EFFECT {
+            let mut slot = self.effects.index_get(i)
+            slot.first_in_edge = edge_idx
+            let _ = self.effects.set(i, slot)
+        }
+    }
+
+    fn increment_dest_in_edge_count(mut self, kind: u8, idx: u32, gen: u32) {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_COMPUTED {
+            let mut slot = self.computeds.index_get(i)
+            slot.in_edge_count += 1
+            let _ = self.computeds.set(i, slot)
+        } else if kind == NODE_EFFECT {
+            let mut slot = self.effects.index_get(i)
+            slot.in_edge_count += 1
+            let _ = self.effects.set(i, slot)
+        }
+    }
+
+    fn decrement_dest_in_edge_count(mut self, kind: u8, idx: u32, gen: u32) {
+        let i = builtin.to[i64](idx)
+        if kind == NODE_COMPUTED && i >= 0 && i < self.computeds.len() {
+            let mut slot = self.computeds.index_get(i)
+            if slot.in_edge_count > 0 { slot.in_edge_count -= 1 }
+            let _ = self.computeds.set(i, slot)
+        } else if kind == NODE_EFFECT && i >= 0 && i < self.effects.len() {
+            let mut slot = self.effects.index_get(i)
+            if slot.in_edge_count > 0 { slot.in_edge_count -= 1 }
+            let _ = self.effects.set(i, slot)
+        }
+    }
+
+    fn unlink_edge(mut self, edge_idx: i64) {
+        let edge = self.edges.index_get(edge_idx)
+        if !edge.alive { return }
+        if edge.prev_out_edge >= 0 {
+            let mut prev = self.edges.index_get(edge.prev_out_edge)
+            prev.next_out_edge = edge.next_out_edge
+            let _ = self.edges.set(edge.prev_out_edge, prev)
+        } else {
+            self.set_source_first_out_edge_by_parts(edge.src_kind, edge.src_idx, edge.src_gen, edge.next_out_edge)
+        }
+        if edge.next_out_edge >= 0 {
+            let mut next = self.edges.index_get(edge.next_out_edge)
+            next.prev_out_edge = edge.prev_out_edge
+            let _ = self.edges.set(edge.next_out_edge, next)
+        }
+        self.decrement_source_out_edge_count(edge.src_kind, edge.src_idx, edge.src_gen)
+        if edge.prev_in_edge >= 0 {
+            let mut prev = self.edges.index_get(edge.prev_in_edge)
+            prev.next_in_edge = edge.next_in_edge
+            let _ = self.edges.set(edge.prev_in_edge, prev)
+        } else {
+            self.set_dest_first_in_edge(edge.dst_kind, edge.dst_idx, edge.dst_gen, edge.next_in_edge)
+        }
+        if edge.next_in_edge >= 0 {
+            let mut next = self.edges.index_get(edge.next_in_edge)
+            next.prev_in_edge = edge.prev_in_edge
+            let _ = self.edges.set(edge.next_in_edge, next)
+        }
+        self.decrement_dest_in_edge_count(edge.dst_kind, edge.dst_idx, edge.dst_gen)
+        let mut dead = edge
+        dead.alive = false
+        dead.next_out_edge = -1
+        dead.prev_out_edge = -1
+        dead.next_in_edge = -1
+        dead.prev_in_edge = -1
+        let _ = self.edges.set(edge_idx, dead)
+        self.free_edges.push(edge_idx)
     }
 
     fn push_scope_member(mut self, scope: ScopeId, node_kind: u8, node_idx: u32, node_gen: u32) {
@@ -1038,10 +1238,11 @@ impl StateRuntime {
             if !cur_slot.alive {
                 continue
             }
-            let mut e_i: i64 = 0
-            while e_i < self.edges.len() {
+            let mut e_i = cur_slot.first_in_edge
+            while e_i >= 0 {
                 let e = self.edges.index_get(e_i)
-                if e.alive && e.dst_kind == NODE_COMPUTED && e.dst_idx == cur_idx && e.dst_gen == cur_slot.generation {
+                let next_e = e.next_in_edge
+                if e.alive {
                     if e.src_kind == NODE_COMPUTED {
                         if e.src_idx == target.index && e.src_gen == target.generation {
                             return true
@@ -1053,7 +1254,7 @@ impl StateRuntime {
                         }
                     }
                 }
-                e_i += 1
+                e_i = next_e
             }
         }
         return false
@@ -1075,10 +1276,11 @@ impl StateRuntime {
             let sg = q_gen.index_get(head)
             head += 1
 
-            let mut e_i: i64 = 0
-            while e_i < self.edges.len() {
+            let mut e_i = self.source_first_out_edge_by_parts(sk, si, sg)
+            while e_i >= 0 {
                 let e = self.edges.index_get(e_i)
-                if e.alive && e.src_kind == sk && e.src_idx == si && e.src_gen == sg {
+                let next_e = e.next_out_edge
+                if e.alive {
                     if e.dst_kind == NODE_COMPUTED {
                         let c_i = builtin.to[i64](e.dst_idx)
                         if c_i >= 0 && c_i < self.computeds.len() {
@@ -1102,7 +1304,7 @@ impl StateRuntime {
                         }
                     }
                 }
-                e_i += 1
+                e_i = next_e
             }
         }
     }
@@ -1132,10 +1334,11 @@ impl StateRuntime {
             if !cur.alive {
                 continue
             }
-            let mut e_i: i64 = 0
-            while e_i < self.edges.len() {
+            let mut e_i = cur.first_in_edge
+            while e_i >= 0 {
                 let e = self.edges.index_get(e_i)
-                if e.alive && e.dst_kind == NODE_COMPUTED && e.dst_idx == cur_idx && e.dst_gen == cur.generation {
+                let next_e = e.next_in_edge
+                if e.alive {
                     if e.src_kind == NODE_COMPUTED {
                         let s_i = builtin.to[i64](e.src_idx)
                         if s_i >= 0 && s_i < n && in_subset.index_get(s_i) == 0 {
@@ -1147,7 +1350,7 @@ impl StateRuntime {
                         }
                     }
                 }
-                e_i += 1
+                e_i = next_e
             }
         }
 
@@ -1214,22 +1417,27 @@ impl StateRuntime {
             return Ok(void)
         }
 
-        // Compute in-degrees restricted to edges within `subset`.
-        let mut e_i: i64 = 0
-        while e_i < self.edges.len() {
-            let e = self.edges.index_get(e_i)
-            if e.alive && e.src_kind == NODE_COMPUTED && e.dst_kind == NODE_COMPUTED {
-                let si = builtin.to[i64](e.src_idx)
-                let di = builtin.to[i64](e.dst_idx)
-                if si >= 0 && si < n && di >= 0 && di < n && subset[si] != 0 && subset[di] != 0 {
-                    let s_slot = self.computeds.index_get(si)
-                    let d_slot = self.computeds.index_get(di)
-                    if s_slot.alive && s_slot.generation == e.src_gen && d_slot.alive && d_slot.generation == e.dst_gen {
-                        let _ = indegree.set(di, indegree.index_get(di) + 1)
+        // Compute in-degrees restricted to `subset` from each destination's list.
+        let mut di: i64 = 0
+        while di < n {
+            if subset[di] != 0 {
+                let d_slot = self.computeds.index_get(di)
+                let mut e_i = d_slot.first_in_edge
+                while e_i >= 0 {
+                    let e = self.edges.index_get(e_i)
+                    if e.alive && e.src_kind == NODE_COMPUTED {
+                        let si = builtin.to[i64](e.src_idx)
+                        if si >= 0 && si < n && subset[si] != 0 {
+                            let s_slot = self.computeds.index_get(si)
+                            if s_slot.alive && s_slot.generation == e.src_gen {
+                                let _ = indegree.set(di, indegree.index_get(di) + 1)
+                            }
+                        }
                     }
+                    e_i = e.next_in_edge
                 }
             }
-            e_i += 1
+            di += 1
         }
 
         let mut ready = Vec[i64].new()
@@ -1253,10 +1461,11 @@ impl StateRuntime {
 
             let c_slot = self.computeds.index_get(ci)
             let c_idx_u32 = builtin.lossy_to[u32](ci)
-            let mut k: i64 = 0
-            while k < self.edges.len() {
+            let mut k = c_slot.first_out_edge
+            while k >= 0 {
                 let e = self.edges.index_get(k)
-                if e.alive && e.src_kind == NODE_COMPUTED && e.src_idx == c_idx_u32 && e.src_gen == c_slot.generation && e.dst_kind == NODE_COMPUTED {
+                let next_k = e.next_out_edge
+                if e.alive && e.dst_kind == NODE_COMPUTED {
                     let di = builtin.to[i64](e.dst_idx)
                     if di >= 0 && di < n && subset[di] != 0 {
                         let d_slot = self.computeds.index_get(di)
@@ -1271,7 +1480,7 @@ impl StateRuntime {
                         }
                     }
                 }
-                k += 1
+                k = next_k
             }
         }
 
@@ -1294,28 +1503,20 @@ impl StateRuntime {
         let arg_count = self.count_dest_edges(NODE_COMPUTED, cid_idx, cid_gen)
         let mut any_changed = !slot.initialized || slot.deps_changed
         let mut args = Vec[StateValue].with_capacity(arg_count)
-
         let mut pos: i64 = 0
         while pos < arg_count {
-            let mut found = false
-            let mut e_i: i64 = 0
-            while e_i < self.edges.len() {
-                let e = self.edges.index_get(e_i)
-                if e.alive && e.dst_kind == NODE_COMPUTED && e.dst_idx == cid_idx && e.dst_gen == cid_gen && e.arg_pos == pos {
-                    let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                    if cur_rev != e.seen_rev {
-                        any_changed = true
-                    }
-                    args.push(self.source_value(e.src_kind, e.src_idx, e.src_gen))
-                    found = true
-                    break
-                }
-                e_i += 1
-            }
-            if !found {
-                args.push(StateValue.Empty)
-            }
+            args.push(StateValue.Empty)
             pos += 1
+        }
+        let mut e_i = slot.first_in_edge
+        while e_i >= 0 {
+            let e = self.edges.index_get(e_i)
+            if e.alive {
+                let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
+                if cur_rev != e.seen_rev { any_changed = true }
+                let _ = args.set(e.arg_pos, self.source_value(e.src_kind, e.src_idx, e.src_gen))
+            }
+            e_i = e.next_in_edge
         }
 
         if !any_changed {
@@ -1325,14 +1526,13 @@ impl StateRuntime {
         }
 
         // Update seen_rev on all incoming edges before invoking evaluator.
-        let mut u_i: i64 = 0
-        while u_i < self.edges.len() {
+        let mut u_i = slot.first_in_edge
+        while u_i >= 0 {
             let mut e = self.edges.index_get(u_i)
-            if e.alive && e.dst_kind == NODE_COMPUTED && e.dst_idx == cid_idx && e.dst_gen == cid_gen {
-                e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                let _ = self.edges.set(u_i, e)
-            }
-            u_i += 1
+            e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
+            let next_u = e.next_in_edge
+            let _ = self.edges.set(u_i, e)
+            u_i = next_u
         }
 
         let eval_fn = slot.eval
@@ -1361,28 +1561,20 @@ impl StateRuntime {
         let arg_count = self.count_dest_edges(NODE_EFFECT, eid.index, eid.generation)
         let mut any_changed = slot.run_count == 0
         let mut args = Vec[StateValue].with_capacity(arg_count)
-
         let mut pos: i64 = 0
         while pos < arg_count {
-            let mut found = false
-            let mut e_i: i64 = 0
-            while e_i < self.edges.len() {
-                let e = self.edges.index_get(e_i)
-                if e.alive && e.dst_kind == NODE_EFFECT && e.dst_idx == eid.index && e.dst_gen == eid.generation && e.arg_pos == pos {
-                    let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                    if cur_rev != e.seen_rev {
-                        any_changed = true
-                    }
-                    args.push(self.source_value(e.src_kind, e.src_idx, e.src_gen))
-                    found = true
-                    break
-                }
-                e_i += 1
-            }
-            if !found {
-                args.push(StateValue.Empty)
-            }
+            args.push(StateValue.Empty)
             pos += 1
+        }
+        let mut e_i = slot.first_in_edge
+        while e_i >= 0 {
+            let e = self.edges.index_get(e_i)
+            if e.alive {
+                let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
+                if cur_rev != e.seen_rev { any_changed = true }
+                let _ = args.set(e.arg_pos, self.source_value(e.src_kind, e.src_idx, e.src_gen))
+            }
+            e_i = e.next_in_edge
         }
 
         if !any_changed {
@@ -1391,14 +1583,13 @@ impl StateRuntime {
             return false
         }
 
-        let mut u_i: i64 = 0
-        while u_i < self.edges.len() {
+        let mut u_i = slot.first_in_edge
+        while u_i >= 0 {
             let mut e = self.edges.index_get(u_i)
-            if e.alive && e.dst_kind == NODE_EFFECT && e.dst_idx == eid.index && e.dst_gen == eid.generation {
-                e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                let _ = self.edges.set(u_i, e)
-            }
-            u_i += 1
+            e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
+            let next_u = e.next_in_edge
+            let _ = self.edges.set(u_i, e)
+            u_i = next_u
         }
 
         slot.dirty = false
