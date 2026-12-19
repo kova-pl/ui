@@ -1,0 +1,1290 @@
+//! Multi-window desktop manager, frameless titlebar drag/resize hit-testing,
+//! DPI/display topology tracking, and off-screen-safe geometry persistence.
+//!
+//! Aligns strictly with the frozen `x.ui.platform_services` contracts
+//! (`WindowId`, `WindowKind`, `WindowBounds`, `WindowConfig`, `WindowRecord`,
+//! `WindowManagerState`, `WindowManagerError`, `CloseDecision`, `DisplayMetrics`)
+//! without importing `x.app.*`.
+
+package x.ui.desktop_window_manager
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, parse_u64, split_vec}
+import std.url.{percent_decode, percent_encode}
+import x.ui.platform_services.{
+    CloseDecision,
+    DisplayMetrics,
+    WindowBounds,
+    WindowConfig,
+    WindowId,
+    WindowKind,
+    WindowManagerError,
+    WindowManagerState,
+    WindowRecord,
+    clamp_bounds_to_displays,
+    decode_and_clamp_window_manager_state,
+}
+
+pub const WINDOW_BOUNDS_STORE_WIRE_FORMAT: String = "KWBS1"
+pub const DEFAULT_BASE_DPI: u32 = 96
+pub const DEFAULT_RESIZE_BORDER: f32 = 6.0
+pub const DEFAULT_TITLEBAR_HEIGHT: f32 = 36.0
+
+// =============================================================================
+// Internal Helpers
+// =============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn is_f32_finite(v: f32) -> bool {
+    if v != v {
+        return false
+    }
+    if v > 3.4e38 || v < -3.4e38 {
+        return false
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn f32_max(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn f32_min(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+fn str_lt(a: String, b: String) -> bool {
+    let la = byte_len(a)
+    let lb = byte_len(b)
+    let n = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < n {
+        let ba = byte_at(a, i)
+        let bb = byte_at(b, i)
+        if ba != bb {
+            return ba < bb
+        }
+        i += 1
+    }
+    return la < lb
+}
+
+fn parse_f32_bits(s: String) -> Option[f32] {
+    let raw = parse_u64(s) ?? { return None }
+    if raw > 4294967295 {
+        return None
+    }
+    return Some(builtin.bitcast[f32](builtin.lossy_to[u32](raw)))
+}
+
+fn parse_flag_01(s: String) -> Option[bool] {
+    if s == "1" { return Some(true) }
+    if s == "0" { return Some(false) }
+    return None
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rect_intersection_area(b: WindowBounds, d: DisplayMetrics) -> f32 {
+    let left = f32_max(b.x, d.x)
+    let top = f32_max(b.y, d.y)
+    let right = f32_min(b.x + b.w, d.x + d.w)
+    let bottom = f32_min(b.y + b.h, d.y + d.h)
+    let iw = right - left
+    let ih = bottom - top
+    if iw <= 0.0 || ih <= 0.0 {
+        return 0.0
+    }
+    return iw * ih
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn resolve_display_for_bounds(bounds: WindowBounds, displays: []DisplayMetrics) -> DisplayMetrics {
+    let mut best_overlap_idx: i64 = -1
+    let mut best_overlap_area: f32 = 0.0
+    let mut primary_idx: i64 = -1
+    let mut first_valid_idx: i64 = -1
+
+    let mut i: i64 = 0
+    while i < displays.len() {
+        let d = displays[i]
+        if d.is_valid() {
+            if first_valid_idx < 0 {
+                first_valid_idx = i
+            }
+            if d.primary && primary_idx < 0 {
+                primary_idx = i
+            }
+            let area = rect_intersection_area(bounds, d)
+            if area > best_overlap_area {
+                best_overlap_area = area
+                best_overlap_idx = i
+            }
+        }
+        i += 1
+    }
+
+    let idx = if best_overlap_idx >= 0 {
+        best_overlap_idx
+    } else if primary_idx >= 0 {
+        primary_idx
+    } else {
+        first_valid_idx
+    }
+
+    if idx >= 0 {
+        return displays[idx]
+    }
+    return DisplayMetrics {
+        display_id: 0,
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+        scale_factor: 1.0,
+        primary: true,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn scale_to_dpi(scale: f32) -> u32 {
+    let s = if is_f32_finite(scale) && scale > 0.1 { scale } else { 1.0 }
+    let raw = builtin.lossy_to[i32]((s * 96.0) + 0.5)
+    if raw < 48 { return 48 }
+    if raw > 960 { return 960 }
+    return builtin.lossy_to[u32](raw)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dpi_to_scale(dpi: u32) -> f32 {
+    let clamped = if dpi < 48 { 48 } else if dpi > 960 { 960 } else { dpi }
+    return builtin.lossy_to[f32](clamped) / 96.0
+}
+
+// =============================================================================
+// 1. Frameless Window Drag & Resize Hit-Testing
+// =============================================================================
+
+/// Window-local rectangle (logical coordinates, top-left origin) used for
+/// custom frameless titlebar drag regions and interactive button exclusions.
+pub struct DragRegion {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+}
+
+impl DragRegion {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return false
+        }
+        return px >= self.x && px < (self.x + self.w) &&
+               py >= self.y && py < (self.y + self.h)
+    }
+}
+
+/// Non-client hit-test result matching Win32 `WM_NCHITTEST` (`HT*`) and
+/// AppKit frameless drag/resize region semantics.
+pub enum NcHitZone {
+    Client,
+    Caption,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl NcHitZone {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_code(self) -> u32 {
+        return match self {
+            .Client => 0,
+            .Caption => 1,
+            .Left => 2,
+            .Right => 3,
+            .Top => 4,
+            .Bottom => 5,
+            .TopLeft => 6,
+            .TopRight => 7,
+            .BottomLeft => 8,
+            .BottomRight => 9,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: NcHitZone) -> bool {
+        return self.to_code() == other.to_code()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_resize_edge(self) -> bool {
+        return self.to_code() >= 2
+    }
+}
+
+/// Configuration for a frameless window's resize border and custom titlebar strip.
+pub struct FramelessChromeSpec {
+    pub enabled: bool = false,
+    pub titlebar_height: f32 = DEFAULT_TITLEBAR_HEIGHT,
+    pub resize_border: f32 = DEFAULT_RESIZE_BORDER,
+    pub draggable_background: bool = false,
+}
+
+impl FramelessChromeSpec {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn disabled() -> FramelessChromeSpec {
+        return FramelessChromeSpec {
+            enabled: false,
+            titlebar_height: 0.0,
+            resize_border: 0.0,
+            draggable_background: false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn standard_frameless(titlebar_height: f32, resize_border: f32) -> FramelessChromeSpec {
+        return FramelessChromeSpec {
+            enabled: true,
+            titlebar_height: titlebar_height,
+            resize_border: resize_border,
+            draggable_background: false,
+        }
+    }
+}
+
+/// Pure hit-test function for frameless windows (shared semantics with
+/// Win32 `WM_NCHITTEST` and macOS `NSWindowStyleMaskFullSizeContentView`).
+@pure
+@no_alloc
+@no_suspend
+pub fn hit_test_frameless_window(
+    spec: FramelessChromeSpec,
+    bounds: WindowBounds,
+    resizable: bool,
+    local_x: f32,
+    local_y: f32,
+    drag_regions: []DragRegion,
+    interactive_excludes: []DragRegion,
+) -> NcHitZone {
+    if !spec.enabled || !bounds.is_valid() {
+        return NcHitZone.Client
+    }
+    if local_x < 0.0 || local_y < 0.0 || local_x >= bounds.w || local_y >= bounds.h {
+        return NcHitZone.Client
+    }
+
+    // 1. Resize edges/corners take priority when resizable and not maximized.
+    if resizable && !bounds.maximized && spec.resize_border > 0.0 {
+        let b = spec.resize_border
+        let on_left = local_x < b
+        let on_right = local_x >= (bounds.w - b)
+        let on_top = local_y < b
+        let on_bottom = local_y >= (bounds.h - b)
+        if on_top && on_left { return NcHitZone.TopLeft }
+        if on_top && on_right { return NcHitZone.TopRight }
+        if on_bottom && on_left { return NcHitZone.BottomLeft }
+        if on_bottom && on_right { return NcHitZone.BottomRight }
+        if on_left { return NcHitZone.Left }
+        if on_right { return NcHitZone.Right }
+        if on_top { return NcHitZone.Top }
+        if on_bottom { return NcHitZone.Bottom }
+    }
+
+    // 2. Interactive controls inside the titlebar (close/min/max, tabs, inputs) stay Client.
+    let mut e: i64 = 0
+    while e < interactive_excludes.len() {
+        if interactive_excludes[e].contains(local_x, local_y) {
+            return NcHitZone.Client
+        }
+        e += 1
+    }
+
+    // 3. Explicit custom drag regions, else fallback to top titlebar strip or full background.
+    if drag_regions.len() > 0 {
+        let mut d: i64 = 0
+        while d < drag_regions.len() {
+            if drag_regions[d].contains(local_x, local_y) {
+                return NcHitZone.Caption
+            }
+            d += 1
+        }
+        return if spec.draggable_background { NcHitZone.Caption } else { NcHitZone.Client }
+    }
+
+    if spec.titlebar_height > 0.0 && local_y < spec.titlebar_height {
+        return NcHitZone.Caption
+    }
+    if spec.draggable_background {
+        return NcHitZone.Caption
+    }
+    return NcHitZone.Client
+}
+
+// =============================================================================
+// 2. Geometry Persistence & Multi-Display Bounds Guard (`WindowBoundsStore`)
+// =============================================================================
+
+pub struct WindowBoundsEntry {
+    pub key: String,
+    pub kind: WindowKind,
+    pub bounds: WindowBounds,
+    pub min_w: f32 = 160.0,
+    pub min_h: f32 = 120.0,
+    pub last_display_id: u64 = 0,
+}
+
+/// Persists logical window bounds keyed by stable window identifier (e.g. `"main"`,
+/// `"inspector"`) and validates/clamps restored bounds against active displays so
+/// unplugging an external monitor never leaves a window off-screen.
+pub struct WindowBoundsStore {
+    entries: Vec[WindowBoundsEntry],
+}
+
+impl WindowBoundsStore {
+    pub fn new() -> WindowBoundsStore {
+        return WindowBoundsStore {
+            entries: Vec[WindowBoundsEntry].new(),
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    fn find_key_index(self, key: String) -> i64 {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries.index_get(i).key == key {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn save_bounds(
+        mut self,
+        key: String,
+        bounds: WindowBounds,
+        kind: WindowKind,
+        min_w: f32,
+        min_h: f32,
+        display_id: u64,
+    ) -> Result[void, WindowManagerError] {
+        if byte_len(key) == 0 || !bounds.is_valid() {
+            return Err(WindowManagerError.InvalidBounds)
+        }
+        let eff_min_w = if is_f32_finite(min_w) && min_w > 0.0 { min_w } else { 160.0 }
+        let eff_min_h = if is_f32_finite(min_h) && min_h > 0.0 { min_h } else { 120.0 }
+        let entry = WindowBoundsEntry {
+            key: key,
+            kind: kind,
+            bounds: bounds,
+            min_w: eff_min_w,
+            min_h: eff_min_h,
+            last_display_id: display_id,
+        }
+        let idx = self.find_key_index(key)
+        if idx >= 0 {
+            let _ = self.entries.set(idx, entry)
+        } else {
+            self.entries.push(entry)
+        }
+        return Ok(void)
+    }
+
+    pub fn get_raw(self, key: String) -> Option[WindowBoundsEntry] {
+        let idx = self.find_key_index(key)
+        if idx < 0 { return None }
+        return Some(self.entries.index_get(idx))
+    }
+
+    pub fn remove(mut self, key: String) -> bool {
+        let idx = self.find_key_index(key)
+        if idx < 0 { return false }
+        let mut next = Vec[WindowBoundsEntry].new()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if i != idx {
+                next.push(self.entries.index_get(i))
+            }
+            i += 1
+        }
+        self.entries = move next
+        return true
+    }
+
+    /// Checks whether `bounds` is still visible on a currently connected display.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_bounds_on_displays(bounds: WindowBounds, displays: []DisplayMetrics) -> bool {
+        if !bounds.is_valid() || displays.len() == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < displays.len() {
+            let d = displays[i]
+            if d.is_valid() && rect_intersection_area(bounds, d) > 0.0 {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Restores saved bounds for `key` if present, automatically clamping onto
+    /// `displays` so unplugged external monitors never strand windows off-screen.
+    /// Falls back to clamped `fallback` when `key` has no saved entry.
+    pub fn restore_bounds(
+        self,
+        key: String,
+        displays: []DisplayMetrics,
+        fallback: WindowBounds,
+        min_w: f32,
+        min_h: f32,
+    ) -> WindowBounds {
+        let idx = self.find_key_index(key)
+        if idx < 0 {
+            return clamp_bounds_to_displays(fallback, min_w, min_h, displays)
+        }
+        let entry = self.entries.index_get(idx)
+        let eff_min_w = f32_max(min_w, entry.min_w)
+        let eff_min_h = f32_max(min_h, entry.min_h)
+        return clamp_bounds_to_displays(entry.bounds, eff_min_w, eff_min_h, displays)
+    }
+
+    /// Deterministic wire encoding sorted ascending by `key`.
+    pub fn encode_wire(self) -> String {
+        let mut out = WINDOW_BOUNDS_STORE_WIRE_FORMAT + "\n"
+        let mut order = Vec[i64].new()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            order.push(i + 0)
+            i += 1
+        }
+        let mut a: i64 = 1
+        while a < order.len() {
+            let key_idx = order.index_get(a)
+            let key_str = self.entries.index_get(key_idx).key
+            let mut b: i64 = a - 1
+            while b >= 0 && str_lt(key_str, self.entries.index_get(order.index_get(b)).key) {
+                let _ = order.set(b + 1, order.index_get(b))
+                b -= 1
+            }
+            let _ = order.set(b + 1, key_idx)
+            a += 1
+        }
+
+        let mut k: i64 = 0
+        while k < order.len() {
+            let e = self.entries.index_get(order.index_get(k))
+            out = out + "B " + percent_encode(e.key) + " "
+            out = out + fmt_u64(e.kind.to_code()) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.bounds.x))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.bounds.y))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.bounds.w))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.bounds.h))) + " "
+            out = out + (if e.bounds.maximized { "1" } else { "0" }) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.min_w))) + " "
+            out = out + fmt_u64(builtin.to[u64](builtin.bitcast[u32](e.min_h))) + " "
+            out = out + fmt_u64(e.last_display_id) + "\n"
+            k += 1
+        }
+        return out
+    }
+}
+
+pub fn decode_window_bounds_store(wire: String) -> Result[WindowBoundsStore, WindowManagerError] {
+    let lines = split_vec(wire, "\n")
+    if lines.len() < 1 || lines.index_get(0) != WINDOW_BOUNDS_STORE_WIRE_FORMAT {
+        return Err(WindowManagerError.WireFormatError("invalid WindowBoundsStore header"))
+    }
+    let mut store = WindowBoundsStore.new()
+    let mut i: i64 = 1
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        i += 1
+        if byte_len(line) == 0 { continue }
+        let fields = split_vec(line, " ")
+        if fields.len() != 11 || fields.index_get(0) != "B" {
+            return Err(WindowManagerError.WireFormatError("malformed bounds record"))
+        }
+        let key = percent_decode(fields.index_get(1)) catch {
+            return Err(WindowManagerError.WireFormatError("invalid encoded key"))
+        }
+        if byte_len(key) == 0 || store.find_key_index(key) >= 0 {
+            return Err(WindowManagerError.WireFormatError("empty or duplicate window key"))
+        }
+        let kind_code = parse_u64(fields.index_get(2)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid window kind"))
+        }
+        let kind = WindowKind.from_code(kind_code) ?? {
+            return Err(WindowManagerError.WireFormatError("unknown window kind"))
+        }
+        let x = parse_f32_bits(fields.index_get(3)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid x"))
+        }
+        let y = parse_f32_bits(fields.index_get(4)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid y"))
+        }
+        let w = parse_f32_bits(fields.index_get(5)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid w"))
+        }
+        let h = parse_f32_bits(fields.index_get(6)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid h"))
+        }
+        let maximized = parse_flag_01(fields.index_get(7)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid maximized flag"))
+        }
+        let min_w = parse_f32_bits(fields.index_get(8)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid min_w"))
+        }
+        let min_h = parse_f32_bits(fields.index_get(9)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid min_h"))
+        }
+        let display_id = parse_u64(fields.index_get(10)) ?? {
+            return Err(WindowManagerError.WireFormatError("invalid display_id"))
+        }
+        let bounds = WindowBounds { x: x, y: y, w: w, h: h, maximized: maximized }
+        if !bounds.is_valid() || !is_f32_finite(min_w) || !is_f32_finite(min_h) || min_w <= 0.0 || min_h <= 0.0 {
+            return Err(WindowManagerError.WireFormatError("invalid persisted bounds"))
+        }
+        store.entries.push(WindowBoundsEntry {
+            key: key,
+            kind: kind,
+            bounds: bounds,
+            min_w: min_w,
+            min_h: min_h,
+            last_display_id: display_id,
+        })
+    }
+    return Ok(store)
+}
+
+// =============================================================================
+// 3. Multi-Window Desktop Coordinator (`DesktopWindowManager`)
+// =============================================================================
+
+pub enum DesktopWindowEventKind {
+    Created,
+    Closed,
+    CloseVetoed,
+    Focused,
+    BoundsChanged,
+    DpiChanged,
+    DisplayTopologyChanged,
+    MaximizedChanged,
+}
+
+impl DesktopWindowEventKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_code(self) -> u32 {
+        return match self {
+            .Created => 0,
+            .Closed => 1,
+            .CloseVetoed => 2,
+            .Focused => 3,
+            .BoundsChanged => 4,
+            .DpiChanged => 5,
+            .DisplayTopologyChanged => 6,
+            .MaximizedChanged => 7,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: DesktopWindowEventKind) -> bool {
+        return self.to_code() == other.to_code()
+    }
+}
+
+pub struct DesktopWindowEvent {
+    pub kind: DesktopWindowEventKind,
+    pub window_id: WindowId,
+    pub dpi: u32 = DEFAULT_BASE_DPI,
+    pub scale_factor: f32 = 1.0,
+    pub bounds: WindowBounds,
+    pub adjusted_count: i64 = 0,
+}
+
+pub struct WindowMeta {
+    pub id: WindowId,
+    pub alive: bool = true,
+    pub key: String = "",
+    pub chrome: FramelessChromeSpec,
+    pub dpi: u32 = DEFAULT_BASE_DPI,
+    pub scale_factor: f32 = 1.0,
+    pub display_id: u64 = 0,
+    pub restored_bounds: WindowBounds,
+}
+
+struct WindowRegionItem {
+    window_id: u64,
+    rect: DragRegion,
+}
+
+/// High-level multi-window coordinator combining the frozen `WindowManagerState`
+/// contract with frameless drag/resize hit-testing, per-window DPI tracking,
+/// display hot-unplug clamping, and `WindowBoundsStore` persistence.
+pub struct DesktopWindowManager {
+    pub state: WindowManagerState,
+    pub bounds_store: WindowBoundsStore,
+    displays: Vec[DisplayMetrics],
+    metas: Vec[WindowMeta],
+    drag_regions: Vec[WindowRegionItem],
+    exclude_regions: Vec[WindowRegionItem],
+    events: Vec[DesktopWindowEvent],
+}
+
+impl DesktopWindowManager {
+    pub fn new(move displays: Vec[DisplayMetrics]) -> DesktopWindowManager {
+        return DesktopWindowManager {
+            state: WindowManagerState.new(),
+            bounds_store: WindowBoundsStore.new(),
+            displays: move displays,
+            metas: Vec[WindowMeta].new(),
+            drag_regions: Vec[WindowRegionItem].new(),
+            exclude_regions: Vec[WindowRegionItem].new(),
+            events: Vec[DesktopWindowEvent].new(),
+        }
+    }
+
+    pub fn with_primary_display(w: f32, h: f32, scale_factor: f32) -> DesktopWindowManager {
+        let mut d = Vec[DisplayMetrics].new()
+        d.push(DisplayMetrics {
+            display_id: 1,
+            x: 0.0,
+            y: 0.0,
+            w: w,
+            h: h,
+            scale_factor: scale_factor,
+            primary: true,
+        })
+        return DesktopWindowManager.new(move d)
+    }
+
+    fn find_meta_index(self, id: WindowId) -> i64 {
+        if !id.is_valid() { return -1 }
+        let mut i: i64 = 0
+        while i < self.metas.len() {
+            let m = self.metas.index_get(i)
+            if m.alive && m.id.id == id.id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.state.active_count()
+    }
+
+    pub fn focused_window(self) -> Option[WindowId] {
+        return self.state.focused_window()
+    }
+
+    pub fn get(self, id: WindowId) -> Option[WindowRecord] {
+        return self.state.get(id)
+    }
+
+    pub fn get_meta(self, id: WindowId) -> Option[WindowMeta] {
+        let idx = self.find_meta_index(id)
+        if idx < 0 { return None }
+        return Some(self.metas.index_get(idx))
+    }
+
+    pub fn displays_slice(self) -> []DisplayMetrics {
+        return self.displays.as_slice()
+    }
+
+    pub fn set_close_veto(mut self, id: WindowId, veto: bool) -> Result[void, WindowManagerError] {
+        return self.state.set_close_veto(id, veto)
+    }
+
+    pub fn set_close_veto_hook(
+        mut self,
+        hook: Option[@pure @no_suspend fn(WindowId) -> CloseDecision],
+    ) -> void {
+        self.state.set_close_veto_hook(hook)
+    }
+
+    /// Opens a window using `cfg`, optionally restoring persisted bounds for `key`
+    /// from `bounds_store` with multi-display off-screen clamping.
+    pub fn open_window(
+        mut self,
+        key: String,
+        cfg: WindowConfig,
+        restore_saved_bounds: bool,
+    ) -> Result[WindowId, WindowManagerError] {
+        let mut effective_cfg = cfg
+        if restore_saved_bounds && byte_len(key) > 0 {
+            effective_cfg.bounds = self.bounds_store.restore_bounds(
+                key,
+                self.displays.as_slice(),
+                cfg.bounds,
+                cfg.min_w,
+                cfg.min_h,
+            )
+        }
+        let id = self.state.create_window(effective_cfg, self.displays.as_slice())?
+        let rec = self.state.get(id) ?? {
+            return Err(WindowManagerError.NotFound)
+        }
+        let disp = resolve_display_for_bounds(rec.bounds, self.displays.as_slice())
+        let scale = if is_f32_finite(disp.scale_factor) && disp.scale_factor > 0.1 {
+            disp.scale_factor
+        } else {
+            1.0
+        }
+        let dpi = scale_to_dpi(scale)
+        let chrome = if rec.kind.equals(WindowKind.Frameless) {
+            FramelessChromeSpec.standard_frameless(DEFAULT_TITLEBAR_HEIGHT, DEFAULT_RESIZE_BORDER)
+        } else {
+            FramelessChromeSpec.disabled()
+        }
+        self.metas.push(WindowMeta {
+            id: id,
+            alive: true,
+            key: key,
+            chrome: chrome,
+            dpi: dpi,
+            scale_factor: scale,
+            display_id: disp.display_id,
+            restored_bounds: WindowBounds {
+                x: rec.bounds.x,
+                y: rec.bounds.y,
+                w: rec.bounds.w,
+                h: rec.bounds.h,
+                maximized: false,
+            },
+        })
+        if byte_len(key) > 0 {
+            let _ = self.bounds_store.save_bounds(
+                key,
+                rec.bounds,
+                rec.kind,
+                rec.min_w,
+                rec.min_h,
+                disp.display_id,
+            )
+        }
+        self.events.push(DesktopWindowEvent {
+            kind: DesktopWindowEventKind.Created,
+            window_id: id,
+            dpi: dpi,
+            scale_factor: scale,
+            bounds: rec.bounds,
+            adjusted_count: 0,
+        })
+        return Ok(id)
+    }
+
+    pub fn open_frameless(
+        mut self,
+        key: String,
+        title: String,
+        bounds: WindowBounds,
+        resizable: bool,
+        chrome: FramelessChromeSpec,
+    ) -> Result[WindowId, WindowManagerError] {
+        let id = self.open_window(
+            key,
+            WindowConfig {
+                title: title,
+                kind: WindowKind.Frameless,
+                bounds: bounds,
+                resizable: resizable,
+                min_w: 240.0,
+                min_h: 160.0,
+                visible: true,
+                close_veto_enabled: false,
+            },
+            false,
+        )?
+        self.set_frameless_chrome(id, chrome)?
+        return Ok(id)
+    }
+
+    pub fn set_frameless_chrome(
+        mut self,
+        id: WindowId,
+        chrome: FramelessChromeSpec,
+    ) -> Result[void, WindowManagerError] {
+        let idx = self.find_meta_index(id)
+        if idx < 0 { return Err(WindowManagerError.NotFound) }
+        let mut m = self.metas.index_get(idx)
+        m.chrome = chrome
+        let _ = self.metas.set(idx, m)
+        return Ok(void)
+    }
+
+    pub fn add_drag_region(
+        mut self,
+        id: WindowId,
+        rect: DragRegion,
+    ) -> Result[void, WindowManagerError] {
+        if self.find_meta_index(id) < 0 { return Err(WindowManagerError.NotFound) }
+        self.drag_regions.push(WindowRegionItem { window_id: id.id, rect: rect })
+        return Ok(void)
+    }
+
+    pub fn add_interactive_exclude(
+        mut self,
+        id: WindowId,
+        rect: DragRegion,
+    ) -> Result[void, WindowManagerError] {
+        if self.find_meta_index(id) < 0 { return Err(WindowManagerError.NotFound) }
+        self.exclude_regions.push(WindowRegionItem { window_id: id.id, rect: rect })
+        return Ok(void)
+    }
+
+    pub fn clear_drag_regions(mut self, id: WindowId) -> void {
+        let mut next_drag = Vec[WindowRegionItem].new()
+        let mut i: i64 = 0
+        while i < self.drag_regions.len() {
+            let item = self.drag_regions.index_get(i)
+            if item.window_id != id.id {
+                next_drag.push(item)
+            }
+            i += 1
+        }
+        self.drag_regions = move next_drag
+
+        let mut next_ex = Vec[WindowRegionItem].new()
+        let mut j: i64 = 0
+        while j < self.exclude_regions.len() {
+            let item = self.exclude_regions.index_get(j)
+            if item.window_id != id.id {
+                next_ex.push(item)
+            }
+            j += 1
+        }
+        self.exclude_regions = move next_ex
+    }
+
+    pub fn hit_test_window(self, id: WindowId, local_x: f32, local_y: f32) -> NcHitZone {
+        let rec = self.state.get(id) ?? { return NcHitZone.Client }
+        let midx = self.find_meta_index(id)
+        if midx < 0 { return NcHitZone.Client }
+        let meta = self.metas.index_get(midx)
+        if !meta.chrome.enabled {
+            return NcHitZone.Client
+        }
+
+        let mut drags = Vec[DragRegion].new()
+        let mut i: i64 = 0
+        while i < self.drag_regions.len() {
+            let item = self.drag_regions.index_get(i)
+            if item.window_id == id.id {
+                drags.push(item.rect)
+            }
+            i += 1
+        }
+
+        let mut excludes = Vec[DragRegion].new()
+        let mut j: i64 = 0
+        while j < self.exclude_regions.len() {
+            let item = self.exclude_regions.index_get(j)
+            if item.window_id == id.id {
+                excludes.push(item.rect)
+            }
+            j += 1
+        }
+
+        return hit_test_frameless_window(
+            meta.chrome,
+            rec.bounds,
+            rec.resizable,
+            local_x,
+            local_y,
+            drags.as_slice(),
+            excludes.as_slice(),
+        )
+    }
+
+    pub fn focus_window(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        self.state.focus_window(id)?
+        if let Some(rec) = self.state.get(id) {
+            let midx = self.find_meta_index(id)
+            let dpi = if midx >= 0 { self.metas.index_get(midx).dpi } else { DEFAULT_BASE_DPI }
+            let scale = if midx >= 0 { self.metas.index_get(midx).scale_factor } else { 1.0 }
+            self.events.push(DesktopWindowEvent {
+                kind: DesktopWindowEventKind.Focused,
+                window_id: id,
+                dpi: dpi,
+                scale_factor: scale,
+                bounds: rec.bounds,
+                adjusted_count: 0,
+            })
+        }
+        return Ok(void)
+    }
+
+    pub fn set_bounds(
+        mut self,
+        id: WindowId,
+        bounds: WindowBounds,
+    ) -> Result[WindowBounds, WindowManagerError] {
+        let clamped = self.state.set_bounds(id, bounds, self.displays.as_slice())?
+        let disp = resolve_display_for_bounds(clamped, self.displays.as_slice())
+        let midx = self.find_meta_index(id)
+        let mut dpi = DEFAULT_BASE_DPI
+        let mut scale: f32 = 1.0
+        if midx >= 0 {
+            let mut m = self.metas.index_get(midx)
+            m.display_id = disp.display_id
+            if !clamped.maximized {
+                m.restored_bounds = clamped
+            }
+            dpi = m.dpi
+            scale = m.scale_factor
+            let _ = self.metas.set(midx, m)
+            if byte_len(m.key) > 0 {
+                if let Some(rec) = self.state.get(id) {
+                    let _ = self.bounds_store.save_bounds(
+                        m.key,
+                        clamped,
+                        rec.kind,
+                        rec.min_w,
+                        rec.min_h,
+                        disp.display_id,
+                    )
+                }
+            }
+        }
+        self.events.push(DesktopWindowEvent {
+            kind: DesktopWindowEventKind.BoundsChanged,
+            window_id: id,
+            dpi: dpi,
+            scale_factor: scale,
+            bounds: clamped,
+            adjusted_count: 0,
+        })
+        return Ok(clamped)
+    }
+
+    pub fn toggle_maximize(mut self, id: WindowId) -> Result[WindowBounds, WindowManagerError] {
+        let rec = self.state.get(id) ?? { return Err(WindowManagerError.NotFound) }
+        let midx = self.find_meta_index(id)
+        if midx < 0 { return Err(WindowManagerError.NotFound) }
+        let meta = self.metas.index_get(midx)
+
+        let next_bounds = if rec.bounds.maximized {
+            WindowBounds {
+                x: meta.restored_bounds.x,
+                y: meta.restored_bounds.y,
+                w: meta.restored_bounds.w,
+                h: meta.restored_bounds.h,
+                maximized: false,
+            }
+        } else {
+            WindowBounds {
+                x: rec.bounds.x,
+                y: rec.bounds.y,
+                w: rec.bounds.w,
+                h: rec.bounds.h,
+                maximized: true,
+            }
+        }
+        let clamped = self.set_bounds(id, next_bounds)?
+        self.events.push(DesktopWindowEvent {
+            kind: DesktopWindowEventKind.MaximizedChanged,
+            window_id: id,
+            dpi: meta.dpi,
+            scale_factor: meta.scale_factor,
+            bounds: clamped,
+            adjusted_count: 0,
+        })
+        return Ok(clamped)
+    }
+
+    /// Handles native `WM_DPICHANGED` (Win32) or `windowDidChangeBackingProperties` (macOS).
+    pub fn handle_dpi_changed(
+        mut self,
+        id: WindowId,
+        new_dpi: u32,
+        suggested_bounds: Option[WindowBounds],
+    ) -> Result[f32, WindowManagerError] {
+        if new_dpi < 48 || new_dpi > 960 {
+            return Err(WindowManagerError.InvalidBounds)
+        }
+        let midx = self.find_meta_index(id)
+        if midx < 0 { return Err(WindowManagerError.NotFound) }
+        let rec = self.state.get(id) ?? { return Err(WindowManagerError.NotFound) }
+        let new_scale = dpi_to_scale(new_dpi)
+
+        let final_bounds = match suggested_bounds {
+            Some(sb) => self.state.set_bounds(id, sb, self.displays.as_slice())?,
+            None => rec.bounds,
+        }
+
+        let mut m = self.metas.index_get(midx)
+        m.dpi = new_dpi
+        m.scale_factor = new_scale
+        let disp = resolve_display_for_bounds(final_bounds, self.displays.as_slice())
+        m.display_id = disp.display_id
+        let _ = self.metas.set(midx, m)
+
+        if byte_len(m.key) > 0 {
+            let _ = self.bounds_store.save_bounds(
+                m.key,
+                final_bounds,
+                rec.kind,
+                rec.min_w,
+                rec.min_h,
+                disp.display_id,
+            )
+        }
+
+        self.events.push(DesktopWindowEvent {
+            kind: DesktopWindowEventKind.DpiChanged,
+            window_id: id,
+            dpi: new_dpi,
+            scale_factor: new_scale,
+            bounds: final_bounds,
+            adjusted_count: 0,
+        })
+        return Ok(new_scale)
+    }
+
+    /// Updates connected display topology (e.g. external monitor unplugged) and
+    /// clamps all alive windows back onto valid displays.
+    pub fn update_displays(mut self, move displays: Vec[DisplayMetrics]) -> i64 {
+        self.displays = move displays
+        let adjusted = self.state.clamp_all_windows_to_displays(self.displays.as_slice())
+        let mut i: i64 = 0
+        while i < self.metas.len() {
+            let mut m = self.metas.index_get(i)
+            if m.alive {
+                if let Some(rec) = self.state.get(m.id) {
+                    let disp = resolve_display_for_bounds(rec.bounds, self.displays.as_slice())
+                    m.display_id = disp.display_id
+                    let _ = self.metas.set(i, m)
+                    if byte_len(m.key) > 0 {
+                        let _ = self.bounds_store.save_bounds(
+                            m.key,
+                            rec.bounds,
+                            rec.kind,
+                            rec.min_w,
+                            rec.min_h,
+                            disp.display_id,
+                        )
+                    }
+                }
+            }
+            i += 1
+        }
+        self.events.push(DesktopWindowEvent {
+            kind: DesktopWindowEventKind.DisplayTopologyChanged,
+            window_id: WindowId.none(),
+            dpi: DEFAULT_BASE_DPI,
+            scale_factor: 1.0,
+            bounds: WindowBounds {},
+            adjusted_count: adjusted,
+        })
+        return adjusted
+    }
+
+    fn sync_closed_metas(mut self) -> void {
+        let mut i: i64 = 0
+        while i < self.metas.len() {
+            let mut m = self.metas.index_get(i)
+            if m.alive && self.state.get(m.id).is_none() {
+                m.alive = false
+                let _ = self.metas.set(i, m)
+                self.clear_drag_regions(m.id)
+                self.events.push(DesktopWindowEvent {
+                    kind: DesktopWindowEventKind.Closed,
+                    window_id: m.id,
+                    dpi: m.dpi,
+                    scale_factor: m.scale_factor,
+                    bounds: m.restored_bounds,
+                    adjusted_count: 0,
+                })
+            }
+            i += 1
+        }
+    }
+
+    fn persist_window_before_close(mut self, id: WindowId) -> void {
+        if let Some(rec) = self.state.get(id) {
+            let midx = self.find_meta_index(id)
+            if midx >= 0 {
+                let m = self.metas.index_get(midx)
+                if byte_len(m.key) > 0 {
+                    let _ = self.bounds_store.save_bounds(
+                        m.key,
+                        rec.bounds,
+                        rec.kind,
+                        rec.min_w,
+                        rec.min_h,
+                        m.display_id,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Graceful close honoring modal-child blocking and close-veto hooks.
+    /// Emits `CloseVetoed` when vetoed (so UI can trigger an unsaved-changes prompt),
+    /// or persists bounds and emits `Closed` when allowed.
+    pub fn request_close(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        self.persist_window_before_close(id)
+        match self.state.request_close(id) {
+            Ok(_) => {
+                self.sync_closed_metas()
+                return Ok(void)
+            },
+            Err(err) => {
+                match err {
+                    .CloseVetoed(vid) => {
+                        let b = match self.state.get(vid) {
+                            Some(r) => r.bounds,
+                            None => WindowBounds {},
+                        }
+                        self.events.push(DesktopWindowEvent {
+                            kind: DesktopWindowEventKind.CloseVetoed,
+                            window_id: vid,
+                            dpi: DEFAULT_BASE_DPI,
+                            scale_factor: 1.0,
+                            bounds: b,
+                            adjusted_count: 0,
+                        })
+                        return Err(WindowManagerError.CloseVetoed(vid))
+                    },
+                    other => { return Err(other) },
+                }
+            },
+        }
+    }
+
+    /// Force-closes `id` and any dependent child windows, persisting bounds first.
+    pub fn force_close(mut self, id: WindowId) -> Result[void, WindowManagerError] {
+        self.persist_window_before_close(id)
+        self.state.force_close(id)?
+        self.sync_closed_metas()
+        return Ok(void)
+    }
+
+    pub fn drain_events(mut self) -> Vec[DesktopWindowEvent] {
+        let mut out = Vec[DesktopWindowEvent].new()
+        let mut i: i64 = 0
+        while i < self.events.len() {
+            out.push(self.events.index_get(i))
+            i += 1
+        }
+        self.events = Vec[DesktopWindowEvent].new()
+        return out
+    }
+
+    pub fn encode_snapshot(self) -> String {
+        return self.state.encode_wire()
+    }
+
+    pub fn encode_bounds_store(self) -> String {
+        return self.bounds_store.encode_wire()
+    }
+
+    pub fn load_bounds_store(mut self, wire: String) -> Result[void, WindowManagerError] {
+        let decoded = decode_window_bounds_store(wire)?
+        self.bounds_store = move decoded
+        return Ok(void)
+    }
+
+    /// Restores a persisted `WindowManagerState` snapshot onto `displays` with
+    /// automatic multi-display clamping and fresh window metadata.
+    pub fn restore_snapshot(
+        wire: String,
+        move displays: Vec[DisplayMetrics],
+    ) -> Result[DesktopWindowManager, WindowManagerError] {
+        let state = decode_and_clamp_window_manager_state(wire, displays.as_slice())?
+        let mut mgr = DesktopWindowManager {
+            state: move state,
+            bounds_store: WindowBoundsStore.new(),
+            displays: move displays,
+            metas: Vec[WindowMeta].new(),
+            drag_regions: Vec[WindowRegionItem].new(),
+            exclude_regions: Vec[WindowRegionItem].new(),
+            events: Vec[DesktopWindowEvent].new(),
+        }
+        // Populate metadata for any restored WindowIds by probing active records.
+        // WindowIds are strictly positive and monotonically assigned; iterate up to
+        // a bounded scan via active_count using encode/decode invariant.
+        let mut remaining = mgr.state.active_count()
+        let mut probe_id: u64 = 1
+        while remaining > 0 && probe_id < 65536 {
+            let wid = WindowId { id: probe_id }
+            if let Some(rec) = mgr.state.get(wid) {
+                let disp = resolve_display_for_bounds(rec.bounds, mgr.displays.as_slice())
+                let scale = if is_f32_finite(disp.scale_factor) && disp.scale_factor > 0.1 {
+                    disp.scale_factor
+                } else {
+                    1.0
+                }
+                let chrome = if rec.kind.equals(WindowKind.Frameless) {
+                    FramelessChromeSpec.standard_frameless(DEFAULT_TITLEBAR_HEIGHT, DEFAULT_RESIZE_BORDER)
+                } else {
+                    FramelessChromeSpec.disabled()
+                }
+                mgr.metas.push(WindowMeta {
+                    id: wid,
+                    alive: true,
+                    key: "",
+                    chrome: chrome,
+                    dpi: scale_to_dpi(scale),
+                    scale_factor: scale,
+                    display_id: disp.display_id,
+                    restored_bounds: WindowBounds {
+                        x: rec.bounds.x,
+                        y: rec.bounds.y,
+                        w: rec.bounds.w,
+                        h: rec.bounds.h,
+                        maximized: false,
+                    },
+                })
+                remaining -= 1
+            }
+            probe_id += 1
+        }
+        return Ok(mgr)
+    }
+}
