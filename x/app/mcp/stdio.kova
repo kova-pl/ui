@@ -11,7 +11,8 @@ package x.app.mcp.stdio
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{BufReader, Stdin, stdin, eprintln}
-import std.text.{byte_at, byte_len, trim_ascii}
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{copy_string, byte_at, byte_len, trim_ascii}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
 import x.app.mcp.protocol.{ProtocolReply, handle_modern_request, json_field_raw, json_field_string, parse_rpc_request}
 import x.app.mcp.registry.{AppMcpHost}
@@ -366,16 +367,43 @@ impl StdioCancelTracker {
     }
 }
 
+// JSON cursors allocate scratch storage on each parse. Keep that storage
+// frame-local and copy only retained notification data into the caller's arena.
 @io
-fn record_cancel_notification(mut tracker: StdioCancelTracker, params_raw: String, mode_tag: String) -> void {
-    let target_id = json_field_raw(params_raw, "requestId") ?? ""
-    let reason = json_field_string(params_raw, "reason") ?? "stdio_notification_cancelled"
-    if target_id == "" { return }
+fn intercept_cancel(mut tracker: StdioCancelTracker, line: String, mode_tag: String, cancel: CancelFlag) -> bool {
+    let scratch = ArenaMgr.new(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let mut target = ""
+    let mut message = ""
+    let mut notification = false
+    with (mem: scratch) {
+        if let Ok(req) = parse_rpc_request(line) {
+            notification = req.method == "notifications/cancelled"
+            if notification {
+                target = json_field_raw(req.params_raw, "requestId") ?? ""
+                message = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
+            } else if req.has_id {
+                target = req.id_raw
+            }
+        }
+    }
+    if !notification {
+        if target != "" {
+            if let Some(reason) = tracker.consume_cancel(target) {
+                cancel.cancel(reason)
+            }
+        }
+        return false
+    }
+    if target == "" { return true }
+    let target_id = copy_string(target)
+    let reason = copy_string(message)
     if tracker.try_record_cancel(target_id, reason) {
         eprintln("[app-mcp-stdio] " + mode_tag + " cancelled requestId=" + target_id + " reason=" + reason)
     } else {
         eprintln("[app-mcp-stdio] " + mode_tag + " dropped cancel requestId=" + target_id + " (exceeds cancel storage budget)")
     }
+    return true
 }
 
 /// Process a single line of stdio input in modern `2026-07-28` mode.
@@ -391,25 +419,9 @@ pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Prin
     if line == "" { return None }
 
     // Intercept `notifications/cancelled` per MCP cancellation spec.
-    if let Ok(req) = parse_rpc_request(line) {
-        if req.method == "notifications/cancelled" {
-            record_cancel_notification(mut tracker, req.params_raw, "modern")
-            return None
-        }
-        let cancel = CancelFlag.create()
-        defer cancel.destroy()
-        if req.has_id {
-            if let Some(reason) = tracker.consume_cancel(req.id_raw) {
-                cancel.cancel(reason)
-            }
-        }
-        let reply = handle_modern_request[S](mut host, mut principal, line, cancel, None)
-        if !reply.has_response { return None }
-        return Some(reply)
-    }
-
     let cancel = CancelFlag.create()
     defer cancel.destroy()
+    if intercept_cancel(mut tracker, line, "modern", cancel) { return None }
     let reply = handle_modern_request[S](mut host, mut principal, line, cancel, None)
     if !reply.has_response { return None }
     return Some(reply)
@@ -427,25 +439,9 @@ pub fn process_stdio_line_legacy[S](mut adapter: LegacyMcpAdapter[S], mut princi
     let trimmed = trim_ascii(raw_line)
     if trimmed == "" { return None }
 
-    if let Ok(req) = parse_rpc_request(trimmed) {
-        if req.method == "notifications/cancelled" {
-            record_cancel_notification(mut tracker, req.params_raw, "legacy")
-            return None
-        }
-        let cancel = CancelFlag.create()
-        defer cancel.destroy()
-        if req.has_id {
-            if let Some(reason) = tracker.consume_cancel(req.id_raw) {
-                cancel.cancel(reason)
-            }
-        }
-        let reply = adapter.handle_request(mut principal, trimmed, cancel)
-        if !reply.has_response { return None }
-        return Some(reply)
-    }
-
     let cancel = CancelFlag.create()
     defer cancel.destroy()
+    if intercept_cancel(mut tracker, trimmed, "legacy", cancel) { return None }
     let reply = adapter.handle_request(mut principal, trimmed, cancel)
     if !reply.has_response { return None }
     return Some(reply)
