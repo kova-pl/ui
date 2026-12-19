@@ -1,10 +1,13 @@
-// Win32 SystemTray host implementation using Shell_NotifyIconW + hidden message
+// Win32 SystemTray host implementation using Shell_NotifyIconW + hidden tool
 // window + TrackPopupMenuEx, with reliable NIM_DELETE on destroy and process exit.
 // Aligns with frozen x/ui/platform_services.kova contract:
 //   TrayIconSpec, TrayMenuItem (Action/Checkbox/Separator/Submenu), TrayEvent.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -71,24 +74,76 @@ struct Win32TrayEventRecord {
     bool checked = false;
 };
 
-#ifdef _WIN32
 namespace {
 
+constexpr size_t kMaxTrayMenuItems = 1024;
+constexpr int kMaxSubmenuDepth = 8;
+
+bool is_safe_local_icon_path(std::string_view p) noexcept {
+    if (p.empty()) {
+        return false;
+    }
+    for (char ch : p) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (uch < 0x20u || uch == 0x7fu) {
+            return false;
+        }
+    }
+    if (p.size() >= 2 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))) {
+        return false;
+    }
+    if (p.rfind("/dev/", 0) == 0 || p.rfind("/net/", 0) == 0 || p.rfind("/proc/", 0) == 0) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos <= p.size()) {
+        size_t sep = p.find_first_of("/\\", pos);
+        const std::string_view seg =
+            (sep == std::string_view::npos) ? p.substr(pos) : p.substr(pos, sep - pos);
+        if (seg == "..") {
+            return false;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    const size_t dot = p.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= p.size()) {
+        return false;
+    }
+    const std::string_view ext = p.substr(dot);
+    if (ext.size() != 4) {
+        return false;
+    }
+    return ext[0] == '.' &&
+           std::tolower(static_cast<unsigned char>(ext[1])) == 'i' &&
+           std::tolower(static_cast<unsigned char>(ext[2])) == 'c' &&
+           std::tolower(static_cast<unsigned char>(ext[3])) == 'o';
+}
+
+#ifdef _WIN32
+
 constexpr UINT kTrayCallbackMsg = WM_APP + 0x101u;
+constexpr UINT kTrayDestroyMsg = WM_APP + 0x102u;
 constexpr wchar_t kTrayWindowClass[] = L"KovaSystemTrayHiddenMsgWindow";
 
 std::wstring utf8_to_wide(std::string_view utf8) {
-    if (utf8.empty()) {
+    if (utf8.empty() || utf8.size() > static_cast<size_t>(INT_MAX)) {
         return {};
     }
+    const int src_len = static_cast<int>(utf8.size());
     const int needed = MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), src_len, nullptr, 0);
     if (needed <= 0) {
         return {};
     }
     std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    const int written = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), src_len, out.data(), needed);
+    if (written <= 0) {
+        return {};
+    }
     return out;
 }
 
@@ -117,8 +172,9 @@ void unregister_active_tray(void* instance) {
         g_active_trays.end());
 }
 
-}  // namespace
 #endif
+
+}  // namespace
 
 class Win32SystemTray {
 public:
@@ -140,56 +196,69 @@ public:
     Win32SystemTray& operator=(const Win32SystemTray&) = delete;
 
     void set_visible(bool visible) {
+        std::lock_guard<std::mutex> lock(state_mu_);
         visible_ = visible;
 #ifdef _WIN32
         if (visible) {
-            if (ensure_message_window()) {
-                sync_notify_icon(true);
+            if (ensure_message_window_locked()) {
+                sync_notify_icon_locked(false);
             }
         } else {
-            remove_notify_icon();
+            remove_notify_icon_locked();
         }
 #endif
     }
 
-    [[nodiscard]] bool visible() const noexcept { return visible_; }
+    [[nodiscard]] bool visible() const noexcept {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        return visible_;
+    }
 
     void set_icon(Win32TrayIconSpec spec) {
+        std::lock_guard<std::mutex> lock(state_mu_);
         icon_ = std::move(spec);
 #ifdef _WIN32
-        reload_icon_handle();
-        if (visible_ && ensure_message_window()) {
-            sync_notify_icon(false);
+        reload_icon_handle_locked();
+        if (visible_ && ensure_message_window_locked()) {
+            sync_notify_icon_locked(false);
         }
 #endif
     }
 
     void set_menu(std::vector<Win32TrayMenuItemSpec> items) {
+        std::lock_guard<std::mutex> lock(state_mu_);
         menu_items_ = std::move(items);
     }
 
     bool activate_menu_item(uint64_t item_id) {
-        for (auto& item : menu_items_) {
-            if (item.id != item_id) {
-                continue;
-            }
-            if (!item.enabled) {
+        std::optional<Win32TrayEventRecord> pending_ev;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            for (auto& item : menu_items_) {
+                if (item.id != item_id) {
+                    continue;
+                }
+                if (!item.enabled) {
+                    return false;
+                }
+                if (item.parent_id != 0 && is_parent_disabled_locked(item.parent_id)) {
+                    return false;
+                }
+                if (item.kind == Win32TrayMenuItemKind::Action) {
+                    pending_ev = Win32TrayEventRecord{Win32TrayEventKind::MenuItemActivated, item_id, false};
+                    break;
+                }
+                if (item.kind == Win32TrayMenuItemKind::Checkbox) {
+                    item.checked = !item.checked;
+                    pending_ev = Win32TrayEventRecord{Win32TrayEventKind::CheckboxToggled, item_id, item.checked};
+                    break;
+                }
                 return false;
             }
-            if (item.parent_id != 0 && is_parent_disabled(item.parent_id)) {
-                return false;
-            }
-            if (item.kind == Win32TrayMenuItemKind::Action) {
-                push_event(Win32TrayEventRecord{Win32TrayEventKind::MenuItemActivated, item_id, false});
-                return true;
-            }
-            if (item.kind == Win32TrayMenuItemKind::Checkbox) {
-                item.checked = !item.checked;
-                const bool next_checked = item.checked;
-                push_event(Win32TrayEventRecord{Win32TrayEventKind::CheckboxToggled, item_id, next_checked});
-                return true;
-            }
-            return false;
+        }
+        if (pending_ev.has_value()) {
+            push_event(*pending_ev);
+            return true;
         }
         return false;
     }
@@ -210,39 +279,70 @@ public:
     }
 
     void destroy() {
-        visible_ = false;
 #ifdef _WIN32
-        remove_notify_icon();
-        if (owned_hicon_) {
-            DestroyIcon(owned_hicon_);
-            owned_hicon_ = nullptr;
-        }
-        if (hwnd_) {
-            SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
-            DestroyWindow(hwnd_);
+        HWND hwnd_to_destroy = nullptr;
+        DWORD tid = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            visible_ = false;
+            remove_notify_icon_locked();
+            if (owned_hicon_) {
+                DestroyIcon(owned_hicon_);
+                owned_hicon_ = nullptr;
+            }
+            hwnd_to_destroy = hwnd_;
+            tid = owner_tid_;
             hwnd_ = nullptr;
+            owner_tid_ = 0;
         }
+        if (hwnd_to_destroy) {
+            SetWindowLongPtrW(hwnd_to_destroy, GWLP_USERDATA, 0);
+            if (tid != 0 && tid != GetCurrentThreadId()) {
+                PostMessageW(hwnd_to_destroy, kTrayDestroyMsg, 0, 0);
+            } else {
+                DestroyWindow(hwnd_to_destroy);
+            }
+        }
+#else
+        std::lock_guard<std::mutex> lock(state_mu_);
+        visible_ = false;
 #endif
     }
 
 #ifdef _WIN32
     void emergency_delete_icon() noexcept {
-        if (icon_added_ && hwnd_) {
-            NOTIFYICONDATAW nid{};
-            nid.cbSize = sizeof(nid);
-            nid.hWnd = hwnd_;
-            nid.uID = uid_;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-            icon_added_ = false;
+        try {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            remove_notify_icon_locked();
+        } catch (...) {
         }
     }
 #endif
 
 private:
-    bool is_parent_disabled(uint64_t parent_id) const {
-        for (const auto& item : menu_items_) {
-            if (item.id == parent_id) {
-                return !item.enabled;
+    bool is_parent_disabled_locked(uint64_t parent_id) const {
+        std::array<uint64_t, kMaxSubmenuDepth> visited{};
+        uint64_t cur = parent_id;
+        for (int depth = 0; depth < kMaxSubmenuDepth && cur != 0; ++depth) {
+            for (int i = 0; i < depth; ++i) {
+                if (visited[static_cast<size_t>(i)] == cur) {
+                    return false;
+                }
+            }
+            visited[static_cast<size_t>(depth)] = cur;
+            bool found = false;
+            for (const auto& item : menu_items_) {
+                if (item.id == cur) {
+                    if (!item.enabled) {
+                        return true;
+                    }
+                    cur = item.parent_id;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
             }
         }
         return false;
@@ -250,28 +350,35 @@ private:
 
 #ifdef _WIN32
     static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == kTrayDestroyMsg) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
         auto* self = reinterpret_cast<Win32SystemTray*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self) {
             if (self->taskbar_created_msg_ != 0 && msg == self->taskbar_created_msg_) {
+                std::lock_guard<std::mutex> lock(self->state_mu_);
                 if (self->visible_) {
                     self->icon_added_ = false;
-                    self->sync_notify_icon(true);
+                    self->notify_v4_ = false;
+                    self->sync_notify_icon_locked(true);
                 }
                 return 0;
             }
             if (msg == kTrayCallbackMsg) {
-                self->handle_tray_message(LOWORD(lp));
+                self->handle_tray_message(LOWORD(lp), wp);
                 return 0;
             }
             if (msg == WM_DESTROY) {
-                self->remove_notify_icon();
+                std::lock_guard<std::mutex> lock(self->state_mu_);
+                self->remove_notify_icon_locked();
                 return 0;
             }
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    bool ensure_message_window() {
+    bool ensure_message_window_locked() {
         if (hwnd_) {
             return true;
         }
@@ -285,21 +392,32 @@ private:
             RegisterClassExW(&wc);
         }
         taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+        // Top-level hidden tool window (never ShowWindow): no taskbar/Alt-Tab entry,
+        // receives HWND_BROADCAST TaskbarCreated messages, and supports SetForegroundWindow.
         hwnd_ = CreateWindowExW(
-            0, kTrayWindowClass, L"KovaTray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, nullptr);
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kTrayWindowClass,
+            L"KovaTray",
+            WS_POPUP,
+            0, 0, 0, 0,
+            nullptr,
+            nullptr,
+            hinst,
+            nullptr);
         if (!hwnd_) {
             return false;
         }
+        owner_tid_ = GetCurrentThreadId();
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         return true;
     }
 
-    void reload_icon_handle() {
+    void reload_icon_handle_locked() {
         if (owned_hicon_) {
             DestroyIcon(owned_hicon_);
             owned_hicon_ = nullptr;
         }
-        if (!icon_.icon_id.empty()) {
+        if (is_safe_local_icon_path(icon_.icon_id)) {
             const std::wstring wide_path = utf8_to_wide(icon_.icon_id);
             if (!wide_path.empty()) {
                 HANDLE h = LoadImageW(
@@ -316,11 +434,11 @@ private:
         }
     }
 
-    HICON effective_hicon() const noexcept {
+    HICON effective_hicon_locked() const noexcept {
         return owned_hicon_ ? owned_hicon_ : LoadIconW(nullptr, IDI_APPLICATION);
     }
 
-    void sync_notify_icon(bool force_add) {
+    void sync_notify_icon_locked(bool force_add) {
         if (!hwnd_) {
             return;
         }
@@ -330,7 +448,7 @@ private:
         nid.uID = uid_;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = kTrayCallbackMsg;
-        nid.hIcon = effective_hicon();
+        nid.hIcon = effective_hicon_locked();
 
         std::string tip_utf8 = icon_.tooltip;
         if (!icon_.badge_text.empty()) {
@@ -341,22 +459,34 @@ private:
         }
         const std::wstring tip_w = utf8_to_wide(tip_utf8);
         constexpr size_t kTipCap = (sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1;
-        const size_t copy_len = std::min(tip_w.size(), kTipCap);
+        size_t copy_len = std::min(tip_w.size(), kTipCap);
+        if (copy_len > 0 && tip_w[copy_len - 1] >= 0xD800 && tip_w[copy_len - 1] <= 0xDBFF) {
+            --copy_len;
+        }
         std::wmemcpy(nid.szTip, tip_w.data(), copy_len);
         nid.szTip[copy_len] = L'\0';
 
-        if (!icon_added_ || force_add) {
-            if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-                icon_added_ = true;
-                nid.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        if (icon_added_ && !force_add) {
+            if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+                return;
             }
+        }
+        notify_v4_ = false;
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+            icon_added_ = true;
+            NOTIFYICONDATAW ver_nid{};
+            ver_nid.cbSize = sizeof(ver_nid);
+            ver_nid.hWnd = hwnd_;
+            ver_nid.uID = uid_;
+            ver_nid.uVersion = NOTIFYICON_VERSION_4;
+            notify_v4_ = (Shell_NotifyIconW(NIM_SETVERSION, &ver_nid) != FALSE);
         } else {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            icon_added_ = false;
         }
     }
 
-    void remove_notify_icon() noexcept {
+    void remove_notify_icon_locked() noexcept {
+        notify_v4_ = false;
         if (icon_added_ && hwnd_) {
             NOTIFYICONDATAW nid{};
             nid.cbSize = sizeof(nid);
@@ -367,19 +497,21 @@ private:
         }
     }
 
-    HMENU build_hmenu_for_parent(
+    static HMENU build_hmenu_for_parent(
+        const std::vector<Win32TrayMenuItemSpec>& items,
         uint64_t parent_id,
         int depth,
+        std::array<uint64_t, kMaxSubmenuDepth + 1>& ancestors,
         UINT& next_cmd_id,
-        std::unordered_map<UINT, uint64_t>& cmd_to_item) const {
-        if (depth > 8) {
+        std::unordered_map<UINT, uint64_t>& cmd_to_item) {
+        if (depth > kMaxSubmenuDepth) {
             return nullptr;
         }
         HMENU menu = CreatePopupMenu();
         if (!menu) {
             return nullptr;
         }
-        for (const auto& item : menu_items_) {
+        for (const auto& item : items) {
             if (item.parent_id != parent_id) {
                 continue;
             }
@@ -397,9 +529,21 @@ private:
                 flags |= MF_GRAYED | MF_DISABLED;
             }
             if (item.kind == Win32TrayMenuItemKind::Submenu) {
-                HMENU sub = build_hmenu_for_parent(item.id, depth + 1, next_cmd_id, cmd_to_item);
-                if (sub) {
-                    AppendMenuW(menu, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label_w.c_str());
+                bool valid_sub = (item.id != 0 && item.id != parent_id && depth < kMaxSubmenuDepth);
+                for (int a = 0; valid_sub && a <= depth; ++a) {
+                    if (ancestors[static_cast<size_t>(a)] == item.id) {
+                        valid_sub = false;
+                    }
+                }
+                if (valid_sub) {
+                    ancestors[static_cast<size_t>(depth + 1)] = item.id;
+                    HMENU sub = build_hmenu_for_parent(
+                        items, item.id, depth + 1, ancestors, next_cmd_id, cmd_to_item);
+                    if (sub) {
+                        if (!AppendMenuW(menu, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label_w.c_str())) {
+                            DestroyMenu(sub);
+                        }
+                    }
                 }
                 continue;
             }
@@ -416,23 +560,30 @@ private:
         return menu;
     }
 
-    void show_context_menu() {
-        if (!hwnd_ || menu_items_.empty()) {
+    void show_context_menu(POINT pt) {
+        HWND hwnd = nullptr;
+        std::vector<Win32TrayMenuItemSpec> items_snapshot;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            hwnd = hwnd_;
+            items_snapshot = menu_items_;
+        }
+        if (!hwnd || items_snapshot.empty()) {
             return;
         }
         UINT next_cmd = 1000u;
         std::unordered_map<UINT, uint64_t> cmd_to_item;
-        HMENU menu = build_hmenu_for_parent(0, 0, next_cmd, cmd_to_item);
+        std::array<uint64_t, kMaxSubmenuDepth + 1> ancestors{};
+        ancestors[0] = 0;
+        HMENU menu = build_hmenu_for_parent(items_snapshot, 0, 0, ancestors, next_cmd, cmd_to_item);
         if (!menu) {
             return;
         }
-        POINT pt{};
-        GetCursorPos(&pt);
         // Required per Win32 KB135788 so clicking outside dismisses the popup menu.
-        SetForegroundWindow(hwnd_);
+        SetForegroundWindow(hwnd);
         const UINT flags = TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY;
-        const BOOL chosen = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd_, nullptr);
-        PostMessageW(hwnd_, WM_NULL, 0, 0);
+        const BOOL chosen = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, nullptr);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
         if (chosen > 0) {
             const auto it = cmd_to_item.find(static_cast<UINT>(chosen));
@@ -442,32 +593,71 @@ private:
         }
     }
 
-    void handle_tray_message(UINT tray_ev) {
+    void handle_tray_message(UINT tray_ev, WPARAM wp) {
+        bool is_v4 = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            is_v4 = notify_v4_;
+        }
+        if (is_v4) {
+            switch (tray_ev) {
+                case NIN_SELECT:
+                case NIN_KEYSELECT:
+                    push_event(Win32TrayEventRecord{Win32TrayEventKind::IconClicked, 0, false});
+                    break;
+                case WM_LBUTTONDBLCLK:
+                    push_event(Win32TrayEventRecord{Win32TrayEventKind::IconDoubleClicked, 0, false});
+                    break;
+                case WM_CONTEXTMENU: {
+                    POINT pt{
+                        static_cast<LONG>(static_cast<short>(LOWORD(wp))),
+                        static_cast<LONG>(static_cast<short>(HIWORD(wp))),
+                    };
+                    if (pt.x == 0 && pt.y == 0) {
+                        POINT cur{};
+                        if (GetCursorPos(&cur)) {
+                            pt = cur;
+                        }
+                    }
+                    push_event(Win32TrayEventRecord{Win32TrayEventKind::IconRightClicked, 0, false});
+                    show_context_menu(pt);
+                    break;
+                }
+                default:
+                    break;
+            }
+            return;
+        }
+
         switch (tray_ev) {
             case WM_LBUTTONUP:
-            case NIN_SELECT:
                 push_event(Win32TrayEventRecord{Win32TrayEventKind::IconClicked, 0, false});
                 break;
             case WM_LBUTTONDBLCLK:
                 push_event(Win32TrayEventRecord{Win32TrayEventKind::IconDoubleClicked, 0, false});
                 break;
-            case WM_RBUTTONUP:
-            case WM_CONTEXTMENU:
+            case WM_RBUTTONUP: {
+                POINT pt{};
+                GetCursorPos(&pt);
                 push_event(Win32TrayEventRecord{Win32TrayEventKind::IconRightClicked, 0, false});
-                show_context_menu();
+                show_context_menu(pt);
                 break;
+            }
             default:
                 break;
         }
     }
 
     HWND hwnd_ = nullptr;
+    DWORD owner_tid_ = 0;
     HICON owned_hicon_ = nullptr;
     UINT uid_ = 1;
     UINT taskbar_created_msg_ = 0;
     bool icon_added_ = false;
+    bool notify_v4_ = false;
 #endif
 
+    mutable std::mutex state_mu_;
     bool visible_ = false;
     Win32TrayIconSpec icon_;
     std::vector<Win32TrayMenuItemSpec> menu_items_;
@@ -513,23 +703,33 @@ typedef struct kova_win32_tray_event_c {
     uint64_t item_id;
 } kova_win32_tray_event_c_t;
 
-uintptr_t kova_win32_tray_create(void) {
-    auto* tray = new kova::ui_host::Win32SystemTray();
-    return reinterpret_cast<uintptr_t>(tray);
+uintptr_t kova_win32_tray_create(void) noexcept {
+    try {
+        auto* tray = new kova::ui_host::Win32SystemTray();
+        return reinterpret_cast<uintptr_t>(tray);
+    } catch (...) {
+        return 0;
+    }
 }
 
-void kova_win32_tray_destroy(uintptr_t handle) {
+void kova_win32_tray_destroy(uintptr_t handle) noexcept {
     if (!handle) {
         return;
     }
-    delete reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle);
+    try {
+        delete reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle);
+    } catch (...) {
+    }
 }
 
-void kova_win32_tray_set_visible(uintptr_t handle, bool visible) {
+void kova_win32_tray_set_visible(uintptr_t handle, bool visible) noexcept {
     if (!handle) {
         return;
     }
-    reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_visible(visible);
+    try {
+        reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_visible(visible);
+    } catch (...) {
+    }
 }
 
 void kova_win32_tray_set_icon(
@@ -537,58 +737,73 @@ void kova_win32_tray_set_icon(
     const char* icon_id_utf8,
     const char* tooltip_utf8,
     bool template_icon,
-    const char* badge_text_utf8) {
+    const char* badge_text_utf8) noexcept {
     if (!handle) {
         return;
     }
-    kova::ui_host::Win32TrayIconSpec spec;
-    spec.icon_id = icon_id_utf8 ? icon_id_utf8 : "";
-    spec.tooltip = tooltip_utf8 ? tooltip_utf8 : "";
-    spec.template_icon = template_icon;
-    spec.badge_text = badge_text_utf8 ? badge_text_utf8 : "";
-    reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_icon(std::move(spec));
+    try {
+        kova::ui_host::Win32TrayIconSpec spec;
+        spec.icon_id = icon_id_utf8 ? icon_id_utf8 : "";
+        spec.tooltip = tooltip_utf8 ? tooltip_utf8 : "";
+        spec.template_icon = template_icon;
+        spec.badge_text = badge_text_utf8 ? badge_text_utf8 : "";
+        reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_icon(std::move(spec));
+    } catch (...) {
+    }
 }
 
 void kova_win32_tray_set_menu(
     uintptr_t handle,
     const kova_win32_tray_menu_item_c_t* items,
-    size_t count) {
+    size_t count) noexcept {
     if (!handle) {
         return;
     }
-    std::vector<kova::ui_host::Win32TrayMenuItemSpec> vec;
-    vec.reserve(count);
-    for (size_t i = 0; i < count && items != nullptr; ++i) {
-        kova::ui_host::Win32TrayMenuItemSpec s;
-        s.id = items[i].id;
-        s.parent_id = items[i].parent_id;
-        s.kind = items[i].kind <= 3
-                     ? static_cast<kova::ui_host::Win32TrayMenuItemKind>(items[i].kind)
-                     : kova::ui_host::Win32TrayMenuItemKind::Action;
-        s.enabled = items[i].enabled != 0;
-        s.checked = items[i].checked != 0;
-        s.label = items[i].label_utf8 ? items[i].label_utf8 : "";
-        s.shortcut_hint = items[i].shortcut_hint_utf8 ? items[i].shortcut_hint_utf8 : "";
-        vec.push_back(std::move(s));
+    if (count > 0 && items == nullptr) {
+        return;
     }
-    reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_menu(std::move(vec));
+    try {
+        const size_t safe_count = std::min(count, kova::ui_host::kMaxTrayMenuItems);
+        std::vector<kova::ui_host::Win32TrayMenuItemSpec> vec;
+        vec.reserve(safe_count);
+        for (size_t i = 0; i < safe_count; ++i) {
+            kova::ui_host::Win32TrayMenuItemSpec s;
+            s.id = items[i].id;
+            s.parent_id = items[i].parent_id;
+            s.kind = items[i].kind <= 3
+                         ? static_cast<kova::ui_host::Win32TrayMenuItemKind>(items[i].kind)
+                         : kova::ui_host::Win32TrayMenuItemKind::Action;
+            s.enabled = items[i].enabled != 0;
+            s.checked = items[i].checked != 0;
+            s.label = items[i].label_utf8 ? items[i].label_utf8 : "";
+            s.shortcut_hint = items[i].shortcut_hint_utf8 ? items[i].shortcut_hint_utf8 : "";
+            vec.push_back(std::move(s));
+        }
+        reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->set_menu(std::move(vec));
+    } catch (...) {
+    }
 }
 
-bool kova_win32_tray_poll_event(uintptr_t handle, kova_win32_tray_event_c_t* out_ev) {
+bool kova_win32_tray_poll_event(uintptr_t handle, kova_win32_tray_event_c_t* out_ev) noexcept {
+    if (out_ev != nullptr) {
+        *out_ev = {};
+    }
     if (!handle || !out_ev) {
         return false;
     }
-    auto ev = reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->poll_event();
-    if (!ev.has_value()) {
-        out_ev->kind = 0;
-        out_ev->checked = 0;
-        out_ev->item_id = 0;
+    try {
+        auto ev = reinterpret_cast<kova::ui_host::Win32SystemTray*>(handle)->poll_event();
+        if (!ev.has_value()) {
+            return false;
+        }
+        out_ev->kind = static_cast<uint8_t>(ev->kind);
+        out_ev->checked = ev->checked ? 1 : 0;
+        out_ev->item_id = ev->item_id;
+        return true;
+    } catch (...) {
+        *out_ev = {};
         return false;
     }
-    out_ev->kind = static_cast<uint8_t>(ev->kind);
-    out_ev->checked = ev->checked ? 1 : 0;
-    out_ev->item_id = ev->item_id;
-    return true;
 }
 
 }  // extern "C"

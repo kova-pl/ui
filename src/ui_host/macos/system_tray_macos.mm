@@ -4,6 +4,9 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +63,64 @@ struct TrayEventRecord {
 };
 
 namespace {
+
+constexpr size_t kMaxTrayMenuItems = 1024;
+constexpr int kMaxSubmenuDepth = 8;
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_safe_local_icon_path(std::string_view p) noexcept {
+    if (p.empty()) {
+        return false;
+    }
+    for (char ch : p) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (uch < 0x20u || uch == 0x7fu) {
+            return false;
+        }
+    }
+    if (p.size() >= 2 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))) {
+        return false;
+    }
+    if (p.rfind("/dev/", 0) == 0 || p.rfind("/net/", 0) == 0 || p.rfind("/proc/", 0) == 0) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos <= p.size()) {
+        size_t sep = p.find_first_of("/\\", pos);
+        const std::string_view seg =
+            (sep == std::string_view::npos) ? p.substr(pos) : p.substr(pos, sep - pos);
+        if (seg == "..") {
+            return false;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    const size_t dot = p.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= p.size()) {
+        return false;
+    }
+    const std::string_view ext = p.substr(dot);
+    return ascii_iequals(ext, ".png") ||
+           ascii_iequals(ext, ".pdf") ||
+           ascii_iequals(ext, ".icns") ||
+           ascii_iequals(ext, ".ico") ||
+           ascii_iequals(ext, ".tiff") ||
+           ascii_iequals(ext, ".tif");
+}
 
 NSString* to_ns_string(std::string_view sv) {
     if (sv.empty()) {
@@ -129,10 +190,12 @@ NSImage* resolve_tray_image(const TrayIconSpec& spec) {
     if (!img) {
         img = [NSImage imageNamed:ns_id];
     }
-    if (!img) {
+    if (!img && is_safe_local_icon_path(spec.icon_id)) {
         img = [[NSImage alloc] initWithContentsOfFile:ns_id];
     }
     if (img) {
+        // Copy before mutating template state so shared AppKit imageNamed: cache is untouched.
+        img = (NSImage*)[img copy];
         // Use Objective-C setter message because `template` is a C++ keyword.
         [img setTemplate:(spec.template_icon ? YES : NO)];
     }
@@ -159,11 +222,14 @@ NSImage* resolve_tray_image(const TrayIconSpec& spec) {
 - (void)popUpContextMenu {
     NSStatusItem* item = self.statusItem;
     NSMenu* menu = self.contextMenu;
-    if (!item || !menu) {
+    if (!item || !menu || menu.numberOfItems == 0) {
         return;
     }
     item.menu = menu;
     [item.button performClick:nil];
+    if (item.menu == menu) {
+        item.menu = nil;
+    }
 }
 
 - (void)handleStatusButtonClick:(id)sender {
@@ -214,77 +280,83 @@ namespace kova::ui_host {
 
 class MacOsSystemTray {
 public:
-    MacOsSystemTray() = default;
+    MacOsSystemTray() : alive_(std::make_shared<std::atomic<MacOsSystemTray*>>(this)) {}
     ~MacOsSystemTray() { destroy(); }
 
     MacOsSystemTray(const MacOsSystemTray&) = delete;
     MacOsSystemTray& operator=(const MacOsSystemTray&) = delete;
 
     void set_visible(bool visible) {
-        @autoreleasepool {
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
             visible_ = visible;
-            if (visible) {
-                ensure_status_item();
-                apply_icon_locked();
-                rebuild_menu_locked();
-                if (status_item_) {
-                    status_item_.visible = YES;
-                }
-            } else if (status_item_) {
-                status_item_.visible = NO;
-            }
         }
+        dispatch_main_sync_all();
     }
 
-    [[nodiscard]] bool visible() const noexcept { return visible_; }
+    [[nodiscard]] bool visible() const noexcept {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        return visible_;
+    }
 
     void set_open_menu_on_left_click(bool enable) {
-        open_menu_on_left_click_ = enable;
-        if (target_) {
-            target_.openMenuOnLeftClick = enable ? YES : NO;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            open_menu_on_left_click_ = enable;
         }
+        dispatch_main_sync_all();
     }
 
     void set_icon(TrayIconSpec spec) {
-        @autoreleasepool {
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
             icon_ = std::move(spec);
-            if (visible_) {
-                ensure_status_item();
-            }
-            apply_icon_locked();
         }
+        dispatch_main_sync_all();
     }
 
     void set_menu(std::vector<TrayMenuItemSpec> items) {
-        @autoreleasepool {
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
             menu_items_ = std::move(items);
-            rebuild_menu_locked();
         }
+        dispatch_main_sync_all();
     }
 
     bool activate_menu_item(uint64_t item_id) {
-        for (auto& item : menu_items_) {
-            if (item.id != item_id) {
-                continue;
-            }
-            if (!item.enabled) {
+        std::optional<TrayEventRecord> pending_ev;
+        bool need_menu_rebuild = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            for (auto& item : menu_items_) {
+                if (item.id != item_id) {
+                    continue;
+                }
+                if (!item.enabled) {
+                    return false;
+                }
+                if (item.parent_id != 0 && is_parent_disabled_locked(item.parent_id)) {
+                    return false;
+                }
+                if (item.kind == TrayMenuItemKind::Action) {
+                    pending_ev = TrayEventRecord{TrayEventKind::MenuItemActivated, item_id, false};
+                    break;
+                }
+                if (item.kind == TrayMenuItemKind::Checkbox) {
+                    item.checked = !item.checked;
+                    pending_ev = TrayEventRecord{TrayEventKind::CheckboxToggled, item_id, item.checked};
+                    need_menu_rebuild = true;
+                    break;
+                }
                 return false;
             }
-            if (item.parent_id != 0 && is_parent_disabled(item.parent_id)) {
-                return false;
-            }
-            if (item.kind == TrayMenuItemKind::Action) {
-                push_event(TrayEventRecord{TrayEventKind::MenuItemActivated, item_id, false});
-                return true;
-            }
-            if (item.kind == TrayMenuItemKind::Checkbox) {
-                item.checked = !item.checked;
-                const bool next_checked = item.checked;
-                rebuild_menu_locked();
-                push_event(TrayEventRecord{TrayEventKind::CheckboxToggled, item_id, next_checked});
-                return true;
-            }
-            return false;
+        }
+        if (need_menu_rebuild) {
+            dispatch_main_sync_all();
+        }
+        if (pending_ev.has_value()) {
+            push_event(*pending_ev);
+            return true;
         }
         return false;
     }
@@ -305,34 +377,113 @@ public:
     }
 
     void destroy() {
-        @autoreleasepool {
-            if (target_) {
-                target_.onButtonEvent = nil;
-                target_.onMenuItemActivated = nil;
-                target_.contextMenu = nil;
-                target_.statusItem = nil;
-                target_ = nil;
-            }
-            if (status_item_) {
-                status_item_.menu = nil;
-                [[NSStatusBar systemStatusBar] removeStatusItem:status_item_];
-                status_item_ = nil;
-            }
+        alive_->store(nullptr, std::memory_order_release);
+        NSStatusItem* item = nil;
+        KovaSystemTrayTarget* tgt = nil;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
             visible_ = false;
+            item = status_item_;
+            tgt = target_;
+            status_item_ = nil;
+            target_ = nil;
+        }
+        auto teardown = ^{
+            @autoreleasepool {
+                if (tgt) {
+                    tgt.onButtonEvent = nil;
+                    tgt.onMenuItemActivated = nil;
+                    tgt.contextMenu = nil;
+                    tgt.statusItem = nil;
+                }
+                if (item) {
+                    item.menu = nil;
+                    [[NSStatusBar systemStatusBar] removeStatusItem:item];
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            teardown();
+        } else if (item || tgt) {
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, teardown);
+            CFRunLoopWakeUp(CFRunLoopGetMain());
         }
     }
 
 private:
-    bool is_parent_disabled(uint64_t parent_id) const {
-        for (const auto& item : menu_items_) {
-            if (item.id == parent_id) {
-                return !item.enabled;
+    bool is_parent_disabled_locked(uint64_t parent_id) const {
+        std::array<uint64_t, kMaxSubmenuDepth> visited{};
+        uint64_t cur = parent_id;
+        for (int depth = 0; depth < kMaxSubmenuDepth && cur != 0; ++depth) {
+            for (int i = 0; i < depth; ++i) {
+                if (visited[static_cast<size_t>(i)] == cur) {
+                    return false;
+                }
+            }
+            visited[static_cast<size_t>(depth)] = cur;
+            bool found = false;
+            for (const auto& item : menu_items_) {
+                if (item.id == cur) {
+                    if (!item.enabled) {
+                        return true;
+                    }
+                    cur = item.parent_id;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
             }
         }
         return false;
     }
 
-    void ensure_status_item() {
+    void dispatch_main_sync_all() {
+        if ([NSThread isMainThread]) {
+            sync_appkit_on_main();
+            return;
+        }
+        std::shared_ptr<std::atomic<MacOsSystemTray*>> alive = alive_;
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+                self_ptr->sync_appkit_on_main();
+            }
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+
+    void sync_appkit_on_main() {
+        if (alive_->load(std::memory_order_acquire) == nullptr) {
+            return;
+        }
+        bool vis = false;
+        bool open_on_left = false;
+        TrayIconSpec icon_snap;
+        std::vector<TrayMenuItemSpec> menu_snap;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            vis = visible_;
+            open_on_left = open_menu_on_left_click_;
+            icon_snap = icon_;
+            menu_snap = menu_items_;
+        }
+        @autoreleasepool {
+            if (vis) {
+                ensure_status_item_on_main(open_on_left);
+            }
+            if (target_) {
+                target_.openMenuOnLeftClick = open_on_left ? YES : NO;
+            }
+            if (status_item_) {
+                apply_icon_on_main(icon_snap);
+                rebuild_menu_on_main(menu_snap);
+                status_item_.visible = vis ? YES : NO;
+            }
+        }
+    }
+
+    void ensure_status_item_on_main(bool open_on_left) {
         if (status_item_) {
             return;
         }
@@ -340,13 +491,17 @@ private:
             statusItemWithLength:NSVariableStatusItemLength];
         target_ = [[KovaSystemTrayTarget alloc] init];
         target_.statusItem = status_item_;
-        target_.openMenuOnLeftClick = open_menu_on_left_click_ ? YES : NO;
-        MacOsSystemTray* self_ptr = this;
+        target_.openMenuOnLeftClick = open_on_left ? YES : NO;
+        std::shared_ptr<std::atomic<MacOsSystemTray*>> alive = alive_;
         target_.onButtonEvent = ^(TrayEventKind kind) {
-            self_ptr->push_event(TrayEventRecord{kind, 0, false});
+            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+                self_ptr->push_event(TrayEventRecord{kind, 0, false});
+            }
         };
         target_.onMenuItemActivated = ^(uint64_t item_id) {
-            (void)self_ptr->activate_menu_item(item_id);
+            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+                (void)self_ptr->activate_menu_item(item_id);
+            }
         };
         if (NSStatusBarButton* btn = status_item_.button) {
             btn.target = target_;
@@ -355,7 +510,7 @@ private:
         }
     }
 
-    void apply_icon_locked() {
+    void apply_icon_on_main(const TrayIconSpec& icon) {
         if (!status_item_) {
             return;
         }
@@ -363,15 +518,19 @@ private:
         if (!btn) {
             return;
         }
-        btn.image = resolve_tray_image(icon_);
-        btn.toolTip = to_ns_string(icon_.tooltip);
-        btn.title = to_ns_string(icon_.badge_text);
+        btn.image = resolve_tray_image(icon);
+        btn.toolTip = to_ns_string(icon.tooltip);
+        btn.title = to_ns_string(icon.badge_text);
         btn.imagePosition =
-            icon_.badge_text.empty() ? NSImageOnly : NSImageLeading;
+            icon.badge_text.empty() ? NSImageOnly : NSImageLeading;
     }
 
-    NSMenu* build_menu_for_parent(uint64_t parent_id, int depth) {
-        if (depth > 8) {
+    NSMenu* build_menu_for_parent(
+        const std::vector<TrayMenuItemSpec>& items,
+        uint64_t parent_id,
+        int depth,
+        std::array<uint64_t, kMaxSubmenuDepth + 1>& ancestors) {
+        if (depth > kMaxSubmenuDepth) {
             return nil;
         }
         NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
@@ -379,7 +538,7 @@ private:
         if (parent_id == 0 && target_) {
             menu.delegate = target_;
         }
-        for (const auto& item : menu_items_) {
+        for (const auto& item : items) {
             if (item.parent_id != parent_id) {
                 continue;
             }
@@ -405,9 +564,18 @@ private:
             if (item.kind == TrayMenuItemKind::Checkbox) {
                 mi.state = item.checked ? NSControlStateValueOn : NSControlStateValueOff;
             } else if (item.kind == TrayMenuItemKind::Submenu) {
-                NSMenu* sub = build_menu_for_parent(item.id, depth + 1);
-                if (sub) {
-                    mi.submenu = sub;
+                bool valid_sub = (item.id != 0 && item.id != parent_id && depth < kMaxSubmenuDepth);
+                for (int a = 0; valid_sub && a <= depth; ++a) {
+                    if (ancestors[static_cast<size_t>(a)] == item.id) {
+                        valid_sub = false;
+                    }
+                }
+                if (valid_sub) {
+                    ancestors[static_cast<size_t>(depth + 1)] = item.id;
+                    NSMenu* sub = build_menu_for_parent(items, item.id, depth + 1, ancestors);
+                    if (sub) {
+                        mi.submenu = sub;
+                    }
                 }
             }
             [menu addItem:mi];
@@ -415,17 +583,21 @@ private:
         return menu;
     }
 
-    void rebuild_menu_locked() {
+    void rebuild_menu_on_main(const std::vector<TrayMenuItemSpec>& items) {
         if (!target_) {
             return;
         }
-        if (menu_items_.empty()) {
+        if (items.empty()) {
             target_.contextMenu = nil;
             return;
         }
-        target_.contextMenu = build_menu_for_parent(0, 0);
+        std::array<uint64_t, kMaxSubmenuDepth + 1> ancestors{};
+        ancestors[0] = 0;
+        target_.contextMenu = build_menu_for_parent(items, 0, 0, ancestors);
     }
 
+    std::shared_ptr<std::atomic<MacOsSystemTray*>> alive_;
+    mutable std::mutex state_mu_;
     NSStatusItem* status_item_ = nil;
     KovaSystemTrayTarget* target_ = nil;
     bool visible_ = false;
@@ -460,24 +632,44 @@ typedef struct kova_tray_event_c {
     uint64_t item_id;
 } kova_tray_event_c_t;
 
-uintptr_t kova_macos_tray_create(void) {
-    auto* tray = new kova::ui_host::MacOsSystemTray();
-    return reinterpret_cast<uintptr_t>(tray);
+uintptr_t kova_macos_tray_create(void) noexcept {
+    try {
+        @try {
+            auto* tray = new kova::ui_host::MacOsSystemTray();
+            return reinterpret_cast<uintptr_t>(tray);
+        } @catch (...) {
+            return 0;
+        }
+    } catch (...) {
+        return 0;
+    }
 }
 
-void kova_macos_tray_destroy(uintptr_t handle) {
+void kova_macos_tray_destroy(uintptr_t handle) noexcept {
     if (!handle) {
         return;
     }
-    auto* tray = reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle);
-    delete tray;
+    try {
+        @try {
+            auto* tray = reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle);
+            delete tray;
+        } @catch (...) {
+        }
+    } catch (...) {
+    }
 }
 
-void kova_macos_tray_set_visible(uintptr_t handle, bool visible) {
+void kova_macos_tray_set_visible(uintptr_t handle, bool visible) noexcept {
     if (!handle) {
         return;
     }
-    reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_visible(visible);
+    try {
+        @try {
+            reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_visible(visible);
+        } @catch (...) {
+        }
+    } catch (...) {
+    }
 }
 
 void kova_macos_tray_set_icon(
@@ -485,58 +677,84 @@ void kova_macos_tray_set_icon(
     const char* icon_id_utf8,
     const char* tooltip_utf8,
     bool template_icon,
-    const char* badge_text_utf8) {
+    const char* badge_text_utf8) noexcept {
     if (!handle) {
         return;
     }
-    kova::ui_host::TrayIconSpec spec;
-    spec.icon_id = icon_id_utf8 ? icon_id_utf8 : "";
-    spec.tooltip = tooltip_utf8 ? tooltip_utf8 : "";
-    spec.template_icon = template_icon;
-    spec.badge_text = badge_text_utf8 ? badge_text_utf8 : "";
-    reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_icon(std::move(spec));
+    try {
+        @try {
+            kova::ui_host::TrayIconSpec spec;
+            spec.icon_id = icon_id_utf8 ? icon_id_utf8 : "";
+            spec.tooltip = tooltip_utf8 ? tooltip_utf8 : "";
+            spec.template_icon = template_icon;
+            spec.badge_text = badge_text_utf8 ? badge_text_utf8 : "";
+            reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_icon(std::move(spec));
+        } @catch (...) {
+        }
+    } catch (...) {
+    }
 }
 
 void kova_macos_tray_set_menu(
     uintptr_t handle,
     const kova_tray_menu_item_c_t* items,
-    size_t count) {
+    size_t count) noexcept {
     if (!handle) {
         return;
     }
-    std::vector<kova::ui_host::TrayMenuItemSpec> vec;
-    vec.reserve(count);
-    for (size_t i = 0; i < count && items != nullptr; ++i) {
-        kova::ui_host::TrayMenuItemSpec s;
-        s.id = items[i].id;
-        s.parent_id = items[i].parent_id;
-        s.kind = items[i].kind <= 3
-                     ? static_cast<kova::ui_host::TrayMenuItemKind>(items[i].kind)
-                     : kova::ui_host::TrayMenuItemKind::Action;
-        s.enabled = items[i].enabled != 0;
-        s.checked = items[i].checked != 0;
-        s.label = items[i].label_utf8 ? items[i].label_utf8 : "";
-        s.shortcut_hint = items[i].shortcut_hint_utf8 ? items[i].shortcut_hint_utf8 : "";
-        vec.push_back(std::move(s));
+    if (count > 0 && items == nullptr) {
+        return;
     }
-    reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_menu(std::move(vec));
+    try {
+        @try {
+            const size_t safe_count = std::min(count, kova::ui_host::kMaxTrayMenuItems);
+            std::vector<kova::ui_host::TrayMenuItemSpec> vec;
+            vec.reserve(safe_count);
+            for (size_t i = 0; i < safe_count; ++i) {
+                kova::ui_host::TrayMenuItemSpec s;
+                s.id = items[i].id;
+                s.parent_id = items[i].parent_id;
+                s.kind = items[i].kind <= 3
+                             ? static_cast<kova::ui_host::TrayMenuItemKind>(items[i].kind)
+                             : kova::ui_host::TrayMenuItemKind::Action;
+                s.enabled = items[i].enabled != 0;
+                s.checked = items[i].checked != 0;
+                s.label = items[i].label_utf8 ? items[i].label_utf8 : "";
+                s.shortcut_hint = items[i].shortcut_hint_utf8 ? items[i].shortcut_hint_utf8 : "";
+                vec.push_back(std::move(s));
+            }
+            reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->set_menu(std::move(vec));
+        } @catch (...) {
+        }
+    } catch (...) {
+    }
 }
 
-bool kova_macos_tray_poll_event(uintptr_t handle, kova_tray_event_c_t* out_ev) {
+bool kova_macos_tray_poll_event(uintptr_t handle, kova_tray_event_c_t* out_ev) noexcept {
+    if (out_ev != nullptr) {
+        *out_ev = {};
+    }
     if (!handle || !out_ev) {
         return false;
     }
-    auto ev = reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->poll_event();
-    if (!ev.has_value()) {
-        out_ev->kind = 0;
-        out_ev->checked = 0;
-        out_ev->item_id = 0;
+    try {
+        @try {
+            auto ev = reinterpret_cast<kova::ui_host::MacOsSystemTray*>(handle)->poll_event();
+            if (!ev.has_value()) {
+                return false;
+            }
+            out_ev->kind = static_cast<uint8_t>(ev->kind);
+            out_ev->checked = ev->checked ? 1 : 0;
+            out_ev->item_id = ev->item_id;
+            return true;
+        } @catch (...) {
+            *out_ev = {};
+            return false;
+        }
+    } catch (...) {
+        *out_ev = {};
         return false;
     }
-    out_ev->kind = static_cast<uint8_t>(ev->kind);
-    out_ev->checked = ev->checked ? 1 : 0;
-    out_ev->item_id = ev->item_id;
-    return true;
 }
 
 }  // extern "C"
