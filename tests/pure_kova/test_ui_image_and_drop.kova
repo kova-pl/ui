@@ -1,0 +1,639 @@
+package tests.pure_kova.test_ui_image_and_drop
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+import x.ui.{
+    DropEvent,
+    DropPhase,
+    MIME_JPEG,
+    MIME_PNG,
+    MIME_TEXT,
+    MIME_URI_LIST,
+    TransferData,
+    TransferFormat,
+    TransferItem,
+}
+import x.ui.kit.image_and_drop.{
+    DropRejectReason,
+    DropZonePolicy,
+    DropZoneVisualState,
+    IconColorTone,
+    KitFileDropZone,
+    KitImage,
+    KitImagePhase,
+    KitImageProps,
+    KitSvgIcon,
+    KitSvgIconSet,
+    SvgParseError,
+    parse_svg_path,
+    resolve_icon_color,
+}
+import x.ui.runtime.asset_cache.{
+    AssetCache,
+    ImageFitMode,
+    VectorPathCmd,
+    compute_image_fit_rects,
+}
+import x.ui.scene.display_list.{DisplayList}
+import x.ui.scene.retained_scene.{SceneGraph}
+import x.ui.state.resource.{CompletionResult, ResourceTracker}
+import x.ui.state.signal.{StateRuntime}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode, ThemeRuntime}
+
+fn assert_close(actual: f32, expected: f32) -> void {
+    let d = actual - expected
+    let abs_d = if d < 0.0 { -d } else { d }
+    assert(abs_d < 0.01)
+}
+
+fn make_bytes(s: String) -> Bytes {
+    return Bytes.from_str(s) catch {
+        assert(false)
+        return Bytes.new()
+    }
+}
+
+fn make_bytes_len(n: i64) -> Bytes {
+    let mut b = Bytes.try_with_capacity(n) catch {
+        assert(false)
+        return Bytes.new()
+    }
+    let mut i: i64 = 0
+    while i < n {
+        b.push_byte(65) catch {
+            assert(false)
+            return move b
+        }
+        i += 1
+    }
+    return move b
+}
+
+fn make_single_format_item(mime: String, move payload: Bytes) -> TransferItem {
+    let mut fmts = Vec[TransferFormat].with_capacity(1)
+    fmts.push(TransferFormat { mime: mime, bytes: move payload })
+    return TransferItem { formats: move fmts }
+}
+
+fn make_uri_and_payload_item(uri: String, mime: String, move payload: Bytes) -> TransferItem {
+    let mut fmts = Vec[TransferFormat].with_capacity(2)
+    fmts.push(TransferFormat { mime: MIME_URI_LIST, bytes: make_bytes(uri) })
+    fmts.push(TransferFormat { mime: mime, bytes: move payload })
+    return TransferItem { formats: move fmts }
+}
+
+// ============================================================================
+// 1. KitImage Tests
+// ============================================================================
+
+@test("KitImage async lifecycle: Idle -> Loading -> Ready -> Failed -> retry -> dispose")
+fn test_kit_image_async_lifecycle_and_retry() -> void {
+    let mut rt = StateRuntime.new()
+    let mut tracker = ResourceTracker.new()
+    let mut cache = AssetCache.new(4096)
+    defer cache.destroy()
+    let theme = ThemeRuntime.new(mut rt, ThemeMode.Light, DensityMode.Default)
+
+    let props = KitImageProps {
+        asset_key: "hero/banner",
+        alt: "Hero Banner",
+        width: 200.0,
+        height: 100.0,
+        fit: ImageFitMode.Contain,
+        scale_factor: 2.0,
+        corner_radius: 8.0,
+        loading_label: "Loading banner...",
+        fallback_label: "Banner failed",
+    }
+
+    let mut img = match KitImage.new(props, mut rt, mut tracker) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    assert(img.dpi_key == "hero/banner@2x")
+    assert(img.phase(tracker) == KitImagePhase.Idle)
+
+    // Begin load -> Loading skeleton placeholder
+    let gen1 = match img.start_load(mut rt, mut tracker, mut cache) {
+        Ok(g) => g,
+        Err(_) => { assert(false); return },
+    }
+    assert(gen1 == 1)
+    assert(img.phase(tracker) == KitImagePhase.Loading)
+    let load_plan = img.render_plan(tracker, theme)
+    assert(load_plan.phase == KitImagePhase.Loading)
+    assert(load_plan.paint_style.text == "Loading banner...")
+    assert(load_plan.paint_style.background_rgba == theme.tokens().surface_elevated)
+
+    // Fail load -> Failed fallback placeholder
+    let fail_res = match img.fail_load(mut rt, mut tracker, gen1, 404, "not found") {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    match fail_res {
+        .Applied(_) => {},
+        .IgnoredStale(_) => { assert(false) },
+    }
+    assert(img.phase(tracker) == KitImagePhase.Failed)
+    let fail_plan = img.render_plan(tracker, theme)
+    assert(fail_plan.phase == KitImagePhase.Failed)
+    assert(fail_plan.error_code == 404)
+    assert(fail_plan.error_message == "not found")
+    assert(fail_plan.paint_style.border_rgba == theme.tokens().danger)
+    assert(fail_plan.paint_style.text == "Banner failed")
+
+    // Retry -> Loading with incremented retry_count
+    let gen2 = match img.retry(mut rt, mut tracker, mut cache) {
+        Ok(g) => g,
+        Err(_) => { assert(false); return },
+    }
+    assert(gen2 == 2)
+    assert(img.retry_count == 1)
+    assert(img.phase(tracker) == KitImagePhase.Loading)
+
+    // Stale completion from gen1 must be ignored without mutating state or cache
+    let stale_res = match img.complete_load(mut rt, mut tracker, mut cache, gen1, 50.0, 50.0, 128) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    match stale_res {
+        .IgnoredStale(_) => {},
+        .Applied(_) => { assert(false) },
+    }
+    assert(img.phase(tracker) == KitImagePhase.Loading)
+    assert(!cache.contains("hero/banner@2x"))
+
+    // Active completion from gen2 -> Ready, inserted and pinned in AssetCache
+    let ok_res = match img.complete_load(mut rt, mut tracker, mut cache, gen2, 400.0, 100.0, 1024) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    match ok_res {
+        .Applied(_) => {},
+        .IgnoredStale(_) => { assert(false) },
+    }
+    assert(img.phase(tracker) == KitImagePhase.Ready)
+    assert(img.cached)
+    assert(img.pinned)
+    assert(cache.contains("hero/banner@2x"))
+    assert(cache.ref_count("hero/banner@2x") == 1)
+    assert(cache.used_bytes() == 1024)
+
+    let ready_plan = img.render_plan(tracker, theme)
+    assert(ready_plan.phase == KitImagePhase.Ready)
+    assert_close(ready_plan.fit_rects.dst_w, 200.0)
+    assert_close(ready_plan.fit_rects.dst_h, 50.0)
+    assert_close(ready_plan.fit_rects.dst_x, 0.0)
+    assert_close(ready_plan.fit_rects.dst_y, 25.0)
+
+    // Dispose unpins AssetCache and disposes backing resource
+    match img.dispose(mut rt, mut tracker, mut cache) {
+        Ok(_) => {},
+        Err(_) => { assert(false) },
+    }
+    assert(!img.pinned)
+    assert(cache.ref_count("hero/banner@2x") == 0)
+    assert(tracker.stats().active_resources == 0)
+}
+
+@test("KitImage supports all 5 ImageFitModes, DPI switch, DisplayList, and SceneGraph mount")
+fn test_kit_image_fit_modes_dpi_and_rendering() -> void {
+    let mut rt = StateRuntime.new()
+    let mut tracker = ResourceTracker.new()
+    let mut cache = AssetCache.new(8192)
+    defer cache.destroy()
+    let theme = ThemeRuntime.new(mut rt, ThemeMode.Dark, DensityMode.Default)
+
+    let props = KitImageProps {
+        asset_key: "avatar/user",
+        alt: "User",
+        width: 100.0,
+        height: 100.0,
+        fit: ImageFitMode.Contain,
+        scale_factor: 1.0,
+    }
+    let mut img = match KitImage.new(props, mut rt, mut tracker) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let g = match img.start_load(mut rt, mut tracker, mut cache) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let _ = match img.complete_load(mut rt, mut tracker, mut cache, g, 200.0, 100.0, 512) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+
+    // Contain
+    let r_contain = img.compute_fit_rects()
+    let expected_contain = compute_image_fit_rects(200.0, 100.0, 100.0, 100.0, ImageFitMode.Contain)
+    assert_close(r_contain.dst_w, expected_contain.dst_w)
+    assert_close(r_contain.dst_h, expected_contain.dst_h)
+    assert_close(r_contain.dst_y, 25.0)
+
+    // Cover
+    img.set_fit(ImageFitMode.Cover)
+    let r_cover = img.compute_fit_rects()
+    assert_close(r_cover.dst_w, 100.0)
+    assert_close(r_cover.dst_h, 100.0)
+    assert_close(r_cover.src_x, 50.0)
+    assert_close(r_cover.src_w, 100.0)
+
+    // Fill
+    img.set_fit(ImageFitMode.Fill)
+    let r_fill = img.compute_fit_rects()
+    assert_close(r_fill.dst_w, 100.0)
+    assert_close(r_fill.dst_h, 100.0)
+    assert_close(r_fill.src_w, 200.0)
+
+    // ScaleDown (shrinks when larger than target)
+    img.set_fit(ImageFitMode.ScaleDown)
+    let r_sd = img.compute_fit_rects()
+    assert_close(r_sd.dst_w, 100.0)
+    assert_close(r_sd.dst_h, 50.0)
+
+    // None (native size centered)
+    img.set_fit(ImageFitMode.None)
+    let r_none = img.compute_fit_rects()
+    assert_close(r_none.dst_w, 200.0)
+    assert_close(r_none.dst_h, 100.0)
+    assert_close(r_none.dst_x, -50.0)
+
+    // DisplayList emission is balanced and finalizable
+    let mut dl = DisplayList.new()
+    let _ = match img.emit_display_list(tracker, theme, 10.0, 20.0, mut dl) {
+        Ok(p) => p,
+        Err(_) => { assert(false); return },
+    }
+    assert(dl.op_count() >= 4)
+    let digest = match dl.finalize() {
+        Ok(d) => d,
+        Err(_) => { assert(false); return },
+    }
+    assert(digest != 0)
+
+    // SceneGraph mount
+    let mut scene = SceneGraph.new()
+    let style = match img.mount(mut scene, 101, 0, tracker, theme) {
+        Ok(s) => s,
+        Err(_) => { assert(false); return },
+    }
+    assert_close(style.width.value, 100.0)
+    assert_close(style.height.value, 100.0)
+    assert(scene.contains(101))
+
+    // DPI switch unpins old @1x and switches to @3x
+    assert(cache.ref_count("avatar/user@1x") == 1)
+    assert(img.set_scale_factor(3.0, mut cache))
+    assert(img.dpi_key == "avatar/user@3x")
+    assert(cache.ref_count("avatar/user@1x") == 0)
+    assert(!img.set_scale_factor(3.0, mut cache))
+}
+
+@test("KitImage invalid dimensions fail safely without caching")
+fn test_kit_image_invalid_dimensions() -> void {
+    let mut rt = StateRuntime.new()
+    let mut tracker = ResourceTracker.new()
+    let mut cache = AssetCache.new(1024)
+    defer cache.destroy()
+
+    let mut img = match KitImage.new(
+        KitImageProps { asset_key: "bad", width: 80.0, height: 80.0 },
+        mut rt,
+        mut tracker,
+    ) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let g = match img.start_load(mut rt, mut tracker, mut cache) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let _ = match img.complete_load(mut rt, mut tracker, mut cache, g, 0.0, 50.0, 200) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    assert(img.phase(tracker) == KitImagePhase.Failed)
+    assert(img.last_error_code == -1)
+    assert(!cache.contains("bad@1x"))
+}
+
+// ============================================================================
+// 2. KitSvgIcon Tests
+// ============================================================================
+
+@test("parse_svg_path parses absolute/relative M/L/H/V/Q/C/Z and rejects invalid syntax")
+fn test_parse_svg_path_commands_and_errors() -> void {
+    let cmds = match parse_svg_path("M 2 4 l 6 0 H 12 v 8 Q 14 14 16 12 c 1 2 3 4 4 4 Z") {
+        Ok(c) => c,
+        Err(_) => { assert(false); return },
+    }
+    assert(cmds.len() == 7)
+    match cmds.index_get(0) {
+        .MoveTo(x, y) => { assert_close(x, 2.0); assert_close(y, 4.0) },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(1) {
+        .LineTo(x, y) => { assert_close(x, 8.0); assert_close(y, 4.0) },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(2) {
+        .LineTo(x, y) => { assert_close(x, 12.0); assert_close(y, 4.0) },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(3) {
+        .LineTo(x, y) => { assert_close(x, 12.0); assert_close(y, 12.0) },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(4) {
+        .QuadTo(cx, cy, ex, ey) => {
+            assert_close(cx, 14.0)
+            assert_close(cy, 14.0)
+            assert_close(ex, 16.0)
+            assert_close(ey, 12.0)
+        },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(5) {
+        .CubicTo(c1x, c1y, c2x, c2y, ex, ey) => {
+            assert_close(c1x, 17.0)
+            assert_close(c1y, 14.0)
+            assert_close(c2x, 19.0)
+            assert_close(c2y, 16.0)
+            assert_close(ex, 20.0)
+            assert_close(ey, 16.0)
+        },
+        _ => { assert(false) },
+    }
+    match cmds.index_get(6) {
+        .Close => {},
+        _ => { assert(false) },
+    }
+
+    // Error cases
+    match parse_svg_path("   ") {
+        Err(.EmptyPath) => {},
+        _ => { assert(false) },
+    }
+    match parse_svg_path("X 10 20") {
+        Err(.UnknownCommand) => {},
+        _ => { assert(false) },
+    }
+    match parse_svg_path("M 10") {
+        Err(.UnexpectedEnd) => {},
+        _ => { assert(false) },
+    }
+    match parse_svg_path("M . 5") {
+        Err(.InvalidNumber) => {},
+        _ => { assert(false) },
+    }
+}
+
+@test("KitSvgIcon inherits ThemeRuntime foreground color across modes and scales by DPI")
+fn test_kit_svg_icon_theme_and_dpi() -> void {
+    let mut rt = StateRuntime.new()
+    let mut theme = ThemeRuntime.new(mut rt, ThemeMode.Light, DensityMode.Default)
+    let mut set = KitSvgIconSet.with_builtins()
+    assert(set.len() >= 7)
+
+    // Register custom icon
+    match set.register("tri", 24.0, 24.0, "M 0 24 L 12 0 L 24 24 Z") {
+        Ok(_) => {},
+        Err(_) => { assert(false) },
+    }
+
+    let mut icon = match KitSvgIcon.from_set(set, "tri", 24.0, 1.0, IconColorTone.Primary) {
+        Some(ic) => ic,
+        None => { assert(false); return },
+    }
+
+    // Light mode Primary foreground
+    let out_light = icon.render(theme, 10.0, 20.0)
+    assert(out_light.foreground_rgba == theme.tokens().text_primary)
+    assert_close(out_light.logical_size, 24.0)
+    assert_close(out_light.physical_size, 24.0)
+    assert_close(out_light.bounds.min_x, 10.0)
+    assert_close(out_light.bounds.max_x, 34.0)
+    assert_close(out_light.bounds.min_y, 20.0)
+    assert_close(out_light.bounds.max_y, 44.0)
+
+    // Switch to Dark mode + 2.0x DPI
+    let _ = theme.set_mode(mut rt, ThemeMode.Dark)
+    icon.set_scale_factor(2.0)
+    let out_dark_2x = icon.render(theme, 10.0, 20.0)
+    assert(out_dark_2x.foreground_rgba == theme.tokens().text_primary)
+    assert(out_dark_2x.foreground_rgba != out_light.foreground_rgba)
+    assert_close(out_dark_2x.physical_size, 48.0)
+    assert_close(out_dark_2x.stroke_width, 3.0)
+    assert_close(out_dark_2x.bounds.min_x, 20.0)
+    assert_close(out_dark_2x.bounds.max_x, 68.0)
+    assert_close(out_dark_2x.bounds.min_y, 40.0)
+    assert_close(out_dark_2x.bounds.max_y, 88.0)
+
+    // Accent & Custom tones
+    assert(resolve_icon_color(theme, IconColorTone.Accent) == theme.tokens().accent)
+    assert(resolve_icon_color(theme, IconColorTone.Danger) == theme.tokens().danger)
+    assert(resolve_icon_color(theme, IconColorTone.Custom(0x112233FF)) == 0x112233FF)
+
+    // DisplayList + SceneGraph mount
+    let mut dl = DisplayList.new()
+    let _ = match icon.emit_display_list(theme, 10.0, 20.0, mut dl) {
+        Ok(o) => o,
+        Err(_) => { assert(false); return },
+    }
+    let digest = match dl.finalize() {
+        Ok(d) => d,
+        Err(_) => { assert(false); return },
+    }
+    assert(digest != 0)
+
+    let mut scene = SceneGraph.new()
+    let style = match icon.mount(mut scene, 201, 0, theme) {
+        Ok(s) => s,
+        Err(_) => { assert(false); return },
+    }
+    assert_close(style.width.value, 24.0)
+    assert(scene.contains(201))
+}
+
+// ============================================================================
+// 3. KitFileDropZone Tests
+// ============================================================================
+
+@test("KitFileDropZone handles Hover/Drop/Leave with highlight states and MIME/ext filtering")
+fn test_drop_zone_hover_drop_leave_and_filters() -> void {
+    let mut rt = StateRuntime.new()
+    let theme = ThemeRuntime.new(mut rt, ThemeMode.Light, DensityMode.Default)
+
+    let mut policy = DropZonePolicy.single_file(1024)
+    policy.allowed_extensions.push(".PNG")
+    policy.allowed_extensions.push("jpg")
+    policy.allowed_mimes.push("image/*")
+
+    let mut zone = KitFileDropZone.new("Drop an image", policy)
+    assert(zone.visual_state == DropZoneVisualState.Idle)
+    assert(!zone.is_highlighted())
+
+    // 1. Hover with valid MIME (empty buffer per x.ui.transfer contract) -> HoverValid
+    let mut hover_ok_items = Vec[TransferItem].with_capacity(1)
+    hover_ok_items.push(make_single_format_item(MIME_PNG, Bytes.new()))
+    let rep_hover_ok = zone.handle_drop_event(DropEvent {
+        x: 42.0,
+        y: 84.0,
+        phase: DropPhase.Hover,
+        items: TransferData { items: move hover_ok_items },
+    })
+    assert(rep_hover_ok.visual_state == DropZoneVisualState.HoverValid)
+    assert(zone.is_highlighted())
+    let snap_valid = zone.style_snapshot(theme)
+    assert(snap_valid.highlighted)
+    assert(snap_valid.paint_style.border_rgba == theme.tokens().accent)
+
+    // 2. Hover with disallowed MIME -> HoverInvalid
+    let mut hover_bad_items = Vec[TransferItem].with_capacity(1)
+    hover_bad_items.push(make_single_format_item(MIME_TEXT, Bytes.new()))
+    let rep_hover_bad = zone.handle_drop_event(DropEvent {
+        x: 42.0,
+        y: 84.0,
+        phase: DropPhase.Hover,
+        items: TransferData { items: move hover_bad_items },
+    })
+    assert(rep_hover_bad.visual_state == DropZoneVisualState.HoverInvalid)
+    assert(rep_hover_bad.first_reject == Some(DropRejectReason.UnsupportedType))
+    let snap_invalid = zone.style_snapshot(theme)
+    assert(snap_invalid.highlighted)
+    assert(snap_invalid.paint_style.border_rgba == theme.tokens().danger)
+
+    // 3. Leave -> returns to Idle
+    let rep_leave = zone.handle_drop_event(DropEvent {
+        x: 0.0,
+        y: 0.0,
+        phase: DropPhase.Leave,
+        items: TransferData { items: Vec[TransferItem].new() },
+    })
+    assert(rep_leave.visual_state == DropZoneVisualState.Idle)
+    assert(!zone.is_highlighted())
+
+    // 4. Drop valid PNG file within size cap -> Accepted
+    let mut drop_ok_items = Vec[TransferItem].with_capacity(1)
+    drop_ok_items.push(make_uri_and_payload_item("file:///Users/demo/Photo.PNG", MIME_PNG, make_bytes_len(256)))
+    let rep_drop_ok = zone.handle_drop_event(DropEvent {
+        x: 50.0,
+        y: 50.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move drop_ok_items },
+    })
+    assert(rep_drop_ok.visual_state == DropZoneVisualState.Accepted)
+    assert(rep_drop_ok.accepted_count == 1)
+    assert(rep_drop_ok.total_bytes == 256)
+    assert(zone.accepted_files.len() == 1)
+    let f0 = zone.accepted_files.index_get(0)
+    assert(f0.name == "Photo.PNG")
+    assert(f0.extension == "png")
+    assert(f0.mime == "image/png")
+    assert(f0.size_bytes == 256)
+    assert(zone.style_snapshot(theme).paint_style.border_rgba == theme.tokens().success)
+
+    // 5. DisplayList & SceneGraph mount
+    let mut dl = DisplayList.new()
+    let _ = match zone.emit_display_list(theme, 0.0, 0.0, 320.0, 140.0, mut dl) {
+        Ok(s) => s,
+        Err(_) => { assert(false); return },
+    }
+    let digest = match dl.finalize() {
+        Ok(d) => d,
+        Err(_) => { assert(false); return },
+    }
+    assert(digest != 0)
+
+    let mut scene = SceneGraph.new()
+    let style = match zone.mount(mut scene, 301, 0, 320.0, 140.0, theme) {
+        Ok(s) => s,
+        Err(_) => { assert(false); return },
+    }
+    assert_close(style.width.value, 320.0)
+    assert(scene.contains(301))
+}
+
+@test("KitFileDropZone enforces single/multi file count caps, max file size, total size, and disabled")
+fn test_drop_zone_count_size_and_disabled_limits() -> void {
+    // Single-file policy rejects 2 files
+    let single_policy = DropZonePolicy.single_file(500)
+    let mut single_zone = KitFileDropZone.new("Single", single_policy)
+    let mut two_items = Vec[TransferItem].with_capacity(2)
+    two_items.push(make_uri_and_payload_item("file:///a.png", MIME_PNG, make_bytes_len(100)))
+    two_items.push(make_uri_and_payload_item("file:///b.jpg", MIME_JPEG, make_bytes_len(100)))
+    let rep_too_many = single_zone.handle_drop_event(DropEvent {
+        x: 10.0,
+        y: 10.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move two_items },
+    })
+    assert(rep_too_many.visual_state == DropZoneVisualState.Rejected)
+    assert(rep_too_many.first_reject == Some(DropRejectReason.TooManyFiles))
+
+    // Multi-file policy: max 2 files, 300B per file, 450B total
+    let multi_policy = DropZonePolicy.multi_file(2, 300, 450)
+    let mut multi_zone = KitFileDropZone.new("Multi", multi_policy)
+
+    // Per-file limit exceeded (350 > 300)
+    let mut oversized = Vec[TransferItem].with_capacity(1)
+    oversized.push(make_uri_and_payload_item("file:///big.png", MIME_PNG, make_bytes_len(350)))
+    let rep_big = multi_zone.handle_drop_event(DropEvent {
+        x: 10.0,
+        y: 10.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move oversized },
+    })
+    assert(rep_big.visual_state == DropZoneVisualState.Rejected)
+    assert(rep_big.first_reject == Some(DropRejectReason.FileTooLarge))
+
+    // Total limit exceeded (250 + 250 = 500 > 450)
+    let mut over_total = Vec[TransferItem].with_capacity(2)
+    over_total.push(make_uri_and_payload_item("file:///f1.png", MIME_PNG, make_bytes_len(250)))
+    over_total.push(make_uri_and_payload_item("file:///f2.png", MIME_PNG, make_bytes_len(250)))
+    let rep_total = multi_zone.handle_drop_event(DropEvent {
+        x: 10.0,
+        y: 10.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move over_total },
+    })
+    assert(rep_total.visual_state == DropZoneVisualState.Rejected)
+    assert(rep_total.first_reject == Some(DropRejectReason.TotalSizeExceeded))
+
+    // Valid multi-file drop (200 + 200 = 400 <= 450)
+    let mut ok_multi = Vec[TransferItem].with_capacity(2)
+    ok_multi.push(make_uri_and_payload_item("file:///f1.png", MIME_PNG, make_bytes_len(200)))
+    ok_multi.push(make_uri_and_payload_item("file:///f2.jpg", MIME_JPEG, make_bytes_len(200)))
+    let rep_ok = multi_zone.handle_drop_event(DropEvent {
+        x: 10.0,
+        y: 10.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move ok_multi },
+    })
+    assert(rep_ok.visual_state == DropZoneVisualState.Accepted)
+    assert(rep_ok.accepted_count == 2)
+    assert(rep_ok.total_bytes == 400)
+    assert(multi_zone.accepted_files.len() == 2)
+
+    multi_zone.clear_files()
+    assert(multi_zone.accepted_files.len() == 0)
+    assert(multi_zone.visual_state == DropZoneVisualState.Idle)
+
+    // Disabled policy rejects drops
+    let mut disabled_policy = DropZonePolicy.single_file(1024)
+    disabled_policy.disabled = true
+    let mut disabled_zone = KitFileDropZone.new("Disabled", disabled_policy)
+    let mut dis_items = Vec[TransferItem].with_capacity(1)
+    dis_items.push(make_single_format_item(MIME_PNG, make_bytes_len(10)))
+    let rep_dis = disabled_zone.handle_drop_event(DropEvent {
+        x: 5.0,
+        y: 5.0,
+        phase: DropPhase.Drop,
+        items: TransferData { items: move dis_items },
+    })
+    assert(rep_dis.visual_state == DropZoneVisualState.Rejected)
+    assert(rep_dis.first_reject == Some(DropRejectReason.Disabled))
+}
