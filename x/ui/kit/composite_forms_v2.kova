@@ -34,8 +34,10 @@ import x.ui.kit.v2_components.{
 }
 import x.ui.layout.layout_contract.{
     LayoutAlign,
+    LayoutBoxC,
     LayoutDisplay,
     LayoutFlexDir,
+    LayoutSnapshot,
     LayoutStyleC,
 }
 import x.ui.runtime.overlay_portal.{
@@ -74,7 +76,10 @@ pub const KEY_COMMA: u32 = 44
 
 const COLOR_SUCCESS_RGBA: u32 = 0x16A34AFF
 const COLOR_ERROR_RGBA: u32 = 0xDC2626FF
-const COLOR_CHIP_BG_RGBA: u32 = 0x1E3A5FFF
+const COLOR_BADGE_TEXT_RGBA: u32 = 0xFAFAFAFF
+const MAX_LAYOUT_NODE_ID_U64: u64 = 4294967295
+const MAX_FINITE_EXTENT_F32: f32 = 10000000.0
+const MAX_MULTISELECT_VISIBLE_CHIPS: i64 = 256
 
 // =============================================================================
 // Internal Helpers
@@ -90,14 +95,34 @@ fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
     return value
 }
 
+fn is_finite_f32(v: f32) -> bool {
+    return (builtin.bitcast[u32](v) & 2139095040) != 2139095040
+}
+
 fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
-    if value != value || value < lo {
-        return lo
+    let safe_lo = if is_finite_f32(lo) { lo } else { 0.0 }
+    let safe_hi = if is_finite_f32(hi) && hi >= safe_lo { hi } else { safe_lo }
+    if !is_finite_f32(value) || value < safe_lo {
+        return safe_lo
     }
-    if value > hi {
-        return hi
+    if value > safe_hi {
+        return safe_hi
     }
     return value
+}
+
+fn sanitize_extent_f32(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if !is_finite_f32(v) {
+        return clamp_f32(fallback, lo, hi)
+    }
+    return clamp_f32(v, lo, hi)
+}
+
+fn sanitize_delta_f32(v: f32) -> f32 {
+    if !is_finite_f32(v) {
+        return 0.0
+    }
+    return clamp_f32(v, -MAX_FINITE_EXTENT_F32, MAX_FINITE_EXTENT_F32)
 }
 
 fn wrap_row_style(gap: f32, pad: f32) -> LayoutStyleC {
@@ -123,7 +148,13 @@ fn upsert_scene_node(
     if id == 0 {
         return Err("composite kit node id must be nonzero")
     }
-    if scene.contains(id) {
+    if id > MAX_LAYOUT_NODE_ID_U64 {
+        return Err("composite kit node id out of u32 layout range")
+    }
+    if let Some(existing) = scene.get_node(id) {
+        if existing.parent_id != parent {
+            return Err("composite kit node id parent mismatch / collision")
+        }
         let _ = scene.set_style(id, paint)
         let _ = scene.set_visible(id, visible)
         return Ok(false)
@@ -223,7 +254,7 @@ impl KitMultiSelect {
         overlay_id: u64,
         max_visible_chips: i64,
     ) -> KitMultiSelect {
-        let safe_max = if max_visible_chips < 0 { 0 } else { max_visible_chips }
+        let safe_max = clamp_i64(max_visible_chips, 0, MAX_MULTISELECT_VISIBLE_CHIPS)
         let open_sig = rt.create_signal_bool(false)
         let query_sig = rt.create_signal_text("")
         let highlighted_index_sig = rt.create_signal_i64(-1)
@@ -446,11 +477,7 @@ impl KitMultiSelect {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Result[OverlayRect, StateError] {
-        let row_h: f32 = 34.0
-        let visible_rows = clamp_i64(self.filtered_indices.len(), 1, 6)
-        let popup_w = if anchor.w > 220.0 { anchor.w } else { 220.0 }
-        let popup_h = 44.0 + builtin.lossy_to[f32](visible_rows) * row_h
-        let rect = solve_portal_anchor(anchor, popup_w, popup_h, viewport_w, viewport_h, true, 6.0)
+        let rect = self.compute_popup_rect(anchor, viewport_w, viewport_h)
         self.popup_bounds = rect
         self.is_open = true
         let _ = rt.set_signal_bool(self.open_sig, true)?
@@ -460,27 +487,26 @@ impl KitMultiSelect {
             let _ = rt.set_signal_i64(self.highlighted_index_sig, self.highlighted_index)?
         }
 
-        let _ = portals.dismiss_overlay(self.overlay_id)
-        let mut focusables = Vec[u64].new()
-        let mut i: i64 = 0
-        while i < self.filtered_indices.len() {
-            focusables.push(self.popup_node_id + 10 + builtin.lossy_to[u64](i))
-            i += 1
-        }
-        let spec = OverlaySpec {
-            overlay_id: self.overlay_id,
-            root_node_id: self.popup_node_id,
-            layer: OverlayLayer.Dropdown,
-            bounds: rect,
-            modal_backdrop: false,
-            dismiss_on_outside_click: true,
-            dismiss_on_esc: true,
-            trap_focus: true,
-            restore_focus_node_id: Some(self.root_node_id),
-            focusable_nodes: move focusables,
-        }
-        let _ = portals.push_overlay(move spec)
+        self.sync_portal_overlay(mut portals, rect)
         return Ok(rect)
+    }
+
+    pub fn update_search_in_portal(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        query: String,
+        anchor: OverlayRect,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Result[i64, StateError] {
+        let count = self.set_search_query(mut rt, query)?
+        if self.is_open {
+            let rect = self.compute_popup_rect(anchor, viewport_w, viewport_h)
+            self.popup_bounds = rect
+            self.sync_portal_overlay(mut portals, rect)
+        }
+        return Ok(count)
     }
 
     pub fn close(
@@ -492,6 +518,19 @@ impl KitMultiSelect {
         let _ = rt.set_signal_bool(self.open_sig, false)?
         let restored = portals.dismiss_overlay(self.overlay_id)
         return Ok(restored)
+    }
+
+    pub fn dispose(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+    ) -> void {
+        self.is_open = false
+        let _ = portals.dismiss_overlay(self.overlay_id)
+        let _ = rt.dispose_signal(self.open_sig).is_ok()
+        let _ = rt.dispose_signal(self.query_sig).is_ok()
+        let _ = rt.dispose_signal(self.highlighted_index_sig).is_ok()
+        let _ = rt.dispose_signal(self.selection_rev_sig).is_ok()
     }
 
     pub fn handle_key(
@@ -570,11 +609,24 @@ impl KitMultiSelect {
         }
         let _ = upsert_scene_node(mut scene, bar_id, self.root_node_id, bar_paint, true)?
 
+        let chip_start = self.root_node_id + 10
+        let chip_end = chip_start + builtin.lossy_to[u64](summary.visible_chips.len())
+        let overflow_id = self.root_node_id + 900
+        let bar_children = scene.children_of(bar_id)
+        let mut bc: i64 = 0
+        while bc < bar_children.len() {
+            let cid = bar_children.index_get(bc)
+            if cid >= chip_end && cid < overflow_id {
+                let _ = scene.remove_node(cid)
+            }
+            bc += 1
+        }
+
         let mut c: i64 = 0
         while c < summary.visible_chips.len() {
-            let chip_id = self.root_node_id + 10 + builtin.lossy_to[u64](c)
+            let chip_id = chip_start + builtin.lossy_to[u64](c)
             let chip_paint = NodePaintStyle {
-                background_rgba: COLOR_CHIP_BG_RGBA,
+                background_rgba: theme.selected_rgba,
                 border_rgba: theme.accent_rgba,
                 border_width: 1.0,
                 corner_radius: 10.0,
@@ -588,14 +640,13 @@ impl KitMultiSelect {
             c += 1
         }
 
-        let overflow_id = self.root_node_id + 900
         let overflow_paint = NodePaintStyle {
             background_rgba: theme.accent_rgba,
             border_rgba: theme.accent_rgba,
             border_width: 1.0,
             corner_radius: 10.0,
             text: summary.overflow_label,
-            text_color_rgba: theme.text_rgba,
+            text_color_rgba: COLOR_BADGE_TEXT_RGBA,
             font_size: 12.0,
             text_offset_x: 6.0,
             text_offset_y: 4.0,
@@ -630,6 +681,18 @@ impl KitMultiSelect {
             text_offset_y: 6.0,
         }
         let _ = upsert_scene_node(mut scene, search_id, self.popup_node_id, search_paint, self.is_open)?
+
+        let opt_start = self.popup_node_id + 10
+        let opt_end = opt_start + builtin.lossy_to[u64](self.filtered_indices.len())
+        let popup_children = scene.children_of(self.popup_node_id)
+        let mut pc: i64 = 0
+        while pc < popup_children.len() {
+            let cid = popup_children.index_get(pc)
+            if cid >= opt_end {
+                let _ = scene.remove_node(cid)
+            }
+            pc += 1
+        }
 
         let mut f: i64 = 0
         while f < self.filtered_indices.len() {
@@ -685,9 +748,66 @@ impl KitMultiSelect {
             self.highlighted_index = -1
         } else if self.highlighted_index < 0 || self.highlighted_index >= self.filtered_indices.len() {
             self.highlighted_index = self.first_enabled_filtered()
+        } else {
+            let cur_raw = self.filtered_indices.index_get(self.highlighted_index)
+            if self.options.index_get(cur_raw).disabled {
+                self.highlighted_index = self.first_enabled_filtered()
+            }
         }
         let _ = rt.set_signal_i64(self.highlighted_index_sig, self.highlighted_index)?
         return Ok(void)
+    }
+
+    fn compute_popup_rect(
+        self,
+        anchor: OverlayRect,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> OverlayRect {
+        let ax = sanitize_extent_f32(anchor.x, 0.0, -MAX_FINITE_EXTENT_F32, MAX_FINITE_EXTENT_F32)
+        let ay = sanitize_extent_f32(anchor.y, 0.0, -MAX_FINITE_EXTENT_F32, MAX_FINITE_EXTENT_F32)
+        let aw = sanitize_extent_f32(anchor.w, 220.0, 0.0, MAX_FINITE_EXTENT_F32)
+        let ah = sanitize_extent_f32(anchor.h, 36.0, 0.0, MAX_FINITE_EXTENT_F32)
+        let safe_anchor = OverlayRect(ax, ay, aw, ah)
+        let safe_vw = sanitize_extent_f32(viewport_w, 1280.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let safe_vh = sanitize_extent_f32(viewport_h, 720.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let row_h: f32 = 34.0
+        let visible_rows = clamp_i64(self.filtered_indices.len(), 1, 6)
+        let popup_w = if safe_anchor.w > 220.0 { safe_anchor.w } else { 220.0 }
+        let popup_h = 44.0 + builtin.lossy_to[f32](visible_rows) * row_h
+        return solve_portal_anchor(safe_anchor, popup_w, popup_h, safe_vw, safe_vh, true, 6.0)
+    }
+
+    fn build_focusable_popup_nodes(self) -> Vec[u64] {
+        let mut focusables = Vec[u64].new()
+        focusables.push(self.popup_node_id + 1)
+        let mut i: i64 = 0
+        while i < self.filtered_indices.len() {
+            let raw_idx = self.filtered_indices.index_get(i)
+            if !self.options.index_get(raw_idx).disabled {
+                focusables.push(self.popup_node_id + 10 + builtin.lossy_to[u64](i))
+            }
+            i += 1
+        }
+        return focusables
+    }
+
+    fn sync_portal_overlay(self, mut portals: OverlayPortalStack, rect: OverlayRect) -> void {
+        let _ = portals.dismiss_overlay(self.overlay_id)
+        let focusables = self.build_focusable_popup_nodes()
+        let spec = OverlaySpec {
+            overlay_id: self.overlay_id,
+            root_node_id: self.popup_node_id,
+            layer: OverlayLayer.Dropdown,
+            bounds: rect,
+            modal_backdrop: false,
+            dismiss_on_outside_click: true,
+            dismiss_on_esc: true,
+            trap_focus: true,
+            restore_focus_node_id: Some(self.root_node_id),
+            focusable_nodes: move focusables,
+        }
+        let _ = portals.push_overlay(move spec)
     }
 
     fn first_enabled_filtered(self) -> i64 {
@@ -778,9 +898,10 @@ impl KitTagInput {
         let tags_rev_sig = rt.create_signal_u64(1)
         let count_sig = rt.create_signal_i64(0)
         let last_error_sig = rt.create_signal_text("")
+        let safe_max_tags = if max_tags < 0 { 0 } else { max_tags }
         return KitTagInput {
             root_node_id: root_node_id,
-            max_tags: max_tags,
+            max_tags: safe_max_tags,
             case_insensitive_dedup: case_insensitive_dedup,
             disabled: false,
             draft_sig: draft_sig,
@@ -822,6 +943,13 @@ impl KitTagInput {
         return false
     }
 
+    pub fn dispose(mut self, mut rt: StateRuntime) -> void {
+        let _ = rt.dispose_signal(self.draft_sig).is_ok()
+        let _ = rt.dispose_signal(self.tags_rev_sig).is_ok()
+        let _ = rt.dispose_signal(self.count_sig).is_ok()
+        let _ = rt.dispose_signal(self.last_error_sig).is_ok()
+    }
+
     /// Updates draft input; any comma-delimited segments are automatically
     /// committed as tags while the trailing segment stays in `draft_input`.
     pub fn set_draft(mut self, mut rt: StateRuntime, text: String) -> Result[i64, StateError] {
@@ -832,19 +960,50 @@ impl KitTagInput {
         let mut start: i64 = 0
         let mut i: i64 = 0
         let mut added: i64 = 0
+        let mut saw_comma = false
+        let mut stopped_on_err = false
+        let mut remaining_draft = ""
         while i < n {
             if byte_at(text, i) == 44 {
+                saw_comma = true
                 let seg = text[start..i]
                 let outcome = self.add_tag(mut rt, seg)?
                 match outcome {
-                    .Added(_) => { added += 1 },
-                    _ => {},
+                    .Added(_) => {
+                        added += 1
+                        start = i + 1
+                    },
+                    .Empty => {
+                        start = i + 1
+                    },
+                    .Duplicate => {
+                        stopped_on_err = true
+                        remaining_draft = if i + 1 == n { text[start..i] } else { text[start..n] }
+                        break
+                    },
+                    .LimitReached => {
+                        stopped_on_err = true
+                        remaining_draft = if i + 1 == n { text[start..i] } else { text[start..n] }
+                        break
+                    },
+                    _ => {
+                        start = i + 1
+                    },
                 }
-                start = i + 1
             }
             i += 1
         }
-        self.draft_input = text[start..n]
+        if !saw_comma {
+            if byte_len(self.last_error) > 0 {
+                self.last_error = ""
+                let _ = rt.set_signal_text(self.last_error_sig, "")?
+            }
+            self.draft_input = text
+        } else if stopped_on_err {
+            self.draft_input = remaining_draft
+        } else {
+            self.draft_input = text[start..n]
+        }
         let _ = rt.set_signal_text(self.draft_sig, self.draft_input)?
         return Ok(added)
     }
@@ -941,6 +1100,10 @@ impl KitTagInput {
                 return Ok(TagCommitOutcome.Empty)
             }
             self.draft_input = pop_last_utf8_char(self.draft_input)
+            if byte_len(self.last_error) > 0 {
+                self.last_error = ""
+                let _ = rt.set_signal_text(self.last_error_sig, "")?
+            }
             let _ = rt.set_signal_text(self.draft_sig, self.draft_input)?
             return Ok(TagCommitOutcome.EditedDraft)
         }
@@ -963,11 +1126,23 @@ impl KitTagInput {
         }
         let _ = upsert_scene_node(mut scene, self.root_node_id, parent_id, root_paint, true)?
 
+        let tag_start = self.root_node_id + 10
+        let tag_end = tag_start + builtin.lossy_to[u64](self.tags.len())
+        let existing_children = scene.children_of(self.root_node_id)
+        let mut ec: i64 = 0
+        while ec < existing_children.len() {
+            let cid = existing_children.index_get(ec)
+            if cid >= tag_end {
+                let _ = scene.remove_node(cid)
+            }
+            ec += 1
+        }
+
         let mut i: i64 = 0
         while i < self.tags.len() {
-            let tag_id = self.root_node_id + 10 + builtin.lossy_to[u64](i)
+            let tag_id = tag_start + builtin.lossy_to[u64](i)
             let tag_paint = NodePaintStyle {
-                background_rgba: COLOR_CHIP_BG_RGBA,
+                background_rgba: theme.selected_rgba,
                 border_rgba: theme.accent_rgba,
                 border_width: 1.0,
                 corner_radius: 10.0,
@@ -982,6 +1157,14 @@ impl KitTagInput {
         }
 
         let input_id = self.root_node_id + 1
+        if let Some(existing_input) = scene.get_node(input_id) {
+            if existing_input.parent_id == self.root_node_id {
+                let cur_children = scene.children_of(self.root_node_id)
+                if cur_children.len() > 0 && cur_children.index_get(cur_children.len() - 1) != input_id {
+                    let _ = scene.remove_node(input_id)
+                }
+            }
+        }
         let input_paint = NodePaintStyle {
             background_rgba: theme.raised_rgba,
             border_rgba: theme.border_rgba,
@@ -1118,6 +1301,11 @@ impl KitStepper {
         return Some(self.steps.index_get(index))
     }
 
+    pub fn dispose(mut self, mut rt: StateRuntime) -> void {
+        let _ = rt.dispose_signal(self.active_step_sig).is_ok()
+        let _ = rt.dispose_signal(self.status_rev_sig).is_ok()
+    }
+
     pub fn set_step_status(
         mut self,
         mut rt: StateRuntime,
@@ -1127,6 +1315,17 @@ impl KitStepper {
     ) -> Result[bool, StateError] {
         if index < 0 || index >= self.steps.len() {
             return Ok(false)
+        }
+        if status.equals(StepStatus.Active) {
+            if self.active_index >= 0 && self.active_index < self.steps.len() && self.active_index != index {
+                let mut old_step = self.steps.index_get(self.active_index)
+                if old_step.status.equals(StepStatus.Active) {
+                    old_step.status = StepStatus.Pending
+                    let _ = self.steps.set(self.active_index, old_step)
+                }
+            }
+            self.active_index = index
+            let _ = rt.set_signal_i64(self.active_step_sig, index)?
         }
         let mut step = self.steps.index_get(index)
         step.status = status
@@ -1145,11 +1344,11 @@ impl KitStepper {
         if target_index < 0 || target_index >= self.steps.len() {
             return Ok(StepTransitionResult.OutOfRange)
         }
-        if target_index == self.active_index {
+        if target_index == self.active_index && self.steps.index_get(target_index).status.equals(StepStatus.Active) {
             return Ok(StepTransitionResult.Unchanged)
         }
         let from_index = self.active_index
-        if from_index >= 0 {
+        if from_index >= 0 && from_index != target_index {
             match self.before_leave_guard {
                 Some(guard_fn) => {
                     match guard_fn(from_index, target_index) {
@@ -1170,7 +1369,7 @@ impl KitStepper {
             if target_index > from_index {
                 prev.status = StepStatus.Completed
                 prev.error_message = ""
-            } else if prev.status.equals(StepStatus.Active) {
+            } else if prev.status.equals(StepStatus.Active) || prev.status.equals(StepStatus.Error) {
                 prev.status = StepStatus.Pending
                 prev.error_message = ""
             }
@@ -1317,7 +1516,7 @@ pub struct KitVirtualList {
     pub slot_node_base: u64,
     pub active_index_sig: SignalId,
     pub scroll_rev_sig: SignalId,
-    pub active_index: i64 = 0,
+    pub active_index: i64 = -1,
     vlist: VariableVirtualList,
     labels: Vec[String],
 }
@@ -1333,12 +1532,16 @@ impl KitVirtualList {
         overscan_px: f32,
         slot_cap: u32,
     ) -> KitVirtualList {
+        let safe_default_h = sanitize_extent_f32(default_item_height, 40.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let safe_vp_w = sanitize_extent_f32(viewport_width, 320.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let safe_vp_h = sanitize_extent_f32(viewport_height, 240.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let safe_overscan = sanitize_extent_f32(overscan_px, 0.0, 0.0, MAX_FINITE_EXTENT_F32)
         let vlist = VariableVirtualList.create(
             0,
-            default_item_height,
-            viewport_width,
-            viewport_height,
-            overscan_px,
+            safe_default_h,
+            safe_vp_w,
+            safe_vp_h,
+            safe_overscan,
             slot_cap,
             ScrollAnchorMode.FreeScroll(0.0),
         )
@@ -1366,8 +1569,19 @@ impl KitVirtualList {
             vlist: vlist,
             labels: move labels,
         } = self
-        vlist.destroy()
         labels.drop()
+        vlist.destroy()
+    }
+
+    pub fn dispose_signals(self, mut rt: StateRuntime) -> void {
+        let _ = rt.dispose_signal(self.active_index_sig).is_ok()
+        let _ = rt.dispose_signal(self.scroll_rev_sig).is_ok()
+    }
+
+    @io
+    pub fn dispose(move self, mut rt: StateRuntime) -> void {
+        self.dispose_signals(mut rt)
+        self.destroy()
     }
 
     @io
@@ -1378,7 +1592,8 @@ impl KitVirtualList {
         label: String,
         height: f32,
     ) -> Result[i64, StateError] {
-        let idx = self.vlist.append_item(item_key, height)
+        let safe_h = sanitize_extent_f32(height, 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+        let idx = self.vlist.append_item(item_key, safe_h)
         self.labels.push(label)
         if self.active_index < 0 && idx == 0 {
             self.active_index = 0
@@ -1395,7 +1610,8 @@ impl KitVirtualList {
         index: i64,
         new_height: f32,
     ) -> Result[f32, StateError] {
-        let out = self.vlist.update_item_height(index, new_height)
+        let safe_h = sanitize_extent_f32(new_height, 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+        let out = self.vlist.update_item_height(index, safe_h)
         let _ = rt.bump_signal(self.scroll_rev_sig)?
         return Ok(out)
     }
@@ -1425,8 +1641,14 @@ impl KitVirtualList {
     }
 
     @io
+    pub fn slot_bindings(self) -> Vec[RecycledSlotBinding] {
+        return self.vlist.recycle_slots()
+    }
+
+    @io
     pub fn scroll_by_wheel(mut self, mut rt: StateRuntime, delta_y: f32) -> Result[f32, StateError] {
-        let next_y = self.vlist.scroll_by_wheel(delta_y)
+        let safe_delta = sanitize_delta_f32(delta_y)
+        let next_y = self.vlist.scroll_by_wheel(safe_delta)
         let _ = rt.bump_signal(self.scroll_rev_sig)?
         return Ok(next_y)
     }
@@ -1494,19 +1716,33 @@ impl KitVirtualList {
         } else if key == KEY_END {
             next = n - 1
             moved = true
-        } else if key == KEY_PAGE_DOWN || key == KEY_PAGE_UP {
-            let avg_h = if self.vlist.item_height(cur) > 1.0 {
-                self.vlist.item_height(cur)
-            } else {
-                32.0
+        } else if key == KEY_PAGE_DOWN {
+            let vp_h = sanitize_extent_f32(self.vlist.viewport_height(), 200.0, 1.0, MAX_FINITE_EXTENT_F32)
+            let mut idx = cur
+            let mut acc: f32 = 0.0
+            while idx + 1 < n {
+                let step_h = sanitize_extent_f32(self.vlist.item_height(idx), 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+                idx += 1
+                acc += step_h
+                if acc >= vp_h {
+                    break
+                }
             }
-            let page_rows_f = self.vlist.viewport_height() / avg_h
-            let page_rows = clamp_i64(builtin.lossy_to[i64](page_rows_f), 1, n)
-            next = if key == KEY_PAGE_DOWN {
-                clamp_i64(cur + page_rows, 0, n - 1)
-            } else {
-                clamp_i64(cur - page_rows, 0, n - 1)
+            next = idx
+            moved = true
+        } else if key == KEY_PAGE_UP {
+            let vp_h = sanitize_extent_f32(self.vlist.viewport_height(), 200.0, 1.0, MAX_FINITE_EXTENT_F32)
+            let mut idx = cur
+            let mut acc: f32 = 0.0
+            while idx > 0 {
+                idx -= 1
+                let step_h = sanitize_extent_f32(self.vlist.item_height(idx), 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+                acc += step_h
+                if acc >= vp_h {
+                    break
+                }
             }
+            next = idx
             moved = true
         }
         if !moved {
@@ -1519,16 +1755,89 @@ impl KitVirtualList {
     }
 
     @io
+    pub fn populate_layout_snapshot(
+        self,
+        mut snap: LayoutSnapshot,
+        parent_layout_id: u32,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> Result[void, String] {
+        if self.root_node_id == 0 || self.root_node_id > MAX_LAYOUT_NODE_ID_U64 {
+            return Err("virtual list root node id out of u32 layout range")
+        }
+        let ox = sanitize_extent_f32(origin_x, 0.0, -MAX_FINITE_EXTENT_F32, MAX_FINITE_EXTENT_F32)
+        let oy = sanitize_extent_f32(origin_y, 0.0, -MAX_FINITE_EXTENT_F32, MAX_FINITE_EXTENT_F32)
+        let vp_w = sanitize_extent_f32(self.vlist.viewport_width(), 320.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let vp_h = sanitize_extent_f32(self.vlist.viewport_height(), 240.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let root_u32 = builtin.lossy_to[u32](self.root_node_id)
+
+        let _ = snap.push(LayoutBoxC {
+            node_id: root_u32,
+            parent_id: parent_layout_id,
+            flags: 3,
+            z_index: 0,
+            x: ox,
+            y: oy,
+            width: vp_w,
+            height: vp_h,
+            content_x: ox,
+            content_y: oy,
+            content_width: vp_w,
+            content_height: vp_h,
+        })
+
+        let bindings: Vec[RecycledSlotBinding] = self.vlist.recycle_slots()
+        let mut i: i64 = 0
+        while i < bindings.len() {
+            let b = bindings.index_get(i)
+            let slot_node_id = self.slot_node_base + builtin.to[u64](b.slot_index)
+            if slot_node_id == 0 || slot_node_id > MAX_LAYOUT_NODE_ID_U64 {
+                return Err("virtual list slot node id out of u32 layout range")
+            }
+            let is_vis = b.visible && b.item_index >= 0 && b.item_index < self.labels.len()
+            let box_y = oy + sanitize_extent_f32(b.top_y, 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+            let box_h = if is_vis {
+                sanitize_extent_f32(b.height, 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+            } else {
+                0.0
+            }
+            let box_flags: u32 = if is_vis { 1 } else { 0 }
+            let _ = snap.push(LayoutBoxC {
+                node_id: builtin.lossy_to[u32](slot_node_id),
+                parent_id: root_u32,
+                flags: box_flags,
+                z_index: 0,
+                x: ox,
+                y: box_y,
+                width: vp_w,
+                height: box_h,
+                content_x: ox,
+                content_y: box_y,
+                content_width: vp_w,
+                content_height: box_h,
+            })
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn build_layout_snapshot(self, origin_x: f32, origin_y: f32) -> LayoutSnapshot {
+        let mut snap = LayoutSnapshot.new()
+        let _ = self.populate_layout_snapshot(mut snap, 0, origin_x, origin_y).is_ok()
+        return snap
+    }
+
+    @io
     pub fn mount_scene(
         self,
         mut scene: SceneGraph,
         parent_id: u64,
         theme: KitThemeTokens,
     ) -> Result[KitMount, String] {
-        let mut style = fixed_box_style(self.vlist.viewport_width(), self.vlist.viewport_height())
-        style.display = LayoutDisplay.Flex.code()
-        style.flex_dir = LayoutFlexDir.Column.code()
-        style.align_items = LayoutAlign.Stretch.code()
+        let vp_w = sanitize_extent_f32(self.vlist.viewport_width(), 320.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let vp_h = sanitize_extent_f32(self.vlist.viewport_height(), 240.0, 1.0, MAX_FINITE_EXTENT_F32)
+        let style = fixed_box_style(vp_w, vp_h)
 
         let root_paint = NodePaintStyle {
             background_rgba: theme.surface_rgba,
@@ -1538,7 +1847,8 @@ impl KitVirtualList {
         }
         let _ = upsert_scene_node(mut scene, self.root_node_id, parent_id, root_paint, true)?
         let _ = scene.set_clips_children(self.root_node_id, true)
-        let _ = scene.set_scroll_offset(self.root_node_id, 0.0, self.vlist.scroll_y())
+        let safe_scroll_y = sanitize_extent_f32(self.vlist.scroll_y(), 0.0, 0.0, MAX_FINITE_EXTENT_F32)
+        let _ = scene.set_scroll_offset(self.root_node_id, 0.0, safe_scroll_y)
 
         let bindings: Vec[RecycledSlotBinding] = self.vlist.recycle_slots()
         let mut i: i64 = 0
@@ -1616,6 +1926,7 @@ struct FormFieldState {
     touched: bool = false,
     dirty: bool = false,
     status: FormValidationStatus = FormValidationStatus.Pristine,
+    in_flight_async: bool = false,
     sync_error: String = "",
     async_error: String = "",
     resource_id: ResourceId,
@@ -1642,6 +1953,7 @@ pub struct FormValidator {
     pub form_sync_error: String = "",
     pub form_async_error: String = "",
     pub form_validating: bool = false,
+    form_validated_once: bool = false,
     fields: Vec[FormFieldState],
     field_rules: Vec[FieldSyncRuleEntry],
     form_rules: Vec[FormSyncRuleEntry],
@@ -1671,6 +1983,7 @@ impl FormValidator {
             form_sync_error: "",
             form_async_error: "",
             form_validating: false,
+            form_validated_once: false,
             fields: Vec[FormFieldState].new(),
             field_rules: Vec[FieldSyncRuleEntry].new(),
             form_rules: Vec[FormSyncRuleEntry].new(),
@@ -1699,6 +2012,7 @@ impl FormValidator {
             touched: false,
             dirty: false,
             status: FormValidationStatus.Pristine,
+            in_flight_async: false,
             sync_error: "",
             async_error: "",
             resource_id: res_id,
@@ -1748,6 +2062,7 @@ impl FormValidator {
         f.value = value
         f.touched = true
         f.dirty = true
+        f.in_flight_async = false
         f.async_error = ""
         let res_id = f.resource_id
         let _ = self.fields.set(idx, f)
@@ -1761,7 +2076,12 @@ impl FormValidator {
         self.form_async_error = ""
         self.form_validating = false
 
-        return self.validate_field_sync(mut rt, field_name)
+        let field_ok = self.validate_field_sync(mut rt, field_name)?
+        if self.form_rules.len() > 0 && (self.form_validated_once || byte_len(self.form_sync_error) > 0 || self.all_fields_dirty()) {
+            self.recompute_form_rules_sync()
+            self.refresh_summary_signals(mut rt)?
+        }
+        return Ok(field_ok)
     }
 
     @io
@@ -1792,6 +2112,8 @@ impl FormValidator {
         let combined = effective_field_error(f)
         f.status = if byte_len(combined) > 0 {
             FormValidationStatus.Invalid
+        } else if f.in_flight_async {
+            FormValidationStatus.Validating
         } else {
             FormValidationStatus.Valid
         }
@@ -1813,19 +2135,8 @@ impl FormValidator {
             i += 1
         }
 
-        let snaps = self.snapshot_fields()
-        let mut form_err = ""
-        let mut r: i64 = 0
-        while r < self.form_rules.len() {
-            let entry = self.form_rules.index_get(r)
-            let check_fn = entry.check
-            if let Some(msg) = check_fn(snaps.as_slice()) {
-                form_err = msg
-                break
-            }
-            r += 1
-        }
-        self.form_sync_error = form_err
+        self.form_validated_once = true
+        self.recompute_form_rules_sync()
         self.refresh_summary_signals(mut rt)?
         return Ok(self.is_form_valid())
     }
@@ -1845,8 +2156,19 @@ impl FormValidator {
             Ok(g) => g,
             Err(e) => { return Err(resource_err_msg(e)) },
         }
-        f.status = FormValidationStatus.Validating
+        f.async_error = ""
+        f.in_flight_async = true
+        f.status = if byte_len(f.sync_error) == 0 {
+            FormValidationStatus.Validating
+        } else {
+            FormValidationStatus.Invalid
+        }
+        let err_sig = f.error_sig
+        let sync_err = f.sync_error
         let _ = self.fields.set(idx, f)
+        if let Err(e) = rt.set_signal_text(err_sig, sync_err) {
+            return Err(state_err_msg(e))
+        }
         self.refresh_summary_signals(mut rt)?
         return Ok(req_gen)
     }
@@ -1879,6 +2201,7 @@ impl FormValidator {
                 return Ok(AsyncValidationOutcome.IgnoredStale(active_gen))
             },
             .Applied(_) => {
+                f.in_flight_async = false
                 f.async_error = match error_opt {
                     None => "",
                     Some(msg) => msg,
@@ -1909,6 +2232,7 @@ impl FormValidator {
             Ok(g) => g,
             Err(e) => { return Err(resource_err_msg(e)) },
         }
+        self.form_async_error = ""
         self.form_validating = true
         self.refresh_summary_signals(mut rt)?
         return Ok(req_gen)
@@ -1999,7 +2323,8 @@ impl FormValidator {
         }
         let mut i: i64 = 0
         while i < self.fields.len() {
-            if self.fields.index_get(i).status.equals(FormValidationStatus.Validating) {
+            let f = self.fields.index_get(i)
+            if f.in_flight_async || f.status.equals(FormValidationStatus.Validating) {
                 return true
             }
             i += 1
@@ -2028,7 +2353,40 @@ impl FormValidator {
         let _ = rt.dispose_signal(self.is_validating_sig).is_ok()
         let _ = rt.dispose_signal(self.error_count_sig).is_ok()
         let _ = rt.dispose_signal(self.validation_rev_sig).is_ok()
+        self.fields.clear()
+        self.form_validating = false
         return Ok(void)
+    }
+
+    fn all_fields_dirty(self) -> bool {
+        if self.fields.len() == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < self.fields.len() {
+            if !self.fields.index_get(i).dirty {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    @io
+    fn recompute_form_rules_sync(mut self) -> void {
+        let snaps = self.snapshot_fields()
+        let mut form_err = ""
+        let mut r: i64 = 0
+        while r < self.form_rules.len() {
+            let entry = self.form_rules.index_get(r)
+            let check_fn = entry.check
+            if let Some(msg) = check_fn(snaps.as_slice()) {
+                form_err = msg
+                break
+            }
+            r += 1
+        }
+        self.form_sync_error = form_err
     }
 
     fn find_field_index(self, field_name: String) -> i64 {

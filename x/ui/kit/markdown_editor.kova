@@ -18,13 +18,12 @@
 package x.ui.kit.markdown_editor
 
 import std.collections.{Vec}
-import std.fmt.{fmt_u64}
+import std.fmt.{Buf, fmt_u64}
 import std.text.{byte_at, byte_len}
 import x.ui.kit.v2_components.{
     KitMount,
     KitThemeTokens,
     column_style,
-    fixed_box_style,
     flex_fill_style,
     mount_button,
     mount_panel,
@@ -32,6 +31,7 @@ import x.ui.kit.v2_components.{
     row_style,
 }
 import x.ui.layout.layout_contract.{
+    LayoutAlign,
     LayoutDimC,
     LayoutDimensionKind,
     LayoutSnapshot,
@@ -73,9 +73,12 @@ pub const MARKDOWN_EDITOR_SCHEMA_VERSION: u32 = 1
 pub const EDITOR_KEYMAP_SCOPE: String = "kit.markdown_editor"
 
 pub const DEFAULT_TAB_WIDTH: i64 = 2
+pub const MAX_TAB_WIDTH: i64 = 16
 pub const DEFAULT_EDITOR_FONT_PX: f32 = 14.0
 pub const DEFAULT_EDITOR_LINE_HEIGHT_RATIO: f32 = 1.4
 pub const DEFAULT_EDITOR_UNDO_CAP: i64 = 64
+const MAX_U32_NODE_ID: u64 = 4294967295
+const MAX_EDITOR_ROOT_NODE_ID: u64 = 4294966271
 
 // Logical key codes aligned with `x.ui.events` without importing legacy `x.ui`.
 pub const KEY_CODE_B: u32 = 66
@@ -232,6 +235,7 @@ pub enum MarkdownEditorError {
     InvalidNodeId,
     NoActiveMatch,
     EmptyQuery,
+    UnsafeUrl,
 }
 
 pub struct MarkdownSelection {
@@ -347,6 +351,7 @@ impl FindReplaceState {
 pub struct ImeCompositionState {
     pub active: bool = false,
     pub start_offset: i64 = 0,
+    pub replace_end_offset: i64 = 0,
     pub preedit: String = "",
     pub cursor_in_preedit: i64 = 0,
 }
@@ -356,6 +361,7 @@ impl ImeCompositionState {
         return ImeCompositionState {
             active: false,
             start_offset: 0,
+            replace_end_offset: 0,
             preedit: "",
             cursor_in_preedit: 0,
         }
@@ -543,7 +549,7 @@ fn clamp_selection_to_text(text: String, sel: MarkdownSelection) -> MarkdownSele
 
 @pure
 @no_suspend
-fn ascii_lower_byte(b: u8) -> u8 {
+fn md_ascii_lower_byte(b: u8) -> u8 {
     if b >= 65 && b <= 90 {
         return b + 32
     }
@@ -551,13 +557,16 @@ fn ascii_lower_byte(b: u8) -> u8 {
 }
 
 fn repeat_spaces(count: i64) -> String {
-    let mut out = ""
+    if count <= 0 {
+        return ""
+    }
+    let mut buf = Buf.new()
     let mut i: i64 = 0
     while i < count {
-        out = out + " "
+        buf.push_str(" ")
         i += 1
     }
-    return out
+    return buf.finish()
 }
 
 fn line_start_for_offset(text: String, offset: i64) -> i64 {
@@ -682,7 +691,7 @@ fn compute_find_matches(text: String, query: String, case_sensitive: bool) -> Ve
             let eq = if case_sensitive {
                 tb == qb
             } else {
-                ascii_lower_byte(tb) == ascii_lower_byte(qb)
+                md_ascii_lower_byte(tb) == md_ascii_lower_byte(qb)
             }
             if !eq {
                 matched = false
@@ -765,23 +774,43 @@ fn default_toolbar_actions() -> Vec[RichTextAction] {
     return move actions
 }
 
-fn is_wrapped_with(text: String, lo: i64, hi: i64, marker: String) -> bool {
-    let mlen = byte_len(marker)
-    if mlen <= 0 {
-        return false
+fn inner_symmetric_run(selected: String, delim: u8) -> i64 {
+    let n = byte_len(selected)
+    if n < 2 {
+        return 0
     }
+    let mut left_run: i64 = 0
+    while left_run < n && byte_u8(selected, left_run) == delim {
+        left_run += 1
+    }
+    let mut right_run: i64 = 0
+    while right_run < n && byte_u8(selected, n - 1 - right_run) == delim {
+        right_run += 1
+    }
+    let mut run = if left_run < right_run { left_run } else { right_run }
+    let max_each = n / 2
+    if run > max_each {
+        run = max_each
+    }
+    return run
+}
+
+fn outer_symmetric_run(text: String, lo: i64, hi: i64, delim: u8) -> i64 {
+    let n = byte_len(text)
+    let mut left_run: i64 = 0
+    while lo - 1 - left_run >= 0 && byte_u8(text, lo - 1 - left_run) == delim {
+        left_run += 1
+    }
+    let mut right_run: i64 = 0
+    while hi + right_run < n && byte_u8(text, hi + right_run) == delim {
+        right_run += 1
+    }
+    return if left_run < right_run { left_run } else { right_run }
+}
+
+fn total_symmetric_run(text: String, lo: i64, hi: i64, delim: u8) -> i64 {
     let selected = str_slice(text, lo, hi)
-    if byte_len(selected) >= mlen * 2 && str_has_prefix(selected, marker) && str_has_suffix(selected, marker) {
-        return true
-    }
-    if lo >= mlen && hi + mlen <= byte_len(text) {
-        let before = str_slice(text, lo - mlen, lo)
-        let after = str_slice(text, hi, hi + mlen)
-        if before == marker && after == marker {
-            return true
-        }
-    }
-    return false
+    return inner_symmetric_run(selected, delim) + outer_symmetric_run(text, lo, hi, delim)
 }
 
 fn detect_action_active(action: RichTextAction, text: String, sel: MarkdownSelection) -> bool {
@@ -794,18 +823,85 @@ fn detect_action_active(action: RichTextAction, text: String, sel: MarkdownSelec
         .Heading1 => heading_level(cur_line) == 1,
         .Heading2 => heading_level(cur_line) == 2,
         .Heading3 => heading_level(cur_line) == 3,
-        .Bold => is_wrapped_with(text, lo, hi, "**"),
-        .Italic => is_wrapped_with(text, lo, hi, "*") && !is_wrapped_with(text, lo, hi, "**"),
-        .InlineCode => is_wrapped_with(text, lo, hi, "`") && !is_wrapped_with(text, lo, hi, "```"),
+        .Bold => total_symmetric_run(text, lo, hi, 42) >= 2,
+        .Italic => (total_symmetric_run(text, lo, hi, 42) % 2) == 1,
+        .InlineCode => total_symmetric_run(text, lo, hi, 96) == 1,
         .CodeBlock => str_has_prefix(cur_line, "```"),
         .BulletList => str_has_prefix(cur_line, "- ") || str_has_prefix(cur_line, "* "),
         .NumberedList => numbered_prefix_len(cur_line) > 0,
-        .Blockquote => str_has_prefix(cur_line, "> "),
+        .Blockquote => cur_line == ">" || str_has_prefix(cur_line, "> "),
         .Link => {
             let seg = str_slice(text, lo, hi)
             str_has_prefix(seg, "[") && str_has_suffix(seg, ")")
         },
     }
+}
+
+fn str_has_prefix_ci(s: String, prefix_lower: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(prefix_lower)
+    if pn > sn {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < pn {
+        if md_ascii_lower_byte(byte_u8(s, i)) != byte_u8(prefix_lower, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn is_safe_markdown_url(url: String) -> bool {
+    let n = byte_len(url)
+    if n <= 0 {
+        return false
+    }
+    let mut colon_idx: i64 = -1
+    let mut seen_path_sep = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_u8(url, i)
+        // Reject ASCII control characters, DEL, and unescaped parentheses.
+        if b < 32 || b == 127 || b == 40 || b == 41 {
+            return false
+        }
+        if !seen_path_sep && colon_idx < 0 {
+            if b == 58 {
+                colon_idx = i
+            } else if b == 47 || b == 63 || b == 35 {
+                seen_path_sep = true
+            }
+        }
+        i += 1
+    }
+    if colon_idx >= 0 {
+        return str_has_prefix_ci(url, "https://") ||
+            str_has_prefix_ci(url, "http://") ||
+            str_has_prefix_ci(url, "mailto:")
+    }
+    // Anchor links are safe.
+    if byte_u8(url, 0) == 35 {
+        return true
+    }
+    // Reject backslashes and parent-directory path traversal ("..").
+    let mut j: i64 = 0
+    while j < n {
+        let b = byte_u8(url, j)
+        if b == 92 {
+            return false
+        }
+        if b == 46 && j + 1 < n && byte_u8(url, j + 1) == 46 {
+            let prev_ok = j == 0 || byte_u8(url, j - 1) == 47
+            let next_ok = j + 2 == n || byte_u8(url, j + 2) == 47 || byte_u8(url, j + 2) == 63 || byte_u8(url, j + 2) == 35
+            if prev_ok && next_ok {
+                return false
+            }
+        }
+        j += 1
+    }
+    return true
 }
 
 impl KitRichTextToolbar {
@@ -868,6 +964,18 @@ impl KitRichTextToolbar {
             i += 1
         }
         return true
+    }
+
+    pub fn action_for_node(self, node_id: u64) -> Option[RichTextAction] {
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            let item = self.items.index_get(i)
+            if item.node_id == node_id {
+                return Some(item.action)
+            }
+            i += 1
+        }
+        return None
     }
 
     pub fn sync_from_editor_state(
@@ -954,6 +1062,40 @@ fn is_thematic_break_line(line: String) -> bool {
     return count >= 3
 }
 
+fn strip_trailing_cr(line: String) -> String {
+    let n = byte_len(line)
+    if n > 0 && byte_u8(line, n - 1) == 13 {
+        return str_slice(line, 0, n - 1)
+    }
+    return line
+}
+
+fn leading_backtick_count(line: String) -> i64 {
+    let n = byte_len(line)
+    let mut i: i64 = 0
+    while i < n && byte_u8(line, i) == 96 {
+        i += 1
+    }
+    return i
+}
+
+fn is_closing_fence_line(line: String, min_backticks: i64) -> bool {
+    let bt = leading_backtick_count(line)
+    if bt < min_backticks {
+        return false
+    }
+    let n = byte_len(line)
+    let mut i = bt
+    while i < n {
+        let b = byte_u8(line, i)
+        if b != 32 && b != 9 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 pub fn parse_markdown_blocks(source: String) -> Vec[MarkdownPreviewBlock] {
     let mut blocks = Vec[MarkdownPreviewBlock].new()
     let n = byte_len(source)
@@ -963,37 +1105,44 @@ pub fn parse_markdown_blocks(source: String) -> Vec[MarkdownPreviewBlock] {
     let mut pos: i64 = 0
     let mut line_idx: i64 = 0
     let mut in_fence = false
+    let mut fence_len: i64 = 0
     let mut fence_lang = ""
     let mut fence_start_line: i64 = 0
-    let mut fence_body = ""
+    let mut fence_has_lines = false
+    let mut fence_buf = Buf.new()
 
     while pos <= n {
         let lend = line_end_for_offset(source, pos)
-        let line = str_slice(source, pos, lend)
+        let line = strip_trailing_cr(str_slice(source, pos, lend))
 
         if in_fence {
-            if str_has_prefix(line, "```") {
+            if is_closing_fence_line(line, fence_len) {
                 blocks.push(MarkdownPreviewBlock {
                     kind: MarkdownBlockKind.CodeFence,
-                    text: fence_body,
+                    text: fence_buf.finish(),
                     meta: fence_lang,
                     source_line: fence_start_line,
                 })
                 in_fence = false
+                fence_len = 0
                 fence_lang = ""
-                fence_body = ""
+                fence_has_lines = false
+                fence_buf = Buf.new()
             } else {
-                if byte_len(fence_body) > 0 {
-                    fence_body = fence_body + "\n" + line
-                } else {
-                    fence_body = line
+                if fence_has_lines {
+                    fence_buf.push_str("\n")
                 }
+                fence_buf.push_str(line)
+                fence_has_lines = true
             }
-        } else if str_has_prefix(line, "```") {
+        } else if leading_backtick_count(line) >= 3 {
+            let bt = leading_backtick_count(line)
             in_fence = true
-            fence_lang = str_slice(line, 3, byte_len(line))
+            fence_len = bt
+            fence_lang = str_slice(line, bt, byte_len(line))
             fence_start_line = line_idx
-            fence_body = ""
+            fence_has_lines = false
+            fence_buf = Buf.new()
         } else if byte_len(line) > 0 {
             let hlevel = heading_level(line)
             if hlevel > 0 {
@@ -1023,10 +1172,10 @@ pub fn parse_markdown_blocks(source: String) -> Vec[MarkdownPreviewBlock] {
                     meta: "",
                     source_line: line_idx,
                 })
-            } else if str_has_prefix(line, "> ") {
+            } else if line == ">" || str_has_prefix(line, "> ") {
                 blocks.push(MarkdownPreviewBlock {
                     kind: MarkdownBlockKind.Blockquote,
-                    text: str_slice(line, 2, byte_len(line)),
+                    text: if byte_len(line) >= 2 { str_slice(line, 2, byte_len(line)) } else { "" },
                     meta: "",
                     source_line: line_idx,
                 })
@@ -1065,7 +1214,7 @@ pub fn parse_markdown_blocks(source: String) -> Vec[MarkdownPreviewBlock] {
     if in_fence {
         blocks.push(MarkdownPreviewBlock {
             kind: MarkdownBlockKind.CodeFence,
-            text: fence_body,
+            text: fence_buf.finish(),
             meta: fence_lang,
             source_line: fence_start_line,
         })
@@ -1088,6 +1237,7 @@ pub struct MarkdownEditorMount {
     pub has_preview_pane: bool = false,
     pub has_find_bar: bool = false,
     pub mounted_count: i64 = 0,
+    pub mounts: Vec[KitMount],
 }
 
 pub struct KitMarkdownEditor {
@@ -1147,6 +1297,8 @@ fn build_default_editor_keymap() -> ChordKeymapRouter {
     let _ = km.bind_single(KeyStroke.new(KEY_CODE_TAB, KEY_MOD_NONE), EDITOR_KEYMAP_SCOPE, 10, "markdown.indent")
     let _ = km.bind_single(KeyStroke.new(KEY_CODE_TAB, KEY_MOD_SHIFT), EDITOR_KEYMAP_SCOPE, 20, "markdown.outdent")
     let _ = km.bind_single(KeyStroke.new(KEY_CODE_ESCAPE, KEY_MOD_NONE), EDITOR_KEYMAP_SCOPE, 10, "markdown.close_find")
+    let _ = km.bind_single(KeyStroke.new(KEY_CODE_BACKSPACE, KEY_MOD_NONE), EDITOR_KEYMAP_SCOPE, 10, "markdown.backspace")
+    let _ = km.bind_single(KeyStroke.new(KEY_CODE_ENTER, KEY_MOD_NONE), EDITOR_KEYMAP_SCOPE, 10, "markdown.newline")
     return move km
 }
 
@@ -1168,29 +1320,12 @@ impl KitMarkdownEditor {
         )
     }
 
-    pub fn with_undo_capacity(
-        mut rt: StateRuntime,
-        mut store: ModelStore,
+    fn from_handle(
         root_node_id: u64,
         model_key: String,
+        handle: ModelHandle,
         initial_text: String,
-        max_undo_steps: i64,
-    ) -> Result[KitMarkdownEditor, MarkdownEditorError] {
-        if root_node_id == 0 {
-            return Err(MarkdownEditorError.InvalidNodeId)
-        }
-        let handle = match store.create_model_with_capacity(
-            mut rt,
-            MARKDOWN_EDITOR_TYPE_TAG,
-            model_key,
-            MARKDOWN_EDITOR_SCHEMA_VERSION,
-            initial_text,
-            max_undo_steps,
-        ) {
-            Ok(h) => h,
-            Err(e) => { return Err(MarkdownEditorError.Model(e)) },
-        }
-
+    ) -> KitMarkdownEditor {
         let toolbar_id = root_node_id + 1
         let find_bar_id = root_node_id + 2
         let body_id = root_node_id + 3
@@ -1201,7 +1336,7 @@ impl KitMarkdownEditor {
         let init_sel = MarkdownSelection.collapsed(0)
         toolbar.sync_from_editor_state(initial_text, init_sel, MarkdownViewMode.Source, false)
 
-        return Ok(KitMarkdownEditor {
+        return KitMarkdownEditor {
             root_node_id: root_node_id,
             toolbar_node_id: toolbar_id,
             find_bar_node_id: find_bar_id,
@@ -1228,10 +1363,100 @@ impl KitMarkdownEditor {
             scroll_y: 0.0,
             content_height: 0.0,
             wrapped_line_count: 1,
-        })
+        }
+    }
+
+    pub fn with_undo_capacity(
+        mut rt: StateRuntime,
+        mut store: ModelStore,
+        root_node_id: u64,
+        model_key: String,
+        initial_text: String,
+        max_undo_steps: i64,
+    ) -> Result[KitMarkdownEditor, MarkdownEditorError] {
+        if root_node_id == 0 || root_node_id > MAX_EDITOR_ROOT_NODE_ID {
+            return Err(MarkdownEditorError.InvalidNodeId)
+        }
+        let handle = match store.create_model_with_capacity(
+            mut rt,
+            MARKDOWN_EDITOR_TYPE_TAG,
+            model_key,
+            MARKDOWN_EDITOR_SCHEMA_VERSION,
+            initial_text,
+            max_undo_steps,
+        ) {
+            Ok(h) => h,
+            Err(e) => { return Err(MarkdownEditorError.Model(e)) },
+        }
+        return Ok(KitMarkdownEditor.from_handle(root_node_id, model_key, handle, initial_text))
+    }
+
+    pub fn attach_or_new(
+        mut rt: StateRuntime,
+        mut store: ModelStore,
+        root_node_id: u64,
+        model_key: String,
+        fallback_initial_text: String,
+    ) -> Result[KitMarkdownEditor, MarkdownEditorError] {
+        if root_node_id == 0 || root_node_id > MAX_EDITOR_ROOT_NODE_ID {
+            return Err(MarkdownEditorError.InvalidNodeId)
+        }
+        if let Some(existing_handle) = store.find_model(MARKDOWN_EDITOR_TYPE_TAG, model_key) {
+            let current_text = match store.get_payload(existing_handle) {
+                Ok(v) => v,
+                Err(e) => { return Err(MarkdownEditorError.Model(e)) },
+            }
+            return Ok(KitMarkdownEditor.from_handle(root_node_id, model_key, existing_handle, current_text))
+        }
+        return KitMarkdownEditor.with_undo_capacity(
+            mut rt,
+            mut store,
+            root_node_id,
+            model_key,
+            fallback_initial_text,
+            DEFAULT_EDITOR_UNDO_CAP,
+        )
+    }
+
+    pub fn dispose(
+        mut self,
+        mut rt: StateRuntime,
+        mut store: ModelStore,
+    ) -> Result[void, MarkdownEditorError] {
+        self.ime = ImeCompositionState.inactive()
+        return match store.dispose_model(mut rt, self.model_handle) {
+            Ok(_) => Ok(void),
+            Err(e) => Err(MarkdownEditorError.Model(e)),
+        }
+    }
+
+    fn is_internal_node_id(self, nid: u64) -> bool {
+        return nid == self.root_node_id ||
+            nid == self.find_bar_node_id ||
+            nid == self.body_node_id ||
+            nid == self.source_node_id ||
+            nid == self.preview_node_id
     }
 
     pub fn set_toolbar(mut self, store: ModelStore, move toolbar: KitRichTextToolbar) -> Result[void, MarkdownEditorError] {
+        if toolbar.root_node_id == 0 || toolbar.root_node_id > MAX_U32_NODE_ID || self.is_internal_node_id(toolbar.root_node_id) {
+            return Err(MarkdownEditorError.InvalidNodeId)
+        }
+        let mut i: i64 = 0
+        while i < toolbar.items.len() {
+            let nid = toolbar.items.index_get(i).node_id
+            if nid == 0 || nid > MAX_U32_NODE_ID || nid == toolbar.root_node_id || self.is_internal_node_id(nid) {
+                return Err(MarkdownEditorError.InvalidNodeId)
+            }
+            let mut j: i64 = 0
+            while j < i {
+                if toolbar.items.index_get(j).node_id == nid {
+                    return Err(MarkdownEditorError.InvalidNodeId)
+                }
+                j += 1
+            }
+            i += 1
+        }
         let doc = self.text(store)?
         let mut next_tb = move toolbar
         next_tb.sync_from_editor_state(doc, self.selection, self.view_mode, self.read_only)
@@ -1259,15 +1484,18 @@ impl KitMarkdownEditor {
     }
 
     /// Returns the live rendered source text, splicing any active IME preedit
-    /// at `ime.start_offset` without mutating the committed `ModelStore` buffer.
+    /// over `[ime.start_offset .. ime.replace_end_offset]` without mutating the
+    /// committed `ModelStore` buffer.
     pub fn display_text(self, store: ModelStore) -> Result[String, MarkdownEditorError] {
         let base = self.text(store)?
-        if !self.ime.active || byte_len(self.ime.preedit) == 0 {
+        if !self.ime.active {
             return Ok(base)
         }
-        let pos = clamp_utf8_boundary(base, self.ime.start_offset)
-        let left = str_slice(base, 0, pos)
-        let right = str_slice(base, pos, byte_len(base))
+        let start_pos = clamp_utf8_boundary(base, self.ime.start_offset)
+        let raw_end = clamp_utf8_boundary(base, self.ime.replace_end_offset)
+        let end_pos = if raw_end < start_pos { start_pos } else { raw_end }
+        let left = str_slice(base, 0, start_pos)
+        let right = str_slice(base, end_pos, byte_len(base))
         return Ok(left + self.ime.preedit + right)
     }
 
@@ -1537,7 +1765,9 @@ impl KitMarkdownEditor {
             i += 1
         }
         let lend = line_end_for_offset(doc, i)
-        let target = clamp_i64(i + target_col, i, lend)
+        let max_col = lend - i
+        let delta = if target_col > max_col { max_col } else { target_col }
+        let target = i + delta
         return Ok(clamp_utf8_boundary(doc, target))
     }
 
@@ -1550,6 +1780,9 @@ impl KitMarkdownEditor {
         mut rt: StateRuntime,
         mut store: ModelStore,
         marker: String,
+        delim: u8,
+        exact_run_only: bool,
+        odd_run_only: bool,
         label: String,
     ) -> Result[u64, MarkdownEditorError] {
         let doc = self.text(store)?
@@ -1559,25 +1792,38 @@ impl KitMarkdownEditor {
         let mlen = byte_len(marker)
         let n = byte_len(doc)
         let selected = str_slice(doc, lo, hi)
+        let inner_run = inner_symmetric_run(selected, delim)
+        let outer_run = outer_symmetric_run(doc, lo, hi, delim)
+        let total_run = inner_run + outer_run
 
-        // Case 1: Selected text itself starts and ends with marker -> unwrap.
-        if byte_len(selected) >= mlen * 2 && str_has_prefix(selected, marker) && str_has_suffix(selected, marker) {
-            let inner = str_slice(selected, mlen, byte_len(selected) - mlen)
-            let next = str_slice(doc, 0, lo) + inner + str_slice(doc, hi, n)
-            let next_sel = MarkdownSelection.range(lo, lo + byte_len(inner))
+        let should_unwrap = if exact_run_only {
+            total_run == mlen
+        } else if odd_run_only {
+            (total_run % 2) == 1
+        } else {
+            total_run >= mlen
+        }
+
+        if should_unwrap {
+            if inner_run >= mlen {
+                let inner = str_slice(selected, mlen, byte_len(selected) - mlen)
+                let next = str_slice(doc, 0, lo) + inner + str_slice(doc, hi, n)
+                let next_sel = MarkdownSelection.range(lo, lo + byte_len(inner))
+                return self.commit_text(mut rt, mut store, next, next_sel, label)
+            }
+            if outer_run >= mlen {
+                let next = str_slice(doc, 0, lo - mlen) + selected + str_slice(doc, hi + mlen, n)
+                let next_sel = MarkdownSelection.range(lo - mlen, hi - mlen)
+                return self.commit_text(mut rt, mut store, next, next_sel, label)
+            }
+            let out_strip = mlen - inner_run
+            let inner = str_slice(selected, inner_run, byte_len(selected) - inner_run)
+            let next = str_slice(doc, 0, lo - out_strip) + inner + str_slice(doc, hi + out_strip, n)
+            let next_sel = MarkdownSelection.range(lo - out_strip, lo - out_strip + byte_len(inner))
             return self.commit_text(mut rt, mut store, next, next_sel, label)
         }
 
-        // Case 2: Selection is immediately surrounded by marker -> unwrap outside.
-        if lo >= mlen && hi + mlen <= n &&
-            str_slice(doc, lo - mlen, lo) == marker &&
-            str_slice(doc, hi, hi + mlen) == marker {
-            let next = str_slice(doc, 0, lo - mlen) + selected + str_slice(doc, hi + mlen, n)
-            let next_sel = MarkdownSelection.range(lo - mlen, hi - mlen)
-            return self.commit_text(mut rt, mut store, next, next_sel, label)
-        }
-
-        // Case 3: Wrap selection (or insert empty wrapper placing caret inside).
+        // Wrap selection (or insert empty wrapper placing caret inside).
         let next = str_slice(doc, 0, lo) + marker + selected + marker + str_slice(doc, hi, n)
         let next_sel = if lo == hi {
             MarkdownSelection.collapsed(lo + mlen)
@@ -1613,6 +1859,42 @@ impl KitMarkdownEditor {
         )
     }
 
+    pub fn insert_link_with_url(
+        mut self,
+        mut rt: StateRuntime,
+        mut store: ModelStore,
+        label: String,
+        url: String,
+    ) -> Result[u64, MarkdownEditorError] {
+        self.ensure_editable()?
+        if !is_safe_markdown_url(url) {
+            return Err(MarkdownEditorError.UnsafeUrl)
+        }
+        let doc = self.text(store)?
+        let sel = clamp_selection_to_text(doc, self.selection)
+        let lo = sel.start()
+        let hi = sel.end()
+        let n = byte_len(doc)
+        let selected = str_slice(doc, lo, hi)
+        let link_text = if byte_len(label) > 0 {
+            label
+        } else if byte_len(selected) > 0 {
+            selected
+        } else {
+            "text"
+        }
+        let inserted = "[" + link_text + "](" + url + ")"
+        let next = str_slice(doc, 0, lo) + inserted + str_slice(doc, hi, n)
+        let caret = lo + byte_len(inserted)
+        return self.commit_text(
+            mut rt,
+            mut store,
+            next,
+            MarkdownSelection.collapsed(caret),
+            "toolbar:link",
+        )
+    }
+
     fn apply_code_block_action(
         mut self,
         mut rt: StateRuntime,
@@ -1623,10 +1905,57 @@ impl KitMarkdownEditor {
         let lo = sel.start()
         let hi = sel.end()
         let n = byte_len(doc)
+        let block_start = line_start_for_offset(doc, lo)
+        let end_anchor = if hi > lo && hi > 0 && byte_u8(doc, hi - 1) == 10 {
+            hi - 1
+        } else {
+            hi
+        }
+        let block_end = line_end_for_offset(doc, end_anchor)
+
+        // Case 1: Immediate surrounding lines are paired code fences -> unwrap.
+        if block_start > 0 && block_end < n {
+            let prev_start = line_start_for_offset(doc, block_start - 1)
+            let prev_line = strip_trailing_cr(str_slice(doc, prev_start, block_start - 1))
+            let next_end = line_end_for_offset(doc, block_end + 1)
+            let next_line = strip_trailing_cr(str_slice(doc, block_end + 1, next_end))
+            let open_bt = leading_backtick_count(prev_line)
+            if open_bt >= 3 && is_closing_fence_line(next_line, open_bt) {
+                let inner = str_slice(doc, block_start, block_end)
+                let next = str_slice(doc, 0, prev_start) + inner + str_slice(doc, next_end, n)
+                let next_sel = MarkdownSelection.range(prev_start, prev_start + byte_len(inner))
+                return self.commit_text(mut rt, mut store, next, next_sel, "toolbar:code_block")
+            }
+        }
+
+        // Case 2: First and last lines of [block_start .. block_end] are paired fences -> unwrap.
+        let first_end = line_end_for_offset(doc, block_start)
+        if first_end < block_end {
+            let last_start = line_start_for_offset(doc, block_end)
+            if last_start > first_end {
+                let first_line = strip_trailing_cr(str_slice(doc, block_start, first_end))
+                let last_line = strip_trailing_cr(str_slice(doc, last_start, block_end))
+                let open_bt = leading_backtick_count(first_line)
+                if open_bt >= 3 && is_closing_fence_line(last_line, open_bt) {
+                    let inner = if first_end + 1 < last_start {
+                        str_slice(doc, first_end + 1, last_start - 1)
+                    } else {
+                        ""
+                    }
+                    let next = str_slice(doc, 0, block_start) + inner + str_slice(doc, block_end, n)
+                    let next_sel = MarkdownSelection.range(block_start, block_start + byte_len(inner))
+                    return self.commit_text(mut rt, mut store, next, next_sel, "toolbar:code_block")
+                }
+            }
+        }
+
+        // Case 3: Wrap selection ensuring opening and closing fences each occupy their own line.
         let selected = str_slice(doc, lo, hi)
-        let inserted = "```\n" + selected + "\n```"
+        let lead_nl = if lo > block_start { "\n" } else { "" }
+        let trail_nl = if hi < block_end { "\n" } else { "" }
+        let inserted = lead_nl + "```\n" + selected + "\n```" + trail_nl
         let next = str_slice(doc, 0, lo) + inserted + str_slice(doc, hi, n)
-        let inner_start = lo + 4
+        let inner_start = lo + byte_len(lead_nl) + 4
         let inner_end = inner_start + byte_len(selected)
         return self.commit_text(
             mut rt,
@@ -1642,6 +1971,7 @@ impl KitMarkdownEditor {
         mut rt: StateRuntime,
         mut store: ModelStore,
         prefix: String,
+        alt_prefix: String,
         replace_heading: bool,
         numbered: bool,
         label: String,
@@ -1657,6 +1987,7 @@ impl KitMarkdownEditor {
         let block_end = line_end_for_offset(doc, end_anchor)
         let segment = str_slice(doc, block_start, block_end)
         let seg_len = byte_len(segment)
+        let has_alt = byte_len(alt_prefix) > 0
 
         // First pass: check if every line already has the target prefix.
         let mut all_have = true
@@ -1668,8 +1999,11 @@ impl KitMarkdownEditor {
                 if numbered_prefix_len(line) == 0 {
                     all_have = false
                 }
-            } else if !str_has_prefix(line, prefix) {
-                all_have = false
+            } else {
+                let matched = str_has_prefix(line, prefix) || (has_alt && str_has_prefix(line, alt_prefix))
+                if !matched {
+                    all_have = false
+                }
             }
             if le >= seg_len {
                 break
@@ -1677,37 +2011,41 @@ impl KitMarkdownEditor {
             p = le + 1
         }
 
-        // Second pass: rebuild the affected lines.
-        let mut rebuilt = ""
+        // Second pass: rebuild the affected lines linearly using Buf.
+        let mut rebuilt_buf = Buf.new()
         let mut line_num: i64 = 1
         let mut pos: i64 = 0
         while pos <= seg_len {
             let le = line_end_for_offset(segment, pos)
             let line = str_slice(segment, pos, le)
-            let mut next_line = line
+            if pos > 0 {
+                rebuilt_buf.push_str("\n")
+            }
             if all_have {
                 if numbered {
                     let plen = numbered_prefix_len(line)
-                    next_line = str_slice(line, plen, byte_len(line))
+                    rebuilt_buf.push_str(str_slice(line, plen, byte_len(line)))
+                } else if has_alt && str_has_prefix(line, alt_prefix) {
+                    rebuilt_buf.push_str(str_slice(line, byte_len(alt_prefix), byte_len(line)))
                 } else {
-                    next_line = str_slice(line, byte_len(prefix), byte_len(line))
+                    rebuilt_buf.push_str(str_slice(line, byte_len(prefix), byte_len(line)))
                 }
             } else if numbered {
                 let existing = numbered_prefix_len(line)
                 let body = str_slice(line, existing, byte_len(line))
-                next_line = fmt_u64(builtin.lossy_to[u64](line_num)) + ". " + body
+                rebuilt_buf.push_str(fmt_u64(builtin.lossy_to[u64](line_num)))
+                rebuilt_buf.push_str(". ")
+                rebuilt_buf.push_str(body)
             } else if replace_heading {
                 let existing_h = heading_prefix_len(line)
                 let body = str_slice(line, existing_h, byte_len(line))
-                next_line = prefix + body
+                rebuilt_buf.push_str(prefix)
+                rebuilt_buf.push_str(body)
             } else {
-                next_line = prefix + line
+                rebuilt_buf.push_str(prefix)
+                rebuilt_buf.push_str(line)
             }
 
-            if pos > 0 {
-                rebuilt = rebuilt + "\n"
-            }
-            rebuilt = rebuilt + next_line
             if le >= seg_len {
                 break
             }
@@ -1715,6 +2053,7 @@ impl KitMarkdownEditor {
             line_num += 1
         }
 
+        let rebuilt = rebuilt_buf.finish()
         let next_doc = str_slice(doc, 0, block_start) + rebuilt + str_slice(doc, block_end, byte_len(doc))
         let next_sel = MarkdownSelection.range(block_start, block_start + byte_len(rebuilt))
         return self.commit_text(mut rt, mut store, next_doc, next_sel, label)
@@ -1728,18 +2067,30 @@ impl KitMarkdownEditor {
     ) -> Result[u64, MarkdownEditorError] {
         self.ensure_editable()?
         return match action {
-            .Heading1 => self.toggle_line_prefix(mut rt, mut store, "# ", true, false, action.commit_label()),
-            .Heading2 => self.toggle_line_prefix(mut rt, mut store, "## ", true, false, action.commit_label()),
-            .Heading3 => self.toggle_line_prefix(mut rt, mut store, "### ", true, false, action.commit_label()),
-            .Bold => self.toggle_inline_wrap(mut rt, mut store, "**", action.commit_label()),
-            .Italic => self.toggle_inline_wrap(mut rt, mut store, "*", action.commit_label()),
-            .InlineCode => self.toggle_inline_wrap(mut rt, mut store, "`", action.commit_label()),
+            .Heading1 => self.toggle_line_prefix(mut rt, mut store, "# ", "", true, false, action.commit_label()),
+            .Heading2 => self.toggle_line_prefix(mut rt, mut store, "## ", "", true, false, action.commit_label()),
+            .Heading3 => self.toggle_line_prefix(mut rt, mut store, "### ", "", true, false, action.commit_label()),
+            .Bold => self.toggle_inline_wrap(mut rt, mut store, "**", 42, false, false, action.commit_label()),
+            .Italic => self.toggle_inline_wrap(mut rt, mut store, "*", 42, false, true, action.commit_label()),
+            .InlineCode => self.toggle_inline_wrap(mut rt, mut store, "`", 96, true, false, action.commit_label()),
             .CodeBlock => self.apply_code_block_action(mut rt, mut store),
-            .BulletList => self.toggle_line_prefix(mut rt, mut store, "- ", false, false, action.commit_label()),
-            .NumberedList => self.toggle_line_prefix(mut rt, mut store, "", false, true, action.commit_label()),
-            .Blockquote => self.toggle_line_prefix(mut rt, mut store, "> ", false, false, action.commit_label()),
+            .BulletList => self.toggle_line_prefix(mut rt, mut store, "- ", "* ", false, false, action.commit_label()),
+            .NumberedList => self.toggle_line_prefix(mut rt, mut store, "", "", false, true, action.commit_label()),
+            .Blockquote => self.toggle_line_prefix(mut rt, mut store, "> ", "", false, false, action.commit_label()),
             .Link => self.apply_link_action(mut rt, mut store),
         }
+    }
+
+    @pure
+    @no_suspend
+    fn effective_tab_width(self) -> i64 {
+        if self.tab_width <= 0 {
+            return DEFAULT_TAB_WIDTH
+        }
+        if self.tab_width > MAX_TAB_WIDTH {
+            return MAX_TAB_WIDTH
+        }
+        return self.tab_width
     }
 
     pub fn indent_selection(
@@ -1750,7 +2101,7 @@ impl KitMarkdownEditor {
         self.ensure_editable()?
         let doc = self.text(store)?
         let sel = clamp_selection_to_text(doc, self.selection)
-        let indent = repeat_spaces(if self.tab_width > 0 { self.tab_width } else { DEFAULT_TAB_WIDTH })
+        let indent = repeat_spaces(self.effective_tab_width())
         let ilen = byte_len(indent)
 
         if sel.is_collapsed() {
@@ -1769,16 +2120,17 @@ impl KitMarkdownEditor {
         let segment = str_slice(doc, block_start, block_end)
         let seg_len = byte_len(segment)
 
-        let mut rebuilt = ""
+        let mut rebuilt_buf = Buf.new()
         let mut lines_indented: i64 = 0
         let mut pos: i64 = 0
         while pos <= seg_len {
             let le = line_end_for_offset(segment, pos)
             let line = str_slice(segment, pos, le)
             if pos > 0 {
-                rebuilt = rebuilt + "\n"
+                rebuilt_buf.push_str("\n")
             }
-            rebuilt = rebuilt + indent + line
+            rebuilt_buf.push_str(indent)
+            rebuilt_buf.push_str(line)
             lines_indented += 1
             if le >= seg_len {
                 break
@@ -1786,8 +2138,9 @@ impl KitMarkdownEditor {
             pos = le + 1
         }
 
+        let rebuilt = rebuilt_buf.finish()
         let next_doc = str_slice(doc, 0, block_start) + rebuilt + str_slice(doc, block_end, byte_len(doc))
-        let next_lo = sel.start() + ilen
+        let next_lo = if sel.start() == block_start { block_start } else { sel.start() + ilen }
         let next_hi = sel.end() + lines_indented * ilen
         let next_sel = if sel.is_backward() {
             MarkdownSelection.range(next_hi, next_lo)
@@ -1805,7 +2158,7 @@ impl KitMarkdownEditor {
         self.ensure_editable()?
         let doc = self.text(store)?
         let sel = clamp_selection_to_text(doc, self.selection)
-        let max_remove = if self.tab_width > 0 { self.tab_width } else { DEFAULT_TAB_WIDTH }
+        let max_remove = self.effective_tab_width()
         let block_start = line_start_for_offset(doc, sel.start())
         let end_anchor = if sel.end() > sel.start() && sel.end() > 0 && byte_u8(doc, sel.end() - 1) == 10 {
             sel.end() - 1
@@ -1816,9 +2169,10 @@ impl KitMarkdownEditor {
         let segment = str_slice(doc, block_start, block_end)
         let seg_len = byte_len(segment)
 
-        let mut rebuilt = ""
+        let mut rebuilt_buf = Buf.new()
         let mut first_removed: i64 = 0
         let mut total_removed: i64 = 0
+        let mut removed_before_end: i64 = 0
         let mut pos: i64 = 0
         let mut first = true
         while pos <= seg_len {
@@ -1837,11 +2191,15 @@ impl KitMarkdownEditor {
                 first_removed = rem
                 first = false
             }
+            let line_abs = block_start + pos
+            if line_abs < sel.end() {
+                removed_before_end += clamp_i64(sel.end() - line_abs, 0, rem)
+            }
             total_removed += rem
             if pos > 0 {
-                rebuilt = rebuilt + "\n"
+                rebuilt_buf.push_str("\n")
             }
-            rebuilt = rebuilt + str_slice(line, rem, ln)
+            rebuilt_buf.push_str(str_slice(line, rem, ln))
             if le >= seg_len {
                 break
             }
@@ -1851,9 +2209,10 @@ impl KitMarkdownEditor {
         if total_removed == 0 {
             return self.revision(store)
         }
+        let rebuilt = rebuilt_buf.finish()
         let next_doc = str_slice(doc, 0, block_start) + rebuilt + str_slice(doc, block_end, byte_len(doc))
         let next_lo = if sel.start() - first_removed > block_start { sel.start() - first_removed } else { block_start }
-        let next_hi = if sel.end() - total_removed > next_lo { sel.end() - total_removed } else { next_lo }
+        let next_hi = if sel.end() - removed_before_end > next_lo { sel.end() - removed_before_end } else { next_lo }
         let next_sel = if sel.is_collapsed() {
             MarkdownSelection.collapsed(next_lo)
         } else if sel.is_backward() {
@@ -1965,7 +2324,30 @@ impl KitMarkdownEditor {
         let rep = self.find.replacement
         let next = str_slice(doc, 0, active.start) + rep + str_slice(doc, active.end, byte_len(doc))
         let caret = active.start + byte_len(rep)
-        return self.commit_text(mut rt, mut store, next, MarkdownSelection.collapsed(caret), "replace_active")
+        let rev = self.commit_text(mut rt, mut store, next, MarkdownSelection.collapsed(caret), "replace_active")?
+        let count = self.find.matches.len()
+        if count > 0 {
+            let mut next_idx: i64 = 0
+            let mut found_after = false
+            let mut i: i64 = 0
+            while i < count {
+                let m = self.find.matches.index_get(i)
+                if m.start >= caret {
+                    next_idx = i
+                    found_after = true
+                    break
+                }
+                i += 1
+            }
+            if !found_after {
+                next_idx = 0
+            }
+            self.find.active_index = next_idx
+            let next_m = self.find.matches.index_get(next_idx)
+            self.selection = MarkdownSelection.range(next_m.start, next_m.end)
+            self.toolbar.sync_from_editor_state(next, self.selection, self.view_mode, self.read_only)
+        }
+        return Ok(rev)
     }
 
     pub fn replace_all(
@@ -1984,16 +2366,18 @@ impl KitMarkdownEditor {
             return Ok(0)
         }
         let rep = self.find.replacement
-        let mut rebuilt = ""
+        let mut rebuilt_buf = Buf.new()
         let mut cursor: i64 = 0
         let mut i: i64 = 0
         while i < count {
             let m = matches.index_get(i)
-            rebuilt = rebuilt + str_slice(doc, cursor, m.start) + rep
+            rebuilt_buf.push_str(str_slice(doc, cursor, m.start))
+            rebuilt_buf.push_str(rep)
             cursor = m.end
             i += 1
         }
-        rebuilt = rebuilt + str_slice(doc, cursor, byte_len(doc))
+        rebuilt_buf.push_str(str_slice(doc, cursor, byte_len(doc)))
+        let rebuilt = rebuilt_buf.finish()
         let _ = self.commit_text(
             mut rt,
             mut store,
@@ -2008,13 +2392,40 @@ impl KitMarkdownEditor {
     // M0 TextMeasureRegistry Wrapping Height & Scroll Positioning
     // -------------------------------------------------------------------------
 
+    @pure
+    @no_suspend
+    fn effective_font_px(self) -> f32 {
+        if md_finite_f32(self.font_px) && self.font_px > 0.0 && self.font_px <= 512.0 {
+            return self.font_px
+        }
+        return DEFAULT_EDITOR_FONT_PX
+    }
+
+    @pure
+    @no_suspend
+    fn effective_line_height_ratio(self) -> f32 {
+        if md_finite_f32(self.line_height_ratio) && self.line_height_ratio > 0.0 && self.line_height_ratio <= 10.0 {
+            return self.line_height_ratio
+        }
+        return DEFAULT_EDITOR_LINE_HEIGHT_RATIO
+    }
+
+    fn effective_caret_offset(self, base: String) -> i64 {
+        if self.ime.active {
+            let start_pos = clamp_utf8_boundary(base, self.ime.start_offset)
+            let cur = clamp_utf8_boundary(self.ime.preedit, self.ime.cursor_in_preedit)
+            return start_pos + cur
+        }
+        return clamp_utf8_boundary(base, self.selection.focus)
+    }
+
     pub fn text_measure_spec(self, store: ModelStore) -> Result[TextMeasureSpec, MarkdownEditorError] {
         let live_text = self.display_text(store)?
         return Ok(TextMeasureSpec {
             node_id: self.source_node_id,
             text: live_text,
-            font_px: self.font_px,
-            line_height_ratio: self.line_height_ratio,
+            font_px: self.effective_font_px(),
+            line_height_ratio: self.effective_line_height_ratio(),
             max_lines: 0,
             wrap: self.wrap_mode,
             monospace: self.monospace,
@@ -2033,22 +2444,63 @@ impl KitMarkdownEditor {
 
     pub fn measure_offset_y(self, store: ModelStore, offset: i64) -> Result[f32, MarkdownEditorError] {
         let live_text = self.display_text(store)?
+        let n = byte_len(live_text)
         let target = clamp_utf8_boundary(live_text, offset)
-        let prefix = str_slice(live_text, 0, target)
-        let line_h = self.font_px * self.line_height_ratio
+        let eff_font = self.effective_font_px()
+        let eff_ratio = self.effective_line_height_ratio()
+        let line_h = eff_font * eff_ratio
+
+        let mut measure_end = target
+        let is_word_wrap = match self.wrap_mode {
+            .WordWrap => true,
+            _ => false,
+        }
+        if is_word_wrap && target < n {
+            let tb = byte_u8(live_text, target)
+            if tb != 10 && tb != 32 {
+                let lstart = line_start_for_offset(live_text, target)
+                let mut wstart = target
+                while wstart > lstart && byte_u8(live_text, wstart - 1) != 32 {
+                    wstart -= 1
+                }
+                let mut has_prior_space = false
+                let mut k = lstart
+                while k < wstart {
+                    if byte_u8(live_text, k) == 32 {
+                        has_prior_space = true
+                        break
+                    }
+                    k += 1
+                }
+                if has_prior_space {
+                    let mut wend = target
+                    while wend < n && byte_u8(live_text, wend) != 10 && byte_u8(live_text, wend) != 32 {
+                        wend += 1
+                    }
+                    measure_end = wend
+                }
+            }
+        }
+
+        let prefix = str_slice(live_text, 0, measure_end)
         if byte_len(prefix) == 0 {
             return Ok(0.0)
+        }
+        let safe_w = if md_finite_f32(self.viewport_width) && self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            640.0
         }
         let prefix_spec = TextMeasureSpec {
             node_id: self.source_node_id,
             text: prefix,
-            font_px: self.font_px,
-            line_height_ratio: self.line_height_ratio,
+            font_px: eff_font,
+            line_height_ratio: eff_ratio,
             max_lines: 0,
             wrap: self.wrap_mode,
             monospace: self.monospace,
         }
-        let measured = measure_text(prefix_spec, self.viewport_width, 0.0)
+        let measured = measure_text(prefix_spec, safe_w, 0.0)
         let lines_before: u32 = if measured.line_count > 0 { measured.line_count - 1 } else { 0 }
         return Ok(line_h * builtin.lossy_to[f32](lines_before))
     }
@@ -2065,6 +2517,9 @@ impl KitMarkdownEditor {
         self.viewport_width = safe_w
         self.viewport_height = safe_h
 
+        let base = self.text(store)?
+        let eff_font = self.effective_font_px()
+        let eff_ratio = self.effective_line_height_ratio()
         let spec = self.text_measure_spec(store)?
         let detailed = measure_text(spec, safe_w, safe_h)
         registry.register(spec)
@@ -2081,13 +2536,14 @@ impl KitMarkdownEditor {
         self.wrapped_line_count = detailed.line_count
         let max_scroll = if res.height > safe_h { res.height - safe_h } else { 0.0 }
         self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll)
-        let caret_y = self.measure_offset_y(store, self.selection.focus)?
+        let caret_off = self.effective_caret_offset(base)
+        let caret_y = self.measure_offset_y(store, caret_off)?
 
         return Ok(EditorMetrics {
             content_width: res.width,
             content_height: res.height,
             wrapped_line_count: detailed.line_count,
-            line_height_px: self.font_px * self.line_height_ratio,
+            line_height_px: eff_font * eff_ratio,
             scroll_y: self.scroll_y,
             max_scroll_y: max_scroll,
             caret_y: caret_y,
@@ -2095,16 +2551,27 @@ impl KitMarkdownEditor {
     }
 
     pub fn max_scroll_y(self) -> f32 {
-        return if self.content_height > self.viewport_height {
-            self.content_height - self.viewport_height
+        let ch = if md_finite_f32(self.content_height) && self.content_height > 0.0 {
+            self.content_height
         } else {
             0.0
         }
+        let vh = if md_finite_f32(self.viewport_height) && self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            0.0
+        }
+        return if ch > vh { ch - vh } else { 0.0 }
     }
 
     pub fn scroll_by(mut self, delta_y: f32) -> f32 {
         let max_s = self.max_scroll_y()
-        self.scroll_y = clamp_f32(self.scroll_y + delta_y, 0.0, max_s)
+        let cur = clamp_f32(self.scroll_y, 0.0, max_s)
+        if !md_finite_f32(delta_y) {
+            self.scroll_y = cur
+            return self.scroll_y
+        }
+        self.scroll_y = clamp_f32(cur + delta_y, 0.0, max_s)
         return self.scroll_y
     }
 
@@ -2116,7 +2583,7 @@ impl KitMarkdownEditor {
     ) -> Result[f32, MarkdownEditorError] {
         let _ = self.measure_layout(store, mut registry, self.viewport_width, self.viewport_height)?
         let target_y = self.measure_offset_y(store, offset)?
-        let line_h = self.font_px * self.line_height_ratio
+        let line_h = self.effective_font_px() * self.effective_line_height_ratio()
         if target_y < self.scroll_y {
             self.scroll_y = clamp_f32(target_y, 0.0, self.max_scroll_y())
         } else if target_y + line_h > self.scroll_y + self.viewport_height {
@@ -2150,7 +2617,9 @@ impl KitMarkdownEditor {
         store: ModelStore,
         mut registry: TextMeasureRegistry,
     ) -> Result[f32, MarkdownEditorError] {
-        return self.scroll_to_offset(store, mut registry, self.selection.focus)
+        let base = self.text(store)?
+        let caret_off = self.effective_caret_offset(base)
+        return self.scroll_to_offset(store, mut registry, caret_off)
     }
 
     // -------------------------------------------------------------------------
@@ -2181,7 +2650,7 @@ impl KitMarkdownEditor {
             Some(tid) => tid == self.source_node_id,
             None => false,
         }
-        if !kind.is_ime() {
+        if !routed || !kind.is_ime() {
             return Ok(EditorImeDispatchResult {
                 active: self.ime.active,
                 committed: false,
@@ -2195,21 +2664,11 @@ impl KitMarkdownEditor {
         if kind.equals(UiEventKind.ImeCompositionStart) {
             let doc = self.text(store)?
             let sel = clamp_selection_to_text(doc, self.selection)
-            let start_off = sel.start()
-            if !sel.is_collapsed() {
-                let collapsed_doc = str_slice(doc, 0, sel.start()) + str_slice(doc, sel.end(), byte_len(doc))
-                let _ = self.commit_text(
-                    mut rt,
-                    mut store,
-                    collapsed_doc,
-                    MarkdownSelection.collapsed(start_off),
-                    "ime_replace_selection",
-                )?
-            }
             let clamped_cur = clamp_utf8_boundary(text, cursor_in_preedit)
             self.ime = ImeCompositionState {
                 active: true,
-                start_offset: start_off,
+                start_offset: sel.start(),
+                replace_end_offset: sel.end(),
                 preedit: text,
                 cursor_in_preedit: clamped_cur,
             }
@@ -2227,6 +2686,7 @@ impl KitMarkdownEditor {
                 let sel = clamp_selection_to_text(doc, self.selection)
                 self.ime.active = true
                 self.ime.start_offset = sel.start()
+                self.ime.replace_end_offset = sel.end()
             }
             self.ime.preedit = text
             self.ime.cursor_in_preedit = clamp_utf8_boundary(text, cursor_in_preedit)
@@ -2238,18 +2698,24 @@ impl KitMarkdownEditor {
             })
         }
 
-        // ImeCompositionCommit
+        // ImeCompositionCommit: authoritative commit text only (empty string never commits stale preedit).
         let doc = self.text(store)?
-        let commit_pos = if self.ime.active {
-            clamp_utf8_boundary(doc, self.ime.start_offset)
+        let mut rep_start: i64 = 0
+        let mut rep_end: i64 = 0
+        if self.ime.active {
+            rep_start = clamp_utf8_boundary(doc, self.ime.start_offset)
+            let raw_end = clamp_utf8_boundary(doc, self.ime.replace_end_offset)
+            rep_end = if raw_end < rep_start { rep_start } else { raw_end }
         } else {
-            clamp_selection_to_text(doc, self.selection).start()
+            let sel = clamp_selection_to_text(doc, self.selection)
+            rep_start = sel.start()
+            rep_end = sel.end()
         }
-        let commit_text = if byte_len(text) > 0 { text } else { self.ime.preedit }
         self.ime = ImeCompositionState.inactive()
-        if byte_len(commit_text) > 0 {
-            let next = str_slice(doc, 0, commit_pos) + commit_text + str_slice(doc, commit_pos, byte_len(doc))
-            let next_caret = commit_pos + byte_len(commit_text)
+        let mut did_commit = false
+        if byte_len(text) > 0 || rep_start != rep_end {
+            let next = str_slice(doc, 0, rep_start) + text + str_slice(doc, rep_end, byte_len(doc))
+            let next_caret = rep_start + byte_len(text)
             let _ = self.commit_text(
                 mut rt,
                 mut store,
@@ -2257,10 +2723,11 @@ impl KitMarkdownEditor {
                 MarkdownSelection.collapsed(next_caret),
                 "ime_commit",
             )?
+            did_commit = true
         }
         return Ok(EditorImeDispatchResult {
             active: false,
-            committed: true,
+            committed: did_commit,
             dispatched_steps: steps,
             routed_to_editor: routed,
         })
@@ -2281,6 +2748,13 @@ impl KitMarkdownEditor {
         let routed = match plan.target_id {
             Some(tid) => tid == self.source_node_id,
             None => false,
+        }
+        if !routed {
+            return Ok(EditorKeyDispatchResult {
+                outcome: ShortcutOutcome.Unhandled,
+                dispatched_steps: steps,
+                routed_to_editor: false,
+            })
         }
         let norm_key = normalize_shortcut_key(key_code)
 
@@ -2364,6 +2838,10 @@ impl KitMarkdownEditor {
             let _ = self.indent_selection(mut rt, mut store)?
         } else if cmd == "markdown.outdent" {
             let _ = self.outdent_selection(mut rt, mut store)?
+        } else if cmd == "markdown.backspace" {
+            let _ = self.delete_backward(mut rt, mut store)?
+        } else if cmd == "markdown.newline" {
+            let _ = self.insert_text(mut rt, mut store, "\n")?
         } else {
             return Ok(EditorKeyDispatchResult {
                 outcome: ShortcutOutcome.Unhandled,
@@ -2377,6 +2855,26 @@ impl KitMarkdownEditor {
             dispatched_steps: steps,
             routed_to_editor: routed,
         })
+    }
+
+    pub fn handle_toolbar_pointer_up(
+        mut self,
+        mut rt: StateRuntime,
+        mut store: ModelStore,
+        mut router: EventRouter,
+        mut snapshot: LayoutSnapshot,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result[Option[RichTextAction], MarkdownEditorError] {
+        let plan = router.dispatch_pointer(mut snapshot, pointer_id, x, y, UiEventKind.PointerUp)
+        let hit_id = plan.target_id ?? { return Ok(None) }
+        let action = self.toolbar.action_for_node(hit_id) ?? { return Ok(None) }
+        if self.toolbar.is_action_disabled(action) {
+            return Ok(None)
+        }
+        let _ = self.apply_action(mut rt, mut store, action)?
+        return Ok(Some(action))
     }
 
     // -------------------------------------------------------------------------
@@ -2418,6 +2916,13 @@ impl KitMarkdownEditor {
         return Ok(parse_markdown_blocks(live))
     }
 
+    pub fn unmount_scene(self, mut scene: SceneGraph) -> bool {
+        if !scene.contains(self.root_node_id) {
+            return false
+        }
+        return scene.remove_node(self.root_node_id)
+    }
+
     pub fn mount_scene(
         self,
         store: ModelStore,
@@ -2430,22 +2935,33 @@ impl KitMarkdownEditor {
             Err(_) => { return Err("markdown editor model unavailable") },
         }
 
-        let mut mounted_count: i64 = 0
-        let _ = mount_panel(
+        if scene.contains(self.root_node_id) {
+            let _ = scene.remove_node(self.root_node_id)
+        }
+
+        let eff_font = self.effective_font_px()
+        let mut mounts = Vec[KitMount].new()
+        let mut root_style = column_style(8.0, 10.0)
+        root_style.flex_grow = 1.0
+        let root_mount = mount_panel(
             mut scene,
             self.root_node_id,
             parent_id,
-            column_style(8.0, 10.0),
+            root_style,
             theme,
         )?
-        mounted_count += 1
+        mounts.push(root_mount)
 
         let tb_mounts = self.toolbar.mount_scene(mut scene, self.root_node_id, theme)?
-        mounted_count += tb_mounts.len()
+        let mut tbi: i64 = 0
+        while tbi < tb_mounts.len() {
+            mounts.push(tb_mounts.index_get(tbi))
+            tbi += 1
+        }
 
         let mut has_find = false
         if self.find.open {
-            let _ = mount_text_input(
+            let find_mount = mount_text_input(
                 mut scene,
                 self.find_bar_node_id,
                 self.root_node_id,
@@ -2453,18 +2969,21 @@ impl KitMarkdownEditor {
                 true,
                 theme,
             )?
+            mounts.push(find_mount)
             has_find = true
-            mounted_count += 1
         }
 
-        let _ = mount_panel(
+        let mut body_style = row_style(10.0, 4.0)
+        body_style.align_items = LayoutAlign.Stretch.code()
+        body_style.flex_grow = 1.0
+        let body_mount = mount_panel(
             mut scene,
             self.body_node_id,
             self.root_node_id,
-            row_style(10.0, 4.0),
+            body_style,
             theme,
         )?
-        mounted_count += 1
+        mounts.push(body_mount)
 
         let mut has_source = false
         if self.view_mode.shows_source() {
@@ -2478,29 +2997,31 @@ impl KitMarkdownEditor {
                 corner_radius: 6.0,
                 text: live_text,
                 text_color_rgba: theme.text_rgba,
-                font_size: self.font_px,
+                font_size: eff_font,
                 text_offset_x: 10.0,
                 text_offset_y: 8.0,
             }
             if !scene.insert_node(src_node) {
                 return Err("failed to mount markdown source pane")
             }
-            let _ = flex_fill_style(1.0)
+            mounts.push(KitMount {
+                node_id: self.source_node_id,
+                style: flex_fill_style(1.0),
+            })
             has_source = true
-            mounted_count += 1
         }
 
         let mut has_preview = false
         if self.view_mode.shows_preview() {
             let blocks = parse_markdown_blocks(live_text)
-            let mut preview_summary = ""
+            let mut preview_buf = Buf.new()
             let mut bi: i64 = 0
             while bi < blocks.len() {
                 let blk = blocks.index_get(bi)
                 if bi > 0 {
-                    preview_summary = preview_summary + "\n"
+                    preview_buf.push_str("\n")
                 }
-                preview_summary = preview_summary + blk.text
+                preview_buf.push_str(blk.text)
                 bi += 1
             }
             let mut prev_node = SceneNode.new(self.preview_node_id, self.body_node_id)
@@ -2511,20 +3032,23 @@ impl KitMarkdownEditor {
                 border_rgba: theme.border_rgba,
                 border_width: 1.0,
                 corner_radius: 6.0,
-                text: preview_summary,
+                text: preview_buf.finish(),
                 text_color_rgba: theme.text_rgba,
-                font_size: self.font_px,
+                font_size: eff_font,
                 text_offset_x: 12.0,
                 text_offset_y: 8.0,
             }
             if !scene.insert_node(prev_node) {
                 return Err("failed to mount markdown preview pane")
             }
-            let _ = fixed_box_style(320.0, self.viewport_height)
+            mounts.push(KitMount {
+                node_id: self.preview_node_id,
+                style: flex_fill_style(1.0),
+            })
             has_preview = true
-            mounted_count += 1
         }
 
+        let mounted_count = mounts.len()
         return Ok(MarkdownEditorMount {
             root_node_id: self.root_node_id,
             toolbar_node_id: self.toolbar_node_id,
@@ -2536,6 +3060,7 @@ impl KitMarkdownEditor {
             has_preview_pane: has_preview,
             has_find_bar: has_find,
             mounted_count: mounted_count,
+            mounts: move mounts,
         })
     }
 }
