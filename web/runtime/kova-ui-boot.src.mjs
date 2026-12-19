@@ -502,12 +502,28 @@ export async function bootWebDrawn(config = {}) {
   };
 }
 
+function escapeHtmlText(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
 function escapeHtmlAttr(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;');
+}
+
+function quoteJsInlineString(value) {
+  return JSON.stringify(String(value ?? ''))
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
 }
 
 /**
@@ -518,18 +534,22 @@ function escapeHtmlAttr(value) {
  * @returns {string}
  */
 export function renderWebDrawnHtml(options = {}) {
-  const title = escapeHtmlAttr(options.title ?? 'Kova UI');
-  const wasmHref = escapeHtmlAttr(options.wasmFile ?? './app.wasm');
-  const runtimeHref = escapeHtmlAttr(options.runtimeFile ?? './kova-ui-boot.mjs');
-  const dataUrl = options.dataUrl ? escapeHtmlAttr(options.dataUrl) : '';
+  const rawWasmFile = String(options.wasmFile ?? './app.wasm');
+  const rawRuntimeFile = String(options.runtimeFile ?? './kova-ui-boot.mjs');
+  const rawDataUrl = options.dataUrl ? String(options.dataUrl) : '';
+  const title = escapeHtmlText(options.title ?? 'Kova UI');
+  const wasmHref = escapeHtmlAttr(rawWasmFile);
+  const runtimeHref = escapeHtmlAttr(rawRuntimeFile);
+  const runtimeJs = quoteJsInlineString(rawRuntimeFile);
+  const wasmJs = quoteJsInlineString(rawWasmFile);
   const theme = options.theme === 'light' ? 'light' : 'dark';
   const bg = theme === 'light' ? '#f8fafc' : '#0b0d10';
   const barBg = theme === 'light' ? '#e2e8f0' : '#141920';
   const fg = theme === 'light' ? '#0f172a' : '#e2e8f0';
 
-  const bootCfg = dataUrl
-    ? `{wasmUrl:"${wasmHref}",dataUrl:"${dataUrl}"}`
-    : `{wasmUrl:"${wasmHref}"}`;
+  const bootCfg = rawDataUrl
+    ? `{wasmUrl:${wasmJs},dataUrl:${quoteJsInlineString(rawDataUrl)}}`
+    : `{wasmUrl:${wasmJs}}`;
 
   return [
     '<!DOCTYPE html>',
@@ -538,7 +558,7 @@ export function renderWebDrawnHtml(options = {}) {
     `<link rel="modulepreload" href="${runtimeHref}">`,
     `<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:${bg};color:${fg};font-family:system-ui,-apple-system,sans-serif}#kova-canvas{display:block;width:100%;height:100%;opacity:0;transition:opacity 80ms linear}#kova-skeleton{position:fixed;inset:0;display:flex;flex-direction:column;background:${bg};z-index:1}#kova-skel-bar{height:40px;background:${barBg};border-bottom:1px solid rgba(128,128,128,.16)}#kova-skel-body{flex:1;padding:16px}</style>`,
     `</head><body><div id="kova-skeleton" data-kova-skeleton="true" role="status" aria-label="Loading"><div id="kova-skel-bar"></div><div id="kova-skel-body"></div></div><canvas id="kova-canvas" tabindex="0"></canvas>`,
-    `<script type="module">import{bootWebDrawn}from"${runtimeHref}";bootWebDrawn(${bootCfg});</script>`,
+    `<script type="module">import{bootWebDrawn}from${runtimeJs};bootWebDrawn(${bootCfg});</script>`,
     '</body></html>\n',
   ].join('');
 }
