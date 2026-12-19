@@ -9,6 +9,8 @@ package tests.pure_kova.test_ui_markdown_editor
 import std.collections.{Vec}
 import x.ui.kit.markdown_editor.{
     KEY_CODE_B,
+    KEY_CODE_BACKSPACE,
+    KEY_CODE_ENTER,
     KEY_CODE_ESCAPE,
     KEY_CODE_F,
     KEY_CODE_I,
@@ -22,9 +24,11 @@ import x.ui.kit.markdown_editor.{
     MarkdownEditorMount,
     MarkdownViewMode,
     RichTextAction,
+    is_safe_markdown_url,
+    parse_markdown_blocks,
 }
-import x.ui.kit.v2_components.{dark_kit_theme, light_kit_theme}
-import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.kit.v2_components.{KitMount, dark_kit_theme, light_kit_theme}
+import x.ui.layout.layout_contract.{LayoutAlign, LayoutBoxC, LayoutSnapshot}
 import x.ui.runtime.event_router.{
     EventRouter,
     KEY_MOD_CMD,
@@ -90,6 +94,7 @@ fn unwrap_mount(r: Result[MarkdownEditorMount, String]) -> MarkdownEditorMount {
                 body_node_id: 0,
                 source_node_id: 0,
                 preview_node_id: 0,
+                mounts: Vec[KitMount].new(),
             }
         },
     }
@@ -580,4 +585,374 @@ fn test_view_modes_preview_and_scene_mount() -> void {
     assert(!m_prev.has_source_pane && m_prev.has_preview_pane)
     assert(!scene_prev.contains(ed.source_node_id))
     assert(scene_prev.contains(ed.preview_node_id))
+}
+
+@test("IME on non-collapsed selection preserves undo stack, Escape restores text, empty commit ignores stale preedit, and unrouted events are blocked")
+fn test_ime_selection_cancel_empty_commit_and_unrouted() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 200, "ime-sel-doc", "Hello world!") catch { assert(false); return }
+    let router = EventRouter.new()
+    let mut snap = build_editor_layout_snapshot(ed)
+
+    // 1. Unrouted snapshot (empty) must NOT mutate state or advance IME/keymap.
+    let mut empty_snap = LayoutSnapshot.new()
+    let _ = ed.set_selection(store, 6, 11)
+    let unrouted_ime = match ed.handle_ime_event(mut rt, mut store, router, mut empty_snap, UiEventKind.ImeCompositionStart, "ni", 2) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(!unrouted_ime.routed_to_editor && !unrouted_ime.active && !unrouted_ime.committed)
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+    assert(ed.undo_depth(store) == 0)
+
+    let unrouted_key = match ed.handle_key_down(mut rt, mut store, router, mut empty_snap, KEY_CODE_B, KEY_MOD_CMD, 10) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(!unrouted_key.routed_to_editor && unrouted_key.outcome.is_unhandled())
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+
+    // 2. Non-collapsed selection ("world"): Start must NOT commit to ModelStore; Escape restores cleanly.
+    let r_start = match ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "ni", 2) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(r_start.active && !r_start.committed && r_start.routed_to_editor)
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+    assert(unwrap_str(ed.display_text(store)) == "Hello ni!")
+    assert(ed.undo_depth(store) == 0)
+
+    // Empty preedit while active still visually hides pending replacement selection.
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionUpdate, "", 0)
+    assert(unwrap_str(ed.display_text(store)) == "Hello !")
+    assert(ed.undo_depth(store) == 0)
+
+    // Escape cancels IME -> original text and selection untouched, undo_depth still 0.
+    let k_esc = match ed.handle_key_down(mut rt, mut store, router, mut snap, KEY_CODE_ESCAPE, KEY_MOD_NONE, 20) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(k_esc.routed_to_editor && !ed.ime.active)
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+    assert(unwrap_str(ed.display_text(store)) == "Hello world!")
+    assert(ed.undo_depth(store) == 0)
+
+    // 3. Direct Update without Start on non-collapsed selection -> Commit replaces in ONE atomic undo step.
+    let _ = ed.set_selection(store, 6, 11)
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionUpdate, "shijie", 6)
+    assert(unwrap_str(ed.display_text(store)) == "Hello shijie!")
+    assert(ed.undo_depth(store) == 0)
+    let r_commit = match ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionCommit, "世界", 6) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(!r_commit.active && r_commit.committed)
+    assert(unwrap_str(ed.text(store)) == "Hello 世界!")
+    assert(ed.undo_depth(store) == 1)
+    let _ = unwrap_u64(ed.undo(mut rt, mut store))
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+
+    // 4. Empty ImeCompositionCommit("") on collapsed selection does NOT commit stale preedit.
+    let _ = ed.set_selection(store, 5, 5)
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "ni", 2)
+    let r_empty = match ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionCommit, "", 0) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(!r_empty.active && !r_empty.committed)
+    assert(unwrap_str(ed.text(store)) == "Hello world!")
+    assert(ed.undo_depth(store) == 0)
+}
+
+@test("retained SceneGraph remounts across view modes, returns KitMounts, and validates u32 node IDs")
+fn test_retained_scene_remount_mounts_and_node_id_bounds() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+
+    // Invalid root node IDs (0 and > u32::MAX - 1024) are rejected.
+    let bad_zero = KitMarkdownEditor.new(mut rt, mut store, 0, "bad0", "")
+    assert(bad_zero.is_err())
+    let bad_high = KitMarkdownEditor.new(mut rt, mut store, 4294967290, "bad-high", "")
+    assert(bad_high.is_err())
+
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 300, "remount-doc", "# Hello\nWorld") catch { assert(false); return }
+
+    // set_toolbar rejects colliding or out-of-range toolbar node IDs.
+    let mut acts = Vec[RichTextAction].new()
+    acts.push(RichTextAction.Bold)
+    let collide_tb = KitRichTextToolbar.with_actions(ed.source_node_id, acts.as_slice())
+    assert(ed.set_toolbar(store, move collide_tb).is_err())
+
+    // Mount, remount across modes on the SAME retained SceneGraph, then unmount.
+    let mut scene = SceneGraph.new()
+    let m1 = unwrap_mount(ed.mount_scene(store, mut scene, 0, dark_kit_theme()))
+    assert(m1.mounts.len() == m1.mounted_count)
+    assert(m1.has_source_pane && !m1.has_preview_pane)
+
+    // Verify root & body & source KitMount styles.
+    let mut found_body = false
+    let mut found_src = false
+    let mut i: i64 = 0
+    while i < m1.mounts.len() {
+        let km = m1.mounts.index_get(i)
+        if km.node_id == ed.body_node_id {
+            assert(km.style.align_items == LayoutAlign.Stretch.code())
+            assert(km.style.flex_grow == 1.0)
+            found_body = true
+        }
+        if km.node_id == ed.source_node_id {
+            assert(km.style.flex_grow == 1.0)
+            found_src = true
+        }
+        i += 1
+    }
+    assert(found_body && found_src)
+
+    // Remount same scene in SplitPreview with find bar open.
+    let _ = ed.set_view_mode(store, MarkdownViewMode.SplitPreview)
+    let _ = unwrap_i64(ed.set_find_query(store, "Hello", true))
+    let m2 = unwrap_mount(ed.mount_scene(store, mut scene, 0, light_kit_theme()))
+    assert(m2.has_source_pane && m2.has_preview_pane && m2.has_find_bar)
+    assert(m2.mounts.len() == m2.mounted_count)
+    assert(scene.contains(ed.source_node_id) && scene.contains(ed.preview_node_id) && scene.contains(ed.find_bar_node_id))
+
+    // Remount same scene in PreviewOnly -> source pane removed, preview pane flex_grow == 1.0.
+    let _ = ed.set_view_mode(store, MarkdownViewMode.PreviewOnly)
+    let m3 = unwrap_mount(ed.mount_scene(store, mut scene, 0, dark_kit_theme()))
+    assert(!m3.has_source_pane && m3.has_preview_pane)
+    assert(!scene.contains(ed.source_node_id) && scene.contains(ed.preview_node_id))
+
+    // Explicit unmount removes root subtree.
+    assert(ed.unmount_scene(mut scene))
+    assert(!scene.contains(ed.root_node_id))
+    assert(!ed.unmount_scene(mut scene))
+}
+
+@test("replace_active advances past self-containing replacement and syncs selection")
+fn test_replace_active_self_containing_no_loop() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 350, "rep-loop-doc", "foo 1 foo 2") catch { assert(false); return }
+    let count = unwrap_i64(ed.set_find_query(store, "foo", true))
+    assert(count == 2)
+    ed.set_replacement("foobar")
+
+    // First replace_active replaces index 0 ("foo" -> "foobar") and advances to index 1 (second "foo").
+    let _ = unwrap_u64(ed.replace_active(mut rt, mut store))
+    assert(unwrap_str(ed.text(store)) == "foobar 1 foo 2")
+    assert(ed.find.active_index == 1)
+    let m1 = ed.find.active_match() ?? { assert(false); return }
+    assert(m1.start == 9 && m1.end == 12)
+    assert(ed.selection.start() == 9 && ed.selection.end() == 12)
+
+    // Second replace_active replaces second "foo" cleanly without infinite loop.
+    let _ = unwrap_u64(ed.replace_active(mut rt, mut store))
+    assert(unwrap_str(ed.text(store)) == "foobar 1 foobar 2")
+    assert(ed.find.active_index == 0)
+    assert(ed.selection.start() == 0 && ed.selection.end() == 3)
+}
+
+@test("formatting handles Bold+Italic stacking, * bullet toggle, and CodeBlock line-boundary toggle")
+fn test_formatting_delimiter_stacking_and_codeblock_toggle() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 400, "fmt-doc", "hello") catch { assert(false); return }
+
+    // Bold then Italic produces ***hello*** with both active; unwrapping each restores cleanly.
+    let _ = ed.set_selection(store, 0, 5)
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.Bold))
+    assert(unwrap_str(ed.text(store)) == "**hello**")
+    assert(ed.toolbar.is_action_active(RichTextAction.Bold))
+    assert(!ed.toolbar.is_action_active(RichTextAction.Italic))
+
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.Italic))
+    assert(unwrap_str(ed.text(store)) == "***hello***")
+    assert(ed.toolbar.is_action_active(RichTextAction.Bold))
+    assert(ed.toolbar.is_action_active(RichTextAction.Italic))
+
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.Italic))
+    assert(unwrap_str(ed.text(store)) == "**hello**")
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.Bold))
+    assert(unwrap_str(ed.text(store)) == "hello")
+
+    // InlineCode on ```code``` does not corrupt triple backticks.
+    let _ = unwrap_u64(ed.set_text(mut rt, mut store, "```code```", "set"))
+    let _ = ed.set_selection(store, 3, 7)
+    assert(!ed.toolbar.is_action_active(RichTextAction.InlineCode))
+
+    // BulletList toggles off "* item".
+    let _ = unwrap_u64(ed.set_text(mut rt, mut store, "* item a\n- item b", "set"))
+    let _ = ed.select_all(store)
+    assert(ed.toolbar.is_action_active(RichTextAction.BulletList))
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.BulletList))
+    assert(unwrap_str(ed.text(store)) == "item a\nitem b")
+
+    // CodeBlock mid-line inserts clean line-bounded fences and toggles off on repeat.
+    let _ = unwrap_u64(ed.set_text(mut rt, mut store, "hello", "set"))
+    let _ = ed.set_selection(store, 5, 5)
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.CodeBlock))
+    assert(unwrap_str(ed.text(store)) == "hello\n```\n\n```")
+
+    let _ = unwrap_u64(ed.set_text(mut rt, mut store, "let x = 1", "set"))
+    let _ = ed.select_all(store)
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.CodeBlock))
+    assert(unwrap_str(ed.text(store)) == "```\nlet x = 1\n```")
+    let _ = unwrap_u64(ed.apply_action(mut rt, mut store, RichTextAction.CodeBlock))
+    assert(unwrap_str(ed.text(store)) == "let x = 1")
+}
+
+@test("WordWrap word-start measure_offset_y, finite float guards, and NaN scroll_by")
+fn test_word_wrap_offset_and_float_guards() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 450, "wrap-doc", "hello world") catch { assert(false); return }
+    let mut registry = TextMeasureRegistry.new()
+
+    // Width 70px with 14px monospace (~8.4px/char) wraps "world" onto line 2.
+    let metrics = match ed.measure_layout(store, mut registry, 70.0, 20.0) {
+        Ok(m) => m,
+        Err(_) => { assert(false); return },
+    }
+    assert(metrics.wrapped_line_count == 2)
+    let y_start = unwrap_f32(ed.measure_offset_y(store, 0))
+    let y_world = unwrap_f32(ed.measure_offset_y(store, 6))
+    let y_mid = unwrap_f32(ed.measure_offset_y(store, 7))
+    assert(y_start == 0.0)
+    assert(y_world > 0.0)
+    assert(y_mid == y_world)
+
+    // Scroll down then apply NaN delta -> scroll_y must remain unchanged, not reset to 0.
+    let moved = ed.scroll_by(10.0)
+    assert(moved > 0.0)
+    let nan_val = builtin.bitcast[f32](2143289344)
+    let after_nan = ed.scroll_by(nan_val)
+    assert(after_nan == moved)
+
+    // Invalid font_px / line_height_ratio safely fall back to defaults.
+    ed.font_px = nan_val
+    ed.line_height_ratio = -5.0
+    let safe_m = match ed.measure_layout(store, mut registry, 70.0, 20.0) {
+        Ok(m) => m,
+        Err(_) => { assert(false); return },
+    }
+    assert(safe_m.line_height_px > 19.0 && safe_m.line_height_px < 20.0)
+    assert(safe_m.caret_y >= 0.0)
+}
+
+@test("outdent selection bounds, line_col_to_offset overflow safety, and tab_width cap")
+fn test_outdent_bounds_and_overflow_safety() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 500, "indent-doc", "    a\n    b") catch { assert(false); return }
+
+    // Selection ending inside line 1's leading spaces (offset 7) must not retreat onto line 0.
+    let _ = ed.set_selection(store, 0, 7)
+    let _ = unwrap_u64(ed.outdent_selection(mut rt, mut store))
+    assert(unwrap_str(ed.text(store)) == "  a\n  b")
+    assert(ed.selection.start() == 0 && ed.selection.end() == 4)
+
+    // line_col_to_offset with i64 max col clamps cleanly to line end without overflow.
+    let off = unwrap_i64(ed.line_col_to_offset(store, 1, 9223372036854775807))
+    assert(off == 7)
+
+    // Extreme tab_width is capped at 16 spaces.
+    ed.tab_width = 999999
+    let _ = ed.set_selection(store, 0, 0)
+    let _ = unwrap_u64(ed.indent_selection(mut rt, mut store))
+    assert(ed.selection.start() == 16)
+}
+
+@test("dispose, attach_or_new, toolbar pointer click dispatch, and Backspace/Enter keys")
+fn test_lifecycle_toolbar_pointer_and_basic_keys() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 550, "life-doc", "hello") catch { assert(false); return }
+    let _ = unwrap_u64(ed.set_text(mut rt, mut store, "hello world", "e1"))
+
+    // attach_or_new reuses existing model without DuplicateKey.
+    let mut ed2 = KitMarkdownEditor.attach_or_new(mut rt, mut store, 600, "life-doc", "ignored") catch { assert(false); return }
+    assert(unwrap_str(ed2.text(store)) == "hello world")
+
+    // Toolbar pointer click hits Bold button and wraps selection.
+    let _ = ed2.set_selection(store, 0, 5)
+    let bold_item = ed2.toolbar.item_at(2) ?? { assert(false); return }
+    assert(bold_item.action.equals(RichTextAction.Bold))
+    let looked = ed2.toolbar.action_for_node(bold_item.node_id) ?? { assert(false); return }
+    assert(looked.equals(RichTextAction.Bold))
+
+    let mut snap = build_editor_layout_snapshot(ed2)
+    let _ = snap.push(LayoutBoxC {
+        node_id: builtin.lossy_to[u32](bold_item.node_id),
+        parent_id: builtin.lossy_to[u32](ed2.root_node_id),
+        flags: 1,
+        x: 10.0,
+        y: 10.0,
+        width: 30.0,
+        height: 24.0,
+        content_width: 30.0,
+        content_height: 24.0,
+    })
+    let mut router = EventRouter.new()
+    let clicked = match ed2.handle_toolbar_pointer_up(mut rt, mut store, mut router, mut snap, 1, 20.0, 20.0) {
+        Ok(a) => a,
+        Err(_) => { assert(false); return },
+    }
+    let clicked_act = clicked ?? { assert(false); return }
+    assert(clicked_act.equals(RichTextAction.Bold))
+    assert(unwrap_str(ed2.text(store)) == "**hello** world")
+
+    // Enter and Backspace keys route through handle_key_down.
+    let _ = ed2.set_selection(store, 15, 15)
+    let k_enter = match ed2.handle_key_down(mut rt, mut store, router, mut snap, KEY_CODE_ENTER, KEY_MOD_NONE, 100) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(k_enter.routed_to_editor && unwrap_str(ed2.text(store)) == "**hello** world\n")
+    let k_bs = match ed2.handle_key_down(mut rt, mut store, router, mut snap, KEY_CODE_BACKSPACE, KEY_MOD_NONE, 110) {
+        Ok(r) => r,
+        Err(_) => { assert(false); return },
+    }
+    assert(k_bs.routed_to_editor && unwrap_str(ed2.text(store)) == "**hello** world")
+
+    // dispose releases model_key so a new editor can reuse it cleanly.
+    let _ = ed2.dispose(mut rt, mut store) catch { assert(false); return }
+    let ed3 = KitMarkdownEditor.new(mut rt, mut store, 650, "life-doc", "fresh") catch { assert(false); return }
+    assert(unwrap_str(ed3.text(store)) == "fresh")
+}
+
+@test("parse_markdown_blocks handles CRLF, nested 4-backtick fences, empty quotes, and URL safety")
+fn test_crlf_nested_fences_empty_quote_and_url_safety() -> void {
+    let md = "---\r\n>\r\n> line\r\n````markdown\r\n```kova\r\nlet a = 1\r\n```not_a_fence\r\n````\r\n"
+    let blocks = parse_markdown_blocks(md)
+    assert(blocks.len() == 4)
+    assert(blocks.index_get(0).kind.equals(MarkdownBlockKind.ThematicBreak))
+    assert(blocks.index_get(1).kind.equals(MarkdownBlockKind.Blockquote) && blocks.index_get(1).text == "")
+    assert(blocks.index_get(2).kind.equals(MarkdownBlockKind.Blockquote) && blocks.index_get(2).text == "line")
+    assert(blocks.index_get(3).kind.equals(MarkdownBlockKind.CodeFence))
+    assert(blocks.index_get(3).meta == "markdown")
+    assert(blocks.index_get(3).text == "```kova\nlet a = 1\n```not_a_fence")
+
+    // URL safety whitelist
+    assert(is_safe_markdown_url("https://kova.dev/docs"))
+    assert(is_safe_markdown_url("HTTP://example.com"))
+    assert(is_safe_markdown_url("mailto:dev@kova.dev"))
+    assert(is_safe_markdown_url("#section-1"))
+    assert(is_safe_markdown_url("docs/guide.md"))
+    assert(!is_safe_markdown_url(""))
+    assert(!is_safe_markdown_url("javascript:alert(1)"))
+    assert(!is_safe_markdown_url("JaVaScRiPt:alert(1)"))
+    assert(!is_safe_markdown_url("data:text/html,<script>"))
+    assert(!is_safe_markdown_url("vbscript:msgbox(1)"))
+    assert(!is_safe_markdown_url("file:///etc/passwd"))
+    assert(!is_safe_markdown_url("../secret.md"))
+    assert(!is_safe_markdown_url("https://example.com/a(b)"))
+
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 700, "url-doc", "Docs") catch { assert(false); return }
+    let _ = ed.select_all(store)
+    assert(ed.insert_link_with_url(mut rt, mut store, "Docs", "javascript:alert(1)").is_err())
+    let _ = unwrap_u64(ed.insert_link_with_url(mut rt, mut store, "Docs", "https://kova.dev"))
+    assert(unwrap_str(ed.text(store)) == "[Docs](https://kova.dev)")
 }
