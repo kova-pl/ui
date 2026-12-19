@@ -167,27 +167,19 @@ Pass the resolved editor and its current target ID to `edit`. Observe IME
 updates on the shared DualFocusChannel. Agent edits return false during
 preedit. Retry only if the target and edit are still current.
 
-On the Web, import `bindHybrid` from `@kova-pl/ui-web-runtime/hybrid` or
-from the bundle's `kova-ui-hybrid.mjs`. Bind the foreground canvas after
-resume. Return true synchronously to consume an event and capture a pressed
+On the Web, import `bindCanvasInput` from `@kova-pl/ui-web-runtime/input` or
+from the bundle's `kova-ui-input.mjs`. Bind the foreground canvas after
+mount. Return true synchronously to consume an event and capture a pressed
 pointer. Call the returned disposer before removing the node. The adapter
 uses CSS pixels and preserves native wheel units. Leave transforms, native
 input and shader replay to their respective hosts.
 
-## Incremental updates
+## View artifacts
 
-[ViewPlan](../x/view_backend/incremental.kova) inspects a verified native
-KVW1 artifact in the compiler arena. Provide the props schema revision and
-the same host registry used during verification. At replacement, compare
-the new plan with `reusable`. Reject reuse if the digest, schema, UiKey
-or owner generation changed. Never retain a site past the module lifetime.
-
-Pass changed field import indices to `visit`. The synchronous consumer gets
-each affected site once, in program order. The counters describe selected
-bindings by dirty tier. Measure actual paint separately in the renderer.
-Unknown imports, structural changes, child invocation or instance replacement
-request a full rebuild before any callback. Web builds compare KVW1 bytes
-before writing. This preserves identical files but still runs lowering.
+The Web bundler serializes each view as `<view_id>.view.json` and publishes
+an agent sidecar for views with agent descriptors. Unchanged ViewHIR files
+retain their modification times. The dev host checks the artifact digest
+before parsing a replacement and again when reloading it.
 
 ## Running the checks
 

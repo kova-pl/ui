@@ -1,4 +1,4 @@
-// KOVA_CHROMIUM=/path/to/chromium node --test tests/wasm/test_input_browser.mjs
+// KOVA_CHROMIUM=/path/to/chromium node --test tests/wasm/test_hybrid_browser.mjs
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
