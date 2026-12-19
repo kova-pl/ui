@@ -22,7 +22,7 @@ import x.ui.platform_services.{
     validate_open_url,
 }
 import x.ui.state.signal.{StateError, StateRuntime}
-import x.ui.theme.theme_runtime.{ThemeMode, ThemeRuntime}
+import x.ui.theme.theme_runtime.{ThemeRuntime}
 
 // =============================================================================
 // C ABI Status & Enum Codes (matching desktop_shell_macos.mm & desktop_shell_win32.cpp)
@@ -41,6 +41,7 @@ pub const APPEARANCE_CODE_DARK: u32 = 1
 pub const APPEARANCE_CODE_HIGH_CONTRAST: u32 = 2
 
 pub const MAX_SHELL_INPUT_BYTES: i64 = 4096
+pub const MAX_SHELL_HISTORY_LEN: i64 = 256
 
 // =============================================================================
 // C ABI Wire Structs
@@ -72,6 +73,33 @@ pub struct GlobalShortcutSpecC {
     pub _pad2: u8 = 0,
 }
 
+impl GlobalShortcutSpecC {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_spec(spec: GlobalShortcutSpec) -> GlobalShortcutSpecC {
+        return GlobalShortcutSpecC {
+            id: spec.id,
+            key_code: spec.key_code,
+            mods: spec.mods,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_spec(self) -> GlobalShortcutSpec {
+        return GlobalShortcutSpec {
+            id: self.id,
+            key_code: self.key_code,
+            mods: self.mods,
+        }
+    }
+}
+
 // =============================================================================
 // Helpers
 // =============================================================================
@@ -92,6 +120,13 @@ fn is_f32_finite(v: f32) -> bool {
 @pure
 @no_alloc
 @no_suspend
+fn is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@pure
+@no_alloc
+@no_suspend
 fn is_shell_metachar(b: i64) -> bool {
     // Reject `, $, ;, |, <, >, ", ', \, (, ), {, }
     return b == 96 || b == 36 || b == 59 || b == 124 ||
@@ -107,6 +142,38 @@ fn is_path_metachar(b: i64) -> bool {
     return b < 32 || b == 127 || b == 96 || b == 36 ||
            b == 59 || b == 124 || b == 60 || b == 62 ||
            b == 34 || b == 39
+}
+
+fn is_local_absolute_path(path: String) -> bool {
+    let n = byte_len(path)
+    if n == 0 {
+        return false
+    }
+    let b0 = byte_at(path, 0)
+    // Single-slash POSIX absolute path (rejects UNC/network "//...").
+    if b0 == 47 {
+        return n == 1 || byte_at(path, 1) != 47
+    }
+    // Windows drive-letter absolute path "[A-Za-z]:\" or "[A-Za-z]:/" (rejects "\\..." UNC/device).
+    if n >= 3 && is_ascii_alpha(b0) && byte_at(path, 1) == 58 {
+        let b2 = byte_at(path, 2)
+        return b2 == 92 || b2 == 47
+    }
+    return false
+}
+
+fn push_bounded_string(mut list: Vec[String], value: String) -> void {
+    while list.len() >= MAX_SHELL_HISTORY_LEN {
+        let _ = list.remove(0)
+    }
+    list.push(value)
+}
+
+fn push_bounded_event(mut list: Vec[DesktopShellEvent], ev: DesktopShellEvent) -> void {
+    while list.len() >= MAX_SHELL_HISTORY_LEN {
+        let _ = list.remove(0)
+    }
+    list.push(ev)
 }
 
 @pure
@@ -158,8 +225,10 @@ impl DesktopDisplayInfo {
     pub fn is_valid(self) -> bool {
         return is_f32_finite(self.x) && is_f32_finite(self.y) &&
                is_f32_finite(self.w) && is_f32_finite(self.h) &&
+               is_f32_finite(self.x + self.w) && is_f32_finite(self.y + self.h) &&
                is_f32_finite(self.work_x) && is_f32_finite(self.work_y) &&
                is_f32_finite(self.work_w) && is_f32_finite(self.work_h) &&
+               is_f32_finite(self.work_x + self.work_w) && is_f32_finite(self.work_y + self.work_h) &&
                is_f32_finite(self.scale_factor) &&
                self.w > 0.0 && self.h > 0.0 &&
                self.work_w > 0.0 && self.work_h > 0.0 &&
@@ -285,19 +354,30 @@ pub enum DesktopShellEvent {
 /// Strict URL validator for `open_url`:
 /// - Enforces `x.ui.platform_services.validate_open_url` allowlist (`https://`,
 ///   `http://`, `mailto:`, no control chars or whitespace, valid host/address).
-/// - Rejects shell metacharacters (`` ` ``, `$`, `;`, `|`, `<`, `>`, `"`, `'`, `\`,
-///   `(`, `)`, `{`, `}`) and oversized URLs (`> 4096` bytes).
+/// - Rejects empty-host authority starting with `:` (e.g. `http://:8080/path`),
+///   shell metacharacters (`` ` ``, `$`, `;`, `|`, `<`, `>`, `"`, `'`, `\`,
+///   `(`, `)`, `{`, `}`), and oversized URLs (`> 4096` bytes).
 pub fn validate_shell_open_url(url: String) -> Result[String, DesktopShellError] {
     let n = byte_len(url)
     if n == 0 || n > MAX_SHELL_INPUT_BYTES {
         return Err(DesktopShellError.DisallowedUrl("URL is empty or exceeds maximum length"))
     }
+    let mut colon: i64 = -1
     let mut i: i64 = 0
     while i < n {
-        if is_shell_metachar(byte_at(url, i)) {
+        let b = byte_at(url, i)
+        if is_shell_metachar(b) {
             return Err(DesktopShellError.DisallowedUrl("URL contains disallowed shell metacharacter"))
         }
+        if b == 58 && colon < 0 {
+            colon = i
+        }
         i += 1
+    }
+    if colon > 0 && colon + 3 < n &&
+       byte_at(url, colon + 1) == 47 && byte_at(url, colon + 2) == 47 &&
+       byte_at(url, colon + 3) == 58 {
+        return Err(DesktopShellError.DisallowedUrl("HTTP(S) URL has empty host"))
     }
     match validate_open_url(url) {
         Ok(valid) => return Ok(valid),
@@ -305,11 +385,15 @@ pub fn validate_shell_open_url(url: String) -> Result[String, DesktopShellError]
     }
 }
 
-/// Validates a filesystem path before handing it to `reveal_in_file_manager`.
+/// Validates a local absolute filesystem path before handing it to `reveal_in_file_manager`.
+/// Rejects relative paths, UNC/network paths (`\\...`, `//...`), control chars, and shell metachars.
 pub fn validate_reveal_path(path: String) -> Result[String, DesktopShellError] {
     let n = byte_len(path)
     if n == 0 || n > MAX_SHELL_INPUT_BYTES {
         return Err(DesktopShellError.InvalidArgument("reveal path is empty or exceeds maximum length"))
+    }
+    if !is_local_absolute_path(path) {
+        return Err(DesktopShellError.InvalidArgument("reveal path must be a local absolute path"))
     }
     let mut i: i64 = 0
     while i < n {
@@ -426,11 +510,11 @@ impl DesktopShellBridge {
     pub fn open_url(mut self, url: String) -> Result[String, DesktopShellError] {
         match validate_shell_open_url(url) {
             Ok(valid) => {
-                self.opened_urls.push(valid + "")
+                push_bounded_string(mut self.opened_urls, valid + "")
                 return Ok(valid)
             },
             Err(err) => {
-                self.rejected_urls.push(url)
+                push_bounded_string(mut self.rejected_urls, url)
                 return Err(err)
             },
         }
@@ -440,7 +524,7 @@ impl DesktopShellBridge {
 
     pub fn reveal_in_file_manager(mut self, path: String) -> Result[String, DesktopShellError] {
         let valid = validate_reveal_path(path)?
-        self.revealed_paths.push(valid + "")
+        push_bounded_string(mut self.revealed_paths, valid + "")
         return Ok(valid)
     }
 
@@ -496,7 +580,10 @@ impl DesktopShellBridge {
             let spec = self.shortcuts.index_get(i)
             if spec.key_code == key_code && spec.mods == mods {
                 let matched = spec.id
-                self.pending_events.push(DesktopShellEvent.GlobalShortcutTriggered(matched + 0))
+                push_bounded_event(
+                    mut self.pending_events,
+                    DesktopShellEvent.GlobalShortcutTriggered(matched + 0),
+                )
                 return Some(matched)
             }
             i += 1
@@ -522,7 +609,7 @@ impl DesktopShellBridge {
         }
         let count = builtin.lossy_to[u64](displays.len())
         self.displays = move displays
-        self.pending_events.push(DesktopShellEvent.DisplaysChanged(count))
+        push_bounded_event(mut self.pending_events, DesktopShellEvent.DisplaysChanged(count))
         return Ok(void)
     }
 
@@ -615,16 +702,20 @@ impl DesktopShellBridge {
         mut rt: StateRuntime,
     ) -> Result[bool, StateError] {
         let changed = !self.appearance.equals(appearance)
-        if changed {
-            self.appearance = appearance
-            if self.appearance_watch_enabled {
-                self.pending_events.push(DesktopShellEvent.AppearanceChanged(appearance))
-            }
-        }
         if !self.appearance_watch_enabled {
+            if changed {
+                self.appearance = appearance
+            }
             return Ok(false)
         }
         let bumped = theme.sync_system_appearance(mut rt, appearance)?
+        if changed {
+            self.appearance = appearance
+            push_bounded_event(
+                mut self.pending_events,
+                DesktopShellEvent.AppearanceChanged(appearance),
+            )
+        }
         if bumped {
             self.appearance_sync_count += 1
         }

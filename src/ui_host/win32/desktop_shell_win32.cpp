@@ -1,10 +1,10 @@
 // Windows Desktop OS Shell integration (KOV-1780):
 // ShellExecuteW open_url, SHOpenFolderAndSelectItems reveal,
-// RegisterHotKey/UnregisterHotKey, EnumDisplayMonitors + GetDpiForMonitor,
-// and AppsUseLightTheme registry watch.
+// RegisterHotKey/UnregisterHotKey (via Message-Only HWND sink),
+// EnumDisplayMonitors + GetDpiForMonitor (logical px),
+// and AppsUseLightTheme / HighContrast registry watch.
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -81,6 +81,36 @@ typedef void (*kova_appearance_callback_t)(uint32_t appearance, void* user_data)
 namespace {
 
 constexpr size_t kMaxShellInputBytes = 4096;
+constexpr uint8_t kAllowedMods =
+    KOVA_MOD_SHIFT | KOVA_MOD_CTRL | KOVA_MOD_ALT | KOVA_MOD_SUPER;
+#ifdef _WIN32
+constexpr size_t kMaxTriggeredIds = 256;
+constexpr int kMaxWinHotKeyId = 0xBFFF;
+#endif
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_ascii_alpha(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
 
 bool is_shell_metachar(unsigned char c) noexcept {
     switch (c) {
@@ -103,6 +133,43 @@ bool is_shell_metachar(unsigned char c) noexcept {
     }
 }
 
+bool is_path_metachar(unsigned char c) noexcept {
+    if (c < 0x20 || c == 0x7f) {
+        return true;
+    }
+    switch (c) {
+        case '`':
+        case '$':
+        case ';':
+        case '|':
+        case '<':
+        case '>':
+        case '"':
+        case '\'':
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_local_absolute_path(std::string_view path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    // Single-slash POSIX absolute path (rejects UNC/network "//...").
+    if (path[0] == '/') {
+        return path.size() == 1 || path[1] != '/';
+    }
+    // Windows drive-letter absolute path "[A-Za-z]:\" or "[A-Za-z]:/" (rejects "\\..." UNC/device).
+    if (path.size() >= 3 &&
+        is_ascii_alpha(static_cast<unsigned char>(path[0])) &&
+        path[1] == ':' &&
+        (path[2] == '\\' || path[2] == '/')) {
+        return true;
+    }
+    return false;
+}
+
 int32_t validate_url_impl(std::string_view url) noexcept {
     if (url.empty() || url.size() > kMaxShellInputBytes) {
         return KOVA_SHELL_ERR_DISALLOWED_URL;
@@ -113,15 +180,11 @@ int32_t validate_url_impl(std::string_view url) noexcept {
         }
     }
     const size_t colon = url.find(':');
-    if (colon == std::string_view::npos || colon == 0) {
+    if (colon == std::string_view::npos || (colon != 4 && colon != 5 && colon != 6)) {
         return KOVA_SHELL_ERR_DISALLOWED_URL;
     }
-    std::string scheme;
-    scheme.reserve(colon);
-    for (size_t i = 0; i < colon; ++i) {
-        scheme.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(url[i]))));
-    }
-    if (scheme == "https" || scheme == "http") {
+    const std::string_view scheme = url.substr(0, colon);
+    if (ascii_iequals(scheme, "https") || ascii_iequals(scheme, "http")) {
         if (colon + 3 >= url.size() || url[colon + 1] != '/' || url[colon + 2] != '/') {
             return KOVA_SHELL_ERR_DISALLOWED_URL;
         }
@@ -132,7 +195,7 @@ int32_t validate_url_impl(std::string_view url) noexcept {
         }
         return KOVA_SHELL_OK;
     }
-    if (scheme == "mailto") {
+    if (ascii_iequals(scheme, "mailto")) {
         const std::string_view body = url.substr(colon + 1);
         if (body.empty()) {
             return KOVA_SHELL_ERR_DISALLOWED_URL;
@@ -152,13 +215,11 @@ int32_t validate_win32_path_impl(std::string_view path) noexcept {
     if (path.empty() || path.size() > kMaxShellInputBytes) {
         return KOVA_SHELL_ERR_INVALID_ARG;
     }
-    // Windows paths legitimately use backslashes; reject control chars and shell metachars.
+    if (!is_local_absolute_path(path)) {
+        return KOVA_SHELL_ERR_INVALID_ARG;
+    }
     for (unsigned char c : path) {
-        if (c < 0x20 || c == 0x7f) {
-            return KOVA_SHELL_ERR_INVALID_ARG;
-        }
-        if (c == '`' || c == '$' || c == ';' || c == '|' || c == '<' ||
-            c == '>' || c == '"' || c == '\'') {
+        if (is_path_metachar(c)) {
             return KOVA_SHELL_ERR_INVALID_ARG;
         }
     }
@@ -203,7 +264,8 @@ struct WinShellGlobals {
     std::unordered_map<uint64_t, WinHotKeyEntry> shortcuts;
     std::unordered_map<int, uint64_t> win_to_user;
     std::deque<uint64_t> triggered_ids;
-    int next_win_id = 1;
+    HWND hotkey_hwnd = nullptr;
+    bool hotkey_class_registered = false;
 
     std::mutex watch_mu;
     kova_appearance_callback_t appearance_cb = nullptr;
@@ -218,7 +280,76 @@ WinShellGlobals& globals() {
     return *g;
 }
 
-uint32_t query_win32_appearance() {
+void push_triggered_id_locked(WinShellGlobals& g, uint64_t user_id) {
+    while (g.triggered_ids.size() >= kMaxTriggeredIds) {
+        g.triggered_ids.pop_front();
+    }
+    g.triggered_ids.push_back(user_id);
+}
+
+LRESULT CALLBACK hotkey_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    try {
+        if (msg == WM_HOTKEY) {
+            const int win_id = static_cast<int>(wparam);
+            auto& g = globals();
+            std::lock_guard<std::mutex> lock(g.mu);
+            const auto it = g.win_to_user.find(win_id);
+            if (it != g.win_to_user.end()) {
+                push_triggered_id_locked(g, it->second);
+            }
+            return 0;
+        }
+    } catch (...) {
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+HWND ensure_hotkey_hwnd_locked(WinShellGlobals& g) noexcept {
+    if (g.hotkey_hwnd != nullptr && IsWindow(g.hotkey_hwnd)) {
+        return g.hotkey_hwnd;
+    }
+    g.hotkey_hwnd = nullptr;
+    static constexpr wchar_t kClsName[] = L"KovaShellHotKeySink";
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!g.hotkey_class_registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &hotkey_sink_wndproc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = kClsName;
+        if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            g.hotkey_class_registered = true;
+        } else {
+            return nullptr;
+        }
+    }
+    g.hotkey_hwnd = CreateWindowExW(
+        0,
+        kClsName,
+        L"KovaShellHotKeySink",
+        0,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        nullptr,
+        hinst,
+        nullptr);
+    return g.hotkey_hwnd;
+}
+
+int allocate_win_hotkey_id_locked(const WinShellGlobals& g) noexcept {
+    for (int id = 1; id <= kMaxWinHotKeyId; ++id) {
+        if (g.win_to_user.find(id) == g.win_to_user.end()) {
+            return id;
+        }
+    }
+    return 0;
+}
+
+uint32_t query_win32_appearance() noexcept {
     HIGHCONTRASTW hc{};
     hc.cbSize = sizeof(hc);
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
@@ -243,19 +374,22 @@ uint32_t query_win32_appearance() {
 
 float query_monitor_scale(HMONITOR monitor) noexcept {
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    HMODULE shcore = GetModuleHandleW(L"shcore.dll");
-    if (shcore == nullptr) {
-        shcore = LoadLibraryW(L"shcore.dll");
-    }
-    if (shcore != nullptr) {
-        auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
-        if (fn != nullptr) {
-            UINT dpi_x = 96;
-            UINT dpi_y = 96;
-            // MDT_EFFECTIVE_DPI == 0
-            if (SUCCEEDED(fn(monitor, 0, &dpi_x, &dpi_y)) && dpi_x > 0) {
-                return static_cast<float>(dpi_x) / 96.0f;
-            }
+    static const GetDpiForMonitorFn fn = []() noexcept -> GetDpiForMonitorFn {
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        if (shcore == nullptr) {
+            shcore = LoadLibraryW(L"shcore.dll");
+        }
+        if (shcore == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+    }();
+    if (fn != nullptr) {
+        UINT dpi_x = 96;
+        UINT dpi_y = 96;
+        // MDT_EFFECTIVE_DPI == 0
+        if (SUCCEEDED(fn(monitor, 0, &dpi_x, &dpi_y)) && dpi_x > 0) {
+            return static_cast<float>(dpi_x) / 96.0f;
         }
     }
     if (HDC dc = GetDC(nullptr)) {
@@ -273,75 +407,137 @@ struct EnumDisplaysCtx {
 };
 
 BOOL CALLBACK enum_monitors_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
-    auto* ctx = reinterpret_cast<EnumDisplaysCtx*>(lparam);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) {
+    try {
+        auto* ctx = reinterpret_cast<EnumDisplaysCtx*>(lparam);
+        if (ctx == nullptr) {
+            return FALSE;
+        }
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) {
+            return TRUE;
+        }
+        const float scale = query_monitor_scale(mon);
+        const float inv = (scale > 0.0f) ? (1.0f / scale) : 1.0f;
+        const RECT& r = mi.rcMonitor;
+        const RECT& w = mi.rcWork;
+        ctx->list.push_back(kova_display_metrics_c_t{
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon)),
+            static_cast<float>(r.left) * inv,
+            static_cast<float>(r.top) * inv,
+            static_cast<float>(r.right - r.left) * inv,
+            static_cast<float>(r.bottom - r.top) * inv,
+            static_cast<float>(w.left) * inv,
+            static_cast<float>(w.top) * inv,
+            static_cast<float>(w.right - w.left) * inv,
+            static_cast<float>(w.bottom - w.top) * inv,
+            scale,
+            static_cast<uint32_t>((mi.dwFlags & MONITORINFOF_PRIMARY) != 0 ? 1 : 0),
+            0u,
+        });
         return TRUE;
+    } catch (...) {
+        return FALSE;
     }
-    const float scale = query_monitor_scale(mon);
-    const RECT& r = mi.rcMonitor;
-    const RECT& w = mi.rcWork;
-    ctx->list.push_back(kova_display_metrics_c_t{
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon)),
-        static_cast<float>(r.left),
-        static_cast<float>(r.top),
-        static_cast<float>(r.right - r.left),
-        static_cast<float>(r.bottom - r.top),
-        static_cast<float>(w.left),
-        static_cast<float>(w.top),
-        static_cast<float>(w.right - w.left),
-        static_cast<float>(w.bottom - w.top),
-        scale,
-        static_cast<uint32_t>((mi.dwFlags & MONITORINFOF_PRIMARY) != 0 ? 1 : 0),
-        0u,
-    });
-    return TRUE;
 }
 
-void appearance_watch_loop(HANDLE stop_event) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            0,
-            KEY_NOTIFY | KEY_QUERY_VALUE,
-            &key) != ERROR_SUCCESS) {
-        return;
-    }
-    HANDLE reg_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (reg_event == nullptr) {
-        RegCloseKey(key);
-        return;
-    }
-    HANDLE handles[2] = {stop_event, reg_event};
-    auto& g = globals();
-    for (;;) {
-        if (RegNotifyChangeKeyValue(
-                key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, reg_event, TRUE) != ERROR_SUCCESS) {
-            break;
+void appearance_watch_loop(HANDLE stop_event) noexcept {
+    HKEY pers_key = nullptr;
+    HKEY hc_key = nullptr;
+    HANDLE pers_event = nullptr;
+    HANDLE hc_event = nullptr;
+    try {
+        if (RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                0,
+                KEY_NOTIFY | KEY_QUERY_VALUE,
+                &pers_key) != ERROR_SUCCESS) {
+            return;
         }
-        const DWORD wait_res = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if (wait_res != WAIT_OBJECT_0 + 1) {
-            break;
+        pers_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (pers_event == nullptr) {
+            RegCloseKey(pers_key);
+            return;
         }
-        const uint32_t next = query_win32_appearance();
-        const uint32_t prev = g.last_appearance.exchange(next, std::memory_order_acq_rel);
-        if (prev != next) {
-            kova_appearance_callback_t cb = nullptr;
-            void* ud = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(g.watch_mu);
-                cb = g.appearance_cb;
-                ud = g.appearance_user_data;
-            }
-            if (cb != nullptr) {
-                cb(next, ud);
+
+        // Best-effort watch for HighContrast toggle; degrades safely if subkey is absent.
+        if (RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"Control Panel\\Accessibility\\HighContrast",
+                0,
+                KEY_NOTIFY | KEY_QUERY_VALUE,
+                &hc_key) == ERROR_SUCCESS) {
+            hc_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (hc_event == nullptr) {
+                RegCloseKey(hc_key);
+                hc_key = nullptr;
             }
         }
+
+        HANDLE handles[3] = {stop_event, pers_event, hc_event};
+        DWORD handle_count = (hc_key != nullptr && hc_event != nullptr) ? 3u : 2u;
+
+        bool arm_pers = true;
+        bool arm_hc = (handle_count == 3u);
+        auto& g = globals();
+        for (;;) {
+            if (arm_pers) {
+                if (RegNotifyChangeKeyValue(
+                        pers_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, pers_event, TRUE) !=
+                    ERROR_SUCCESS) {
+                    break;
+                }
+                arm_pers = false;
+            }
+            if (arm_hc && hc_key != nullptr) {
+                if (RegNotifyChangeKeyValue(
+                        hc_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, hc_event, TRUE) !=
+                    ERROR_SUCCESS) {
+                    handle_count = 2u;
+                    arm_hc = false;
+                } else {
+                    arm_hc = false;
+                }
+            }
+            const DWORD wait_res = WaitForMultipleObjects(handle_count, handles, FALSE, INFINITE);
+            if (wait_res == WAIT_OBJECT_0 + 1) {
+                arm_pers = true;
+            } else if (handle_count == 3u && wait_res == WAIT_OBJECT_0 + 2) {
+                arm_hc = true;
+            } else {
+                break;
+            }
+            const uint32_t next = query_win32_appearance();
+            const uint32_t prev = g.last_appearance.exchange(next, std::memory_order_acq_rel);
+            if (prev != next) {
+                kova_appearance_callback_t cb = nullptr;
+                void* ud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(g.watch_mu);
+                    cb = g.appearance_cb;
+                    ud = g.appearance_user_data;
+                }
+                if (cb != nullptr) {
+                    cb(next, ud);
+                }
+            }
+        }
+    } catch (...) {
+        // Never allow C++ exceptions to escape a background watch thread.
     }
-    CloseHandle(reg_event);
-    RegCloseKey(key);
+    if (hc_event != nullptr) {
+        CloseHandle(hc_event);
+    }
+    if (hc_key != nullptr) {
+        RegCloseKey(hc_key);
+    }
+    if (pers_event != nullptr) {
+        CloseHandle(pers_event);
+    }
+    if (pers_key != nullptr) {
+        RegCloseKey(pers_key);
+    }
 }
 
 #endif // _WIN32
@@ -351,219 +547,288 @@ void appearance_watch_loop(HANDLE stop_event) {
 extern "C" {
 
 int32_t kova_desktop_shell_validate_url(const char* url_utf8, size_t url_len) {
-    if (url_utf8 == nullptr) {
-        return KOVA_SHELL_ERR_DISALLOWED_URL;
+    try {
+        if (url_utf8 == nullptr) {
+            return KOVA_SHELL_ERR_DISALLOWED_URL;
+        }
+        return validate_url_impl(std::string_view(url_utf8, url_len));
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
     }
-    return validate_url_impl(std::string_view(url_utf8, url_len));
 }
 
 int32_t kova_desktop_shell_open_url(const char* url_utf8, size_t url_len) {
-    if (url_utf8 == nullptr) {
-        return KOVA_SHELL_ERR_DISALLOWED_URL;
-    }
-    const int32_t v = validate_url_impl(std::string_view(url_utf8, url_len));
-    if (v != KOVA_SHELL_OK) {
-        return v;
-    }
+    try {
+        if (url_utf8 == nullptr) {
+            return KOVA_SHELL_ERR_DISALLOWED_URL;
+        }
+        const int32_t v = validate_url_impl(std::string_view(url_utf8, url_len));
+        if (v != KOVA_SHELL_OK) {
+            return v;
+        }
 #ifdef _WIN32
-    const std::wstring wide = utf8_to_wide(std::string_view(url_utf8, url_len));
-    if (wide.empty()) {
-        return KOVA_SHELL_ERR_DISALLOWED_URL;
-    }
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32 ? KOVA_SHELL_OK : KOVA_SHELL_ERR_OS_FAILURE;
+        const std::wstring wide = utf8_to_wide(std::string_view(url_utf8, url_len));
+        if (wide.empty()) {
+            return KOVA_SHELL_ERR_DISALLOWED_URL;
+        }
+        HINSTANCE res = ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(res) > 32 ? KOVA_SHELL_OK : KOVA_SHELL_ERR_OS_FAILURE;
 #else
-    return KOVA_SHELL_ERR_UNSUPPORTED;
+        return KOVA_SHELL_ERR_UNSUPPORTED;
 #endif
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
+    }
 }
 
 int32_t kova_desktop_shell_reveal_in_file_manager(const char* path_utf8, size_t path_len) {
-    if (path_utf8 == nullptr) {
-        return KOVA_SHELL_ERR_INVALID_ARG;
-    }
-    const int32_t v = validate_win32_path_impl(std::string_view(path_utf8, path_len));
-    if (v != KOVA_SHELL_OK) {
-        return v;
-    }
+    try {
+        if (path_utf8 == nullptr) {
+            return KOVA_SHELL_ERR_INVALID_ARG;
+        }
+        const int32_t v = validate_win32_path_impl(std::string_view(path_utf8, path_len));
+        if (v != KOVA_SHELL_OK) {
+            return v;
+        }
 #ifdef _WIN32
-    const std::wstring wide = utf8_to_wide(std::string_view(path_utf8, path_len));
-    if (wide.empty()) {
-        return KOVA_SHELL_ERR_INVALID_ARG;
-    }
-    if (GetFileAttributesW(wide.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return KOVA_SHELL_ERR_NOT_FOUND;
-    }
-    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wide.c_str());
-    int32_t rc = KOVA_SHELL_ERR_OS_FAILURE;
-    if (pidl != nullptr) {
-        const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-        ILFree(pidl);
-        rc = SUCCEEDED(hr) ? KOVA_SHELL_OK : KOVA_SHELL_ERR_OS_FAILURE;
-    }
-    if (SUCCEEDED(com_hr)) {
-        CoUninitialize();
-    }
-    return rc;
+        const std::wstring wide = utf8_to_wide(std::string_view(path_utf8, path_len));
+        if (wide.empty()) {
+            return KOVA_SHELL_ERR_INVALID_ARG;
+        }
+        if (GetFileAttributesW(wide.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return KOVA_SHELL_ERR_NOT_FOUND;
+        }
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wide.c_str());
+        int32_t rc = KOVA_SHELL_ERR_OS_FAILURE;
+        if (pidl != nullptr) {
+            const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+            ILFree(pidl);
+            rc = SUCCEEDED(hr) ? KOVA_SHELL_OK : KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        if (SUCCEEDED(com_hr)) {
+            CoUninitialize();
+        }
+        return rc;
 #else
-    return KOVA_SHELL_ERR_UNSUPPORTED;
+        return KOVA_SHELL_ERR_UNSUPPORTED;
 #endif
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
+    }
 }
 
 int32_t kova_desktop_shell_register_shortcut(uint64_t id, uint32_t key_code, uint8_t mods) {
-    if (id == 0 || key_code == 0) {
-        return KOVA_SHELL_ERR_INVALID_ARG;
-    }
+    try {
+        if (id == 0 || key_code == 0 || (mods & ~kAllowedMods) != 0) {
+            return KOVA_SHELL_ERR_INVALID_ARG;
+        }
 #ifdef _WIN32
-    auto& g = globals();
-    std::lock_guard<std::mutex> lock(g.mu);
-    if (g.shortcuts.find(id) != g.shortcuts.end()) {
-        return KOVA_SHELL_ERR_SHORTCUT_CONFLICT;
-    }
-    for (const auto& [existing_id, entry] : g.shortcuts) {
-        (void)existing_id;
-        if (entry.key_code == key_code && entry.mods == mods) {
+        auto& g = globals();
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (g.shortcuts.find(id) != g.shortcuts.end()) {
             return KOVA_SHELL_ERR_SHORTCUT_CONFLICT;
         }
-    }
-    const int win_id = g.next_win_id++;
-    if (!RegisterHotKey(nullptr, win_id, to_win32_mods(mods), static_cast<UINT>(key_code))) {
-        const DWORD err = GetLastError();
-        return err == ERROR_HOTKEY_ALREADY_REGISTERED
-            ? KOVA_SHELL_ERR_SHORTCUT_CONFLICT
-            : KOVA_SHELL_ERR_OS_FAILURE;
-    }
-    g.shortcuts.emplace(id, WinHotKeyEntry{id, key_code, mods, win_id});
-    g.win_to_user.emplace(win_id, id);
-    return KOVA_SHELL_OK;
+        for (const auto& [existing_id, entry] : g.shortcuts) {
+            (void)existing_id;
+            if (entry.key_code == key_code && entry.mods == mods) {
+                return KOVA_SHELL_ERR_SHORTCUT_CONFLICT;
+            }
+        }
+        HWND hwnd = ensure_hotkey_hwnd_locked(g);
+        if (hwnd == nullptr) {
+            return KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        const int win_id = allocate_win_hotkey_id_locked(g);
+        if (win_id == 0) {
+            return KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        if (!RegisterHotKey(hwnd, win_id, to_win32_mods(mods), static_cast<UINT>(key_code))) {
+            const DWORD err = GetLastError();
+            return err == ERROR_HOTKEY_ALREADY_REGISTERED
+                ? KOVA_SHELL_ERR_SHORTCUT_CONFLICT
+                : KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        try {
+            g.shortcuts.emplace(id, WinHotKeyEntry{id, key_code, mods, win_id});
+            g.win_to_user.emplace(win_id, id);
+        } catch (...) {
+            g.shortcuts.erase(id);
+            g.win_to_user.erase(win_id);
+            UnregisterHotKey(hwnd, win_id);
+            return KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        return KOVA_SHELL_OK;
 #else
-    (void)mods;
-    return KOVA_SHELL_ERR_UNSUPPORTED;
+        (void)mods;
+        return KOVA_SHELL_ERR_UNSUPPORTED;
 #endif
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
+    }
 }
 
 int32_t kova_desktop_shell_unregister_shortcut(uint64_t id) {
+    try {
 #ifdef _WIN32
-    auto& g = globals();
-    std::lock_guard<std::mutex> lock(g.mu);
-    const auto it = g.shortcuts.find(id);
-    if (it == g.shortcuts.end()) {
-        return KOVA_SHELL_ERR_NOT_FOUND;
-    }
-    UnregisterHotKey(nullptr, it->second.win_id);
-    g.win_to_user.erase(it->second.win_id);
-    g.shortcuts.erase(it);
-    return KOVA_SHELL_OK;
+        auto& g = globals();
+        std::lock_guard<std::mutex> lock(g.mu);
+        const auto it = g.shortcuts.find(id);
+        if (it == g.shortcuts.end()) {
+            return KOVA_SHELL_ERR_NOT_FOUND;
+        }
+        if (g.hotkey_hwnd != nullptr) {
+            UnregisterHotKey(g.hotkey_hwnd, it->second.win_id);
+        }
+        g.win_to_user.erase(it->second.win_id);
+        g.shortcuts.erase(it);
+        return KOVA_SHELL_OK;
 #else
-    (void)id;
-    return KOVA_SHELL_ERR_UNSUPPORTED;
+        (void)id;
+        return KOVA_SHELL_ERR_UNSUPPORTED;
 #endif
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
+    }
 }
 
 int32_t kova_desktop_shell_poll_triggered_shortcut(uint64_t* out_id) {
-    if (out_id == nullptr) {
-        return KOVA_SHELL_ERR_INVALID_ARG;
-    }
-#ifdef _WIN32
-    auto& g = globals();
-    std::lock_guard<std::mutex> lock(g.mu);
-    MSG msg{};
-    while (PeekMessageW(&msg, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {
-        const int win_id = static_cast<int>(msg.wParam);
-        const auto it = g.win_to_user.find(win_id);
-        if (it != g.win_to_user.end()) {
-            g.triggered_ids.push_back(it->second);
+    try {
+        if (out_id == nullptr) {
+            return KOVA_SHELL_ERR_INVALID_ARG;
         }
-    }
-    if (g.triggered_ids.empty()) {
-        return 0;
-    }
-    *out_id = g.triggered_ids.front();
-    g.triggered_ids.pop_front();
-    return 1;
+#ifdef _WIN32
+        auto& g = globals();
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (g.hotkey_hwnd != nullptr) {
+            MSG msg{};
+            // Drain pending WM_HOTKEY directly without DispatchMessageW to avoid re-entering WndProc under g.mu.
+            while (PeekMessageW(&msg, g.hotkey_hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {
+                const int win_id = static_cast<int>(msg.wParam);
+                const auto it = g.win_to_user.find(win_id);
+                if (it != g.win_to_user.end()) {
+                    push_triggered_id_locked(g, it->second);
+                }
+            }
+        }
+        if (g.triggered_ids.empty()) {
+            return 0;
+        }
+        *out_id = g.triggered_ids.front();
+        g.triggered_ids.pop_front();
+        return 1;
 #else
-    return 0;
+        return 0;
 #endif
+    } catch (...) {
+        return KOVA_SHELL_ERR_OS_FAILURE;
+    }
 }
 
 size_t kova_desktop_shell_enumerate_displays(
     kova_display_metrics_c_t* out_displays,
     size_t capacity) {
+    try {
 #ifdef _WIN32
-    EnumDisplaysCtx ctx{};
-    EnumDisplayMonitors(nullptr, nullptr, &enum_monitors_proc, reinterpret_cast<LPARAM>(&ctx));
-    const size_t total = ctx.list.size();
-    if (out_displays != nullptr && capacity > 0) {
-        const size_t count = std::min(total, capacity);
-        for (size_t i = 0; i < count; ++i) {
-            out_displays[i] = ctx.list[i];
+        EnumDisplaysCtx ctx{};
+        EnumDisplayMonitors(nullptr, nullptr, &enum_monitors_proc, reinterpret_cast<LPARAM>(&ctx));
+        const size_t total = ctx.list.size();
+        if (out_displays != nullptr && capacity > 0) {
+            const size_t count = std::min(total, capacity);
+            for (size_t i = 0; i < count; ++i) {
+                out_displays[i] = ctx.list[i];
+            }
         }
-    }
-    return total;
+        return total;
 #else
-    (void)out_displays;
-    (void)capacity;
-    return 0;
+        (void)out_displays;
+        (void)capacity;
+        return 0;
 #endif
+    } catch (...) {
+        return 0;
+    }
 }
 
 uint32_t kova_desktop_shell_get_appearance(void) {
+    try {
 #ifdef _WIN32
-    return query_win32_appearance();
+        return query_win32_appearance();
 #else
-    return KOVA_APPEARANCE_LIGHT;
+        return KOVA_APPEARANCE_LIGHT;
 #endif
+    } catch (...) {
+        return KOVA_APPEARANCE_LIGHT;
+    }
 }
+
+void kova_desktop_shell_stop_appearance_watch(void);
 
 int32_t kova_desktop_shell_start_appearance_watch(
     kova_appearance_callback_t cb,
     void* user_data) {
-    if (cb == nullptr) {
-        return KOVA_SHELL_ERR_INVALID_ARG;
-    }
+    try {
+        if (cb == nullptr) {
+            return KOVA_SHELL_ERR_INVALID_ARG;
+        }
 #ifdef _WIN32
-    kova_desktop_shell_stop_appearance_watch();
-    auto& g = globals();
-    std::lock_guard<std::mutex> lock(g.watch_mu);
-    HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stop_ev == nullptr) {
+        kova_desktop_shell_stop_appearance_watch();
+        auto& g = globals();
+        std::lock_guard<std::mutex> lock(g.watch_mu);
+        HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (stop_ev == nullptr) {
+            return KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        g.appearance_cb = cb;
+        g.appearance_user_data = user_data;
+        g.stop_event = stop_ev;
+        g.last_appearance.store(query_win32_appearance(), std::memory_order_release);
+        try {
+            g.watch_thread = std::thread(&appearance_watch_loop, stop_ev);
+        } catch (...) {
+            g.appearance_cb = nullptr;
+            g.appearance_user_data = nullptr;
+            g.stop_event = nullptr;
+            CloseHandle(stop_ev);
+            return KOVA_SHELL_ERR_OS_FAILURE;
+        }
+        return KOVA_SHELL_OK;
+#else
+        (void)user_data;
+        return KOVA_SHELL_ERR_UNSUPPORTED;
+#endif
+    } catch (...) {
         return KOVA_SHELL_ERR_OS_FAILURE;
     }
-    g.appearance_cb = cb;
-    g.appearance_user_data = user_data;
-    g.stop_event = stop_ev;
-    g.last_appearance.store(query_win32_appearance(), std::memory_order_release);
-    g.watch_thread = std::thread(&appearance_watch_loop, stop_ev);
-    return KOVA_SHELL_OK;
-#else
-    (void)user_data;
-    return KOVA_SHELL_ERR_UNSUPPORTED;
-#endif
 }
 
 void kova_desktop_shell_stop_appearance_watch(void) {
+    try {
 #ifdef _WIN32
-    auto& g = globals();
-    HANDLE stop_ev = nullptr;
-    std::thread to_join;
-    {
-        std::lock_guard<std::mutex> lock(g.watch_mu);
-        stop_ev = g.stop_event;
-        g.stop_event = nullptr;
-        g.appearance_cb = nullptr;
-        g.appearance_user_data = nullptr;
-        if (stop_ev != nullptr) {
-            SetEvent(stop_ev);
+        auto& g = globals();
+        HANDLE stop_ev = nullptr;
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(g.watch_mu);
+            stop_ev = g.stop_event;
+            g.stop_event = nullptr;
+            g.appearance_cb = nullptr;
+            g.appearance_user_data = nullptr;
+            if (stop_ev != nullptr) {
+                SetEvent(stop_ev);
+            }
+            to_join = std::move(g.watch_thread);
         }
-        to_join = std::move(g.watch_thread);
-    }
-    if (to_join.joinable()) {
-        to_join.join();
-    }
-    if (stop_ev != nullptr) {
-        CloseHandle(stop_ev);
-    }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        if (stop_ev != nullptr) {
+            CloseHandle(stop_ev);
+        }
 #endif
+    } catch (...) {
+        // Swallow exceptions at C ABI boundary.
+    }
 }
 
 } // extern "C"
