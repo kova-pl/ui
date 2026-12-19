@@ -1,0 +1,392 @@
+//! Pure-Kova unit tests for KOV-1779:
+//! Cross-platform SystemTray contract & `DesktopTrayBridge` reactive integration.
+
+package tests.pure_kova.test_ui_system_tray
+
+import std.collections.{Vec}
+import x.ui.desktop_tray_bridge.{
+    DEFAULT_TRAY_CLOSE_TO_TRAY_ID,
+    DEFAULT_TRAY_QUIT_ID,
+    DEFAULT_TRAY_SHOW_HIDE_ID,
+    DesktopTrayBridge,
+    TrayBridgeConfig,
+    TrayWindowCommand,
+    format_tray_badge_count,
+}
+import x.ui.platform_services.{
+    DisplayMetrics,
+    TrayEvent,
+    TrayIconSpec,
+    TrayMenuItem,
+    WindowBounds,
+    WindowConfig,
+    WindowId,
+    WindowKind,
+    WindowManagerState,
+}
+import x.ui.state.signal.{StateRuntime}
+
+fn single_display_list() -> Vec[DisplayMetrics] {
+    let mut displays = Vec[DisplayMetrics].new()
+    displays.push(DisplayMetrics {
+        display_id: 1,
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+        scale_factor: 2.0,
+        primary: true,
+    })
+    return move displays
+}
+
+fn open_main_window(mut wm: WindowManagerState) -> WindowId {
+    let displays = single_display_list()
+    return wm.create_window(WindowConfig {
+        title: "Kova Resident App",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 120.0, y: 80.0, w: 1024.0, h: 720.0, maximized: false },
+    }, displays.as_slice()) catch {
+        assert_msg(false, "failed to create main window")
+        return WindowId.none()
+    }
+}
+
+// =============================================================================
+// 1. Badge Formatting & Batched Reactive Signal Updates
+// =============================================================================
+
+@test("badge count formatting and batched icon/badge signal updates coalesce flushes")
+fn test_tray_badge_and_batched_signal_sync() -> void {
+    assert(format_tray_badge_count(0) == "")
+    assert(format_tray_badge_count(1) == "1")
+    assert(format_tray_badge_count(42) == "42")
+    assert(format_tray_badge_count(99) == "99")
+    assert(format_tray_badge_count(100) == "99+")
+    assert(format_tray_badge_count(9999) == "99+")
+
+    let mut rt = StateRuntime.new()
+    let mut wm = WindowManagerState.new()
+    let main_win = open_main_window(mut wm)
+
+    let mut bridge = DesktopTrayBridge.new(
+        mut rt,
+        TrayBridgeConfig { main_window: main_win },
+        TrayIconSpec {
+            icon_id: "tray-idle",
+            tooltip: "Kova Studio",
+            template_icon: true,
+            badge_text: "",
+        },
+        true,
+    ) catch {
+        assert_msg(false, "bridge init failed")
+        return
+    }
+
+    assert(bridge.tray.visible)
+    assert(bridge.tray.icon.template_icon)
+    let initial_runs = rt.effect_run_count(bridge.sync_effect) catch {
+        assert_msg(false, "effect_run_count failed")
+        return
+    }
+    assert_eq(initial_runs, 1)
+
+    // Updating all 4 icon fields via set_icon_spec must coalesce into ONE flush wave.
+    bridge.set_icon_spec(mut rt, TrayIconSpec {
+        icon_id: "tray-active",
+        tooltip: "Kova Studio - Syncing",
+        template_icon: false,
+        badge_text: "!",
+    }) catch {
+        assert_msg(false, "set_icon_spec failed")
+        return
+    }
+    let runs_after_icon = rt.effect_run_count(bridge.sync_effect) catch {
+        assert_msg(false, "effect_run_count after icon")
+        return
+    }
+    assert_eq(runs_after_icon, 2)
+    assert(bridge.tray.icon.icon_id == "tray-active")
+    assert(bridge.tray.icon.tooltip == "Kova Studio - Syncing")
+    assert(!bridge.tray.icon.template_icon)
+    assert(bridge.tray.icon.badge_text == "!")
+
+    // Numeric badge count updates both badge_count_sig and badge_text_sig in 1 wave.
+    bridge.set_badge_count(mut rt, 7) catch {
+        assert_msg(false, "set_badge_count(7)")
+        return
+    }
+    assert(bridge.tray.icon.badge_text == "7")
+    let runs_after_badge = rt.effect_run_count(bridge.sync_effect) catch {
+        assert_msg(false, "effect_run_count after badge")
+        return
+    }
+    assert_eq(runs_after_badge, 3)
+
+    // Overflow count caps at "99+".
+    bridge.set_badge_count(mut rt, 150) catch {
+        assert_msg(false, "set_badge_count(150)")
+        return
+    }
+    assert(bridge.tray.icon.badge_text == "99+")
+
+    // Zero clears badge text.
+    bridge.set_badge_count(mut rt, 0) catch {
+        assert_msg(false, "set_badge_count(0)")
+        return
+    }
+    assert(bridge.tray.icon.badge_text == "")
+
+    // External signal mutation followed by sync_from_signals updates tray state.
+    let _ = rt.set_signal_text(bridge.tooltip_sig, "External Signal Tooltip") catch {
+        assert_msg(false, "external tooltip set")
+        return
+    }
+    let changed = bridge.sync_from_signals(rt) catch {
+        assert_msg(false, "sync_from_signals")
+        return
+    }
+    assert(changed)
+    assert(bridge.tray.icon.tooltip == "External Signal Tooltip")
+    let changed_again = bridge.sync_from_signals(rt) catch {
+        assert_msg(false, "sync_from_signals repeat")
+        return
+    }
+    assert(!changed_again)
+}
+
+// =============================================================================
+// 2. Close Main Window -> Minimize to Tray / Click Tray -> Restore Main Window
+// =============================================================================
+
+@test("close main window minimizes to tray and tray click restores and focuses main window")
+fn test_close_to_tray_and_click_restore_loop() -> void {
+    let mut rt = StateRuntime.new()
+    let mut wm = WindowManagerState.new()
+    let main_win = open_main_window(mut wm)
+
+    let mut bridge = DesktopTrayBridge.new(
+        mut rt,
+        TrayBridgeConfig {
+            main_window: main_win,
+            close_to_tray_enabled: true,
+            restore_on_single_click: true,
+        },
+        TrayIconSpec {
+            icon_id: "tray-app",
+            tooltip: "Kova Desktop",
+            template_icon: true,
+            badge_text: "",
+        },
+        false,
+    ) catch {
+        assert_msg(false, "bridge init failed")
+        return
+    }
+
+    let default_menu = bridge.build_default_menu()
+    let _ = bridge.set_menu(mut rt, move default_menu) catch {
+        assert_msg(false, "set_menu failed")
+        return
+    }
+
+    // Initially menu shows "Hide Window".
+    let item_before = bridge.tray.find_item(DEFAULT_TRAY_SHOW_HIDE_ID) ?? {
+        assert_msg(false, "show/hide item missing")
+        return
+    }
+    assert(item_before.label == "Hide Window")
+
+    // Closing main window minimizes to tray instead of destroying the window.
+    let close_cmd = bridge.handle_main_window_close_request(mut rt, mut wm) catch {
+        assert_msg(false, "handle_main_window_close_request failed")
+        return
+    }
+    match close_cmd {
+        .HideMainWindow(wid) => { assert_eq(wid.id, main_win.id) },
+        _ => { assert_msg(false, "expected HideMainWindow") },
+    }
+    assert(bridge.minimized_to_tray)
+    assert(bridge.tray.visible)
+    assert_eq(wm.active_count(), 1)
+
+    // Window close veto must be active so WindowManagerState retains the window.
+    let rec = wm.get(main_win) ?? {
+        assert_msg(false, "main window vanished")
+        return
+    }
+    assert(rec.close_veto_enabled)
+
+    // Show/Hide menu item label automatically flips to "Show Window".
+    let item_hidden = bridge.tray.find_item(DEFAULT_TRAY_SHOW_HIDE_ID) ?? {
+        assert_msg(false, "show/hide item missing while hidden")
+        return
+    }
+    assert(item_hidden.label == "Show Window")
+
+    // Clicking the tray icon emits IconClicked -> restores and focuses main window.
+    bridge.tray.emit_icon_click()
+    let cmds = bridge.drain_and_process_events(mut rt, mut wm)
+    assert_eq(cmds.len(), 1)
+    match cmds.index_get(0) {
+        .ShowAndFocusMainWindow(wid) => { assert_eq(wid.id, main_win.id) },
+        _ => { assert_msg(false, "expected ShowAndFocusMainWindow") },
+    }
+    assert(!bridge.minimized_to_tray)
+    let focused = wm.focused_window() ?? {
+        assert_msg(false, "expected focused window after restore")
+        return
+    }
+    assert_eq(focused.id, main_win.id)
+
+    // Show/Hide label flips back to "Hide Window".
+    let item_restored = bridge.tray.find_item(DEFAULT_TRAY_SHOW_HIDE_ID) ?? {
+        assert_msg(false, "show/hide item missing after restore")
+        return
+    }
+    assert(item_restored.label == "Hide Window")
+}
+
+// =============================================================================
+// 3. Menu Actions, Checkboxes, Submenus, Disabled Items & Quit Loop
+// =============================================================================
+
+@test("tray menu checkbox, submenu actions, disabled guard, and clean quit from tray")
+fn test_tray_menu_items_and_quit() -> void {
+    let mut rt = StateRuntime.new()
+    let mut wm = WindowManagerState.new()
+    let main_win = open_main_window(mut wm)
+
+    let mut bridge = DesktopTrayBridge.new(
+        mut rt,
+        TrayBridgeConfig { main_window: main_win },
+        TrayIconSpec { icon_id: "tray-app", tooltip: "Kova", template_icon: true, badge_text: "" },
+        true,
+    ) catch {
+        assert_msg(false, "bridge init")
+        return
+    }
+
+    let mut menu = Vec[TrayMenuItem].new()
+    menu.push(TrayMenuItem.action(DEFAULT_TRAY_SHOW_HIDE_ID, "Hide Window"))
+    menu.push(TrayMenuItem.checkbox(DEFAULT_TRAY_CLOSE_TO_TRAY_ID, "Minimize to Tray", true))
+    menu.push(TrayMenuItem.separator(2000))
+    menu.push(TrayMenuItem.submenu(2001, "Status"))
+    menu.push(TrayMenuItem.action(2002, "Online").with_parent(2001))
+    menu.push(TrayMenuItem.action(2003, "Busy").with_parent(2001).with_enabled(false))
+    menu.push(TrayMenuItem.action(DEFAULT_TRAY_QUIT_ID, "Quit"))
+    let rev1 = bridge.set_menu(mut rt, move menu) catch {
+        assert_msg(false, "set_menu")
+        return
+    }
+    assert(rev1 >= 2)
+    assert_eq(bridge.tray.submenu_children(2001).len(), 2)
+
+    // Disabled submenu child cannot be activated; enabled child succeeds.
+    assert(bridge.tray.activate_menu_item(2003).is_err())
+    assert(bridge.tray.activate_menu_item(2002).is_ok())
+
+    // Dynamically enable item 2003 and verify it can now be activated.
+    let updated = bridge.set_menu_item_enabled(mut rt, 2003, true) catch {
+        assert_msg(false, "set_menu_item_enabled")
+        return
+    }
+    assert(updated)
+    assert(bridge.tray.activate_menu_item(2003).is_ok())
+
+    // Toggle Minimize-to-Tray checkbox off via tray menu click -> syncs bridge policy!
+    assert(bridge.tray.activate_menu_item(DEFAULT_TRAY_CLOSE_TO_TRAY_ID).is_ok())
+    // Right-click produces Noop (native host displays popup menu).
+    bridge.tray.emit_icon_right_click()
+
+    let cmds = bridge.drain_and_process_events(mut rt, mut wm)
+    assert_eq(cmds.len(), 4)
+    match cmds.index_get(0) {
+        .MenuAction(id) => { assert_eq(id, 2002) },
+        _ => { assert_msg(false, "expected MenuAction(2002)") },
+    }
+    match cmds.index_get(1) {
+        .MenuAction(id) => { assert_eq(id, 2003) },
+        _ => { assert_msg(false, "expected MenuAction(2003)") },
+    }
+    match cmds.index_get(2) {
+        .CheckboxChanged(t) => {
+            assert_eq(t.item_id, DEFAULT_TRAY_CLOSE_TO_TRAY_ID)
+            assert(!t.checked)
+        },
+        _ => { assert_msg(false, "expected CheckboxChanged") },
+    }
+    assert(cmds.index_get(3).is_noop())
+    assert(!bridge.close_to_tray_enabled)
+
+    // Clicking Quit in tray cleanly force-closes main window and hides tray.
+    assert(bridge.tray.activate_menu_item(DEFAULT_TRAY_QUIT_ID).is_ok())
+    let quit_cmds = bridge.drain_and_process_events(mut rt, mut wm)
+    assert_eq(quit_cmds.len(), 1)
+    assert(quit_cmds.index_get(0).is_quit())
+    assert(bridge.quit_requested)
+    assert(!bridge.tray.visible)
+    assert_eq(wm.active_count(), 0)
+}
+
+// =============================================================================
+// 4. Modal Block Protection & Clean Scope Disposal (Zero Leaked Subscriptions)
+// =============================================================================
+
+@test("modal child blocks minimize-to-tray and dispose tears down all owned signals")
+fn test_modal_block_and_scope_disposal() -> void {
+    let mut rt = StateRuntime.new()
+    let mut wm = WindowManagerState.new()
+    let displays = single_display_list()
+    let main_win = open_main_window(mut wm)
+
+    let modal_win = wm.create_window(WindowConfig {
+        title: "Unsaved Changes",
+        kind: WindowKind.Modal,
+        bounds: WindowBounds { x: 400.0, y: 240.0, w: 420.0, h: 240.0, maximized: false },
+        parent: Some(main_win),
+    }, displays.as_slice()) catch {
+        assert_msg(false, "create modal")
+        return
+    }
+
+    let mut bridge = DesktopTrayBridge.new(
+        mut rt,
+        TrayBridgeConfig { main_window: main_win },
+        TrayIconSpec { icon_id: "tray-app", tooltip: "Kova", template_icon: true, badge_text: "" },
+        true,
+    ) catch {
+        assert_msg(false, "bridge init")
+        return
+    }
+
+    // While a modal child is open, close-to-tray must be blocked.
+    assert(bridge.handle_main_window_close_request(mut rt, mut wm).is_err())
+    assert(!bridge.minimized_to_tray)
+
+    // Closing the modal unblocks close-to-tray.
+    assert(wm.request_close(modal_win).is_ok())
+    assert(bridge.handle_main_window_close_request(mut rt, mut wm).is_ok())
+    assert(bridge.minimized_to_tray)
+
+    // Dispose tears down all owned signals and effects with zero leaks.
+    let stats_before = rt.stats()
+    assert(stats_before.active_signals >= 9)
+    assert(stats_before.active_effects >= 1)
+
+    bridge.dispose(mut rt) catch {
+        assert_msg(false, "dispose failed")
+        return
+    }
+    assert(bridge.disposed)
+    assert(!bridge.tray.visible)
+
+    let stats_after = rt.stats()
+    assert_eq(stats_after.active_signals, 0)
+    assert_eq(stats_after.active_effects, 0)
+    assert_eq(stats_after.active_scopes, 0)
+
+    // Post-dispose mutations return StateError.Disposed cleanly.
+    assert(bridge.set_badge_count(mut rt, 3).is_err())
+}
