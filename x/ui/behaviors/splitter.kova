@@ -96,25 +96,45 @@ pub struct SplitPaneGroup {
 }
 
 impl SplitPaneGroup {
+    // Deterministic bounded proportional ratio initialization:
+    // - Sanitizes each constraint to `0 <= collapsed_ratio <= min_ratio <= max_ratio <= 1`.
+    // - Sanitizes each initial weight (`NaN`, `Inf`, or negative -> `0.0`). When all
+    //   initial weights are `0.0`, uses uniform target weights (`1.0 / count`).
+    // - Feasible constraints (`sum(min_i) <= 1 + eps` and `sum(max_i) >= 1 - eps`):
+    //   seeds each pane with its normalized target weight clamped to `[min_i, max_i]`,
+    //   then iteratively water-fills any remaining deficit or surplus only across panes
+    //   that still have capacity within `[min_i, max_i]`, ensuring `|sum(ratio_i) - 1| <= eps`
+    //   and `min_i <= ratio_i <= max_i`.
+    // - Infeasible constraints (deterministic fallback preserving `sum(ratio_i) == 1`):
+    //   * `sum(min_i) > 1 + eps`: scales `min_i` proportionally by `1 / sum(min_i)`.
+    //   * `sum(max_i) < 1 - eps`: scales `max_i` proportionally by `1 / sum(max_i)` when
+    //     `sum(max_i) > 0`, or splits equally (`1 / count`) when all `max_i == 0`.
     pub fn create(initial_ratios: []f64, constraints: []PaneConstraint) -> SplitPaneGroup {
         let count = initial_ratios.len()
         assert_msg(
             count >= 2 && count == constraints.len(),
             "split group requires matching >=2 panes",
         )
+        let eps = 0.000000001
+        let cap_eps = 0.000000000001
         let panes = BoundedVec[PaneSlot].new(count)
-        let mut sum = 0.0
+        let mut sum_min = 0.0
+        let mut sum_max = 0.0
+        let mut weight_sum = 0.0
         let mut i = 0
         while i < count {
             let clean = constraints[i].sanitized()
             let raw = initial_ratios[i]
-            let weight = if splitter_is_nan(raw) || splitter_is_inf(raw) || raw < 0.0 { clean.min_ratio } else { raw }
-            let clamped = splitter_min_f64(clean.max_ratio, splitter_max_f64(clean.min_ratio, weight))
-            sum += clamped
-            let _ = panes.try_push(PaneSlot { ratio: clamped, saved_ratio: clamped, constraint: clean })
+            let weight = if splitter_is_nan(raw) || splitter_is_inf(raw) || raw < 0.0 { 0.0 } else { raw }
+            sum_min += clean.min_ratio
+            sum_max += clean.max_ratio
+            weight_sum += weight
+            let _ = panes.try_push(PaneSlot { ratio: 0.0, saved_ratio: weight, constraint: clean })
             i += 1
         }
-        if sum > 0.0 {
+
+        let count_f = builtin.lossy_to[f64](count)
+        if sum_min > 1.0 + eps {
             let mut acc = 0.0
             let mut j = 0
             while j < count {
@@ -122,13 +142,140 @@ impl SplitPaneGroup {
                 if j + 1 == count {
                     slot.ratio = splitter_max_f64(0.0, 1.0 - acc)
                 } else {
-                    slot.ratio = slot.ratio / sum
+                    slot.ratio = slot.constraint.min_ratio / sum_min
                     acc += slot.ratio
                 }
                 slot.saved_ratio = slot.ratio
                 if let Ok(_) = panes.replace(j, slot) {}
                 j += 1
             }
+            return SplitPaneGroup { panes: panes }
+        }
+
+        if sum_max < 1.0 - eps {
+            let mut acc = 0.0
+            let mut j = 0
+            while j < count {
+                let mut slot = panes.iter_get(j)
+                if j + 1 == count {
+                    slot.ratio = splitter_max_f64(0.0, 1.0 - acc)
+                } else if sum_max > 0.0 {
+                    slot.ratio = slot.constraint.max_ratio / sum_max
+                    acc += slot.ratio
+                } else {
+                    slot.ratio = 1.0 / count_f
+                    acc += slot.ratio
+                }
+                slot.saved_ratio = slot.ratio
+                if let Ok(_) = panes.replace(j, slot) {}
+                j += 1
+            }
+            return SplitPaneGroup { panes: panes }
+        }
+
+        let mut current_sum = 0.0
+        let mut j = 0
+        while j < count {
+            let mut slot = panes.iter_get(j)
+            let target = if weight_sum > 0.0 { slot.saved_ratio / weight_sum } else { 1.0 / count_f }
+            let clamped = splitter_min_f64(
+                slot.constraint.max_ratio,
+                splitter_max_f64(slot.constraint.min_ratio, target),
+            )
+            slot.ratio = clamped
+            slot.saved_ratio = target
+            current_sum += clamped
+            if let Ok(_) = panes.replace(j, slot) {}
+            j += 1
+        }
+
+        let max_iters = count + 4
+        let mut iter = 0
+        while iter < max_iters && splitter_abs_f64(1.0 - current_sum) > eps {
+            let diff = 1.0 - current_sum
+            if diff > 0.0 {
+                let mut active_count = 0
+                let mut active_weight_sum = 0.0
+                let mut k = 0
+                while k < count {
+                    let slot = panes.iter_get(k)
+                    if slot.constraint.max_ratio - slot.ratio > cap_eps {
+                        active_count += 1
+                        active_weight_sum += slot.saved_ratio
+                    }
+                    k += 1
+                }
+                if active_count == 0 { break }
+                let active_count_f = builtin.lossy_to[f64](active_count)
+                let mut applied = 0.0
+                let mut m = 0
+                while m < count {
+                    let mut slot = panes.iter_get(m)
+                    let cap = slot.constraint.max_ratio - slot.ratio
+                    if cap > cap_eps {
+                        let share = if active_weight_sum > 0.0 {
+                            diff * (slot.saved_ratio / active_weight_sum)
+                        } else {
+                            diff / active_count_f
+                        }
+                        let delta = splitter_min_f64(cap, share)
+                        if delta > 0.0 {
+                            slot.ratio += delta
+                            applied += delta
+                            if let Ok(_) = panes.replace(m, slot) {}
+                        }
+                    }
+                    m += 1
+                }
+                current_sum += applied
+                if applied <= 0.0 { break }
+            } else {
+                let excess = -diff
+                let mut active_count = 0
+                let mut active_weight_sum = 0.0
+                let mut k = 0
+                while k < count {
+                    let slot = panes.iter_get(k)
+                    if slot.ratio - slot.constraint.min_ratio > cap_eps {
+                        active_count += 1
+                        active_weight_sum += slot.saved_ratio
+                    }
+                    k += 1
+                }
+                if active_count == 0 { break }
+                let active_count_f = builtin.lossy_to[f64](active_count)
+                let mut applied = 0.0
+                let mut m = 0
+                while m < count {
+                    let mut slot = panes.iter_get(m)
+                    let slack = slot.ratio - slot.constraint.min_ratio
+                    if slack > cap_eps {
+                        let share = if active_weight_sum > 0.0 {
+                            excess * (slot.saved_ratio / active_weight_sum)
+                        } else {
+                            excess / active_count_f
+                        }
+                        let delta = splitter_min_f64(slack, share)
+                        if delta > 0.0 {
+                            slot.ratio -= delta
+                            applied += delta
+                            if let Ok(_) = panes.replace(m, slot) {}
+                        }
+                    }
+                    m += 1
+                }
+                current_sum -= applied
+                if applied <= 0.0 { break }
+            }
+            iter += 1
+        }
+
+        let mut f = 0
+        while f < count {
+            let mut slot = panes.iter_get(f)
+            slot.saved_ratio = slot.ratio
+            if let Ok(_) = panes.replace(f, slot) {}
+            f += 1
         }
         return SplitPaneGroup { panes: panes }
     }
@@ -161,19 +308,76 @@ impl SplitPaneGroup {
     }
 
     // Resize adjacent panes (handle_index, handle_index + 1) while preserving
-    // exact pair sum and honoring min/max bounds plus snap-to-collapse.
+    // exact pair sum and honoring min/max bounds, directional expand from
+    // collapsed state, and snap-to-collapse.
     pub fn drag_handle(self, handle_index: i64, delta_ratio: f64, change: ChangeMeta) -> bool {
+        let eps = 0.000000001
         if !change.committed || splitter_is_nan(delta_ratio) || splitter_is_inf(delta_ratio) { return false }
+        if splitter_abs_f64(delta_ratio) <= eps { return false }
         if handle_index < 0 || handle_index + 1 >= self.panes.len() { return false }
+
         let mut left = self.panes.iter_get(handle_index)
         let mut right = self.panes.iter_get(handle_index + 1)
         let pair_sum = left.ratio + right.ratio
 
+        // Deeper collapse on an already-collapsed pane must not expand or report a change.
+        if left.collapsed && delta_ratio < 0.0 { return false }
+        if right.collapsed && delta_ratio > 0.0 { return false }
+
+        let min_left = splitter_max_f64(left.constraint.min_ratio, pair_sum - right.constraint.max_ratio)
+        let max_left = splitter_min_f64(left.constraint.max_ratio, pair_sum - right.constraint.min_ratio)
+
+        // Collapsed pane dragged in its expand direction: restore a valid visible ratio if feasible.
+        if left.collapsed {
+            if max_left + eps < min_left { return false }
+            let safe_max_left = splitter_max_f64(min_left, max_left)
+            let desired_left = left.ratio + delta_ratio
+            let next_left = splitter_min_f64(safe_max_left, splitter_max_f64(min_left, desired_left))
+            if next_left <= left.ratio + eps { return false }
+            left.ratio = next_left
+            left.collapsed = false
+            left.saved_ratio = next_left
+            right.ratio = pair_sum - next_left
+            right.collapsed = false
+            right.saved_ratio = right.ratio
+            if let Ok(_) = self.panes.replace(handle_index, left) {}
+            if let Ok(_) = self.panes.replace(handle_index + 1, right) {}
+            return true
+        }
+
+        if right.collapsed {
+            if max_left + eps < min_left { return false }
+            let safe_max_left = splitter_max_f64(min_left, max_left)
+            let desired_left = left.ratio + delta_ratio
+            let next_left = splitter_min_f64(safe_max_left, splitter_max_f64(min_left, desired_left))
+            let next_right = pair_sum - next_left
+            if next_right <= right.ratio + eps { return false }
+            left.ratio = next_left
+            left.collapsed = false
+            left.saved_ratio = next_left
+            right.ratio = next_right
+            right.collapsed = false
+            right.saved_ratio = next_right
+            if let Ok(_) = self.panes.replace(handle_index, left) {}
+            if let Ok(_) = self.panes.replace(handle_index + 1, right) {}
+            return true
+        }
+
+        let snap_margin = if splitter_is_nan(self.collapse_snap_margin) ||
+        splitter_is_inf(self.collapse_snap_margin) ||
+        self.collapse_snap_margin < 0.0 {
+            0.0
+        } else {
+            self.collapse_snap_margin
+        }
+
+        // Neither pane is collapsed: snap-to-collapse only when dragging in the shrinking direction.
         let desired_left = left.ratio + delta_ratio
-        if left.constraint.collapsible &&
-        desired_left <= left.constraint.min_ratio - self.collapse_snap_margin &&
-        pair_sum - left.constraint.collapsed_ratio <= right.constraint.max_ratio {
-            if !left.collapsed { left.saved_ratio = splitter_max_f64(left.ratio, left.constraint.min_ratio) }
+        if delta_ratio < 0.0 &&
+        left.constraint.collapsible &&
+        desired_left <= left.constraint.min_ratio - snap_margin &&
+        pair_sum - left.constraint.collapsed_ratio <= right.constraint.max_ratio + eps {
+            left.saved_ratio = splitter_max_f64(left.ratio, left.constraint.min_ratio)
             left.ratio = left.constraint.collapsed_ratio
             left.collapsed = true
             right.ratio = pair_sum - left.ratio
@@ -184,13 +388,11 @@ impl SplitPaneGroup {
         }
 
         let desired_right = right.ratio - delta_ratio
-        if right.constraint.collapsible &&
-        desired_right <= right.constraint.min_ratio - self.collapse_snap_margin &&
-        pair_sum - right.constraint.collapsed_ratio <= left.constraint.max_ratio {
-            if !right.collapsed { right.saved_ratio = splitter_max_f64(
-                right.ratio,
-                right.constraint.min_ratio,
-            ) }
+        if delta_ratio > 0.0 &&
+        right.constraint.collapsible &&
+        desired_right <= right.constraint.min_ratio - snap_margin &&
+        pair_sum - right.constraint.collapsed_ratio <= left.constraint.max_ratio + eps {
+            right.saved_ratio = splitter_max_f64(right.ratio, right.constraint.min_ratio)
             right.ratio = right.constraint.collapsed_ratio
             right.collapsed = true
             left.ratio = pair_sum - right.ratio
@@ -200,11 +402,10 @@ impl SplitPaneGroup {
             return true
         }
 
-        let min_left = splitter_max_f64(left.constraint.min_ratio, pair_sum - right.constraint.max_ratio)
-        let max_left = splitter_min_f64(left.constraint.max_ratio, pair_sum - right.constraint.min_ratio)
-        if max_left < min_left { return false }
-        let next_left = splitter_min_f64(max_left, splitter_max_f64(min_left, desired_left))
-        if splitter_abs_f64(next_left - left.ratio) <= 0.000000001 && !left.collapsed && !right.collapsed {
+        if max_left + eps < min_left { return false }
+        let safe_max_left = splitter_max_f64(min_left, max_left)
+        let next_left = splitter_min_f64(safe_max_left, splitter_max_f64(min_left, desired_left))
+        if splitter_abs_f64(next_left - left.ratio) <= eps {
             return false
         }
         left.ratio = next_left
