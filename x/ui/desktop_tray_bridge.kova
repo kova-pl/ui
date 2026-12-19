@@ -1,0 +1,688 @@
+//! Reactive Kova bridge for cross-platform desktop SystemTray (KOV-1779).
+//!
+//! Connects `x.ui.state.signal.StateRuntime` reactive signals/effects with the
+//! frozen `x.ui.platform_services.SystemTrayState` and `WindowManagerState`
+//! contracts, providing:
+//! - Signal-driven tray visibility, icon/tooltip/template/badge updates, and
+//!   menu revision tracking under a dedicated `ScopeOwner` for zero-leak teardown.
+//! - Coalesced batched updates (`begin_batch` / `end_batch`) so multi-field
+//!   icon changes flush downstream tray observers in a single wave.
+//! - Standard desktop resident-app lifecycle loop:
+//!   "close main window -> minimize to tray" and "click tray icon / menu item ->
+//!   restore and focus main window" (plus modal-block protection and clean quit).
+
+package x.ui.desktop_tray_bridge
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import x.ui.platform_services.{
+    SystemTrayState,
+    TrayCheckboxToggle,
+    TrayEvent,
+    TrayIconSpec,
+    TrayMenuItem,
+    TrayMenuItemKind,
+    WindowId,
+    WindowManagerState,
+}
+import x.ui.state.signal.{
+    DepId,
+    EffectId,
+    ScopeOwner,
+    SignalId,
+    StateError,
+    StateRuntime,
+    StateValue,
+}
+
+pub const DEFAULT_TRAY_SHOW_HIDE_ID: u64 = 1001
+pub const DEFAULT_TRAY_CLOSE_TO_TRAY_ID: u64 = 1002
+pub const DEFAULT_TRAY_QUIT_ID: u64 = 1003
+
+/// Formats an unread/pending numeric badge count into a compact tray badge label.
+/// `0` produces an empty string, `1..=99` formats the exact count, and `> 99`
+/// caps at `"99+"`.
+pub fn format_tray_badge_count(count: u64) -> String {
+    if count == 0 {
+        return ""
+    }
+    if count > 99 {
+        return "99+"
+    }
+    return fmt_u64(count)
+}
+
+pub struct TrayBridgeConfig {
+    pub main_window: WindowId,
+    pub close_to_tray_enabled: bool = true,
+    pub restore_on_single_click: bool = true,
+    pub restore_on_double_click: bool = true,
+    pub toggle_window_on_icon_click: bool = false,
+    pub show_hide_item_id: u64 = DEFAULT_TRAY_SHOW_HIDE_ID,
+    pub close_to_tray_item_id: u64 = DEFAULT_TRAY_CLOSE_TO_TRAY_ID,
+    pub quit_item_id: u64 = DEFAULT_TRAY_QUIT_ID,
+    pub show_window_label: String = "Show Window",
+    pub hide_window_label: String = "Hide Window",
+}
+
+pub enum TrayWindowCommand {
+    Noop,
+    HideMainWindow(WindowId),
+    ShowAndFocusMainWindow(WindowId),
+    CloseMainWindow(WindowId),
+    QuitApplication,
+    MenuAction(u64),
+    CheckboxChanged(TrayCheckboxToggle),
+}
+
+impl TrayWindowCommand {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_noop(self) -> bool {
+        return match self {
+            .Noop => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_quit(self) -> bool {
+        return match self {
+            .QuitApplication => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct DesktopTrayBridge {
+    pub scope: ScopeOwner,
+    pub tray: SystemTrayState,
+    pub main_window: WindowId,
+
+    // Reactive StateRuntime signals owned by `scope`.
+    pub visible_sig: SignalId,
+    pub icon_id_sig: SignalId,
+    pub tooltip_sig: SignalId,
+    pub template_icon_sig: SignalId,
+    pub badge_count_sig: SignalId,
+    pub badge_text_sig: SignalId,
+    pub menu_rev_sig: SignalId,
+    pub minimized_to_tray_sig: SignalId,
+    pub close_to_tray_enabled_sig: SignalId,
+
+    // Reactive observer effect firing whenever any tray signal changes.
+    pub sync_effect: EffectId,
+
+    // Policy & standard menu item bindings.
+    pub restore_on_single_click: bool = true,
+    pub restore_on_double_click: bool = true,
+    pub toggle_window_on_icon_click: bool = false,
+    pub show_hide_item_id: u64 = DEFAULT_TRAY_SHOW_HIDE_ID,
+    pub close_to_tray_item_id: u64 = DEFAULT_TRAY_CLOSE_TO_TRAY_ID,
+    pub quit_item_id: u64 = DEFAULT_TRAY_QUIT_ID,
+    pub show_window_label: String = "Show Window",
+    pub hide_window_label: String = "Hide Window",
+
+    // Cached mirrored flags for quick inspection.
+    pub minimized_to_tray: bool = false,
+    pub close_to_tray_enabled: bool = true,
+    pub quit_requested: bool = false,
+    pub disposed: bool = false,
+}
+
+impl DesktopTrayBridge {
+    /// Creates a signal-backed `DesktopTrayBridge` whose signals and observer
+    /// effect are owned by a dedicated `ScopeOwner` inside `rt`.
+    pub fn new(
+        mut rt: StateRuntime,
+        cfg: TrayBridgeConfig,
+        initial_icon: TrayIconSpec,
+        initial_visible: bool,
+    ) -> Result[DesktopTrayBridge, StateError] {
+        let scope = rt.create_scope(None)?
+
+        let visible_sig = rt.create_signal_bool(initial_visible)
+        let icon_id_sig = rt.create_signal_text(initial_icon.icon_id)
+        let tooltip_sig = rt.create_signal_text(initial_icon.tooltip)
+        let template_icon_sig = rt.create_signal_bool(initial_icon.template_icon)
+        let badge_count_sig = rt.create_signal_u64(0)
+        let badge_text_sig = rt.create_signal_text(initial_icon.badge_text)
+        let menu_rev_sig = rt.create_signal_u64(1)
+        let minimized_to_tray_sig = rt.create_signal_bool(false)
+        let close_to_tray_enabled_sig = rt.create_signal_bool(cfg.close_to_tray_enabled)
+
+        scope.own_signal(mut rt, visible_sig)?
+        scope.own_signal(mut rt, icon_id_sig)?
+        scope.own_signal(mut rt, tooltip_sig)?
+        scope.own_signal(mut rt, template_icon_sig)?
+        scope.own_signal(mut rt, badge_count_sig)?
+        scope.own_signal(mut rt, badge_text_sig)?
+        scope.own_signal(mut rt, menu_rev_sig)?
+        scope.own_signal(mut rt, minimized_to_tray_sig)?
+        scope.own_signal(mut rt, close_to_tray_enabled_sig)?
+
+        let mut deps = Vec[DepId].new()
+        deps.push(DepId.Signal(visible_sig))
+        deps.push(DepId.Signal(icon_id_sig))
+        deps.push(DepId.Signal(tooltip_sig))
+        deps.push(DepId.Signal(template_icon_sig))
+        deps.push(DepId.Signal(badge_count_sig))
+        deps.push(DepId.Signal(badge_text_sig))
+        deps.push(DepId.Signal(menu_rev_sig))
+        deps.push(DepId.Signal(minimized_to_tray_sig))
+        deps.push(DepId.Signal(close_to_tray_enabled_sig))
+
+        let sync_effect = rt.create_effect(deps.as_slice(), None)?
+        scope.own_effect(mut rt, sync_effect)?
+
+        let mut tray = SystemTrayState.new()
+        tray.set_visible(initial_visible)
+        tray.set_icon(initial_icon)
+
+        return Ok(DesktopTrayBridge {
+            scope: scope,
+            tray: tray,
+            main_window: cfg.main_window,
+            visible_sig: visible_sig,
+            icon_id_sig: icon_id_sig,
+            tooltip_sig: tooltip_sig,
+            template_icon_sig: template_icon_sig,
+            badge_count_sig: badge_count_sig,
+            badge_text_sig: badge_text_sig,
+            menu_rev_sig: menu_rev_sig,
+            minimized_to_tray_sig: minimized_to_tray_sig,
+            close_to_tray_enabled_sig: close_to_tray_enabled_sig,
+            sync_effect: sync_effect,
+            restore_on_single_click: cfg.restore_on_single_click,
+            restore_on_double_click: cfg.restore_on_double_click,
+            toggle_window_on_icon_click: cfg.toggle_window_on_icon_click,
+            show_hide_item_id: cfg.show_hide_item_id,
+            close_to_tray_item_id: cfg.close_to_tray_item_id,
+            quit_item_id: cfg.quit_item_id,
+            show_window_label: cfg.show_window_label,
+            hide_window_label: cfg.hide_window_label,
+            minimized_to_tray: false,
+            close_to_tray_enabled: cfg.close_to_tray_enabled,
+            quit_requested: false,
+            disposed: false,
+        })
+    }
+
+    /// Builds a standard resident desktop tray menu containing Show/Hide,
+    /// Close-to-Tray checkbox, separator, and Quit action.
+    pub fn build_default_menu(self) -> Vec[TrayMenuItem] {
+        let mut items = Vec[TrayMenuItem].new()
+        let toggle_label = if self.minimized_to_tray {
+            self.show_window_label
+        } else {
+            self.hide_window_label
+        }
+        items.push(TrayMenuItem.action(self.show_hide_item_id, toggle_label))
+        items.push(TrayMenuItem.checkbox(
+            self.close_to_tray_item_id,
+            "Minimize to Tray on Close",
+            self.close_to_tray_enabled,
+        ))
+        items.push(TrayMenuItem.separator(self.quit_item_id + 1000))
+        items.push(TrayMenuItem.action(self.quit_item_id, "Quit"))
+        return move items
+    }
+
+    pub fn set_main_window(mut self, win_id: WindowId) -> void {
+        self.main_window = win_id
+    }
+
+    pub fn set_visible(mut self, mut rt: StateRuntime, visible: bool) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let _ = rt.set_signal_bool(self.visible_sig, visible)?
+        self.tray.set_visible(visible)
+        return Ok(void)
+    }
+
+    /// Updates all `TrayIconSpec` fields in a single batched flush wave.
+    pub fn set_icon_spec(
+        mut self,
+        mut rt: StateRuntime,
+        spec: TrayIconSpec,
+    ) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let _ = rt.begin_batch()
+        let r1 = rt.set_signal_text(self.icon_id_sig, spec.icon_id)
+        let r2 = rt.set_signal_text(self.tooltip_sig, spec.tooltip)
+        let r3 = rt.set_signal_bool(self.template_icon_sig, spec.template_icon)
+        let r4 = rt.set_signal_text(self.badge_text_sig, spec.badge_text)
+        let end_res = rt.end_batch()
+        let _ = r1?
+        let _ = r2?
+        let _ = r3?
+        let _ = r4?
+        let _ = end_res?
+        self.tray.set_icon(spec)
+        return Ok(void)
+    }
+
+    /// Sets a numeric badge count (0 clears badge; >99 renders `"99+"`) in one
+    /// coalesced reactive batch.
+    pub fn set_badge_count(mut self, mut rt: StateRuntime, count: u64) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let formatted = format_tray_badge_count(count)
+        let _ = rt.begin_batch()
+        let r1 = rt.set_signal_u64(self.badge_count_sig, count)
+        let r2 = rt.set_signal_text(self.badge_text_sig, formatted)
+        let end_res = rt.end_batch()
+        let _ = r1?
+        let _ = r2?
+        let _ = end_res?
+        self.tray.icon.badge_text = formatted
+        return Ok(void)
+    }
+
+    /// Sets an explicit badge text label (e.g. `"!"`, `"LIVE"`, or `""`).
+    pub fn set_badge_text(
+        mut self,
+        mut rt: StateRuntime,
+        badge_text: String,
+    ) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let _ = rt.set_signal_text(self.badge_text_sig, badge_text)?
+        self.tray.icon.badge_text = badge_text
+        return Ok(void)
+    }
+
+    pub fn set_tooltip(
+        mut self,
+        mut rt: StateRuntime,
+        tooltip: String,
+    ) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let _ = rt.set_signal_text(self.tooltip_sig, tooltip)?
+        self.tray.icon.tooltip = tooltip
+        return Ok(void)
+    }
+
+    pub fn set_close_to_tray_enabled(
+        mut self,
+        mut rt: StateRuntime,
+        enabled: bool,
+    ) -> Result[void, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let _ = rt.set_signal_bool(self.close_to_tray_enabled_sig, enabled)?
+        self.close_to_tray_enabled = enabled
+        let _ = self.update_menu_item_checked_internal(mut rt, self.close_to_tray_item_id, enabled)?
+        return Ok(void)
+    }
+
+    pub fn set_menu(
+        mut self,
+        mut rt: StateRuntime,
+        move items: Vec[TrayMenuItem],
+    ) -> Result[u64, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        self.tray.set_menu(move items)
+        return rt.bump_signal(self.menu_rev_sig)
+    }
+
+    pub fn set_menu_item_enabled(
+        mut self,
+        mut rt: StateRuntime,
+        item_id: u64,
+        enabled: bool,
+    ) -> Result[bool, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let mut i: i64 = 0
+        while i < self.tray.menu.len() {
+            let mut item = self.tray.menu.index_get(i)
+            if item.id == item_id {
+                if item.enabled == enabled {
+                    return Ok(false)
+                }
+                item.enabled = enabled
+                let _ = self.tray.menu.set(i, item)
+                let _ = rt.bump_signal(self.menu_rev_sig)?
+                return Ok(true)
+            }
+            i += 1
+        }
+        return Ok(false)
+    }
+
+    pub fn set_menu_item_label(
+        mut self,
+        mut rt: StateRuntime,
+        item_id: u64,
+        label: String,
+    ) -> Result[bool, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let mut i: i64 = 0
+        while i < self.tray.menu.len() {
+            let mut item = self.tray.menu.index_get(i)
+            if item.id == item_id {
+                if item.label == label {
+                    return Ok(false)
+                }
+                item.label = label
+                let _ = self.tray.menu.set(i, item)
+                let _ = rt.bump_signal(self.menu_rev_sig)?
+                return Ok(true)
+            }
+            i += 1
+        }
+        return Ok(false)
+    }
+
+    fn update_menu_item_checked_internal(
+        mut self,
+        mut rt: StateRuntime,
+        item_id: u64,
+        checked: bool,
+    ) -> Result[bool, StateError] {
+        let mut i: i64 = 0
+        while i < self.tray.menu.len() {
+            let mut item = self.tray.menu.index_get(i)
+            if item.id == item_id && item.kind.equals(TrayMenuItemKind.Checkbox) {
+                if item.checked == checked {
+                    return Ok(false)
+                }
+                item.checked = checked
+                let _ = self.tray.menu.set(i, item)
+                let _ = rt.bump_signal(self.menu_rev_sig)?
+                return Ok(true)
+            }
+            i += 1
+        }
+        return Ok(false)
+    }
+
+    pub fn set_menu_item_checked(
+        mut self,
+        mut rt: StateRuntime,
+        item_id: u64,
+        checked: bool,
+    ) -> Result[bool, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        return self.update_menu_item_checked_internal(mut rt, item_id, checked)
+    }
+
+    /// Pulls externally mutated `StateRuntime` signal values into `self.tray`
+    /// and cached bridge flags. Returns `Ok(true)` if any tray field changed.
+    pub fn sync_from_signals(mut self, rt: StateRuntime) -> Result[bool, StateError] {
+        if self.disposed {
+            return Err(StateError.Disposed)
+        }
+        let mut changed = false
+
+        let vis_val = rt.get_signal(self.visible_sig)?
+        if let Some(vis) = vis_val.as_bool() {
+            if self.tray.visible != vis {
+                self.tray.set_visible(vis)
+                changed = true
+            }
+        }
+
+        let icon_val = rt.get_signal(self.icon_id_sig)?
+        if let Some(icon_id) = icon_val.as_text() {
+            if self.tray.icon.icon_id != icon_id {
+                self.tray.icon.icon_id = icon_id
+                changed = true
+            }
+        }
+
+        let tip_val = rt.get_signal(self.tooltip_sig)?
+        if let Some(tooltip) = tip_val.as_text() {
+            if self.tray.icon.tooltip != tooltip {
+                self.tray.icon.tooltip = tooltip
+                changed = true
+            }
+        }
+
+        let tpl_val = rt.get_signal(self.template_icon_sig)?
+        if let Some(tpl) = tpl_val.as_bool() {
+            if self.tray.icon.template_icon != tpl {
+                self.tray.icon.template_icon = tpl
+                changed = true
+            }
+        }
+
+        let badge_val = rt.get_signal(self.badge_text_sig)?
+        if let Some(badge) = badge_val.as_text() {
+            if self.tray.icon.badge_text != badge {
+                self.tray.icon.badge_text = badge
+                changed = true
+            }
+        }
+
+        let min_val = rt.get_signal(self.minimized_to_tray_sig)?
+        if let Some(min_flag) = min_val.as_bool() {
+            if self.minimized_to_tray != min_flag {
+                self.minimized_to_tray = min_flag
+                changed = true
+            }
+        }
+
+        let close_val = rt.get_signal(self.close_to_tray_enabled_sig)?
+        if let Some(c2t) = close_val.as_bool() {
+            if self.close_to_tray_enabled != c2t {
+                self.close_to_tray_enabled = c2t
+                changed = true
+            }
+        }
+
+        return Ok(changed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Standard Close-to-Tray / Click-to-Restore Lifecycle Loop
+    // -------------------------------------------------------------------------
+
+    /// Handles a user close request on the main window.
+    ///
+    /// - When `close_to_tray_enabled` is true: verifies the main window is alive
+    ///   and not blocked by an active modal child, enables close-veto on the
+    ///   window manager so the window handle stays alive, ensures the tray icon
+    ///   is visible, marks `minimized_to_tray = true`, updates the Show/Hide
+    ///   menu item label to `show_window_label`, and returns `HideMainWindow`.
+    /// - When `close_to_tray_enabled` is false: clears close-veto and forwards
+    ///   graceful `wm.request_close(main_window)`.
+    pub fn handle_main_window_close_request(
+        mut self,
+        mut rt: StateRuntime,
+        mut wm: WindowManagerState,
+    ) -> Result[TrayWindowCommand, String] {
+        if self.disposed {
+            return Err("tray bridge is disposed")
+        }
+        if !self.main_window.is_valid() {
+            return Err("main window id is not set")
+        }
+        if wm.get(self.main_window).is_none() {
+            return Err("main window not found")
+        }
+        if wm.is_blocked_by_modal(self.main_window) {
+            return Err("main window is blocked by active modal child")
+        }
+
+        if self.close_to_tray_enabled {
+            if let Err(_) = wm.set_close_veto(self.main_window, true) {
+                return Err("failed to enable close veto on main window")
+            }
+            let _ = rt.begin_batch()
+            let r1 = rt.set_signal_bool(self.minimized_to_tray_sig, true)
+            let r2 = rt.set_signal_bool(self.visible_sig, true)
+            let end_res = rt.end_batch()
+            if r1.is_err() || r2.is_err() || end_res.is_err() {
+                return Err("failed to update tray state signals")
+            }
+            self.minimized_to_tray = true
+            self.tray.set_visible(true)
+            let _ = self.set_menu_item_label(mut rt, self.show_hide_item_id, self.show_window_label)
+            return Ok(TrayWindowCommand.HideMainWindow(self.main_window))
+        }
+
+        if let Err(_) = wm.set_close_veto(self.main_window, false) {
+            return Err("failed to clear close veto on main window")
+        }
+        if let Err(_) = wm.request_close(self.main_window) {
+            return Err("main window close was rejected")
+        }
+        self.minimized_to_tray = false
+        let _ = rt.set_signal_bool(self.minimized_to_tray_sig, false)
+        return Ok(TrayWindowCommand.CloseMainWindow(self.main_window))
+    }
+
+    /// Restores and focuses the main window from the system tray.
+    pub fn restore_main_window(
+        mut self,
+        mut rt: StateRuntime,
+        mut wm: WindowManagerState,
+    ) -> Result[TrayWindowCommand, String] {
+        if self.disposed {
+            return Err("tray bridge is disposed")
+        }
+        if !self.main_window.is_valid() || wm.get(self.main_window).is_none() {
+            return Err("main window not found")
+        }
+        if let Err(_) = wm.focus_window(self.main_window) {
+            return Err("failed to focus main window")
+        }
+        self.minimized_to_tray = false
+        if let Err(_) = rt.set_signal_bool(self.minimized_to_tray_sig, false) {
+            return Err("failed to update minimized_to_tray signal")
+        }
+        let _ = self.set_menu_item_label(mut rt, self.show_hide_item_id, self.hide_window_label)
+        return Ok(TrayWindowCommand.ShowAndFocusMainWindow(self.main_window))
+    }
+
+    /// Performs a clean application quit from the tray: clears close veto,
+    /// force-closes the main window if still alive, and hides the tray icon.
+    pub fn quit_from_tray(
+        mut self,
+        mut rt: StateRuntime,
+        mut wm: WindowManagerState,
+    ) -> Result[TrayWindowCommand, String] {
+        if self.disposed {
+            return Err("tray bridge is disposed")
+        }
+        if self.main_window.is_valid() && wm.get(self.main_window).is_some() {
+            let _ = wm.set_close_veto(self.main_window, false)
+            let _ = wm.force_close(self.main_window)
+        }
+        self.minimized_to_tray = false
+        self.quit_requested = true
+        self.tray.set_visible(false)
+        let _ = rt.begin_batch()
+        let _ = rt.set_signal_bool(self.minimized_to_tray_sig, false)
+        let _ = rt.set_signal_bool(self.visible_sig, false)
+        let _ = rt.end_batch()
+        return Ok(TrayWindowCommand.QuitApplication)
+    }
+
+    /// Processes a single `TrayEvent` and returns the resulting desktop window command.
+    pub fn process_tray_event(
+        mut self,
+        mut rt: StateRuntime,
+        mut wm: WindowManagerState,
+        ev: TrayEvent,
+    ) -> Result[TrayWindowCommand, String] {
+        if self.disposed {
+            return Err("tray bridge is disposed")
+        }
+        match ev {
+            .IconClicked => {
+                if !self.restore_on_single_click {
+                    return Ok(TrayWindowCommand.Noop)
+                }
+                if self.minimized_to_tray {
+                    return self.restore_main_window(mut rt, mut wm)
+                }
+                if self.toggle_window_on_icon_click && self.close_to_tray_enabled {
+                    return self.handle_main_window_close_request(mut rt, mut wm)
+                }
+                return self.restore_main_window(mut rt, mut wm)
+            },
+            .IconDoubleClicked => {
+                if !self.restore_on_double_click {
+                    return Ok(TrayWindowCommand.Noop)
+                }
+                return self.restore_main_window(mut rt, mut wm)
+            },
+            .IconRightClicked => { return Ok(TrayWindowCommand.Noop) },
+            .MenuItemActivated(item_id) => {
+                if item_id == self.show_hide_item_id {
+                    if self.minimized_to_tray {
+                        return self.restore_main_window(mut rt, mut wm)
+                    }
+                    if self.close_to_tray_enabled {
+                        return self.handle_main_window_close_request(mut rt, mut wm)
+                    }
+                    return self.restore_main_window(mut rt, mut wm)
+                }
+                if item_id == self.quit_item_id {
+                    return self.quit_from_tray(mut rt, mut wm)
+                }
+                return Ok(TrayWindowCommand.MenuAction(item_id))
+            },
+            .CheckboxToggled(toggle) => {
+                if toggle.item_id == self.close_to_tray_item_id {
+                    self.close_to_tray_enabled = toggle.checked
+                    let _ = rt.set_signal_bool(self.close_to_tray_enabled_sig, toggle.checked)
+                }
+                let _ = rt.bump_signal(self.menu_rev_sig)
+                return Ok(TrayWindowCommand.CheckboxChanged(toggle))
+            },
+        }
+    }
+
+    /// Drains all pending `TrayEvent`s from `self.tray` and translates them into
+    /// ordered `TrayWindowCommand`s.
+    pub fn drain_and_process_events(
+        mut self,
+        mut rt: StateRuntime,
+        mut wm: WindowManagerState,
+    ) -> Vec[TrayWindowCommand] {
+        let events = self.tray.drain_events()
+        let mut cmds = Vec[TrayWindowCommand].with_capacity(events.len())
+        let mut i: i64 = 0
+        while i < events.len() {
+            let ev = events.index_get(i)
+            match self.process_tray_event(mut rt, mut wm, ev) {
+                Ok(cmd) => { cmds.push(cmd) },
+                Err(_) => {},
+            }
+            i += 1
+        }
+        return move cmds
+    }
+
+    /// Tears down all owned `StateRuntime` signals and effects and hides the tray.
+    pub fn dispose(mut self, mut rt: StateRuntime) -> Result[void, StateError] {
+        if self.disposed {
+            return Ok(void)
+        }
+        self.disposed = true
+        self.tray.set_visible(false)
+        return self.scope.dispose(mut rt)
+    }
+}
