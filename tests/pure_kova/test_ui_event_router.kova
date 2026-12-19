@@ -1,0 +1,583 @@
+package test_ui_event_router
+
+import std.collections.{HashMap}
+import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.runtime.event_router.{
+    ChordKeymapRouter, DispatchControl, DispatchPlan, EventDispatchStep,
+    EventPhase, EventRouter, FocusTraversalManager, KEY_MOD_ALT, KEY_MOD_CMD,
+    KEY_MOD_CTRL, KEY_MOD_NONE, KEY_MOD_SHIFT, KeyStroke, KeymapMatch,
+    PointerCaptureTable, UiEventKind, resolve_ancestor_chain,
+    resolve_ancestor_chain_from_parents,
+}
+
+// Builds a 3-level layout tree:
+//   1 (root: 0..400 x 0..300)
+//   ├── 2 (panel: 10..200 x 10..200)
+//   │   ├── 3 (button_a: 20..100 x 20..80)
+//   │   └── 4 (button_b: 110..190 x 20..80)
+//   └── 5 (sidebar: 220..380 x 10..280, z_index: 2)
+fn make_sample_snapshot() -> LayoutSnapshot {
+    let mut s = LayoutSnapshot.new()
+    assert(s.push(LayoutBoxC {
+        node_id: 1, parent_id: 0, flags: 1, z_index: 0,
+        x: 0.0, y: 0.0, width: 400.0, height: 300.0,
+    }))
+    assert(s.push(LayoutBoxC {
+        node_id: 2, parent_id: 1, flags: 1, z_index: 1,
+        x: 10.0, y: 10.0, width: 190.0, height: 190.0,
+    }))
+    assert(s.push(LayoutBoxC {
+        node_id: 3, parent_id: 2, flags: 1, z_index: 2,
+        x: 20.0, y: 20.0, width: 80.0, height: 60.0,
+    }))
+    assert(s.push(LayoutBoxC {
+        node_id: 4, parent_id: 2, flags: 1, z_index: 2,
+        x: 110.0, y: 20.0, width: 80.0, height: 60.0,
+    }))
+    assert(s.push(LayoutBoxC {
+        node_id: 5, parent_id: 1, flags: 1, z_index: 5,
+        x: 220.0, y: 10.0, width: 160.0, height: 270.0,
+    }))
+    return move s
+}
+
+@pure
+@no_suspend
+fn visitor_stop_at_panel_capture(
+    step: EventDispatchStep,
+    mut ctrl: DispatchControl,
+) -> DispatchControl {
+    if step.node_id == 2 && step.phase.equals(EventPhase.Capture) {
+        ctrl.stop_propagation()
+    }
+    return ctrl
+}
+
+@pure
+@no_suspend
+fn visitor_prevent_default_at_target(
+    step: EventDispatchStep,
+    mut ctrl: DispatchControl,
+) -> DispatchControl {
+    if step.phase.equals(EventPhase.Target) {
+        ctrl.prevent_default()
+    }
+    return ctrl
+}
+
+@pure
+@no_suspend
+fn visitor_stop_and_prevent_at_bubble(
+    step: EventDispatchStep,
+    mut ctrl: DispatchControl,
+) -> DispatchControl {
+    if step.node_id == 2 && step.phase.equals(EventPhase.Bubble) {
+        ctrl.prevent_default()
+        ctrl.stop_propagation()
+    }
+    return ctrl
+}
+
+// =============================================================================
+// 1. Ancestor Chain Resolution & Cycle Guarding
+// =============================================================================
+
+@test("deterministic ancestor chain resolution from LayoutSnapshot and cycle guard")
+fn test_ancestor_chain_and_cycles() {
+    let mut snap = make_sample_snapshot()
+
+    let chain_leaf = resolve_ancestor_chain(mut snap, 3)
+    assert(chain_leaf.len() == 3)
+    assert(chain_leaf.index_get(0) == 1)
+    assert(chain_leaf.index_get(1) == 2)
+    assert(chain_leaf.index_get(2) == 3)
+
+    let chain_root = resolve_ancestor_chain(mut snap, 1)
+    assert(chain_root.len() == 1)
+    assert(chain_root.index_get(0) == 1)
+
+    let chain_missing = resolve_ancestor_chain(mut snap, 999)
+    assert(chain_missing.len() == 0)
+
+    let chain_zero = resolve_ancestor_chain(mut snap, 0)
+    assert(chain_zero.len() == 0)
+
+    // Explicit self-cycle: 10 -> 10 must terminate cleanly with [10].
+    let mut self_cycle = HashMap[u64, u64].new()
+    let _ = self_cycle.insert(10, 10)
+    let c_self = resolve_ancestor_chain_from_parents(mut self_cycle, 10)
+    assert(c_self.len() == 1)
+    assert(c_self.index_get(0) == 10)
+
+    // Multi-node cycle: 30 -> 20 -> 10 -> 30 must terminate cleanly with [10, 20, 30].
+    let mut tri_cycle = HashMap[u64, u64].new()
+    let _ = tri_cycle.insert(30, 20)
+    let _ = tri_cycle.insert(20, 10)
+    let _ = tri_cycle.insert(10, 30)
+    let c_tri = resolve_ancestor_chain_from_parents(mut tri_cycle, 30)
+    assert(c_tri.len() == 3)
+    assert(c_tri.index_get(0) == 10)
+    assert(c_tri.index_get(1) == 20)
+    assert(c_tri.index_get(2) == 30)
+}
+
+// =============================================================================
+// 2. EventRouter Capture -> Target -> Bubble & Replay Control
+// =============================================================================
+
+@test("pointer dispatch builds exact Capture -> Target -> Bubble steps and replays stop_propagation/prevent_default")
+fn test_dispatch_phases_and_replay() {
+    let mut snap = make_sample_snapshot()
+    let mut router = EventRouter.new()
+
+    // Click button_a (node 3) at (30, 30).
+    let plan = router.dispatch_pointer(mut snap, 1, 30.0, 30.0, UiEventKind.PointerDown)
+    assert((plan.target_id ?? 0) == 3)
+    assert(!plan.captured)
+    assert(plan.step_count() == 5)
+
+    // Exact order: 1(Capture) -> 2(Capture) -> 3(Target) -> 2(Bubble) -> 1(Bubble)
+    assert(plan.steps.index_get(0).node_id == 1 && plan.steps.index_get(0).phase.equals(EventPhase.Capture))
+    assert(plan.steps.index_get(1).node_id == 2 && plan.steps.index_get(1).phase.equals(EventPhase.Capture))
+    assert(plan.steps.index_get(2).node_id == 3 && plan.steps.index_get(2).phase.equals(EventPhase.Target))
+    assert(plan.steps.index_get(3).node_id == 2 && plan.steps.index_get(3).phase.equals(EventPhase.Bubble))
+    assert(plan.steps.index_get(4).node_id == 1 && plan.steps.index_get(4).phase.equals(EventPhase.Bubble))
+    assert(plan.steps.index_get(2).kind.equals(UiEventKind.PointerDown))
+    assert(plan.steps.index_get(2).target_id == 3)
+
+    // Functional replay: stop_propagation during Capture at node 2 halts before Target/Bubble.
+    let cap_stop = plan.replay(visitor_stop_at_panel_capture)
+    assert(cap_stop.propagation_stopped)
+    assert(!cap_stop.default_prevented)
+    assert(cap_stop.delivered.len() == 2)
+    assert(cap_stop.skipped_count == 3)
+    assert((cap_stop.stopped_at_node ?? 0) == 2)
+    assert((cap_stop.stopped_at_phase ?? EventPhase.Bubble).equals(EventPhase.Capture))
+
+    // Functional replay: prevent_default does NOT stop propagation.
+    let pref = plan.replay(visitor_prevent_default_at_target)
+    assert(!pref.propagation_stopped)
+    assert(pref.default_prevented)
+    assert(pref.delivered.len() == 5)
+    assert(pref.skipped_count == 0)
+
+    // Functional replay: prevent_default + stop_propagation during Bubble at node 2 skips root bubble.
+    let bub_stop = plan.replay(visitor_stop_and_prevent_at_bubble)
+    assert(bub_stop.propagation_stopped)
+    assert(bub_stop.default_prevented)
+    assert(bub_stop.delivered.len() == 4)
+    assert(bub_stop.skipped_count == 1)
+    assert((bub_stop.stopped_at_node ?? 0) == 2)
+    assert((bub_stop.stopped_at_phase ?? EventPhase.Capture).equals(EventPhase.Bubble))
+
+    // Imperative replay via begin_replay().
+    let mut replay = plan.begin_replay()
+    let mut visited_count: i64 = 0
+    while let Some(step) = replay.next_step() {
+        visited_count += 1
+        if step.phase.equals(EventPhase.Target) {
+            replay.prevent_default()
+            replay.stop_propagation()
+        }
+    }
+    assert(visited_count == 3)
+    assert(replay.is_default_prevented())
+    assert(replay.is_propagation_stopped())
+    let outcome = replay.finish()
+    assert(outcome.delivered.len() == 3)
+    assert(outcome.skipped_count == 2)
+    assert((outcome.stopped_at_node ?? 0) == 3)
+}
+
+@test("all event kinds classify cleanly and key/IME/wheel/focus dispatch along ancestor chains")
+fn test_event_kinds_key_ime_focus() {
+    assert(UiEventKind.PointerDown.is_pointer() && UiEventKind.Wheel.is_pointer())
+    assert(UiEventKind.HoverEnter.is_pointer() && !UiEventKind.HoverEnter.bubbles())
+    assert(UiEventKind.HoverLeave.is_pointer() && !UiEventKind.HoverLeave.bubbles())
+    assert(UiEventKind.LostPointerCapture.is_pointer() && !UiEventKind.LostPointerCapture.bubbles())
+    assert(UiEventKind.KeyDown.is_key() && UiEventKind.KeyUp.is_key() && UiEventKind.KeyDown.bubbles())
+    assert(UiEventKind.ImeCompositionStart.is_ime())
+    assert(UiEventKind.ImeCompositionUpdate.is_ime())
+    assert(UiEventKind.ImeCompositionCommit.is_ime())
+    assert(UiEventKind.FocusIn.is_focus() && UiEventKind.FocusOut.is_focus())
+
+    let mut snap = make_sample_snapshot()
+    let mut router = EventRouter.new()
+
+    // Wheel on sidebar (node 5): chain [1, 5] => 1(Cap) -> 5(Target) -> 1(Bub).
+    let wheel = router.dispatch_pointer(mut snap, 1, 250.0, 50.0, UiEventKind.Wheel)
+    assert((wheel.target_id ?? 0) == 5)
+    assert(wheel.step_count() == 3)
+    assert(wheel.steps.index_get(0).node_id == 1 && wheel.steps.index_get(0).phase.equals(EventPhase.Capture))
+    assert(wheel.steps.index_get(1).node_id == 5 && wheel.steps.index_get(1).phase.equals(EventPhase.Target))
+    assert(wheel.steps.index_get(2).node_id == 1 && wheel.steps.index_get(2).phase.equals(EventPhase.Bubble))
+
+    // KeyDown & IME composition commit targeted at button_a (node 3).
+    let key_plan = router.dispatch_targeted(mut snap, 3, UiEventKind.KeyDown)
+    assert(key_plan.step_count() == 5)
+    assert(key_plan.steps.index_get(2).kind.equals(UiEventKind.KeyDown))
+
+    let ime_start = router.dispatch_targeted(mut snap, 3, UiEventKind.ImeCompositionStart)
+    let ime_upd = router.dispatch_targeted(mut snap, 3, UiEventKind.ImeCompositionUpdate)
+    let ime_commit = router.dispatch_targeted(mut snap, 3, UiEventKind.ImeCompositionCommit)
+    assert(ime_start.step_count() == 5 && ime_start.steps.index_get(2).kind.equals(UiEventKind.ImeCompositionStart))
+    assert(ime_upd.step_count() == 5 && ime_upd.steps.index_get(2).kind.equals(UiEventKind.ImeCompositionUpdate))
+    assert(ime_commit.step_count() == 5 && ime_commit.steps.index_get(2).kind.equals(UiEventKind.ImeCompositionCommit))
+}
+
+// =============================================================================
+// 3. Automatic HoverEnter / HoverLeave LCA Diffing
+// =============================================================================
+
+@test("automatic HoverEnter and HoverLeave LCA diffing across moves, siblings, empty space, and multi-pointer")
+fn test_hover_enter_leave_diff() {
+    let mut snap = make_sample_snapshot()
+    let mut router = EventRouter.new()
+
+    // Move 1: empty -> button_a [1, 2, 3] => HoverEnter 1, 2, 3 (outermost-to-innermost).
+    let p1 = router.dispatch_pointer(mut snap, 1, 30.0, 30.0, UiEventKind.PointerMove)
+    assert(p1.hover_step_count() == 3)
+    assert(p1.hover_steps.index_get(0).kind.equals(UiEventKind.HoverEnter) && p1.hover_steps.index_get(0).node_id == 1)
+    assert(p1.hover_steps.index_get(1).kind.equals(UiEventKind.HoverEnter) && p1.hover_steps.index_get(1).node_id == 2)
+    assert(p1.hover_steps.index_get(2).kind.equals(UiEventKind.HoverEnter) && p1.hover_steps.index_get(2).node_id == 3)
+
+    // Move 2: stay inside button_a [1, 2, 3] => 0 hover diffs.
+    let p2 = router.dispatch_pointer(mut snap, 1, 35.0, 35.0, UiEventKind.PointerMove)
+    assert(p2.hover_step_count() == 0)
+
+    // Move 3: sibling button_b [1, 2, 4] => HoverLeave(3), HoverEnter(4) only!
+    let p3 = router.dispatch_pointer(mut snap, 1, 130.0, 30.0, UiEventKind.PointerMove)
+    assert(p3.hover_step_count() == 2)
+    assert(p3.hover_steps.index_get(0).kind.equals(UiEventKind.HoverLeave) && p3.hover_steps.index_get(0).node_id == 3)
+    assert(p3.hover_steps.index_get(1).kind.equals(UiEventKind.HoverEnter) && p3.hover_steps.index_get(1).node_id == 4)
+
+    // Move 4: sidebar [1, 5] => HoverLeave(4), HoverLeave(2), HoverEnter(5) (node 1 stays hovered).
+    let p4 = router.dispatch_pointer(mut snap, 1, 250.0, 50.0, UiEventKind.PointerMove)
+    assert(p4.hover_step_count() == 3)
+    assert(p4.hover_steps.index_get(0).kind.equals(UiEventKind.HoverLeave) && p4.hover_steps.index_get(0).node_id == 4)
+    assert(p4.hover_steps.index_get(1).kind.equals(UiEventKind.HoverLeave) && p4.hover_steps.index_get(1).node_id == 2)
+    assert(p4.hover_steps.index_get(2).kind.equals(UiEventKind.HoverEnter) && p4.hover_steps.index_get(2).node_id == 5)
+
+    // Independent Pointer 2 enters button_a [1, 2, 3] without affecting Pointer 1 [1, 5].
+    let p2_enter = router.dispatch_pointer(mut snap, 2, 30.0, 30.0, UiEventKind.PointerMove)
+    assert(p2_enter.hover_step_count() == 3)
+    assert(router.hovered_chain(1).len() == 2)
+    assert(router.hovered_chain(2).len() == 3)
+
+    // Move 5: Pointer 1 moves outside root (500, 500) => HoverLeave(5), HoverLeave(1) (innermost-to-outermost).
+    let p5 = router.dispatch_pointer(mut snap, 1, 500.0, 500.0, UiEventKind.PointerMove)
+    assert(p5.step_count() == 0)
+    assert(p5.hover_step_count() == 2)
+    assert(p5.hover_steps.index_get(0).kind.equals(UiEventKind.HoverLeave) && p5.hover_steps.index_get(0).node_id == 5)
+    assert(p5.hover_steps.index_get(1).kind.equals(UiEventKind.HoverLeave) && p5.hover_steps.index_get(1).node_id == 1)
+    assert(router.hovered_chain(1).len() == 0)
+
+    // Pointer 2 cancels => clears its hover chain via HoverLeave(3), HoverLeave(2), HoverLeave(1).
+    let p2_cancel = router.dispatch_pointer(mut snap, 2, 30.0, 30.0, UiEventKind.PointerCancel)
+    assert(p2_cancel.hover_step_count() == 3)
+    assert(p2_cancel.hover_steps.index_get(0).node_id == 3 && p2_cancel.hover_steps.index_get(0).kind.equals(UiEventKind.HoverLeave))
+    assert(p2_cancel.hover_steps.index_get(1).node_id == 2 && p2_cancel.hover_steps.index_get(1).kind.equals(UiEventKind.HoverLeave))
+    assert(p2_cancel.hover_steps.index_get(2).node_id == 1 && p2_cancel.hover_steps.index_get(2).kind.equals(UiEventKind.HoverLeave))
+    assert(router.hovered_chain(2).len() == 0)
+}
+
+// =============================================================================
+// 4. PointerCaptureTable & Out-of-Bounds Capture Routing
+// =============================================================================
+
+@test("PointerCaptureTable routes out-of-bounds PointerMove/PointerUp to captured node and emits LostPointerCapture on removal")
+fn test_pointer_capture_table_and_routing() {
+    let mut snap = make_sample_snapshot()
+    let mut router = EventRouter.new()
+
+    assert(router.captured_node(1) == None)
+    if let Some(_) = router.set_capture(1, 0) { assert(false) }
+    assert(router.captured_node(1) == None)
+
+    // Capture pointer 1 on button_a (node 3).
+    if let Some(_) = router.set_capture(1, 3) { assert(false) }
+    assert((router.captured_node(1) ?? 0) == 3)
+    assert(router.captures.has_capture(1))
+
+    // PointerMove completely OUTSIDE button_a and outside root (-100, -100):
+    // MUST still route directly to node 3 with captured == true!
+    let drag_oob = router.dispatch_pointer(mut snap, 1, -100.0, -100.0, UiEventKind.PointerMove)
+    assert((drag_oob.target_id ?? 0) == 3)
+    assert(drag_oob.captured)
+    assert(drag_oob.step_count() == 5)
+    assert(drag_oob.steps.index_get(2).node_id == 3 && drag_oob.steps.index_get(2).captured)
+
+    // PointerUp over sidebar (node 5 at 250, 50) STILL routes to captured node 3!
+    let up_over_sidebar = router.dispatch_pointer(mut snap, 1, 250.0, 50.0, UiEventKind.PointerUp)
+    assert((up_over_sidebar.target_id ?? 0) == 3)
+    assert(up_over_sidebar.captured)
+    assert(up_over_sidebar.steps.index_get(2).kind.equals(UiEventKind.PointerUp))
+
+    // Transferring capture from node 3 to node 4 emits LostPointerCapture for node 3.
+    let transfer_lost = router.set_capture(1, 4)
+    if let Some(lost) = transfer_lost {
+        assert(lost.kind.equals(UiEventKind.LostPointerCapture))
+        assert(lost.node_id == 3 && lost.pointer_id == 1)
+    } else {
+        assert(false)
+    }
+    assert((router.captured_node(1) ?? 0) == 4)
+
+    // Pointer 2 also captures node 4; pointer 3 captures node 5.
+    let _ = router.set_capture(2, 4)
+    let _ = router.set_capture(3, 5)
+    assert(router.captures.capture_count() == 3)
+
+    // Removing node 4 emits LostPointerCapture for BOTH pointers 1 and 2, leaving pointer 3 intact!
+    let cleanup = router.on_node_removed(4)
+    assert(cleanup.len() == 2)
+    assert(cleanup.index_get(0).kind.equals(UiEventKind.LostPointerCapture) && cleanup.index_get(0).node_id == 4 && cleanup.index_get(0).pointer_id == 1)
+    assert(cleanup.index_get(1).kind.equals(UiEventKind.LostPointerCapture) && cleanup.index_get(1).node_id == 4 && cleanup.index_get(1).pointer_id == 2)
+    assert(router.captured_node(1) == None)
+    assert(router.captured_node(2) == None)
+    assert((router.captured_node(3) ?? 0) == 5)
+
+    // After capture removed, pointer 1 over sidebar (250, 50) resumes normal hit-testing to node 5!
+    let resumed = router.dispatch_pointer(mut snap, 1, 250.0, 50.0, UiEventKind.PointerMove)
+    assert((resumed.target_id ?? 0) == 5)
+    assert(!resumed.captured)
+
+    // Explicit release_capture on pointer 3 emits LostPointerCapture for node 5.
+    let rel = router.release_capture(3)
+    if let Some(lost3) = rel {
+        assert(lost3.kind.equals(UiEventKind.LostPointerCapture))
+        assert(lost3.node_id == 5 && lost3.pointer_id == 3)
+    } else {
+        assert(false)
+    }
+    assert(router.captures.capture_count() == 0)
+    if let Some(_) = router.release_capture(3) { assert(false) }
+}
+
+// =============================================================================
+// 5. FocusTraversalManager & FocusOut/FocusIn Transition
+// =============================================================================
+
+@test("FocusTraversalManager orders positive tab_index ascending then 0 by order, skips negative/disabled/invisible, wraps cleanly")
+fn test_focus_traversal_manager() {
+    let mut fm = FocusTraversalManager.new()
+
+    // Reject node_id == 0.
+    assert(!fm.register(0, 0, 0, false, true))
+
+    // Register mixed nodes:
+    // Positive tab_index:
+    //   node 30: tab_index=2, order=0
+    //   node 10: tab_index=1, order=5
+    //   node 20: tab_index=1, order=2  (comes BEFORE node 10 due to lower order!)
+    // Zero tab_index:
+    //   node 40: tab_index=0, order=10
+    //   node 50: tab_index=0, order=3  (comes BEFORE node 40 due to lower order!)
+    // Skipped:
+    //   node 60: tab_index=-1 (programmatically focusable only)
+    //   node 70: tab_index=1, disabled=true
+    //   node 80: tab_index=0, visible=false
+    assert(fm.register(30, 2, 0, false, true))
+    assert(fm.register(10, 1, 5, false, true))
+    assert(fm.register(20, 1, 2, false, true))
+    assert(fm.register(40, 0, 10, false, true))
+    assert(fm.register(50, 0, 3, false, true))
+    assert(fm.register(60, -1, 1, false, true))
+    assert(fm.register(70, 1, 0, true, true))
+    assert(fm.register(80, 0, 0, false, false))
+
+    // Expected order: [20, 10, 30, 50, 40]
+    let stops = fm.ordered_tab_stops()
+    assert(stops.len() == 5)
+    assert(stops.index_get(0) == 20)
+    assert(stops.index_get(1) == 10)
+    assert(stops.index_get(2) == 30)
+    assert(stops.index_get(3) == 50)
+    assert(stops.index_get(4) == 40)
+
+    // Forward traversal + wrap-around.
+    let (p0, n0) = fm.focus_next()
+    assert(p0 == None && (n0 ?? 0) == 20)
+    let (p1, n1) = fm.focus_next()
+    assert((p1 ?? 0) == 20 && (n1 ?? 0) == 10)
+    let (p2, n2) = fm.focus_next()
+    assert((p2 ?? 0) == 10 && (n2 ?? 0) == 30)
+    let (p3, n3) = fm.focus_next()
+    assert((p3 ?? 0) == 30 && (n3 ?? 0) == 50)
+    let (p4, n4) = fm.focus_next()
+    assert((p4 ?? 0) == 50 && (n4 ?? 0) == 40)
+    // Wrap last (40) -> first (20)
+    let (p5, n5) = fm.focus_next()
+    assert((p5 ?? 0) == 40 && (n5 ?? 0) == 20)
+
+    // Backward traversal + wrap-around: 20 -> 40 -> 50.
+    let (bp0, bn0) = fm.focus_prev()
+    assert((bp0 ?? 0) == 20 && (bn0 ?? 0) == 40)
+    let (bp1, bn1) = fm.focus_prev()
+    assert((bp1 ?? 0) == 40 && (bn1 ?? 0) == 50)
+
+    // Programmatic focus on tab_index = -1 succeeds; disabled/invisible rejected.
+    let (sp0, sn0) = fm.set_focus(60)
+    assert((sp0 ?? 0) == 50 && (sn0 ?? 0) == 60)
+    let (sp_dis, sn_dis) = fm.set_focus(70)
+    assert((sp_dis ?? 0) == 60 && (sn_dis ?? 0) == 60)
+    let (sp_hid, sn_hid) = fm.set_focus(80)
+    assert((sp_hid ?? 0) == 60 && (sn_hid ?? 0) == 60)
+
+    // Tabbing forward from a non-sequential node (60) enters at first stop (20).
+    let (from_neg_p, from_neg_n) = fm.focus_next()
+    assert((from_neg_p ?? 0) == 60 && (from_neg_n ?? 0) == 20)
+
+    // Dynamic disable & unregister.
+    assert(fm.set_disabled(10, true))
+    let (after_dis_p, after_dis_n) = fm.focus_next()
+    assert((after_dis_p ?? 0) == 20 && (after_dis_n ?? 0) == 30)
+
+    let (unreg_p, unreg_n) = fm.unregister(30)
+    assert((unreg_p ?? 0) == 30 && unreg_n == None)
+    assert(fm.current_focus() == None)
+
+    // Focus transition dispatch on LayoutSnapshot produces FocusOut then FocusIn.
+    let mut snap = make_sample_snapshot()
+    let router = EventRouter.new()
+    let transition = router.dispatch_focus_transition(mut snap, Some(3), Some(5))
+    // Node 3 chain [1,2,3] => 5 steps of FocusOut; Node 5 chain [1,5] => 3 steps of FocusIn.
+    assert(transition.len() == 8)
+    assert(transition.index_get(0).kind.equals(UiEventKind.FocusOut) && transition.index_get(0).node_id == 1)
+    assert(transition.index_get(2).kind.equals(UiEventKind.FocusOut) && transition.index_get(2).node_id == 3 && transition.index_get(2).phase.equals(EventPhase.Target))
+    assert(transition.index_get(5).kind.equals(UiEventKind.FocusIn) && transition.index_get(5).node_id == 1 && transition.index_get(5).phase.equals(EventPhase.Capture))
+    assert(transition.index_get(6).kind.equals(UiEventKind.FocusIn) && transition.index_get(6).node_id == 5 && transition.index_get(6).phase.equals(EventPhase.Target))
+    assert(transition.index_get(7).kind.equals(UiEventKind.FocusIn) && transition.index_get(7).node_id == 1 && transition.index_get(7).phase.equals(EventPhase.Bubble))
+}
+
+// =============================================================================
+// 6. ChordKeymapRouter (Single-Stroke, Two-Stroke Chords, Scope Priority & Timeout)
+// =============================================================================
+
+@test("ChordKeymapRouter handles single-stroke, two-stroke chords, scope priority, and pending timeout")
+fn test_chord_keymap_router() {
+    let key_s: u32 = 115 // 's'
+    let key_k: u32 = 107 // 'k'
+    let key_c: u32 = 99  // 'c'
+    let key_z: u32 = 122 // 'z'
+
+    let cmd_s = KeyStroke.new(key_s, KEY_MOD_CMD)
+    let cmd_k = KeyStroke.new(key_k, KEY_MOD_CMD)
+    let cmd_c = KeyStroke.new(key_c, KEY_MOD_CMD)
+
+    let mut km = ChordKeymapRouter.new(500)
+    assert(km.chord_timeout_ms() == 500)
+
+    // Single-stroke global vs scoped override.
+    assert(km.bind_single(cmd_s, "", 0, "file.save"))
+    assert(km.bind_single(cmd_s, "editor", 0, "editor.save_buffer"))
+
+    // Two-stroke chords:
+    //   Global: Cmd+K then Cmd+S => "prefs.open_shortcuts"
+    //   Editor: Cmd+K then Cmd+S => "editor.save_without_format"
+    //   Editor: Cmd+K then Cmd+C => "editor.comment_line"
+    assert(km.bind_chord(cmd_k, cmd_s, "", 0, "prefs.open_shortcuts"))
+    assert(km.bind_chord(cmd_k, cmd_s, "editor", 0, "editor.save_without_format"))
+    assert(km.bind_chord(cmd_k, cmd_c, "editor", 0, "editor.comment_line"))
+
+    // Global single-stroke Cmd+K (lower scope rank than editor's Cmd+K chord).
+    assert(km.bind_single(cmd_k, "", -10, "global.clear_console"))
+
+    // 1. Single-stroke scope priority.
+    let m_editor = km.feed_key(key_s, KEY_MOD_CMD, 100, "editor")
+    assert((m_editor.matched_command() ?? "") == "editor.save_buffer")
+
+    let m_term = km.feed_key(key_s, KEY_MOD_CMD, 110, "terminal")
+    assert((m_term.matched_command() ?? "") == "file.save")
+
+    // 2. Two-stroke chord within timeout (editor scope beats global chord).
+    let c1 = km.feed_key(key_k, KEY_MOD_CMD, 1000, "editor")
+    assert(c1.is_pending())
+    assert(km.is_pending_chord(1200))
+    assert(km.is_pending_chord(1499))
+    assert(!km.is_pending_chord(1500))
+
+    let c2 = km.feed_key(key_s, KEY_MOD_CMD, 1400, "editor")
+    assert((c2.matched_command() ?? "") == "editor.save_without_format")
+    assert(!km.is_pending_chord(1400))
+
+    // 3. Same two-stroke chord in "terminal" falls back to global chord.
+    let g1 = km.feed_key(key_k, KEY_MOD_CMD, 2000, "terminal")
+    assert(g1.is_pending())
+    let g2 = km.feed_key(key_s, KEY_MOD_CMD, 2100, "terminal")
+    assert((g2.matched_command() ?? "") == "prefs.open_shortcuts")
+
+    // 4. Pending chord timeout: after >= 500ms, Cmd+K expires and Cmd+S evaluates fresh!
+    let t1 = km.feed_key(key_k, KEY_MOD_CMD, 3000, "editor")
+    assert(t1.is_pending())
+    let t2 = km.feed_key(key_s, KEY_MOD_CMD, 3500, "editor")
+    assert((t2.matched_command() ?? "") == "editor.save_buffer")
+
+    // 5. Unmatched second key within timeout cancels chord cleanly and returns None.
+    let f1 = km.feed_key(key_k, KEY_MOD_CMD, 4000, "editor")
+    assert(f1.is_pending())
+    let f2 = km.feed_key(key_z, KEY_MOD_CMD, 4100, "editor")
+    assert(f2.is_none())
+    assert(!km.is_pending_chord(4100))
+
+    // 6. Priority override within the same scope.
+    assert(km.bind_single(KeyStroke.new(key_z, KEY_MOD_CTRL | KEY_MOD_SHIFT), "editor", 5, "editor.low_prio"))
+    assert(km.bind_single(KeyStroke.new(key_z, KEY_MOD_CTRL | KEY_MOD_SHIFT), "editor", 20, "editor.high_prio"))
+    let p_res = km.feed_key(key_z, KEY_MOD_CTRL | KEY_MOD_SHIFT, 5000, "editor")
+    assert((p_res.matched_command() ?? "") == "editor.high_prio")
+
+    // 7. Unbind removes target command cleanly.
+    assert(km.unbind_command("editor.high_prio") == 1)
+    let p_after = km.feed_key(key_z, KEY_MOD_CTRL | KEY_MOD_SHIFT, 5100, "editor")
+    assert((p_after.matched_command() ?? "") == "editor.low_prio")
+
+    // 8. Unbound key returns None.
+    let miss = km.feed_key(key_z, KEY_MOD_ALT | KEY_MOD_NONE, 5200, "editor")
+    assert(miss.is_none())
+
+    // 9. Clock rewind expires pending chord; clear_pending_chord resets state explicitly.
+    assert(km.feed_key(key_k, KEY_MOD_CMD, 6000, "editor").is_pending())
+    let rewound = km.feed_key(key_s, KEY_MOD_CMD, 5900, "editor")
+    assert((rewound.matched_command() ?? "") == "editor.save_buffer")
+    assert(km.feed_key(key_k, KEY_MOD_CMD, 7000, "editor").is_pending())
+    km.clear_pending_chord()
+    assert(!km.is_pending_chord(7050))
+}
+
+@test("edge cases: hover pruning on node removal, detached captured node routing, and empty focus table")
+fn test_edge_cases() {
+    let mut snap = make_sample_snapshot()
+    let mut router = EventRouter.new()
+
+    // Hover button_a [1, 2, 3] with pointer 1, then remove intermediate parent 2:
+    // hover chain must truncate to [1].
+    let _ = router.dispatch_pointer(mut snap, 1, 30.0, 30.0, UiEventKind.PointerMove)
+    assert(router.hovered_chain(1).len() == 3)
+    let _ = router.on_node_removed(2)
+    let trimmed = router.hovered_chain(1)
+    assert(trimmed.len() == 1 && trimmed.index_get(0) == 1)
+
+    // Captured node missing from snapshot still routes directly at Target phase.
+    let _ = router.set_capture(9, 777)
+    let detached = router.dispatch_pointer(mut snap, 9, 0.0, 0.0, UiEventKind.PointerMove)
+    assert((detached.target_id ?? 0) == 777 && detached.captured)
+    assert(detached.step_count() == 1)
+    assert(detached.steps.index_get(0).node_id == 777 && detached.steps.index_get(0).phase.equals(EventPhase.Target))
+
+    // FocusTraversalManager with zero eligible stops clears focus cleanly.
+    let mut fm = FocusTraversalManager.new()
+    assert(fm.register(10, 0, 0, true, true))
+    assert(fm.register(11, -1, 1, false, true))
+    let (ep1, en1) = fm.focus_next()
+    assert(ep1 == None && en1 == None)
+    let (ep2, en2) = fm.focus_prev()
+    assert(ep2 == None && en2 == None)
+
+    // Standalone PointerCaptureTable sanity.
+    let mut tbl = PointerCaptureTable.new()
+    let _ = tbl.set_capture(4, 100)
+    assert((tbl.captured_node(4) ?? 0) == 100)
+    let lost = tbl.on_node_removed(100)
+    assert(lost.len() == 1 && lost.index_get(0).kind.equals(UiEventKind.LostPointerCapture))
+    assert(tbl.capture_count() == 0)
+}
