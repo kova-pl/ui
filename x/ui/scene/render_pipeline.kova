@@ -1,0 +1,413 @@
+//! Single-pass deterministic z-ordered culling and painting pipeline:
+//! RetainedScene + LayoutSnapshot -> Frustum & Damage Culling -> DisplayList.
+package x.ui.scene.render_pipeline
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.ui.frame_arena.{FrameScratch}
+import x.ui.layout.layout_contract.{LayoutSnapshot, LayoutBoxC}
+import x.ui.scene.display_list.{
+    DisplayList, DisplayListError, PaintRect, PaintClip, PaintBorder, PaintTextRun,
+}
+import x.ui.scene.retained_scene.{
+    SceneGraph, SceneNode, DamageRect, node_id_to_layout_u32,
+}
+
+fn rp_finite_f32(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+pub struct RenderViewport {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+}
+
+impl RenderViewport {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> RenderViewport {
+        return RenderViewport { x: x, y: y, width: width, height: height }
+    }
+
+    pub fn as_rect(self) -> DamageRect {
+        return DamageRect.from_xywh(self.x, self.y, self.width, self.height)
+    }
+}
+
+pub struct RenderFrameStats {
+    pub visited_nodes: i64 = 0,
+    pub painted_nodes: i64 = 0,
+    pub culled_nodes: i64 = 0,
+    pub emitted_ops: i64 = 0,
+    pub tape_digest: u64 = 0,
+    pub scratch_bytes: i64 = 0,
+}
+
+pub struct RenderFrameResult {
+    pub display_list: DisplayList,
+    pub stats: RenderFrameStats,
+}
+
+struct OrderedEntry {
+    node_id: u64,
+    z_order: i32,
+    order_idx: i64,
+}
+
+fn stable_sort_entries(mut items: Vec[OrderedEntry]) {
+    let n = items.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = items.index_get(i)
+        let mut j = i - 1
+        while j >= 0 {
+            let cur = items.index_get(j)
+            if cur.z_order > key.z_order ||
+                (cur.z_order == key.z_order && cur.order_idx > key.order_idx) {
+                let _ = items.set(j + 1, cur)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        let _ = items.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn collect_ordered_ids(
+    mut scene: SceneGraph,
+    mut snapshot: LayoutSnapshot,
+    move raw_ids: Vec[u64],
+) -> Vec[u64] {
+    let n = raw_ids.len()
+    if n <= 1 { return raw_ids }
+    let mut entries = Vec[OrderedEntry].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        let id = raw_ids.index_get(i)
+        let mut z: i32 = 0
+        if let Some(node) = scene.get_node(id) {
+            let mut box_z: i32 = 0
+            if let Some(lid) = node_id_to_layout_u32(id) {
+                if let Some(b) = snapshot.get(lid) {
+                    box_z = b.z_index
+                }
+            }
+            z = node.effective_z(box_z)
+        }
+        entries.push(OrderedEntry { node_id: id, z_order: z, order_idx: i })
+        i += 1
+    }
+    stable_sort_entries(mut entries)
+    let mut sorted = Vec[u64].with_capacity(n)
+    i = 0
+    while i < n {
+        sorted.push(entries.index_get(i).node_id)
+        i += 1
+    }
+    return sorted
+}
+
+fn resolve_local_clip(node: SceneNode, b: LayoutBoxC) -> PaintClip {
+    if (b.flags & 2) != 0 {
+        return PaintClip {
+            x: b.content_x,
+            y: b.content_y,
+            width: b.content_width,
+            height: b.content_height,
+            corner_radius: node.style.corner_radius,
+        }
+    }
+    if b.content_width > 0.0 || b.content_height > 0.0 {
+        return PaintClip {
+            x: b.content_x,
+            y: b.content_y,
+            width: b.content_width,
+            height: b.content_height,
+            corner_radius: node.style.corner_radius,
+        }
+    }
+    return PaintClip {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        corner_radius: node.style.corner_radius,
+    }
+}
+
+fn has_paintable_style(node: SceneNode) -> bool {
+    if (node.style.background_rgba & 255) != 0 { return true }
+    if (node.style.border_rgba & 255) != 0 && node.style.border_width > 0.0 { return true }
+    if byte_len(node.style.text) > 0 && (node.style.text_color_rgba & 255) != 0 { return true }
+    return false
+}
+
+pub struct SceneRenderer {
+    pub initial_op_capacity: i64 = 64,
+}
+
+impl SceneRenderer {
+    pub fn new() -> SceneRenderer {
+        return SceneRenderer { initial_op_capacity: 64 }
+    }
+
+    fn emit_node_paint(
+        self,
+        node: SceneNode,
+        b: LayoutBoxC,
+        mut list: DisplayList,
+    ) -> Result[bool, DisplayListError] {
+        let mut emitted = false
+        if (node.style.background_rgba & 255) != 0 && b.width > 0.0 && b.height > 0.0 {
+            list.fill_rect(PaintRect {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+                color_rgba: node.style.background_rgba,
+                corner_radius: node.style.corner_radius,
+            })?
+            emitted = true
+        }
+        if (node.style.border_rgba & 255) != 0 && node.style.border_width > 0.0 &&
+            b.width > 0.0 && b.height > 0.0 {
+            list.stroke_rect(PaintBorder {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+                color_rgba: node.style.border_rgba,
+                stroke_width: node.style.border_width,
+                corner_radius: node.style.corner_radius,
+            })?
+            emitted = true
+        }
+        if byte_len(node.style.text) > 0 && (node.style.text_color_rgba & 255) != 0 {
+            list.draw_text_run(PaintTextRun {
+                x: b.x + node.style.text_offset_x,
+                y: b.y + node.style.text_offset_y,
+                color_rgba: node.style.text_color_rgba,
+                font_size: node.style.font_size,
+                text: node.style.text,
+            })?
+            emitted = true
+        }
+        return Ok(emitted)
+    }
+
+    fn render_node(
+        self,
+        node_id: u64,
+        mut scene: SceneGraph,
+        mut snapshot: LayoutSnapshot,
+        active_clip: DamageRect,
+        acc_scroll_x: f32,
+        acc_scroll_y: f32,
+        mut list: DisplayList,
+        mut stats: RenderFrameStats,
+    ) -> Result[void, DisplayListError] {
+        let node = scene.get_node(node_id) ?? { return Ok(void) }
+        stats.visited_nodes += 1
+
+        if !node.visible || !rp_finite_f32(node.opacity) || node.opacity <= 0.0 {
+            return Ok(void)
+        }
+        let lid = node_id_to_layout_u32(node.node_id) ?? { return Ok(void) }
+        let b = snapshot.get(lid) ?? { return Ok(void) }
+        if (b.flags & 1) == 0 {
+            return Ok(void)
+        }
+
+        let screen_bounds = DamageRect.from_xywh(
+            b.x - acc_scroll_x,
+            b.y - acc_scroll_y,
+            b.width,
+            b.height,
+        )
+        let self_in_view = active_clip.intersects(screen_bounds)
+        let clips = node.clips_children || (b.flags & 2) != 0
+        let has_children = node.child_count > 0
+
+        let mut child_clip = active_clip
+        let mut local_clip = PaintClip {}
+        if clips {
+            local_clip = resolve_local_clip(node, b)
+            let screen_clip = DamageRect.from_xywh(
+                local_clip.x - acc_scroll_x,
+                local_clip.y - acc_scroll_y,
+                local_clip.width,
+                local_clip.height,
+            )
+            child_clip = active_clip.intersect(screen_clip)
+            if !self_in_view && child_clip.is_empty() {
+                stats.culled_nodes += 1
+                return Ok(void)
+            }
+        } else if !self_in_view && !has_children {
+            stats.culled_nodes += 1
+            return Ok(void)
+        }
+
+        let mut clamped_opacity = node.opacity
+        if clamped_opacity > 1.0 { clamped_opacity = 1.0 }
+        let push_op_layer = clamped_opacity < 1.0
+        let opacity_mark = list.op_count()
+        if push_op_layer {
+            list.push_opacity(clamped_opacity)?
+        }
+
+        if self_in_view {
+            if has_paintable_style(node) {
+                let emitted = self.emit_node_paint(node, b, mut list)?
+                if emitted {
+                    stats.painted_nodes += 1
+                }
+            }
+        } else if !has_children || has_paintable_style(node) {
+            stats.culled_nodes += 1
+        }
+
+        if has_children && (!clips || !child_clip.is_empty()) {
+            let clip_mark = list.op_count()
+            if clips {
+                list.push_clip(local_clip)?
+            }
+
+            let has_scroll = node.scroll_x != 0.0 || node.scroll_y != 0.0
+            let transform_mark = list.op_count()
+            if has_scroll {
+                list.push_transform(0.0 - node.scroll_x, 0.0 - node.scroll_y, 1.0, 1.0)?
+            }
+
+            let raw_children = scene.children_of(node_id)
+            let ordered_children = collect_ordered_ids(mut scene, mut snapshot, move raw_children)
+            let mut i: i64 = 0
+            while i < ordered_children.len() {
+                let cid = ordered_children.index_get(i)
+                self.render_node(
+                    cid,
+                    mut scene,
+                    mut snapshot,
+                    child_clip,
+                    acc_scroll_x + node.scroll_x,
+                    acc_scroll_y + node.scroll_y,
+                    mut list,
+                    mut stats,
+                )?
+                i += 1
+            }
+
+            if has_scroll {
+                if !list.rollback_empty_push(transform_mark) {
+                    list.pop_transform()?
+                }
+            }
+            if clips {
+                if !list.rollback_empty_push(clip_mark) {
+                    list.pop_clip()?
+                }
+            }
+        }
+
+        if push_op_layer {
+            if !list.rollback_empty_push(opacity_mark) {
+                list.pop_opacity()?
+            }
+        }
+        return Ok(void)
+    }
+
+    fn render_internal(
+        self,
+        mut scene: SceneGraph,
+        mut snapshot: LayoutSnapshot,
+        cull_rect: DamageRect,
+        emit_outer_clip: bool,
+        mut scratch: FrameScratch,
+    ) -> Result[RenderFrameResult, DisplayListError] {
+        scratch.begin_frame()
+        let mut list = DisplayList.with_capacity(self.initial_op_capacity)
+        let mut stats = RenderFrameStats {}
+
+        if !cull_rect.is_empty() {
+            let outer_mark = list.op_count()
+            if emit_outer_clip {
+                list.push_clip(PaintClip {
+                    x: cull_rect.x,
+                    y: cull_rect.y,
+                    width: cull_rect.width,
+                    height: cull_rect.height,
+                    corner_radius: 0.0,
+                })?
+            }
+
+            let raw_roots = scene.root_ids()
+            let ordered_roots = collect_ordered_ids(mut scene, mut snapshot, move raw_roots)
+            let mut i: i64 = 0
+            while i < ordered_roots.len() {
+                let rid = ordered_roots.index_get(i)
+                self.render_node(
+                    rid,
+                    mut scene,
+                    mut snapshot,
+                    cull_rect,
+                    0.0,
+                    0.0,
+                    mut list,
+                    mut stats,
+                )?
+                i += 1
+            }
+
+            if emit_outer_clip {
+                if !list.rollback_empty_push(outer_mark) {
+                    list.pop_clip()?
+                }
+            }
+        }
+
+        let digest_res = list.finalize_with_scratch(mut scratch)
+        scratch.end_frame()
+        let digest = digest_res?
+        stats.emitted_ops = list.op_count()
+        stats.tape_digest = digest
+        stats.scratch_bytes = list.scratch_bytes()
+        return Ok(RenderFrameResult { display_list: move list, stats: stats })
+    }
+
+    pub fn render(
+        self,
+        mut scene: SceneGraph,
+        mut snapshot: LayoutSnapshot,
+        viewport: RenderViewport,
+        mut scratch: FrameScratch,
+    ) -> Result[RenderFrameResult, DisplayListError] {
+        return self.render_internal(
+            mut scene,
+            mut snapshot,
+            viewport.as_rect(),
+            false,
+            mut scratch,
+        )
+    }
+
+    pub fn render_damage(
+        self,
+        mut scene: SceneGraph,
+        mut snapshot: LayoutSnapshot,
+        viewport: RenderViewport,
+        damage: DamageRect,
+        mut scratch: FrameScratch,
+    ) -> Result[RenderFrameResult, DisplayListError] {
+        let clipped_damage = viewport.as_rect().intersect(damage)
+        return self.render_internal(
+            mut scene,
+            mut snapshot,
+            clipped_damage,
+            true,
+            mut scratch,
+        )
+    }
+}
