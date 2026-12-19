@@ -61,3 +61,179 @@ std::shared_ptr<Gtk4PortalBackend> make_gtk4_portal_backend(GDBusConnection* con
 Gtk4Appearance Gtk4NativeHost::portal_appearance() const { const auto s = read_portal_settings(kAppearanceNs); Gtk4Appearance out; if (s.status != Gtk4PortalStatus::Success) { return out; } if (const auto* sc = portal_val<uint32_t>(s, "color-scheme")) { if (*sc == 1) out.color_scheme = Gtk4ColorScheme::Dark; else if (*sc == 2) out.color_scheme = Gtk4ColorScheme::Light; }
 if (const auto* rgb = portal_val<std::array<double, 3>>(s, "accent-color"); rgb && std::ranges::all_of(*rgb, [](double c) { return c >= 0 && c <= 1; })) out.accent_color = *rgb; if (const auto* ct = portal_val<uint32_t>(s, "contrast")) out.high_contrast = *ct == 1; if (const auto* rm = portal_val<uint32_t>(s, "reduced-motion")) { out.reduced_motion = *rm == 1; } return out; }
 } // namespace kova::ui_host
+
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+constexpr uint32_t kKovaDialogOpenFile = 0;
+constexpr uint32_t kKovaDialogOpenMultiple = 1;
+constexpr uint32_t kKovaDialogOpenDirectory = 2;
+constexpr uint32_t kKovaDialogSaveFile = 3;
+
+constexpr int32_t kKovaDialogAccepted = 0;
+constexpr int32_t kKovaDialogCancelled = 1;
+constexpr int32_t kKovaDialogUnavailable = 2;
+constexpr int32_t kKovaDialogError = -1;
+constexpr int32_t kKovaDialogBufferTooSmall = -2;
+
+int32_t gtk4_write_dialog_payload(
+    std::string_view payload,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len,
+    int32_t ok_status) noexcept {
+    if (out_len != nullptr) {
+        *out_len = payload.size();
+    }
+    if (payload.empty()) {
+        if (out_buf != nullptr && out_cap > 0) {
+            out_buf[0] = '\0';
+        }
+        return ok_status;
+    }
+    if (out_buf == nullptr || payload.size() > out_cap) {
+        return ok_status == kKovaDialogError ? kKovaDialogError : kKovaDialogBufferTooSmall;
+    }
+    std::memcpy(out_buf, payload.data(), payload.size());
+    if (payload.size() < out_cap) {
+        out_buf[payload.size()] = '\0';
+    }
+    return ok_status;
+}
+
+bool gtk4_is_headless_env() noexcept {
+    const char* headless = std::getenv("KOVA_HEADLESS");
+    if (headless != nullptr && headless[0] == '1' && headless[1] == '\0') {
+        return true;
+    }
+    const char* display = std::getenv("DISPLAY");
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    const bool has_x11 = display != nullptr && display[0] != '\0';
+    const bool has_wayland = wayland != nullptr && wayland[0] != '\0';
+    return !has_x11 && !has_wayland;
+}
+
+} // namespace
+
+extern "C" int32_t kova_gtk4_show_file_dialog(
+    uint32_t mode,
+    const char* title_utf8,
+    const char* default_dir_utf8,
+    const char* default_name_utf8,
+    const char* filters_spec_utf8,
+    uint32_t flags,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len) noexcept {
+    if (out_len != nullptr) {
+        *out_len = 0;
+    }
+    if (mode > kKovaDialogSaveFile) {
+        return gtk4_write_dialog_payload("invalid file dialog mode", out_buf, out_cap, out_len, kKovaDialogError);
+    }
+    if (gtk4_is_headless_env()) {
+        return kKovaDialogUnavailable;
+    }
+#if !defined(KOVA_HAVE_GTK4)
+    (void)title_utf8;
+    (void)default_dir_utf8;
+    (void)default_name_utf8;
+    (void)filters_spec_utf8;
+    (void)flags;
+    return kKovaDialogUnavailable;
+#else
+    (void)filters_spec_utf8;
+    (void)flags;
+    try {
+        if (!gtk_init_check()) {
+            return kKovaDialogUnavailable;
+        }
+        kova::ui_host::Gtk4FileDialogRequest req;
+        switch (mode) {
+            case kKovaDialogOpenFile: req.mode = kova::ui_host::Gtk4FileDialogMode::Open; break;
+            case kKovaDialogOpenMultiple: req.mode = kova::ui_host::Gtk4FileDialogMode::OpenMultiple; break;
+            case kKovaDialogOpenDirectory: req.mode = kova::ui_host::Gtk4FileDialogMode::SelectFolder; break;
+            case kKovaDialogSaveFile: req.mode = kova::ui_host::Gtk4FileDialogMode::Save; break;
+            default:
+                return gtk4_write_dialog_payload("invalid file dialog mode", out_buf, out_cap, out_len, kKovaDialogError);
+        }
+        if (title_utf8 != nullptr && title_utf8[0] != '\0') {
+            req.title = title_utf8;
+        }
+        if (default_dir_utf8 != nullptr && default_dir_utf8[0] != '\0') {
+            std::string_view dir_sv(default_dir_utf8);
+            if (dir_sv.find("://") != std::string_view::npos) {
+                req.initial_folder_uri = std::string(dir_sv);
+            } else {
+                std::unique_ptr<char, decltype(&g_free)> uri(
+                    g_filename_to_uri(default_dir_utf8, nullptr, nullptr), g_free);
+                if (uri) {
+                    req.initial_folder_uri = uri.get();
+                }
+            }
+        }
+        if (default_name_utf8 != nullptr && default_name_utf8[0] != '\0') {
+            req.suggested_name = default_name_utf8;
+        }
+
+        auto backend = kova::ui_host::make_gtk4_portal_backend(nullptr);
+        GtkWidget* parent = gtk_window_new();
+        if (parent == nullptr) {
+            return kKovaDialogUnavailable;
+        }
+        GMainLoop* loop = g_main_loop_new(nullptr, FALSE);
+        kova::ui_host::Gtk4FileDialogResult portal_res{};
+        bool finished = false;
+        backend->choose_file(std::move(req), parent, [&](kova::ui_host::Gtk4FileDialogResult r) {
+            portal_res = std::move(r);
+            finished = true;
+            if (g_main_loop_is_running(loop)) {
+                g_main_loop_quit(loop);
+            }
+        });
+        if (!finished) {
+            g_main_loop_run(loop);
+        }
+        g_main_loop_unref(loop);
+        gtk_window_destroy(GTK_WINDOW(parent));
+
+        if (portal_res.status == kova::ui_host::Gtk4PortalStatus::Cancelled) {
+            return kKovaDialogCancelled;
+        }
+        if (portal_res.status == kova::ui_host::Gtk4PortalStatus::Unavailable) {
+            return kKovaDialogUnavailable;
+        }
+        if (portal_res.status != kova::ui_host::Gtk4PortalStatus::Success) {
+            const std::string err = portal_res.error.empty() ? "GTK4 file dialog failed" : portal_res.error;
+            return gtk4_write_dialog_payload(err, out_buf, out_cap, out_len, kKovaDialogError);
+        }
+        std::string payload;
+        bool first = true;
+        for (const auto& uri : portal_res.uris) {
+            std::string path = uri;
+            if (uri.rfind("file://", 0) == 0) {
+                std::unique_ptr<char, decltype(&g_free)> local(
+                    g_filename_from_uri(uri.c_str(), nullptr, nullptr), g_free);
+                if (local && local.get()[0] != '\0') {
+                    path = local.get();
+                }
+            }
+            if (!path.empty()) {
+                if (!first) {
+                    payload.push_back('\0');
+                }
+                payload.append(path);
+                first = false;
+            }
+        }
+        if (payload.empty()) {
+            return gtk4_write_dialog_payload("GTK4 file dialog returned no paths", out_buf, out_cap, out_len, kKovaDialogError);
+        }
+        return gtk4_write_dialog_payload(payload, out_buf, out_cap, out_len, kKovaDialogAccepted);
+    } catch (...) {
+        return gtk4_write_dialog_payload("unhandled exception in GTK4 file dialog", out_buf, out_cap, out_len, kKovaDialogError);
+    }
+#endif
+}
