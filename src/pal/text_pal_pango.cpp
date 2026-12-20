@@ -2,6 +2,7 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <pango/pangocairo.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -38,8 +39,12 @@ bool next_u8_cp(const uint8_t* s, size_t len, size_t& i, uint32_t& cp) {
         i += 3; return cp >= 0x10000u && cp <= 0x10ffffu; }
     return false; }
 int pu(float v) { return static_cast<int>(std::clamp(double{v} * kPS, -double{G_MAXINT}, double{G_MAXINT})); }
+std::atomic<int32_t> g_test_fail_copy_pod_after{-1};
+std::atomic<bool> g_test_fail_font_create{false};
 PangoLayout* tl_layout(PangoDirection dir = PANGO_DIRECTION_NEUTRAL) {
-    static thread_local PangoFontMap* fm = pango_cairo_font_map_new(); PangoContext* ctx = pango_font_map_create_context(fm);
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
+    static thread_local PangoFontMap* fm = pango_cairo_font_map_new(); if (!fm) return nullptr;
+    PangoContext* ctx = pango_font_map_create_context(fm); if (!ctx) return nullptr;
     pango_context_set_round_glyph_positions(ctx, FALSE); if (dir != PANGO_DIRECTION_NEUTRAL) pango_context_set_base_dir(ctx, dir);
     PangoLayout* lay = pango_layout_new(ctx); g_object_unref(ctx);
     if (dir != PANGO_DIRECTION_NEUTRAL) pango_layout_set_auto_dir(lay, FALSE); return lay; } cairo_t* tl_outline_cr() {
@@ -67,16 +72,63 @@ float sim_adv(std::string_view sv, uint32_t tok, float sz) { if (sv.empty()) ret
     const float u = (tok == 4u) ? (sz * 0.6f) : (sz * 0.5f); size_t off = 0; uint32_t cp = 0;
     if (!next_u8_cp(reinterpret_cast<const uint8_t*>(sv.data()), sv.size(), off, cp)) return u;
     return (kova_uax_codepoint_props(cp) & 1u) ? sz : u; }
-template <class T> T* copy_pod(const std::vector<T>& v) { if (v.empty()) return nullptr;
-    auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T))); if (p) std::memcpy(p, v.data(), v.size() * sizeof(T)); return p; }
+template <class T> bool copy_pod(T*& dst, const std::vector<T>& v) {
+    if (v.empty()) {
+        dst = nullptr;
+        return true;
+    }
+    int32_t fail_after = g_test_fail_copy_pod_after.load(std::memory_order_relaxed);
+    if (fail_after >= 0) {
+        if (fail_after == 0) {
+            g_test_fail_copy_pod_after.store(-1, std::memory_order_relaxed);
+            return false;
+        }
+        g_test_fail_copy_pod_after.store(fail_after - 1, std::memory_order_relaxed);
+    }
+    auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T)));
+    if (!p) return false;
+    std::memcpy(p, v.data(), v.size() * sizeof(T));
+    dst = p;
+    return true;
+}
+bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh,
+                    const std::vector<kova_pal_line_metrics_c_t>& lines,
+                    const std::vector<kova_pal_cluster_cell_c_t>& cells,
+                    const std::vector<kova_ui_rect_c_t>& boxes,
+                    const std::vector<uint8_t>& outlines) {
+    if (lines.size() > UINT32_MAX || cells.size() > UINT32_MAX ||
+        boxes.size() > UINT32_MAX || outlines.size() > UINT32_MAX ||
+        !copy_pod(out->lines, lines) || !copy_pod(out->cells, cells) ||
+        !copy_pod(out->boxes, boxes) || !copy_pod(out->outline_bytes, outlines)) {
+        kova_pal_shaped_paragraph_free(out);
+        return false;
+    }
+    out->bounds_w = bw;
+    out->bounds_h = bh;
+    out->line_count = static_cast<uint32_t>(lines.size());
+    out->cell_count = static_cast<uint32_t>(cells.size());
+    out->box_count = static_cast<uint32_t>(boxes.size());
+    out->outline_byte_len = static_cast<uint32_t>(outlines.size());
+    return true;
+}
 } // namespace
 extern "C" { void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) { if (!s) return;
     std::free(s->lines); std::free(s->cells); std::free(s->boxes); std::free(s->outline_bytes); std::memset(s, 0, sizeof(*s)); }
+void kova_pal_text_test_fail_alloc_after(int32_t countdown) {
+    g_test_fail_copy_pod_after.store(countdown, std::memory_order_relaxed);
+}
+void kova_pal_text_test_fail_font_create(uint32_t enable) {
+    g_test_fail_font_create.store(enable != 0, std::memory_order_relaxed);
+}
 bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const uint8_t* spans_le, size_t span_cnt,
     const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t deterministic, kova_pal_shaped_paragraph_c_t* out) {
-    if (!out || (utf8_len && !utf8_raw) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT32_MAX || std::isnan(max_w) || max_w < 0.f) return false; std::memset(out, 0, sizeof(*out)); std::vector<SpanIn> spans(span_cnt);
+    if (!out) return false;
+    std::memset(out, 0, sizeof(*out));
+    if ((utf8_len && !utf8_raw) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT32_MAX || std::isnan(max_w) || max_w < 0.f) return false;
+    std::vector<SpanIn> spans(span_cnt);
     for (size_t i = 0; i < span_cnt; ++i) { const uint8_t* p = spans_le + i * 24;
-        spans[i] = {rd32(p), rd32(p + 4), rd32(p + 8), rdf(p + 12), rd32(p + 16), rd32(p + 20)}; } std::vector<BoxIn> boxes(box_cnt);
+        spans[i] = {rd32(p), rd32(p + 4), rd32(p + 8), rdf(p + 12), rd32(p + 16), rd32(p + 20)};
+        if (!std::isfinite(spans[i].sz) || spans[i].sz <= 0.f) return false; } std::vector<BoxIn> boxes(box_cnt);
     for (size_t i = 0; i < box_cnt; ++i) { const uint8_t* p = boxes_le + i * 16;
         boxes[i] = {rd32(p), rdf(p + 4), rdf(p + 8), rdf(p + 12)}; }
     auto style_of = [&](uint32_t idx) -> SpanIn { return idx < spans.size() ? spans[idx] : SpanIn{}; };
@@ -117,7 +169,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
             const auto& b = boxes[c.box]; asc = b.asc; desc = b.desc;
             box_rects[c.box] = {std::min(lead, trail), lines.back().baseline - b.asc, b.w, b.asc + b.desc}; }
         cells.push_back({orig_off[c.u16s], orig_off[c.u16e], li, lead, trail, asc, desc}); }; if (!deterministic) {
-        PangoLayout* lay = tl_layout(); cairo_t* cr = tl_outline_cr(); PangoAttrList* al = pango_attr_list_new();
+        PangoLayout* lay = tl_layout(); if (!lay) return false; cairo_t* cr = tl_outline_cr(); PangoAttrList* al = pango_attr_list_new();
         pango_layout_set_text(lay, u8.data(), static_cast<int>(u8.size()));
         pango_layout_set_width(lay, std::isfinite(max_w) ? pu(max_w) : -1); pango_layout_set_wrap(lay, PANGO_WRAP_WORD_CHAR);
         for (const auto& sg : segs) { add_pango_style(al, style_of(sg.span), sg.bs, sg.be); if (sg.box != kNo) {
@@ -145,6 +197,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                 cairo_rectangle(cr, lgr.x / kPS, base - pango_font_metrics_get_strikethrough_position(m) / kPS, lgr.width / kPS, pango_font_metrics_get_strikethrough_thickness(m) / kPS);
                 pango_font_metrics_unref(m); } capture_path_block(cr, sgit->span, 0.f, 0.f, 1.f, outlines);
         } while (pango_layout_iter_next_run(it)); pango_layout_iter_free(it); g_object_unref(lay); } else {
+        if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false;
         struct CM { float adv, asc, desc; uint32_t sb, se; }; std::vector<CM> cms; size_t sgi = 0; for (const auto& c : clus) {
             if (c.box != kNo) cms.push_back({boxes[c.box].w, boxes[c.box].asc, boxes[c.box].desc, 0, 0}); else {
                 const auto st = style_of(c.span); float adv = sim_adv(std::string_view(u8).substr(c.bs, c.be - c.bs), st.tok, st.sz);
@@ -167,7 +220,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
             cairo_t* cr = tl_outline_cr(); for (int32_t lg : vo) {
                 const size_t i = f + static_cast<size_t>(lg); lefts[lg] = x; const bool rtl = (lv[lg] & 1) != 0;
                 const auto& cm = cms[i]; const auto& c = clus[i]; if (cm.adv > 0.f && cm.se > cm.sb) {
-                    PangoLayout* gl = tl_layout(rtl ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR);
+                    PangoLayout* gl = tl_layout(rtl ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR); if (!gl) { x += cm.adv; continue; }
                     PangoAttrList* al = pango_attr_list_new(); if (cm.se - cm.sb == 1) {
                         add_pango_style(al, style_of(c.span), 0, c.be - c.bs);
                         pango_layout_set_text(gl, u8.data() + c.bs, static_cast<int>(c.be - c.bs));
@@ -202,14 +255,15 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                     x = nx; if (!clus[cur].sp) vis = x; } const bool sb = cur < e && lb0 > f; const size_t lim = sb ? lb0 : cur;
                 emit_line(f, lim, cstart(lim), sb ? bw0 : vis); f = lim; } }; size_t f = 0;
         for (size_t i = 0; i < clus.size(); ++i) if (clus[i].nl) { wrap_range(f, i); f = i + 1; } wrap_range(f, clus.size());
-    } out->bounds_w = bw; out->bounds_h = bh;
-    out->line_count = static_cast<uint32_t>(lines.size()); out->cell_count = static_cast<uint32_t>(cells.size());
-    out->box_count = static_cast<uint32_t>(box_rects.size()); out->outline_byte_len = static_cast<uint32_t>(outlines.size());
-    out->lines = copy_pod(lines); out->cells = copy_pod(cells); out->boxes = copy_pod(box_rects); out->outline_bytes = copy_pod(outlines);
-    return true; } bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* fam_u8, size_t fam_len,
+    }
+    return publish_shaped(out, bw, bh, lines, cells, box_rects, outlines); } bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* fam_u8, size_t fam_len,
     float font_size, uint32_t tabular_nums, float* out_w, float* out_asc, float* out_desc) {
-    if (!out_w || !out_asc || !out_desc || (utf8_len && !utf8) || (fam_len && !fam_u8) || utf8_len > INT32_MAX || !std::isfinite(font_size) || font_size <= 0.f) return false; PangoLayout* lay = tl_layout();
-    auto* desc = pango_font_description_new();
+    if (!out_w || !out_asc || !out_desc || (utf8_len && !utf8) || (fam_len && !fam_u8) ||
+        utf8_len > INT32_MAX || fam_len > INT32_MAX || !std::isfinite(font_size) || font_size <= 0.f) return false;
+    for (size_t i = 0; i < utf8_len;) { uint32_t cp = 0; if (!next_u8_cp(utf8, utf8_len, i, cp)) return false; }
+    for (size_t i = 0; i < fam_len;) { uint32_t cp = 0; if (!next_u8_cp(fam_u8, fam_len, i, cp)) return false; }
+    PangoLayout* lay = tl_layout(); if (!lay) return false;
+    auto* desc = pango_font_description_new(); if (!desc) { g_object_unref(lay); return false; }
     std::string fam(reinterpret_cast<const char*>(fam_u8 ? fam_u8 : reinterpret_cast<const uint8_t*>("")), fam_len);
     pango_font_description_set_family(desc, fam.empty() ? "sans-serif" : fam.c_str());
     pango_font_description_set_absolute_size(desc, pu(font_size));

@@ -4,6 +4,7 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -17,11 +18,58 @@ inline uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retu
 inline float rdf(const uint8_t* p) { return std::bit_cast<float>(rd32(p)); }
 inline void wr32(std::vector<uint8_t>& b, uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 4); }
 inline void wrf(std::vector<uint8_t>& b, float v) { wr32(b, std::bit_cast<uint32_t>(v)); }
-template <class T> T* copy_pod(const std::vector<T>& v) {
-    if (v.empty()) return nullptr;
+std::atomic<int32_t> g_test_fail_copy_pod_after{-1};
+std::atomic<bool> g_test_fail_font_create{false};
+
+template <class T> bool copy_pod(T*& dst, const std::vector<T>& v) {
+    if (v.empty()) {
+        dst = nullptr;
+        return true;
+    }
+    int32_t fail_after = g_test_fail_copy_pod_after.load(std::memory_order_relaxed);
+    if (fail_after >= 0) {
+        if (fail_after == 0) {
+            g_test_fail_copy_pod_after.store(-1, std::memory_order_relaxed);
+            return false;
+        }
+        g_test_fail_copy_pod_after.store(fail_after - 1, std::memory_order_relaxed);
+    }
     auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T)));
-    if (p) std::memcpy(p, v.data(), v.size() * sizeof(T));
-    return p;
+    if (!p) return false;
+    std::memcpy(p, v.data(), v.size() * sizeof(T));
+    dst = p;
+    return true;
+}
+
+bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh,
+                    const std::vector<kova_pal_line_metrics_c_t>& lines,
+                    const std::vector<kova_pal_cluster_cell_c_t>& cells,
+                    const std::vector<kova_ui_rect_c_t>& boxes,
+                    const std::vector<uint8_t>& outlines) {
+    if (lines.size() > UINT32_MAX || cells.size() > UINT32_MAX ||
+        boxes.size() > UINT32_MAX || outlines.size() > UINT32_MAX ||
+        !copy_pod(out->lines, lines) || !copy_pod(out->cells, cells) ||
+        !copy_pod(out->boxes, boxes) || !copy_pod(out->outline_bytes, outlines)) {
+        kova_pal_shaped_paragraph_free(out);
+        return false;
+    }
+    out->bounds_w = bw;
+    out->bounds_h = bh;
+    out->line_count = static_cast<uint32_t>(lines.size());
+    out->cell_count = static_cast<uint32_t>(cells.size());
+    out->box_count = static_cast<uint32_t>(boxes.size());
+    out->outline_byte_len = static_cast<uint32_t>(outlines.size());
+    return true;
+}
+
+CTFontRef create_ui_font(CTFontUIFontType type, CGFloat size) {
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
+    return CTFontCreateUIFontForLanguage(type, size, nullptr);
+}
+
+CTFontRef create_named_font(CFStringRef name, CGFloat size) {
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
+    return CTFontCreateWithName(name, size, nullptr);
 }
 
 using Native = kova::pal::Paragraph<unichar>;
@@ -33,9 +81,10 @@ template<class T> auto owned(T value) {
 }
 
 CTFontRef make_font(const Style& s) {
-    CTFontRef base = CTFontCreateUIFontForLanguage(
-        s.token == 4 ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem, s.size, nullptr);
-    if (!base) base = CTFontCreateWithName(CFSTR("Helvetica"), s.size, nullptr);
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
+    CTFontRef base = create_ui_font(
+        s.token == 4 ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem, s.size);
+    if (!base) base = create_named_font(CFSTR("Helvetica"), s.size);
     CTFontSymbolicTraits traits = 0;
     if (s.weight >= 600) traits |= kCTFontBoldTrait;
     if (s.flags & 1) traits |= kCTFontItalicTrait;
@@ -258,7 +307,10 @@ bool shape_native(Native& p, float width, kova_pal_shaped_paragraph_c_t* out) {
         start = end;
         if (end == n && stop == end) break;
     } while (true);
-    return p.finish(out);
+    float bw = 0.f;
+    for (const auto& line : p.lines) bw = std::max(bw, line.width);
+    const float bh = p.lines.empty() ? 0.f : (p.lines.back().baseline + p.lines.back().descent);
+    return publish_shaped(out, bw, bh, p.lines, p.cells, p.rects, p.outlines);
 }
 } // namespace
 
@@ -270,13 +322,26 @@ void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) {
     std::memset(s, 0, sizeof(*s));
 }
 
+void kova_pal_text_test_fail_alloc_after(int32_t countdown) {
+    g_test_fail_copy_pod_after.store(countdown, std::memory_order_relaxed);
+}
+
+void kova_pal_text_test_fail_font_create(uint32_t enable) {
+    g_test_fail_font_create.store(enable != 0, std::memory_order_relaxed);
+}
+
 bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_t* spans_le, size_t span_cnt,
     const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t deterministic, kova_pal_shaped_paragraph_c_t* out) {
-    if (!out || (utf8_len && !utf8) || utf8_len > INT32_MAX || (span_cnt && !spans_le) ||
-        (box_cnt && !boxes_le) || std::isnan(max_w) || max_w < 0.f) return false;
+    if (!out) return false;
     std::memset(out, 0, sizeof(*out));
-    float sz = span_cnt > 0 ? rdf(spans_le + 12) : 14.f;
-    uint32_t tok = span_cnt > 0 ? rd32(spans_le + 8) : 0u;
+    if ((utf8_len && !utf8) || utf8_len > INT32_MAX || (span_cnt && !spans_le) ||
+        (box_cnt && !boxes_le) || std::isnan(max_w) || max_w < 0.f) return false;
+    for (size_t i = 0; i < span_cnt; ++i) {
+        const float span_sz = rdf(spans_le + i * 24 + 12);
+        if (!std::isfinite(span_sz) || span_sz <= 0.f) return false;
+    }
+    const float sz = span_cnt > 0 ? rdf(spans_le + 12) : 14.f;
+    const uint32_t tok = span_cnt > 0 ? rd32(spans_le + 8) : 0u;
     @autoreleasepool {
         NSString* ns = utf8_len ? [[NSString alloc] initWithBytes:utf8 length:utf8_len encoding:NSUTF8StringEncoding] : @"";
         if (!ns) return false;
@@ -285,64 +350,77 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
                 std::vector<unichar> units(ns.length);
                 if (ns.length) [ns getCharacters:units.data() range:NSMakeRange(0, ns.length)];
                 Native p;
-                return p.project(utf8, utf8_len, units.data(), spans_le, span_cnt, boxes_le, box_cnt) &&
-                       shape_native(p, max_w, out);
-            } catch (...) { return false; }
-        }
-        CTFontRef font = CTFontCreateUIFontForLanguage(tok == 4 ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem, sz, nullptr);
-        const float asc = deterministic ? sz * 0.9f : float(CTFontGetAscent(font));
-        const float desc = deterministic ? sz * 0.3f : float(CTFontGetDescent(font));
-        std::vector<kova_pal_line_metrics_c_t> lines; std::vector<kova_pal_cluster_cell_c_t> cells;
-        std::vector<kova_ui_rect_c_t> boxes(box_cnt); std::vector<uint8_t> outlines;
-        const uint32_t u16_n = static_cast<uint32_t>(ns.length);
-        float x = 0.f, y = 0.f, bw = 0.f; uint32_t ls = 0, li = 0, bi = 0;
-        for (uint32_t i = 0; i <= u16_n; ++i) {
-            while (bi < box_cnt && rd32(boxes_le + bi * 16) <= i) {
-                const float bxw = rdf(boxes_le + bi * 16 + 4), bxa = rdf(boxes_le + bi * 16 + 8), bxd = rdf(boxes_le + bi * 16 + 12);
-                boxes[bi] = {x, y, bxw, bxa + bxd}; cells.push_back({i, i, li, x, x + bxw, bxa, bxd}); x += bxw; ++bi;
+                if (!p.project(utf8, utf8_len, units.data(), spans_le, span_cnt, boxes_le, box_cnt) ||
+                    !shape_native(p, max_w, out)) {
+                    kova_pal_shaped_paragraph_free(out);
+                    return false;
+                }
+                return true;
+            } catch (...) {
+                kova_pal_shaped_paragraph_free(out);
+                return false;
             }
-            if (i == u16_n) break;
-            unichar ch = [ns characterAtIndex:i];
-            if (ch == '\n') { lines.push_back({ls, i, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc; x = 0.f; ls = i + 1; ++li; continue; }
-            uint32_t step = (CFStringIsSurrogateHighCharacter(ch) && i + 1 < u16_n) ? 2u : 1u;
-            float adv = (tok == 4 ? sz * 0.6f : sz * 0.5f) * (step == 2 || ch >= 0x2E80 ? 2.f : 1.f);
-            if (std::isfinite(max_w) && x > 0.f && x + adv > max_w) {
-                lines.push_back({ls, i, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc; x = 0.f; ls = i; ++li;
+        }
+        try {
+            auto font = owned(create_ui_font(
+                tok == 4 ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem, sz));
+            if (!font) return false;
+            const float asc = sz * 0.9f;
+            const float desc = sz * 0.3f;
+            std::vector<kova_pal_line_metrics_c_t> lines; std::vector<kova_pal_cluster_cell_c_t> cells;
+            std::vector<kova_ui_rect_c_t> boxes(box_cnt); std::vector<uint8_t> outlines;
+            const uint32_t u16_n = static_cast<uint32_t>(ns.length);
+            float x = 0.f, y = 0.f, bw = 0.f; uint32_t ls = 0, li = 0, bi = 0;
+            for (uint32_t i = 0; i <= u16_n; ++i) {
+                while (bi < box_cnt && rd32(boxes_le + bi * 16) <= i) {
+                    const float bxw = rdf(boxes_le + bi * 16 + 4), bxa = rdf(boxes_le + bi * 16 + 8), bxd = rdf(boxes_le + bi * 16 + 12);
+                    boxes[bi] = {x, y, bxw, bxa + bxd}; cells.push_back({i, i, li, x, x + bxw, bxa, bxd}); x += bxw; ++bi;
+                }
+                if (i == u16_n) break;
+                unichar ch = [ns characterAtIndex:i];
+                if (ch == '\n') { lines.push_back({ls, i, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc; x = 0.f; ls = i + 1; ++li; continue; }
+                uint32_t step = (CFStringIsSurrogateHighCharacter(ch) && i + 1 < u16_n) ? 2u : 1u;
+                float adv = (tok == 4 ? sz * 0.6f : sz * 0.5f) * (step == 2 || ch >= 0x2E80 ? 2.f : 1.f);
+                if (std::isfinite(max_w) && x > 0.f && x + adv > max_w) {
+                    lines.push_back({ls, i, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc; x = 0.f; ls = i; ++li;
+                }
+                cells.push_back({i, i + step, li, x, x + adv, asc, desc}); x += adv; i += step - 1;
             }
-            cells.push_back({i, i + step, li, x, x + adv, asc, desc}); x += adv; i += step - 1;
+            lines.push_back({ls, u16_n, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc;
+            if (span_cnt > 0 && u16_n > 0) {
+                wr32(outlines, 0); wr32(outlines, 4);
+                outlines.push_back(0); wrf(outlines, 0.f); wrf(outlines, 0.f);
+                outlines.push_back(1); wrf(outlines, std::max(1.f, bw)); wrf(outlines, 0.f);
+                outlines.push_back(1); wrf(outlines, std::max(1.f, bw)); wrf(outlines, asc);
+                outlines.push_back(3);
+            }
+            return publish_shaped(out, bw, y, lines, cells, boxes, outlines);
+        } catch (...) {
+            kova_pal_shaped_paragraph_free(out);
+            return false;
         }
-        lines.push_back({ls, u16_n, y + asc, asc, desc, x}); bw = std::max(bw, x); y += asc + desc;
-        if (span_cnt > 0 && u16_n > 0) {
-            wr32(outlines, 0); wr32(outlines, 4);
-            outlines.push_back(0); wrf(outlines, 0.f); wrf(outlines, 0.f);
-            outlines.push_back(1); wrf(outlines, std::max(1.f, bw)); wrf(outlines, 0.f);
-            outlines.push_back(1); wrf(outlines, std::max(1.f, bw)); wrf(outlines, asc);
-            outlines.push_back(3);
-        }
-        CFRelease(font);
-        out->bounds_w = bw; out->bounds_h = y;
-        out->line_count = uint32_t(lines.size()); out->cell_count = uint32_t(cells.size());
-        out->box_count = uint32_t(boxes.size()); out->outline_byte_len = uint32_t(outlines.size());
-        out->lines = copy_pod(lines); out->cells = copy_pod(cells); out->boxes = copy_pod(boxes); out->outline_bytes = copy_pod(outlines);
-        return true;
     }
 }
 
 bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* fam_u8, size_t fam_len,
     float font_size, uint32_t tabular_nums, float* out_w, float* out_asc, float* out_desc) {
-    if (!out_w || !out_asc || !out_desc || !std::isfinite(font_size) || font_size <= 0.f) return false;
+    if (!out_w || !out_asc || !out_desc || (utf8_len && !utf8) || (fam_len && !fam_u8) ||
+        utf8_len > INT32_MAX || fam_len > INT32_MAX || !std::isfinite(font_size) || font_size <= 0.f) return false;
     @autoreleasepool {
         NSString* fam = fam_len ? [[NSString alloc] initWithBytes:fam_u8 length:fam_len encoding:NSUTF8StringEncoding] : @"Helvetica";
-        CTFontRef f = CTFontCreateWithName((__bridge CFStringRef)(fam ?: @"Helvetica"), font_size, nullptr);
+        if (!fam) return false;
+        auto f = owned(create_named_font((__bridge CFStringRef)fam, font_size));
+        if (!f) return false;
         NSString* s = utf8_len ? [[NSString alloc] initWithBytes:utf8 length:utf8_len encoding:NSUTF8StringEncoding] : @"";
-        if (!s) { CFRelease(f); return false; }
-        NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName : (__bridge id)f};
+        if (!s) return false;
+        NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName : (__bridge id)f.get()};
         NSAttributedString* as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
-        CTLineRef ln = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-        CGFloat a = 0, d = 0, l = 0; double w = tabular_nums ? double(s.length) * font_size * 0.6 : CTLineGetTypographicBounds(ln, &a, &d, &l);
-        if (a <= 0) { a = CTFontGetAscent(f); d = CTFontGetDescent(f); }
+        if (!as) return false;
+        auto ln = owned(CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as));
+        if (!ln) return false;
+        CGFloat a = 0, d = 0, l = 0; double w = tabular_nums ? double(s.length) * font_size * 0.6 : CTLineGetTypographicBounds(ln.get(), &a, &d, &l);
+        if (a <= 0) { a = CTFontGetAscent(f.get()); d = CTFontGetDescent(f.get()); }
         *out_w = float(w); *out_asc = float(a); *out_desc = float(d);
-        CFRelease(ln); CFRelease(f);
         return true;
     }
 }
