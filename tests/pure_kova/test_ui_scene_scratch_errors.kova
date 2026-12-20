@@ -64,6 +64,8 @@ fn test_render_error_invalid_corner_radius_closes_scratch() {
     let renderer = SceneRenderer.new()
     let vp = RenderViewport.new(0.0, 0.0, 400.0, 300.0)
     let mut scratch = FrameScratch.new(FrameScratchConfig {})
+    let initial_cap = scratch.stats().retained_cap_bytes
+    assert(initial_cap == 65536)
 
     // Negative corner radius fails inside render_node -> fill_rect
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
@@ -71,10 +73,13 @@ fn test_render_error_invalid_corner_radius_closes_scratch() {
     assert(s1.frame_seq == 1)
     assert(s1.last_used_bytes == 0)
     assert(s1.peak_used_bytes == 0)
+    assert(s1.ema_used_bytes == 0)
+    assert(s1.retained_cap_bytes == initial_cap)
     assert(s1.grow_count == 0)
+    assert(s1.shrink_count == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
-    // NaN corner radius also closes scratch once
+    // NaN corner radius also closes scratch once without polluting EMA or retention
     assert(scene.set_style(1, NodePaintStyle {
         background_rgba: 0x224466FF,
         corner_radius: make_nan(),
@@ -83,6 +88,10 @@ fn test_render_error_invalid_corner_radius_closes_scratch() {
     let s2 = scratch.stats()
     assert(s2.frame_seq == 2)
     assert(s2.last_used_bytes == 0)
+    assert(s2.ema_used_bytes == 0)
+    assert(s2.retained_cap_bytes == initial_cap)
+    assert(s2.grow_count == 0)
+    assert(s2.shrink_count == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Fixing input renders normally and matches a fresh scratch digest
@@ -100,6 +109,8 @@ fn test_render_error_invalid_corner_radius_closes_scratch() {
     let s3 = scratch.stats()
     assert(s3.frame_seq == 3)
     assert(s3.last_used_bytes > 0)
+    assert(s3.ema_used_bytes > 0)
+    assert(s3.retained_cap_bytes == initial_cap)
     assert(is_none_u8(scratch.read_byte(0)))
     assert(ok_frame.stats.emitted_ops == 1)
     assert(ok_frame.stats.painted_nodes == 1)
@@ -173,12 +184,14 @@ fn test_render_error_push_clip_closes_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 1)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Damage render (with outer clip active) also fails at inner push_clip and closes scratch
     assert(is_non_finite_err(renderer.render_damage(mut scene, mut snap, vp, dmg, mut scratch)))
     assert(scratch.stats().frame_seq == 2)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Fix container corner radius and verify both render and render_damage succeed
@@ -232,6 +245,7 @@ fn test_render_error_border_width_and_font_size_close_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 1)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Negative font_size fails in draw_text_run
@@ -243,6 +257,7 @@ fn test_render_error_border_width_and_font_size_close_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 2)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // NaN font_size also fails in draw_text_run
@@ -254,6 +269,7 @@ fn test_render_error_border_width_and_font_size_close_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 3)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Fix both border_width and font_size -> renders cleanly
@@ -304,6 +320,7 @@ fn test_render_error_scroll_transform_closes_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 1)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // NaN scroll_y also fails in push_transform
@@ -311,6 +328,7 @@ fn test_render_error_scroll_transform_closes_scratch() {
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     assert(scratch.stats().frame_seq == 2)
     assert(scratch.stats().last_used_bytes == 0)
+    assert(scratch.stats().ema_used_bytes == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // Fix scroll offset -> renders cleanly with balanced transform stack
@@ -330,25 +348,136 @@ fn test_render_error_scroll_transform_closes_scratch() {
     scratch.destroy()
 }
 
-@test("pop_clip and finalize_with_scratch error paths preserve scratch invariants across subsequent frames")
+@test("mid-subtree error after nested opacity, clip, transform stacks and sibling paint closes scratch cleanly")
+fn test_render_error_mid_subtree_with_nested_stacks_closes_scratch() {
+    let mut scene = SceneGraph.new()
+
+    // Parent pushes PushOpacity, PushClip, and PushTransform before iterating children.
+    let mut parent = SceneNode.new(1, 0)
+    parent.opacity = 0.5
+    parent.clips_children = true
+    parent.scroll_y = 8.0
+    assert(scene.insert_node(parent))
+
+    // First sibling paints a valid FillRect before the second sibling fails.
+    let mut child1 = SceneNode.new(2, 1)
+    child1.style = NodePaintStyle { background_rgba: 0x336699FF }
+    assert(scene.insert_node(child1))
+
+    // Second sibling fails in render_node -> emit_node_paint -> fill_rect with nested stacks open.
+    let mut child2 = SceneNode.new(3, 1)
+    child2.style = NodePaintStyle {
+        background_rgba: 0xCC4422FF,
+        corner_radius: -1.0,
+    }
+    assert(scene.insert_node(child2))
+
+    let mut snap = LayoutSnapshot.new()
+    assert(snap.push(LayoutBoxC {
+        node_id: 1,
+        flags: 3,
+        x: 0.0,
+        y: 0.0,
+        width: 240.0,
+        height: 180.0,
+        content_x: 0.0,
+        content_y: 0.0,
+        content_width: 240.0,
+        content_height: 180.0,
+    }))
+    assert(snap.push(LayoutBoxC {
+        node_id: 2,
+        parent_id: 1,
+        x: 10.0,
+        y: 10.0,
+        width: 80.0,
+        height: 40.0,
+    }))
+    assert(snap.push(LayoutBoxC {
+        node_id: 3,
+        parent_id: 1,
+        x: 10.0,
+        y: 60.0,
+        width: 80.0,
+        height: 40.0,
+    }))
+
+    let renderer = SceneRenderer.new()
+    let vp = RenderViewport.new(0.0, 0.0, 320.0, 240.0)
+    let mut scratch = FrameScratch.new(FrameScratchConfig {})
+    let initial_cap = scratch.stats().retained_cap_bytes
+
+    // Mid-subtree failure discards partially built DisplayList and closes scratch once.
+    assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
+    let s_err = scratch.stats()
+    assert(s_err.frame_seq == 1)
+    assert(s_err.last_used_bytes == 0)
+    assert(s_err.peak_used_bytes == 0)
+    assert(s_err.ema_used_bytes == 0)
+    assert(s_err.retained_cap_bytes == initial_cap)
+    assert(is_none_u8(scratch.read_byte(0)))
+
+    // Repair child2 and verify balanced stacks and digest parity with a fresh scratch.
+    assert(scene.set_style(3, NodePaintStyle {
+        background_rgba: 0xCC4422FF,
+        corner_radius: 4.0,
+    }))
+    let ok = match renderer.render(mut scene, mut snap, vp, mut scratch) {
+        .Ok(move r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(scratch.stats().frame_seq == 2)
+    assert(scratch.stats().last_used_bytes > 0)
+    assert(is_none_u8(scratch.read_byte(0)))
+    assert(ok.display_list.is_finalized())
+    assert(ok.display_list.clip_depth() == 0)
+    assert(ok.display_list.opacity_depth() == 0)
+    assert(ok.display_list.transform_depth() == 0)
+    assert(ok.stats.painted_nodes == 2)
+    assert(ok.stats.emitted_ops == 8)
+
+    let mut fresh_scratch = FrameScratch.new(FrameScratchConfig {})
+    let ref_frame = match renderer.render(mut scene, mut snap, vp, mut fresh_scratch) {
+        .Ok(move r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(ok.stats.tape_digest == ref_frame.stats.tape_digest)
+    assert(ok.stats.scratch_bytes == ref_frame.stats.scratch_bytes)
+
+    scratch.destroy()
+    fresh_scratch.destroy()
+}
+
+@test("pop_clip and finalize_with_scratch error paths preserve scratch EMA, grow, and shrink invariants")
 fn test_pop_clip_and_finalize_errors_preserve_scratch_state() {
     let mut scratch = FrameScratch.new(FrameScratchConfig {
-        min_retain_bytes: 256,
+        min_retain_bytes: 16,
         max_retain_bytes: 4096,
         shrink_cooldown_frames: 4,
-        ema_shift: 2,
+        ema_shift: 1,
     })
+    let initial_cap = scratch.stats().retained_cap_bytes
+    assert(initial_cap == 16)
 
-    // 1. pop_clip underflow inside a scratch frame leaves cursor at 0 after end_frame
+    // 1. pop_clip underflow inside a scratch frame leaves cursor, EMA, and capacity unpolluted
     scratch.begin_frame()
     let mut dl_pop = DisplayList.new()
     let pop_res = dl_pop.pop_clip()
     scratch.end_frame()
-    assert(is_clip_underflow_err(pop_res))
-    assert(scratch.stats().frame_seq == 1)
-    assert(scratch.stats().last_used_bytes == 0)
-    assert(scratch.stats().grow_count == 0)
-    assert(scratch.stats().shrink_count == 0)
+    assert(is_clip_underflow_err(move pop_res))
+    let st_pop = scratch.stats()
+    assert(st_pop.frame_seq == 1)
+    assert(st_pop.last_used_bytes == 0)
+    assert(st_pop.ema_used_bytes == 0)
+    assert(st_pop.retained_cap_bytes == initial_cap)
+    assert(st_pop.grow_count == 0)
+    assert(st_pop.shrink_count == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
     // 2. finalize_with_scratch on unclosed clip fails without allocating scratch bytes
@@ -360,16 +489,19 @@ fn test_pop_clip_and_finalize_errors_preserve_scratch_state() {
     }).is_ok())
     let fin_res = dl_unclosed.finalize_with_scratch(mut scratch)
     scratch.end_frame()
-    assert(is_unclosed_clip_err(fin_res))
+    assert(is_unclosed_clip_err(move fin_res))
     assert(!dl_unclosed.is_finalized())
-    assert(scratch.stats().frame_seq == 2)
-    assert(scratch.stats().last_used_bytes == 0)
-    assert(scratch.stats().peak_used_bytes == 0)
-    assert(scratch.stats().grow_count == 0)
-    assert(scratch.stats().shrink_count == 0)
+    let st_fin = scratch.stats()
+    assert(st_fin.frame_seq == 2)
+    assert(st_fin.last_used_bytes == 0)
+    assert(st_fin.peak_used_bytes == 0)
+    assert(st_fin.ema_used_bytes == 0)
+    assert(st_fin.retained_cap_bytes == initial_cap)
+    assert(st_fin.grow_count == 0)
+    assert(st_fin.shrink_count == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
-    // 3. Subsequent normal render succeeds and records deterministic bytes & digest
+    // 3. Subsequent normal render writes 36B (8B header + 28B FillRect), triggering a real grow
     let mut scene = SceneGraph.new()
     let mut root = SceneNode.new(1, 0)
     root.style = NodePaintStyle { background_rgba: 0x112233FF }
@@ -389,24 +521,30 @@ fn test_pop_clip_and_finalize_errors_preserve_scratch_state() {
         },
     }
     let st_good1 = scratch.stats()
+    assert(good1.stats.scratch_bytes == 36)
     assert(st_good1.frame_seq == 3)
-    assert(st_good1.last_used_bytes == good1.stats.scratch_bytes)
-    assert(st_good1.peak_used_bytes == good1.stats.scratch_bytes)
-    assert(st_good1.grow_count == 0)
+    assert(st_good1.last_used_bytes == 36)
+    assert(st_good1.peak_used_bytes == 36)
+    // ema = 0 + 1 + ((36 - 0 - 1) >> 1) = 18
+    assert(st_good1.ema_used_bytes == 18)
+    assert(st_good1.grow_count == 1)
     assert(st_good1.shrink_count == 0)
+    assert(st_good1.retained_cap_bytes >= 64)
 
-    // Interleave an error render; peak_used_bytes, grow_count, and shrink_count stay unpolluted
+    // 4. Interleave an error render: single end_frame() decays EMA once (18 -> 9) and sets calm=1
     assert(scene.set_style(1, NodePaintStyle { background_rgba: 0x112233FF, corner_radius: -1.0 }))
     assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
     let st_err = scratch.stats()
     assert(st_err.frame_seq == 4)
     assert(st_err.last_used_bytes == 0)
     assert(st_err.peak_used_bytes == st_good1.peak_used_bytes)
-    assert(st_err.grow_count == st_good1.grow_count)
-    assert(st_err.shrink_count == st_good1.shrink_count)
+    assert(st_err.ema_used_bytes == 9)
+    assert(st_err.retained_cap_bytes == st_good1.retained_cap_bytes)
+    assert(st_err.grow_count == 1)
+    assert(st_err.shrink_count == 0)
     assert(is_none_u8(scratch.read_byte(0)))
 
-    // Restore valid style and verify identical digest and stack balance
+    // 5. Restore valid style: renders without extra grow, EMA updates 9 -> 23, calm=2, digest matches
     assert(scene.set_style(1, NodePaintStyle { background_rgba: 0x112233FF }))
     let good2 = match renderer.render(mut scene, mut snap, vp, mut scratch) {
         .Ok(move r) => r,
@@ -415,13 +553,38 @@ fn test_pop_clip_and_finalize_errors_preserve_scratch_state() {
             return
         },
     }
-    assert(scratch.stats().frame_seq == 5)
+    let st_good2 = scratch.stats()
+    assert(st_good2.frame_seq == 5)
+    assert(st_good2.last_used_bytes == 36)
+    // ema = 9 + 1 + ((36 - 9 - 1) >> 1) = 23
+    assert(st_good2.ema_used_bytes == 23)
+    assert(st_good2.retained_cap_bytes == st_good1.retained_cap_bytes)
+    assert(st_good2.grow_count == 1)
+    assert(st_good2.shrink_count == 0)
     assert(good2.stats.tape_digest == good1.stats.tape_digest)
     assert(good2.stats.emitted_ops == good1.stats.emitted_ops)
     assert(good2.display_list.is_finalized())
     assert(good2.display_list.clip_depth() == 0)
     assert(good2.display_list.opacity_depth() == 0)
     assert(good2.display_list.transform_depth() == 0)
+
+    // 6. Verify cooldown shrink fires on exact 4th calm frame (no premature shrink from double-close)
+    assert(scene.set_style(1, NodePaintStyle { background_rgba: 0x112233FF, corner_radius: -1.0 }))
+    assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
+    let st_calm3 = scratch.stats()
+    assert(st_calm3.frame_seq == 6)
+    assert(st_calm3.ema_used_bytes == 11)
+    assert(st_calm3.shrink_count == 0)
+    assert(st_calm3.retained_cap_bytes == st_good1.retained_cap_bytes)
+
+    assert(is_non_finite_err(renderer.render(mut scene, mut snap, vp, mut scratch)))
+    let st_calm4 = scratch.stats()
+    assert(st_calm4.frame_seq == 7)
+    assert(st_calm4.ema_used_bytes == 5)
+    assert(st_calm4.shrink_count == 1)
+    assert(st_calm4.retained_cap_bytes < st_good1.retained_cap_bytes)
+    assert(st_calm4.retained_cap_bytes == st_good1.retained_cap_bytes / 2)
+    assert(is_none_u8(scratch.read_byte(0)))
 
     scratch.destroy()
 }
