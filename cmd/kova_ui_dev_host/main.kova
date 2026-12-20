@@ -17,10 +17,10 @@ import x.dev.ws_http.{
     append_ws_close_code_frame, append_ws_text_frame, build_http_json_response,
     compute_websocket_accept_key, decode_websocket_frame_raw, extract_query_param, fmt_f64_fixed,
     i64_to_str, json_quote, rawbuf_append_ptr, rawbuf_append_str, rawbuf_consume_front, rawbuf_free,
-    rawbuf_new, str_starts_with, try_parse_http_from_rawbuf, u64_to_str,
+    rawbuf_new, rawbuf_u8_at, str_starts_with, try_parse_http_from_rawbuf, u64_to_str,
 }
 import x.pal.sys.{
-    slice_bytes_exact,
+    StringBuffer, sb_destroy, sb_finish_binary, sb_new, sb_str, slice_bytes_exact,
     fs_realpath, fs_remove_all, fs_write_atomic_text, kova_pal_calloc, kova_pal_fast_exit,
     kova_pal_free, kova_pal_install_shutdown_signals, kova_pal_net_accept_nb, kova_pal_net_close,
     kova_pal_net_listen_loopback, kova_pal_net_poll, kova_pal_net_recv_nb, kova_pal_net_send_nb,
@@ -30,6 +30,13 @@ import x.pal.sys.{
 
 const CONN_MODE_HTTP: i32 = 0
 const CONN_MODE_WS: i32 = 1
+const WS_MAX_MESSAGE_BYTES: usize = 16777216
+const WS_CLOSE_PROTOCOL_ERROR_HI: u8 = 0x03
+const WS_CLOSE_PROTOCOL_ERROR_LO: u8 = 0xEA
+const WS_CLOSE_UNSUPPORTED_DATA_HI: u8 = 0x03
+const WS_CLOSE_UNSUPPORTED_DATA_LO: u8 = 0xEB
+const WS_CLOSE_MESSAGE_TOO_BIG_HI: u8 = 0x03
+const WS_CLOSE_MESSAGE_TOO_BIG_LO: u8 = 0xF1
 
 struct ClientConnection {
     fd: i32,
@@ -38,7 +45,8 @@ struct ClientConnection {
     rx_buf: RawBuf,
     tx_buf: RawBuf,
     tx_offset: usize,
-    frag_buf: String,
+    frag_buf: Option[StringBuffer],
+    frag_len: usize,
     in_frag: bool,
     close_after_tx: bool,
     should_close: bool,
@@ -52,14 +60,30 @@ fn make_client_conn(fd: i32) -> ClientConnection {
         rx_buf: rawbuf_new(4096),
         tx_buf: rawbuf_new(4096),
         tx_offset: 0,
-        frag_buf: "",
+        frag_buf: None,
+        frag_len: 0,
         in_frag: false,
         close_after_tx: false,
         should_close: false,
     }
 }
 
+fn reset_client_frag(c_in: ClientConnection) -> ClientConnection {
+    let mut c = c_in
+    match c.frag_buf {
+        Some(sb) => {
+            sb_destroy(sb)
+        },
+        None => {},
+    }
+    c.frag_buf = None
+    c.frag_len = 0
+    c.in_frag = false
+    return c
+}
+
 fn free_client_conn_buffers(c: ClientConnection) -> void {
+    let _ = reset_client_frag(c)
     rawbuf_free(c.rx_buf)
     rawbuf_free(c.tx_buf)
 }
@@ -226,8 +250,26 @@ fn drain_ws_frames_at(
             break
         }
         if frame.status == WsFrameStatus.ProtocolError {
-            // 1002 Protocol Error (0x03EA)
-            let _ = send_ws_close_code_at(mut conns, idx, 0x03, 0xEA, 2, wb_box)
+            let mut is_too_big = false
+            if frame.error_reason == "frame_payload_too_large" && c.rx_buf.len >= 3 {
+                if (rawbuf_u8_at(c.rx_buf, 2) & 0x80) == 0 {
+                    is_too_big = true
+                }
+            }
+            let mut c_err = conns.index_get(idx)
+            c_err = reset_client_frag(c_err)
+            let _ = conns.set(idx, c_err)
+            if is_too_big {
+                // 1009 Message Too Big (0x03F1)
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_MESSAGE_TOO_BIG_HI, WS_CLOSE_MESSAGE_TOO_BIG_LO, 2, wb_box,
+                )
+            } else {
+                // 1002 Protocol Error (0x03EA)
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_PROTOCOL_ERROR_HI, WS_CLOSE_PROTOCOL_ERROR_LO, 2, wb_box,
+                )
+            }
             break
         }
 
@@ -236,7 +278,11 @@ fn drain_ws_frames_at(
         let _ = conns.set(idx, c_after_consume)
 
         if frame.opcode == 0x8 {
-            let _ = send_ws_close_code_at(mut conns, idx, frame.close_reply_b0, frame.close_reply_b1, frame.close_reply_len, wb_box,
+            let mut c_cls = conns.index_get(idx)
+            c_cls = reset_client_frag(c_cls)
+            let _ = conns.set(idx, c_cls)
+            let _ = send_ws_close_code_at(
+                mut conns, idx, frame.close_reply_b0, frame.close_reply_b1, frame.close_reply_len, wb_box,
             )
             break
         } else if frame.opcode == 0x9 {
@@ -246,13 +292,33 @@ fn drain_ws_frames_at(
         } else if frame.opcode == 0xA {
             // Pong: ignore
         } else if frame.opcode == 0x1 {
+            let mut cf = conns.index_get(idx)
+            if cf.in_frag {
+                cf = reset_client_frag(cf)
+                let _ = conns.set(idx, cf)
+                // 1002 Protocol Error (0x03EA): new text frame while fragmented message is in progress
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_PROTOCOL_ERROR_HI, WS_CLOSE_PROTOCOL_ERROR_LO, 2, wb_box,
+                )
+                break
+            }
+            let plen = builtin.lossy_to[usize](byte_len(frame.payload_text))
+            if plen > WS_MAX_MESSAGE_BYTES {
+                // 1009 Message Too Big (0x03F1)
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_MESSAGE_TOO_BIG_HI, WS_CLOSE_MESSAGE_TOO_BIG_LO, 2, wb_box,
+                )
+                break
+            }
             if !frame.fin {
-                let mut cf = conns.index_get(idx)
+                let sb = sb_new()
+                sb_str(sb, frame.payload_text)
                 cf.in_frag = true
-                cf.frag_buf = frame.payload_text
+                cf.frag_buf = Some(sb)
+                cf.frag_len = plen
                 let _ = conns.set(idx, cf)
             } else {
-                let cid = conns.index_get(idx).ws_client_id
+                let cid = cf.ws_client_id
                 let batch = router.handle_message(cid, frame.payload_text)
                 deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
                 if byte_len(batch.reply) > 0 {
@@ -262,30 +328,74 @@ fn drain_ws_frames_at(
                 }
                 { let pumped = suite.pump_all_active_streams(); deliver_ws_events(mut conns, pumped.as_slice(), wb_box) }
             }
-        } else if frame.opcode == 0x0 && conns.index_get(idx).in_frag {
+        } else if frame.opcode == 0x0 {
             let mut cf = conns.index_get(idx)
-            cf.frag_buf = cf.frag_buf + frame.payload_text
-            if frame.fin {
-                let full_msg = cf.frag_buf
-                cf.in_frag = false
-                cf.frag_buf = ""
-                let cid = cf.ws_client_id
+            if !cf.in_frag {
+                // 1002 Protocol Error (0x03EA): unexpected continuation frame
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_PROTOCOL_ERROR_HI, WS_CLOSE_PROTOCOL_ERROR_LO, 2, wb_box,
+                )
+                break
+            }
+            let plen = builtin.lossy_to[usize](byte_len(frame.payload_text))
+            if plen > WS_MAX_MESSAGE_BYTES || cf.frag_len > WS_MAX_MESSAGE_BYTES.wrapping_sub(plen) {
+                cf = reset_client_frag(cf)
                 let _ = conns.set(idx, cf)
+                // 1009 Message Too Big (0x03F1)
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_MESSAGE_TOO_BIG_HI, WS_CLOSE_MESSAGE_TOO_BIG_LO, 2, wb_box,
+                )
+                break
+            }
+            match cf.frag_buf {
+                Some(sb) => {
+                    sb_str(sb, frame.payload_text)
+                    cf.frag_len = cf.frag_len.wrapping_add(plen)
+                    if frame.fin {
+                        let full_msg = sb_finish_binary(sb)
+                        cf.in_frag = false
+                        cf.frag_buf = None
+                        cf.frag_len = 0
+                        let cid = cf.ws_client_id
+                        let _ = conns.set(idx, cf)
 
-                let batch = router.handle_message(cid, full_msg)
-                deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
-                if byte_len(batch.reply) > 0 {
-                    if !send_ws_text_at(mut conns, idx, 0x1, batch.reply, wb_box) {
-                        break
+                        let batch = router.handle_message(cid, full_msg)
+                        deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
+                        if byte_len(batch.reply) > 0 {
+                            if !send_ws_text_at(mut conns, idx, 0x1, batch.reply, wb_box) {
+                                break
+                            }
+                        }
+                        { let pumped = suite.pump_all_active_streams(); deliver_ws_events(mut conns, pumped.as_slice(), wb_box) }
+                    } else {
+                        let _ = conns.set(idx, cf)
                     }
-                }
-                { let pumped = suite.pump_all_active_streams(); deliver_ws_events(mut conns, pumped.as_slice(), wb_box) }
-            } else {
-                let _ = conns.set(idx, cf)
+                },
+                None => {
+                    cf.in_frag = false
+                    cf.frag_len = 0
+                    let _ = conns.set(idx, cf)
+                    let _ = send_ws_close_code_at(
+                        mut conns, idx, WS_CLOSE_PROTOCOL_ERROR_HI, WS_CLOSE_PROTOCOL_ERROR_LO, 2, wb_box,
+                    )
+                    break
+                },
             }
         } else {
-            // 1003 Unsupported Data (0x03EB)
-            let _ = send_ws_close_code_at(mut conns, idx, 0x03, 0xEB, 2, wb_box)
+            let mut cf = conns.index_get(idx)
+            if cf.in_frag {
+                cf = reset_client_frag(cf)
+                let _ = conns.set(idx, cf)
+                // 1002 Protocol Error (0x03EA): new data frame while fragmented message is in progress
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_PROTOCOL_ERROR_HI, WS_CLOSE_PROTOCOL_ERROR_LO, 2, wb_box,
+                )
+            } else {
+                // 1003 Unsupported Data (0x03EB)
+                let _ = send_ws_close_code_at(
+                    mut conns, idx, WS_CLOSE_UNSUPPORTED_DATA_HI, WS_CLOSE_UNSUPPORTED_DATA_LO, 2, wb_box,
+                )
+            }
             break
         }
     }
@@ -503,8 +613,20 @@ fn main() -> i32 {
                         unsafe { ptr_store[i32](builtin.lossy_to[i64](wb_box), 0, 0) }
                         let rn = unsafe { kova_pal_net_recv_nb(c_check.fd, recv_scratch, 65536, wb_box) }
                         let mut c_rx = conns.index_get(idx)
+                        let mut rx_too_big = false
                         if rn > 0 {
-                            c_rx.rx_buf = rawbuf_append_ptr(c_rx.rx_buf, recv_scratch, builtin.lossy_to[usize](rn))
+                            let rn_u = builtin.lossy_to[usize](rn)
+                            if rn_u > WS_MAX_MESSAGE_BYTES || c_rx.rx_buf.len > WS_MAX_MESSAGE_BYTES.wrapping_sub(rn_u) {
+                                c_rx = reset_client_frag(c_rx)
+                                c_rx.rx_buf.len = 0
+                                if c_rx.mode == CONN_MODE_WS {
+                                    rx_too_big = true
+                                } else {
+                                    c_rx.should_close = true
+                                }
+                            } else {
+                                c_rx.rx_buf = rawbuf_append_ptr(c_rx.rx_buf, recv_scratch, rn_u)
+                            }
                         } else if rn == 0 {
                             c_rx.should_close = true
                         } else {
@@ -514,6 +636,12 @@ fn main() -> i32 {
                             }
                         }
                         let _ = conns.set(idx, c_rx)
+                        if rx_too_big {
+                            // 1009 Message Too Big (0x03F1)
+                            let _ = send_ws_close_code_at(
+                                mut conns, idx, WS_CLOSE_MESSAGE_TOO_BIG_HI, WS_CLOSE_MESSAGE_TOO_BIG_LO, 2, wb_box,
+                            )
+                        }
                     }
 
                     let c_now = conns.index_get(idx)
