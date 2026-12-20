@@ -10,6 +10,7 @@ pub const DIRTY_NONE: u32 = 0
 pub const DIRTY_LAYOUT: u32 = 1
 pub const DIRTY_PAINT: u32 = 2
 pub const DIRTY_SUBTREE: u32 = 4
+pub const DIRTY_SUBTREE_PAINT: u32 = 8
 
 fn rs_finite_f32(value: f32) -> bool {
     return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
@@ -149,6 +150,7 @@ impl SceneNode {
 pub struct SceneGraph {
     nodes: Vec[SceneNode],
     indices: HashMap[u64, i64],
+    free_slots: Vec[i64],
     first_root_id: u64 = 0,
     last_root_id: u64 = 0,
     live_count: i64 = 0,
@@ -160,10 +162,15 @@ impl SceneGraph {
         return SceneGraph {
             nodes: Vec[SceneNode].new(),
             indices: HashMap[u64, i64].new(),
+            free_slots: Vec[i64].new(),
         }
     }
 
     pub fn node_count(self) -> i64 { return self.live_count }
+
+    pub fn slot_count(self) -> i64 { return self.nodes.len() }
+
+    pub fn free_slot_count(self) -> i64 { return self.free_slots.len() }
 
     pub fn contains(self, node_id: u64) -> bool {
         let idx = self.find_idx(node_id) ?? { return false }
@@ -294,13 +301,26 @@ impl SceneGraph {
         node.prev_sibling_id = 0
         node.next_sibling_id = 0
         node.child_count = 0
+        node.prev_bounds = DamageRect.empty()
         node.alive = true
         node.dirty.set(DIRTY_LAYOUT | DIRTY_PAINT)
 
         let node_id = node.node_id
         let parent_id = node.parent_id
-        let idx = self.nodes.len()
-        self.nodes.push(node)
+        let mut idx: i64 = -1
+        while self.free_slots.len() > 0 {
+            let candidate = self.free_slots.pop() ?? { break }
+            if candidate >= 0 && candidate < self.nodes.len() && !self.nodes.index_get(candidate).alive {
+                idx = candidate
+                break
+            }
+        }
+        if idx >= 0 {
+            let _ = self.nodes.set(idx, node)
+        } else {
+            idx = self.nodes.len()
+            self.nodes.push(node)
+        }
         let _ = self.indices.insert(node_id, idx)
         self.live_count += 1
         self.link_child(node_id, parent_id)
@@ -339,12 +359,19 @@ impl SceneGraph {
                 self.pending_removed_damage = self.pending_removed_damage.union_with(cur.prev_bounds)
             }
             cur.alive = false
+            cur.node_id = 0
+            cur.parent_id = 0
             cur.first_child_id = 0
             cur.last_child_id = 0
             cur.prev_sibling_id = 0
             cur.next_sibling_id = 0
             cur.child_count = 0
+            cur.style = NodePaintStyle {}
+            cur.dirty.clear_all()
+            cur.prev_bounds = DamageRect.empty()
             let _ = self.nodes.set(cidx, cur)
+            let _ = self.indices.remove(cur_id)
+            self.free_slots.push(cidx)
             if self.live_count > 0 { self.live_count -= 1 }
         }
         if parent_id != 0 {
@@ -414,7 +441,7 @@ impl SceneGraph {
         if cl < 0.0 { cl = 0.0 }
         if cl > 1.0 { cl = 1.0 }
         n.opacity = cl
-        n.dirty.set(DIRTY_PAINT)
+        n.dirty.set(DIRTY_PAINT | DIRTY_SUBTREE_PAINT)
         let pid = n.parent_id
         let _ = self.nodes.set(idx, n)
         if pid != 0 { self.propagate_subtree_dirty(pid) }
@@ -427,7 +454,7 @@ impl SceneGraph {
         if !n.alive { return false }
         n.z_order = z_order
         n.has_explicit_z = true
-        n.dirty.set(DIRTY_PAINT)
+        n.dirty.set(DIRTY_PAINT | DIRTY_SUBTREE_PAINT)
         let pid = n.parent_id
         let _ = self.nodes.set(idx, n)
         if pid != 0 { self.propagate_subtree_dirty(pid) }
@@ -453,7 +480,7 @@ impl SceneGraph {
         let mut n = self.nodes.index_get(idx)
         if !n.alive { return false }
         n.clips_children = clips
-        n.dirty.set(DIRTY_PAINT)
+        n.dirty.set(DIRTY_PAINT | DIRTY_SUBTREE_PAINT)
         let pid = n.parent_id
         let _ = self.nodes.set(idx, n)
         if pid != 0 { self.propagate_subtree_dirty(pid) }
@@ -516,7 +543,7 @@ impl SceneGraph {
             let id = stack.index_get(i)
             i += 1
             let node = self.get_node(id) ?? { continue }
-            if node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT) {
+            if node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT | DIRTY_SUBTREE_PAINT) {
                 roots.push(id)
                 continue
             }
@@ -536,6 +563,19 @@ impl SceneGraph {
         return roots
     }
 
+    fn is_node_self_hidden(
+        self,
+        node: SceneNode,
+        mut snapshot: LayoutSnapshot,
+    ) -> bool {
+        if !node.visible || !rs_finite_f32(node.opacity) || node.opacity <= 0.0 {
+            return true
+        }
+        let lid = node_id_to_layout_u32(node.node_id) ?? { return true }
+        let b = snapshot.get(lid) ?? { return true }
+        return (b.flags & 1) == 0
+    }
+
     fn compute_node_screen_bounds(
         self,
         node: SceneNode,
@@ -545,9 +585,12 @@ impl SceneGraph {
         has_clip: bool,
         clip: DamageRect,
     ) -> DamageRect {
+        if !node.visible || !rs_finite_f32(node.opacity) || node.opacity <= 0.0 {
+            return DamageRect.empty()
+        }
         let lid = node_id_to_layout_u32(node.node_id) ?? { return DamageRect.empty() }
         let b = snapshot.get(lid) ?? { return DamageRect.empty() }
-        if (b.flags & 1) == 0 || !node.visible || node.opacity <= 0.0 {
+        if (b.flags & 1) == 0 {
             return DamageRect.empty()
         }
         let raw = DamageRect.from_xywh(b.x - scroll_x, b.y - scroll_y, b.width, b.height)
@@ -584,7 +627,8 @@ impl SceneGraph {
         self,
         node_id: u64,
         mut snapshot: LayoutSnapshot,
-        ancestor_layout_dirty: bool,
+        ancestor_subtree_dirty: bool,
+        ancestor_hidden: bool,
         scroll_x: f32,
         scroll_y: f32,
         has_clip: bool,
@@ -592,39 +636,48 @@ impl SceneGraph {
         acc: DamageRect,
     ) -> DamageRect {
         let node = self.get_node(node_id) ?? { return acc }
-        let self_dirty = ancestor_layout_dirty || node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT)
+        let self_dirty = ancestor_subtree_dirty ||
+            node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT | DIRTY_SUBTREE_PAINT)
         if !self_dirty && !node.dirty.has(DIRTY_SUBTREE) {
             return acc
         }
+        let node_hidden = ancestor_hidden || self.is_node_self_hidden(node, mut snapshot)
         let mut out = acc
-        let cur_bounds = self.compute_node_screen_bounds(
-            node,
-            mut snapshot,
-            scroll_x,
-            scroll_y,
-            has_clip,
-            clip,
-        )
+        let cur_bounds = if node_hidden {
+            DamageRect.empty()
+        } else {
+            self.compute_node_screen_bounds(
+                node,
+                mut snapshot,
+                scroll_x,
+                scroll_y,
+                has_clip,
+                clip,
+            )
+        }
         if self_dirty {
             out = out.union_with(node.prev_bounds)
             out = out.union_with(cur_bounds)
         }
 
-        let next_layout_dirty = ancestor_layout_dirty || node.dirty.has(DIRTY_LAYOUT)
+        let next_subtree_dirty = ancestor_subtree_dirty ||
+            node.dirty.has(DIRTY_LAYOUT | DIRTY_SUBTREE_PAINT)
         let mut next_has_clip = has_clip
         let mut next_clip = clip
         let mut next_sx = scroll_x
         let mut next_sy = scroll_y
 
-        if let Some(lid) = node_id_to_layout_u32(node.node_id) {
-            if let Some(b) = snapshot.get(lid) {
-                if node.clips_children || (b.flags & 2) != 0 {
-                    let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
-                    if next_has_clip {
-                        next_clip = next_clip.intersect(local_clip)
-                    } else {
-                        next_has_clip = true
-                        next_clip = local_clip
+        if !node_hidden {
+            if let Some(lid) = node_id_to_layout_u32(node.node_id) {
+                if let Some(b) = snapshot.get(lid) {
+                    if node.clips_children || (b.flags & 2) != 0 {
+                        let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
+                        if next_has_clip {
+                            next_clip = next_clip.intersect(local_clip)
+                        } else {
+                            next_has_clip = true
+                            next_clip = local_clip
+                        }
                     }
                 }
             }
@@ -637,7 +690,8 @@ impl SceneGraph {
             out = self.collect_damage_rec(
                 cid,
                 mut snapshot,
-                next_layout_dirty,
+                next_subtree_dirty,
+                node_hidden,
                 next_sx,
                 next_sy,
                 next_has_clip,
@@ -663,6 +717,7 @@ impl SceneGraph {
                 rid,
                 mut snapshot,
                 false,
+                false,
                 0.0,
                 0.0,
                 false,
@@ -682,6 +737,7 @@ impl SceneGraph {
         mut self,
         node_id: u64,
         mut snapshot: LayoutSnapshot,
+        ancestor_hidden: bool,
         scroll_x: f32,
         scroll_y: f32,
         has_clip: bool,
@@ -691,14 +747,19 @@ impl SceneGraph {
         let mut node = self.nodes.index_get(idx)
         if !node.alive { return }
 
-        let bounds = self.compute_node_screen_bounds(
-            node,
-            mut snapshot,
-            scroll_x,
-            scroll_y,
-            has_clip,
-            clip,
-        )
+        let node_hidden = ancestor_hidden || self.is_node_self_hidden(node, mut snapshot)
+        let bounds = if node_hidden {
+            DamageRect.empty()
+        } else {
+            self.compute_node_screen_bounds(
+                node,
+                mut snapshot,
+                scroll_x,
+                scroll_y,
+                has_clip,
+                clip,
+            )
+        }
         node.prev_bounds = bounds
         node.dirty.clear_all()
         let first_child = node.first_child_id
@@ -709,15 +770,17 @@ impl SceneGraph {
 
         let mut next_has_clip = has_clip
         let mut next_clip = clip
-        if let Some(lid) = node_id_to_layout_u32(node_id) {
-            if let Some(b) = snapshot.get(lid) {
-                if node_clips || (b.flags & 2) != 0 {
-                    let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
-                    if next_has_clip {
-                        next_clip = next_clip.intersect(local_clip)
-                    } else {
-                        next_has_clip = true
-                        next_clip = local_clip
+        if !node_hidden {
+            if let Some(lid) = node_id_to_layout_u32(node_id) {
+                if let Some(b) = snapshot.get(lid) {
+                    if node_clips || (b.flags & 2) != 0 {
+                        let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
+                        if next_has_clip {
+                            next_clip = next_clip.intersect(local_clip)
+                        } else {
+                            next_has_clip = true
+                            next_clip = local_clip
+                        }
                     }
                 }
             }
@@ -728,6 +791,7 @@ impl SceneGraph {
             self.commit_bounds_rec(
                 cid,
                 mut snapshot,
+                node_hidden,
                 scroll_x + node_sx,
                 scroll_y + node_sy,
                 next_has_clip,
@@ -746,7 +810,7 @@ impl SceneGraph {
     pub fn commit_frame(mut self, mut snapshot: LayoutSnapshot) {
         let mut rid = self.first_root_id
         while rid != 0 {
-            self.commit_bounds_rec(rid, mut snapshot, 0.0, 0.0, false, DamageRect.empty())
+            self.commit_bounds_rec(rid, mut snapshot, false, 0.0, 0.0, false, DamageRect.empty())
             if let Some(r) = self.get_node(rid) {
                 rid = r.next_sibling_id
             } else {
