@@ -18,7 +18,6 @@ import paint_primitives
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef, BitwiseCopy, ByteSize, UnsafeCell}
 import std.mem.pinned_buffer.{PinnedBuffer}
 import std.text.{byte_len}
 import x.infra.render.tape.{
@@ -33,6 +32,13 @@ import x.infra.render.tape.{
 }
 import x.ui.{ColorToken, ThemePalette, encode_scalar_utf8, resolve_slot}
 import x.ui.effects.{io}
+import x.ui.math_util.{
+    abs_f32 as pt_abs,
+    clamp_f32 as pt_clamp,
+    is_finite_f32 as pt_is_finite,
+    max_f32 as pt_max,
+    min_f32 as pt_min,
+}
 import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.text_shaper.{ShapedGlyphCluster, ShapedRun, TextDirection}
 
@@ -45,135 +51,8 @@ const PI_F32: f32 = 3.14159265
 const HALF_PI_F32: f32 = 1.57079633
 const TWO_PI_F32: f32 = 6.28318531
 
-// Painter and Path are copyable facades. Their arena owns a single Bytes
-// or pinned buffer per cell. A lease restores ownership on early returns,
-// including failed tape writes. Never hold a lease across a user callback.
-struct PaintCell[C] {
-    available: UnsafeCell[Option[*mut PaintValue[C]]],
-}
-
-struct PaintValue[C] {
-    items: C,
-}
-
-@unique
-struct PaintLease[C] {
-    cell: PaintCell[C],
-    slot: *mut PaintValue[C],
-    items: C,
-}
-
-impl[C] Drop for PaintLease[C] {
-    fn drop(move self) -> void {
-        let PaintLease { cell: cell, slot: slot, items: move items } = move self
-        unsafe { *slot = PaintValue[C] { items: move items } }
-        cell.available.set(Some(slot))
-    }
-}
-
-impl[C] PaintCell[C] {
-    fn new(arena: ArenaMgr, move value: C) -> PaintCell[C] {
-        let available = with (mem: arena) { UnsafeCell[Option[*mut PaintValue[C]]].new(None) }
-        let slot = ArenaRef[PaintValue[C]].new(arena) ?? {
-            assert(false)
-            return PaintCell[C] { available: available }
-        }
-        unsafe {
-            let p = ptr.from_addr[*mut PaintValue[C]](slot.address())
-            *p = PaintValue[C] { items: move value }
-            available.set(Some(p))
-        }
-        return PaintCell[C] { available: available }
-    }
-
-    @no_suspend
-    fn take_slot(self) -> (*mut PaintValue[C], C) {
-        let p = self.available.get() ?? {
-            assert_msg(false, "paint storage already taken")
-            unsafe { ptr.from_addr[*mut PaintValue[C]](0) }
-        }
-        self.available.set(None)
-        let PaintValue { items: move value } = unsafe { *p }
-        return (p, move value)
-    }
-
-    @no_suspend
-    fn borrow(self) -> PaintLease[C] {
-        let (p, move value) = self.take_slot()
-        return PaintLease[C] { cell: self, slot: p, items: move value }
-    }
-
-    fn destroy(self) -> void {
-        let p = self.available.get() ?? { return }
-        self.available.set(None)
-        unsafe { builtin.drop_in_place[PaintValue[C]](*p) }
-    }
-}
-
-struct PaintBytesCell {
-    storage: PaintCell[Bytes],
-}
-
-impl PaintBytesCell {
-    fn from_bytes_in(arena: ArenaMgr, move b: Bytes) -> PaintBytesCell {
-        return PaintBytesCell { storage: PaintCell[Bytes].new(arena, move b) }
-    }
-
-    fn len(self) -> i64 {
-        let tape = self.storage.borrow()
-        return tape.items.len()
-    }
-
-    @io
-    fn push_byte(self, b: u8) -> Result[void, TapeError] {
-        let mut tape = self.storage.borrow()
-        tape.items.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
-        return Ok(void)
-    }
-
-    fn take_bytes(self) -> Bytes {
-        let (_p, move bytes) = self.storage.take_slot()
-        return bytes
-    }
-
-    fn destroy(self) -> void {
-        self.storage.destroy()
-    }
-}
-
-struct PaintBuffer[T] {
-    storage: PaintCell[PinnedBuffer[T]],
-}
-
-impl[T: BitwiseCopy] PaintBuffer[T] {
-    fn new(arena: ArenaMgr, move values: PinnedBuffer[T]) -> PaintBuffer[T] {
-        return PaintBuffer[T] { storage: PaintCell[PinnedBuffer[T]].new(arena, move values) }
-    }
-
-    fn len(self) -> i64 {
-        let lease = self.storage.borrow()
-        return lease.items.len()
-    }
-
-    fn index_get(self, index: i64) -> T {
-        let lease = self.storage.borrow()
-        return lease.items.as_slice()[index]
-    }
-
-    fn set(self, index: i64, value: T) -> bool {
-        let mut lease = self.storage.borrow()
-        return lease.items.set(index, value).is_ok()
-    }
-
-    fn push(self, value: T) -> void {
-        let mut lease = self.storage.borrow()
-        lease.items.push(value)
-    }
-
-    fn destroy(self) -> void {
-        self.storage.destroy()
-    }
-}
+// Path, PathBuilder, PaintRecording, and Painter are `@unique` owners with
+// deterministic `Drop`. Compile-time uniqueness replaces runtime borrow cells.
 
 pub struct GradientStop {
     pub offset: f32 = 0.0,
@@ -326,40 +205,8 @@ impl Paint {
 
 @io
 pub fn append_tape_bytes(mut dst: Bytes, src: Bytes) -> Result[void, TapeError] {
-    let n = src.len()
-    let mut i: i64 = 0
-    while i < n {
-        let b = src.at(i) ?? 0
-        dst.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
-        i = i + 1
-    }
+    dst.append(src.as_slice()) catch { return Err(TapeError.OutOfMemory) }
     return Ok(void)
-}
-
-@io
-fn append_tape_cells(dst: PaintBytesCell, src: PaintBytesCell) -> Result[void, TapeError] {
-    let source = src.storage.borrow()
-    let mut target = dst.storage.borrow()
-    target.items.append(source.items.as_slice()) catch { return Err(TapeError.OutOfMemory) }
-    return Ok(void)
-}
-
-@io
-fn tape_emit_op_cell(tape: PaintBytesCell, opcode: u32, args: []u64) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return tape_emit_op(mut lease.items, opcode, args)
-}
-
-@io
-fn tape_emit_op_flags_cell(tape: PaintBytesCell, opcode: u32, flags: u32, args: []u64) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return tape_emit_op_flags(mut lease.items, opcode, flags, args)
-}
-
-@io
-fn tape_push_u32_cell(tape: PaintBytesCell, v: u32) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return tape_push_u32(mut lease.items, v)
 }
 
 @io
@@ -410,20 +257,6 @@ fn emit_text_bytes(
     tape.append(text) catch { return Err(TapeError.OutOfMemory) }
     tape.append_str(family) catch { return Err(TapeError.OutOfMemory) }
     return Ok(void)
-}
-
-@io
-fn emit_draw_text_cell(
-    tape: PaintBytesCell,
-    text: []u8,
-    word_x: u64,
-    word_y: u64,
-    word_size: u64,
-    family: String,
-    tabular_nums: bool,
-) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return emit_text_bytes(mut lease.items, text, word_x, word_y, word_size, family, tabular_nums)
 }
 
 @io
@@ -509,17 +342,6 @@ pub fn emit_rrect_contour_to_tape(
 }
 
 @io
-fn emit_rrect_contour_cell(
-    tape: PaintBytesCell,
-    rrect: RRect,
-    emit_begin: bool,
-    extra_begin_flags: u32,
-) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return emit_rrect_contour_to_tape(mut lease.items, rrect, emit_begin, extra_begin_flags)
-}
-
-@io
 fn emit_gradient_stops_to_tape(mut tape: Bytes, stops: GradientStopList) -> Result[void, TapeError] {
     let mut i: i64 = 0
     while i < stops.len() {
@@ -594,12 +416,6 @@ fn emit_paint_finish_to_tape(mut tape: Bytes, paint: Paint, rule: PathFillRule) 
             return tape_emit_op(mut tape, OP_STROKE, empty[0..0])
         },
     }
-}
-
-@io
-fn emit_paint_finish_cell(tape: PaintBytesCell, paint: Paint, rule: PathFillRule) -> Result[void, TapeError] {
-    let mut lease = tape.storage.borrow()
-    return emit_paint_finish_to_tape(mut lease.items, paint, rule)
 }
 
 struct PathBoundsAcc {
@@ -767,14 +583,27 @@ fn compute_subpath_tape_bounds(tape_s: []u8) -> Result[(SurfaceRect, u32), Paint
     return Ok((bounds_to_surface_rect(acc), verbs))
 }
 
+@unique
 pub struct Path {
-    arena: ArenaMgr,
-    subpath_tape: PaintBytesCell,
+    subpath_tape: Bytes,
     rule: PathFillRule,
     bounds: SurfaceRect,
     fast_kind: PathFastKind,
     fast_rrect: RRect,
     verbs: u32,
+}
+
+impl Drop for Path {
+    fn drop(move self) -> void {
+        let Path {
+            subpath_tape: move _t,
+            rule: _,
+            bounds: _,
+            fast_kind: _,
+            fast_rrect: _,
+            verbs: _,
+        } = move self
+    }
 }
 
 impl Path {
@@ -784,11 +613,8 @@ impl Path {
         let (bounds, verbs) = compute_subpath_tape_bounds(tape.as_slice()) catch err {
             return Err(err)
         }
-        let arena = ArenaMgr.new(ByteSize.b(1024))
-        let cell = PaintBytesCell.from_bytes_in(arena, move tape)
         return Ok(Path {
-            arena: arena,
-            subpath_tape: cell,
+            subpath_tape: move tape,
             rule: fill_rule,
             bounds: bounds,
             fast_kind: PathFastKind.Arbitrary,
@@ -825,121 +651,146 @@ impl Path {
     }
 
     @io
-    pub fn destroy(self) -> void {
-        self.subpath_tape.destroy()
-        self.arena.destroy()
+    pub fn destroy(move self) -> void {
+        let Path {
+            subpath_tape: move _t,
+            rule: _,
+            bounds: _,
+            fast_kind: _,
+            fast_rrect: _,
+            verbs: _,
+        } = move self
     }
 }
 
+@unique
 pub struct PathBuilder {
-    arena: ArenaMgr,
-    done: UnsafeCell[u64],
-    tape: PaintBytesCell,
-    fs: PaintBuffer[f32],
-    us: PaintBuffer[u64],
+    tape: Bytes,
+    cur_x: f32 = 0.0,
+    cur_y: f32 = 0.0,
+    start_x: f32 = 0.0,
+    start_y: f32 = 0.0,
+    min_x: f32 = 0.0,
+    min_y: f32 = 0.0,
+    max_x: f32 = 0.0,
+    max_y: f32 = 0.0,
+    fast_rrect: RRect = RRect {
+        rect: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        radii: CornerRadii { top_left: 0.0, top_right: 0.0, bottom_right: 0.0, bottom_left: 0.0 },
+    },
+    has_cur: bool = false,
+    bounds_empty: bool = true,
+    verbs: u32 = 0,
+    fast_kind: u8 = 3, // 3=fresh, 0=Arbitrary, 1=Rect, 2=RRect
+    failed: bool = false,
+    built: bool = false,
+}
+
+impl Drop for PathBuilder {
+    fn drop(move self) -> void {
+        let PathBuilder {
+            tape: move _t,
+            cur_x: _, cur_y: _, start_x: _, start_y: _,
+            min_x: _, min_y: _, max_x: _, max_y: _,
+            fast_rrect: _, has_cur: _, bounds_empty: _,
+            verbs: _, fast_kind: _, failed: _, built: _,
+        } = move self
+    }
 }
 
 impl PathBuilder {
     @io
     pub fn create() -> Result[PathBuilder, PaintError] {
         let tape = Bytes.try_with_capacity(128) catch { return Err(PaintError.OutOfMemory) }
-        let mut fs = PinnedBuffer[f32].with_capacity(16)
-        let mut i: i64 = 0
-        while i < 16 { fs.push(0.0); i = i + 1 }
-        let mut us = PinnedBuffer[u64].with_capacity(6)
-        us.push(0) // 0: has_cur
-        us.push(1) // 1: bounds_empty
-        us.push(0) // 2: verbs
-        us.push(3) // 3: fast_kind (3=fresh, 0=Arbitrary, 1=Rect, 2=RRect)
-        us.push(0) // 4: failed
-        us.push(0) // 5: built
-        let arena = ArenaMgr.new(ByteSize.b(2048))
-        return Ok(PathBuilder {
-            arena: arena,
-            done: with (mem: arena) { UnsafeCell[u64].new(0) },
-            tape: PaintBytesCell.from_bytes_in(arena, move tape),
-            fs: PaintBuffer[f32].new(arena, move fs),
-            us: PaintBuffer[u64].new(arena, move us),
-        })
+        return Ok(PathBuilder { tape: move tape })
     }
 
-    fn add_bound_pt(self, x: f32, y: f32) -> void {
-        if self.us.index_get(1) != 0 {
-            let _ = self.fs.set(4, x); let _ = self.fs.set(5, y)
-            let _ = self.fs.set(6, x); let _ = self.fs.set(7, y)
-            let _ = self.us.set(1, 0)
+    fn add_bound_pt(mut self, x: f32, y: f32) -> void {
+        if self.bounds_empty {
+            self.min_x = x
+            self.min_y = y
+            self.max_x = x
+            self.max_y = y
+            self.bounds_empty = false
         } else {
-            if x < self.fs.index_get(4) { let _ = self.fs.set(4, x) }
-            if y < self.fs.index_get(5) { let _ = self.fs.set(5, y) }
-            if x > self.fs.index_get(6) { let _ = self.fs.set(6, x) }
-            if y > self.fs.index_get(7) { let _ = self.fs.set(7, y) }
+            if x < self.min_x { self.min_x = x }
+            if y < self.min_y { self.min_y = y }
+            if x > self.max_x { self.max_x = x }
+            if y > self.max_y { self.max_y = y }
         }
     }
 
-    fn mark_arbitrary(self) -> void {
-        let _ = self.us.set(3, 0)
-        let _ = self.us.set(2, self.us.index_get(2) + 1)
+    fn mark_arbitrary(mut self) -> void {
+        self.fast_kind = 0
+        self.verbs = self.verbs + 1
     }
 
     @io
-    pub fn move_to(self, x: f32, y: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
-        if !pt_is_finite(x) || !pt_is_finite(y) { let _ = self.us.set(4, 1); return }
+    pub fn move_to(mut self, x: f32, y: f32) -> void {
+        if self.built { return }
+        if !pt_is_finite(x) || !pt_is_finite(y) { self.failed = true; return }
         let a2: [2]u64 = [encode_literal_word(x), encode_literal_word(y)]
-        if tape_emit_op_cell(self.tape, OP_MOVE_TO, a2[0..2]).is_err() { let _ = self.us.set(4, 1); return }
-        let _ = self.fs.set(0, x); let _ = self.fs.set(1, y)
-        let _ = self.fs.set(2, x); let _ = self.fs.set(3, y)
-        let _ = self.us.set(0, 1)
+        if tape_emit_op(mut self.tape, OP_MOVE_TO, a2[0..2]).is_err() { self.failed = true; return }
+        self.cur_x = x
+        self.cur_y = y
+        self.start_x = x
+        self.start_y = y
+        self.has_cur = true
         self.add_bound_pt(x, y)
         self.mark_arbitrary()
     }
 
     @io
-    pub fn line_to(self, x: f32, y: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
-        if !pt_is_finite(x) || !pt_is_finite(y) { let _ = self.us.set(4, 1); return }
+    pub fn line_to(mut self, x: f32, y: f32) -> void {
+        if self.built { return }
+        if !pt_is_finite(x) || !pt_is_finite(y) { self.failed = true; return }
         let a2: [2]u64 = [encode_literal_word(x), encode_literal_word(y)]
-        let op = if self.us.index_get(0) == 0 { OP_MOVE_TO } else { OP_LINE_TO }
-        if tape_emit_op_cell(self.tape, op, a2[0..2]).is_err() { let _ = self.us.set(4, 1); return }
-        if self.us.index_get(0) == 0 {
-            let _ = self.fs.set(2, x); let _ = self.fs.set(3, y); let _ = self.us.set(0, 1)
+        let op = if !self.has_cur { OP_MOVE_TO } else { OP_LINE_TO }
+        if tape_emit_op(mut self.tape, op, a2[0..2]).is_err() { self.failed = true; return }
+        if !self.has_cur {
+            self.start_x = x
+            self.start_y = y
+            self.has_cur = true
         }
-        let _ = self.fs.set(0, x); let _ = self.fs.set(1, y)
+        self.cur_x = x
+        self.cur_y = y
         self.add_bound_pt(x, y)
         self.mark_arbitrary()
     }
 
     @io
-    pub fn quad_to(self, cx: f32, cy: f32, x: f32, y: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn quad_to(mut self, cx: f32, cy: f32, x: f32, y: f32) -> void {
+        if self.built { return }
         if !pt_is_finite(cx) || !pt_is_finite(cy) || !pt_is_finite(x) || !pt_is_finite(y) {
-            let _ = self.us.set(4, 1); return
+            self.failed = true; return
         }
-        if self.us.index_get(0) == 0 {
+        if !self.has_cur {
             let m2: [2]u64 = [encode_literal_word(0.0), encode_literal_word(0.0)]
-            if tape_emit_op_cell(self.tape, OP_MOVE_TO, m2[0..2]).is_err() { let _ = self.us.set(4, 1); return }
-            let _ = self.us.set(0, 1)
+            if tape_emit_op(mut self.tape, OP_MOVE_TO, m2[0..2]).is_err() { self.failed = true; return }
+            self.has_cur = true
             self.add_bound_pt(0.0, 0.0)
         }
         let a4: [4]u64 = [encode_literal_word(cx), encode_literal_word(cy), encode_literal_word(x), encode_literal_word(y)]
-        if tape_emit_op_cell(self.tape, OP_QUAD_TO, a4[0..4]).is_err() { let _ = self.us.set(4, 1); return }
-        let (xlo, xhi) = quad_extrema_1d(self.fs.index_get(0), cx, x)
-        let (ylo, yhi) = quad_extrema_1d(self.fs.index_get(1), cy, y)
-        self.add_bound_pt(xlo, ylo); self.add_bound_pt(xhi, yhi)
-        let _ = self.fs.set(0, x); let _ = self.fs.set(1, y)
+        if tape_emit_op(mut self.tape, OP_QUAD_TO, a4[0..4]).is_err() { self.failed = true; return }
+        let (xlo, xhi) = quad_extrema_1d(self.cur_x, cx, x)
+        let (ylo, yhi) = quad_extrema_1d(self.cur_y, cy, y)
+        self.add_bound_pt(xlo, ylo)
+        self.add_bound_pt(xhi, yhi)
+        self.cur_x = x
+        self.cur_y = y
         self.mark_arbitrary()
     }
 
     @io
-    pub fn cubic_to(self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn cubic_to(mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) -> void {
+        if self.built { return }
         if !pt_is_finite(c1x) || !pt_is_finite(c1y) || !pt_is_finite(c2x) || !pt_is_finite(c2y) || !pt_is_finite(x) || !pt_is_finite(y) {
-            let _ = self.us.set(4, 1); return
+            self.failed = true; return
         }
-        if self.us.index_get(0) == 0 {
+        if !self.has_cur {
             let m2: [2]u64 = [encode_literal_word(0.0), encode_literal_word(0.0)]
-            if tape_emit_op_cell(self.tape, OP_MOVE_TO, m2[0..2]).is_err() { let _ = self.us.set(4, 1); return }
-            let _ = self.us.set(0, 1)
+            if tape_emit_op(mut self.tape, OP_MOVE_TO, m2[0..2]).is_err() { self.failed = true; return }
+            self.has_cur = true
             self.add_bound_pt(0.0, 0.0)
         }
         let a6: [6]u64 = [
@@ -947,33 +798,38 @@ impl PathBuilder {
             encode_literal_word(c2x), encode_literal_word(c2y),
             encode_literal_word(x), encode_literal_word(y),
         ]
-        if tape_emit_op_cell(self.tape, OP_CUBIC_TO, a6[0..6]).is_err() { let _ = self.us.set(4, 1); return }
-        let (xlo, xhi) = cubic_extrema_1d(self.fs.index_get(0), c1x, c2x, x)
-        let (ylo, yhi) = cubic_extrema_1d(self.fs.index_get(1), c1y, c2y, y)
-        self.add_bound_pt(xlo, ylo); self.add_bound_pt(xhi, yhi)
-        let _ = self.fs.set(0, x); let _ = self.fs.set(1, y)
+        if tape_emit_op(mut self.tape, OP_CUBIC_TO, a6[0..6]).is_err() { self.failed = true; return }
+        let (xlo, xhi) = cubic_extrema_1d(self.cur_x, c1x, c2x, x)
+        let (ylo, yhi) = cubic_extrema_1d(self.cur_y, c1y, c2y, y)
+        self.add_bound_pt(xlo, ylo)
+        self.add_bound_pt(xhi, yhi)
+        self.cur_x = x
+        self.cur_y = y
         self.mark_arbitrary()
     }
 
     @io
-    pub fn arc_to(self, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn arc_to(mut self, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) -> void {
+        if self.built { return }
         if !pt_is_finite(x1) || !pt_is_finite(y1) || !pt_is_finite(x2) || !pt_is_finite(y2) || !pt_is_finite(radius) {
-            let _ = self.us.set(4, 1); return
+            self.failed = true; return
         }
         let a5: [5]u64 = [
             encode_literal_word(x1), encode_literal_word(y1),
             encode_literal_word(x2), encode_literal_word(y2), encode_literal_word(pt_max(0.0, radius)),
         ]
-        if tape_emit_op_cell(self.tape, OP_ARC_TO, a5[0..5]).is_err() { let _ = self.us.set(4, 1); return }
-        self.add_bound_pt(x1, y1); self.add_bound_pt(x2, y2)
-        let _ = self.fs.set(0, x2); let _ = self.fs.set(1, y2); let _ = self.us.set(0, 1)
+        if tape_emit_op(mut self.tape, OP_ARC_TO, a5[0..5]).is_err() { self.failed = true; return }
+        self.add_bound_pt(x1, y1)
+        self.add_bound_pt(x2, y2)
+        self.cur_x = x2
+        self.cur_y = y2
+        self.has_cur = true
         self.mark_arbitrary()
     }
 
     @io
-    pub fn arc(self, cx: f32, cy: f32, radius: f32, start_rad: f32, sweep_rad: f32) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn arc(mut self, cx: f32, cy: f32, radius: f32, start_rad: f32, sweep_rad: f32) -> void {
+        if self.built { return }
         let r = pt_max(0.0, radius)
         if r <= 0.0 || !pt_is_finite(cx) || !pt_is_finite(cy) || !pt_is_finite(start_rad) || !pt_is_finite(sweep_rad) {
             return
@@ -986,7 +842,7 @@ impl PathBuilder {
         let k = (4.0 / 3.0) * pt_tan_half(dtheta * 0.5)
         let x0 = cx + r * pt_cos(start_rad)
         let y0 = cy + r * pt_sin(start_rad)
-        if self.us.index_get(0) == 0 { self.move_to(x0, y0) } else { self.line_to(x0, y0) }
+        if !self.has_cur { self.move_to(x0, y0) } else { self.line_to(x0, y0) }
         let mut s: i64 = 0
         while s < n_segs {
             let a0 = start_rad + dtheta * builtin.lossy_to[f32](s)
@@ -1001,64 +857,61 @@ impl PathBuilder {
     }
 
     @io
-    pub fn add_rect(self, rect: SurfaceRect) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn add_rect(mut self, rect: SurfaceRect) -> void {
+        if self.built { return }
         if !pt_is_finite(rect.x) || !pt_is_finite(rect.y) || !pt_is_finite(rect.w) || !pt_is_finite(rect.h) {
-            let _ = self.us.set(4, 1); return
+            self.failed = true; return
         }
         if rect.w <= 0.0 || rect.h <= 0.0 { return }
         let a4: [4]u64 = [
             encode_literal_word(rect.x), encode_literal_word(rect.y),
             encode_literal_word(rect.w), encode_literal_word(rect.h),
         ]
-        if tape_emit_op_cell(self.tape, OP_RECT, a4[0..4]).is_err() { let _ = self.us.set(4, 1); return }
-        if self.us.index_get(2) == 0 && self.us.index_get(3) == 3 {
-            let _ = self.us.set(3, 1)
-            let _ = self.fs.set(8, rect.x); let _ = self.fs.set(9, rect.y)
-            let _ = self.fs.set(10, rect.w); let _ = self.fs.set(11, rect.h)
-            let _ = self.fs.set(12, 0.0); let _ = self.fs.set(13, 0.0)
-            let _ = self.fs.set(14, 0.0); let _ = self.fs.set(15, 0.0)
+        if tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_err() { self.failed = true; return }
+        if self.verbs == 0 && self.fast_kind == 3 {
+            self.fast_kind = 1
+            self.fast_rrect = RRect.from_rect(rect)
         } else {
-            let _ = self.us.set(3, 0)
+            self.fast_kind = 0
         }
         self.add_bound_pt(rect.x, rect.y)
         self.add_bound_pt(rect.x + rect.w, rect.y + rect.h)
-        let _ = self.fs.set(0, rect.x); let _ = self.fs.set(1, rect.y)
-        let _ = self.fs.set(2, rect.x); let _ = self.fs.set(3, rect.y)
-        let _ = self.us.set(0, 1)
-        let _ = self.us.set(2, self.us.index_get(2) + 1)
+        self.cur_x = rect.x
+        self.cur_y = rect.y
+        self.start_x = rect.x
+        self.start_y = rect.y
+        self.has_cur = true
+        self.verbs = self.verbs + 1
     }
 
     @io
-    pub fn add_rrect(self, rrect: RRect) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn add_rrect(mut self, rrect: RRect) -> void {
+        if self.built { return }
         let nr = rrect.normalized()
         if nr.rect.w <= 0.0 || nr.rect.h <= 0.0 { return }
         let zero_u32: u32 = 0
-        if emit_rrect_contour_cell(self.tape, nr, false, zero_u32).is_err() {
-            let _ = self.us.set(4, 1); return
+        if emit_rrect_contour_to_tape(mut self.tape, nr, false, zero_u32).is_err() {
+            self.failed = true; return
         }
-        if self.us.index_get(2) == 0 && self.us.index_get(3) == 3 {
-            let kind_u: u64 = if nr.radii.is_zero() { 1 } else { 2 }
-            let _ = self.us.set(3, kind_u)
-            let _ = self.fs.set(8, nr.rect.x); let _ = self.fs.set(9, nr.rect.y)
-            let _ = self.fs.set(10, nr.rect.w); let _ = self.fs.set(11, nr.rect.h)
-            let _ = self.fs.set(12, nr.radii.top_left); let _ = self.fs.set(13, nr.radii.top_right)
-            let _ = self.fs.set(14, nr.radii.bottom_right); let _ = self.fs.set(15, nr.radii.bottom_left)
+        if self.verbs == 0 && self.fast_kind == 3 {
+            self.fast_kind = if nr.radii.is_zero() { 1 } else { 2 }
+            self.fast_rrect = nr
         } else {
-            let _ = self.us.set(3, 0)
+            self.fast_kind = 0
         }
         self.add_bound_pt(nr.rect.x, nr.rect.y)
         self.add_bound_pt(nr.rect.x + nr.rect.w, nr.rect.y + nr.rect.h)
-        let _ = self.fs.set(0, nr.rect.x); let _ = self.fs.set(1, nr.rect.y)
-        let _ = self.fs.set(2, nr.rect.x); let _ = self.fs.set(3, nr.rect.y)
-        let _ = self.us.set(0, 1)
-        let _ = self.us.set(2, self.us.index_get(2) + 1)
+        self.cur_x = nr.rect.x
+        self.cur_y = nr.rect.y
+        self.start_x = nr.rect.x
+        self.start_y = nr.rect.y
+        self.has_cur = true
+        self.verbs = self.verbs + 1
     }
 
     @io
-    pub fn add_oval(self, bounds: SurfaceRect) -> void {
-        if self.us.index_get(5) != 0 { return }
+    pub fn add_oval(mut self, bounds: SurfaceRect) -> void {
+        if self.built { return }
         if bounds.w <= 0.0 || bounds.h <= 0.0 { return }
         let rx = bounds.w * 0.5
         let ry = bounds.h * 0.5
@@ -1075,77 +928,59 @@ impl PathBuilder {
     }
 
     @io
-    pub fn close(self) -> void {
-        if self.us.index_get(5) != 0 || self.us.index_get(0) == 0 { return }
+    pub fn close(mut self) -> void {
+        if self.built || !self.has_cur { return }
         let empty: [0]u64 = []
-        if tape_emit_op_cell(self.tape, OP_CLOSE_PATH, empty[0..0]).is_err() { let _ = self.us.set(4, 1); return }
-        let _ = self.fs.set(0, self.fs.index_get(2))
-        let _ = self.fs.set(1, self.fs.index_get(3))
-        let _ = self.us.set(2, self.us.index_get(2) + 1)
+        if tape_emit_op(mut self.tape, OP_CLOSE_PATH, empty[0..0]).is_err() { self.failed = true; return }
+        self.cur_x = self.start_x
+        self.cur_y = self.start_y
+        self.verbs = self.verbs + 1
     }
 
     @io
-    pub fn build(self, fill_rule: PathFillRule) -> Result[Path, PaintError] {
-        if self.done.get() != 0 { return Err(PaintError.AlreadyFinished) }
-        let tape = self.tape
-        let fs = self.fs
-        let us = self.us
-        if us.index_get(5) != 0 { return Err(PaintError.AlreadyFinished) }
-        if us.index_get(4) != 0 {
-            let _ = us.set(5, 1)
-            self.done.set(2)
-            tape.destroy(); fs.destroy(); us.destroy()
+    pub fn build(mut self, fill_rule: PathFillRule) -> Result[Path, PaintError] {
+        if self.built { return Err(PaintError.AlreadyFinished) }
+        self.built = true
+        let taken_tape = move self.tape
+        self.tape = Bytes.new()
+        if self.failed {
             return Err(PaintError.InvalidPath)
         }
-        let bounds = if us.index_get(1) != 0 {
+        let bounds = if self.bounds_empty {
             SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         } else {
             SurfaceRect {
-                x: fs.index_get(4), y: fs.index_get(5),
-                w: pt_max(0.0, fs.index_get(6) - fs.index_get(4)),
-                h: pt_max(0.0, fs.index_get(7) - fs.index_get(5)),
+                x: self.min_x, y: self.min_y,
+                w: pt_max(0.0, self.max_x - self.min_x),
+                h: pt_max(0.0, self.max_y - self.min_y),
             }
         }
-        let fk_u = us.index_get(3)
-        let fast_kind = if fk_u == 1 {
+        let fast_kind = if self.fast_kind == 1 {
             PathFastKind.AxisAlignedRect
-        } else if fk_u == 2 {
+        } else if self.fast_kind == 2 {
             PathFastKind.AxisAlignedRRect
         } else {
             PathFastKind.Arbitrary
         }
-        let fast_rrect = RRect {
-            rect: SurfaceRect { x: fs.index_get(8), y: fs.index_get(9), w: fs.index_get(10), h: fs.index_get(11) },
-            radii: CornerRadii { top_left: fs.index_get(12), top_right: fs.index_get(13), bottom_right: fs.index_get(14), bottom_left: fs.index_get(15) },
-        }
-        let verbs = builtin.lossy_to[u32](us.index_get(2))
-        let _ = us.set(5, 1)
-        self.done.set(1)
-        fs.destroy()
-        us.destroy()
-        let taken_tape = tape.take_bytes()
-        let path_arena = ArenaMgr.new(ByteSize.b(1024))
-        let path_tape = PaintBytesCell.from_bytes_in(path_arena, move taken_tape)
         return Ok(Path {
-            arena: path_arena,
-            subpath_tape: path_tape,
+            subpath_tape: move taken_tape,
             rule: fill_rule,
             bounds: bounds,
             fast_kind: fast_kind,
-            fast_rrect: fast_rrect,
-            verbs: verbs,
+            fast_rrect: self.fast_rrect,
+            verbs: self.verbs,
         })
     }
 
     @io
-    pub fn destroy(self) -> void {
-        let st = self.done.get()
-        if st == 0 {
-            self.tape.destroy()
-            self.fs.destroy()
-            self.us.destroy()
-        }
-        self.arena.destroy()
+    pub fn destroy(move self) -> void {
+        let PathBuilder {
+            tape: move _t,
+            cur_x: _, cur_y: _, start_x: _, start_y: _,
+            min_x: _, min_y: _, max_x: _, max_y: _,
+            fast_rrect: _, has_cur: _, bounds_empty: _,
+            verbs: _, fast_kind: _, failed: _, built: _,
+        } = move self
     }
 }
 
@@ -1165,29 +1000,46 @@ impl PaintSlot {
     pub fn is_valid(self) -> bool { return self.slot_id > 0 }
 }
 
+@unique
 pub struct PaintRecording {
-    arena: ArenaMgr,
-    done: UnsafeCell[u64],
-    tape: PaintBytesCell,
-    slots: PaintBuffer[f32],
-    fm: PaintBuffer[f32],
-    um: PaintBuffer[u64],
+    tape: Bytes,
+    slots: PinnedBuffer[f32],
+    vp_w: f32,
+    vp_h: f32,
+    damage: SurfaceRect,
+    fast_ops: u32,
+    slow_ops: u32,
+    glyphs: u32,
+    slot_updates_count: u64,
+    consumed: bool,
+}
+
+impl Drop for PaintRecording {
+    fn drop(move self) -> void {
+        let PaintRecording {
+            tape: move _t,
+            slots: move _s,
+            vp_w: _, vp_h: _, damage: _,
+            fast_ops: _, slow_ops: _, glyphs: _,
+            slot_updates_count: _, consumed: _,
+        } = move self
+    }
 }
 
 impl PaintRecording {
     @io
-    pub fn set_slot_f32(self, slot: PaintSlot, next_val: f32) -> Result[void, PaintError] {
+    pub fn set_slot_f32(mut self, slot: PaintSlot, next_val: f32) -> Result[void, PaintError] {
         return self.set_slot_by_id(slot.slot_id, next_val)
     }
 
     @io
-    pub fn set_slot_by_id(self, slot_id: u32, next_val: f32) -> Result[void, PaintError] {
-        if self.um.index_get(4) != 0 { return Err(PaintError.AlreadyFinished) }
+    pub fn set_slot_by_id(mut self, slot_id: u32, next_val: f32) -> Result[void, PaintError] {
+        if self.consumed { return Err(PaintError.AlreadyFinished) }
         if slot_id == 0 || !pt_is_finite(next_val) { return Err(PaintError.InvalidSlot) }
         let idx = builtin.to[i64](slot_id) - 1
         if idx < 0 || idx >= self.slots.len() { return Err(PaintError.InvalidSlot) }
         let _ = self.slots.set(idx, next_val)
-        let _ = self.um.set(3, self.um.index_get(3) + 1)
+        self.slot_updates_count = self.slot_updates_count + 1
         return Ok(void)
     }
 
@@ -1196,10 +1048,10 @@ impl PaintRecording {
     }
 
     pub fn slot_by_id(self, slot_id: u32) -> Option[f32] {
-        if self.um.index_get(4) != 0 || slot_id == 0 { return None }
+        if self.consumed || slot_id == 0 { return None }
         let idx = builtin.to[i64](slot_id) - 1
         if idx < 0 || idx >= self.slots.len() { return None }
-        return Some(self.slots.index_get(idx))
+        return Some(self.slots.as_slice()[idx])
     }
 
     @io
@@ -1222,7 +1074,7 @@ impl PaintRecording {
         clip_rect: Option[SurfaceRect],
         palette: ThemePalette,
     ) -> Result[void, TapeError] {
-        if self.done.get() != 0 || self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
+        if self.consumed { return Err(TapeError.InvalidTape) }
         let empty: [0]u64 = []
         tape_emit_op(mut dst, OP_SAVE, empty[0..0])?
         if let Some(cr) = clip_rect {
@@ -1240,11 +1092,12 @@ impl PaintRecording {
             let t2: [2]u64 = [encode_literal_word(offset_x), encode_literal_word(offset_y)]
             tape_emit_op(mut dst, OP_TRANSLATE, t2[0..2])?
         }
-        let tape = self.tape.storage.borrow()
-        let n = tape.items.len()
+        let tape_s = self.tape.as_slice()
+        let slots_s = self.slots.as_slice()
+        let n = tape_s.len()
         let mut pos: i64 = 0
         while pos + 4 <= n {
-            let hdr = tape_read_u32_slice(tape.items.as_slice(), pos)?
+            let hdr = tape_read_u32_slice(tape_s, pos)?
             let opcode = hdr & 255
             let argc = (hdr >> 8) & 255
             let anim_mask = (hdr >> 16) & 255
@@ -1254,7 +1107,7 @@ impl PaintRecording {
             let mut ai: u32 = 0
             let one_u32: u32 = 1
             while ai < argc && ai < 7 {
-                raw_words[builtin.to[i64](ai)] = tape_read_u32_slice(tape.items.as_slice(), pos)?
+                raw_words[builtin.to[i64](ai)] = tape_read_u32_slice(tape_s, pos)?
                 pos = pos + 4
                 ai = ai + 1
             }
@@ -1273,8 +1126,8 @@ impl PaintRecording {
                 let off_is_anim = (anim_mask & one_u32) != 0
                 let off_val = if off_is_anim {
                     let sidx = builtin.to[i64](raw_words[0]) - 1
-                    if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
-                    self.slots.index_get(sidx)
+                    if sidx < 0 || sidx >= slots_s.len() { return Err(TapeError.InvalidSlot) }
+                    slots_s[sidx]
                 } else {
                     builtin.bitcast[f32](raw_words[0])
                 }
@@ -1297,8 +1150,8 @@ impl PaintRecording {
                     let is_anim = (anim_mask & (one_u32 << si)) != 0
                     let fval = if is_anim {
                         let sidx = builtin.to[i64](raw_words[builtin.to[i64](si)]) - 1
-                        if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
-                        self.slots.index_get(sidx)
+                        if sidx < 0 || sidx >= slots_s.len() { return Err(TapeError.InvalidSlot) }
+                        slots_s[sidx]
                     } else {
                         builtin.bitcast[f32](raw_words[builtin.to[i64](si)])
                     }
@@ -1320,8 +1173,8 @@ impl PaintRecording {
                     let is_anim = (anim_mask & (one_u32 << ai)) != 0
                     let fval = if is_anim {
                         let sidx = builtin.to[i64](raw_w) - 1
-                        if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
-                        self.slots.index_get(sidx)
+                        if sidx < 0 || sidx >= slots_s.len() { return Err(TapeError.InvalidSlot) }
+                        slots_s[sidx]
                     } else {
                         builtin.bitcast[f32](raw_w)
                     }
@@ -1331,34 +1184,24 @@ impl PaintRecording {
                 tape_emit_op_flags(mut dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
             }
             if opcode == OP_DRAW_TEXT {
-                let tlen = tape_read_u32_slice(tape.items.as_slice(), pos)?
-                let flen = tape_read_u32_slice(tape.items.as_slice(), pos + 4)?
+                let tlen = tape_read_u32_slice(tape_s, pos)?
+                let flen = tape_read_u32_slice(tape_s, pos + 4)?
                 pos = pos + 8
                 tape_push_u32(mut dst, tlen)?
                 tape_push_u32(mut dst, flen)?
                 let payload_n = builtin.to[i64](tlen) + builtin.to[i64](flen)
                 if pos + payload_n > n { return Err(TapeError.InvalidTape) }
-                let mut bi: i64 = 0
-                while bi < payload_n {
-                    let b = tape.items.at(pos + bi) ?? 0
-                    dst.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
-                    bi = bi + 1
-                }
+                dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
                 pos = pos + payload_n
             } else if opcode == OP_DRAW_BITMAP {
-                let bw = tape_read_u32_slice(tape.items.as_slice(), pos)?
-                let bh = tape_read_u32_slice(tape.items.as_slice(), pos + 4)?
+                let bw = tape_read_u32_slice(tape_s, pos)?
+                let bh = tape_read_u32_slice(tape_s, pos + 4)?
                 pos = pos + 8
                 tape_push_u32(mut dst, bw)?
                 tape_push_u32(mut dst, bh)?
                 let payload_n = builtin.to[i64](bw) * builtin.to[i64](bh) * 4
                 if pos + payload_n > n { return Err(TapeError.InvalidTape) }
-                let mut bi: i64 = 0
-                while bi < payload_n {
-                    let b = tape.items.at(pos + bi) ?? 0
-                    dst.push_byte(b) catch { return Err(TapeError.OutOfMemory) }
-                    bi = bi + 1
-                }
+                dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
                 pos = pos + payload_n
             }
         }
@@ -1367,59 +1210,55 @@ impl PaintRecording {
     }
 
     pub fn slot_count(self) -> u32 { return builtin.lossy_to[u32](self.slots.len()) }
-    pub fn slot_updates(self) -> u64 { return self.um.index_get(3) }
-    pub fn tape_len(self) -> i64 { return if self.um.index_get(4) != 0 { 0 } else { self.tape.len() } }
+    pub fn slot_updates(self) -> u64 { return self.slot_updates_count }
+    pub fn tape_len(self) -> i64 { return if self.consumed { 0 } else { self.tape.len() } }
 
-    pub fn damage_bounds(self) -> SurfaceRect {
-        return SurfaceRect {
-            x: self.fm.index_get(2), y: self.fm.index_get(3),
-            w: self.fm.index_get(4), h: self.fm.index_get(5),
-        }
-    }
+    pub fn damage_bounds(self) -> SurfaceRect { return self.damage }
 
-    pub fn fast_path_ops(self) -> u32 { return builtin.lossy_to[u32](self.um.index_get(0)) }
-    pub fn slow_path_ops(self) -> u32 { return builtin.lossy_to[u32](self.um.index_get(1)) }
-    pub fn glyph_clusters_drawn(self) -> u32 { return builtin.lossy_to[u32](self.um.index_get(2)) }
+    pub fn fast_path_ops(self) -> u32 { return self.fast_ops }
+    pub fn slow_path_ops(self) -> u32 { return self.slow_ops }
+    pub fn glyph_clusters_drawn(self) -> u32 { return self.glyphs }
 
     @io
     pub fn clone_tape_bytes(self) -> Result[Bytes, TapeError] {
-        if self.done.get() != 0 || self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
-        let tape = self.tape.storage.borrow()
-        let n = tape.items.len()
+        if self.consumed { return Err(TapeError.InvalidTape) }
+        let n = self.tape.len()
         let mut out = Bytes.try_with_capacity(if n > 0 { n } else { 16 }) catch { return Err(TapeError.OutOfMemory) }
-        out.append(tape.items.as_slice()) catch { return Err(TapeError.OutOfMemory) }
-        return Ok(out)
+        out.append(self.tape.as_slice()) catch { return Err(TapeError.OutOfMemory) }
+        return Ok(move out)
     }
 
     @io
     pub fn clone_slots(self) -> Vec[f32] {
-        let mut out = Vec[f32].with_capacity(self.slots.len())
+        let s = self.slots.as_slice()
+        let mut out = Vec[f32].with_capacity(s.len())
         let mut i: i64 = 0
-        while i < self.slots.len() { out.push(self.slots.index_get(i)); i = i + 1 }
-        return out
+        while i < s.len() { out.push(s[i]); i = i + 1 }
+        return move out
     }
 
     @io
-    pub fn into_tape_bytes(self) -> Result[Bytes, TapeError] {
-        if self.done.get() != 0 || self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
-        let _ = self.um.set(4, 1)
-        self.done.set(1)
-        let taken = self.tape.take_bytes()
-        self.slots.destroy()
-        self.fm.destroy()
-        self.um.destroy()
-        return Ok(taken)
+    pub fn into_tape_bytes(move self) -> Result[Bytes, TapeError] {
+        let PaintRecording {
+            tape: move taken,
+            slots: move _s,
+            vp_w: _, vp_h: _, damage: _,
+            fast_ops: _, slow_ops: _, glyphs: _,
+            slot_updates_count: _, consumed: was_consumed,
+        } = move self
+        if was_consumed { return Err(TapeError.InvalidTape) }
+        return Ok(move taken)
     }
 
     @io
-    pub fn destroy(self) -> void {
-        if self.done.get() == 0 {
-            self.tape.destroy()
-            self.slots.destroy()
-            self.fm.destroy()
-            self.um.destroy()
-        }
-        self.arena.destroy()
+    pub fn destroy(move self) -> void {
+        let PaintRecording {
+            tape: move _t,
+            slots: move _s,
+            vp_w: _, vp_h: _, damage: _,
+            fast_ops: _, slow_ops: _, glyphs: _,
+            slot_updates_count: _, consumed: _,
+        } = move self
     }
 }
 
@@ -1434,14 +1273,42 @@ fn intersect_surface_rect(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
     return SurfaceRect { x: x0, y: y0, w: pt_max(0.0, x1 - x0), h: pt_max(0.0, y1 - y0) }
 }
 
+@unique
 pub struct Painter {
-    arena: ArenaMgr,
-    done: UnsafeCell[u64],
-    tape: PaintBytesCell,
-    slots: PaintBuffer[f32],
-    stack: PaintBuffer[f32],
-    fs: PaintBuffer[f32],
-    us: PaintBuffer[u64],
+    tape: Bytes,
+    slots: PinnedBuffer[f32],
+    stack: PinnedBuffer[f32],
+    vp_w: f32,
+    vp_h: f32,
+    ctm: Affine2D,
+    clip: SurfaceRect,
+    dmg_min_x: f32 = 0.0,
+    dmg_min_y: f32 = 0.0,
+    dmg_max_x: f32 = 0.0,
+    dmg_max_y: f32 = 0.0,
+    dmg_empty: bool = true,
+    save_depth_val: u32 = 0,
+    layer_depth_val: u32 = 0,
+    fast_ops: u32 = 0,
+    slow_ops: u32 = 0,
+    glyphs: u32 = 0,
+    failed: bool = false,
+    finished: bool = false,
+}
+
+impl Drop for Painter {
+    fn drop(move self) -> void {
+        let Painter {
+            tape: move _t,
+            slots: move _sl,
+            stack: move _st,
+            vp_w: _, vp_h: _, ctm: _, clip: _,
+            dmg_min_x: _, dmg_min_y: _, dmg_max_x: _, dmg_max_y: _,
+            dmg_empty: _, save_depth_val: _, layer_depth_val: _,
+            fast_ops: _, slow_ops: _, glyphs: _,
+            failed: _, finished: _,
+        } = move self
+    }
 }
 
 impl Painter {
@@ -1451,95 +1318,54 @@ impl Painter {
             return Err(PaintError.InvalidSize)
         }
         let tape = Bytes.try_with_capacity(256) catch { return Err(PaintError.OutOfMemory) }
-        let slots = PinnedBuffer[f32].new()
-        let stack = PinnedBuffer[f32].new()
-        let mut fs = PinnedBuffer[f32].with_capacity(16)
-        let vw2 = viewport_w; let vh2 = viewport_h
-        fs.push(viewport_w); fs.push(viewport_h) // 0,1: vp_w, vp_h
-        fs.push(1.0); fs.push(0.0); fs.push(0.0); fs.push(1.0); fs.push(0.0); fs.push(0.0) // 2..8: ctm
-        fs.push(0.0); fs.push(0.0); fs.push(vw2); fs.push(vh2) // 8..12: clip
-        fs.push(0.0); fs.push(0.0); fs.push(0.0); fs.push(0.0) // 12..16: dmg min/max
-        let mut us = PinnedBuffer[u64].with_capacity(7)
-        us.push(1) // 0: dmg_empty
-        us.push(0) // 1: save_depth
-        us.push(0) // 2: layer_depth
-        us.push(0) // 3: fast_ops
-        us.push(0) // 4: slow_ops
-        us.push(0) // 5: glyphs
-        us.push(0) // 6: flags (1=failed, 2=finished)
-        let arena = ArenaMgr.new(ByteSize.b(4096))
         return Ok(Painter {
-            arena: arena,
-            done: with (mem: arena) { UnsafeCell[u64].new(0) },
-            tape: PaintBytesCell.from_bytes_in(arena, move tape),
-            slots: PaintBuffer[f32].new(arena, move slots),
-            stack: PaintBuffer[f32].new(arena, move stack),
-            fs: PaintBuffer[f32].new(arena, move fs),
-            us: PaintBuffer[u64].new(arena, move us),
+            tape: move tape,
+            slots: PinnedBuffer[f32].new(),
+            stack: PinnedBuffer[f32].new(),
+            vp_w: viewport_w,
+            vp_h: viewport_h,
+            ctm: Affine2D.identity(),
+            clip: SurfaceRect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h },
         })
     }
 
-    fn is_finished(self) -> bool { return self.done.get() != 0 || (self.us.index_get(6) & 2) != 0 }
-    fn mark_failed(self) -> void { let _ = self.us.set(6, self.us.index_get(6) | 1) }
+    fn is_finished(self) -> bool { return self.finished }
+    fn mark_failed(mut self) -> void { self.failed = true }
 
-    fn current_ctm(self) -> Affine2D {
-        return Affine2D {
-            a: self.fs.index_get(2), b: self.fs.index_get(3),
-            c: self.fs.index_get(4), d: self.fs.index_get(5),
-            tx: self.fs.index_get(6), ty: self.fs.index_get(7),
-        }
-    }
-
-    fn set_ctm(self, m: Affine2D) -> void {
-        let _ = self.fs.set(2, m.a); let _ = self.fs.set(3, m.b)
-        let _ = self.fs.set(4, m.c); let _ = self.fs.set(5, m.d)
-        let _ = self.fs.set(6, m.tx); let _ = self.fs.set(7, m.ty)
-    }
-
-    fn current_clip(self) -> SurfaceRect {
-        return SurfaceRect {
-            x: self.fs.index_get(8), y: self.fs.index_get(9),
-            w: self.fs.index_get(10), h: self.fs.index_get(11),
-        }
-    }
-
-    fn set_clip(self, r: SurfaceRect) -> void {
-        let _ = self.fs.set(8, r.x); let _ = self.fs.set(9, r.y)
-        let _ = self.fs.set(10, r.w); let _ = self.fs.set(11, r.h)
-    }
-
-    fn record_damage(self, local_rect: SurfaceRect, pad: f32) -> void {
+    fn record_damage(mut self, local_rect: SurfaceRect, pad: f32) -> void {
         if local_rect.w <= 0.0 && local_rect.h <= 0.0 && pad <= 0.0 { return }
         let padded = SurfaceRect {
             x: local_rect.x - pad, y: local_rect.y - pad,
             w: pt_max(0.0, local_rect.w) + pad * 2.0,
             h: pt_max(0.0, local_rect.h) + pad * 2.0,
         }
-        let world = self.current_ctm().map_rect_bounds(padded)
-        let clipped = intersect_surface_rect(world, self.current_clip())
+        let world = self.ctm.map_rect_bounds(padded)
+        let clipped = intersect_surface_rect(world, self.clip)
         if clipped.w > 0.0 && clipped.h > 0.0 {
             let x1 = clipped.x + clipped.w
             let y1 = clipped.y + clipped.h
-            if self.us.index_get(0) != 0 {
-                let _ = self.fs.set(12, clipped.x); let _ = self.fs.set(13, clipped.y)
-                let _ = self.fs.set(14, x1); let _ = self.fs.set(15, y1)
-                let _ = self.us.set(0, 0)
+            if self.dmg_empty {
+                self.dmg_min_x = clipped.x
+                self.dmg_min_y = clipped.y
+                self.dmg_max_x = x1
+                self.dmg_max_y = y1
+                self.dmg_empty = false
             } else {
-                if clipped.x < self.fs.index_get(12) { let _ = self.fs.set(12, clipped.x) }
-                if clipped.y < self.fs.index_get(13) { let _ = self.fs.set(13, clipped.y) }
-                if x1 > self.fs.index_get(14) { let _ = self.fs.set(14, x1) }
-                if y1 > self.fs.index_get(15) { let _ = self.fs.set(15, y1) }
+                if clipped.x < self.dmg_min_x { self.dmg_min_x = clipped.x }
+                if clipped.y < self.dmg_min_y { self.dmg_min_y = clipped.y }
+                if x1 > self.dmg_max_x { self.dmg_max_x = x1 }
+                if y1 > self.dmg_max_y { self.dmg_max_y = y1 }
             }
         }
     }
 
-    pub fn save_depth(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(1)) }
-    pub fn layer_depth(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(2)) }
-    pub fn fast_path_ops(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(3)) }
-    pub fn slow_path_ops(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(4)) }
+    pub fn save_depth(self) -> u32 { return self.save_depth_val }
+    pub fn layer_depth(self) -> u32 { return self.layer_depth_val }
+    pub fn fast_path_ops(self) -> u32 { return self.fast_ops }
+    pub fn slow_path_ops(self) -> u32 { return self.slow_ops }
 
     @io
-    pub fn alloc_slot(self, initial: f32) -> Result[PaintSlot, PaintError] {
+    pub fn alloc_slot(mut self, initial: f32) -> Result[PaintSlot, PaintError] {
         if self.is_finished() { return Err(PaintError.AlreadyFinished) }
         if !pt_is_finite(initial) { return Err(PaintError.InvalidSlot) }
         if self.slots.len() >= 16777214 { return Err(PaintError.InvalidSlot) }
@@ -1549,7 +1375,7 @@ impl Painter {
 
     @io
     pub fn alloc_rgba_slots(
-        self,
+        mut self,
         initial_rgba8: u32,
     ) -> Result[(PaintSlot, PaintSlot, PaintSlot, PaintSlot), PaintError] {
         let (r, g, b, a) = rgba8_to_channels(initial_rgba8)
@@ -1562,7 +1388,7 @@ impl Painter {
 
     @io
     pub fn draw_rect_slot_rgba(
-        self,
+        mut self,
         rect: SurfaceRect,
         sr: PaintSlot,
         sg: PaintSlot,
@@ -1587,118 +1413,134 @@ impl Painter {
         ]
         let zero_u32: u32 = 0
         let f1: [1]u64 = [encode_literal_word(0.0)]
-        let ok = tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_RECT, r4[0..4]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_FILL_COLOR, c4[0..4]).is_ok() &&
-                 tape_emit_op_flags_cell(self.tape, OP_FILL, zero_u32, f1[0..1]).is_ok()
+        let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_RECT, r4[0..4]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_FILL_COLOR, c4[0..4]).is_ok() &&
+                 tape_emit_op_flags(mut self.tape, OP_FILL, zero_u32, f1[0..1]).is_ok()
         if !ok { self.mark_failed(); return }
         self.record_damage(rect, 1.0)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
-    pub fn save(self) -> void {
+    pub fn save(mut self) -> void {
         if self.is_finished() { return }
         let empty: [0]u64 = []
-        if tape_emit_op_cell(self.tape, OP_SAVE, empty[0..0]).is_err() { self.mark_failed(); return }
-        let mut i: i64 = 2
-        while i < 12 { self.stack.push(self.fs.index_get(i)); i = i + 1 }
-        let _ = self.us.set(1, self.us.index_get(1) + 1)
+        if tape_emit_op(mut self.tape, OP_SAVE, empty[0..0]).is_err() { self.mark_failed(); return }
+        self.stack.push(self.ctm.a)
+        self.stack.push(self.ctm.b)
+        self.stack.push(self.ctm.c)
+        self.stack.push(self.ctm.d)
+        self.stack.push(self.ctm.tx)
+        self.stack.push(self.ctm.ty)
+        self.stack.push(self.clip.x)
+        self.stack.push(self.clip.y)
+        self.stack.push(self.clip.w)
+        self.stack.push(self.clip.h)
+        self.save_depth_val = self.save_depth_val + 1
     }
 
     @io
-    pub fn restore(self) -> Result[void, PaintError] {
+    pub fn restore(mut self) -> Result[void, PaintError] {
         if self.is_finished() { return Err(PaintError.AlreadyFinished) }
-        let depth = self.us.index_get(1)
-        if depth == 0 || self.stack.len() < 10 { return Err(PaintError.UnbalancedStack) }
+        if self.save_depth_val == 0 || self.stack.len() < 10 { return Err(PaintError.UnbalancedStack) }
         let empty: [0]u64 = []
-        if tape_emit_op_cell(self.tape, OP_RESTORE, empty[0..0]).is_err() {
+        if tape_emit_op(mut self.tape, OP_RESTORE, empty[0..0]).is_err() {
             self.mark_failed()
             return Err(PaintError.OutOfMemory)
         }
-        let mut stack = self.stack.storage.borrow()
-        let base = stack.items.len() - 10
-        let mut i: i64 = 0
-        while i < 10 {
-            let _ = self.fs.set(i + 2, stack.items.as_slice()[base + i])
-            i += 1
+        let base = self.stack.len() - 10
+        let st = self.stack.as_slice()
+        self.ctm = Affine2D {
+            a: st[base], b: st[base + 1],
+            c: st[base + 2], d: st[base + 3],
+            tx: st[base + 4], ty: st[base + 5],
         }
-        stack.items.resize(base, 0.0) catch { return Err(PaintError.UnbalancedStack) }
-        let _ = self.us.set(1, depth - 1)
+        self.clip = SurfaceRect {
+            x: st[base + 6], y: st[base + 7],
+            w: st[base + 8], h: st[base + 9],
+        }
+        self.stack.resize(base, 0.0) catch { return Err(PaintError.UnbalancedStack) }
+        self.save_depth_val = self.save_depth_val - 1
         return Ok(void)
     }
 
     @io
-    fn restore_to_depth(self, target_depth: u32) -> void {
+    fn restore_to_depth(mut self, target_depth: u32) -> void {
         while self.save_depth() > target_depth {
             if self.restore().is_err() { break }
         }
     }
 
     @io
-    pub fn with_transform(self, tx: Affine2D, body: fn(Painter) -> void) -> void {
-        let base_depth = self.save_depth()
-        self.save()
-        if !self.is_finished() {
+    pub fn with_transform(move self, tx: Affine2D, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let base_depth = me.save_depth()
+        me.save()
+        if !me.is_finished() {
             let a6: [6]u64 = [
                 encode_literal_word(tx.a), encode_literal_word(tx.b),
                 encode_literal_word(tx.c), encode_literal_word(tx.d),
                 encode_literal_word(tx.tx), encode_literal_word(tx.ty),
             ]
-            if tape_emit_op_cell(self.tape, OP_TRANSFORM, a6[0..6]).is_err() {
-                self.mark_failed()
+            if tape_emit_op(mut me.tape, OP_TRANSFORM, a6[0..6]).is_err() {
+                me.mark_failed()
             } else {
-                self.set_ctm(self.current_ctm().then(tx))
+                me.ctm = me.ctm.then(tx)
             }
         }
-        body(self)
-        self.restore_to_depth(base_depth)
+        let mut after = body(move me)
+        after.restore_to_depth(base_depth)
+        return move after
     }
 
     @io
     pub fn with_slot_translate(
-        self,
+        move self,
         slot_x: Option[PaintSlot],
         slot_y: Option[PaintSlot],
         fallback_x: f32,
         fallback_y: f32,
-        body: fn(Painter) -> void,
-    ) -> void {
-        let base_depth = self.save_depth()
-        self.save()
-        if !self.is_finished() {
+        body: fn(Painter) -> Painter,
+    ) -> Painter {
+        let mut me = move self
+        let base_depth = me.save_depth()
+        me.save()
+        if !me.is_finished() {
             let mut wx = encode_literal_word(fallback_x)
             let mut wy = encode_literal_word(fallback_y)
             let mut cur_dx = fallback_x
             let mut cur_dy = fallback_y
             if let Some(sx) = slot_x {
-                if sx.is_valid() && builtin.to[i64](sx.id()) <= self.slots.len() {
+                if sx.is_valid() && builtin.to[i64](sx.id()) <= me.slots.len() {
                     wx = encode_slot_word(sx.id())
-                    cur_dx = self.slots.index_get(builtin.to[i64](sx.id()) - 1)
+                    cur_dx = me.slots.as_slice()[builtin.to[i64](sx.id()) - 1]
                 }
             }
             if let Some(sy) = slot_y {
-                if sy.is_valid() && builtin.to[i64](sy.id()) <= self.slots.len() {
+                if sy.is_valid() && builtin.to[i64](sy.id()) <= me.slots.len() {
                     wy = encode_slot_word(sy.id())
-                    cur_dy = self.slots.index_get(builtin.to[i64](sy.id()) - 1)
+                    cur_dy = me.slots.as_slice()[builtin.to[i64](sy.id()) - 1]
                 }
             }
             let a2: [2]u64 = [wx, wy]
-            if tape_emit_op_cell(self.tape, OP_TRANSLATE, a2[0..2]).is_err() {
-                self.mark_failed()
+            if tape_emit_op(mut me.tape, OP_TRANSLATE, a2[0..2]).is_err() {
+                me.mark_failed()
             } else {
-                self.set_ctm(self.current_ctm().then(Affine2D.translate(cur_dx, cur_dy)))
+                me.ctm = me.ctm.then(Affine2D.translate(cur_dx, cur_dy))
             }
         }
-        body(self)
-        self.restore_to_depth(base_depth)
+        let mut after = body(move me)
+        after.restore_to_depth(base_depth)
+        return move after
     }
 
     @io
-    pub fn with_clip_rect(self, rect: SurfaceRect, body: fn(Painter) -> void) -> void {
-        let base_depth = self.save_depth()
-        self.save()
-        if !self.is_finished() {
+    pub fn with_clip_rect(move self, rect: SurfaceRect, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let base_depth = me.save_depth()
+        me.save()
+        if !me.is_finished() {
             let empty: [0]u64 = []
             let a4: [4]u64 = [
                 encode_literal_word(rect.x), encode_literal_word(rect.y),
@@ -1706,49 +1548,53 @@ impl Painter {
             ]
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
-            let ok = tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op_cell(self.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+            let ok = tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
             if !ok {
-                self.mark_failed()
+                me.mark_failed()
             } else {
-                let world_clip = self.current_ctm().map_rect_bounds(rect)
-                self.set_clip(intersect_surface_rect(self.current_clip(), world_clip))
+                let world_clip = me.ctm.map_rect_bounds(rect)
+                me.clip = intersect_surface_rect(me.clip, world_clip)
             }
         }
-        body(self)
-        self.restore_to_depth(base_depth)
+        let mut after = body(move me)
+        after.restore_to_depth(base_depth)
+        return move after
     }
 
     @io
-    pub fn with_clip_rrect(self, rrect: RRect, anti_alias: bool, body: fn(Painter) -> void) -> void {
-        let base_depth = self.save_depth()
-        self.save()
-        if !self.is_finished() {
+    pub fn with_clip_rrect(move self, rrect: RRect, anti_alias: bool, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let base_depth = me.save_depth()
+        me.save()
+        if !me.is_finished() {
             let nr = rrect.normalized()
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
-            let ok = emit_rrect_contour_cell(self.tape, nr, true, zero_u32).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+            let ok = emit_rrect_contour_to_tape(mut me.tape, nr, true, zero_u32).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
             if !ok {
-                self.mark_failed()
+                me.mark_failed()
             } else {
-                let world_clip = self.current_ctm().map_rect_bounds(nr.rect)
-                self.set_clip(intersect_surface_rect(self.current_clip(), world_clip))
+                let world_clip = me.ctm.map_rect_bounds(nr.rect)
+                me.clip = intersect_surface_rect(me.clip, world_clip)
             }
         }
-        body(self)
-        self.restore_to_depth(base_depth)
+        let mut after = body(move me)
+        after.restore_to_depth(base_depth)
+        return move after
     }
 
     @io
-    pub fn with_layer(self, bounds: SurfaceRect, opacity: f32, blend: BlendMode, body: fn(Painter) -> void) -> void {
-        let base_depth = self.save_depth()
-        self.save()
-        let inner_depth = self.save_depth()
+    pub fn with_layer(move self, bounds: SurfaceRect, opacity: f32, blend: BlendMode, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let base_depth = me.save_depth()
+        me.save()
+        let inner_depth = me.save_depth()
         let clamped_alpha = pt_clamp(opacity, 0.0, 1.0)
         let mut pushed_mask = false
-        if !self.is_finished() {
+        if !me.is_finished() {
             let bw = pt_max(1.0, bounds.w)
             let bh = pt_max(1.0, bounds.h)
             let empty: [0]u64 = []
@@ -1771,47 +1617,48 @@ impl Painter {
                 encode_literal_word(1.0), encode_literal_word(clamped_alpha),
             ]
             let bflag = blend_mode_flag(blend)
-            let ok = tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op_cell(self.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
-                     tape_emit_op_cell(self.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
-                     tape_emit_op_cell(self.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op_cell(self.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags_cell(self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+            let ok = tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
+                     tape_emit_op(mut me.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
+                     tape_emit_op(mut me.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
             if !ok {
-                self.mark_failed()
+                me.mark_failed()
             } else {
                 pushed_mask = true
-                let _ = self.us.set(2, self.us.index_get(2) + 1)
-                let world_clip = self.current_ctm().map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
-                self.set_clip(intersect_surface_rect(self.current_clip(), world_clip))
+                me.layer_depth_val = me.layer_depth_val + 1
+                let world_clip = me.ctm.map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
+                me.clip = intersect_surface_rect(me.clip, world_clip)
             }
         }
-        body(self)
-        self.restore_to_depth(inner_depth)
-        if pushed_mask && !self.is_finished() {
+        let mut after = body(move me)
+        after.restore_to_depth(inner_depth)
+        if pushed_mask && !after.is_finished() {
             let empty: [0]u64 = []
-            if tape_emit_op_cell(self.tape, OP_POP_MASK, empty[0..0]).is_err() { self.mark_failed() }
-            if self.us.index_get(2) > 0 { let _ = self.us.set(2, self.us.index_get(2) - 1) }
+            if tape_emit_op(mut after.tape, OP_POP_MASK, empty[0..0]).is_err() { after.mark_failed() }
+            if after.layer_depth_val > 0 { after.layer_depth_val = after.layer_depth_val - 1 }
         }
-        self.restore_to_depth(base_depth)
+        after.restore_to_depth(base_depth)
+        return move after
     }
 
     @io
-    pub fn clear(self, rgba8: u32) -> void {
+    pub fn clear(mut self, rgba8: u32) -> void {
         if self.is_finished() { return }
-        self.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: self.fs.index_get(0), h: self.fs.index_get(1) }, Paint.fill(rgba8))
+        self.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: self.vp_w, h: self.vp_h }, Paint.fill(rgba8))
     }
 
     @io
-    pub fn draw_rect(self, rect: SurfaceRect, paint: Paint) -> void {
+    pub fn draw_rect(mut self, rect: SurfaceRect, paint: Paint) -> void {
         self.draw_rrect(RRect.from_rect(rect), paint)
     }
 
     @io
-    pub fn draw_rrect(self, rrect: RRect, paint: Paint) -> void {
+    pub fn draw_rrect(mut self, rrect: RRect, paint: Paint) -> void {
         if self.is_finished() { return }
         let geom = match paint.style {
             PaintStyle.Fill => rrect.normalized(),
@@ -1820,42 +1667,42 @@ impl Painter {
         if geom.rect.w <= 0.0 || geom.rect.h <= 0.0 { return }
         if paint.style == PaintStyle.Stroke && paint.stroke_width <= 0.0 { return }
         let bflag = blend_mode_flag(paint.blend_mode)
-        let ok = emit_rrect_contour_cell(self.tape, geom, true, bflag).is_ok() &&
-                 emit_paint_finish_cell(self.tape, paint, PathFillRule.NonZero).is_ok()
+        let ok = emit_rrect_contour_to_tape(mut self.tape, geom, true, bflag).is_ok() &&
+                 emit_paint_finish_to_tape(mut self.tape, paint, PathFillRule.NonZero).is_ok()
         if !ok { self.mark_failed(); return }
         let pad: f32 = match paint.style {
             PaintStyle.Fill => 1.0,
             PaintStyle.Stroke => pt_max(0.0, paint.stroke_width) * 0.5 + 1.0,
         }
         self.record_damage(geom.rect, pad)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
-    pub fn draw_drrect(self, outer: RRect, inner: RRect, paint: Paint) -> void {
+    pub fn draw_drrect(mut self, outer: RRect, inner: RRect, paint: Paint) -> void {
         if self.is_finished() { return }
         let no = outer.normalized()
         let ni = inner.normalized()
         if no.rect.w <= 0.0 || no.rect.h <= 0.0 { return }
         let bflag = blend_mode_flag(paint.blend_mode)
         let zero_u32: u32 = 0
-        let ok = emit_rrect_contour_cell(self.tape, no, true, bflag).is_ok() &&
-                 emit_rrect_contour_cell(self.tape, ni, false, zero_u32).is_ok() &&
-                 emit_paint_finish_cell(self.tape, paint, PathFillRule.EvenOdd).is_ok()
+        let ok = emit_rrect_contour_to_tape(mut self.tape, no, true, bflag).is_ok() &&
+                 emit_rrect_contour_to_tape(mut self.tape, ni, false, zero_u32).is_ok() &&
+                 emit_paint_finish_to_tape(mut self.tape, paint, PathFillRule.EvenOdd).is_ok()
         if !ok { self.mark_failed(); return }
         self.record_damage(no.rect, 1.5)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
-    pub fn draw_circle(self, cx: f32, cy: f32, radius: f32, paint: Paint) -> void {
+    pub fn draw_circle(mut self, cx: f32, cy: f32, radius: f32, paint: Paint) -> void {
         if radius <= 0.0 { return }
         let d = radius * 2.0
         self.draw_rrect(RRect.uniform(SurfaceRect { x: cx - radius, y: cy - radius, w: d, h: d }, radius), paint)
     }
 
     @io
-    pub fn draw_line(self, p0: PaintPoint, p1: PaintPoint, paint: Paint) -> void {
+    pub fn draw_line(mut self, p0: PaintPoint, p1: PaintPoint, paint: Paint) -> void {
         if self.is_finished() { return }
         let w = pt_max(1.0, paint.stroke_width)
         let empty: [0]u64 = []
@@ -1867,19 +1714,19 @@ impl Painter {
             stroke_join: paint.stroke_join, blend_mode: paint.blend_mode, anti_alias: paint.anti_alias,
         }
         let bflag = blend_mode_flag(paint.blend_mode) | TAPE_FLAG_FAST_PRIMITIVE
-        let ok = tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, bflag, empty[0..0]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_MOVE_TO, m2[0..2]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_LINE_TO, l2[0..2]).is_ok() &&
-                 emit_paint_finish_cell(self.tape, stroke_paint, PathFillRule.NonZero).is_ok()
+        let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, bflag, empty[0..0]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_MOVE_TO, m2[0..2]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_LINE_TO, l2[0..2]).is_ok() &&
+                 emit_paint_finish_to_tape(mut self.tape, stroke_paint, PathFillRule.NonZero).is_ok()
         if !ok { self.mark_failed(); return }
         let x0 = pt_min(p0.x, p1.x)
         let y0 = pt_min(p0.y, p1.y)
         self.record_damage(SurfaceRect { x: x0, y: y0, w: pt_max(p0.x, p1.x) - x0, h: pt_max(p0.y, p1.y) - y0 }, w * 0.5 + 1.0)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
-    pub fn draw_shadow(self, rrect: RRect, shadow: BoxShadow) -> void {
+    pub fn draw_shadow(mut self, rrect: RRect, shadow: BoxShadow) -> void {
         if self.is_finished() { return }
         let nr = rrect.normalized()
         if nr.rect.w <= 0.0 || nr.rect.h <= 0.0 { return }
@@ -1906,13 +1753,13 @@ impl Painter {
         let fill_c: [4]u64 = [encode_literal_word(sr), encode_literal_word(sg), encode_literal_word(sb), encode_literal_word(sa)]
         let zero_u32: u32 = 0
         let f1: [1]u64 = [encode_literal_word(0.0)]
-        let ok = tape_emit_op_cell(self.tape, OP_SAVE, empty[0..0]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_SHADOW, sh7[0..7]).is_ok() &&
-                 emit_rrect_contour_cell(self.tape, spread_rr, true, TAPE_FLAG_FAST_SHADOW).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_FILL_COLOR, fill_c[0..4]).is_ok() &&
-                 tape_emit_op_flags_cell(self.tape, OP_FILL, zero_u32, f1[0..1]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_SHADOW, sh_clear[0..7]).is_ok() &&
-                 tape_emit_op_cell(self.tape, OP_RESTORE, empty[0..0]).is_ok()
+        let ok = tape_emit_op(mut self.tape, OP_SAVE, empty[0..0]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_SHADOW, sh7[0..7]).is_ok() &&
+                 emit_rrect_contour_to_tape(mut self.tape, spread_rr, true, TAPE_FLAG_FAST_SHADOW).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_FILL_COLOR, fill_c[0..4]).is_ok() &&
+                 tape_emit_op_flags(mut self.tape, OP_FILL, zero_u32, f1[0..1]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_SHADOW, sh_clear[0..7]).is_ok() &&
+                 tape_emit_op(mut self.tape, OP_RESTORE, empty[0..0]).is_ok()
         if !ok { self.mark_failed(); return }
         let sh_rect = SurfaceRect {
             x: spread_rr.rect.x + shadow.offset_x, y: spread_rr.rect.y + shadow.offset_y,
@@ -1920,11 +1767,11 @@ impl Painter {
         }
         self.record_damage(sh_rect, blur * 2.0 + 2.0)
         self.record_damage(spread_rr.rect, 1.0)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
-    pub fn draw_image(self, image_id: u32, src: Option[SurfaceRect], dst: SurfaceRect, alpha: f32) -> void {
+    pub fn draw_image(mut self, image_id: u32, src: Option[SurfaceRect], dst: SurfaceRect, alpha: f32) -> void {
         if self.is_finished() || dst.w <= 0.0 || dst.h <= 0.0 { return }
         let clamped_a = pt_clamp(alpha, 0.0, 1.0)
         if clamped_a <= 0.0 { return }
@@ -1935,21 +1782,21 @@ impl Painter {
         ]
         let one_u32: u32 = 1
         let a_byte = builtin.lossy_to[u8](clamped_a * 255.0)
-        let ok = tape_emit_op_flags_cell(self.tape, OP_DRAW_BITMAP, TAPE_FLAG_FAST_PRIMITIVE, a4[0..4]).is_ok() &&
-                 tape_push_u32_cell(self.tape, one_u32).is_ok() &&
-                 tape_push_u32_cell(self.tape, one_u32).is_ok() &&
+        let ok = tape_emit_op_flags(mut self.tape, OP_DRAW_BITMAP, TAPE_FLAG_FAST_PRIMITIVE, a4[0..4]).is_ok() &&
+                 tape_push_u32(mut self.tape, one_u32).is_ok() &&
+                 tape_push_u32(mut self.tape, one_u32).is_ok() &&
                  self.tape.push_byte(builtin.lossy_to[u8]((image_id >> 16) & 255)).is_ok() &&
                  self.tape.push_byte(builtin.lossy_to[u8]((image_id >> 8) & 255)).is_ok() &&
                  self.tape.push_byte(builtin.lossy_to[u8](image_id & 255)).is_ok() &&
                  self.tape.push_byte(a_byte).is_ok()
         if !ok { self.mark_failed(); return }
         self.record_damage(dst, 1.0)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
+        self.fast_ops = self.fast_ops + 1
     }
 
     @io
     pub fn draw_rrect_slot_xy(
-        self,
+        mut self,
         slot_x: PaintSlot,
         slot_y: PaintSlot,
         w: f32,
@@ -1957,13 +1804,34 @@ impl Painter {
         radii: CornerRadii,
         paint: Paint,
     ) -> void {
-        self.with_slot_translate(Some(slot_x), Some(slot_y), 0.0, 0.0, |p: Painter| {
-            p.draw_rrect(RRect { rect: SurfaceRect { x: 0.0, y: 0.0, w: w, h: h }, radii: radii }, paint)
-        })
+        let base_depth = self.save_depth()
+        self.save()
+        if !self.is_finished() {
+            let mut wx = encode_literal_word(0.0)
+            let mut wy = encode_literal_word(0.0)
+            let mut cur_dx: f32 = 0.0
+            let mut cur_dy: f32 = 0.0
+            if slot_x.is_valid() && builtin.to[i64](slot_x.id()) <= self.slots.len() {
+                wx = encode_slot_word(slot_x.id())
+                cur_dx = self.slots.as_slice()[builtin.to[i64](slot_x.id()) - 1]
+            }
+            if slot_y.is_valid() && builtin.to[i64](slot_y.id()) <= self.slots.len() {
+                wy = encode_slot_word(slot_y.id())
+                cur_dy = self.slots.as_slice()[builtin.to[i64](slot_y.id()) - 1]
+            }
+            let a2: [2]u64 = [wx, wy]
+            if tape_emit_op(mut self.tape, OP_TRANSLATE, a2[0..2]).is_err() {
+                self.mark_failed()
+            } else {
+                self.ctm = self.ctm.then(Affine2D.translate(cur_dx, cur_dy))
+            }
+            self.draw_rrect(RRect { rect: SurfaceRect { x: 0.0, y: 0.0, w: w, h: h }, radii: radii }, paint)
+        }
+        self.restore_to_depth(base_depth)
     }
 
     @io
-    pub fn draw_shaped_run(self, move run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
+    pub fn draw_shaped_run(mut self, move run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
         self.draw_shaped_run_parts(
             "", false, run.clusters.as_slice(), run.baseline_px, run.line_height_px,
             run.advance_px, run.direction, run.resolved_family, x, y, fg_rgba8,
@@ -1971,7 +1839,7 @@ impl Painter {
     }
 
     @io
-    pub fn draw_shaped_run_text(self, source_text: String, run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
+    pub fn draw_shaped_run_text(mut self, source_text: String, run: ShapedRun, x: f32, y: f32, fg_rgba8: u32) -> void {
         self.draw_shaped_run_parts(
             source_text, true, run.clusters.as_slice(), run.baseline_px, run.line_height_px,
             run.advance_px, run.direction, run.resolved_family, x, y, fg_rgba8,
@@ -1979,7 +1847,7 @@ impl Painter {
     }
 
     @io
-    pub fn draw_shaped_runs(self, move runs: Vec[ShapedRun], x: f32, y: f32, fg_rgba8: u32) -> void {
+    pub fn draw_shaped_runs(mut self, move runs: Vec[ShapedRun], x: f32, y: f32, fg_rgba8: u32) -> void {
         let mut pending = move runs
         pending.reverse()
         let mut pen_x = x
@@ -1993,7 +1861,7 @@ impl Painter {
     /// Borrows the glyph clusters for one draw. The caller retains the run.
     @io
     pub fn draw_shaped_run_parts(
-        self,
+        mut self,
         source_text: String,
         use_source: bool,
         clusters: []ShapedGlyphCluster,
@@ -2012,7 +1880,7 @@ impl Painter {
         let (r, g, b, a) = rgba8_to_channels(fg_rgba8)
         if a <= 0.0 { return }
         let c4: [4]u64 = [encode_literal_word(r), encode_literal_word(g), encode_literal_word(b), encode_literal_word(a)]
-        if tape_emit_op_cell(self.tape, OP_FILL_COLOR, c4[0..4]).is_err() { self.mark_failed(); return }
+        if tape_emit_op(mut self.tape, OP_FILL_COLOR, c4[0..4]).is_err() { self.mark_failed(); return }
         let raw_px: f32 = if run_baseline_px > 0.0 { run_baseline_px } else { run_line_height_px * 0.8 }
         let font_px = pt_max(1.0, raw_px)
         let baseline_y = y + (if run_baseline_px > 0.0 { run_baseline_px } else { font_px })
@@ -2021,7 +1889,7 @@ impl Painter {
         let src_len = byte_len(source_text)
         let is_rtl = run_direction == TextDirection.Rtl
         let mut pen_x = if is_rtl { x + pt_max(0.0, run_advance_px) } else { x }
-        let mut drawn: u64 = 0
+        let mut drawn: u32 = 0
         let mut i: i64 = 0
         while i < count {
             let cl: ShapedGlyphCluster = clusters[i]
@@ -2034,7 +1902,7 @@ impl Painter {
             if !from_source && cl.first_scalar > 0 && cl.first_scalar < 128 {
                 // Single-byte scalar. Keep the one-byte payload on the stack.
                 let glyph: [1]u8 = [builtin.truncate[u8](cl.first_scalar)]
-                if emit_draw_text_cell(self.tape, glyph[0..1], wx, wy, wsz, run_resolved_family, true).is_err() {
+                if emit_text_bytes(mut self.tape, glyph[0..1], wx, wy, wsz, run_resolved_family, true).is_err() {
                     self.mark_failed(); return
                 }
                 drawn += 1
@@ -2045,7 +1913,7 @@ impl Painter {
                     encode_scalar_utf8(cl.first_scalar)
                 }
                 if byte_len(glyph_str) > 0 {
-                    if emit_draw_text_cell(self.tape, glyph_str.as_bytes(), wx, wy, wsz, run_resolved_family, true).is_err() {
+                    if emit_text_bytes(mut self.tape, glyph_str.as_bytes(), wx, wy, wsz, run_resolved_family, true).is_err() {
                         self.mark_failed(); return
                     }
                     drawn += 1
@@ -2055,12 +1923,12 @@ impl Painter {
             i = i + 1
         }
         self.record_damage(SurfaceRect { x: x, y: y, w: pt_max(1.0, run_advance_px), h: pt_max(font_px, run_line_height_px) }, 2.0)
-        let _ = self.us.set(3, self.us.index_get(3) + 1)
-        let _ = self.us.set(5, self.us.index_get(5) + drawn)
+        self.fast_ops = self.fast_ops + 1
+        self.glyphs = self.glyphs + drawn
     }
 
     @io
-    pub fn draw_selection_rects(self, rects: []SurfaceRect, rgba8: u32) -> void {
+    pub fn draw_selection_rects(mut self, rects: []SurfaceRect, rgba8: u32) -> void {
         let mut i: i64 = 0
         let paint = Paint.fill(rgba8)
         while i < rects.len() {
@@ -2070,7 +1938,7 @@ impl Painter {
     }
 
     @io
-    pub fn draw_path(self, path: Path, paint: Paint) -> void {
+    pub fn draw_path(mut self, path: Path, paint: Paint) -> void {
         match path.fast_kind {
             PathFastKind.AxisAlignedRect => { self.draw_rect(path.fast_rrect.rect, paint); return },
             PathFastKind.AxisAlignedRRect => { self.draw_rrect(path.fast_rrect, paint); return },
@@ -2081,82 +1949,68 @@ impl Painter {
         if path.verbs == zero_u32 || path.subpath_tape.len() == 0 { return }
         let empty: [0]u64 = []
         let bflag = blend_mode_flag(paint.blend_mode)
-        let ok = tape_emit_op_flags_cell(self.tape, OP_BEGIN_PATH, bflag, empty[0..0]).is_ok() &&
-                 append_tape_cells(self.tape, path.subpath_tape).is_ok() &&
-                 emit_paint_finish_cell(self.tape, paint, path.rule).is_ok()
+        let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, bflag, empty[0..0]).is_ok() &&
+                 append_tape_bytes(mut self.tape, path.subpath_tape).is_ok() &&
+                 emit_paint_finish_to_tape(mut self.tape, paint, path.rule).is_ok()
         if !ok { self.mark_failed(); return }
         let pad: f32 = match paint.style {
             PaintStyle.Fill => 1.0,
             PaintStyle.Stroke => pt_max(0.0, paint.stroke_width) * 0.5 + 1.0,
         }
         self.record_damage(path.bounds, pad)
-        let _ = self.us.set(4, self.us.index_get(4) + 1)
+        self.slow_ops = self.slow_ops + 1
     }
 
     @io
-    pub fn finish(self) -> Result[PaintRecording, PaintError] {
+    pub fn finish(mut self) -> Result[PaintRecording, PaintError] {
         if self.is_finished() { return Err(PaintError.AlreadyFinished) }
-        let tape = self.tape
-        let slots = self.slots
-        let stack = self.stack
-        let fs = self.fs
-        let us = self.us
-        if us.index_get(1) != 0 || us.index_get(2) != 0 {
+        if self.save_depth_val != 0 || self.layer_depth_val != 0 {
             return Err(PaintError.UnbalancedStack)
         }
-        let failed = (us.index_get(6) & 1) != 0
-        let _ = us.set(6, us.index_get(6) | 2)
-        let vp_w = fs.index_get(0)
-        let vp_h = fs.index_get(1)
-        let dmg = if us.index_get(0) != 0 {
+        self.finished = true
+        let taken_tape = move self.tape
+        self.tape = Bytes.new()
+        let taken_slots = move self.slots
+        self.slots = PinnedBuffer[f32].new()
+        let _old_stack = move self.stack
+        self.stack = PinnedBuffer[f32].new()
+        if self.failed {
+            return Err(PaintError.OutOfMemory)
+        }
+        let dmg = if self.dmg_empty {
             SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         } else {
             SurfaceRect {
-                x: fs.index_get(12), y: fs.index_get(13),
-                w: pt_max(0.0, fs.index_get(14) - fs.index_get(12)),
-                h: pt_max(0.0, fs.index_get(15) - fs.index_get(13)),
+                x: self.dmg_min_x, y: self.dmg_min_y,
+                w: pt_max(0.0, self.dmg_max_x - self.dmg_min_x),
+                h: pt_max(0.0, self.dmg_max_y - self.dmg_min_y),
             }
         }
-        let fast_ops = us.index_get(3)
-        let slow_ops = us.index_get(4)
-        let glyphs = us.index_get(5)
-        stack.destroy()
-        fs.destroy()
-        us.destroy()
-        if failed {
-            self.done.set(2)
-            tape.destroy()
-            slots.destroy()
-            return Err(PaintError.OutOfMemory)
-        }
-        self.done.set(1)
-        let mut fm = PinnedBuffer[f32].with_capacity(6)
-        let dx = dmg.x; let dy = dmg.y; let dw = dmg.w; let dh = dmg.h
-        fm.push(vp_w); fm.push(vp_h); fm.push(dx); fm.push(dy); fm.push(dw); fm.push(dh)
-        let mut um = PinnedBuffer[u64].with_capacity(5)
-        um.push(fast_ops); um.push(slow_ops); um.push(glyphs); um.push(0); um.push(0)
         return Ok(PaintRecording {
-            arena: self.arena,
-            done: with (mem: self.arena) { UnsafeCell[u64].new(0) },
-            tape: tape,
-            slots: slots,
-            fm: PaintBuffer[f32].new(self.arena, move fm),
-            um: PaintBuffer[u64].new(self.arena, move um),
+            tape: move taken_tape,
+            slots: move taken_slots,
+            vp_w: self.vp_w,
+            vp_h: self.vp_h,
+            damage: dmg,
+            fast_ops: self.fast_ops,
+            slow_ops: self.slow_ops,
+            glyphs: self.glyphs,
+            slot_updates_count: 0,
+            consumed: false,
         })
     }
 
     @io
-    pub fn destroy(self) -> void {
-        let st = self.done.get()
-        if st == 0 {
-            self.tape.destroy()
-            self.slots.destroy()
-            self.stack.destroy()
-            self.fs.destroy()
-            self.us.destroy()
-            self.arena.destroy()
-        } else if st == 2 {
-            self.arena.destroy()
-        }
+    pub fn destroy(move self) -> void {
+        let Painter {
+            tape: move _t,
+            slots: move _sl,
+            stack: move _st,
+            vp_w: _, vp_h: _, ctm: _, clip: _,
+            dmg_min_x: _, dmg_min_y: _, dmg_max_x: _, dmg_max_y: _,
+            dmg_empty: _, save_depth_val: _, layer_depth_val: _,
+            fast_ops: _, slow_ops: _, glyphs: _,
+            failed: _, finished: _,
+        } = move self
     }
 }
