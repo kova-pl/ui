@@ -5,13 +5,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import pathlib
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
@@ -33,7 +37,387 @@ def _wait_manifest(path: pathlib.Path, timeout: float = 5.0) -> dict:
     raise TimeoutError(f"manifest not published: {path}")
 
 
+
+
+def _make_solid_png(width: int, height: int, rgba: tuple[int, int, int, int]) -> bytes:
+    """Builds a minimal valid 8-bit RGBA PNG for offline unit tests."""
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    row = b"\x00" + bytes(rgba) * width
+    idat = zlib.compress(row * height)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_forged_manifest(bundle_dir: pathlib.Path, manifest: dict) -> None:
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "bundle-manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _base_manifest(bundle_id: str, *, passed: bool = True, verdict: str = "passed") -> dict:
+    return {
+        "schema": eb.EVIDENCE_SCHEMA,
+        "bundle_id": bundle_id,
+        "created_at_ns": 1,
+        "verdict": verdict,
+        "passed": passed,
+        "identity": {
+            "worktree_id": "wt_unit",
+            "worktree_root": "/tmp/wt_unit",
+            "application_run_id": "run_unit",
+            "source_revision": "rev_unit",
+            "build_identity": "bld_unit_1",
+            "code_epoch": 1,
+            "state_revision": 1,
+            "target_id": "tgt_unit",
+            "cdp_session_id": "sid_unit",
+            "frame_id": 1,
+            "fixture_id": "fx_unit",
+        },
+        "environment": {
+            "os_name": "linux",
+            "os_release": "6.0",
+            "backend": "gtk4",
+            "graphics_session": "headless",
+            "device_scale_factor": 1.0,
+            "client_version": "PinnedAgentCdpClient@1.0.0",
+        },
+        "completeness": {
+            "disconnected": False,
+            "interrupted": False,
+            "cancelled": False,
+            "quota_truncated": False,
+            "quota_max_bytes": 1048576,
+            "total_bundle_bytes": 0,
+            "missing_artifacts": [],
+            "truncated_artifacts": [],
+        },
+        "failure": {"stage": "", "code": "", "message": ""},
+        "primary_screenshot": None,
+        "preceding_action_count": 0,
+        "artifacts": {},
+    }
+
+
+def test_bundle_boundaries_and_comparability() -> None:
+    """Offline unit tests for bundle path boundaries, anti-false-pass completeness, and diff safety."""
+    with tempfile.TemporaryDirectory(prefix="kova_evidence_unit_") as tmp:
+        base = pathlib.Path(tmp)
+        ev_root = base / "evidence_store"
+        ev_root.mkdir(parents=True)
+
+        outside_secret = base / "outside_secret.txt"
+        outside_bytes = b"TOP_SECRET_OUTSIDE_BUNDLE\n"
+        outside_secret.write_bytes(outside_bytes)
+        outside_meta_matching = {
+            "size_bytes": len(outside_bytes),
+            "sha256": _sha256_bytes(outside_bytes),
+        }
+        outside_meta_wrong = {
+            "size_bytes": 999999,
+            "sha256": "0" * 64,
+        }
+
+        png_a = _make_solid_png(4, 4, (20, 40, 60, 255))
+        png_b = _make_solid_png(4, 4, (200, 40, 60, 255))
+        dom_a = {
+            "root": {
+                "backendNodeId": 1,
+                "nodeName": "BUTTON",
+                "nodeValue": "v1",
+                "attributes": ["data-kova-instance-id", "inst_1", "data-kova-role", "button"],
+                "children": [],
+            }
+        }
+        dom_b = {
+            "root": {
+                "backendNodeId": 1,
+                "nodeName": "BUTTON",
+                "nodeValue": "v2",
+                "attributes": ["data-kova-instance-id", "inst_1", "data-kova-role", "button"],
+                "children": [],
+            }
+        }
+        ax_tree = {"nodes": []}
+        env = eb.EnvironmentFingerprint.capture_current(backend="gtk4")
+        ident_a = eb.EvidenceIdentity(
+            worktree_id="wt_u",
+            worktree_root=str(base),
+            application_run_id="run_u",
+            source_revision="rev_1",
+            build_identity="bld_1",
+            code_epoch=1,
+            state_revision=1,
+            target_id="t1",
+            cdp_session_id="s1",
+            frame_id=1,
+            fixture_id="fx_unit",
+        )
+        ident_b = eb.EvidenceIdentity(
+            worktree_id="wt_u",
+            worktree_root=str(base),
+            application_run_id="run_u",
+            source_revision="rev_2",
+            build_identity="bld_2",
+            code_epoch=2,
+            state_revision=2,
+            target_id="t1",
+            cdp_session_id="s1",
+            frame_id=2,
+            fixture_id="fx_unit",
+        )
+
+        # 1. Baseline passing bundles are valid, passed, and comparable
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="pass_a",
+            identity=ident_a,
+            environment=env,
+            screenshot_png=png_a,
+            dom_tree=dom_a,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="pass_b",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree=dom_b,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        ok_diff = eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / "pass_b")
+        assert ok_diff["comparable"] is True
+        assert ok_diff["visual"]["changed_pixels"] == 16
+
+        # 2. Empty artifacts fake-pass manifest MUST be rejected
+        empty_pass_dir = ev_root / "fake_empty_artifacts_pass"
+        _write_forged_manifest(empty_pass_dir, _base_manifest("fake_empty_artifacts_pass"))
+        res_empty = eb.verify_and_load_evidence_bundle(empty_pass_dir)
+        assert res_empty["valid"] is False and res_empty["passed"] is False
+        assert "empty_artifacts_on_passed_bundle" in res_empty["errors"]
+        assert "missing_primary_screenshot_on_passed_bundle" in res_empty["errors"]
+        assert (
+            "missing_required_artifact_on_passed_bundle:trees/dom_ax_snapshot.json"
+            in res_empty["errors"]
+        )
+        diff_empty = eb.diff_evidence_bundles(ev_root / "pass_a", empty_pass_dir)
+        assert diff_empty["comparable"] is False
+
+        # 3. Passed bundle with screenshot but missing trees/dom_ax_snapshot.json MUST be rejected
+        no_trees_dir = ev_root / "fake_pass_no_trees"
+        (no_trees_dir / "screenshots").mkdir(parents=True)
+        (no_trees_dir / "screenshots" / "frame_1.png").write_bytes(png_a)
+        man_no_trees = _base_manifest("fake_pass_no_trees")
+        man_no_trees["primary_screenshot"] = "screenshots/frame_1.png"
+        man_no_trees["artifacts"] = {
+            "screenshots/frame_1.png": {
+                "size_bytes": len(png_a),
+                "sha256": _sha256_bytes(png_a),
+            }
+        }
+        _write_forged_manifest(no_trees_dir, man_no_trees)
+        res_no_trees = eb.verify_and_load_evidence_bundle(no_trees_dir)
+        assert res_no_trees["valid"] is False and res_no_trees["passed"] is False
+        assert (
+            "missing_required_artifact_on_passed_bundle:trees/dom_ax_snapshot.json"
+            in res_no_trees["errors"]
+        )
+        assert eb.diff_evidence_bundles(ev_root / "pass_a", no_trees_dir)["comparable"] is False
+
+        # 4. Passed bundle with trees but missing primary_screenshot MUST be rejected
+        no_shot_dir = ev_root / "fake_pass_no_screenshot"
+        (no_shot_dir / "trees").mkdir(parents=True)
+        trees_bytes = json.dumps({"dom": dom_a, "ax": ax_tree}).encode("utf-8")
+        (no_shot_dir / "trees" / "dom_ax_snapshot.json").write_bytes(trees_bytes)
+        man_no_shot = _base_manifest("fake_pass_no_screenshot")
+        man_no_shot["primary_screenshot"] = None
+        man_no_shot["artifacts"] = {
+            "trees/dom_ax_snapshot.json": {
+                "size_bytes": len(trees_bytes),
+                "sha256": _sha256_bytes(trees_bytes),
+            }
+        }
+        _write_forged_manifest(no_shot_dir, man_no_shot)
+        res_no_shot = eb.verify_and_load_evidence_bundle(no_shot_dir)
+        assert res_no_shot["valid"] is False and res_no_shot["passed"] is False
+        assert "missing_primary_screenshot_on_passed_bundle" in res_no_shot["errors"]
+        assert eb.diff_evidence_bundles(ev_root / "pass_a", no_shot_dir)["comparable"] is False
+
+        # 5. Passed bundle with 0-byte screenshot MUST be rejected
+        zero_shot_dir = ev_root / "fake_pass_zero_screenshot"
+        (zero_shot_dir / "screenshots").mkdir(parents=True)
+        (zero_shot_dir / "trees").mkdir(parents=True)
+        (zero_shot_dir / "screenshots" / "frame_1.png").write_bytes(b"")
+        (zero_shot_dir / "trees" / "dom_ax_snapshot.json").write_bytes(trees_bytes)
+        man_zero = _base_manifest("fake_pass_zero_screenshot")
+        man_zero["primary_screenshot"] = "screenshots/frame_1.png"
+        man_zero["artifacts"] = {
+            "screenshots/frame_1.png": {"size_bytes": 0, "sha256": _sha256_bytes(b"")},
+            "trees/dom_ax_snapshot.json": {
+                "size_bytes": len(trees_bytes),
+                "sha256": _sha256_bytes(trees_bytes),
+            },
+        }
+        _write_forged_manifest(zero_shot_dir, man_zero)
+        res_zero = eb.verify_and_load_evidence_bundle(zero_shot_dir)
+        assert res_zero["valid"] is False and res_zero["passed"] is False
+        assert any("empty_primary_screenshot_on_passed_bundle" in e for e in res_zero["errors"])
+        assert eb.diff_evidence_bundles(ev_root / "pass_a", zero_shot_dir)["comparable"] is False
+
+        # 6. External path manifest tests (absolute path, path traversal, symlink escape)
+        #    Even with exact matching SHA-256, external paths MUST be rejected;
+        #    with wrong SHA-256, validator MUST NOT read the external file (no sha256_mismatch/size_mismatch).
+        abs_dir = ev_root / "external_abs_path"
+        man_abs = _base_manifest("external_abs_path", passed=False, verdict="failed_assertion")
+        man_abs["artifacts"] = {str(outside_secret): outside_meta_wrong}
+        _write_forged_manifest(abs_dir, man_abs)
+        res_abs = eb.verify_and_load_evidence_bundle(abs_dir)
+        assert res_abs["valid"] is False and res_abs["passed"] is False
+        assert any(e.startswith("absolute_artifact_path:") for e in res_abs["errors"])
+        assert not any(
+            e.startswith(("sha256_mismatch:", "size_mismatch:")) for e in res_abs["errors"]
+        )
+
+        trav_dir = ev_root / "external_traversal_path"
+        man_trav = _base_manifest("external_traversal_path", passed=False, verdict="failed_assertion")
+        man_trav["artifacts"] = {
+            "../../outside_secret.txt": outside_meta_matching,
+            "trees/../../../outside_secret.txt": outside_meta_wrong,
+        }
+        _write_forged_manifest(trav_dir, man_trav)
+        res_trav = eb.verify_and_load_evidence_bundle(trav_dir)
+        assert res_trav["valid"] is False and res_trav["passed"] is False
+        assert sum(1 for e in res_trav["errors"] if e.startswith("path_traversal_artifact_path:")) == 2
+        assert not any(
+            e.startswith(("sha256_mismatch:", "size_mismatch:")) for e in res_trav["errors"]
+        )
+
+        # Symlink escape in artifacts + provenance
+        sym_dir = ev_root / "external_symlink_escape"
+        (sym_dir / "screenshots").mkdir(parents=True)
+        (sym_dir / "provenance").mkdir(parents=True)
+        try:
+            os.symlink(outside_secret, sym_dir / "screenshots" / "escape.png")
+            os.symlink(outside_secret, sym_dir / "provenance" / "frozen_n4_provenance.json")
+            symlink_supported = True
+        except OSError:
+            symlink_supported = False
+        if symlink_supported:
+            man_sym = _base_manifest("external_symlink_escape", passed=False, verdict="failed_assertion")
+            man_sym["primary_screenshot"] = "screenshots/escape.png"
+            man_sym["artifacts"] = {"screenshots/escape.png": outside_meta_wrong}
+            _write_forged_manifest(sym_dir, man_sym)
+            res_sym = eb.verify_and_load_evidence_bundle(sym_dir)
+            assert res_sym["valid"] is False and res_sym["passed"] is False
+            assert any(e.startswith("artifact_path_outside_bundle:") for e in res_sym["errors"])
+            assert any(e.startswith("unsafe_provenance_path:") for e in res_sym["errors"])
+            assert res_sym["frozen_provenance"] == []
+            assert not any(
+                e.startswith(("sha256_mismatch:", "size_mismatch:")) for e in res_sym["errors"]
+            )
+
+        # External primary_screenshot path in manifest
+        ext_shot_dir = ev_root / "external_primary_screenshot"
+        man_ext_shot = _base_manifest("external_primary_screenshot", passed=False, verdict="failed_assertion")
+        man_ext_shot["primary_screenshot"] = "../../outside_secret.txt"
+        _write_forged_manifest(ext_shot_dir, man_ext_shot)
+        res_ext_shot = eb.verify_and_load_evidence_bundle(ext_shot_dir)
+        assert res_ext_shot["valid"] is False and res_ext_shot["passed"] is False
+        assert any(e.startswith("unsafe_primary_screenshot:") for e in res_ext_shot["errors"])
+
+        # 7. diff_evidence_bundles MUST return comparable=False (never TypeError) on failed/incomplete bundles
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="fail_missing_png",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=None,
+            dom_tree=dom_b,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="fail_disconnected",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree=dom_b,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+            disconnected=True,
+        )
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="fail_assertion",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree=dom_b,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=False,
+        )
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="fail_quota",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree=dom_b,
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+            quota_max_bytes=32,
+        )
+
+        for failed_id in ("fail_missing_png", "fail_disconnected", "fail_assertion", "fail_quota"):
+            d_right = eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / failed_id)
+            assert d_right["comparable"] is False, f"expected comparable=False for {failed_id}"
+            assert d_right["reason"] == "non_passing_bundle"
+            d_left = eb.diff_evidence_bundles(ev_root / failed_id, ev_root / "pass_a")
+            assert d_left["comparable"] is False, f"expected comparable=False for {failed_id}"
+            assert d_left["reason"] == "non_passing_bundle"
+
+
 def main() -> int:
+    test_bundle_boundaries_and_comparability()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--unit-only":
+        print("[PASS] kova_evidence_bundle_unit_tests (KOV-628)")
+        return 0
     if len(sys.argv) < 2:
         print("usage: test_evidence_bundle.py <kova_ui_dev_host_bin>", file=sys.stderr)
         return 2
@@ -348,6 +732,17 @@ def main() -> int:
             tampered_load = eb.verify_and_load_evidence_bundle(ev_root / "bundle_v3_disconnected")
             assert tampered_load["valid"] is False
             assert any("sha256_mismatch" in e for e in tampered_load["errors"])
+
+            # Failing or incomplete bundles must never enter visual/semantic diff (and must not raise TypeError)
+            for non_pass_id in (
+                "bundle_v3_disconnected",
+                "bundle_v4_missing_png",
+                "bundle_v5_quota_truncated",
+            ):
+                bad_diff = eb.diff_evidence_bundles(
+                    ev_root / "bundle_v1_baseline", ev_root / non_pass_id
+                )
+                assert bad_diff["comparable"] is False
 
             # 7. Failure-point indexing must surface all 3 failing bundles (v3, v4, v5)
             fail_idx = eb.index_failure_points(ev_root)

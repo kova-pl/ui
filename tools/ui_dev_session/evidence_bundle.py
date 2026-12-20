@@ -34,6 +34,40 @@ from typing import Any
 
 
 EVIDENCE_SCHEMA = "kova.ui.evidence_bundle.v1"
+REQUIRED_TREES_ARTIFACT = "trees/dom_ax_snapshot.json"
+
+
+def _resolve_bundle_artifact_path(
+    bundle_root_resolved: pathlib.Path,
+    rel_path: Any,
+) -> tuple[pathlib.Path | None, str | None]:
+    """Validates that `rel_path` is a safe relative path whose resolved target stays inside `bundle_root_resolved`.
+
+    Rejects non-strings, empty paths, null bytes, absolute paths, path traversal (`..`),
+    and symlinks resolving outside (or equal to) the bundle root without reading the target.
+    """
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        return None, "invalid_artifact_path"
+    if (
+        rel_path.startswith(("/", "\\"))
+        or pathlib.Path(rel_path).is_absolute()
+        or pathlib.PurePosixPath(rel_path).is_absolute()
+        or pathlib.PureWindowsPath(rel_path).is_absolute()
+    ):
+        return None, "absolute_artifact_path"
+    posix_parts = pathlib.PurePosixPath(rel_path).parts
+    win_parts = pathlib.PureWindowsPath(rel_path).parts
+    if ".." in posix_parts or ".." in win_parts:
+        return None, "path_traversal_artifact_path"
+    if not posix_parts or posix_parts == (".",):
+        return None, "invalid_artifact_path"
+    try:
+        candidate = (bundle_root_resolved / rel_path).resolve()
+    except (OSError, ValueError):
+        return None, "invalid_artifact_path"
+    if candidate == bundle_root_resolved or not candidate.is_relative_to(bundle_root_resolved):
+        return None, "artifact_path_outside_bundle"
+    return candidate, None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -404,7 +438,16 @@ def verify_and_load_evidence_bundle(
 ) -> dict[str, Any]:
     """Loads a saved evidence bundle and verifies SHA-256 integrity, completeness, and identity."""
     bdir = pathlib.Path(bundle_dir)
-    mpath = bdir / "bundle-manifest.json"
+    bdir_resolved = bdir.resolve()
+    mpath, manifest_path_err = _resolve_bundle_artifact_path(bdir_resolved, "bundle-manifest.json")
+    if manifest_path_err is not None or mpath is None:
+        return {
+            "valid": False,
+            "passed": False,
+            "verdict": "failed_integrity_verification",
+            "errors": [f"{manifest_path_err or 'invalid_artifact_path'}:bundle-manifest.json"],
+            "manifest": None,
+        }
     if not mpath.is_file():
         return {
             "valid": False,
@@ -414,54 +457,132 @@ def verify_and_load_evidence_bundle(
             "manifest": None,
         }
 
-    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "valid": False,
+            "passed": False,
+            "verdict": "failed_integrity_verification",
+            "errors": ["invalid_bundle_manifest_json"],
+            "manifest": None,
+        }
+    if not isinstance(manifest, dict):
+        return {
+            "valid": False,
+            "passed": False,
+            "verdict": "failed_integrity_verification",
+            "errors": ["invalid_bundle_manifest_type"],
+            "manifest": None,
+        }
+
     errors: list[str] = []
     if manifest.get("schema") != EVIDENCE_SCHEMA:
         errors.append("unsupported_schema")
 
-    # 1. Verify every declared artifact exists and matches exact SHA-256 & byte size
-    artifacts = manifest.get("artifacts") or {}
+    # 1. Verify every declared artifact stays inside bundle root and matches exact SHA-256 & byte size
+    raw_artifacts = manifest.get("artifacts")
+    if not isinstance(raw_artifacts, dict):
+        errors.append("invalid_artifacts_manifest")
+        artifacts: dict[str, Any] = {}
+    else:
+        artifacts = raw_artifacts
+
+    verified_artifacts: dict[str, tuple[pathlib.Path, int]] = {}
     for rel_path, meta in artifacts.items():
-        apath = bdir / rel_path
+        apath, path_err = _resolve_bundle_artifact_path(bdir_resolved, rel_path)
+        if path_err is not None or apath is None:
+            errors.append(f"{path_err}:{rel_path}")
+            continue
+        if not isinstance(meta, dict):
+            errors.append(f"invalid_artifact_metadata:{rel_path}")
+            continue
         if not apath.is_file():
             errors.append(f"missing_artifact_on_disk:{rel_path}")
             continue
         raw = apath.read_bytes()
-        if len(raw) != int(meta.get("size_bytes", -1)):
+        raw_size = meta.get("size_bytes", -1)
+        try:
+            expected_size = -1 if isinstance(raw_size, bool) else int(raw_size)
+        except (TypeError, ValueError):
+            expected_size = -1
+        size_ok = len(raw) == expected_size
+        if not size_ok:
             errors.append(f"size_mismatch:{rel_path}")
-        if _sha256_bytes(raw) != str(meta.get("sha256", "")):
+        expected_sha = meta.get("sha256")
+        sha_ok = (
+            isinstance(expected_sha, str)
+            and bool(expected_sha)
+            and _sha256_bytes(raw) == expected_sha
+        )
+        if not sha_ok:
             errors.append(f"sha256_mismatch:{rel_path}")
+        if size_ok and sha_ok:
+            verified_artifacts[rel_path] = (apath, len(raw))
 
-    # 2. Verify completeness flags (never allow poisoned/tampered manifest to claim passed!)
-    comp = manifest.get("completeness") or {}
-    if (
-        comp.get("disconnected")
-        or comp.get("interrupted")
-        or comp.get("cancelled")
-        or comp.get("quota_truncated")
-        or comp.get("missing_artifacts")
-        or comp.get("truncated_artifacts")
-    ):
-        if manifest.get("passed") is True or manifest.get("verdict") == "passed":
+    primary_screenshot = manifest.get("primary_screenshot")
+    if primary_screenshot is not None:
+        shot_path, shot_err = _resolve_bundle_artifact_path(bdir_resolved, primary_screenshot)
+        if shot_err is not None or shot_path is None:
+            errors.append(f"unsafe_primary_screenshot:{shot_err}:{primary_screenshot}")
+        elif primary_screenshot not in artifacts:
+            errors.append(f"undeclared_primary_screenshot:{primary_screenshot}")
+
+    # 2. Verify completeness flags & required artifacts (never allow poisoned/empty manifest to claim passed!)
+    raw_comp = manifest.get("completeness")
+    comp = raw_comp if isinstance(raw_comp, dict) else {}
+    claims_passed = manifest.get("passed") is True or manifest.get("verdict") == "passed"
+    if claims_passed:
+        if manifest.get("passed") is not True or manifest.get("verdict") != "passed":
+            errors.append("inconsistent_passed_verdict")
+        if (
+            comp.get("disconnected")
+            or comp.get("interrupted")
+            or comp.get("cancelled")
+            or comp.get("quota_truncated")
+            or comp.get("missing_artifacts")
+            or comp.get("truncated_artifacts")
+        ):
             errors.append("dishonest_passed_flag_on_incomplete_bundle")
+        if not artifacts:
+            errors.append("empty_artifacts_on_passed_bundle")
+        if not isinstance(primary_screenshot, str) or not primary_screenshot:
+            errors.append("missing_primary_screenshot_on_passed_bundle")
+        elif primary_screenshot not in verified_artifacts:
+            errors.append(f"unverified_primary_screenshot_on_passed_bundle:{primary_screenshot}")
+        elif verified_artifacts[primary_screenshot][1] <= 0:
+            errors.append(f"empty_primary_screenshot_on_passed_bundle:{primary_screenshot}")
+        if REQUIRED_TREES_ARTIFACT not in verified_artifacts:
+            errors.append(f"missing_required_artifact_on_passed_bundle:{REQUIRED_TREES_ARTIFACT}")
 
     # 3. Verify expected identity & environment when asserted by caller
-    ident = manifest.get("identity") or {}
+    raw_ident = manifest.get("identity")
+    ident = raw_ident if isinstance(raw_ident, dict) else {}
     if expected_identity:
         for k, exp_v in expected_identity.items():
             if ident.get(k) != exp_v:
                 errors.append(f"identity_mismatch:{k}:expected={exp_v},actual={ident.get(k)}")
 
-    env = manifest.get("environment") or {}
+    raw_env = manifest.get("environment")
+    env = raw_env if isinstance(raw_env, dict) else {}
     if expected_environment:
         for k, exp_v in expected_environment.items():
             if env.get(k) != exp_v:
                 errors.append(f"environment_mismatch:{k}:expected={exp_v},actual={env.get(k)}")
 
     frozen_prov = []
-    prov_path = bdir / "provenance/frozen_n4_provenance.json"
-    if prov_path.is_file():
-        frozen_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    prov_path, prov_err = _resolve_bundle_artifact_path(
+        bdir_resolved, "provenance/frozen_n4_provenance.json"
+    )
+    if prov_err is not None:
+        errors.append(f"unsafe_provenance_path:{prov_err}")
+    elif prov_path is not None and prov_path.is_file():
+        try:
+            loaded_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_prov, list):
+                frozen_prov = loaded_prov
+        except (OSError, json.JSONDecodeError):
+            pass
 
     if errors:
         verdict = (
@@ -486,6 +607,11 @@ def verify_and_load_evidence_bundle(
         and not comp.get("cancelled")
         and not comp.get("quota_truncated")
         and not comp.get("missing_artifacts")
+        and not comp.get("truncated_artifacts")
+        and isinstance(primary_screenshot, str)
+        and bool(primary_screenshot)
+        and primary_screenshot in verified_artifacts
+        and REQUIRED_TREES_ARTIFACT in verified_artifacts
     )
     return {
         "valid": True,
@@ -567,6 +693,14 @@ def index_failure_points(evidence_root: str | pathlib.Path) -> list[dict[str, An
         ident = man.get("identity") or {}
         fail = man.get("failure") or {}
         shot_rel = man.get("primary_screenshot")
+        shot_resolved, shot_err = (
+            _resolve_bundle_artifact_path(entry.resolve(), shot_rel)
+            if isinstance(shot_rel, str)
+            else (None, "missing")
+        )
+        safe_shot_path = (
+            str(entry / shot_rel) if (shot_err is None and shot_resolved is not None) else None
+        )
         failures.append(
             {
                 "bundle_id": man.get("bundle_id", entry.name),
@@ -581,7 +715,7 @@ def index_failure_points(evidence_root: str | pathlib.Path) -> list[dict[str, An
                 "failure_stage": fail.get("stage", ""),
                 "failure_code": fail.get("code", ""),
                 "failure_message": fail.get("message", ""),
-                "screenshot_path": str(entry / shot_rel) if shot_rel else None,
+                "screenshot_path": safe_shot_path,
                 "provenance_locations": [
                     {
                         "node_id": p.get("node_id"),
@@ -728,22 +862,85 @@ def diff_evidence_bundles(
             "errors_a": load_a["errors"],
             "errors_b": load_b["errors"],
         }
+    if not load_a["passed"] or not load_b["passed"]:
+        return {
+            "comparable": False,
+            "reason": "non_passing_bundle",
+            "verdict_a": load_a.get("verdict"),
+            "verdict_b": load_b.get("verdict"),
+        }
 
     man_a = load_a["manifest"]
     man_b = load_b["manifest"]
-    fix_a = man_a["identity"].get("fixture_id")
-    fix_b = man_b["identity"].get("fixture_id")
+    ident_a = man_a.get("identity") if isinstance(man_a, dict) else None
+    ident_b = man_b.get("identity") if isinstance(man_b, dict) else None
+    if not isinstance(ident_a, dict) or not isinstance(ident_b, dict):
+        return {
+            "comparable": False,
+            "reason": "missing_identity",
+        }
+    fix_a = ident_a.get("fixture_id")
+    fix_b = ident_b.get("fixture_id")
     if fix_a != fix_b:
         return {
             "comparable": False,
             "reason": f"fixture_mismatch:{fix_a}!={fix_b}",
         }
 
+    dir_a_resolved = dir_a.resolve()
+    dir_b_resolved = dir_b.resolve()
+    artifacts_a = man_a.get("artifacts") if isinstance(man_a.get("artifacts"), dict) else {}
+    artifacts_b = man_b.get("artifacts") if isinstance(man_b.get("artifacts"), dict) else {}
+
+    shot_rel_a = man_a.get("primary_screenshot")
+    shot_rel_b = man_b.get("primary_screenshot")
+    shot_a, err_shot_a = _resolve_bundle_artifact_path(dir_a_resolved, shot_rel_a)
+    shot_b, err_shot_b = _resolve_bundle_artifact_path(dir_b_resolved, shot_rel_b)
+    trees_path_a, err_trees_a = _resolve_bundle_artifact_path(
+        dir_a_resolved, REQUIRED_TREES_ARTIFACT
+    )
+    trees_path_b, err_trees_b = _resolve_bundle_artifact_path(
+        dir_b_resolved, REQUIRED_TREES_ARTIFACT
+    )
+    if (
+        err_shot_a is not None
+        or err_shot_b is not None
+        or shot_a is None
+        or shot_b is None
+        or shot_rel_a not in artifacts_a
+        or shot_rel_b not in artifacts_b
+        or not shot_a.is_file()
+        or not shot_b.is_file()
+        or err_trees_a is not None
+        or err_trees_b is not None
+        or trees_path_a is None
+        or trees_path_b is None
+        or REQUIRED_TREES_ARTIFACT not in artifacts_a
+        or REQUIRED_TREES_ARTIFACT not in artifacts_b
+        or not trees_path_a.is_file()
+        or not trees_path_b.is_file()
+    ):
+        return {
+            "comparable": False,
+            "reason": "missing_required_artifact",
+        }
+
     # 1. Visual RGBA pixel comparison
-    shot_a = dir_a / man_a["primary_screenshot"]
-    shot_b = dir_b / man_b["primary_screenshot"]
-    wa, ha, rgba_a = decode_png_rgba(shot_a.read_bytes())
-    wb, hb, rgba_b = decode_png_rgba(shot_b.read_bytes())
+    shot_bytes_a = shot_a.read_bytes()
+    shot_bytes_b = shot_b.read_bytes()
+    if not shot_bytes_a or not shot_bytes_b:
+        return {
+            "comparable": False,
+            "reason": "empty_screenshot",
+        }
+    try:
+        wa, ha, rgba_a = decode_png_rgba(shot_bytes_a)
+        wb, hb, rgba_b = decode_png_rgba(shot_bytes_b)
+    except (ValueError, struct.error, zlib.error):
+        return {
+            "comparable": False,
+            "reason": "invalid_screenshot_png",
+        }
 
     if (wa, ha) != (wb, hb):
         visual_diff: dict[str, Any] = {
@@ -794,8 +991,24 @@ def diff_evidence_bundles(
         }
 
     # 2. Semantic DOM/AX + N4 source provenance comparison
-    trees_a = json.loads((dir_a / "trees/dom_ax_snapshot.json").read_text(encoding="utf-8"))
-    trees_b = json.loads((dir_b / "trees/dom_ax_snapshot.json").read_text(encoding="utf-8"))
+    try:
+        trees_a = json.loads(trees_path_a.read_text(encoding="utf-8"))
+        trees_b = json.loads(trees_path_b.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "comparable": False,
+            "reason": "invalid_dom_ax_snapshot",
+        }
+    if (
+        not isinstance(trees_a, dict)
+        or not isinstance(trees_b, dict)
+        or not isinstance(trees_a.get("dom"), dict)
+        or not isinstance(trees_b.get("dom"), dict)
+    ):
+        return {
+            "comparable": False,
+            "reason": "invalid_dom_ax_snapshot",
+        }
     prov_a = {
         str(p.get("instance_id")): p
         for p in load_a.get("frozen_provenance", [])
@@ -832,8 +1045,8 @@ def diff_evidence_bundles(
     return {
         "comparable": True,
         "fixture_id": fix_a,
-        "build_before": man_a["identity"]["build_identity"],
-        "build_after": man_b["identity"]["build_identity"],
+        "build_before": ident_a.get("build_identity", ""),
+        "build_after": ident_b.get("build_identity", ""),
         "visual": visual_diff,
         "semantic": {
             "added_nodes": added,
