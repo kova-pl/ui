@@ -28,6 +28,67 @@ impl UiClock for StaleDeliveryClock {
     pub fn cancel(self, _handle: TimerHandle) -> void {}
 }
 
+struct RecordingClock {
+    inner: SeekableClock,
+    captured: UnsafeCell[Option[TimerCallback]],
+    canceled: UnsafeCell[i64],
+}
+
+impl RecordingClock {
+    fn create(start_ms: u64) -> RecordingClock {
+        return RecordingClock {
+            inner: SeekableClock.create(start_ms),
+            captured: UnsafeCell[Option[TimerCallback]].new(None),
+            canceled: UnsafeCell[i64].new(0),
+        }
+    }
+
+    fn cancel_count(self) -> i64 {
+        return self.canceled.get()
+    }
+
+    fn take_captured(self) -> Option[TimerCallback] {
+        let cb = self.captured.get()
+        self.captured.set(None)
+        return cb
+    }
+
+    fn is_quiescent(self) -> bool {
+        return self.inner.is_quiescent()
+    }
+
+    fn advance(self, delta_ms: u64) -> void {
+        self.inner.advance(delta_ms)
+    }
+
+    fn settle(self, max_ms: u64) -> u64 {
+        return self.inner.settle(max_ms)
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.inner.destroy()
+    }
+}
+
+impl UiClock for RecordingClock {
+    @no_suspend
+    pub fn now_ms(self) -> u64 { return self.inner.now_ms() }
+
+    @no_suspend
+    @io
+    pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        self.captured.set(Some(cb))
+        return self.inner.schedule(delay_ms, cb)
+    }
+
+    @no_suspend
+    pub fn cancel(self, handle: TimerHandle) -> void {
+        self.canceled.set(self.canceled.get() + 1)
+        self.inner.cancel(handle)
+    }
+}
+
 fn check_spring_snap_to_during_drive_invalidates_stale_timer() -> void {
     let clock = SeekableClock.create(0)
     let spring = SpringValue.create(0.0, SpringSpec.gentle())
@@ -266,6 +327,45 @@ fn check_composite_snap_to_during_drive_invalidates_stale_timer() -> void {
     assert(abs_f64(p.scale_y - 0.8) < 0.0000001)
     assert(abs_f64(p.opacity - 0.5) < 0.0000001)
 
+    // Even if retargeted (no longer at rest) before the stale timer fires,
+    // the generation bump from snap_to still blocks the old closure.
+    motion.retarget(CompositePose {
+        translate_x: 140.0,
+        translate_y: 10.0,
+        scale_x: 1.3,
+        scale_y: 1.3,
+        opacity: 0.9,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        poses.set(poses.get() + 1)
+    })
+    clock.advance(16)
+    assert(poses.get() == 3)
+
+    motion.snap_to(CompositePose {
+        translate_x: 5.0,
+        translate_y: 15.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        opacity: 0.25,
+    })
+    motion.retarget(CompositePose {
+        translate_x: 220.0,
+        translate_y: -30.0,
+        scale_x: 1.6,
+        scale_y: 1.6,
+        opacity: 1.0,
+    })
+    assert(!motion.is_at_rest())
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(poses.get() == 3)
+    assert(clock.is_quiescent())
+    let p2 = motion.pose()
+    assert(abs_f64(p2.translate_x - 5.0) < 0.0000001)
+    assert(abs_f64(p2.translate_y - 15.0) < 0.0000001)
+    assert(abs_f64(p2.opacity - 0.25) < 0.0000001)
+
     motion.destroy(clock)
     clock.destroy()
 }
@@ -314,6 +414,41 @@ fn check_composite_snap_immediate_during_drive_invalidates_stale_timer() -> void
     assert(abs_f64(p.scale_x - 1.1) < 0.0000001)
     assert(abs_f64(p.scale_y - 0.9) < 0.0000001)
     assert(abs_f64(p.opacity - 1.0) < 0.0000001)
+
+    // Switching SnapImmediate -> Animate + retarget before stale timer fires
+    // still must not fire the invalidated closure.
+    motion.set_reduced_motion(ReducedMotion.Animate)
+    motion.retarget(CompositePose {
+        translate_x: 180.0,
+        translate_y: 60.0,
+        scale_x: 1.3,
+        scale_y: 1.2,
+        opacity: 0.75,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        poses.set(poses.get() + 1)
+    })
+    clock.advance(16)
+    assert(poses.get() == 3)
+
+    motion.set_reduced_motion(ReducedMotion.SnapImmediate)
+    motion.set_reduced_motion(ReducedMotion.Animate)
+    motion.retarget(CompositePose {
+        translate_x: 300.0,
+        translate_y: 90.0,
+        scale_x: 1.5,
+        scale_y: 1.5,
+        opacity: 1.0,
+    })
+    assert(!motion.is_at_rest())
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(poses.get() == 3)
+    assert(clock.is_quiescent())
+    let p2 = motion.pose()
+    assert(abs_f64(p2.translate_x - 180.0) < 0.0000001)
+    assert(abs_f64(p2.translate_y - 60.0) < 0.0000001)
+    assert(abs_f64(p2.opacity - 0.75) < 0.0000001)
 
     motion.destroy(clock)
     clock.destroy()
@@ -424,6 +559,81 @@ fn check_composite_cancel_drive_quiescent_and_no_callbacks() -> void {
     clock.destroy()
 }
 
+fn check_composite_reentrant_in_callback() -> void {
+    let clock = SeekableClock.create(0)
+    let motion = CompositeMotion.create(
+        CompositePose {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 0.0,
+        },
+        SpringSpec.gentle(),
+        SpringSpec.critically_damped(300.0, 1.0),
+    )
+    let poses = UnsafeCell[i64].new(0)
+
+    // Reentrant snap_to inside on_pose stops further callbacks.
+    motion.retarget(CompositePose {
+        translate_x: 100.0,
+        translate_y: 40.0,
+        scale_x: 1.2,
+        scale_y: 1.2,
+        opacity: 1.0,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        let count = poses.get() + 1
+        poses.set(count)
+        if count == 2 {
+            motion.snap_to(CompositePose {
+                translate_x: 55.0,
+                translate_y: -15.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                opacity: 0.6,
+            })
+        }
+    })
+
+    let _ = clock.settle(5000)
+    assert(poses.get() == 2)
+    assert(clock.is_quiescent())
+    assert(motion.is_at_rest())
+    let p = motion.pose()
+    assert(abs_f64(p.translate_x - 55.0) < 0.0000001)
+    assert(abs_f64(p.translate_y + 15.0) < 0.0000001)
+    assert(abs_f64(p.opacity - 0.6) < 0.0000001)
+
+    // Reentrant set_reduced_motion(SnapImmediate) inside on_pose stops further callbacks.
+    motion.retarget(CompositePose {
+        translate_x: 180.0,
+        translate_y: 80.0,
+        scale_x: 1.5,
+        scale_y: 1.5,
+        opacity: 1.0,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        let count = poses.get() + 1
+        poses.set(count)
+        if count == 4 {
+            motion.set_reduced_motion(ReducedMotion.SnapImmediate)
+        }
+    })
+
+    let _ = clock.settle(5000)
+    assert(poses.get() == 4)
+    assert(clock.is_quiescent())
+    assert(motion.is_at_rest())
+    let p2 = motion.pose()
+    assert(abs_f64(p2.translate_x - 180.0) < 0.0000001)
+    assert(abs_f64(p2.translate_y - 80.0) < 0.0000001)
+    assert(abs_f64(p2.opacity - 1.0) < 0.0000001)
+
+    motion.destroy(clock)
+    clock.destroy()
+}
+
 fn check_stale_closure_delivery_does_not_corrupt_new_drive() -> void {
     let inner = SeekableClock.create(0)
     let clock = StaleDeliveryClock { inner: inner }
@@ -503,6 +713,314 @@ fn check_stale_closure_delivery_does_not_corrupt_new_drive() -> void {
     inner.destroy()
 }
 
+fn check_spring_timer_gen_preserves_new_timer_on_stale_delivery_at_rest() -> void {
+    let clock = RecordingClock.create(0)
+    let spring = SpringValue.create(0.0, SpringSpec.gentle())
+    let old_samples = UnsafeCell[i64].new(0)
+    let new_samples = UnsafeCell[i64].new(0)
+
+    // Direction A (cancel_drive quiescent contract):
+    // Old closure fires while spring is at rest and a newer drive's timer T2 is still queued.
+    // The stale closure must NOT clear st.timer (T2), so cancel_drive cancels T2 cleanly.
+    spring.set_target(100.0)
+    spring.drive(clock, 16, |_: f64| {
+        old_samples.set(old_samples.get() + 1)
+    })
+    let Some(stale_cb) = clock.take_captured() else {
+        assert(false)
+        return
+    }
+
+    spring.set_target(180.0)
+    spring.drive(clock, 32, |_: f64| {
+        new_samples.set(new_samples.get() + 1)
+    })
+    assert(!clock.is_quiescent())
+
+    spring.snap_to(50.0)
+    assert(spring.is_at_rest())
+    assert(!clock.is_quiescent())
+
+    // Late delivery of drive #1's closure while at rest must preserve drive #2's timer handle.
+    stale_cb()
+    assert(old_samples.get() == 0)
+    assert(new_samples.get() == 0)
+    assert(!clock.is_quiescent())
+
+    let cancels_before = clock.cancel_count()
+    spring.cancel_drive(clock)
+    assert(clock.cancel_count() == cancels_before + 1)
+    assert(clock.is_quiescent())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(old_samples.get() == 0)
+    assert(new_samples.get() == 0)
+    assert(clock.is_quiescent())
+    spring.destroy(clock)
+
+    // Direction A (destroy UAF prevention):
+    // Same sequence followed directly by destroy(clock) must cancel T2 before freeing pool
+    // so advancing the clock past T2's deadline does not invoke a freed slot.
+    let spring2 = SpringValue.create(0.0, SpringSpec.gentle())
+    spring2.set_target(100.0)
+    spring2.drive(clock, 16, |_: f64| {
+        old_samples.set(old_samples.get() + 1)
+    })
+    let Some(stale_cb2) = clock.take_captured() else {
+        assert(false)
+        return
+    }
+
+    spring2.set_target(220.0)
+    spring2.drive(clock, 32, |_: f64| {
+        new_samples.set(new_samples.get() + 1)
+    })
+    spring2.snap_to(25.0)
+    stale_cb2()
+    assert(!clock.is_quiescent())
+
+    let cancels_before_destroy = clock.cancel_count()
+    spring2.destroy(clock)
+    assert(clock.cancel_count() == cancels_before_destroy + 1)
+    assert(clock.is_quiescent())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(old_samples.get() == 0)
+    assert(new_samples.get() == 0)
+
+    clock.destroy()
+}
+
+fn check_spring_timer_gen_clears_stale_timer_when_retargeted_non_resting() -> void {
+    let clock = RecordingClock.create(0)
+    let spring = SpringValue.create(0.0, SpringSpec.gentle())
+    let samples = UnsafeCell[i64].new(0)
+
+    // Direction B:
+    // After snap_to + set_target (!is_at_rest), when the stale timer fires and exits early,
+    // it must clear st.timer (because st.timer_gen == drive_gen) so a subsequent cancel_drive
+    // does not issue a spurious clock.cancel on the already-fired handle.
+    spring.set_target(100.0)
+    spring.drive(clock, 16, |_: f64| {
+        samples.set(samples.get() + 1)
+    })
+    clock.advance(16)
+    assert(samples.get() == 1)
+
+    let cancels_before = clock.cancel_count()
+    spring.snap_to(10.0)
+    spring.set_target(200.0)
+    assert(!spring.is_at_rest())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(samples.get() == 1)
+    assert(clock.is_quiescent())
+    assert(abs_f64(spring.value() - 10.0) < 0.0000001)
+
+    spring.cancel_drive(clock)
+    assert(clock.cancel_count() == cancels_before)
+    assert(clock.is_quiescent())
+
+    spring.destroy(clock)
+    clock.destroy()
+}
+
+fn check_composite_timer_gen_preserves_new_timer_on_stale_delivery_at_rest() -> void {
+    let clock = RecordingClock.create(0)
+    let motion = CompositeMotion.create(
+        CompositePose {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 0.0,
+        },
+        SpringSpec.gentle(),
+        SpringSpec.critically_damped(300.0, 1.0),
+    )
+    let old_poses = UnsafeCell[i64].new(0)
+    let new_poses = UnsafeCell[i64].new(0)
+
+    // Direction A (cancel_drive quiescent contract):
+    motion.retarget(CompositePose {
+        translate_x: 100.0,
+        translate_y: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        opacity: 0.5,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        old_poses.set(old_poses.get() + 1)
+    })
+    let Some(stale_cb) = clock.take_captured() else {
+        assert(false)
+        return
+    }
+
+    motion.retarget(CompositePose {
+        translate_x: 180.0,
+        translate_y: 40.0,
+        scale_x: 1.2,
+        scale_y: 1.2,
+        opacity: 1.0,
+    })
+    motion.drive(clock, 32, |_: CompositePose| {
+        new_poses.set(new_poses.get() + 1)
+    })
+    assert(!clock.is_quiescent())
+
+    motion.snap_to(CompositePose {
+        translate_x: 50.0,
+        translate_y: 10.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        opacity: 0.5,
+    })
+    assert(motion.is_at_rest())
+    assert(!clock.is_quiescent())
+
+    stale_cb()
+    assert(old_poses.get() == 0)
+    assert(new_poses.get() == 0)
+    assert(!clock.is_quiescent())
+
+    let cancels_before = clock.cancel_count()
+    motion.cancel_drive(clock)
+    assert(clock.cancel_count() == cancels_before + 1)
+    assert(clock.is_quiescent())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(old_poses.get() == 0)
+    assert(new_poses.get() == 0)
+    motion.destroy(clock)
+
+    // Direction A (destroy UAF prevention):
+    let motion2 = CompositeMotion.create(
+        CompositePose {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 0.0,
+        },
+        SpringSpec.gentle(),
+        SpringSpec.critically_damped(300.0, 1.0),
+    )
+    motion2.retarget(CompositePose {
+        translate_x: 90.0,
+        translate_y: 20.0,
+        scale_x: 1.1,
+        scale_y: 1.1,
+        opacity: 0.8,
+    })
+    motion2.drive(clock, 16, |_: CompositePose| {
+        old_poses.set(old_poses.get() + 1)
+    })
+    let Some(stale_cb2) = clock.take_captured() else {
+        assert(false)
+        return
+    }
+
+    motion2.retarget(CompositePose {
+        translate_x: 210.0,
+        translate_y: 50.0,
+        scale_x: 1.4,
+        scale_y: 1.4,
+        opacity: 1.0,
+    })
+    motion2.drive(clock, 32, |_: CompositePose| {
+        new_poses.set(new_poses.get() + 1)
+    })
+    motion2.snap_to(CompositePose {
+        translate_x: 25.0,
+        translate_y: 5.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        opacity: 0.4,
+    })
+    stale_cb2()
+    assert(!clock.is_quiescent())
+
+    let cancels_before_destroy = clock.cancel_count()
+    motion2.destroy(clock)
+    assert(clock.cancel_count() == cancels_before_destroy + 1)
+    assert(clock.is_quiescent())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(old_poses.get() == 0)
+    assert(new_poses.get() == 0)
+
+    clock.destroy()
+}
+
+fn check_composite_timer_gen_clears_stale_timer_when_retargeted_non_resting() -> void {
+    let clock = RecordingClock.create(0)
+    let motion = CompositeMotion.create(
+        CompositePose {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 0.0,
+        },
+        SpringSpec.gentle(),
+        SpringSpec.critically_damped(300.0, 1.0),
+    )
+    let poses = UnsafeCell[i64].new(0)
+
+    // Direction B:
+    motion.retarget(CompositePose {
+        translate_x: 100.0,
+        translate_y: 20.0,
+        scale_x: 1.2,
+        scale_y: 1.2,
+        opacity: 1.0,
+    })
+    motion.drive(clock, 16, |_: CompositePose| {
+        poses.set(poses.get() + 1)
+    })
+    clock.advance(16)
+    assert(poses.get() == 1)
+
+    let cancels_before = clock.cancel_count()
+    motion.snap_to(CompositePose {
+        translate_x: 10.0,
+        translate_y: 5.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        opacity: 0.2,
+    })
+    motion.retarget(CompositePose {
+        translate_x: 200.0,
+        translate_y: 80.0,
+        scale_x: 1.5,
+        scale_y: 1.5,
+        opacity: 1.0,
+    })
+    assert(!motion.is_at_rest())
+
+    clock.advance(64)
+    let _ = clock.settle(5000)
+    assert(poses.get() == 1)
+    assert(clock.is_quiescent())
+    let p = motion.pose()
+    assert(abs_f64(p.translate_x - 10.0) < 0.0000001)
+    assert(abs_f64(p.translate_y - 5.0) < 0.0000001)
+    assert(abs_f64(p.opacity - 0.2) < 0.0000001)
+
+    motion.cancel_drive(clock)
+    assert(clock.cancel_count() == cancels_before)
+    assert(clock.is_quiescent())
+
+    motion.destroy(clock)
+    clock.destroy()
+}
+
 fn main() {
     let arena = ArenaMgr.new(ByteSize.b(16777216))
     defer arena.destroy()
@@ -516,6 +1034,11 @@ fn main() {
         check_composite_snap_immediate_during_drive_invalidates_stale_timer()
         check_composite_redrive_replaces_old_callback()
         check_composite_cancel_drive_quiescent_and_no_callbacks()
+        check_composite_reentrant_in_callback()
         check_stale_closure_delivery_does_not_corrupt_new_drive()
+        check_spring_timer_gen_preserves_new_timer_on_stale_delivery_at_rest()
+        check_spring_timer_gen_clears_stale_timer_when_retargeted_non_resting()
+        check_composite_timer_gen_preserves_new_timer_on_stale_delivery_at_rest()
+        check_composite_timer_gen_clears_stale_timer_when_retargeted_non_resting()
     }
 }
