@@ -13,7 +13,7 @@ RetainedScene (SceneGraph) + LayoutSnapshot
 | Module | Role | Key Types |
 | --- | --- | --- |
 | `x.infra.render.tape` | Backend-agnostic flat command stream, balanced stack enforcement, FNV-1a digest, `FrameScratch` tape serialization | `RenderOp`, `RenderTape`, `RenderTapeError`, `PaintRect`, `PaintClip`, `PaintBorder`, `PaintTextRun`, `PaintLayer` |
-| `x.ui.scene.retained_scene` | Single retained scene graph keyed by `node_id: u64`, dirty flags, `LayoutDirtyTracker` sync, previous+current `DamageRect` union | `SceneGraph`, `SceneNode`, `NodePaintStyle`, `SceneDirtyFlags`, `DamageRect` |
+| `x.infra.compositor.scene_core` | Single retained scene graph keyed by `node_id: u64`, dirty flags, `LayoutDirtyTracker` sync, previous+current `DamageRect` union | `SceneGraph`, `SceneNode`, `NodePaintStyle`, `SceneDirtyFlags`, `DamageRect` |
 | `x.ui.scene.render_pipeline` | Single-pass z-ordered traversal, visibility/opacity skip, frustum culling, nested scroll clipping, full and incremental damage rendering | `SceneRenderer`, `RenderViewport`, `RenderFrameStats`, `RenderFrameResult` |
 
 ## Legacy-to-v2 Mapping
@@ -27,9 +27,9 @@ RetainedScene (SceneGraph) + LayoutSnapshot
 | Manual recording hashing | `RenderTape.digest() -> u64` | Deterministic 64-bit FNV-1a hash with canonical `-0.0` normalization for golden tests and tile diffing. |
 | `PaintSlot` live mutation | `SceneGraph.set_style` / `set_opacity` / `set_scroll_offset` | Mutate retained `SceneNode` state and repaint only the resulting `DamageRect`. |
 
-### 2. `x/ui/retained_recording.kova` (`RetainedRecordingArena`, `SubtreePlacement`, `VersionedPaintSlot`) -> `x/ui/scene/retained_scene.kova`
+### 2. `x/ui/retained_recording.kova` (`RetainedRecordingArena`, `SubtreePlacement`, `VersionedPaintSlot`) -> `x/infra/compositor/scene_core.kova`
 
-| Legacy (`x.ui.retained_recording`) | v2 (`x.ui.scene.retained_scene`) | Notes |
+| Legacy (`x.ui.retained_recording`) | v2 (`x.infra.compositor.scene_core`) | Notes |
 | --- | --- | --- |
 | `RetainedRecordingArena` + `RetainedSubtreeEntry` | `SceneGraph` + `SceneNode` | Single retained node table keyed by `node_id: u64` with O(1) intrusive parent/sibling links. |
 | `SubtreePlacement` + manual dirty rects | `LayoutSnapshot` + `LayoutDirtyTracker` + `DamageRect` | `sync_dirty_from_layout` imports minimal dirty roots; `compute_damage_rect` unions `prev_bounds` and current bounds (plus removed nodes). |
