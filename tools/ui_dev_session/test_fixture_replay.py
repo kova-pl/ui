@@ -19,15 +19,170 @@ Verifies against live Kova `kova_ui_dev_host` (`linux_gtk4` & `macos_appkit`):
 
 from __future__ import annotations
 
+import base64
 import pathlib
 import sys
 import tempfile
+import types
+import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
 import agent_loop_cli as al  # noqa: E402
 import edit_batch_builder as ebb  # noqa: E402
 import fixture_replay as fr  # noqa: E402
+
+
+
+class _FakeReplaySession:
+    def __init__(
+        self,
+        *,
+        barrier_error: al.AgentLoopError | None = None,
+        scroll_error: al.AgentLoopError | None = None,
+    ) -> None:
+        self.namespace = types.SimpleNamespace(application_run_id="run_unit_halt_1")
+        self.target_id = "target_unit_1"
+        self.session_id = "session_unit_1"
+        self.http_base = "http://127.0.0.1:0"
+        self._barrier_error = barrier_error
+        self._scroll_error = scroll_error
+        self._barrier_calls = 0
+
+    def _cdp_call(self, method: str, params: dict) -> dict:
+        if method == "KovaDev.getGestureState":
+            return {"pressedButtonsMask": 0, "pressedKeyCount": 0}
+        if method == "KovaDev.waitForFrameBarrier":
+            self._barrier_calls += 1
+            if self._barrier_error is not None and self._barrier_calls == 1:
+                raise self._barrier_error
+            return {"build_identity": "bld_unit_halt_1"}
+        if method == "DOM.getDocument":
+            return {
+                "root": {
+                    "backendNodeId": 11,
+                    "attributes": [
+                        "data-kova-template-id",
+                        "tpl_virtual_list",
+                        "data-kova-instance-id",
+                        "inst_scroll_0",
+                    ],
+                    "children": [],
+                }
+            }
+        if method == "DOM.getContentQuads":
+            return {"quads": [[10.0, 20.0, 210.0, 20.0, 210.0, 120.0, 10.0, 120.0]]}
+        if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseWheel":
+            if self._scroll_error is not None:
+                raise self._scroll_error
+            return {}
+        if method == "Page.captureScreenshot":
+            return {"data": base64.b64encode(b"\x89PNG" + b"0" * 128).decode("ascii")}
+        if method == "KovaDev.getLastCaptureReceipt":
+            return {
+                "encoded_width": 320,
+                "ok": True,
+                "rgba_sha256": "unit_rgba_sha",
+                "frame_id": 7,
+            }
+        if method == "Accessibility.getFullAXTree":
+            return {"nodes": []}
+        raise AssertionError(f"unexpected CDP call: {method}({params})")
+
+
+class _UnitReplayRunner(fr.BoundedReplayRunner):
+    def _dispatch_host_action(self, action: str, payload: str = "") -> dict:
+        return {"ok": True, "action": action, "payload": payload}
+
+    def _read_host_snapshot(self) -> dict:
+        return {
+            "button_clicks": 0,
+            "input_text": "",
+            "popup_open": False,
+            "scroll_y": 0.0,
+        }
+
+
+class FixtureReplayHaltErrorTests(unittest.TestCase):
+    def test_frame_barrier_failure_preserves_failure_class_and_cdp_code(self) -> None:
+        sess = _FakeReplaySession(
+            barrier_error=al.AgentLoopError(
+                al.FAILURE_CAPTURE, "frame barrier timed out", cdp_code=-32004
+            )
+        )
+        bundle = fr.ScenarioReplayBundle(
+            scenario_id="scen_unit_barrier_fail_cdp",
+            fixture_id="fix_unit",
+            steps=[fr.ReplayActionStep(step_id="s0_scroll", action_kind="scroll", scroll_delta_y=32.0)],
+        )
+        res = _UnitReplayRunner(sess, fr.DeterministicMockRpc()).execute_bundle(bundle)
+        self.assertEqual(res["status"], "halted")
+        self.assertIs(res["verified"], False)
+        self.assertEqual(res["halt_step_index"], 0)
+        self.assertEqual(res["halt_reason"], f"FRAME_BARRIER_FAILED:{al.FAILURE_CAPTURE}:cdp=-32004")
+
+    def test_frame_barrier_failure_without_cdp_code_uses_failure_class(self) -> None:
+        sess = _FakeReplaySession(
+            barrier_error=al.AgentLoopError(al.FAILURE_LOAD, "host not ready")
+        )
+        bundle = fr.ScenarioReplayBundle(
+            scenario_id="scen_unit_barrier_fail_plain",
+            fixture_id="fix_unit",
+            steps=[],
+        )
+        res = _UnitReplayRunner(sess, fr.DeterministicMockRpc()).execute_bundle(bundle)
+        self.assertEqual(res["status"], "halted")
+        self.assertIs(res["verified"], False)
+        self.assertEqual(res["halt_step_index"], 0)
+        self.assertEqual(res["halt_reason"], f"FRAME_BARRIER_FAILED:{al.FAILURE_LOAD}")
+
+    def test_scroll_dispatch_failure_preserves_step_index_and_cdp_code(self) -> None:
+        sess = _FakeReplaySession(
+            scroll_error=al.AgentLoopError(
+                al.FAILURE_STALE_TARGET, "stale scroll target", cdp_code=-32002
+            )
+        )
+        bundle = fr.ScenarioReplayBundle(
+            scenario_id="scen_unit_scroll_fail_idx1",
+            fixture_id="fix_unit",
+            steps=[
+                fr.ReplayActionStep(step_id="s0_open", action_kind="open_popup", input_text="Info"),
+                fr.ReplayActionStep(step_id="s1_scroll", action_kind="scroll", scroll_delta_y=48.0),
+                fr.ReplayActionStep(step_id="s2_close", action_kind="close_popup"),
+            ],
+        )
+        res = _UnitReplayRunner(sess, fr.DeterministicMockRpc()).execute_bundle(bundle)
+        self.assertEqual(res["status"], "halted")
+        self.assertIs(res["verified"], False)
+        self.assertEqual(res["halt_step_index"], 1)
+        self.assertEqual(res["halt_reason"], f"ACTION_REJECTED:{al.FAILURE_STALE_TARGET}:cdp=-32002")
+        self.assertEqual([s["step_id"] for s in res["executed_steps"]], ["s0_open"])
+
+    def test_scroll_dispatch_failure_without_cdp_code_at_step_zero(self) -> None:
+        sess = _FakeReplaySession(
+            scroll_error=al.AgentLoopError(al.FAILURE_UNSUPPORTED, "mouseWheel unsupported")
+        )
+        bundle = fr.ScenarioReplayBundle(
+            scenario_id="scen_unit_scroll_fail_idx0",
+            fixture_id="fix_unit",
+            steps=[
+                fr.ReplayActionStep(step_id="s0_scroll", action_kind="scroll", scroll_delta_y=24.0),
+            ],
+        )
+        res = _UnitReplayRunner(sess, fr.DeterministicMockRpc()).execute_bundle(bundle)
+        self.assertEqual(res["status"], "halted")
+        self.assertIs(res["verified"], False)
+        self.assertEqual(res["halt_step_index"], 0)
+        self.assertEqual(res["halt_reason"], f"ACTION_REJECTED:{al.FAILURE_UNSUPPORTED}")
+        self.assertEqual(res["executed_steps"], [])
+
+
+def run_halt_error_unit_tests() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(FixtureReplayHaltErrorTests)
+    result = unittest.TestResult()
+    suite.run(result)
+    assert result.wasSuccessful(), f"halt-error unit tests failed: {result.failures + result.errors}"
+    return result.testsRun
 
 
 def main() -> int:
@@ -37,7 +192,7 @@ def main() -> int:
     host_bin = pathlib.Path(sys.argv[1]).resolve()
     assert host_bin.exists(), f"missing binary: {host_bin}"
 
-    checks = 0
+    checks = run_halt_error_unit_tests()
     with tempfile.TemporaryDirectory(prefix="kova_kov626_e2e_") as tmp:
         base = pathlib.Path(tmp)
         wt = base / "wt_w3"

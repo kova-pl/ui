@@ -199,6 +199,12 @@ def _extract_dom_attrs(node: dict[str, Any]) -> dict[str, str]:
     return {str(raw[i]): str(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
 
 
+def _format_agent_loop_error(exc: al.AgentLoopError) -> str:
+    if exc.cdp_code:
+        return f"{exc.failure_class}:cdp={exc.cdp_code}"
+    return exc.failure_class
+
+
 class BoundedReplayRunner:
     """Executes bounded scenario recovery & replay against a live `kova_ui_dev_host` instance."""
 
@@ -331,7 +337,7 @@ class BoundedReplayRunner:
                 "status": "halted",
                 "verified": False,
                 "halt_step_index": 0,
-                "halt_reason": f"FRAME_BARRIER_FAILED:{exc.error_code}",
+                "halt_reason": f"FRAME_BARRIER_FAILED:{_format_agent_loop_error(exc)}",
             }
 
         executed_steps: list[dict[str, Any]] = []
@@ -419,7 +425,7 @@ class BoundedReplayRunner:
                     )
                 except al.AgentLoopError as exc:
                     halt_step_index = idx
-                    halt_reason = f"ACTION_REJECTED:{exc.error_code}"
+                    halt_reason = f"ACTION_REJECTED:{_format_agent_loop_error(exc)}"
                     break
                 executed_steps.append(
                     {"step_index": idx, "step_id": step.step_id, "outcome": "scrolled"}
