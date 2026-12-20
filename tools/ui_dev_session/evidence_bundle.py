@@ -35,6 +35,7 @@ from typing import Any
 
 EVIDENCE_SCHEMA = "kova.ui.evidence_bundle.v1"
 REQUIRED_TREES_ARTIFACT = "trees/dom_ax_snapshot.json"
+FROZEN_PROVENANCE_ARTIFACT = "provenance/frozen_n4_provenance.json"
 
 
 def _resolve_bundle_artifact_path(
@@ -53,6 +54,7 @@ def _resolve_bundle_artifact_path(
         or pathlib.Path(rel_path).is_absolute()
         or pathlib.PurePosixPath(rel_path).is_absolute()
         or pathlib.PureWindowsPath(rel_path).is_absolute()
+        or bool(pathlib.PureWindowsPath(rel_path).drive)
     ):
         return None, "absolute_artifact_path"
     posix_parts = pathlib.PurePosixPath(rel_path).parts
@@ -63,7 +65,7 @@ def _resolve_bundle_artifact_path(
         return None, "invalid_artifact_path"
     try:
         candidate = (bundle_root_resolved / rel_path).resolve()
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None, "invalid_artifact_path"
     if candidate == bundle_root_resolved or not candidate.is_relative_to(bundle_root_resolved):
         return None, "artifact_path_outside_bundle"
@@ -285,19 +287,26 @@ def save_evidence_bundle(
     try:
         # 1. Screenshot PNG
         screenshot_rel = f"screenshots/frame_{identity.frame_id}.png"
-        if screenshot_png and len(screenshot_png) >= 8 and screenshot_png[:8] == b"\x89PNG\r\n\x1a\n":
-            stage_artifact(screenshot_rel, screenshot_png)
+        valid_screenshot = False
+        if isinstance(screenshot_png, (bytes, bytearray)) and screenshot_png:
+            try:
+                shot_w, shot_h, _ = decode_png_rgba(bytes(screenshot_png))
+                valid_screenshot = shot_w > 0 and shot_h > 0
+            except (ValueError, struct.error, zlib.error):
+                valid_screenshot = False
+        if valid_screenshot:
+            stage_artifact(screenshot_rel, bytes(screenshot_png))
         else:
             missing_artifacts.append(screenshot_rel)
 
         # 2. DOM + AX semantic trees
-        if dom_tree is not None and ax_tree is not None:
+        if isinstance(dom_tree, dict) and isinstance(ax_tree, dict):
             trees_payload = json.dumps(
                 {"dom": dom_tree, "ax": ax_tree}, indent=2, sort_keys=True
             ).encode("utf-8") + b"\n"
-            stage_artifact("trees/dom_ax_snapshot.json", trees_payload)
+            stage_artifact(REQUIRED_TREES_ARTIFACT, trees_payload)
         else:
-            missing_artifacts.append("trees/dom_ax_snapshot.json")
+            missing_artifacts.append(REQUIRED_TREES_ARTIFACT)
 
         # 3. Frozen N4 source provenance
         frozen_prov = _freeze_provenance_entries(
@@ -307,7 +316,7 @@ def save_evidence_bundle(
             identity.build_identity,
         )
         stage_artifact(
-            "provenance/frozen_n4_provenance.json",
+            FROZEN_PROVENANCE_ARTIFACT,
             (json.dumps(frozen_prov, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         )
 
@@ -500,7 +509,11 @@ def verify_and_load_evidence_bundle(
         if not apath.is_file():
             errors.append(f"missing_artifact_on_disk:{rel_path}")
             continue
-        raw = apath.read_bytes()
+        try:
+            raw = apath.read_bytes()
+        except OSError:
+            errors.append(f"unreadable_artifact:{rel_path}")
+            continue
         raw_size = meta.get("size_bytes", -1)
         try:
             expected_size = -1 if isinstance(raw_size, bool) else int(raw_size)
@@ -552,8 +565,34 @@ def verify_and_load_evidence_bundle(
             errors.append(f"unverified_primary_screenshot_on_passed_bundle:{primary_screenshot}")
         elif verified_artifacts[primary_screenshot][1] <= 0:
             errors.append(f"empty_primary_screenshot_on_passed_bundle:{primary_screenshot}")
+        else:
+            try:
+                shot_w, shot_h, _ = decode_png_rgba(
+                    verified_artifacts[primary_screenshot][0].read_bytes()
+                )
+                if shot_w <= 0 or shot_h <= 0:
+                    errors.append(f"empty_primary_screenshot_on_passed_bundle:{primary_screenshot}")
+            except (OSError, ValueError, struct.error, zlib.error):
+                errors.append(f"invalid_primary_screenshot_on_passed_bundle:{primary_screenshot}")
         if REQUIRED_TREES_ARTIFACT not in verified_artifacts:
             errors.append(f"missing_required_artifact_on_passed_bundle:{REQUIRED_TREES_ARTIFACT}")
+        elif verified_artifacts[REQUIRED_TREES_ARTIFACT][1] <= 0:
+            errors.append(f"empty_required_artifact_on_passed_bundle:{REQUIRED_TREES_ARTIFACT}")
+        else:
+            try:
+                trees_obj = json.loads(
+                    verified_artifacts[REQUIRED_TREES_ARTIFACT][0].read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                trees_obj = None
+            if (
+                not isinstance(trees_obj, dict)
+                or not isinstance(trees_obj.get("dom"), dict)
+                or not isinstance(trees_obj.get("ax"), dict)
+            ):
+                errors.append(
+                    f"invalid_required_artifact_on_passed_bundle:{REQUIRED_TREES_ARTIFACT}"
+                )
 
     # 3. Verify expected identity & environment when asserted by caller
     raw_ident = manifest.get("identity")
@@ -570,19 +609,22 @@ def verify_and_load_evidence_bundle(
             if env.get(k) != exp_v:
                 errors.append(f"environment_mismatch:{k}:expected={exp_v},actual={env.get(k)}")
 
-    frozen_prov = []
+    frozen_prov: list[dict[str, Any]] = []
     prov_path, prov_err = _resolve_bundle_artifact_path(
-        bdir_resolved, "provenance/frozen_n4_provenance.json"
+        bdir_resolved, FROZEN_PROVENANCE_ARTIFACT
     )
     if prov_err is not None:
         errors.append(f"unsafe_provenance_path:{prov_err}")
     elif prov_path is not None and prov_path.is_file():
-        try:
-            loaded_prov = json.loads(prov_path.read_text(encoding="utf-8"))
-            if isinstance(loaded_prov, list):
-                frozen_prov = loaded_prov
-        except (OSError, json.JSONDecodeError):
-            pass
+        if FROZEN_PROVENANCE_ARTIFACT not in artifacts:
+            errors.append("undeclared_provenance_artifact")
+        elif FROZEN_PROVENANCE_ARTIFACT in verified_artifacts:
+            try:
+                loaded_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_prov, list):
+                    frozen_prov = [p for p in loaded_prov if isinstance(p, dict)]
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
 
     if errors:
         verdict = (
@@ -689,9 +731,12 @@ def index_failure_points(evidence_root: str | pathlib.Path) -> list[dict[str, An
         loaded = verify_and_load_evidence_bundle(entry)
         if loaded["passed"]:
             continue
-        man = loaded["manifest"] or {}
-        ident = man.get("identity") or {}
-        fail = man.get("failure") or {}
+        raw_man = loaded.get("manifest")
+        man = raw_man if isinstance(raw_man, dict) else {}
+        raw_ident = man.get("identity")
+        ident = raw_ident if isinstance(raw_ident, dict) else {}
+        raw_fail = man.get("failure")
+        fail = raw_fail if isinstance(raw_fail, dict) else {}
         shot_rel = man.get("primary_screenshot")
         shot_resolved, shot_err = (
             _resolve_bundle_artifact_path(entry.resolve(), shot_rel)
@@ -725,7 +770,7 @@ def index_failure_points(evidence_root: str | pathlib.Path) -> list[dict[str, An
                         "frozen_snippet": p.get("frozen_snippet"),
                     }
                     for p in loaded.get("frozen_provenance", [])
-                    if p.get("status") == "resolved"
+                    if isinstance(p, dict) and p.get("status") == "resolved"
                 ],
             }
         )
@@ -739,22 +784,39 @@ def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytes]:
     pos = 8
     width = height = 0
     color_type = 6
+    saw_ihdr = False
+    first_chunk = True
     idat_chunks: list[bytes] = []
-    while pos + 8 <= len(png_bytes):
+    while pos + 12 <= len(png_bytes):
         length = struct.unpack("!I", png_bytes[pos : pos + 4])[0]
+        if pos + 12 + length > len(png_bytes):
+            raise ValueError("truncated PNG chunk")
         ctype = png_bytes[pos + 4 : pos + 8]
         cdata = png_bytes[pos + 8 : pos + 8 + length]
         pos += 12 + length
-        if ctype == b"IHDR":
+        if first_chunk:
+            first_chunk = False
+            if ctype != b"IHDR" or len(cdata) != 13:
+                raise ValueError("invalid or empty PNG dimensions")
             width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
-                "!IIBBBBB", cdata[:13]
+                "!IIBBBBB", cdata
             )
+            if width <= 0 or height <= 0:
+                raise ValueError("invalid or empty PNG dimensions")
             if bit_depth != 8 or color_type not in (2, 6) or comp != 0 or filt != 0 or interlace != 0:
                 raise ValueError(f"unsupported PNG IHDR: depth={bit_depth}, color={color_type}")
+            saw_ihdr = True
+        elif ctype == b"IHDR":
+            raise ValueError("duplicate PNG IHDR")
         elif ctype == b"IDAT":
             idat_chunks.append(cdata)
         elif ctype == b"IEND":
             break
+
+    if not saw_ihdr or width <= 0 or height <= 0:
+        raise ValueError("invalid or empty PNG dimensions")
+    if not idat_chunks:
+        raise ValueError("missing PNG IDAT chunks")
 
     bpp = 4 if color_type == 6 else 3
     stride = width * bpp
@@ -819,14 +881,21 @@ def _flatten_dom_nodes(
 ) -> dict[str, dict[str, Any]]:
     indexed: dict[str, dict[str, Any]] = {}
 
-    def walk(n: dict[str, Any]) -> None:
-        raw_attrs = n.get("attributes") or []
+    def walk(n: Any) -> None:
+        if not isinstance(n, dict):
+            raise ValueError("invalid DOM node")
+        raw_attrs = n.get("attributes")
+        if raw_attrs is None:
+            raw_attrs = []
+        elif not isinstance(raw_attrs, list):
+            raise ValueError("invalid DOM node attributes")
         attrs = {str(raw_attrs[i]): str(raw_attrs[i + 1]) for i in range(0, len(raw_attrs) - 1, 2)}
         inst_id = attrs.get("data-kova-instance-id") or ""
         role = attrs.get("data-kova-role") or n.get("nodeName", "")
         name = attrs.get("data-kova-name") or ""
         key = inst_id if inst_id else f"{role}:{name}:{len(indexed)}"
-        if n.get("backendNodeId", 0) > 0:
+        bid = n.get("backendNodeId", 0)
+        if isinstance(bid, int) and not isinstance(bid, bool) and bid > 0:
             indexed[key] = {
                 "key": key,
                 "role": role,
@@ -837,7 +906,12 @@ def _flatten_dom_nodes(
                 "focused": attrs.get("data-kova-focused", "false"),
                 "provenance": prov_by_inst.get(inst_id),
             }
-        for ch in n.get("children") or []:
+        children = n.get("children")
+        if children is None:
+            children = []
+        elif not isinstance(children, list):
+            raise ValueError("invalid DOM node children")
+        for ch in children:
             walk(ch)
 
     walk(root_node)
@@ -926,8 +1000,14 @@ def diff_evidence_bundles(
         }
 
     # 1. Visual RGBA pixel comparison
-    shot_bytes_a = shot_a.read_bytes()
-    shot_bytes_b = shot_b.read_bytes()
+    try:
+        shot_bytes_a = shot_a.read_bytes()
+        shot_bytes_b = shot_b.read_bytes()
+    except OSError:
+        return {
+            "comparable": False,
+            "reason": "missing_required_artifact",
+        }
     if not shot_bytes_a or not shot_bytes_b:
         return {
             "comparable": False,
@@ -940,6 +1020,11 @@ def diff_evidence_bundles(
         return {
             "comparable": False,
             "reason": "invalid_screenshot_png",
+        }
+    if wa <= 0 or ha <= 0 or wb <= 0 or hb <= 0:
+        return {
+            "comparable": False,
+            "reason": "empty_screenshot",
         }
 
     if (wa, ha) != (wb, hb):
@@ -994,7 +1079,7 @@ def diff_evidence_bundles(
     try:
         trees_a = json.loads(trees_path_a.read_text(encoding="utf-8"))
         trees_b = json.loads(trees_path_b.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {
             "comparable": False,
             "reason": "invalid_dom_ax_snapshot",
@@ -1004,7 +1089,16 @@ def diff_evidence_bundles(
         or not isinstance(trees_b, dict)
         or not isinstance(trees_a.get("dom"), dict)
         or not isinstance(trees_b.get("dom"), dict)
+        or not isinstance(trees_a.get("ax"), dict)
+        or not isinstance(trees_b.get("ax"), dict)
     ):
+        return {
+            "comparable": False,
+            "reason": "invalid_dom_ax_snapshot",
+        }
+    root_a = trees_a["dom"]["root"] if "root" in trees_a["dom"] else trees_a["dom"]
+    root_b = trees_b["dom"]["root"] if "root" in trees_b["dom"] else trees_b["dom"]
+    if not isinstance(root_a, dict) or not isinstance(root_b, dict):
         return {
             "comparable": False,
             "reason": "invalid_dom_ax_snapshot",
@@ -1012,16 +1106,22 @@ def diff_evidence_bundles(
     prov_a = {
         str(p.get("instance_id")): p
         for p in load_a.get("frozen_provenance", [])
-        if p.get("instance_id")
+        if isinstance(p, dict) and p.get("instance_id")
     }
     prov_b = {
         str(p.get("instance_id")): p
         for p in load_b.get("frozen_provenance", [])
-        if p.get("instance_id")
+        if isinstance(p, dict) and p.get("instance_id")
     }
 
-    nodes_a = _flatten_dom_nodes(trees_a["dom"].get("root") or trees_a["dom"], prov_a)
-    nodes_b = _flatten_dom_nodes(trees_b["dom"].get("root") or trees_b["dom"], prov_b)
+    try:
+        nodes_a = _flatten_dom_nodes(root_a, prov_a)
+        nodes_b = _flatten_dom_nodes(root_b, prov_b)
+    except ValueError:
+        return {
+            "comparable": False,
+            "reason": "invalid_dom_ax_snapshot",
+        }
 
     added = [nodes_b[k] for k in sorted(nodes_b.keys() - nodes_a.keys())]
     removed = [nodes_a[k] for k in sorted(nodes_a.keys() - nodes_b.keys())]

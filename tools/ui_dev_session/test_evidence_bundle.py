@@ -412,6 +412,239 @@ def test_bundle_boundaries_and_comparability() -> None:
             assert d_left["comparable"] is False, f"expected comparable=False for {failed_id}"
             assert d_left["reason"] == "non_passing_bundle"
 
+        # 8. No-IHDR PNG, 0x0 PNG, and non-PNG screenshot MUST be rejected (never pass or enter visual diff)
+        def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+        no_ihdr_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IDAT", zlib.compress(b""))
+            + _png_chunk(b"IEND", b"")
+        )
+        zero_dim_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack("!IIBBBBB", 0, 0, 8, 6, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(b""))
+            + _png_chunk(b"IEND", b"")
+        )
+        for bad_png in (no_ihdr_png, zero_dim_png, b"NOT_A_PNG_AT_ALL"):
+            try:
+                eb.decode_png_rgba(bad_png)
+                raise AssertionError("decode_png_rgba must reject invalid/empty PNG")
+            except ValueError:
+                pass
+
+        for bad_id, bad_png in (
+            ("save_no_ihdr_png", no_ihdr_png),
+            ("save_zero_dim_png", zero_dim_png),
+        ):
+            saved_bad = eb.save_evidence_bundle(
+                ev_root,
+                bundle_id=bad_id,
+                identity=ident_b,
+                environment=env,
+                screenshot_png=bad_png,
+                dom_tree=dom_b,
+                ax_tree=ax_tree,
+                provenance=[],
+                preceding_actions=[],
+                stage_latencies=[],
+                assertion_passed=True,
+            )
+            assert saved_bad["passed"] is False
+            assert saved_bad["verdict"] == "failed_missing_artifact"
+            assert eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / bad_id)["comparable"] is False
+
+        for forged_id, forged_png in (
+            ("forged_no_ihdr_png", no_ihdr_png),
+            ("forged_zero_dim_png", zero_dim_png),
+            ("forged_non_png_bytes", b"NOT_A_PNG_PAYLOAD"),
+        ):
+            fdir = ev_root / forged_id
+            (fdir / "screenshots").mkdir(parents=True)
+            (fdir / "trees").mkdir(parents=True)
+            (fdir / "screenshots" / "frame_1.png").write_bytes(forged_png)
+            (fdir / "trees" / "dom_ax_snapshot.json").write_bytes(trees_bytes)
+            fman = _base_manifest(forged_id)
+            fman["primary_screenshot"] = "screenshots/frame_1.png"
+            fman["artifacts"] = {
+                "screenshots/frame_1.png": {
+                    "size_bytes": len(forged_png),
+                    "sha256": _sha256_bytes(forged_png),
+                },
+                "trees/dom_ax_snapshot.json": {
+                    "size_bytes": len(trees_bytes),
+                    "sha256": _sha256_bytes(trees_bytes),
+                },
+            }
+            _write_forged_manifest(fdir, fman)
+            fres = eb.verify_and_load_evidence_bundle(fdir)
+            assert fres["valid"] is False and fres["passed"] is False
+            assert any("invalid_primary_screenshot_on_passed_bundle" in e for e in fres["errors"])
+            assert eb.diff_evidence_bundles(ev_root / "pass_a", fdir)["comparable"] is False
+
+        # 9. 0-byte or corrupt trees/dom_ax_snapshot.json MUST be rejected on passed bundles
+        for trees_case_id, bad_trees_bytes, err_prefix in (
+            ("forged_zero_trees", b"", "empty_required_artifact_on_passed_bundle"),
+            ("forged_corrupt_trees_json", b"{not valid json", "invalid_required_artifact_on_passed_bundle"),
+            (
+                "forged_missing_ax_trees",
+                json.dumps({"dom": dom_a, "ax": "not_a_dict"}).encode("utf-8"),
+                "invalid_required_artifact_on_passed_bundle",
+            ),
+        ):
+            tdir = ev_root / trees_case_id
+            (tdir / "screenshots").mkdir(parents=True)
+            (tdir / "trees").mkdir(parents=True)
+            (tdir / "screenshots" / "frame_1.png").write_bytes(png_a)
+            (tdir / "trees" / "dom_ax_snapshot.json").write_bytes(bad_trees_bytes)
+            tman = _base_manifest(trees_case_id)
+            tman["primary_screenshot"] = "screenshots/frame_1.png"
+            tman["artifacts"] = {
+                "screenshots/frame_1.png": {
+                    "size_bytes": len(png_a),
+                    "sha256": _sha256_bytes(png_a),
+                },
+                "trees/dom_ax_snapshot.json": {
+                    "size_bytes": len(bad_trees_bytes),
+                    "sha256": _sha256_bytes(bad_trees_bytes),
+                },
+            }
+            _write_forged_manifest(tdir, tman)
+            tres = eb.verify_and_load_evidence_bundle(tdir)
+            assert tres["valid"] is False and tres["passed"] is False
+            assert any(err_prefix in e for e in tres["errors"])
+            assert eb.diff_evidence_bundles(ev_root / "pass_a", tdir)["comparable"] is False
+
+        # 10. Undeclared provenance/frozen_n4_provenance.json MUST be rejected and never loaded
+        undecl_prov_dir = ev_root / "undeclared_provenance"
+        (undecl_prov_dir / "screenshots").mkdir(parents=True)
+        (undecl_prov_dir / "trees").mkdir(parents=True)
+        (undecl_prov_dir / "provenance").mkdir(parents=True)
+        (undecl_prov_dir / "screenshots" / "frame_1.png").write_bytes(png_a)
+        (undecl_prov_dir / "trees" / "dom_ax_snapshot.json").write_bytes(trees_bytes)
+        (undecl_prov_dir / "provenance" / "frozen_n4_provenance.json").write_text(
+            json.dumps([{"instance_id": "inst_1", "file": "forged.kova", "line": 999}]) + "\n",
+            encoding="utf-8",
+        )
+        man_undecl_prov = _base_manifest("undeclared_provenance")
+        man_undecl_prov["primary_screenshot"] = "screenshots/frame_1.png"
+        man_undecl_prov["artifacts"] = {
+            "screenshots/frame_1.png": {
+                "size_bytes": len(png_a),
+                "sha256": _sha256_bytes(png_a),
+            },
+            "trees/dom_ax_snapshot.json": {
+                "size_bytes": len(trees_bytes),
+                "sha256": _sha256_bytes(trees_bytes),
+            },
+        }
+        _write_forged_manifest(undecl_prov_dir, man_undecl_prov)
+        res_undecl_prov = eb.verify_and_load_evidence_bundle(undecl_prov_dir)
+        assert res_undecl_prov["valid"] is False and res_undecl_prov["passed"] is False
+        assert "undeclared_provenance_artifact" in res_undecl_prov["errors"]
+        assert res_undecl_prov["frozen_provenance"] == []
+        assert eb.diff_evidence_bundles(ev_root / "pass_a", undecl_prov_dir)["comparable"] is False
+
+        # 11. Malformed/heterogeneous DOM snapshots in diff_evidence_bundles MUST never raise TypeError/AttributeError
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="pass_str_dom_root",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree={"root": "test_ui_case_name", "nodes": []},
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        res_str_root = eb.verify_and_load_evidence_bundle(ev_root / "pass_str_dom_root")
+        assert res_str_root["valid"] is True and res_str_root["passed"] is True
+        diff_str_root = eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / "pass_str_dom_root")
+        assert diff_str_root["comparable"] is False
+        assert diff_str_root["reason"] == "invalid_dom_ax_snapshot"
+
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="pass_null_backend_id",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree={
+                "root": {
+                    "backendNodeId": None,
+                    "nodeName": "DIV",
+                    "attributes": [],
+                    "children": [
+                        {
+                            "backendNodeId": 1,
+                            "nodeName": "BUTTON",
+                            "nodeValue": "v2",
+                            "attributes": ["data-kova-instance-id", "inst_1", "data-kova-role", "button"],
+                            "children": [],
+                        }
+                    ],
+                }
+            },
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        diff_null_bid = eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / "pass_null_backend_id")
+        assert diff_null_bid["comparable"] is True
+
+        eb.save_evidence_bundle(
+            ev_root,
+            bundle_id="pass_bad_dom_attrs",
+            identity=ident_b,
+            environment=env,
+            screenshot_png=png_b,
+            dom_tree={
+                "root": {
+                    "backendNodeId": 1,
+                    "nodeName": "BUTTON",
+                    "attributes": "not_a_list",
+                    "children": [],
+                }
+            },
+            ax_tree=ax_tree,
+            provenance=[],
+            preceding_actions=[],
+            stage_latencies=[],
+            assertion_passed=True,
+        )
+        diff_bad_attrs = eb.diff_evidence_bundles(ev_root / "pass_a", ev_root / "pass_bad_dom_attrs")
+        assert diff_bad_attrs["comparable"] is False
+        assert diff_bad_attrs["reason"] == "invalid_dom_ax_snapshot"
+
+        # 12. Windows drive-anchored path (C:foo.txt) and symlink loop (ELOOP) MUST be rejected without crashing
+        win_drive_dir = ev_root / "external_win_drive_path"
+        man_win_drive = _base_manifest(
+            "external_win_drive_path", passed=False, verdict="failed_assertion"
+        )
+        man_win_drive["artifacts"] = {"C:foo.txt": outside_meta_wrong}
+        _write_forged_manifest(win_drive_dir, man_win_drive)
+        res_win_drive = eb.verify_and_load_evidence_bundle(win_drive_dir)
+        assert res_win_drive["valid"] is False and res_win_drive["passed"] is False
+        assert "absolute_artifact_path:C:foo.txt" in res_win_drive["errors"]
+
+        if symlink_supported:
+            loop_dir = ev_root / "symlink_loop_bundle"
+            (loop_dir / "screenshots").mkdir(parents=True)
+            os.symlink("loop_b.png", loop_dir / "screenshots" / "loop_a.png")
+            os.symlink("loop_a.png", loop_dir / "screenshots" / "loop_b.png")
+            man_loop = _base_manifest("symlink_loop_bundle", passed=False, verdict="failed_assertion")
+            man_loop["artifacts"] = {"screenshots/loop_a.png": outside_meta_wrong}
+            _write_forged_manifest(loop_dir, man_loop)
+            res_loop = eb.verify_and_load_evidence_bundle(loop_dir)
+            assert res_loop["valid"] is False and res_loop["passed"] is False
+            assert "invalid_artifact_path:screenshots/loop_a.png" in res_loop["errors"]
+
 
 def main() -> int:
     test_bundle_boundaries_and_comparability()
