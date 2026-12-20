@@ -411,7 +411,7 @@ impl KitDataGridV2 {
     pub fn scroll_to(mut self, scroll_x: f32, scroll_y: f32) -> void {
         let total = self.effective_row_count()
         self.grid.scroll_to(scroll_x, scroll_y, total)
-        if self.vlist.len() > 0 {
+        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
             self.vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll(self.grid.viewport.scroll_y))
             self.grid.viewport.scroll_y = self.vlist.scroll_y()
         }
@@ -420,13 +420,14 @@ impl KitDataGridV2 {
     /// Applies vertical wheel scroll via `VariableVirtualList` and syncs `DataGridState.viewport.scroll_y`.
     @io
     pub fn scroll_by_wheel(mut self, delta_y: f32) -> f32 {
-        if self.vlist.len() > 0 {
+        let total = self.effective_row_count()
+        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
             let next_y = self.vlist.scroll_by_wheel(delta_y)
             self.grid.viewport.scroll_y = next_y
             return next_y
         }
         let next_y = self.grid.viewport.scroll_y + delta_y
-        self.grid.scroll_to(self.grid.viewport.scroll_x, next_y, self.effective_row_count())
+        self.grid.scroll_to(self.grid.viewport.scroll_x, next_y, total)
         return self.grid.viewport.scroll_y
     }
 
@@ -860,21 +861,39 @@ impl KitDataGridV2 {
         return move out
     }
 
+    fn clamp_state_to_projection(mut self) -> void {
+        let total = self.effective_row_count()
+        self.grid.clamp_to_row_count(total)
+        if self.cell_drag.active {
+            self.cell_drag.anchor = self.grid.selection.anchor
+        }
+    }
+
     /// Applies active sort + filter specs to `candidate_rows` and stores the projected view map.
+    /// Cancels any active inline edit before remapping and clamps selection/scroll to valid bounds.
     pub fn refresh_view_projection(
         mut self,
         mut store: DataWindowStore,
         candidate_rows: []i64,
     ) -> i64 {
+        if self.grid.editing {
+            self.grid.cancel_edit()
+        }
         self.view_row_map = self.compute_view_row_indices(mut store, candidate_rows)
         self.has_view_projection = true
+        self.clamp_state_to_projection()
         return self.view_row_map.len()
     }
 
     /// Clears the materialized view projection and returns to direct 1:1 virtual row indexing.
+    /// Cancels any active inline edit before clearing and clamps selection/scroll to valid bounds.
     pub fn clear_view_projection(mut self) -> void {
+        if self.grid.editing {
+            self.grid.cancel_edit()
+        }
         self.view_row_map.clear()
         self.has_view_projection = false
+        self.clamp_state_to_projection()
     }
 
     // =========================================================================
@@ -887,8 +906,15 @@ impl KitDataGridV2 {
 
     /// Begins inline editing on the currently active cell without moving `store`.
     pub fn begin_edit(mut self, mut store: DataWindowStore) -> Result[void, DataDenseError] {
+        if store.snapshot_gen != self.grid.snapshot_gen {
+            return Err(DataDenseError.StaleGeneration)
+        }
         let col_idx = self.grid.active_cell.col
         if col_idx < 0 || col_idx >= self.grid.columns.len() {
+            return Err(DataDenseError.OutOfBounds)
+        }
+        let total = self.effective_row_count()
+        if self.grid.active_cell.row < 0 || self.grid.active_cell.row >= total {
             return Err(DataDenseError.OutOfBounds)
         }
         let col = self.grid.columns.index_get(col_idx)
@@ -903,6 +929,10 @@ impl KitDataGridV2 {
         self.grid.editing = true
         self.grid.edit_original = cur
         self.grid.edit_draft = cur
+        self.grid.edit_snapshot_gen = store.snapshot_gen
+        self.grid.edit_row_index = src_row
+        self.grid.edit_col_index = col_idx
+        self.grid.edit_row_key = store.row_key_at(src_row)
         self.grid.ime_phase = ImeEditPhase.Idle
         self.grid.ime_preedit = ""
         return Ok(void)
@@ -945,18 +975,41 @@ impl KitDataGridV2 {
         if is_composing {
             return Err(DataDenseError.ImeComposing)
         }
+        if store.snapshot_gen != self.grid.snapshot_gen || self.grid.edit_snapshot_gen != self.grid.snapshot_gen {
+            self.grid.cancel_edit()
+            return Err(DataDenseError.StaleGeneration)
+        }
         let src_row = self.resolve_source_row(self.grid.active_cell.row)
         if src_row < 0 {
+            self.grid.cancel_edit()
             return Err(DataDenseError.OutOfBounds)
         }
         let col_idx = self.grid.active_cell.col
-        let rkey = store.row_key_at(src_row) ?? RowKey { value: builtin.lossy_to[u64](src_row) }
+        if src_row != self.grid.edit_row_index || col_idx != self.grid.edit_col_index {
+            self.grid.cancel_edit()
+            return Err(DataDenseError.StaleRowView)
+        }
+        let rkey = match self.grid.edit_row_key {
+            Some(start_key) => {
+                match store.row_key_at(src_row) {
+                    Some(cur_key) => {
+                        if cur_key.value != start_key.value {
+                            self.grid.cancel_edit()
+                            return Err(DataDenseError.StaleRowView)
+                        }
+                        cur_key
+                    },
+                    None => start_key,
+                }
+            },
+            None => store.row_key_at(src_row) ?? RowKey { value: builtin.lossy_to[u64](src_row) },
+        }
         let col = self.grid.columns.index_get(col_idx)
         self.next_edit_seq += 1
         let seq = self.next_edit_seq
         let intent = EditIntent {
             intent_seq: seq,
-            snapshot_gen: self.grid.snapshot_gen,
+            snapshot_gen: self.grid.edit_snapshot_gen,
             row_index: src_row,
             row_key: rkey,
             col_index: col_idx,
@@ -965,11 +1018,15 @@ impl KitDataGridV2 {
             new_value: self.grid.edit_draft,
         }
         self.grid.editing = false
+        self.grid.edit_snapshot_gen = 0
+        self.grid.edit_row_index = -1
+        self.grid.edit_col_index = -1
+        self.grid.edit_row_key = None
         self.grid.ime_phase = ImeEditPhase.Idle
         self.grid.ime_preedit = ""
         self.grid.validation = ValidationOutcome {
             intent_seq: seq,
-            snapshot_gen: self.grid.snapshot_gen,
+            snapshot_gen: intent.snapshot_gen,
             status: ValidationStatus.Pending,
             code: "",
             message: "validating",

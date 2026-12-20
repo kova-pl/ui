@@ -1,6 +1,6 @@
 package x.ui.surfaces.types
 
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.fmt.{Buf}
 
 // ============================================================================
@@ -110,6 +110,7 @@ pub struct DataWindowStore {
     pub cancelled: bool = false,
     pub stats: DataBudgetStats = DataBudgetStats {},
     rows: Vec[DataRowRecord],
+    row_index_to_slot: HashMap[i64, i64],
     touch_clock: u64 = 0,
 }
 
@@ -122,6 +123,7 @@ impl DataWindowStore {
         return Ok(DataWindowStore {
             budget: budget,
             rows: Vec[DataRowRecord].with_capacity(budget.max_cached_rows),
+            row_index_to_slot: HashMap[i64, i64].new(),
         })
     }
 
@@ -139,6 +141,7 @@ impl DataWindowStore {
         self.total_rows = total_hint
         self.known_loaded_end = 0
         self.rows.clear()
+        self.row_index_to_slot.clear()
         self.stats.cached_rows = 0
         self.stats.cached_bytes = 0
         return self.snapshot_gen
@@ -160,6 +163,7 @@ impl DataWindowStore {
         self.total_rows = None
         self.known_loaded_end = 0
         self.rows.clear()
+        self.row_index_to_slot.clear()
         self.stats.cached_rows = 0
         self.stats.cached_bytes = 0
         return self.snapshot_gen
@@ -183,15 +187,14 @@ impl DataWindowStore {
     }
 
     fn find_slot_by_row_index(self, row_index: i64) -> i64 {
-        let n = self.rows.len()
-        let mut i: i64 = 0
-        while i < n {
-            if self.rows.as_slice()[i].row_index == row_index {
-                return i
-            }
-            i += 1
+        let slot = self.row_index_to_slot.get(row_index) ?? { return -1 }
+        if slot < 0 || slot >= self.rows.len() {
+            return -1
         }
-        return -1
+        if self.rows.as_slice()[slot].row_index != row_index {
+            return -1
+        }
+        return slot
     }
 
     fn evict_lru_one(mut self) -> bool {
@@ -208,9 +211,15 @@ impl DataWindowStore {
             }
             i += 1
         }
+        let evicted_row_index = self.rows.as_slice()[oldest_idx].row_index
         self.stats.cached_bytes -= self.rows.as_slice()[oldest_idx].approx_bytes
         if self.stats.cached_bytes < 0 { self.stats.cached_bytes = 0 }
         let _ = self.rows.swap_remove(oldest_idx)
+        let _ = self.row_index_to_slot.remove(evicted_row_index)
+        if oldest_idx < self.rows.len() {
+            let moved_row_index = self.rows.as_slice()[oldest_idx].row_index
+            let _ = self.row_index_to_slot.insert(moved_row_index, oldest_idx)
+        }
         self.stats.cached_rows = self.rows.len()
         self.stats.eviction_count += 1
         return true
@@ -264,11 +273,14 @@ impl DataWindowStore {
             // its predecessor must not be counted or evicted a second time.
             let previous = self.rows.replace(existing, move rec) catch { return Err(DataDenseError.OutOfBounds) }
             self.stats.cached_bytes -= previous.approx_bytes
+            let _ = self.row_index_to_slot.insert(row_index, existing)
         } else {
             while self.rows.len() >= self.budget.max_cached_rows {
                 if !self.evict_lru_one() { break }
             }
+            let slot = self.rows.len()
             self.rows.push(move rec)
+            let _ = self.row_index_to_slot.insert(row_index, slot)
         }
         self.stats.cached_bytes += row_bytes
         self.stats.cached_rows = self.rows.len()
@@ -465,6 +477,10 @@ pub struct DataGridState {
     pub editing: bool = false,
     pub edit_draft: String = "",
     pub edit_original: String = "",
+    pub edit_snapshot_gen: u64 = 0,
+    pub edit_row_index: i64 = -1,
+    pub edit_col_index: i64 = -1,
+    pub edit_row_key: Option[RowKey] = None,
     pub ime_phase: ImeEditPhase = ImeEditPhase.Idle,
     pub ime_preedit: String = "",
     pub validation: ValidationOutcome = ValidationOutcome {},
@@ -490,6 +506,10 @@ impl DataGridState {
             self.editing = false
             self.edit_draft = ""
             self.edit_original = ""
+            self.edit_snapshot_gen = 0
+            self.edit_row_index = -1
+            self.edit_col_index = -1
+            self.edit_row_key = None
             self.ime_phase = ImeEditPhase.Idle
             self.ime_preedit = ""
             self.validation = ValidationOutcome {}
@@ -500,10 +520,37 @@ impl DataGridState {
         let zero: f32 = 0.0
         let max_y_raw = builtin.lossy_to[f32](total_rows_known) * self.viewport.row_height_px - self.viewport.viewport_h
         let max_y = if max_y_raw < zero { zero } else { max_y_raw }
-        let clamped_y = if y < zero { zero } else if y > max_y { max_y } else { y }
-        let clamped_x = if x < zero { zero } else { x }
+        let clamped_y = if y != y || y < zero { zero } else if y > max_y { max_y } else { y }
+        let clamped_x = if x != x || x < zero { zero } else { x }
         self.viewport.scroll_x = clamped_x
         self.viewport.scroll_y = clamped_y
+    }
+
+    /// Clamps `active_cell`, `selection`, and `viewport.scroll_y` to `[0, total_rows_known)`.
+    pub fn clamp_to_row_count(mut self, total_rows_known: i64) -> void {
+        let max_c = if self.columns.len() > 0 { self.columns.len() - 1 } else { 0 }
+        if total_rows_known <= 0 {
+            let ac = if self.active_cell.col < 0 { 0 } else if self.active_cell.col > max_c { max_c } else { self.active_cell.col }
+            let zero_coord = CellCoord { row: 0, col: ac }
+            self.active_cell = zero_coord
+            self.selection = CellRange { anchor: zero_coord, focus: zero_coord }
+            self.scroll_to(self.viewport.scroll_x, 0.0, 0)
+            return
+        }
+        let max_r = total_rows_known - 1
+        let ar = if self.active_cell.row < 0 { 0 } else if self.active_cell.row > max_r { max_r } else { self.active_cell.row }
+        let ac = if self.active_cell.col < 0 { 0 } else if self.active_cell.col > max_c { max_c } else { self.active_cell.col }
+        self.active_cell = CellCoord { row: ar, col: ac }
+
+        let sar = if self.selection.anchor.row < 0 { 0 } else if self.selection.anchor.row > max_r { max_r } else { self.selection.anchor.row }
+        let sac = if self.selection.anchor.col < 0 { 0 } else if self.selection.anchor.col > max_c { max_c } else { self.selection.anchor.col }
+        let sfr = if self.selection.focus.row < 0 { 0 } else if self.selection.focus.row > max_r { max_r } else { self.selection.focus.row }
+        let sfc = if self.selection.focus.col < 0 { 0 } else if self.selection.focus.col > max_c { max_c } else { self.selection.focus.col }
+        self.selection = CellRange {
+            anchor: CellCoord { row: sar, col: sac },
+            focus: CellCoord { row: sfr, col: sfc },
+        }
+        self.scroll_to(self.viewport.scroll_x, self.viewport.scroll_y, total_rows_known)
     }
 
     /// Computes the 2D virtualized window: visible + overscan rows, plus left-pinned,
@@ -662,6 +709,12 @@ impl DataGridState {
 
     /// Starts inline editing on the active cell.
     pub fn begin_edit(mut self, store: DataWindowStore) -> Result[void, DataDenseError] {
+        if store.snapshot_gen != self.snapshot_gen {
+            return Err(DataDenseError.StaleGeneration)
+        }
+        if self.active_cell.col < 0 || self.active_cell.col >= self.columns.len() || self.active_cell.row < 0 {
+            return Err(DataDenseError.OutOfBounds)
+        }
         let col = self.columns.index_get(self.active_cell.col)
         if !col.editable {
             return Err(DataDenseError.ReadOnlyCell)
@@ -670,6 +723,10 @@ impl DataGridState {
         self.editing = true
         self.edit_original = cur
         self.edit_draft = cur
+        self.edit_snapshot_gen = store.snapshot_gen
+        self.edit_row_index = self.active_cell.row
+        self.edit_col_index = self.active_cell.col
+        self.edit_row_key = store.row_key_at(self.active_cell.row)
         self.ime_phase = ImeEditPhase.Idle
         self.ime_preedit = ""
         return Ok(void)
@@ -715,13 +772,35 @@ impl DataGridState {
         if is_composing {
             return Err(DataDenseError.ImeComposing)
         }
-        let rkey = store.row_key_at(self.active_cell.row) ?? RowKey { value: 0 }
+        if store.snapshot_gen != self.snapshot_gen || self.edit_snapshot_gen != self.snapshot_gen {
+            self.cancel_edit()
+            return Err(DataDenseError.StaleGeneration)
+        }
+        if self.active_cell.row != self.edit_row_index || self.active_cell.col != self.edit_col_index {
+            self.cancel_edit()
+            return Err(DataDenseError.StaleRowView)
+        }
+        let rkey = match self.edit_row_key {
+            Some(start_key) => {
+                match store.row_key_at(self.active_cell.row) {
+                    Some(cur_key) => {
+                        if cur_key.value != start_key.value {
+                            self.cancel_edit()
+                            return Err(DataDenseError.StaleRowView)
+                        }
+                        cur_key
+                    },
+                    None => start_key,
+                }
+            },
+            None => store.row_key_at(self.active_cell.row) ?? RowKey { value: 0 },
+        }
         let col = self.columns.index_get(self.active_cell.col)
         self.next_intent_seq += 1
         let seq = self.next_intent_seq
         let intent = EditIntent {
             intent_seq: seq,
-            snapshot_gen: self.snapshot_gen,
+            snapshot_gen: self.edit_snapshot_gen,
             row_index: self.active_cell.row,
             row_key: rkey,
             col_index: self.active_cell.col,
@@ -730,11 +809,15 @@ impl DataGridState {
             new_value: self.edit_draft,
         }
         self.editing = false
+        self.edit_snapshot_gen = 0
+        self.edit_row_index = -1
+        self.edit_col_index = -1
+        self.edit_row_key = None
         self.ime_phase = ImeEditPhase.Idle
         self.ime_preedit = ""
         self.validation = ValidationOutcome {
             intent_seq: seq,
-            snapshot_gen: self.snapshot_gen,
+            snapshot_gen: intent.snapshot_gen,
             status: ValidationStatus.Pending,
             code: "",
             message: "validating",
@@ -745,6 +828,10 @@ impl DataGridState {
     pub fn cancel_edit(mut self) -> void {
         self.editing = false
         self.edit_draft = self.edit_original
+        self.edit_snapshot_gen = 0
+        self.edit_row_index = -1
+        self.edit_col_index = -1
+        self.edit_row_key = None
         self.ime_phase = ImeEditPhase.Idle
         self.ime_preedit = ""
     }
