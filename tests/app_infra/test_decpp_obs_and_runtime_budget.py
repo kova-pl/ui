@@ -49,7 +49,6 @@ class DecppObsAndRuntimeBudgetTest(unittest.TestCase):
                 "scripts/decpp_budget.json",
                 "CMakeLists.txt",
                 "packaging/android/CMakeLists.txt",
-                "include/kova/ffi/kova_ui_host_abi.h",
                 "include/kova/pal/kova_scene_pal.h",
             ):
                 dst = fake_repo / rel
@@ -77,7 +76,6 @@ class DecppObsAndRuntimeBudgetTest(unittest.TestCase):
                 "scripts/decpp_budget.json",
                 "CMakeLists.txt",
                 "packaging/android/CMakeLists.txt",
-                "include/kova/ffi/kova_ui_host_abi.h",
                 "include/kova/pal/kova_scene_pal.h",
             ):
                 dst = fake_repo / rel

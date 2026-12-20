@@ -2,7 +2,6 @@
 """KOV-1718 Native/Headless Data-Dense Public API Contract & Acceptance Harness.
 
 Verifies:
-1. Frozen Host ABI SHA-256 (`include/kova/ffi/kova_ui_host_abi.h`).
 2. `x/ui/surfaces/types.kova` is installed by `mod.kova` desktop-sdk, exports all KOV-1718
    data-dense symbols, and contains zero SQL/DB-driver/credential leaks.
 3. An isolated downstream consumer importing ONLY `x.ui.surfaces.types` compiles and passes
@@ -11,7 +10,6 @@ Verifies:
 """
 
 import argparse
-import hashlib
 import os
 import re
 import shutil
@@ -20,8 +18,6 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HOST_ABI_HEADER = ROOT / "include/kova/ffi/kova_ui_host_abi.h"
-EXPECTED_HOST_ABI_SHA256 = "ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702"
 SURFACE_TYPES = ROOT / "x/ui/surfaces/types.kova"
 ACCEPTANCE_TEST = ROOT / "tests/pure_kova/test_kov1718_data_dense_acceptance.kova"
 MOD_KOVA = ROOT / "mod.kova"
@@ -65,11 +61,6 @@ FORBIDDEN_DB_LEAKS = re.compile(
 
 
 def audit_contract() -> None:
-    actual_sha = hashlib.sha256(HOST_ABI_HEADER.read_bytes()).hexdigest()
-    assert actual_sha == EXPECTED_HOST_ABI_SHA256, (
-        f"Host ABI SHA-256 mismatch: {actual_sha} != {EXPECTED_HOST_ABI_SHA256}"
-    )
-
     mod_text = MOD_KOVA.read_text(encoding="utf-8")
     assert 'b.path("x/ui/surfaces/types.kova")' in mod_text, (
         "x/ui/surfaces/types.kova must be installed by mod.kova desktop-sdk"
@@ -89,7 +80,7 @@ def audit_contract() -> None:
     test_code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", test_src, flags=re.S)
     test_leak = FORBIDDEN_DB_LEAKS.search(test_code)
     assert test_leak is None, f"Forbidden DB/SQL/credential leak in SQL-free mock consumer: {test_leak.group(0)}"
-    print(f"[contract] PASS ({len(REQUIRED_PUBLIC_SYMBOLS)} KOV-1718 public symbols, ABI frozen, 0 DB/SQL leaks)")
+    print(f"[contract] PASS ({len(REQUIRED_PUBLIC_SYMBOLS)} KOV-1718 public symbols, 0 DB/SQL leaks)")
 
 
 def run_isolated_consumer(compiler: str, release: bool) -> None:

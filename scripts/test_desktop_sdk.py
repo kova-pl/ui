@@ -1,6 +1,5 @@
 """Audit the public desktop & headless App SDK models and run downstream apps outside the checkout."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,14 +87,12 @@ def no_reverse(text):
 
 def audit():
     metadata = json.loads((ROOT / CONTRACT).read_bytes())
-    assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
+    assert metadata['id'] == 'kova.ui.desktop.v1'
     assert metadata.get('schema_version') == '1.3'
     assert metadata.get('tested_kova') == '0.5.1-dev-u18'
     assert metadata.get('compiler_revision') == '31a509e26ae7907953bf3cd682dd403cb19461b5'
     assert metadata.get('compiler_binary_sha256') == '79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906'
     assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
-    header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'
-    assert hashlib.sha256(header.read_bytes()).hexdigest() == metadata['host_header_sha256']
 
     headless_meta = metadata.get('headless_app_sdk', {})
     assert tuple(headless_meta.get('packages', ())) == EXPECTED_HEADLESS_PACKAGES
@@ -319,7 +316,7 @@ def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
         subprocess.run(['cmake', '--install', str(cmake_build_dir), '--component', 'DesktopSDK',
                         '--prefix', str(prefix)], check=True, timeout=120)
         installed_headers = {p.relative_to(prefix).as_posix() for p in (prefix / 'include').rglob('*') if p.is_file()}
-        assert installed_headers == {'include/kova/ffi/kova_ui_host_abi.h'}, installed_headers
+        assert not installed_headers, installed_headers
         shutil.copytree(ROOT / 'examples/desktop_sdk', consumer)
         env = dict(os.environ)
         if kova_sdk_dir:

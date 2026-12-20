@@ -27,7 +27,6 @@ DEPRECATED_PATHS = (
 )
 
 VALID_WASM_TYPES = {"i32", "i64", "f32", "f64"}
-FROZEN_HOST_HEADER_SHA256 = "ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702"
 
 FROZEN_REQUIRED_TOP_KEYS = {
     "id",
@@ -41,7 +40,6 @@ FROZEN_REQUIRED_TOP_KEYS = {
     "companion_namespaces",
     "forbidden_import_namespaces",
     "abi_version",
-    "frozen_c_host_abi",
     "wasm_value_types",
     "memory_contract",
     "error_codes",
@@ -323,7 +321,6 @@ FROZEN_V1_CONSISTENCY_MATRIX: dict[
         "bit_exact_cross_platform",
         (
             "x/infra/render/tape.kova",
-            "x/infra/render/display_list.kova",
             "x/infra/render/damage.kova",
             "x/ui/paint.kova",
             "x/ui/retained_recording.kova",
@@ -593,11 +590,6 @@ def validate_contract_semantics(
     if contract.get("wasm_target") != "wasm32-unknown-unknown":
         errors.append("wasm_target must be 'wasm32-unknown-unknown'")
 
-    frozen = contract["frozen_c_host_abi"]
-    assert isinstance(frozen, dict)
-    if frozen.get("sha256") != FROZEN_HOST_HEADER_SHA256 or frozen.get("modified") is not False:
-        errors.append(f"frozen_c_host_abi must remain unmodified at {FROZEN_HOST_HEADER_SHA256}")
-
     if check_repo_files:
         for old_rel in DEPRECATED_PATHS:
             if (repo_root / old_rel).exists():
@@ -611,22 +603,7 @@ def validate_contract_semantics(
             if "contracts/web-drawn/web-pal-v1.schema.json" not in doc_text:
                 errors.append("docs/web-self-drawn.md must reference contracts/web-drawn/web-pal-v1.schema.json")
 
-        host_header = repo_root / str(frozen["header_path"])
-        if not host_header.is_file():
-            errors.append(f"missing frozen host header: {frozen['header_path']}")
-        else:
-            actual_sha = hashlib.sha256(host_header.read_bytes()).hexdigest()
-            if actual_sha != FROZEN_HOST_HEADER_SHA256:
-                errors.append(f"frozen host ABI SHA-256 mismatch: expected {FROZEN_HOST_HEADER_SHA256}, got {actual_sha}")
-        if (repo_root / "contracts" / "desktop-sdk-v1.json").is_file():
-            desktop = load_json_strict(repo_root / "contracts" / "desktop-sdk-v1.json")
-            if desktop.get("host_header_sha256") != FROZEN_HOST_HEADER_SHA256:
-                errors.append("frozen_c_host_abi.sha256 diverges from contracts/desktop-sdk-v1.json")
-        if (repo_root / "scripts" / "decpp_budget.json").is_file():
-            decpp = load_json_strict(repo_root / "scripts" / "decpp_budget.json")
-            decpp_sha = decpp.get("frozen_sha256", {}).get("include/kova/ffi/kova_ui_host_abi.h")  # type: ignore[union-attr]
-            if decpp_sha != FROZEN_HOST_HEADER_SHA256:
-                errors.append("frozen_c_host_abi.sha256 diverges from scripts/decpp_budget.json")
+
 
     # 2. Strict < 200 LOC WGSL Uber-Shader & < 32 KiB font strategy checks.
     gp = contract["graphics_pipeline"]
