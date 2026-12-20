@@ -12,6 +12,9 @@ pub const KOVA_TAFFY_ERR_NOT_FOUND: i32 = -3;
 pub const KOVA_TAFFY_ERR_TAFFY: i32 = -4;
 pub const KOVA_TAFFY_ERR_PANIC: i32 = -5;
 
+pub const KOVA_TAFFY_BOX_FLAG_VISIBLE: u32 = 1;
+pub const KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN: u32 = 2;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct LayoutDimC {
@@ -296,6 +299,19 @@ impl TaffyTreeHandle {
         let entry = self.meta.entry(node_id).or_default();
         entry.flags = flags;
         entry.z_index = z_index;
+        KOVA_TAFFY_OK
+    }
+
+    fn set_clips_children(&mut self, node_id: u64, clips: bool) -> i32 {
+        if !self.id_to_node.contains_key(&node_id) {
+            return KOVA_TAFFY_ERR_NOT_FOUND;
+        }
+        let entry = self.meta.entry(node_id).or_default();
+        if clips {
+            entry.flags |= KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN;
+        } else {
+            entry.flags &= !KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN;
+        }
         KOVA_TAFFY_OK
     }
 
@@ -752,6 +768,21 @@ pub extern "C" fn kova_taffy_set_node_meta(
 }
 
 #[no_mangle]
+pub extern "C" fn kova_taffy_set_clips_children(
+    h: *mut TaffyTreeHandle,
+    node_id: u64,
+    clips: u8,
+) -> i32 {
+    if h.is_null() {
+        return KOVA_TAFFY_ERR_NULL;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (*h).set_clips_children(node_id, clips != 0)
+    }))
+    .unwrap_or(KOVA_TAFFY_ERR_PANIC)
+}
+
+#[no_mangle]
 pub extern "C" fn kova_taffy_set_grid_rows(
     h: *mut TaffyTreeHandle,
     node_id: u64,
@@ -956,6 +987,80 @@ mod tests {
         assert_eq!((b10.width, b10.height), (200.0, 24.0));
         // Display::None collapses to 0x0 and clears visible bit
         assert_eq!((b11.width, b11.height, b11.flags & 1), (0.0, 0.0, 0));
+
+        kova_taffy_free(h);
+    }
+
+    #[test]
+    fn set_clips_children_preserves_other_flags_and_z_index() {
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+
+        assert_eq!(kova_taffy_set_clips_children(std::ptr::null_mut(), 1, 1), KOVA_TAFFY_ERR_NULL);
+        assert_eq!(kova_taffy_set_clips_children(h, 999, 1), KOVA_TAFFY_ERR_NOT_FOUND);
+
+        let leaf = LayoutStyleC { display: 1, width: pts(80.0), height: pts(40.0), ..Default::default() };
+        let hidden_leaf = LayoutStyleC { display: 0, width: pts(50.0), height: pts(30.0), ..Default::default() };
+        assert_eq!(kova_taffy_new_leaf(h, 2, &leaf), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 3, &leaf), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 4, &hidden_leaf), KOVA_TAFFY_OK);
+
+        let root = LayoutStyleC { display: 1, width: pts(200.0), height: pts(120.0), ..Default::default() };
+        let kids = [2u64, 3, 4];
+        assert_eq!(kova_taffy_new_with_children(h, 1, &root, kids.as_ptr(), kids.len()), KOVA_TAFFY_OK);
+
+        // Node 2: VISIBLE (1) | POINTER_NONE (4) | future extension bit (1 << 7) + non-zero z_index
+        let base_flags: u32 = KOVA_TAFFY_BOX_FLAG_VISIBLE | 4 | (1 << 7);
+        assert_eq!(kova_taffy_set_node_meta(h, 2, base_flags, 42), KOVA_TAFFY_OK);
+        // Node 3: explicitly hidden (no VISIBLE bit), POINTER_NONE + future bit + negative z_index
+        let hidden_flags: u32 = 4 | (1 << 5);
+        assert_eq!(kova_taffy_set_node_meta(h, 3, hidden_flags, -9), KOVA_TAFFY_OK);
+        // Node 4: Display::None with custom flags + z_index
+        assert_eq!(kova_taffy_set_node_meta(h, 4, base_flags, 13), KOVA_TAFFY_OK);
+
+        // Enable clips on all three
+        assert_eq!(kova_taffy_set_clips_children(h, 2, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_clips_children(h, 3, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_clips_children(h, 4, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_compute_layout(h, 1, 200.0, 120.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+
+        let mut b2 = LayoutBoxC::default();
+        let mut b3 = LayoutBoxC::default();
+        let mut b4 = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 3, &mut b3), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 4, &mut b4), KOVA_TAFFY_OK);
+
+        assert_eq!(b2.flags, base_flags | KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN);
+        assert_eq!(b2.z_index, 42);
+        assert_eq!(b3.flags, hidden_flags | KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN);
+        assert_eq!(b3.flags & KOVA_TAFFY_BOX_FLAG_VISIBLE, 0);
+        assert_eq!(b3.z_index, -9);
+        assert_eq!(b4.flags, (base_flags & !KOVA_TAFFY_BOX_FLAG_VISIBLE) | KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN);
+        assert_eq!(b4.z_index, 13);
+
+        // Disable clips on all three
+        assert_eq!(kova_taffy_set_clips_children(h, 2, 0), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_clips_children(h, 3, 0), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_clips_children(h, 4, 0), KOVA_TAFFY_OK);
+
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 3, &mut b3), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 4, &mut b4), KOVA_TAFFY_OK);
+
+        assert_eq!(b2.flags, base_flags);
+        assert_eq!(b2.z_index, 42);
+        assert_eq!(b3.flags, hidden_flags);
+        assert_eq!(b3.flags & KOVA_TAFFY_BOX_FLAG_VISIBLE, 0);
+        assert_eq!(b3.z_index, -9);
+        assert_eq!(b4.flags, base_flags & !KOVA_TAFFY_BOX_FLAG_VISIBLE);
+        assert_eq!(b4.z_index, 13);
+
+        // Full set_node_meta still overwrites flags and z_index
+        assert_eq!(kova_taffy_set_node_meta(h, 2, KOVA_TAFFY_BOX_FLAG_VISIBLE, 7), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(b2.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE);
+        assert_eq!(b2.z_index, 7);
 
         kova_taffy_free(h);
     }
