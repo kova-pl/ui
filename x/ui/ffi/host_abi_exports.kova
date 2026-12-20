@@ -18,6 +18,86 @@ pub extern "C" fn kova_pal_global_slot(idx: u32) -> usize
 const HOST_ABI_ALLOC_FAIL_SLOT: u32 = 3
 const HOST_ABI_ALLOC_COUNT_SLOT: u32 = 4
 const HOST_ABI_FREE_COUNT_SLOT: u32 = 5
+const HOST_LIVE_TABLE_SLOT: u32 = 6
+
+const HOST_MAX_VIEWPORT_DIM: f32 = 16384.0
+const HOST_MAX_NODE_DIM: f32 = 16384.0
+const HOST_MAX_CANVAS_DIM: i32 = 8192
+const HOST_MAX_CANVAS_PIXELS: usize = 67108864
+const HOST_MAX_CANVAS_BYTES: usize = 268435456
+
+fn is_finite_f32(v: f32) -> bool {
+    return (builtin.bitcast[u32](v) & 2139095040) != 2139095040
+}
+
+fn is_finite_rect(r: HostRectC) -> bool {
+    if !is_finite_f32(r.x) || !is_finite_f32(r.y) || !is_finite_f32(r.w) || !is_finite_f32(r.h) {
+        return false
+    }
+    return is_finite_f32(r.x + r.w) && is_finite_f32(r.y + r.h)
+}
+
+fn is_valid_nonneg_extent(v: f32) -> bool {
+    return is_finite_f32(v) && v >= 0.0 && v <= HOST_MAX_NODE_DIM
+}
+
+fn usize_max() -> usize {
+    return builtin.lossy_to[usize](0).wrapping_sub(1)
+}
+
+fn checked_add_usize(a: usize, b: usize) -> Option[usize] {
+    if b > usize_max() - a { return None }
+    return Some(a + b)
+}
+
+fn checked_mul_usize(a: usize, b: usize) -> Option[usize] {
+    if a == 0 || b == 0 { return Some(0) }
+    if a > usize_max() / b { return None }
+    return Some(a * b)
+}
+
+fn pixel_byte_offset(px: i32, py: i32, w: i32, h: i32, total_bytes: usize) -> Option[usize] {
+    if w <= 0 || h <= 0 || px < 0 || py < 0 || px >= w || py >= h { return None }
+    let wu = builtin.lossy_to[usize](w)
+    let row = checked_mul_usize(builtin.lossy_to[usize](py), wu) ?? { return None }
+    let idx = checked_add_usize(row, builtin.lossy_to[usize](px)) ?? { return None }
+    let off = checked_mul_usize(idx, 4) ?? { return None }
+    if total_bytes < 4 || off > total_bytes - 4 { return None }
+    return Some(off)
+}
+
+fn utf8_trunc_len(s: String, max_bytes: usize) -> usize {
+    let slen = builtin.lossy_to[usize](byte_len(s))
+    if max_bytes == 0 || slen == 0 { return 0 }
+    if slen <= max_bytes { return slen }
+    let mut end = max_bytes
+    while end > 0 {
+        let b = builtin.lossy_to[u8](byte_at(s, builtin.lossy_to[i64](end)))
+        if (b & 192) != 128 { break }
+        end = end - 1
+    }
+    return end
+}
+
+fn copy_utf8_to_c_buf(s: String, out_buf: usize, buf_cap: usize) -> usize {
+    let slen = builtin.lossy_to[usize](byte_len(s))
+    if out_buf != 0 && buf_cap > 0 {
+        let copy_n = utf8_trunc_len(s, buf_cap - 1)
+        let mut i: usize = 0
+        while i < copy_n {
+            let b = builtin.lossy_to[u8](byte_at(s, builtin.lossy_to[i64](i)))
+            unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(i)), 0, b) }
+            i = i + 1
+        }
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(copy_n)), 0, 0) }
+    }
+    return slen
+}
+
+fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10 { return 48 + nibble }
+    return 87 + nibble
+}
 
 @io
 fn host_abi_calloc(nmemb: usize, size: usize) -> usize {
@@ -97,6 +177,7 @@ struct DrawnCanvasSurface {
     width: i32,
     height: i32,
     pixels_ptr: usize,
+    byte_len: usize,
     bars: Vec[VirtualBarNode],
 }
 
@@ -152,6 +233,7 @@ fn empty_surface() -> DrawnCanvasSurface {
         width: 0,
         height: 0,
         pixels_ptr: 0,
+        byte_len: 0,
         bars: Vec[VirtualBarNode].new(),
     }
 }
@@ -200,8 +282,83 @@ fn put_host_node(p: *mut PureUiHostObj, idx: i64, move n: HostNode) -> void {
     }
 }
 
+struct HostLiveTable {
+    hosts: Vec[usize],
+}
+
+@io
+fn host_live_table_existing() -> Option[*mut HostLiveTable] {
+    let slot = unsafe { kova_pal_global_slot(HOST_LIVE_TABLE_SLOT) }
+    let cur = unsafe { ptr_load[usize](builtin.lossy_to[i64](slot), 0) }
+    if cur == 0 { return None }
+    return Some(unsafe { ptr.from_addr[*mut HostLiveTable](cur) })
+}
+
+@io
+fn host_live_table_get_or_init() -> Option[*mut HostLiveTable] {
+    if let Some(existing) = host_live_table_existing() {
+        return Some(existing)
+    }
+    let raw = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[HostLiveTable]())) }
+    if raw == 0 { return None }
+    let p = unsafe { ptr.from_addr[*mut HostLiveTable](raw) }
+    let slot = unsafe { kova_pal_global_slot(HOST_LIVE_TABLE_SLOT) }
+    unsafe {
+        *p = HostLiveTable { hosts: Vec[usize].new() }
+        ptr_store[usize](builtin.lossy_to[i64](slot), 0, raw)
+    }
+    return Some(p)
+}
+
+@io
+fn is_live_host(host: usize) -> bool {
+    if host == 0 { return false }
+    let tbl = host_live_table_existing() ?? { return false }
+    let n = unsafe { (*tbl).hosts.len() }
+    let mut i: i64 = 0
+    while i < n {
+        if unsafe { (*tbl).hosts.index_get(i) } == host { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn register_live_host(host: usize) -> bool {
+    if host == 0 { return false }
+    let tbl = host_live_table_get_or_init() ?? { return false }
+    let n = unsafe { (*tbl).hosts.len() }
+    let mut i: i64 = 0
+    while i < n {
+        if unsafe { (*tbl).hosts.index_get(i) } == 0 {
+            let _ = unsafe { (*tbl).hosts.set(i, host) }
+            return true
+        }
+        i = i + 1
+    }
+    unsafe { (*tbl).hosts.push(host) }
+    return true
+}
+
+@io
+fn unregister_live_host(host: usize) -> bool {
+    if host == 0 { return false }
+    let tbl = host_live_table_existing() ?? { return false }
+    let n = unsafe { (*tbl).hosts.len() }
+    let mut i: i64 = 0
+    while i < n {
+        if unsafe { (*tbl).hosts.index_get(i) } == host {
+            let _ = unsafe { (*tbl).hosts.set(i, 0) }
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
 fn host_ptr(host: usize) -> Option[*mut PureUiHostObj] {
-    if host == 0 { return None }
+    if !is_live_host(host) { return None }
     let p = unsafe { ptr.from_addr[*mut PureUiHostObj](host) }
     if unsafe { (*p).hdr.magic } != HOST_MAGIC { return None }
     return Some(p)
@@ -235,12 +392,20 @@ fn append_json_escaped(buf: StringBuffer, s: String) -> void {
             sb_str(buf, "\\\"")
         } else if ch == 92 {
             sb_str(buf, "\\\\")
+        } else if ch == 8 {
+            sb_str(buf, "\\b")
+        } else if ch == 12 {
+            sb_str(buf, "\\f")
         } else if ch == 10 {
             sb_str(buf, "\\n")
         } else if ch == 13 {
             sb_str(buf, "\\r")
         } else if ch == 9 {
             sb_str(buf, "\\t")
+        } else if ch < 32 {
+            sb_str(buf, "\\u00")
+            sb_byte(buf, hex_digit_lower((ch >> 4) & 15))
+            sb_byte(buf, hex_digit_lower(ch & 15))
         } else {
             sb_byte(buf, ch)
         }
@@ -432,9 +597,14 @@ fn layout_subtree(p: *mut PureUiHostObj, node_id: u32, avail_w: f32, avail_h: f3
 }
 
 fn hit_test_subtree(p: *mut PureUiHostObj, node_id: u32, x: f32, y: f32) -> u32 {
-    if node_id == 0 { return 0 }
+    if node_id == 0 || !is_finite_f32(x) || !is_finite_f32(y) { return 0 }
     let info = read_node_info(unsafe { (*p).nodes }, node_id as i64)
     if !info.valid { return 0 }
+    if !is_finite_f32(info.world_x) || !is_finite_f32(info.world_y) ||
+       !is_finite_f32(info.local_w) || !is_finite_f32(info.local_h) ||
+       !is_finite_f32(info.world_x + info.local_w) || !is_finite_f32(info.world_y + info.local_h) {
+        return 0
+    }
     if x < info.world_x || y < info.world_y || x >= info.world_x + info.local_w || y >= info.world_y + info.local_h {
         return 0
     }
@@ -531,9 +701,15 @@ pub fn kova_ui_host_abi_version() -> u32 {
 @io
 @export
 pub fn kova_ui_host_create(viewport_w: f32, viewport_h: f32) -> usize {
-    if !(viewport_w > 0.0 && viewport_h > 0.0) { return 0 }
+    if !is_finite_f32(viewport_w) || !is_finite_f32(viewport_h) { return 0 }
+    if viewport_w <= 0.0 || viewport_h <= 0.0 { return 0 }
+    if viewport_w > HOST_MAX_VIEWPORT_DIM || viewport_h > HOST_MAX_VIEWPORT_DIM { return 0 }
     let raw = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[PureUiHostObj]())) }
     if raw == 0 { return 0 }
+    if !register_live_host(raw) {
+        unsafe { kova_pal_free(raw) }
+        return 0
+    }
     let mut nodes = Vec[HostNode].new()
     nodes.push(empty_node())
     let p = unsafe { ptr.from_addr[*mut PureUiHostObj](raw) }
@@ -568,6 +744,7 @@ fn read_node_surface_pixels(nodes: Vec[HostNode], idx: i64) -> usize {
 @export
 pub fn kova_ui_host_destroy(host: usize) -> void {
     let p = host_ptr(host) ?? { return }
+    let _ = unregister_live_host(host)
     let mut i: i64 = 1
     let nlen = unsafe { (*p).nodes.len() }
     while i < nlen {
@@ -593,7 +770,13 @@ pub fn kova_ui_host_mount_node(host: usize, parent_id: u32, desc_ptr: usize) -> 
     let p = host_ptr(host) ?? { return 0 }
     let desc = unsafe { ptr_load[HostNodeDescC](builtin.lossy_to[i64](desc_ptr), 0) }
     if desc.primitive > 7 { return 0 }
+    if !is_valid_nonneg_extent(desc.width) || !is_valid_nonneg_extent(desc.height) ||
+       !is_valid_nonneg_extent(desc.flex_grow) || !is_valid_nonneg_extent(desc.gap) ||
+       !is_valid_nonneg_extent(desc.padding) {
+        return 0
+    }
     let nlen = unsafe { (*p).nodes.len() }
+    if nlen <= 0 || nlen >= 4294967295 { return 0 }
     if parent_id != 0 && (parent_id as i64) >= nlen { return 0 }
     let new_id = builtin.lossy_to[u32](nlen)
     let name_s = if desc.name != 0 { cstr_to_string(desc.name) } else { "" }
@@ -679,23 +862,13 @@ pub fn kova_ui_host_set_text(host: usize, node_id: u32, utf8_ptr: usize, len: us
     return set_node_text_internal(host, node_id, utf8_ptr, len)
 }
 
+@io
 @export
 pub fn kova_ui_host_get_text(host: usize, node_id: u32, out_buf: usize, buf_cap: usize) -> usize {
     if node_id == 0 { return 0 }
     let p = host_ptr(host) ?? { return 0 }
     let txt = read_node_text(unsafe { (*p).nodes }, node_id as i64) ?? { return 0 }
-    let tlen = builtin.lossy_to[usize](byte_len(txt))
-    if out_buf != 0 && buf_cap > 0 {
-        let copy_n = if tlen < buf_cap - 1 { tlen } else { buf_cap - 1 }
-        let mut i: usize = 0
-        while i < copy_n {
-            let b = builtin.lossy_to[u8](byte_at(txt, builtin.lossy_to[i64](i)))
-            unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(i)), 0, b) }
-            i = i + 1
-        }
-        unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(copy_n)), 0, 0) }
-    }
-    return tlen
+    return copy_utf8_to_c_buf(txt, out_buf, buf_cap)
 }
 
 @io
@@ -712,6 +885,7 @@ pub fn kova_ui_host_commit(host: usize) -> u64 {
     return ep
 }
 
+@io
 @export
 pub fn kova_ui_host_node_bounds(host: usize, node_id: u32, out_bounds: usize) -> bool {
     if node_id == 0 || out_bounds == 0 { return false }
@@ -723,8 +897,10 @@ pub fn kova_ui_host_node_bounds(host: usize, node_id: u32, out_bounds: usize) ->
     return true
 }
 
+@io
 @export
 pub fn kova_ui_host_hit_test(host: usize, x: f32, y: f32) -> u32 {
+    if !is_finite_f32(x) || !is_finite_f32(y) { return 0 }
     let p = host_ptr(host) ?? { return 0 }
     let rid = unsafe { (*p).hdr.root_id }
     return hit_test_subtree(p, rid, x, y)
@@ -739,6 +915,7 @@ fn focus_ring_index(ring: Vec[u32], node_id: u32) -> i64 {
     return -1
 }
 
+@io
 @export
 pub fn kova_ui_host_focus_node(host: usize, node_id: u32) -> bool {
     if node_id == 0 { return false }
@@ -751,12 +928,14 @@ pub fn kova_ui_host_focus_node(host: usize, node_id: u32) -> bool {
     return true
 }
 
+@io
 @export
 pub fn kova_ui_host_focused_node(host: usize) -> u32 {
     let p = host_ptr(host) ?? { return 0 }
     return unsafe { (*p).hdr.focused_id }
 }
 
+@io
 @export
 pub fn kova_ui_host_tab_step(host: usize, backward: bool) -> u32 {
     let p = host_ptr(host) ?? { return 0 }
@@ -785,6 +964,7 @@ pub fn kova_ui_host_input_text(host: usize, node_id: u32, utf8_ptr: usize, len: 
 @io
 @export
 pub fn kova_ui_host_click_at(host: usize, x: f32, y: f32, out_hit_node: usize) -> bool {
+    if !is_finite_f32(x) || !is_finite_f32(y) { return false }
     let p = host_ptr(host) ?? { return false }
     let mut h = unsafe { (*p).hdr }
     let hit = hit_test_subtree(p, h.root_id, x, y)
@@ -808,6 +988,7 @@ pub fn kova_ui_host_click_at(host: usize, x: f32, y: f32, out_hit_node: usize) -
     return true
 }
 
+@io
 @export
 pub fn kova_ui_host_click_count(host: usize, node_id: u32) -> u32 {
     if node_id == 0 { return 0 }
@@ -821,6 +1002,13 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     return v
 }
 
+fn clamp_coord_to_i32(v: f32, hi: i32) -> i32 {
+    if !is_finite_f32(v) || v <= 0.0 { return 0 }
+    let hi_f = builtin.lossy_to[f32](hi)
+    if v >= hi_f { return hi }
+    return clamp_i32(builtin.lossy_to[i32](v), 0, hi)
+}
+
 @io
 @export
 pub fn kova_ui_host_paint_drawn_bars(
@@ -831,14 +1019,24 @@ pub fn kova_ui_host_paint_drawn_bars(
     bar_count: usize,
 ) -> bool {
     if canvas_node_id == 0 || (bar_count > 0 && bars_ptr == 0) { return false }
+    let bar_stride = builtin.lossy_to[usize](sizeof[HostDrawBarC]())
+    let _ = checked_mul_usize(bar_count, bar_stride) ?? { return false }
     let p = host_ptr(host) ?? { return false }
     let idx = canvas_node_id as i64
     if idx >= unsafe { (*p).nodes.len() } { return false }
     let info = read_node_info(unsafe { (*p).nodes }, idx)
     if !info.valid { return false }
+    if !is_finite_f32(info.local_w) || !is_finite_f32(info.local_h) { return false }
+    if info.local_w < 0.0 || info.local_h < 0.0 { return false }
+    let max_dim_f = builtin.lossy_to[f32](HOST_MAX_CANVAS_DIM)
+    if info.local_w > max_dim_f || info.local_h > max_dim_f { return false }
     let w = if info.local_w >= 1.0 { builtin.lossy_to[i32](info.local_w + 0.5) } else { builtin.lossy_to[i32](1) }
     let h = if info.local_h >= 1.0 { builtin.lossy_to[i32](info.local_h + 0.5) } else { builtin.lossy_to[i32](1) }
-    let total_px = (builtin.lossy_to[usize](w)).wrapping_mul(builtin.lossy_to[usize](h))
+    if w <= 0 || h <= 0 || w > HOST_MAX_CANVAS_DIM || h > HOST_MAX_CANVAS_DIM { return false }
+    let total_px = checked_mul_usize(builtin.lossy_to[usize](w), builtin.lossy_to[usize](h)) ?? { return false }
+    if total_px == 0 || total_px > HOST_MAX_CANVAS_PIXELS { return false }
+    let total_bytes = checked_mul_usize(total_px, 4) ?? { return false }
+    if total_bytes == 0 || total_bytes > HOST_MAX_CANVAS_BYTES { return false }
     let px_ptr = host_abi_calloc(total_px, 4)
     if px_ptr == 0 { return false }
 
@@ -846,12 +1044,13 @@ pub fn kova_ui_host_paint_drawn_bars(
     while py < h {
         let mut px: i32 = 0
         while px < w {
-            let off = ((builtin.lossy_to[usize](py * w + px)).wrapping_mul(4))
-            unsafe {
-                ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off)), 0, background.r)
-                ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 1)), 0, background.g)
-                ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 2)), 0, background.b)
-                ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 3)), 0, background.a)
+            if let Some(off) = pixel_byte_offset(px, py, w, h, total_bytes) {
+                unsafe {
+                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off)), 0, background.r)
+                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 1)), 0, background.g)
+                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 2)), 0, background.b)
+                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 3)), 0, background.a)
+                }
             }
             px = px + 1
         }
@@ -859,24 +1058,29 @@ pub fn kova_ui_host_paint_drawn_bars(
     }
 
     let mut bar_vec = Vec[VirtualBarNode].new()
-    let bar_stride = builtin.lossy_to[usize](sizeof[HostDrawBarC]())
     let mut bi: usize = 0
     while bi < bar_count {
-        let b = unsafe { ptr_load[HostDrawBarC](builtin.lossy_to[i64](bars_ptr.wrapping_add(bi.wrapping_mul(bar_stride))), 0) }
-        let x0 = clamp_i32(builtin.lossy_to[i32](b.rect.x), 0, w)
-        let y0 = clamp_i32(builtin.lossy_to[i32](b.rect.y), 0, h)
-        let x1 = clamp_i32(builtin.lossy_to[i32](b.rect.x + b.rect.w), 0, w)
-        let y1 = clamp_i32(builtin.lossy_to[i32](b.rect.y + b.rect.h), 0, h)
+        let b_off = checked_mul_usize(bi, bar_stride) ?? { break }
+        let b = unsafe { ptr_load[HostDrawBarC](builtin.lossy_to[i64](bars_ptr.wrapping_add(b_off)), 0) }
+        if !is_finite_rect(b.rect) || b.rect.w < 0.0 || b.rect.h < 0.0 {
+            bi = bi + 1
+            continue
+        }
+        let x0 = clamp_coord_to_i32(b.rect.x, w)
+        let y0 = clamp_coord_to_i32(b.rect.y, h)
+        let x1 = clamp_coord_to_i32(b.rect.x + b.rect.w, w)
+        let y1 = clamp_coord_to_i32(b.rect.y + b.rect.h, h)
         let mut ry = y0
         while ry < y1 {
             let mut rx = x0
             while rx < x1 {
-                let off = ((builtin.lossy_to[usize](ry * w + rx)).wrapping_mul(4))
-                unsafe {
-                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off)), 0, b.color.r)
-                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 1)), 0, b.color.g)
-                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 2)), 0, b.color.b)
-                    ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 3)), 0, b.color.a)
+                if let Some(off) = pixel_byte_offset(rx, ry, w, h, total_bytes) {
+                    unsafe {
+                        ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off)), 0, b.color.r)
+                        ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 1)), 0, b.color.g)
+                        ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 2)), 0, b.color.b)
+                        ptr_store[u8](builtin.lossy_to[i64](px_ptr.wrapping_add(off + 3)), 0, b.color.a)
+                    }
                 }
                 rx = rx + 1
             }
@@ -905,6 +1109,7 @@ pub fn kova_ui_host_paint_drawn_bars(
                 width: w,
                 height: h,
                 pixels_ptr: px_ptr,
+                byte_len: total_bytes,
                 bars: move bar_vec,
             }
             put_host_node(p, idx, move n)
@@ -922,8 +1127,7 @@ pub fn kova_ui_host_paint_drawn_bars(
 fn read_node_surface_sample(nodes: Vec[HostNode], idx: i64, px_x: i32, px_y: i32) -> Option[HostRgbaC] {
     if let Some(ns) = nodes.get(idx) {
         if !ns[0].has_surface || ns[0].surface.pixels_ptr == 0 { return None }
-        if px_x < 0 || px_y < 0 || px_x >= ns[0].surface.width || px_y >= ns[0].surface.height { return None }
-        let off = ((builtin.lossy_to[usize](px_y * ns[0].surface.width + px_x)).wrapping_mul(4))
+        let off = pixel_byte_offset(px_x, px_y, ns[0].surface.width, ns[0].surface.height, ns[0].surface.byte_len) ?? { return None }
         let sp = ns[0].surface.pixels_ptr
         let c = unsafe {
             HostRgbaC {
@@ -938,6 +1142,7 @@ fn read_node_surface_sample(nodes: Vec[HostNode], idx: i64, px_x: i32, px_y: i32
     return None
 }
 
+@io
 @export
 pub fn kova_ui_host_sample_drawn_pixel(
     host: usize,
@@ -965,18 +1170,7 @@ pub fn kova_ui_host_accessibility_json(host: usize, out_buf: usize, buf_cap: usi
         emit_a11y_node(b, p, rid)
         sb_finish(b)
     }
-    let jlen = builtin.lossy_to[usize](byte_len(json))
-    if out_buf != 0 && buf_cap > 0 {
-        let copy_n = if jlen < buf_cap - 1 { jlen } else { buf_cap - 1 }
-        let mut i: usize = 0
-        while i < copy_n {
-            let ch = builtin.lossy_to[u8](byte_at(json, builtin.lossy_to[i64](i)))
-            unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(i)), 0, ch) }
-            i = i + 1
-        }
-        unsafe { ptr_store[u8](builtin.lossy_to[i64](out_buf.wrapping_add(copy_n)), 0, 0) }
-    }
-    return jlen
+    return copy_utf8_to_c_buf(json, out_buf, buf_cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,11 +1203,21 @@ impl HatchRegistryRaw {
     }
 }
 
-fn hatch_reg_ptr() -> *mut HatchRegistryRaw {
+fn hatch_reg_existing() -> Option[*mut HatchRegistryRaw] {
     let slot = unsafe { kova_pal_global_slot(0) }
     let cur = unsafe { ptr_load[usize](builtin.lossy_to[i64](slot), 0) }
-    if cur != 0 { return unsafe { ptr.from_addr[*mut HatchRegistryRaw](cur) } }
-    let raw = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[HatchRegistryRaw]())) }
+    if cur == 0 { return None }
+    return Some(unsafe { ptr.from_addr[*mut HatchRegistryRaw](cur) })
+}
+
+@io
+fn hatch_reg_ptr() -> Option[*mut HatchRegistryRaw] {
+    if let Some(existing) = hatch_reg_existing() {
+        return Some(existing)
+    }
+    let raw = host_abi_calloc(1, builtin.lossy_to[usize](sizeof[HatchRegistryRaw]()))
+    if raw == 0 { return None }
+    let slot = unsafe { kova_pal_global_slot(0) }
     let p = unsafe { ptr.from_addr[*mut HatchRegistryRaw](raw) }
     unsafe {
         *p = HatchRegistryRaw {
@@ -1023,17 +1227,28 @@ fn hatch_reg_ptr() -> *mut HatchRegistryRaw {
         }
         ptr_store[usize](builtin.lossy_to[i64](slot), 0, raw)
     }
-    return p
+    return Some(p)
 }
 
 @io
 @export
 pub fn kova_ui_hatch_publish(view_ptr: u64, kind: u32) -> i64 {
     if view_ptr == 0 { return 0 }
-    let reg = hatch_reg_ptr()
+    let reg = hatch_reg_ptr() ?? { return 0 }
     let g = unsafe { (*reg).issue_generation() }
+    let entry = HatchViewEntry { generation: g, kind: kind, view_ptr: view_ptr, alive: true }
+    let vlen = unsafe { (*reg).views.len() }
+    let mut i: i64 = 0
+    while i < vlen {
+        let cur = unsafe { (*reg).views.index_get(i) }
+        if !cur.alive {
+            let _ = unsafe { (*reg).views.set(i, entry) }
+            return g
+        }
+        i = i + 1
+    }
     unsafe {
-        (*reg).views.push(HatchViewEntry { generation: g, kind: kind, view_ptr: view_ptr, alive: true })
+        (*reg).views.push(entry)
     }
     return g
 }
@@ -1041,7 +1256,8 @@ pub fn kova_ui_hatch_publish(view_ptr: u64, kind: u32) -> i64 {
 @io
 @export
 pub fn kova_ui_hatch_revoke(generation: i64) -> bool {
-    let reg = hatch_reg_ptr()
+    if generation <= 0 { return false }
+    let reg = hatch_reg_existing() ?? { return false }
     let mut i: i64 = 0
     let vlen = unsafe { (*reg).views.len() }
     while i < vlen {
@@ -1049,6 +1265,16 @@ pub fn kova_ui_hatch_revoke(generation: i64) -> bool {
         if e.alive && e.generation == generation {
             e.alive = false
             let _ = unsafe { (*reg).views.set(i, e) }
+            let llen = unsafe { (*reg).leases.len() }
+            let mut j: i64 = 0
+            while j < llen {
+                let mut le = unsafe { (*reg).leases.index_get(j) }
+                if le.alive && le.generation == generation {
+                    le.alive = false
+                    let _ = unsafe { (*reg).leases.set(j, le) }
+                }
+                j = j + 1
+            }
             return true
         }
         i = i + 1
@@ -1059,15 +1285,27 @@ pub fn kova_ui_hatch_revoke(generation: i64) -> bool {
 @io
 @export
 pub fn kova_ui_hatch_acquire(key: i64, kind: u32) -> i64 {
-    let reg = hatch_reg_ptr()
+    if key <= 0 { return 0 }
+    let reg = hatch_reg_existing() ?? { return 0 }
     let mut i: i64 = 0
     let vlen = unsafe { (*reg).views.len() }
     while i < vlen {
         let e = unsafe { (*reg).views.index_get(i) }
         if e.alive && e.generation == key && e.kind == kind {
             let lease = unsafe { (*reg).issue_generation() }
+            let entry = HatchLeaseEntry { lease: lease, generation: key, alive: true }
+            let llen = unsafe { (*reg).leases.len() }
+            let mut j: i64 = 0
+            while j < llen {
+                let cur = unsafe { (*reg).leases.index_get(j) }
+                if !cur.alive {
+                    let _ = unsafe { (*reg).leases.set(j, entry) }
+                    return lease
+                }
+                j = j + 1
+            }
             unsafe {
-                (*reg).leases.push(HatchLeaseEntry { lease: lease, generation: key, alive: true })
+                (*reg).leases.push(entry)
             }
             return lease
         }
@@ -1079,7 +1317,8 @@ pub fn kova_ui_hatch_acquire(key: i64, kind: u32) -> i64 {
 @io
 @export
 pub fn kova_ui_hatch_resolve(lease: i64, kind: u32) -> u64 {
-    let reg = hatch_reg_ptr()
+    if lease <= 0 { return 0 }
+    let reg = hatch_reg_existing() ?? { return 0 }
     let mut i: i64 = 0
     let llen = unsafe { (*reg).leases.len() }
     while i < llen {
@@ -1104,7 +1343,8 @@ pub fn kova_ui_hatch_resolve(lease: i64, kind: u32) -> u64 {
 @io
 @export
 pub fn kova_ui_hatch_release(lease: i64) -> void {
-    let reg = hatch_reg_ptr()
+    if lease <= 0 { return }
+    let reg = hatch_reg_existing() ?? { return }
     let mut i: i64 = 0
     let llen = unsafe { (*reg).leases.len() }
     while i < llen {
@@ -1340,19 +1580,31 @@ pub fn kova_hit_test_inverse_transformed(
     out_local_x: usize,
     out_local_y: usize,
 ) -> bool {
+    if !is_finite_f32(world_x) || !is_finite_f32(world_y) { return false }
+    if !is_finite_f32(xf.m00) || !is_finite_f32(xf.m01) ||
+       !is_finite_f32(xf.m10) || !is_finite_f32(xf.m11) ||
+       !is_finite_f32(xf.tx) || !is_finite_f32(xf.ty) {
+        return false
+    }
+    if !is_finite_rect(local_bounds) || !is_finite_rect(ancestor_world_clip) {
+        return false
+    }
     if world_x < ancestor_world_clip.x || world_y < ancestor_world_clip.y ||
        world_x >= ancestor_world_clip.x + ancestor_world_clip.w ||
        world_y >= ancestor_world_clip.y + ancestor_world_clip.h {
         return false
     }
     let det = xf.m00 * xf.m11 - xf.m01 * xf.m10
+    if !is_finite_f32(det) { return false }
     let abs_det = if det < (builtin.lossy_to[f32](0.0)) { (builtin.lossy_to[f32](0.0)) - det } else { det }
     if abs_det < (builtin.lossy_to[f32](0.00001)) { return false }
     let dx = world_x - xf.tx
     let dy = world_y - xf.ty
     let inv = (builtin.lossy_to[f32](1.0)) / det
+    if !is_finite_f32(dx) || !is_finite_f32(dy) || !is_finite_f32(inv) { return false }
     let lx = (xf.m11 * dx - xf.m01 * dy) * inv
     let ly = ((builtin.lossy_to[f32](0.0)) - xf.m10 * dx + xf.m00 * dy) * inv
+    if !is_finite_f32(lx) || !is_finite_f32(ly) { return false }
     if lx < local_bounds.x || ly < local_bounds.y ||
        lx >= local_bounds.x + local_bounds.w ||
        ly >= local_bounds.y + local_bounds.h {

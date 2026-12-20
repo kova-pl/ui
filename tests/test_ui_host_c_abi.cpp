@@ -1,7 +1,9 @@
 #include "kova/ffi/kova_ui_host_abi.h"
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,6 +16,27 @@ void* kova_transfer_read(uintptr_t endpoint);
 int64_t kova_transfer_poll(void* ticket);
 int32_t kova_transfer_copy(void* ticket, uint8_t* out, size_t size);
 void kova_transfer_destroy(void* ticket);
+int64_t kova_ui_hatch_publish(uint64_t view_ptr, uint32_t kind);
+bool kova_ui_hatch_revoke(int64_t generation);
+int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind);
+uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind);
+void kova_ui_hatch_release(int64_t lease);
+struct kova_transform2d_c_t {
+    float m00;
+    float m01;
+    float m10;
+    float m11;
+    float tx;
+    float ty;
+};
+bool kova_hit_test_inverse_transformed(
+    kova_transform2d_c_t xf,
+    kova_ui_rect_c_t local_bounds,
+    kova_ui_rect_c_t ancestor_world_clip,
+    float world_x,
+    float world_y,
+    float* out_local_x,
+    float* out_local_y);
 }
 
 namespace {
@@ -21,6 +44,41 @@ void check(bool cond, const char* msg) { if (!cond) throw std::runtime_error(msg
 void set_alloc_fail_on(uintptr_t nth) { *kova_pal_global_slot(3) = nth; }
 uintptr_t alloc_count() { return *kova_pal_global_slot(4); }
 uintptr_t free_count() { return *kova_pal_global_slot(5); }
+
+bool is_valid_utf8(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            ++i;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            if (i + 1 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) != 0x80 || b0 < 0xC2) return false;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;
+            if (b0 == 0xED && b1 >= 0xA0) return false;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (i + 3 >= s.size()) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;
+            if (b0 > 0xF4 || (b0 == 0xF4 && b1 >= 0x90)) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 
 void check_px(kova_ui_host_t* h, uint32_t c, int x, int y, uint8_t r, uint8_t g, uint8_t b, const char* msg) {
     kova_ui_rgba_c_t px{};
@@ -138,11 +196,236 @@ void test_alloc_failure_atomicity() {
     check(alloc_count() == ta + 8 && free_count() == tf + 8, "transfer replace & read parity");
     set_alloc_fail_on(0);
 }
+
+void test_bounds_nonfinite_and_oversized_canvas() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    check(kova_ui_host_create(qnan, 100.0f) == nullptr, "reject NaN viewport_w");
+    check(kova_ui_host_create(100.0f, qnan) == nullptr, "reject NaN viewport_h");
+    check(kova_ui_host_create(pinf, 100.0f) == nullptr, "reject +Inf viewport_w");
+    check(kova_ui_host_create(100.0f, ninf) == nullptr, "reject -Inf viewport_h");
+    check(kova_ui_host_create(0.0f, 100.0f) == nullptr, "reject zero viewport_w");
+    check(kova_ui_host_create(-1.0f, 100.0f) == nullptr, "reject negative viewport_w");
+    check(kova_ui_host_create(16385.0f, 100.0f) == nullptr, "reject oversized viewport_w");
+    check(kova_ui_host_create(100.0f, 16385.0f) == nullptr, "reject oversized viewport_h");
+
+    kova_ui_host_t* host = kova_ui_host_create(10000.0f, 10000.0f);
+    check(host != nullptr, "create bounded large host");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 10000.0f, 10000.0f, 0.0f, 0.0f, 0.0f, false, "Root", nullptr};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d);
+    check(root != KOVA_UI_NO_NODE, "mount root");
+
+    const kova_ui_node_desc_c_t bad_nan{KOVA_UI_PRIM_VIEW, 0, 0, qnan, 20.0f, 0.0f, 0.0f, 0.0f, false, nullptr, nullptr};
+    const kova_ui_node_desc_c_t bad_inf{KOVA_UI_PRIM_VIEW, 0, 0, 20.0f, pinf, 0.0f, 0.0f, 0.0f, false, nullptr, nullptr};
+    const kova_ui_node_desc_c_t bad_gap{KOVA_UI_PRIM_VIEW, 0, 0, 20.0f, 20.0f, 0.0f, ninf, 0.0f, false, nullptr, nullptr};
+    const kova_ui_node_desc_c_t bad_pad{KOVA_UI_PRIM_VIEW, 0, 0, 20.0f, 20.0f, 0.0f, 0.0f, 20000.0f, false, nullptr, nullptr};
+    const kova_ui_node_desc_c_t bad_neg{KOVA_UI_PRIM_VIEW, 0, 0, -5.0f, 20.0f, 0.0f, 0.0f, 0.0f, false, nullptr, nullptr};
+    check(kova_ui_host_mount_node(host, root, &bad_nan) == KOVA_UI_NO_NODE, "reject NaN node width");
+    check(kova_ui_host_mount_node(host, root, &bad_inf) == KOVA_UI_NO_NODE, "reject Inf node height");
+    check(kova_ui_host_mount_node(host, root, &bad_gap) == KOVA_UI_NO_NODE, "reject -Inf node gap");
+    check(kova_ui_host_mount_node(host, root, &bad_pad) == KOVA_UI_NO_NODE, "reject oversized node padding");
+    check(kova_ui_host_mount_node(host, root, &bad_neg) == KOVA_UI_NO_NODE, "reject negative node width");
+
+    const kova_ui_node_desc_c_t huge_cvs_d{KOVA_UI_PRIM_CANVAS, 0, 6, 9000.0f, 9000.0f, 0.0f, 0.0f, 0.0f, false, "HugeCanvas", nullptr};
+    const uint32_t huge_cvs = kova_ui_host_mount_node(host, root, &huge_cvs_d);
+    check(huge_cvs != KOVA_UI_NO_NODE && kova_ui_host_commit(host) == 1, "mount & commit oversized canvas node");
+    const uintptr_t a_before = alloc_count();
+    check(!kova_ui_host_paint_drawn_bars(host, huge_cvs, {1, 2, 3, 255}, nullptr, 0), "reject oversized drawn canvas");
+    check(alloc_count() == a_before, "oversized canvas must not allocate");
+    kova_ui_rgba_c_t px{};
+    check(!kova_ui_host_sample_drawn_pixel(host, huge_cvs, 0, 0, &px), "no surface after oversized reject");
+
+    kova_ui_host_destroy(host);
+}
+
+void test_invalid_bars_and_hit_test_hardening() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    kova_ui_host_t* host = kova_ui_host_create(120.0f, 80.0f);
+    check(host != nullptr, "create host for bar/hit tests");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 120.0f, 80.0f, 0.0f, 0.0f, 0.0f, false, "R", nullptr};
+    const kova_ui_node_desc_c_t cvs_d{KOVA_UI_PRIM_CANVAS, 0, 6, 100.0f, 60.0f, 0.0f, 0.0f, 0.0f, true, "C", nullptr};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d);
+    const uint32_t cvs = kova_ui_host_mount_node(host, root, &cvs_d);
+    check(cvs != KOVA_UI_NO_NODE && kova_ui_host_commit(host) == 1, "commit bar test tree");
+
+    const std::array<kova_ui_draw_bar_c_t, 6> bars{{
+        {{qnan, 10.0f, 20.0f, 20.0f}, {255, 0, 0, 255}, 0.0f, "bad_nan"},
+        {{10.0f, pinf, 20.0f, 20.0f}, {255, 0, 0, 255}, 0.0f, "bad_inf"},
+        {{10.0f, 10.0f, ninf, 20.0f}, {255, 0, 0, 255}, 0.0f, "bad_ninf"},
+        {{3e38f, 10.0f, 3e38f, 20.0f}, {255, 0, 0, 255}, 0.0f, "bad_overflow_sum"},
+        {{10.0f, 10.0f, -5.0f, 20.0f}, {255, 0, 0, 255}, 0.0f, "bad_neg_w"},
+        {{20.0f, 15.0f, 25.0f, 20.0f}, {12, 180, 240, 255}, 0.0f, "good_bar"},
+    }};
+    check(kova_ui_host_paint_drawn_bars(host, cvs, {5, 6, 7, 255}, bars.data(), bars.size()), "paint with invalid bars skipped");
+    check_px(host, cvs, 2, 2, 5, 6, 7, "bg untouched");
+    check_px(host, cvs, 25, 20, 12, 180, 240, "valid bar drawn");
+
+    const size_t a11y_len = kova_ui_host_accessibility_json(host, nullptr, 0);
+    std::vector<char> a11y_buf(a11y_len + 1, 0);
+    (void)kova_ui_host_accessibility_json(host, a11y_buf.data(), a11y_buf.size());
+    const std::string a11y(a11y_buf.data());
+    check(a11y.find("good_bar") != std::string::npos, "valid bar present in a11y");
+    check(a11y.find("bad_nan") == std::string::npos && a11y.find("bad_inf") == std::string::npos &&
+              a11y.find("bad_overflow_sum") == std::string::npos, "invalid bars skipped from a11y");
+
+    // Failed paint with bar_count overflow / null bars must preserve existing surface
+    check(!kova_ui_host_paint_drawn_bars(host, cvs, {99, 99, 99, 255}, nullptr, 1), "reject null bars with count > 0");
+    check_px(host, cvs, 25, 20, 12, 180, 240, "existing surface preserved on failed paint");
+
+    // Non-finite hit-test and click_at inputs
+    check(kova_ui_host_hit_test(host, qnan, 10.0f) == KOVA_UI_NO_NODE, "reject NaN hit_test x");
+    check(kova_ui_host_hit_test(host, 10.0f, pinf) == KOVA_UI_NO_NODE, "reject Inf hit_test y");
+    uint32_t hit_sentinel = 777;
+    check(!kova_ui_host_click_at(host, qnan, 10.0f, &hit_sentinel) && hit_sentinel == 777, "reject NaN click_at without mutating out");
+    check(!kova_ui_host_click_at(host, 10.0f, ninf, &hit_sentinel) && hit_sentinel == 777, "reject -Inf click_at without mutating out");
+
+    // Inverse-transformed hit-test non-finite inputs & non-finite determinant/inverse
+    const kova_ui_rect_c_t unit_rect{0.0f, 0.0f, 100.0f, 100.0f};
+    const kova_transform2d_c_t id_xf{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    float lx = -1.0f, ly = -1.0f;
+    check(kova_hit_test_inverse_transformed(id_xf, unit_rect, unit_rect, 25.0f, 35.0f, &lx, &ly) &&
+              std::fabs(lx - 25.0f) < 0.01f && std::fabs(ly - 35.0f) < 0.01f, "valid inverse hit test");
+    lx = -2.0f; ly = -2.0f;
+    check(!kova_hit_test_inverse_transformed(id_xf, unit_rect, unit_rect, qnan, 10.0f, &lx, &ly) && lx == -2.0f && ly == -2.0f,
+          "reject NaN world_x in inverse hit test");
+    const kova_transform2d_c_t nan_xf{qnan, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    check(!kova_hit_test_inverse_transformed(nan_xf, unit_rect, unit_rect, 10.0f, 10.0f, &lx, &ly), "reject NaN matrix");
+    const kova_transform2d_c_t ovf_det_xf{1e20f, 0.0f, 0.0f, 1e20f, 0.0f, 0.0f};
+    check(!kova_hit_test_inverse_transformed(ovf_det_xf, unit_rect, unit_rect, 10.0f, 10.0f, &lx, &ly), "reject infinite determinant");
+    const kova_ui_rect_c_t inf_clip{0.0f, 0.0f, pinf, 100.0f};
+    check(!kova_hit_test_inverse_transformed(id_xf, unit_rect, inf_clip, 10.0f, 10.0f, &lx, &ly), "reject non-finite clip");
+
+    // Double destroy & post-destroy safety
+    const uintptr_t f_before = free_count();
+    kova_ui_host_destroy(nullptr);
+    kova_ui_host_destroy(host);
+    check(free_count() == f_before + 1, "first destroy frees canvas surface once");
+    kova_ui_host_destroy(host);
+    check(free_count() == f_before + 1, "second destroy is a safe no-op");
+    check(kova_ui_host_commit(host) == 0 && kova_ui_host_hit_test(host, 10.0f, 10.0f) == 0 &&
+              kova_ui_host_focused_node(host) == 0, "post-destroy ABI calls safely rejected");
+}
+
+void test_hatch_oom_and_slot_reuse() {
+    set_alloc_fail_on(0);
+    // Reset slot 0 only if unused; in this test suite hatch has not been touched yet.
+    const uintptr_t saved_slot0 = *kova_pal_global_slot(0);
+    *kova_pal_global_slot(0) = 0;
+
+    set_alloc_fail_on(1);
+    check(kova_ui_hatch_publish(0x1000u, 1) == 0, "hatch publish returns 0 on registry OOM");
+    check(*kova_pal_global_slot(0) == 0, "hatch registry slot remains null after OOM");
+    check(!kova_ui_hatch_revoke(1), "hatch revoke safe when uninitialized");
+    check(kova_ui_hatch_acquire(1, 1) == 0, "hatch acquire safe when uninitialized");
+    check(kova_ui_hatch_resolve(1, 1) == 0, "hatch resolve safe when uninitialized");
+    kova_ui_hatch_release(1);
+    set_alloc_fail_on(0);
+
+    // Publish, acquire, resolve, revoke, release across multiple rounds to exercise dead slot reuse
+    for (uint64_t round = 1; round <= 32; ++round) {
+        const uint64_t ptr_val = 0x2000u + round * 16u;
+        const int64_t gen = kova_ui_hatch_publish(ptr_val, 2);
+        check(gen > 0, "hatch publish succeeds after OOM clears");
+        const int64_t lease = kova_ui_hatch_acquire(gen, 2);
+        check(lease > 0, "hatch acquire succeeds");
+        check(kova_ui_hatch_resolve(lease, 2) == ptr_val, "hatch resolve returns exact view_ptr");
+        check(kova_ui_hatch_resolve(lease, 3) == 0, "hatch resolve rejects mismatched kind");
+        check(kova_ui_hatch_revoke(gen), "hatch revoke succeeds");
+        check(!kova_ui_hatch_revoke(gen), "hatch double revoke returns false");
+        check(kova_ui_hatch_resolve(lease, 2) == 0, "revoked view invalidates lease");
+        kova_ui_hatch_release(lease);
+    }
+
+    if (saved_slot0 != 0) {
+        *kova_pal_global_slot(0) = saved_slot0;
+    }
+}
+
+void test_utf8_truncation_and_json_control_escaping() {
+    kova_ui_host_t* host = kova_ui_host_create(240.0f, 120.0f);
+    check(host != nullptr, "create host for utf8/json test");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 240.0f, 120.0f, 0.0f, 0.0f, 0.0f, false, "R", nullptr};
+    const kova_ui_node_desc_c_t txt_d{KOVA_UI_PRIM_TEXT, 0, 9, 0.0f, 24.0f, 0.0f, 0.0f, 0.0f, false, "Label", ""};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d);
+    const uint32_t txt = kova_ui_host_mount_node(host, root, &txt_d);
+    check(txt != KOVA_UI_NO_NODE && kova_ui_host_commit(host) == 1, "commit utf8 test");
+
+    // 4 Chinese characters = 12 UTF-8 bytes
+    const std::string zh = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"; // 你好世界
+    check(zh.size() == 12, "zh byte len");
+    check(kova_ui_host_set_text(host, txt, zh.data(), zh.size()), "set zh text");
+
+    for (size_t cap = 1; cap <= 15; ++cap) {
+        std::vector<char> buf(cap, 'X');
+        const size_t full_len = kova_ui_host_get_text(host, txt, buf.data(), cap);
+        check(full_len == 12, "get_text always returns full byte length");
+        const std::string_view out(buf.data());
+        check(is_valid_utf8(out), "truncated get_text must be valid UTF-8");
+        check(out.size() < cap, "truncated get_text NUL-terminated within cap");
+        if (cap <= 3) {
+            check(out.empty(), "cap 1..3 truncates before first 3-byte char");
+        } else if (cap <= 6) {
+            check(out == zh.substr(0, 3), "cap 4..6 truncates to 1 Chinese char");
+        } else if (cap <= 9) {
+            check(out == zh.substr(0, 6), "cap 7..9 truncates to 2 Chinese chars");
+        } else if (cap <= 12) {
+            check(out == zh.substr(0, 9), "cap 10..12 truncates to 3 Chinese chars");
+        } else {
+            check(out == zh, "cap >= 13 writes full Chinese string");
+        }
+    }
+
+    // Control characters: \b (0x08), \f (0x0c), \x01, \x1f, quote, backslash, \n, \r, \t + Chinese
+    std::string ctrl;
+    ctrl.push_back('\b');
+    ctrl.push_back('\f');
+    ctrl.push_back('\x01');
+    ctrl.push_back('\x1f');
+    ctrl.append("\"\\\n\r\t");
+    ctrl.append(zh);
+    check(kova_ui_host_set_text(host, txt, ctrl.data(), ctrl.size()), "set control-char text");
+
+    const size_t jlen = kova_ui_host_accessibility_json(host, nullptr, 0);
+    check(jlen > 0, "a11y json non-empty");
+    std::vector<char> jbuf(jlen + 1, 0);
+    const size_t jlen2 = kova_ui_host_accessibility_json(host, jbuf.data(), jbuf.size());
+    check(jlen2 == jlen, "a11y json length stable");
+    const std::string json(jbuf.data());
+    check(json.size() == jlen, "a11y json full copy matches length");
+    check(is_valid_utf8(json), "a11y json is valid UTF-8");
+    for (unsigned char c : json) {
+        check(c >= 0x20, "a11y json must escape all control chars < 0x20");
+    }
+    check(json.find("\\b") != std::string::npos, "a11y json escapes \\b");
+    check(json.find("\\f") != std::string::npos, "a11y json escapes \\f");
+    check(json.find("\\u0001") != std::string::npos, "a11y json escapes \\x01");
+    check(json.find("\\u001f") != std::string::npos, "a11y json escapes \\x1f");
+    check(json.find(zh) != std::string::npos, "a11y json preserves Chinese UTF-8");
+
+    // Truncated accessibility JSON must stay valid UTF-8 and still report full length
+    for (size_t cap = 1; cap <= jlen + 1; ++cap) {
+        std::vector<char> tbuf(cap, 'Z');
+        const size_t reported = kova_ui_host_accessibility_json(host, tbuf.data(), cap);
+        check(reported == jlen, "truncated a11y json returns full length");
+        check(is_valid_utf8(std::string_view(tbuf.data())), "truncated a11y json is valid UTF-8");
+    }
+
+    kova_ui_host_destroy(host);
+}
 } // namespace
 
 int main() {
     test_hybrid_drawn_vertical_slice_c_abi();
     test_alloc_failure_atomicity();
+    test_bounds_nonfinite_and_oversized_canvas();
+    test_invalid_bars_and_hit_test_hardening();
+    test_hatch_oom_and_slot_reuse();
+    test_utf8_truncation_and_json_control_escaping();
     std::puts("Thin native host C ABI & KOV-945 hybrid drawn slice tests PASS");
     return 0;
 }
