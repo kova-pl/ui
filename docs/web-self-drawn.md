@@ -6,7 +6,7 @@
 - **Normative Artifacts**:
   - Schema: [`contracts/web-drawn/web-pal-v1.schema.json`](../contracts/web-drawn/web-pal-v1.schema.json)
   - Manifest: [`contracts/web-drawn/web-pal-v1.json`](../contracts/web-drawn/web-pal-v1.json)
-  - Validators: [`scripts/check_web_pal_contract.py`](../scripts/check_web_pal_contract.py), [`tests/wasm/test_web_pal_contract.mjs`](../tests/wasm/test_web_pal_contract.mjs)
+  - Validators: [`tests/wasm/test_web_pal_contract.mjs`](../tests/wasm/test_web_pal_contract.mjs), [`tests/pure_kova/test_ui_py_retire.kova`](../tests/pure_kova/test_ui_py_retire.kova)
 - **Related Decisions**: `KOV-1611` (`x.ui.text_shaper` layered fast/slow shaping), `KOV-1620` (Skia-lite `x.ui.paint` & `TAPE_FLAG_FAST_*`), `KOV-1664` (`x.ui.paragraph_shaper`), `KOV-1681`–`KOV-1689` (`DrawnComponentInstance`, `RetainedRecordingArena`, `IndependentScrollDomain`, `IncrementalDifferentialOracle`)
 
 ## 1. Context & W0-1 Freeze Scope
@@ -149,7 +149,7 @@ Any allocation inside Pure-Kova Wasm can execute `memory.grow`, immediately deta
 | `web_pal_js_host_loader` | `27,648 B` (`<= 27 KiB`) | `27,648 B` (`27 KiB`) | Thin `kova:web_pal` ESM loader + `@kova-pl/ui-web-runtime` modules + `KVT1` `web_transfer.mjs` (`8 + 27 = 35 KiB` / `35,840 B` hard ceiling for combined HTML+JS+WGSL glue; measured baseline: `14,826 B` shipped `web/runtime/*.mjs`, `18,831 B` with `web_transfer.mjs`) |
 | `initial_latin_subset_font_and_metrics` | `32,767 B` (`< 32 KiB`) | `0 B` (`0 KiB`) | Strictly `== 0 B` in default `HostSystemFont` mode; reserves strictly `< 32 KiB` (`<= 32,767 B`) within the `550 KiB` envelope when opt-in `DeterministicSubsetFont` (`mono-ascii-subset.woff2`) is enabled |
 | `headroom` | `33,793 B` (`~33.0 KiB`) | `0 B` (`0 KiB`) | Unallocated safety reserve balancing the `32,767 B` (`< 32 KiB`) subset font reserve so all component caps sum exactly to `563,200 B` (`550 KiB`) without allowing Wasm (`<= 450 KiB`) or glue (`<= 35 KiB`) to raid headroom |
-| **Total Envelope** | **`563,200 B` (`550 KiB`)** | **`496,640 B` (`485 KiB`)** | Enforced independently per sub-budget by `scripts/check_web_pal_contract.py --strict` and `tests/wasm/test_web_pal_contract.mjs` |
+| **Total Envelope** | **`563,200 B` (`550 KiB`)** | **`496,640 B` (`485 KiB`)** | Enforced independently per sub-budget by `tests/wasm/test_web_pal_contract.mjs` |
 
 ### 5.2 Three-Way Parallel Boot & Cold First-Frame Latency Ledger (`< 5000 ms`)
 
@@ -185,7 +185,7 @@ Repeat visits hit `Cache-Control: public, max-age=31536000, immutable`, browser 
 
 ### CI Enforcement Roadmap (`W0` -> `W4`)
 
-- **W0-1 (`KOV-1612`, active now)**: `python3 scripts/check_web_pal_contract.py --strict` and `node tests/wasm/test_web_pal_contract.mjs` validate `contracts/web-drawn/web-pal-v1.json` against `contracts/web-drawn/web-pal-v1.schema.json` **and** against an independent frozen v1 pin table (all 35 `"kova:web_pal"` import signatures, 12 `wasm_exports`, 10 `WEB_PAL_*` error codes, 14 `CAP_*` capability bits, 9 consistency-matrix owners/boundaries, per-component `<= 450 KiB` Wasm / `<= 35 KiB` glue / `== 0 B` default font / `< 32 KiB` subset font / `< 200` LOC WGSL / `<= 1,800 ms` broadband / `< 5,000 ms` Slow 4G caps, and live `web/runtime/*.mjs` + `web_transfer.mjs` gzip sizes).
+- **W0-1 (`KOV-1612`, active now)**: `node tests/wasm/test_web_pal_contract.mjs` validates `contracts/web-drawn/web-pal-v1.json` against `contracts/web-drawn/web-pal-v1.schema.json` and an independent frozen v1 pin table. The pure-Kova suite also checks the 35 source-level `kova:web_pal` imports.
 - **W0-2 (`KOV-1613`)**: `wasm-objdump` zero-`env.*`/`wasi_*` import gate + 16× `memory.grow` stress test (`test_wasm_web_pal_mem.mjs`).
 - **W3-1 (`KOV-1618`)**: `kova ui build --target=web-drawn` production artifact size gate (`check_web_drawn_budget.py`) enforcing `.wasm.br <= 450 KiB`, total compressed bundle `<= 550 KiB`, and `0` default font requests.
 - **W4-1 (`KOV-1619`)**: Chromium / WebKit / Firefox × native `kova_ui_sim` golden SSIM (`>= 0.99`) differential TCK and throttled Slow 4G `< 5,000 ms` first-frame telemetry gate.
