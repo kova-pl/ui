@@ -6,9 +6,10 @@ Verifies unit invariants and (when given a live `kova_ui_dev_host` binary) two l
   1. Multi-file atomic snapshot freeze + real `kova check` and ViewHIR compilation: mutating
      workspace files right after batch submission cannot corrupt the frozen snapshot or digest,
      including mixed inline + disk batches and legitimate `a..b.kova` filenames.
-  2. Path traversal, out-of-worktree symlinks, and missing/unreadable declared files are rejected
-     BEFORE submitting to the host; incomplete multi-file half-writes and syntax/type compile
-     errors are rejected while keeping the previous valid `activeBuildIdentity` intact.
+  2. Path traversal, non-canonical path aliases, duplicate paths, file/directory conflicts,
+     unpaired UTF-16 surrogates, out-of-worktree symlinks, and missing/unreadable declared files
+     are rejected BEFORE submitting to the host; incomplete multi-file half-writes and syntax/type
+     compile errors are rejected while keeping the previous valid `activeBuildIdentity` intact.
   3. Out-of-order build completion (`seq=2` finishing AFTER `seq=3` is already loaded) and stale
      `expectedBaseRevision` are rejected (`SUPERSEDED_OLDER_BATCH` / `EXPECTED_BASE_MISMATCH`).
   4. Resource changes and build config differences produce distinct `resourceDigest` /
@@ -29,6 +30,7 @@ import tempfile
 import types
 import unittest
 from typing import Any
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
@@ -82,6 +84,7 @@ class _StubSession:
         tmp_dir: pathlib.Path,
         *,
         on_submit: Any = None,
+        reject_submit_code: str | None = None,
     ) -> None:
         self.namespace = types.SimpleNamespace(
             worktree_root=str(worktree_root),
@@ -92,12 +95,19 @@ class _StubSession:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
         self._on_submit = on_submit
+        self._reject_submit_code = reject_submit_code
 
     def _cdp_call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((method, params))
         if method == "KovaDev.submitEditBatch":
             if self._on_submit is not None:
                 self._on_submit(params)
+            if self._reject_submit_code is not None:
+                return {
+                    "stage": "rejected",
+                    "rejectionCode": self._reject_submit_code,
+                    "batchId": params.get("batchId", ""),
+                }
             self._seq += 1
             inline_map = {
                 item["relativePath"]: item["content"]
@@ -133,12 +143,41 @@ class _StubSession:
                 ],
             }
         if method == "KovaDev.completeEditBatchArtifact":
+            if not params.get("compileOk"):
+                return {
+                    "stage": "rejected",
+                    "rejectionCode": "COMPILE_FAILED",
+                    "batchSeq": params["batchSeq"],
+                    "buildIdentity": params["buildIdentity"],
+                    "writableOutputPath": params["writableOutputPath"],
+                    "artifactSha256": params["artifactSha256"],
+                }
+            art_sha = params.get("artifactSha256", "")
+            writable_out = params.get("writableOutputPath", "")
+            try:
+                has_valid_artifact = (
+                    len(art_sha) == 64
+                    and bool(writable_out)
+                    and pathlib.Path(writable_out).is_file()
+                )
+            except OSError:
+                has_valid_artifact = False
+            if not has_valid_artifact:
+                return {
+                    "stage": "rejected",
+                    "rejectionCode": "MISSING_VIEW_HIR",
+                    "diagnostic": "real ViewHIR output and digest required",
+                    "batchSeq": params["batchSeq"],
+                    "buildIdentity": params["buildIdentity"],
+                    "writableOutputPath": writable_out,
+                    "artifactSha256": art_sha,
+                }
             return {
-                "stage": "artifact_ready" if params.get("compileOk") else "rejected",
+                "stage": "artifact_ready",
                 "batchSeq": params["batchSeq"],
                 "buildIdentity": params["buildIdentity"],
-                "writableOutputPath": params["writableOutputPath"],
-                "artifactSha256": params["artifactSha256"],
+                "writableOutputPath": writable_out,
+                "artifactSha256": art_sha,
             }
         raise AssertionError(f"unexpected CDP method: {method}")
 
@@ -338,6 +377,215 @@ class EditBatchBuilderUnitTests(unittest.TestCase):
                 valid_panel.read_bytes(),
             )
 
+    def test_non_canonical_paths_and_duplicates_rejected_before_host_submit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova_ebb_canon_") as tmp:
+            base = pathlib.Path(tmp)
+            wt = base / "wt"
+            tmp_dir = base / "tmp"
+            (wt / "app").mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+            (wt / "app" / "panel.kova").write_text(panel_source(10), encoding="utf-8")
+
+            sess = _StubSession(wt, tmp_dir)
+            adapter = ebb.UiEditBatchBuildAdapter(sess)  # type: ignore[arg-type]
+
+            rejected_cases = [
+                (["./app/panel.kova"], {"./app/panel.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (["app/./panel.kova"], {"app/./panel.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (["app//panel.kova"], {"app//panel.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (["app\\panel.kova"], {"app\\panel.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (["C:/outside/secret.kova"], {"C:/outside/secret.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (["C:secret.kova"], {"C:secret.kova": panel_source(1)}, "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED"),
+                (
+                    ["app/panel.kova", "./app/panel.kova"],
+                    {"app/panel.kova": panel_source(1), "./app/panel.kova": panel_source(2)},
+                    "CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED",
+                ),
+                (
+                    ["app/panel.kova", "app/panel.kova"],
+                    {"app/panel.kova": panel_source(1)},
+                    "INCOMPLETE_MULTI_FILE_BATCH",
+                ),
+            ]
+            for declared, inline, expected_code in rejected_cases:
+                sub, snap = adapter.submit_batch(
+                    declared_files=declared,
+                    inline_files=inline,
+                    batch_id="b_non_canonical",
+                )
+                self.assertEqual(sub["stage"], "rejected", (declared, sub))
+                self.assertEqual(sub["rejectionCode"], expected_code, (declared, sub))
+                self.assertIsNone(snap)
+
+            self.assertEqual(len(sess.calls), 0)
+
+    def test_unstageable_batches_rejected_before_host_submit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova_ebb_unstageable_") as tmp:
+            base = pathlib.Path(tmp)
+            wt = base / "wt"
+            tmp_dir = base / "tmp"
+            (wt / "app").mkdir(parents=True)
+            (wt / "assets").mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+            (wt / "app" / "panel.kova").write_text(panel_source(12), encoding="utf-8")
+            (wt / "assets" / "theme.json").write_text('{"mode":"light"}\n', encoding="utf-8")
+
+            sess = _StubSession(wt, tmp_dir)
+            adapter = ebb.UiEditBatchBuildAdapter(sess)  # type: ignore[arg-type]
+
+            rejected_cases: list[tuple[list[str], dict[str, str] | None, str, str | None]] = [
+                # File/directory prefix conflicts within declared_files (both orders).
+                (["app/foo", "app/foo/bar.kova"], {"app/foo": "a", "app/foo/bar.kova": "b"}, "", None),
+                (["app/foo/bar.kova", "app/foo"], {"app/foo": "a", "app/foo/bar.kova": "b"}, "", None),
+                # Inline entry targeting an existing directory in worktree.
+                (["app"], {"app": panel_source(1)}, "", None),
+                # Inline entry whose parent is a regular file in worktree.
+                (["app/panel.kova/child.kova"], {"app/panel.kova/child.kova": panel_source(2)}, "", None),
+                # Inline resource targeting an existing directory or regular-file parent.
+                (["app/panel.kova"], None, "assets", '{"mode":"dark"}'),
+                (["app/panel.kova"], None, "assets/theme.json/sub.json", '{"mode":"dark"}'),
+                # Unpaired UTF-16 surrogates in inline file and inline resource content.
+                (["app/panel.kova"], {"app/panel.kova": "bad-\ud800-surrogate"}, "", None),
+                (["app/panel.kova"], None, "assets/theme.json", "bad-\ud800-resource"),
+                (["app/panel.kova"], None, "", "bad-\ud800-inline-only-resource"),
+            ]
+            for declared, inline, res_rel, res_content in rejected_cases:
+                sub, snap = adapter.submit_batch(
+                    declared_files=declared,
+                    inline_files=inline,
+                    resource_relative_path=res_rel,
+                    inline_resource_content=res_content,
+                    batch_id="b_unstageable",
+                )
+                self.assertEqual(sub["stage"], "rejected", (declared, res_rel, sub))
+                self.assertEqual(sub["rejectionCode"], "INCOMPLETE_MULTI_FILE_BATCH", (declared, res_rel, sub))
+                self.assertIsNone(snap)
+
+            self.assertEqual(len(sess.calls), 0)
+            snapshots_root = tmp_dir / "frozen_snapshots"
+            if snapshots_root.exists():
+                self.assertEqual(list(snapshots_root.iterdir()), [])
+
+    def test_rpc_window_symlink_swap_and_host_rejection_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova_ebb_rpc_toctou_") as tmp:
+            base = pathlib.Path(tmp)
+            wt = base / "wt"
+            outside = base / "outside"
+            tmp_dir = base / "tmp"
+            (wt / "app").mkdir(parents=True)
+            outside.mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+
+            secret = outside / "secret.kova"
+            secret.write_text("package secret\npub fn leak() -> i32 { return 1 }\n", encoding="utf-8")
+            disk_v1 = "package app.header\npub fn height() -> i32 { return 44 }\n"
+            header_path = wt / "app" / "header.kova"
+            header_path.write_text(disk_v1, encoding="utf-8")
+
+            # Swap the worktree file to an out-of-worktree symlink during the host RPC.
+            # Because staging completes before the RPC, submit_batch must neither raise
+            # nor diverge from the host's inputSnapshotDigest.
+            def swap_to_escape_symlink(_params: dict[str, Any]) -> None:
+                header_path.unlink()
+                header_path.symlink_to(secret)
+
+            sess = _StubSession(wt, tmp_dir, on_submit=swap_to_escape_symlink)
+            adapter = ebb.UiEditBatchBuildAdapter(sess)  # type: ignore[arg-type]
+
+            submitted, snap_dir = adapter.submit_batch(
+                declared_files=["app/header.kova"],
+                batch_id="b_rpc_symlink_swap",
+            )
+            self.assertEqual(submitted["stage"], "submitted")
+            self.assertIsNotNone(snap_dir)
+            assert snap_dir is not None
+            staged_bytes = (snap_dir / "app" / "header.kova").read_bytes()
+            self.assertEqual(staged_bytes, disk_v1.encode("utf-8"))
+            self.assertEqual(
+                submitted["inputSnapshotDigest"],
+                _compute_host_input_snapshot_digest({"app/header.kova": staged_bytes}),
+            )
+
+            # When the host rejects the batch, the pre-staged temporary directory must be removed.
+            (wt / "app" / "panel.kova").write_text(panel_source(15), encoding="utf-8")
+            sess_reject = _StubSession(wt, tmp_dir, reject_submit_code="EXPECTED_BASE_MISMATCH")
+            adapter_reject = ebb.UiEditBatchBuildAdapter(sess_reject)  # type: ignore[arg-type]
+            sub_rej, snap_rej = adapter_reject.submit_batch(
+                declared_files=["app/panel.kova"],
+                batch_id="b_host_rejected",
+            )
+            self.assertEqual(sub_rej["stage"], "rejected")
+            self.assertEqual(sub_rej["rejectionCode"], "EXPECTED_BASE_MISMATCH")
+            self.assertIsNone(snap_rej)
+            leftovers = [p.name for p in (tmp_dir / "frozen_snapshots").iterdir() if p.name.startswith("staging_")]
+            self.assertEqual(leftovers, [])
+
+    def test_permission_error_on_is_file_converted_to_structured_rejection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova_ebb_perm_") as tmp:
+            base = pathlib.Path(tmp)
+            wt = base / "wt"
+            tmp_dir = base / "tmp"
+            (wt / "app").mkdir(parents=True)
+            (wt / "assets").mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+            (wt / "app" / "panel.kova").write_text(panel_source(10), encoding="utf-8")
+            (wt / "assets" / "theme.json").write_text('{"mode":"light"}\n', encoding="utf-8")
+
+            sess = _StubSession(wt, tmp_dir)
+            adapter = ebb.UiEditBatchBuildAdapter(
+                sess,  # type: ignore[arg-type]
+                compiler_fn=lambda _snap, _files: ebb.CompilerInvocationResult(
+                    ok=True, compile_ms=1.0
+                ),
+            )
+
+            # 1. PermissionError while checking declared disk file.
+            with mock.patch.object(pathlib.Path, "is_file", side_effect=PermissionError("EACCES")):
+                sub_file, snap_file = adapter.submit_batch(
+                    declared_files=["app/panel.kova"],
+                    batch_id="b_perm_file",
+                )
+            self.assertEqual(sub_file["stage"], "rejected")
+            self.assertEqual(sub_file["rejectionCode"], "INCOMPLETE_MULTI_FILE_BATCH")
+            self.assertIsNone(snap_file)
+
+            # 2. PermissionError while checking disk resource file (declared file is inline).
+            real_is_file = pathlib.Path.is_file
+
+            def fail_resource_is_file(path_self: pathlib.Path) -> bool:
+                if path_self.name == "theme.json":
+                    raise PermissionError("EACCES")
+                return real_is_file(path_self)
+
+            with mock.patch.object(pathlib.Path, "is_file", autospec=True, side_effect=fail_resource_is_file):
+                sub_res, snap_res = adapter.submit_batch(
+                    declared_files=["app/panel.kova"],
+                    inline_files={"app/panel.kova": panel_source(10)},
+                    resource_relative_path="assets/theme.json",
+                    batch_id="b_perm_res",
+                )
+            self.assertEqual(sub_res["stage"], "rejected")
+            self.assertEqual(sub_res["rejectionCode"], "INCOMPLETE_MULTI_FILE_BATCH")
+            self.assertIsNone(snap_res)
+            self.assertEqual(len(sess.calls), 0)
+
+            # 3. PermissionError while checking override_writable_output_path.
+            submitted, snap_dir = adapter.submit_batch(
+                declared_files=["app/panel.kova"],
+                batch_id="b_perm_override",
+            )
+            assert snap_dir is not None
+            override_artifact = adapter.writable_artifacts_dir / "restricted.view.json"
+            with mock.patch.object(pathlib.Path, "is_file", side_effect=PermissionError("EACCES")):
+                res_perm = adapter.compile_and_register_artifact(
+                    submitted,
+                    snap_dir,
+                    override_writable_output_path=override_artifact,
+                )
+            self.assertEqual(res_perm["stage"], "rejected")
+            self.assertEqual(res_perm["rejectionCode"], "COMPILE_FAILED")
+            self.assertEqual(res_perm["artifactSha256"], "")
+
     def test_override_writable_output_computes_sha256_digest(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kova_ebb_override_") as tmp:
             base = pathlib.Path(tmp)
@@ -375,13 +623,15 @@ class EditBatchBuilderUnitTests(unittest.TestCase):
             self.assertEqual(res["artifactSha256"], expected_sha)
             self.assertEqual(res["writableOutputPath"], str(override_artifact))
 
-            # Non-existent override path leaves artifactSha256 empty rather than crashing.
+            # Non-existent override path leaves artifactSha256 empty and host rejects MISSING_VIEW_HIR.
             missing_override = adapter.writable_artifacts_dir / "does_not_exist.view.json"
             res_missing = adapter.compile_and_register_artifact(
                 submitted,
                 snap_dir,
                 override_writable_output_path=missing_override,
             )
+            self.assertEqual(res_missing["stage"], "rejected")
+            self.assertEqual(res_missing["rejectionCode"], "MISSING_VIEW_HIR")
             self.assertEqual(res_missing["artifactSha256"], "")
 
 

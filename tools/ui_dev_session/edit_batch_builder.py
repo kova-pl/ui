@@ -40,18 +40,26 @@ def discover_default_kova_bin() -> pathlib.Path | None:
 
 
 def _validate_relative_path(relative_path: str) -> pathlib.Path | None:
-    """Validates a worktree-relative file path without rejecting '..' substrings in filenames."""
+    """Validates a canonical POSIX worktree-relative file path.
+
+    Rejects backslashes, empty segments ('//'), '.' and '..' segments, leading/trailing
+    slashes, and Windows drive prefixes while still allowing legitimate filenames such
+    as 'a..b.kova'.
+    """
     if not relative_path or "\x00" in relative_path:
         return None
-    normalized = relative_path.replace("\\", "/")
-    if normalized.startswith("/") or normalized.endswith("/"):
+    if "\\" in relative_path:
         return None
-    rel_posix = pathlib.PurePosixPath(normalized)
-    if rel_posix.is_absolute() or not rel_posix.parts:
+    if relative_path.startswith("/") or relative_path.endswith("/"):
         return None
-    if any(part in ("", "..") for part in rel_posix.parts):
+    if pathlib.PureWindowsPath(relative_path).drive:
         return None
-    rel_path = pathlib.Path(*rel_posix.parts)
+    raw_parts = relative_path.split("/")
+    if not raw_parts or any(part in ("", ".", "..") for part in raw_parts):
+        return None
+    if ":" in raw_parts[0]:
+        return None
+    rel_path = pathlib.Path(*raw_parts)
     if rel_path.is_absolute() or rel_path == pathlib.Path("."):
         return None
     return rel_path
@@ -72,6 +80,37 @@ def _resolve_within_root(
     if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
         return (None, f"declared file escapes worktree_root: {relative_path}")
     return (resolved, None)
+
+
+def _check_inline_target_conflicts(
+    root: pathlib.Path, resolved: pathlib.Path, relative_path: str
+) -> str | None:
+    """Checks that an inline file path does not conflict with existing dirs or file ancestors."""
+    try:
+        resolved_root = root.resolve(strict=False)
+        if resolved.exists() and not resolved.is_file():
+            return f"inline path conflicts with existing non-file in worktree: {relative_path}"
+        parent = resolved.parent
+        while parent != resolved_root and parent.is_relative_to(resolved_root):
+            if parent.exists() and not parent.is_dir():
+                return f"inline path parent is not a directory in worktree: {relative_path}"
+            parent = parent.parent
+    except OSError as exc:
+        return f"unreadable path ancestor in worktree: {relative_path} ({exc})"
+    return None
+
+
+def _find_path_prefix_conflict(declared_files: list[str]) -> str | None:
+    """Returns a conflicting path if any declared file is an ancestor directory of another."""
+    declared_parts = [tuple(rel.split("/")) for rel in declared_files]
+    ancestor_dirs: set[tuple[str, ...]] = set()
+    for parts in declared_parts:
+        for depth in range(1, len(parts)):
+            ancestor_dirs.add(parts[:depth])
+    for rel, parts in zip(declared_files, declared_parts):
+        if parts in ancestor_dirs:
+            return rel
+    return None
 
 
 @dataclasses.dataclass
@@ -155,6 +194,24 @@ class UiEditBatchBuildAdapter:
             None,
         )
 
+    def _stage_captured_to_dir(
+        self,
+        target_dir: pathlib.Path,
+        declared_files: list[str],
+        captured_inline: dict[str, str],
+    ) -> pathlib.Path:
+        target_root = target_dir.resolve()
+        for rel in declared_files:
+            rel_path = _validate_relative_path(rel)
+            if rel_path is None:
+                raise ValueError(f"declared file escapes worktree_root: {rel}")
+            dst = (target_dir / rel_path).resolve(strict=False)
+            if dst == target_root or not dst.is_relative_to(target_root):
+                raise ValueError(f"staged file escapes snapshot root: {rel}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(captured_inline[rel].encode("utf-8"))
+        return target_dir
+
     def _stage_frozen_snapshot(
         self,
         batch_seq: int,
@@ -167,10 +224,14 @@ class UiEditBatchBuildAdapter:
         snap_dir.mkdir(parents=True, exist_ok=True)
         snap_root = snap_dir.resolve()
         wt_root = pathlib.Path(self.session.namespace.worktree_root)
+        seen_paths: set[str] = set()
         for rel in declared_files:
             rel_path = _validate_relative_path(rel)
             if rel_path is None:
                 raise ValueError(f"declared file escapes worktree_root: {rel}")
+            if rel in seen_paths:
+                raise ValueError(f"duplicate declared file in multi-file edit batch: {rel}")
+            seen_paths.add(rel)
             resolved_src, err = _resolve_within_root(wt_root, rel)
             if err is not None or resolved_src is None:
                 raise ValueError(err or f"declared file escapes worktree_root: {rel}")
@@ -246,6 +307,7 @@ class UiEditBatchBuildAdapter:
 
         wt_root = pathlib.Path(self.session.namespace.worktree_root)
         captured_inline: dict[str, str] = {}
+        seen_paths: set[str] = set()
         for rel in declared_files:
             resolved, err = _resolve_within_root(wt_root, rel)
             if err is not None or resolved is None:
@@ -255,17 +317,43 @@ class UiEditBatchBuildAdapter:
                     rejection_code="CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED",
                     diagnostic=err or f"declared file escapes worktree_root: {rel}",
                 )
+            if rel in seen_paths:
+                return self._reject_before_submit(
+                    batch_id=batch_id,
+                    trigger_kind=trigger_kind,
+                    rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                    diagnostic=f"duplicate declared file in multi-file edit batch: {rel}",
+                )
+            seen_paths.add(rel)
             if inline_files is not None and rel in inline_files:
-                captured_inline[rel] = inline_files[rel]
-            else:
-                if not resolved.is_file():
+                content = inline_files[rel]
+                try:
+                    content.encode("utf-8")
+                except (UnicodeEncodeError, AttributeError) as exc:
                     return self._reject_before_submit(
                         batch_id=batch_id,
                         trigger_kind=trigger_kind,
                         rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
-                        diagnostic=f"missing declared file in multi-file edit batch: {rel}",
+                        diagnostic=f"invalid UTF-8 inline declared file in multi-file edit batch: {rel} ({exc})",
                     )
+                conflict_err = _check_inline_target_conflicts(wt_root, resolved, rel)
+                if conflict_err is not None:
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=conflict_err,
+                    )
+                captured_inline[rel] = content
+            else:
                 try:
+                    if not resolved.is_file():
+                        return self._reject_before_submit(
+                            batch_id=batch_id,
+                            trigger_kind=trigger_kind,
+                            rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                            diagnostic=f"missing declared file in multi-file edit batch: {rel}",
+                        )
                     captured_inline[rel] = resolved.read_bytes().decode("utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
                     return self._reject_before_submit(
@@ -274,6 +362,15 @@ class UiEditBatchBuildAdapter:
                         rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
                         diagnostic=f"unreadable declared file in multi-file edit batch: {rel} ({exc})",
                     )
+
+        conflict_path = _find_path_prefix_conflict(declared_files)
+        if conflict_path is not None:
+            return self._reject_before_submit(
+                batch_id=batch_id,
+                trigger_kind=trigger_kind,
+                rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                diagnostic=f"conflicting file and directory path in multi-file edit batch: {conflict_path}",
+            )
 
         params: dict[str, Any] = {
             "batchId": batch_id,
@@ -300,16 +397,35 @@ class UiEditBatchBuildAdapter:
                     diagnostic=f"resource file escapes worktree_root: {resource_relative_path}",
                 )
             if inline_resource_content is not None:
-                params["inlineResourceContent"] = inline_resource_content
-            else:
-                if not resolved_res.is_file():
+                try:
+                    inline_resource_content.encode("utf-8")
+                except (UnicodeEncodeError, AttributeError) as exc:
                     return self._reject_before_submit(
                         batch_id=batch_id,
                         trigger_kind=trigger_kind,
                         rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
-                        diagnostic=f"missing or out-of-worktree resource input: {resource_relative_path}",
+                        diagnostic=f"invalid UTF-8 inline resource input: {resource_relative_path} ({exc})",
                     )
+                res_conflict_err = _check_inline_target_conflicts(
+                    wt_root, resolved_res, resource_relative_path
+                )
+                if res_conflict_err is not None:
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=res_conflict_err,
+                    )
+                params["inlineResourceContent"] = inline_resource_content
+            else:
                 try:
+                    if not resolved_res.is_file():
+                        return self._reject_before_submit(
+                            batch_id=batch_id,
+                            trigger_kind=trigger_kind,
+                            rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                            diagnostic=f"missing or out-of-worktree resource input: {resource_relative_path}",
+                        )
                     params["inlineResourceContent"] = resolved_res.read_bytes().decode("utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
                     return self._reject_before_submit(
@@ -319,20 +435,53 @@ class UiEditBatchBuildAdapter:
                         diagnostic=f"unreadable resource input: {resource_relative_path} ({exc})",
                     )
         elif inline_resource_content is not None:
+            try:
+                inline_resource_content.encode("utf-8")
+            except (UnicodeEncodeError, AttributeError) as exc:
+                return self._reject_before_submit(
+                    batch_id=batch_id,
+                    trigger_kind=trigger_kind,
+                    rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                    diagnostic=f"invalid UTF-8 inline resource input ({exc})",
+                )
             params["inlineResourceContent"] = inline_resource_content
 
-        submitted = self.session._cdp_call("KovaDev.submitEditBatch", params)
+        # Stage local frozen snapshot into a temporary directory BEFORE calling the host so any
+        # staging failure rejects before mutating host state and avoids post-RPC TOCTOU races.
+        snapshots_root = self.session.namespace.tmp_dir / "frozen_snapshots"
+        staging_dir: pathlib.Path | None = None
+        t_edit0 = time.perf_counter_ns()
+        try:
+            snapshots_root.mkdir(parents=True, exist_ok=True)
+            staging_dir = pathlib.Path(tempfile.mkdtemp(prefix="staging_", dir=snapshots_root))
+            self._stage_captured_to_dir(staging_dir, declared_files, captured_inline)
+        except (OSError, ValueError, UnicodeEncodeError) as exc:
+            if staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            return self._reject_before_submit(
+                batch_id=batch_id,
+                trigger_kind=trigger_kind,
+                rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                diagnostic=f"failed to stage frozen snapshot: {exc}",
+            )
+        edit_us = max(1, (time.perf_counter_ns() - t_edit0) // 1000)
+
+        try:
+            submitted = self.session._cdp_call("KovaDev.submitEditBatch", params)
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
         if submitted.get("stage") != "submitted":
+            shutil.rmtree(staging_dir, ignore_errors=True)
             return (submitted, None)
 
-        # Stage local frozen copy from the exact captured_inline bytes sent to the host.
-        t_edit0 = time.perf_counter_ns()
-        snap_dir = self._stage_frozen_snapshot(
-            int(submitted["batchSeq"]), declared_files, captured_inline
-        )
-        self._last_edit_us[int(submitted["batchSeq"])] = max(
-            1, (time.perf_counter_ns() - t_edit0) // 1000
-        )
+        batch_seq = int(submitted["batchSeq"])
+        snap_dir = snapshots_root / f"seq_{batch_seq}"
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir)
+        staging_dir.replace(snap_dir)
+        self._last_edit_us[batch_seq] = edit_us
         return (submitted, snap_dir)
 
     def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
@@ -408,12 +557,12 @@ class UiEditBatchBuildAdapter:
                 comp.compile_ms += (time.perf_counter() - started) * 1000
             else:
                 out_path = pathlib.Path(out_path)
-                if out_path.is_file():
-                    try:
+                try:
+                    if out_path.is_file():
                         digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
-                    except OSError as exc:
-                        comp.ok = False
-                        comp.diagnostics.append(str(exc))
+                except OSError as exc:
+                    comp.ok = False
+                    comp.diagnostics.append(str(exc))
 
         return self.session._cdp_call(
             "KovaDev.completeEditBatchArtifact",
