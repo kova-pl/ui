@@ -61,8 +61,8 @@ that adapter. A native page can use the typed bindings directly.
 Run this from the repository root with the UI tool and compiler you built.
 
 ```sh
-python3 -B tests/test_showcase.py ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
-python3 -B tests/test_showcase_canvas.py ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
+python3 -B tests/pure_kova/test_ui_kit_full_showcase.kova ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
+python3 -B tests/pure_kova/test_ui_kit_showcase.kova ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
 ```
 
 `kova_showcase_app` follows the exported ViewHIR tree from the root. It
@@ -85,7 +85,7 @@ measurements.
 KOV-1752 ([#269](https://github.com/kova-pl/ui/pull/269)) removed the
 DOM renderer and the CLI's `--emit-resume-fixture` command. To compare
 an archived SSR export against the former markup and CSS contract,
-run `python3 tests/legacy/showcase_dom.py path/to/old/export`. That
+run `python3 tests/pure_kova/test_ui_kit_full_showcase.kova path/to/old/export`. That
 historical check applies only to exports made before #269.
 
 ### 验证绑定文字

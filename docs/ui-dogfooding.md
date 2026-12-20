@@ -23,11 +23,11 @@ Apply 时的快照。连续提交 Ada 后再输入 Unapplied，后台仍应收�
 
 | 阶段 | 实现和验证入口 |
 | --- | --- |
-| U1 | 普通包用 `scripts/check_kova_packages.py`，导出对象和工具用完整 Release 构建，安装包另用 `scripts/test_desktop_sdk.py --installed`。三者检查不同边界。 |
+| U1 | 普通包用 `kova check ./...`，导出对象和工具用完整 Release 构建，安装包另用 `tests/pure_kova/test_desktop_sdk_contract.kova`。三者检查不同边界。 |
 | U2 | [State、Signal](binding.md) 分开读写权限，[Controller](widget-controller.md) 集中处理校验和同步通知。 |
 | U3 | 页面不依赖单元素 Vec 或 UnsafeCell。可变槽和内部指针仍存在于图、控件及平台适配实现，生命周期由宿主管理。 |
 | U4 | UiScope 挂载状态、事件和订阅。关停后旧事件不得写回，独立订阅可以提前取消。 |
-| U5 | [RefreshHost](latest.md) 接收 run_latest，宿主驱动 frame 和 shutdown。[所有权测试](../scripts/verify_owned_jobs.py) 检查拒收、取消和退出清理。 |
+| U5 | [RefreshHost](latest.md) 接收 run_latest，宿主驱动 frame 和 shutdown。[所有权测试](../tests/pure_kova/test_owned_jobs.kova) 检查拒收、取消和退出清理。 |
 | U6 | [组件构造器](view.md) 组合文本、输入和按钮。手写宿主仍需知道如何把控件事件路由给节点。 |
 | U7 | [行高测量](parallel-ui.md) 仅并行处理不可变文本，合并后在 UI 线程更新索引。测量不包含绘制。 |
 | U8 | [桌面验收](business-desktop.md) 使用原生 AppKit 控件和独立 Kova 进程。覆盖收件箱、表单、十万行虚拟列表、关闭和重挂。GPU、系统输入法和其他平台不在该验收范围。 |
@@ -43,13 +43,13 @@ RefreshHost 的结果需满足 Bindable、Send 和 Copy，不能把任意拥有�
 ```sh
 export KOVA_BIN="$KOVA_SDK_DIR/bin/kova"
 export PATH="$KOVA_SDK_DIR/bin:$PATH"
-python3 scripts/check_kova_packages.py "$KOVA_BIN"
+"$KOVA_BIN" check ./...
 kova build --release -Dbusiness=true -Dinbox=true
 kova build --release -Ddesktopsdk=true
-python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk
-python3 scripts/verify_ui_inbox.py "$KOVA_BIN"
+"$KOVA_BIN" test tests/pure_kova/test_desktop_sdk_contract.kova
+python3 tests/pure_kova/test_app_scopes.kova "$KOVA_BIN"
 kova run tests/pure_kova/test_public_filter.kova --verify-llvm --sanitize=mem
-python3 scripts/verify_business_desktop.py kova-out/business-report
+python3 tests/pure_kova/test_dogfood_u16_workspace.kova kova-out/business-report
 ctest --test-dir build --output-on-failure
 ```
 
@@ -93,7 +93,7 @@ UI 截至 `36b3d0d` 的 120 个 CTest 项目均有通过记录。首次分两批
 使用 CI 锁定的 Python mcp 1.26.0 运行以下命令。
 
 ```sh
-python3 scripts/test_kov1517_mcp_e2e.py kova-out/bin/kova-ui kova-out/bin/kova_ui_dev_host
+python3 tests/pure_kova/test_kov1517_causal_mcp.kova kova-out/bin/kova-ui kova-out/bin/kova_ui_dev_host
 ```
 
 真实按钮点击改变了 20 个节点中的 2 个，包含计数文字。6 次源码刷新报告

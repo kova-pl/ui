@@ -25,7 +25,7 @@ kova-out/bin/Inbox "$PWD/kova-out/bin/business_desktop"
 
 ```sh
 kova run examples/business_desktop/test_activity.kova --verify-llvm --sanitize=mem
-python3 scripts/verify_business_desktop.py kova-out/business-report
+python3 tests/pure_kova/test_dogfood_u16_workspace.kova kova-out/business-report
 ```
 
 报告路径应为新目录。可用 `--app /absolute/path/to/business_desktop` 指向独立构建的业务进程。验证程序分两次启动 AppKit 和业务进程，使用真实 `NSTextView` 插入文本，并通过 `NSButton.performClick` 触发操作。它断言空值校验、Unicode 名称保存、无效输入后的恢复、翻页范围、未结算时卸载以及连续刷新。最终值应为 40。输出包含每次启动的帧日志、应用视图 PNG 和 SHA-256 摘要。PNG 仅捕获当前窗口的内容视图，不采集桌面。

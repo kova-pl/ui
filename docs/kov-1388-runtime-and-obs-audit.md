@@ -22,8 +22,8 @@
 ## 2. `src/obs` -> `std.obs` Replacement & Gate Enforcement
 
 1. **Zero residual C++ `src/obs`**: Repository-wide audit confirmed zero files under `src/obs/` or `include/kova/obs/` and zero references to `kova_obs_*` or `keel_obs_*` symbols in `src/`, `include/`, `tests/`, `CMakeLists.txt`, or `x/`.
-2. **Permanent 0-LOC ratchet**: Added `src_obs_max: 0` and `include_kova_obs_max: 0` to `scripts/decpp_budget.json` and directory/file enforcement to `scripts/check_decpp_budget.py`, verified by negative tests in `tests/app_infra/test_decpp_obs_and_runtime_budget.py`.
-3. **Pure-Kova `std.obs` bridge**: Added `x/infra/headless/obs_bridge.kova` (with `tests/pure_kova/test_std_obs_bridge.kova`), routing structured headless UI render diagnostics (`Logger`, `LogLevel`, `LogFields`) and W3C `traceparent` parsing/formatting directly through `std.obs` and `std.obs.trace` without introducing any C/C++ code or layer-boundary violations (`scripts/audit_ui_boundaries.py`: 0 violations).
+2. **Permanent 0-LOC ratchet**: Added `src_obs_max: 0` and `include_kova_obs_max: 0` to `scripts/decpp_budget.json` and directory/file enforcement to `scripts/check_decpp_budget.py`, verified by negative tests in `tests/pure_kova/test_std_obs_bridge.kova`.
+3. **Pure-Kova `std.obs` bridge**: Added `x/infra/headless/obs_bridge.kova` (with `tests/pure_kova/test_std_obs_bridge.kova`), routing structured headless UI render diagnostics (`Logger`, `LogLevel`, `LogFields`) and W3C `traceparent` parsing/formatting directly through `std.obs` and `std.obs.trace` without introducing any C/C++ code or layer-boundary violations (`scripts/check_ui_layer_boundaries.py`: 0 violations).
 
 ## 3. `src/runtime` & `include/kova/runtime` Duplication Audit vs `kova-pl/kova/runtime/native/`
 

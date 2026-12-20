@@ -64,6 +64,6 @@ fn main() -> i64 {
 ```sh
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_task_owner.kova
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_async_badge.kova
-python3 scripts/verify_owned_jobs.py "$KOVA_BIN"
-python3 tests/negative/check_task_owner.py "$KOVA_BIN"
+python3 tests/pure_kova/test_owned_jobs.kova "$KOVA_BIN"
+python3 tests/pure_kova/test_task_owner.kova "$KOVA_BIN"
 ```

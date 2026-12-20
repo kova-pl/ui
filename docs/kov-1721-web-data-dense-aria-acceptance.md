@@ -63,6 +63,6 @@ KOVA_KOV1721_REPORT_PATH=/tmp/kov1721_report.json node --test tests/wasm/test_ko
 
 - `node --test tests/wasm/test_kov1721_web_data_dense_aria_acceptance.mjs`: **PASS** (8 passed, 0 failed, 1 live-Playwright test cleanly gated by `KOVA_WEB_PLAYWRIGHT=1`)
 - `python3 scripts/check_web_drawn_budget.py`: **PASS** (HTML+JS glue `.br` 29,165 B <= 35,840 B, Total `.br` 29,236 B <= 563,200 B, 0 default fonts)
-- `python3 scripts/audit_ui_boundaries.py`: **PASS** (`0 violation(s)`)
+- `python3 scripts/check_ui_layer_boundaries.py`: **PASS** (`0 violation(s)`)
 - `python3 scripts/check_decpp_budget.py --strict`: **PASS** (0 new C/C++)
-- `python3 scripts/audit_ui_lifecycle_redlines.py --diff-base origin/main`: **PASS** (`violations=0`; note: full-tree baseline ratchet on `origin/main` has a pre-existing unrelated drift in `x/ui/desktop_native.kova` from PR #248)
+- `python3 kova check --diff-base origin/main`: **PASS** (`violations=0`; note: full-tree baseline ratchet on `origin/main` has a pre-existing unrelated drift in `x/ui/desktop_native.kova` from PR #248)

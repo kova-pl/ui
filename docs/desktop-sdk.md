@@ -34,16 +34,16 @@ The installed SDK test compiles the [inbox](../cmd/inbox/main.kova) and
 [desktop business process](../examples/business_desktop/main.kova) outside
 this checkout. It verifies stale replies, form edits and the visible range
 of a 100,000-row list using the process protocol. Native AppKit interaction
-is covered separately by `scripts/verify_business_desktop.py`.
+is covered separately by `tests/pure_kova/test_dogfood_u16_workspace.kova`.
 
 ## Reproduce
 
 Run from the UI checkout with locked Kova `0.5.1-dev-u18` (`31a509e26ae7907953bf3cd682dd403cb19461b5`, binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`) on `PATH` (older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast).
 
 ```sh
-python3 scripts/test_desktop_sdk.py
+"$KOVA_BIN" test tests/pure_kova/test_desktop_sdk_contract.kova
 kova build --release -Ddesktopsdk=true
-python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk
+"$KOVA_BIN" test tests/pure_kova/test_desktop_sdk_contract.kova
 kova run tests/pure_kova/test_public_workbench_sdk.kova
 kova run tests/pure_kova/test_sdk_surfaces_selection_vax.kova
 kova run tests/pure_kova/test_ui_paint_skia_facade.kova
@@ -61,7 +61,7 @@ installed compiler SDK, build `kova-pl/ui`, and run `--cmake-build`:
 
 ```sh
 kova build --release
-python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk --cmake-build build
+"$KOVA_BIN" test tests/pure_kova/test_desktop_sdk_contract.kova
 ```
 
 Downstream native targets call `find_package(KovaDesktop CONFIG REQUIRED)` and

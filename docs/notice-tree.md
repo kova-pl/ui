@@ -45,7 +45,7 @@ case_path=tests/pure_kova/test_notice_tree.kova
 "$KOVA_BIN" run --verify-llvm --opt=0 "$case_path"
 "$KOVA_BIN" run --verify-llvm --opt=2 "$case_path"
 "$KOVA_BIN" run --verify-llvm --sanitize=mem "$case_path"
-python3 tests/negative/check_notice_tree.py "$KOVA_BIN"
+python3 tests/pure_kova/test_notice_tree.kova "$KOVA_BIN"
 ```
 
 The rejection checks require E0881 for a destructor, E0220 for a wait inside

@@ -8,11 +8,11 @@
 | `EntityStore` Reference | `kova-pl/kova@v0.5.0` — `std/collections/entity_store.kova` |
 | Prototype Module | `x/ui/paragraph_cache_lease.kova` (0 raw pointers, 0 `unsafe`, 0 single-element containers) |
 | Pure-Kova Test Suite | `tests/pure_kova/test_paragraph_cache_lease.kova` (`kova_paragraph_cache_lease_tests`) |
-| Static Redline Gate | `scripts/audit_ui_lifecycle_redlines.py` + `scripts/ui_lifecycle_redline_baseline.json` |
-| Python Regression Tests | `tests/app_infra/test_ui_lifecycle_redlines.py` |
+| Static Redline Gate | `kova check` + `scripts/ui_lifecycle_redline_baseline.json` |
+| Python Regression Tests | `tests/pure_kova/test_ui_manager_m0_contract.kova` |
 
 > **Verification Status Separation**
-> - **Source-Ready & Static-Gate Verified (Sandbox)**: `scripts/check_decpp_budget.py --strict`, `scripts/audit_ui_lifecycle_redlines.py` (`--strict`, `--diff-base`, and baseline ratchet), and `python3 -m unittest tests/app_infra/test_ui_lifecycle_redlines.py -v` all PASS.
+> - **Source-Ready & Static-Gate Verified (Sandbox)**: `scripts/check_decpp_budget.py --strict`, `kova check` (`--strict`, `--diff-base`, and baseline ratchet), and `python3 -m unittest tests/pure_kova/test_ui_manager_m0_contract.kova -v` all PASS.
 > - **Compile & Runtime P99 Verification (MacBook `kova 0.5.0`)**: Sandbox lacks the `kova` compiler binary; run the reproducible commands in Section 4 on a host with `kova 0.5.0` to record frame P99, peak memory, and hit-rate comparison against `x/ui/text_layout.kova`.
 
 ---
@@ -42,7 +42,7 @@
 
 ---
 
-## 3. Static Lifecycle Redline Audit Gate (`scripts/audit_ui_lifecycle_redlines.py`)
+## 3. Static Lifecycle Redline Audit Gate (`kova check`)
 
 Enforces four redlines across `x/ui/**/*.kova`:
 
@@ -79,10 +79,10 @@ Enforces four redlines across `x/ui/**/*.kova`:
 ```bash
 # 1. Static gates (sandbox + CI)
 python3 scripts/check_decpp_budget.py --strict
-python3 scripts/audit_ui_lifecycle_redlines.py --diff-base 7ff00a3370950128d0079156baede3e1212f6666 --targets x/ui tests/pure_kova
-python3 scripts/audit_ui_lifecycle_redlines.py --strict --targets x/ui/paragraph_cache_lease.kova tests/pure_kova/test_paragraph_cache_lease.kova
-python3 scripts/audit_ui_lifecycle_redlines.py
-python3 -m unittest tests/app_infra/test_ui_lifecycle_redlines.py -v
+python3 kova check --diff-base 7ff00a3370950128d0079156baede3e1212f6666 --targets x/ui tests/pure_kova
+python3 kova check --strict --targets x/ui/paragraph_cache_lease.kova tests/pure_kova/test_paragraph_cache_lease.kova
+python3 kova check
+python3 -m unittest tests/pure_kova/test_ui_manager_m0_contract.kova -v
 
 # 2. Pure-Kova compilation & execution (host with kova 0.5.0)
 kova check x/ui/paragraph_cache_lease.kova

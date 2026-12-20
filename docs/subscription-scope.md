@@ -22,7 +22,7 @@ let handled = group.with_callback(write, info, |owner| -> bool {
 ```sh
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_subscription_owner_scope.kova
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_subscription_owner_rollback.kova
-python3 tests/negative/check_subscription_scope.py "$KOVA_BIN"
+python3 tests/pure_kova/test_subscription_owner_scope.kova "$KOVA_BIN"
 ```
 
 作用域测试检查实际图中的活跃 Owner、节点、绑定数量回到基线。它还覆盖内层请求关闭后外层仍能访问子 Owner、退出后只释放一次，以及错误返回与未执行的区别。
