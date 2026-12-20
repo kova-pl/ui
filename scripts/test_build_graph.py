@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ("kova-ui", "kova_ui_sim", "kova_ui_dev_host")
+TOOLS = ("kova-ui", "kova_ui_sim", "kova_ui_dev_host", "kova-studio")
 EXPORTS = (
     "x/ui/ffi/host_abi_exports.kova",
     "x/infra/compositor/scene_core.kova",
