@@ -270,6 +270,7 @@ add_library(kova_ui STATIC
     "${KOVA_DESKTOP_HOST_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
+    src/pal/native_host_contract.cpp
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)
