@@ -6,6 +6,8 @@
 //! - `SceneCore` fixed-slot `OP_SET_COMPOSITE` scroll updates with `stats.dirty_tree == 0`!
 
 import std.collections.{Vec}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
 import x.pal.sys.{kova_pal_calloc, kova_pal_free}
 import x.ui.surfaces.sum_tree.{SumTree}
 import x.ui.surfaces.types.{ScrollAnchorMode}
@@ -634,6 +636,311 @@ fn test_free_scroll_preserves_anchor_mode_on_wheel() -> void {
     assert_msg(abs_f(short_list.scroll_y()) < 0.01, "short list FreeScroll does not jump to bottom when content grows")
 }
 
+fn decode_u16_le(buf: []u8, off: i64) -> u16 {
+    let b0 = builtin.to[u16](buf[off])
+    let b1 = builtin.to[u16](buf[off + 1])
+    return b0 | (b1 << 8)
+}
+
+fn decode_u32_le(buf: []u8, off: i64) -> u32 {
+    let b0 = builtin.to[u32](buf[off])
+    let b1 = builtin.to[u32](buf[off + 1])
+    let b2 = builtin.to[u32](buf[off + 2])
+    let b3 = builtin.to[u32](buf[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn decode_f32_le(buf: []u8, off: i64) -> f32 {
+    return builtin.bitcast[f32](decode_u32_le(buf, off))
+}
+
+fn verify_mount_batch_header(buf: []u8) -> u32 {
+    assert_msg(buf.len() >= 16, "mount batch header >= 16 bytes")
+    let magic = decode_u32_le(buf, 0)
+    let version = decode_u16_le(buf, 4)
+    let byte_size = decode_u32_le(buf, 8)
+    let op_count = decode_u32_le(buf, 12)
+    assert_msg((magic) == (0x31424d4b), "mount batch magic == KMB1")
+    assert_msg((version) == (1), "mount batch version == 1")
+    let expected_bytes: u32 = 16 + op_count * 44
+    assert_msg((byte_size) == (expected_bytes), "header byte_size == 16 + op_count * 44")
+    assert_msg((buf.len()) == (builtin.to[i64](byte_size)), "actual buffer len matches header byte_size")
+    return op_count
+}
+
+fn test_same_slot_height_update_emits_set_bounds_and_exact_op_count() -> void {
+    let vlist = VariableVirtualList.create(
+        10,
+        40.0,
+        640.0,
+        240.0,
+        40.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    defer vlist.destroy()
+
+    let scene = unsafe { kova_scene_create(1) }
+    defer unsafe { kova_scene_destroy(scene) }
+    let stats_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneApplyStatsC]())) }
+    defer unsafe { kova_pal_free(stats_ptr) }
+
+    let mut init_batch = vlist.build_initial_pool_mount_batch(1, 100) ?? { assert_msg(false, "init oom"); return }
+    let rc0 = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(init_batch.as_mut_ptr()),
+        builtin.lossy_to[usize](init_batch.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc0) == (0), "init pool apply rc == 0")
+
+    // Step 1: First scroll update binds visible slots (item 2 -> slot 2 -> node_id 102, height 40.0).
+    let mut b1 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b1 oom"); return }
+    let op_count_1 = verify_mount_batch_header(b1.as_slice())
+    let mut found_init_bounds_102 = false
+    let mut k: i64 = 0
+    while k < builtin.to[i64](op_count_1) {
+        let off = 16 + k * 44
+        let code = b1.as_slice()[off]
+        let nid = decode_u32_le(b1.as_slice(), off + 4)
+        assert_msg(code == 3 || code == 5, "scroll update only emits SET_COMPOSITE or SET_BOUNDS")
+        if code == 5 && nid == 102 {
+            let h = decode_f32_le(b1.as_slice(), off + 20)
+            assert_msg(abs_f(h - 40.0) < 0.01, "initial bound slot 2 height == 40.0")
+            found_init_bounds_102 = true
+        }
+        k = k + 1
+    }
+    assert_msg(found_init_bounds_102, "initial binding emits OP_SET_BOUNDS for node 102")
+    let rc1 = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(b1.as_mut_ptr()),
+        builtin.lossy_to[usize](b1.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc1) == (0), "b1 apply rc == 0")
+
+    // Step 2: Second update with no height change emits zero OP_SET_BOUNDS.
+    let mut b2 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b2 oom"); return }
+    let op_count_2 = verify_mount_batch_header(b2.as_slice())
+    assert_msg((op_count_2) == (16), "steady-state batch has 16 composite ops and 0 bounds ops")
+    k = 0
+    while k < builtin.to[i64](op_count_2) {
+        let off = 16 + k * 44
+        assert_msg((b2.as_slice()[off]) == (3), "steady-state emits only OP_SET_COMPOSITE")
+        k = k + 1
+    }
+
+    // Step 3: Update height of already-bound visible item 2 WITHOUT rebinding!
+    let delta = vlist.update_item_height(2, 135.5)
+    assert_msg(abs_f(delta - 95.5) < 0.01, "update_item_height delta == 95.5")
+
+    let mut b3 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b3 oom"); return }
+    let op_count_3 = verify_mount_batch_header(b3.as_slice())
+    assert_msg((op_count_3) == (17), "height-changed slot adds exactly 1 OP_SET_BOUNDS (16 + 1 == 17)")
+    let mut bounds_count_3: i64 = 0
+    let mut found_updated_bounds_102 = false
+    k = 0
+    while k < builtin.to[i64](op_count_3) {
+        let off = 16 + k * 44
+        let code = b3.as_slice()[off]
+        let nid = decode_u32_le(b3.as_slice(), off + 4)
+        assert_msg(code == 3 || code == 5, "height update batch has zero structural ops")
+        if code == 5 {
+            bounds_count_3 = bounds_count_3 + 1
+            if nid == 102 {
+                let w = decode_f32_le(b3.as_slice(), off + 16)
+                let h = decode_f32_le(b3.as_slice(), off + 20)
+                assert_msg(abs_f(w - 640.0) < 0.01, "updated OP_SET_BOUNDS width == 640.0")
+                assert_msg(abs_f(h - 135.5) < 0.01, "updated OP_SET_BOUNDS height == 135.5")
+                found_updated_bounds_102 = true
+            }
+        }
+        k = k + 1
+    }
+    assert_msg((bounds_count_3) == (1), "exactly 1 OP_SET_BOUNDS emitted for changed item")
+    assert_msg(found_updated_bounds_102, "OP_SET_BOUNDS emitted for same-slot node 102")
+
+    let rc3 = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(b3.as_mut_ptr()),
+        builtin.lossy_to[usize](b3.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc3) == (0), "b3 apply rc == 0")
+    let st3 = unsafe { ptr_load[SceneApplyStatsC](builtin.lossy_to[i64](stats_ptr), 0) }
+    assert_msg((st3.dirty_tree) == (0), "height update keeps dirty_tree == 0")
+    assert_msg((st3.creates) == (0), "height update keeps creates == 0")
+    assert_msg((st3.removes) == (0), "height update keeps removes == 0")
+    assert_msg((st3.moves) == (0), "height update keeps moves == 0")
+    assert_msg((st3.bounds_ops) == (1), "SceneCore applied 1 bounds_op")
+
+    // Step 4: Subsequent update with no new height change emits 0 OP_SET_BOUNDS.
+    let mut b4 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b4 oom"); return }
+    let op_count_4 = verify_mount_batch_header(b4.as_slice())
+    assert_msg((op_count_4) == (16), "committed height recorded: next batch emits 0 OP_SET_BOUNDS")
+
+    // Step 5: Shrinking item 2 to legal 0.0 height also emits OP_SET_BOUNDS(h = 0.0).
+    let delta_zero = vlist.update_item_height(2, 0.0)
+    assert_msg(abs_f(delta_zero + 135.5) < 0.01, "shrink to 0.0 delta == -135.5")
+    let mut b5 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b5 oom"); return }
+    let op_count_5 = verify_mount_batch_header(b5.as_slice())
+    assert_msg((op_count_5) == (17), "shrink to 0.0 emits 1 OP_SET_BOUNDS")
+    let mut found_zero_bounds_102 = false
+    k = 0
+    while k < builtin.to[i64](op_count_5) {
+        let off = 16 + k * 44
+        if b5.as_slice()[off] == 5 && decode_u32_le(b5.as_slice(), off + 4) == 102 {
+            let h = decode_f32_le(b5.as_slice(), off + 20)
+            assert_msg(abs_f(h) < 0.01, "OP_SET_BOUNDS height == 0.0 after shrink")
+            found_zero_bounds_102 = true
+        }
+        k = k + 1
+    }
+    assert_msg(found_zero_bounds_102, "OP_SET_BOUNDS emitted for shrink to 0.0")
+}
+
+fn test_concurrent_interleaved_ops_and_idempotent_destroy() -> void {
+    // Part A: Interleaved append, height update, wheel, and mount batch reads on a live list.
+    // Must NEVER observe a None window, drop height updates, or return bogus -1 / 0.0.
+    let vlist = VariableVirtualList.create(
+        20,
+        40.0,
+        640.0,
+        240.0,
+        40.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    let _ = vlist.build_initial_pool_mount_batch(1, 200)
+
+    let tasks = TaskMgr.new(4)
+    defer tasks.destroy()
+
+    let v_append = vlist
+    assert_msg(tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 40 {
+            let idx = v_append.append_item(builtin.lossy_to[u64](1000 + i), 30.0)
+            assert_msg(idx >= 0, "concurrent append_item never returns bogus -1")
+            i = i + 1
+        }
+    }).is_ok(), "spawn append worker")
+
+    let v_height = vlist
+    assert_msg(tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 20 {
+            let d = v_height.update_item_height(i, 65.0)
+            assert_msg(abs_f(d - 25.0) < 0.01, "concurrent update_item_height never lost or bogus 0.0")
+            i = i + 1
+        }
+    }).is_ok(), "spawn height worker")
+
+    let v_wheel = vlist
+    assert_msg(tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 40 {
+            let delta: f32 = if (i % 2) == 0 { 15.0 } else { -12.0 }
+            let _ = v_wheel.scroll_by_wheel(delta)
+            let vr = v_wheel.visible_range()
+            assert_msg(vr.end_index >= vr.first_index, "concurrent visible_range coherent")
+            let _ = v_wheel.child_viewport_window(0)
+            let _ = v_wheel.sum_tree_len()
+            i = i + 1
+        }
+    }).is_ok(), "spawn wheel worker")
+
+    let v_batch = vlist
+    assert_msg(tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 20 {
+            let batch_opt = v_batch.build_scroll_update_mount_batch()
+            if let Some(batch) = batch_opt {
+                let _ = verify_mount_batch_header(batch.as_slice())
+            } else {
+                assert_msg(false, "live concurrent build_scroll_update_mount_batch never returns None")
+            }
+            i = i + 1
+        }
+    }).is_ok(), "spawn batch worker")
+
+    assert_msg(tasks.join(Deadline.none()), "join concurrent live workers")
+    assert_msg((vlist.len()) == (60), "all 40 concurrent appends preserved (20 + 40 == 60)")
+    assert_msg((vlist.sum_tree_len()) == (60), "sum_tree_len == 60 after concurrent appends")
+    let mut hi: i64 = 0
+    while hi < 20 {
+        assert_msg(abs_f(vlist.item_height(hi) - 65.0) < 0.01, "all 20 concurrent height updates preserved")
+        hi = hi + 1
+    }
+
+    // Idempotent destroy and safe post-destroy reads (no bare SumTree access).
+    vlist.destroy()
+    vlist.destroy()
+    assert_msg((vlist.len()) == (0), "post-destroy len == 0")
+    assert_msg((vlist.sum_tree_len()) == (0), "post-destroy sum_tree_len == 0")
+    assert_msg(abs_f(vlist.item_height(0)) < 0.01, "post-destroy item_height == 0.0")
+    assert_msg(abs_f(vlist.item_top_y(0)) < 0.01, "post-destroy item_top_y == 0.0")
+    assert_msg((vlist.visible_range().end_index) == (0), "post-destroy visible_range empty")
+    assert_msg(abs_f(vlist.update_item_height(0, 99.0)) < 0.01, "post-destroy update_item_height returns 0.0")
+    assert_msg((vlist.append_item(9999, 20.0)) == (-1), "post-destroy append_item returns -1")
+    assert_msg(vlist.build_scroll_update_mount_batch().is_none(), "post-destroy batch returns None")
+
+    // Part B: Concurrent append, height update, wheel, and destroy racing together.
+    let vlist2 = VariableVirtualList.create(
+        16,
+        32.0,
+        640.0,
+        240.0,
+        32.0,
+        16,
+        ScrollAnchorMode.FollowBottom { detach_threshold_px: 8.0 },
+    )
+    let tasks2 = TaskMgr.new(4)
+    defer tasks2.destroy()
+
+    let v2_append = vlist2
+    assert_msg(tasks2.spawn(move || {
+        let mut i: i64 = 0
+        while i < 30 {
+            let _ = v2_append.append_item(builtin.lossy_to[u64](2000 + i), 28.0)
+            i = i + 1
+        }
+    }).is_ok(), "spawn race append worker")
+
+    let v2_height = vlist2
+    assert_msg(tasks2.spawn(move || {
+        let mut i: i64 = 0
+        while i < 30 {
+            let _ = v2_height.update_item_height(i % 16, 48.0)
+            i = i + 1
+        }
+    }).is_ok(), "spawn race height worker")
+
+    let v2_wheel = vlist2
+    assert_msg(tasks2.spawn(move || {
+        let mut i: i64 = 0
+        while i < 30 {
+            let _ = v2_wheel.scroll_by_wheel(-10.0)
+            let _ = v2_wheel.visible_range()
+            let _ = v2_wheel.item_height(0)
+            let _ = v2_wheel.sum_tree_len()
+            i = i + 1
+        }
+    }).is_ok(), "spawn race wheel worker")
+
+    let v2_destroy = vlist2
+    assert_msg(tasks2.spawn(move || {
+        v2_destroy.destroy()
+        v2_destroy.destroy()
+    }).is_ok(), "spawn race destroy worker")
+
+    assert_msg(tasks2.join(Deadline.none()), "join concurrent destroy race workers")
+    vlist2.destroy()
+    assert_msg((vlist2.len()) == (0), "post-race destroy len == 0")
+    assert_msg((vlist2.sum_tree_len()) == (0), "post-race destroy sum_tree_len == 0")
+}
+
 fn main() -> void {
     test_sum_tree_100k()
     test_bidirectional_anchoring_and_wheel_detach()
@@ -643,4 +950,6 @@ fn main() -> void {
     test_anchor_stability_across_remove_prepend_and_zero_heights()
     test_cumulative_wheel_detach_and_no_snap_back()
     test_free_scroll_preserves_anchor_mode_on_wheel()
+    test_same_slot_height_update_emits_set_bounds_and_exact_op_count()
+    test_concurrent_interleaved_ops_and_idempotent_destroy()
 }
