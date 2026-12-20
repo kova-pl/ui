@@ -1,10 +1,18 @@
 #include "kova/ffi/kova_ui_host_abi.h"
+#include "kova/pal/kova_sys_pal.h"
 #include <array>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -14,11 +22,17 @@ void* kova_transfer_read(uintptr_t endpoint);
 int64_t kova_transfer_poll(void* ticket);
 int32_t kova_transfer_copy(void* ticket, uint8_t* out, size_t size);
 void kova_transfer_destroy(void* ticket);
+int64_t kova_ui_hatch_publish(uint64_t view_ptr, uint32_t kind);
+bool kova_ui_hatch_revoke(int64_t generation);
+int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind);
+uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind);
+void kova_ui_hatch_release(int64_t lease);
 }
 
 namespace {
 void check(bool cond, const char* msg) { if (!cond) throw std::runtime_error(msg); }
 void set_alloc_fail_on(uintptr_t nth) { *kova_pal_global_slot(3) = nth; }
+void set_pal_alloc_fail_on(uintptr_t nth) { *kova_pal_global_slot(6) = nth; }
 uintptr_t alloc_count() { return *kova_pal_global_slot(4); }
 uintptr_t free_count() { return *kova_pal_global_slot(5); }
 
@@ -32,6 +46,19 @@ void check_clip(const std::array<uint8_t, 13>& expected, const char* msg) {
     void* rt = kova_transfer_read(1);
     check(rt != nullptr && kova_transfer_poll(rt) == 13 && kova_transfer_copy(rt, out.data(), out.size()) == 1 && out == expected, msg);
     kova_transfer_destroy(rt);
+}
+
+std::vector<uint8_t> make_kvt1_payload(size_t total_len, uint8_t fill) {
+    std::vector<uint8_t> buf(total_len, fill);
+    buf[0] = 'K';
+    buf[1] = 'V';
+    buf[2] = 'T';
+    buf[3] = '1';
+    buf[4] = 1;
+    buf[5] = 0;
+    buf[6] = 0;
+    buf[7] = 0;
+    return buf;
 }
 
 void test_hybrid_drawn_vertical_slice_c_abi() {
@@ -138,11 +165,388 @@ void test_alloc_failure_atomicity() {
     check(alloc_count() == ta + 8 && free_count() == tf + 8, "transfer replace & read parity");
     set_alloc_fail_on(0);
 }
+
+void test_hatch_concurrent_init_and_oom() {
+    set_alloc_fail_on(0);
+    // Hatch registry starts uninitialized in slot 0.
+    check(*kova_pal_global_slot(0) == 0, "hatch slot starts uninitialized");
+    check(!kova_ui_hatch_revoke(1), "revoke before init");
+    check(kova_ui_hatch_acquire(1, 1) == 0, "acquire before init");
+    check(kova_ui_hatch_resolve(1, 1) == 0, "resolve before init");
+    kova_ui_hatch_release(1);
+    check(*kova_pal_global_slot(0) == 0, "read-only hatch ops do not allocate");
+
+    set_alloc_fail_on(1);
+    check(kova_ui_hatch_publish(0x1000u, 1u) == 0, "hatch init OOM returns 0 without null deref");
+    check(*kova_pal_global_slot(0) == 0, "hatch slot remains null after init OOM");
+    set_alloc_fail_on(0);
+
+    constexpr int kThreads = 8;
+    constexpr int kIters = 40;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<bool> failed{false};
+    std::vector<std::vector<int64_t>> thread_ids(kThreads);
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            int64_t last_gen = 0;
+            for (int i = 0; i < kIters; ++i) {
+                const uint64_t ptr = 0x100000ull + static_cast<uint64_t>(t * 1000 + i + 1);
+                const uint32_t kind = static_cast<uint32_t>((t % 3) + 1);
+                const int64_t gen = kova_ui_hatch_publish(ptr, kind);
+                if (gen <= last_gen) { failed.store(true, std::memory_order_relaxed); return; }
+                last_gen = gen;
+                thread_ids[t].push_back(gen);
+
+                const int64_t lease = kova_ui_hatch_acquire(gen, kind);
+                if (lease <= gen) { failed.store(true, std::memory_order_relaxed); return; }
+                last_gen = lease;
+                thread_ids[t].push_back(lease);
+
+                if (kova_ui_hatch_resolve(lease, kind) != ptr) { failed.store(true, std::memory_order_relaxed); return; }
+                if (kova_ui_hatch_resolve(lease, kind + 10u) != 0) { failed.store(true, std::memory_order_relaxed); return; }
+                kova_ui_hatch_release(lease);
+                if (kova_ui_hatch_resolve(lease, kind) != 0) { failed.store(true, std::memory_order_relaxed); return; }
+                if (!kova_ui_hatch_revoke(gen)) { failed.store(true, std::memory_order_relaxed); return; }
+                if (kova_ui_hatch_revoke(gen)) { failed.store(true, std::memory_order_relaxed); return; }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+
+    check(!failed.load(std::memory_order_acquire), "concurrent hatch ops failed");
+    check(*kova_pal_global_slot(0) != 0, "hatch slot initialized");
+    std::set<int64_t> unique_ids;
+    for (const auto& ids : thread_ids) {
+        for (int64_t id : ids) {
+            check(id > 0, "positive hatch generation");
+            check(unique_ids.insert(id).second, "duplicate hatch generation under concurrency");
+        }
+    }
+    check(unique_ids.size() == static_cast<size_t>(kThreads * kIters * 2), "all hatch generations accounted for");
+}
+
+void test_transfer_concurrent_read_write() {
+    set_alloc_fail_on(0);
+    const std::vector<uint8_t> short_payload = make_kvt1_payload(24, 'S');
+    const std::vector<uint8_t> long_payload = make_kvt1_payload(2048, 'L');
+    void* seed = kova_transfer_write(1, short_payload.data(), short_payload.size());
+    check(seed != nullptr && kova_transfer_poll(seed) == 0, "seed concurrent transfer");
+    kova_transfer_destroy(seed);
+
+    const uintptr_t base_diff = alloc_count() - free_count();
+    constexpr int kWriters = 4;
+    constexpr int kReaders = 4;
+    constexpr int kIters = 200;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kWriters + kReaders);
+
+    for (int w = 0; w < kWriters; ++w) {
+        threads.emplace_back([&, w]() {
+            for (int i = 0; i < kIters; ++i) {
+                const auto& src = ((w + i) % 2 == 0) ? short_payload : long_payload;
+                void* tk = kova_transfer_write(1, src.data(), src.size());
+                if (!tk || kova_transfer_poll(tk) != 0) {
+                    failed.store(true, std::memory_order_relaxed);
+                    if (tk) kova_transfer_destroy(tk);
+                    return;
+                }
+                kova_transfer_destroy(tk);
+            }
+        });
+    }
+    for (int r = 0; r < kReaders; ++r) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < kIters; ++i) {
+                void* tk = kova_transfer_read(1);
+                if (!tk) { failed.store(true, std::memory_order_relaxed); return; }
+                const int64_t len = kova_transfer_poll(tk);
+                if (len != static_cast<int64_t>(short_payload.size()) &&
+                    len != static_cast<int64_t>(long_payload.size())) {
+                    kova_transfer_destroy(tk);
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                std::vector<uint8_t> out(static_cast<size_t>(len), 0);
+                const int32_t ok = kova_transfer_copy(tk, out.data(), out.size());
+                kova_transfer_destroy(tk);
+                const auto& expected = (out.size() == short_payload.size()) ? short_payload : long_payload;
+                if (ok != 1 || out != expected) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    check(!failed.load(std::memory_order_acquire), "concurrent transfer read/write consistency");
+    check((alloc_count() - free_count()) == base_diff, "concurrent transfer exact single-free parity");
+}
+
+void test_dimension_bounds_and_oversized_canvas() {
+    set_alloc_fail_on(0);
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    const float ninf_v = -std::numeric_limits<float>::infinity();
+
+    check(kova_ui_host_create(nan_v, 100.0f) == nullptr, "reject NaN viewport_w");
+    check(kova_ui_host_create(100.0f, nan_v) == nullptr, "reject NaN viewport_h");
+    check(kova_ui_host_create(inf_v, 100.0f) == nullptr, "reject +Inf viewport_w");
+    check(kova_ui_host_create(100.0f, ninf_v) == nullptr, "reject -Inf viewport_h");
+    check(kova_ui_host_create(0.0f, 100.0f) == nullptr, "reject 0 viewport_w");
+    check(kova_ui_host_create(-10.0f, 100.0f) == nullptr, "reject negative viewport_w");
+    check(kova_ui_host_create(100000.0f, 100.0f) == nullptr, "reject oversized viewport_w");
+    check(kova_ui_host_create(100.0f, 100000.0f) == nullptr, "reject oversized viewport_h");
+
+    kova_ui_host_t* host = kova_ui_host_create(20000.0f, 20000.0f);
+    check(host != nullptr, "create large finite host");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 20000.0f, 20000.0f, 0.0f, 0.0f, 0.0f, false, "Root", nullptr};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d);
+    check(root != KOVA_UI_NO_NODE, "mount root");
+
+    const kova_ui_node_desc_c_t bad_nan_w{KOVA_UI_PRIM_VIEW, 0, 0, nan_v, 10.0f, 0.0f, 0.0f, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_inf_h{KOVA_UI_PRIM_VIEW, 0, 0, 10.0f, inf_v, 0.0f, 0.0f, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_neg_w{KOVA_UI_PRIM_VIEW, 0, 0, -1.0f, 10.0f, 0.0f, 0.0f, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_huge_w{KOVA_UI_PRIM_VIEW, 0, 0, 100000.0f, 10.0f, 0.0f, 0.0f, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_flex{KOVA_UI_PRIM_VIEW, 0, 0, 10.0f, 10.0f, nan_v, 0.0f, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_gap{KOVA_UI_PRIM_VIEW, 0, 0, 10.0f, 10.0f, 0.0f, inf_v, 0.0f, false, "Bad", nullptr};
+    const kova_ui_node_desc_c_t bad_pad{KOVA_UI_PRIM_VIEW, 0, 0, 10.0f, 10.0f, 0.0f, 0.0f, -2.0f, false, "Bad", nullptr};
+    check(kova_ui_host_mount_node(host, root, &bad_nan_w) == KOVA_UI_NO_NODE, "reject NaN node width");
+    check(kova_ui_host_mount_node(host, root, &bad_inf_h) == KOVA_UI_NO_NODE, "reject Inf node height");
+    check(kova_ui_host_mount_node(host, root, &bad_neg_w) == KOVA_UI_NO_NODE, "reject negative node width");
+    check(kova_ui_host_mount_node(host, root, &bad_huge_w) == KOVA_UI_NO_NODE, "reject oversized node width");
+    check(kova_ui_host_mount_node(host, root, &bad_flex) == KOVA_UI_NO_NODE, "reject NaN flex_grow");
+    check(kova_ui_host_mount_node(host, root, &bad_gap) == KOVA_UI_NO_NODE, "reject Inf gap");
+    check(kova_ui_host_mount_node(host, root, &bad_pad) == KOVA_UI_NO_NODE, "reject negative padding");
+
+    const kova_ui_node_desc_c_t huge_dim_cvs{KOVA_UI_PRIM_CANVAS, 0, 6, 20000.0f, 100.0f, 0.0f, 0.0f, 0.0f, false, "HugeDim", nullptr};
+    const kova_ui_node_desc_c_t huge_px_cvs{KOVA_UI_PRIM_CANVAS, 0, 6, 16384.0f, 16384.0f, 0.0f, 0.0f, 0.0f, false, "HugePx", nullptr};
+    const kova_ui_node_desc_c_t ok_cvs{KOVA_UI_PRIM_CANVAS, 0, 6, 64.0f, 64.0f, 0.0f, 0.0f, 0.0f, false, "OkCvs", nullptr};
+    const uint32_t c_huge_dim = kova_ui_host_mount_node(host, root, &huge_dim_cvs);
+    const uint32_t c_huge_px = kova_ui_host_mount_node(host, root, &huge_px_cvs);
+    const uint32_t c_ok = kova_ui_host_mount_node(host, root, &ok_cvs);
+    check(c_huge_dim && c_huge_px && c_ok && kova_ui_host_commit(host) == 1, "mount & commit canvases");
+
+    const uintptr_t a_before = alloc_count();
+    check(!kova_ui_host_paint_drawn_bars(host, c_huge_dim, {1, 2, 3, 255}, nullptr, 0), "reject >MAX_CANVAS_DIM canvas");
+    check(!kova_ui_host_paint_drawn_bars(host, c_huge_px, {1, 2, 3, 255}, nullptr, 0), "reject >MAX_CANVAS_PIXELS canvas");
+    check(alloc_count() == a_before, "oversized canvases do not allocate");
+
+    const kova_ui_draw_bar_c_t valid_bar{{4.0f, 4.0f, 20.0f, 20.0f}, {11, 22, 33, 255}, 0.0f, "ok"};
+    check(kova_ui_host_paint_drawn_bars(host, c_ok, {5, 6, 7, 255}, &valid_bar, 1), "paint valid canvas");
+    check_px(host, c_ok, 10, 10, 11, 22, 33, "valid bar pixel");
+
+    const kova_ui_draw_bar_c_t nan_bar{{nan_v, 4.0f, 10.0f, 10.0f}, {99, 99, 99, 255}, 0.0f, "nan"};
+    const kova_ui_draw_bar_c_t inf_bar{{4.0f, 4.0f, inf_v, 10.0f}, {99, 99, 99, 255}, 0.0f, "inf"};
+    check(!kova_ui_host_paint_drawn_bars(host, c_ok, {8, 9, 10, 255}, &nan_bar, 1), "reject NaN bar");
+    check(!kova_ui_host_paint_drawn_bars(host, c_ok, {8, 9, 10, 255}, &inf_bar, 1), "reject Inf bar");
+    check_px(host, c_ok, 10, 10, 11, 22, 33, "previous surface preserved after invalid bar");
+
+    kova_ui_rgba_c_t px{};
+    check(!kova_ui_host_sample_drawn_pixel(host, c_ok, -1, 0, &px), "oob x < 0");
+    check(!kova_ui_host_sample_drawn_pixel(host, c_ok, 0, -1, &px), "oob y < 0");
+    check(!kova_ui_host_sample_drawn_pixel(host, c_ok, 64, 0, &px), "oob x >= w");
+    check(!kova_ui_host_sample_drawn_pixel(host, c_ok, 0, 64, &px), "oob y >= h");
+    check(!kova_ui_host_sample_drawn_pixel(host, c_ok, INT_MAX, INT_MAX, &px), "oob INT_MAX");
+
+    uint32_t hit = 999u;
+    check(kova_ui_host_hit_test(host, nan_v, 10.0f) == KOVA_UI_NO_NODE, "hit_test rejects NaN");
+    check(kova_ui_host_hit_test(host, 10.0f, inf_v) == KOVA_UI_NO_NODE, "hit_test rejects Inf");
+    check(!kova_ui_host_click_at(host, nan_v, 10.0f, &hit) && hit == KOVA_UI_NO_NODE, "click_at rejects NaN");
+
+    kova_ui_host_destroy(host);
+}
+
+void test_pal_atomic_write_truncation_and_concurrency() {
+    set_pal_alloc_fail_on(0);
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+        ("kova_pal_atomic_test_" + std::to_string(static_cast<long long>(kova_pal_proc_pid())));
+    (void)kova_pal_fs_remove_all(base.string().c_str());
+    check(kova_pal_fs_mkdir_p(base.string().c_str()), "mkdir atomic test dir");
+
+    const fs::path sentinel_path = base / "sentinel.txt";
+    const std::string sentinel_data = "SENTINEL_ORIGINAL";
+    check(kova_pal_fs_write_atomic(sentinel_path.string().c_str(),
+                                   reinterpret_cast<const uint8_t*>(sentinel_data.data()),
+                                   sentinel_data.size()),
+          "seed sentinel file");
+
+    // Failing atomic writes must never delete or corrupt the existing target.
+    check(!kova_pal_fs_write_atomic(sentinel_path.string().c_str(), nullptr, 8), "null data with len > 0 fails");
+    check(!kova_pal_fs_write_atomic((base.string() + "/").c_str(),
+                                    reinterpret_cast<const uint8_t*>("x"), 1),
+          "trailing slash target fails");
+
+    // Path exceeding old 4096-byte fixed buffer must fail cleanly without truncating onto sentinel.
+    std::string huge_path = sentinel_path.string();
+    huge_path.append(4200, 'a');
+    check(!kova_pal_fs_write_atomic(huge_path.c_str(),
+                                    reinterpret_cast<const uint8_t*>("overwrite"), 9),
+          "oversized path fails cleanly without truncation");
+
+    // OOM during atomic write must fail without touching sentinel.
+    set_pal_alloc_fail_on(1);
+    check(!kova_pal_fs_write_atomic(sentinel_path.string().c_str(),
+                                    reinterpret_cast<const uint8_t*>("oom1"), 4),
+          "atomic write OOM 1 fails");
+    set_pal_alloc_fail_on(2);
+    check(!kova_pal_fs_write_atomic(sentinel_path.string().c_str(),
+                                    reinterpret_cast<const uint8_t*>("oom2"), 4),
+          "atomic write OOM 2 fails");
+    set_pal_alloc_fail_on(0);
+
+    size_t slen = 0;
+    uint8_t* sbuf = kova_pal_fs_read_file(sentinel_path.string().c_str(), &slen);
+    check(sbuf != nullptr && slen == sentinel_data.size() &&
+              std::string_view(reinterpret_cast<const char*>(sbuf), slen) == sentinel_data,
+          "sentinel target preserved after all failed atomic writes");
+    kova_pal_free(sbuf);
+
+    // Same-process concurrent atomic writes to the exact same path.
+    const fs::path shared_path = base / "shared.bin";
+    constexpr int kThreads = 8;
+    constexpr int kIters = 40;
+    constexpr size_t kPayloadLen = 1024;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> writers;
+    writers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < kIters; ++i) {
+                const uint8_t tag = static_cast<uint8_t>(0x20 + ((t * 17 + i) & 0x5f));
+                std::vector<uint8_t> payload(kPayloadLen, tag);
+                if (!kova_pal_fs_write_atomic(shared_path.string().c_str(), payload.data(), payload.size())) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& w : writers) w.join();
+    check(!failed.load(std::memory_order_acquire), "concurrent atomic writes all succeeded");
+
+    size_t rlen = 0;
+    uint8_t* rbuf = kova_pal_fs_read_file(shared_path.string().c_str(), &rlen);
+    check(rbuf != nullptr && rlen == kPayloadLen, "shared file has full payload length");
+    for (size_t i = 1; i < rlen; ++i) {
+        check(rbuf[i] == rbuf[0], "shared file payload is not torn");
+    }
+    kova_pal_free(rbuf);
+
+    // Ensure no leftover temp files remain.
+    char* listing = kova_pal_fs_list_dir_lines(base.string().c_str());
+    check(listing != nullptr && std::string_view(listing).find(".kova-tmp-") == std::string_view::npos,
+          "no leftover temp files after concurrent atomic writes");
+    kova_pal_free(listing);
+    check(kova_pal_fs_remove_all(base.string().c_str()), "cleanup atomic test dir");
+}
+
+void test_pal_oom_injection() {
+    set_pal_alloc_fail_on(0);
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+        ("kova_pal_oom_test_" + std::to_string(static_cast<long long>(kova_pal_proc_pid())));
+    (void)kova_pal_fs_remove_all(base.string().c_str());
+    check(kova_pal_fs_mkdir_p(base.string().c_str()), "mkdir oom test dir");
+
+    // Populate >1024 bytes of filenames so list_dir_lines triggers realloc.
+    for (int i = 0; i < 60; ++i) {
+        const fs::path f = base / ("entry_file_name_for_realloc_test_" + std::to_string(i) + ".txt");
+        check(kova_pal_fs_write_file(f.string().c_str(), reinterpret_cast<const uint8_t*>("x"), 1, false), "seed dir entry");
+    }
+    set_pal_alloc_fail_on(1);
+    check(kova_pal_fs_list_dir_lines(base.string().c_str()) == nullptr, "list_dir initial malloc OOM");
+    set_pal_alloc_fail_on(2);
+    check(kova_pal_fs_list_dir_lines(base.string().c_str()) == nullptr, "list_dir realloc OOM");
+    set_pal_alloc_fail_on(0);
+    char* listing = kova_pal_fs_list_dir_lines(base.string().c_str());
+    check(listing != nullptr && std::strlen(listing) > 1024, "list_dir succeeds after OOM");
+    kova_pal_free(listing);
+
+    // Test read_file OOM on initial malloc and realloc (>4096 bytes).
+    const fs::path big_file = base / "big.bin";
+    const std::vector<uint8_t> big_data(6000, 0x5Au);
+    check(kova_pal_fs_write_file(big_file.string().c_str(), big_data.data(), big_data.size(), false), "write big file");
+    size_t out_len = 123;
+    set_pal_alloc_fail_on(1);
+    check(kova_pal_fs_read_file(big_file.string().c_str(), &out_len) == nullptr && out_len == 0, "read_file malloc OOM");
+    out_len = 123;
+    set_pal_alloc_fail_on(2);
+    check(kova_pal_fs_read_file(big_file.string().c_str(), &out_len) == nullptr && out_len == 0, "read_file realloc OOM");
+    set_pal_alloc_fail_on(0);
+    uint8_t* read_back = kova_pal_fs_read_file(big_file.string().c_str(), &out_len);
+    check(read_back != nullptr && out_len == big_data.size(), "read_file succeeds after OOM");
+    kova_pal_free(read_back);
+
+    // Test PNG encoder OOM injection.
+    const std::array<uint8_t, 64> rgba{};
+    out_len = 99;
+    set_pal_alloc_fail_on(1);
+    check(kova_pal_encode_png_rgba(rgba.data(), 4, 4, &out_len) == nullptr && out_len == 0, "png scan malloc OOM");
+    out_len = 99;
+    set_pal_alloc_fail_on(2);
+    check(kova_pal_encode_png_rgba(rgba.data(), 4, 4, &out_len) == nullptr && out_len == 0, "png out malloc OOM");
+    set_pal_alloc_fail_on(0);
+    uint8_t* png = kova_pal_encode_png_rgba(rgba.data(), 4, 4, &out_len);
+    check(png != nullptr && out_len > 8, "png encode succeeds after OOM");
+    kova_pal_free(png);
+
+#if !defined(_WIN32)
+    // Test proc_exec_capture stdout & stderr OOM cleanup paths (initial malloc + realloc).
+    const char* argv[] = {
+        "/bin/sh",
+        "-c",
+        "head -c 6000 /dev/zero | tr '\\0' 'O'; head -c 6000 /dev/zero | tr '\\0' 'E' >&2",
+        nullptr,
+    };
+    for (uintptr_t fail_nth = 1; fail_nth <= 4; ++fail_nth) {
+        uint8_t* out_s = reinterpret_cast<uint8_t*>(0x1);
+        uint8_t* err_s = reinterpret_cast<uint8_t*>(0x1);
+        size_t out_n = 77, err_n = 88;
+        set_pal_alloc_fail_on(fail_nth);
+        const int32_t rc = kova_pal_proc_exec_capture(argv, nullptr, nullptr, &out_s, &out_n, &err_s, &err_n);
+        check(rc == -1 && out_s == nullptr && out_n == 0 && err_s == nullptr && err_n == 0,
+              "proc_exec_capture OOM cleans up stdout/stderr and returns -1");
+    }
+    set_pal_alloc_fail_on(0);
+    {
+        uint8_t* out_s = nullptr;
+        uint8_t* err_s = nullptr;
+        size_t out_n = 0, err_n = 0;
+        const int32_t rc = kova_pal_proc_exec_capture(argv, nullptr, nullptr, &out_s, &out_n, &err_s, &err_n);
+        check(rc == 0 && out_s != nullptr && out_n == 6000 && err_s != nullptr && err_n == 6000,
+              "proc_exec_capture succeeds after OOM");
+        kova_pal_free(out_s);
+        kova_pal_free(err_s);
+    }
+#endif
+
+    set_pal_alloc_fail_on(0);
+    check(kova_pal_fs_remove_all(base.string().c_str()), "cleanup oom test dir");
+}
 } // namespace
 
 int main() {
     test_hybrid_drawn_vertical_slice_c_abi();
     test_alloc_failure_atomicity();
+    test_hatch_concurrent_init_and_oom();
+    test_transfer_concurrent_read_write();
+    test_dimension_bounds_and_oversized_canvas();
+    test_pal_atomic_write_truncation_and_concurrency();
+    test_pal_oom_injection();
     std::puts("Thin native host C ABI & KOV-945 hybrid drawn slice tests PASS");
     return 0;
 }
