@@ -18,11 +18,11 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import tempfile
 import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -37,6 +37,41 @@ def discover_default_kova_bin() -> pathlib.Path | None:
     if which_bin:
         return pathlib.Path(which_bin).resolve()
     return None
+
+
+def _validate_relative_path(relative_path: str) -> pathlib.Path | None:
+    """Validates a worktree-relative file path without rejecting '..' substrings in filenames."""
+    if not relative_path or "\x00" in relative_path:
+        return None
+    normalized = relative_path.replace("\\", "/")
+    if normalized.startswith("/") or normalized.endswith("/"):
+        return None
+    rel_posix = pathlib.PurePosixPath(normalized)
+    if rel_posix.is_absolute() or not rel_posix.parts:
+        return None
+    if any(part in ("", "..") for part in rel_posix.parts):
+        return None
+    rel_path = pathlib.Path(*rel_posix.parts)
+    if rel_path.is_absolute() or rel_path == pathlib.Path("."):
+        return None
+    return rel_path
+
+
+def _resolve_within_root(
+    root: pathlib.Path, relative_path: str
+) -> tuple[pathlib.Path | None, str | None]:
+    """Resolves `relative_path` under `root`, rejecting escapes and out-of-root symlinks."""
+    rel_path = _validate_relative_path(relative_path)
+    if rel_path is None:
+        return (None, f"declared file escapes worktree_root: {relative_path}")
+    try:
+        resolved_root = root.resolve(strict=False)
+        resolved = (root / rel_path).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return (None, f"failed to resolve path {relative_path}: {exc}")
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        return (None, f"declared file escapes worktree_root: {relative_path}")
+    return (resolved, None)
 
 
 @dataclasses.dataclass
@@ -98,6 +133,28 @@ class UiEditBatchBuildAdapter:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _reject_before_submit(
+        self,
+        *,
+        batch_id: str,
+        trigger_kind: str,
+        rejection_code: str,
+        diagnostic: str,
+    ) -> tuple[dict[str, Any], pathlib.Path | None]:
+        ns = getattr(self.session, "namespace", None)
+        return (
+            {
+                "stage": "rejected",
+                "rejectionCode": rejection_code,
+                "diagnostic": diagnostic,
+                "batchId": batch_id,
+                "triggerKind": trigger_kind,
+                "worktreeId": getattr(ns, "worktree_id", ""),
+                "applicationRunId": getattr(ns, "application_run_id", ""),
+            },
+            None,
+        )
+
     def _stage_frozen_snapshot(
         self,
         batch_seq: int,
@@ -108,14 +165,23 @@ class UiEditBatchBuildAdapter:
         if snap_dir.exists():
             shutil.rmtree(snap_dir)
         snap_dir.mkdir(parents=True, exist_ok=True)
+        snap_root = snap_dir.resolve()
         wt_root = pathlib.Path(self.session.namespace.worktree_root)
         for rel in declared_files:
-            dst = snap_dir / rel
+            rel_path = _validate_relative_path(rel)
+            if rel_path is None:
+                raise ValueError(f"declared file escapes worktree_root: {rel}")
+            resolved_src, err = _resolve_within_root(wt_root, rel)
+            if err is not None or resolved_src is None:
+                raise ValueError(err or f"declared file escapes worktree_root: {rel}")
+            dst = (snap_dir / rel_path).resolve(strict=False)
+            if dst == snap_root or not dst.is_relative_to(snap_root):
+                raise ValueError(f"staged file escapes snapshot root: {rel}")
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if inline_files and rel in inline_files:
-                dst.write_text(inline_files[rel], encoding="utf-8")
+            if inline_files is not None and rel in inline_files:
+                dst.write_bytes(inline_files[rel].encode("utf-8"))
             else:
-                dst.write_bytes((wt_root / rel).read_bytes())
+                dst.write_bytes(resolved_src.read_bytes())
         return snap_dir
 
     def _compile_frozen_snapshot(
@@ -170,51 +236,103 @@ class UiEditBatchBuildAdapter:
         is_checkpoint: bool = False,
     ) -> tuple[dict[str, Any], pathlib.Path | None]:
         """Freezes the edit batch on the host and stages a matching frozen snapshot dir."""
+        if not declared_files:
+            return self._reject_before_submit(
+                batch_id=batch_id,
+                trigger_kind=trigger_kind,
+                rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                diagnostic="declared_files must not be empty",
+            )
+
+        wt_root = pathlib.Path(self.session.namespace.worktree_root)
+        captured_inline: dict[str, str] = {}
+        for rel in declared_files:
+            resolved, err = _resolve_within_root(wt_root, rel)
+            if err is not None or resolved is None:
+                return self._reject_before_submit(
+                    batch_id=batch_id,
+                    trigger_kind=trigger_kind,
+                    rejection_code="CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED",
+                    diagnostic=err or f"declared file escapes worktree_root: {rel}",
+                )
+            if inline_files is not None and rel in inline_files:
+                captured_inline[rel] = inline_files[rel]
+            else:
+                if not resolved.is_file():
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=f"missing declared file in multi-file edit batch: {rel}",
+                    )
+                try:
+                    captured_inline[rel] = resolved.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=f"unreadable declared file in multi-file edit batch: {rel} ({exc})",
+                    )
+
         params: dict[str, Any] = {
             "batchId": batch_id,
             "triggerKind": trigger_kind,
             "expectedBaseRevision": expected_base_revision,
             "declaredFiles": list(declared_files),
+            "inlineFiles": [
+                {"relativePath": k, "content": v} for k, v in sorted(captured_inline.items())
+            ],
             "resourceRelativePath": resource_relative_path,
             "targetTriple": self.target_triple,
             "abiTag": self.abi_tag,
             "configFingerprint": config_fingerprint,
             "isCheckpoint": bool(is_checkpoint),
         }
-        if inline_files:
-            params["inlineFiles"] = [
-                {"relativePath": k, "content": v} for k, v in sorted(inline_files.items())
-            ]
-        if inline_resource_content is not None:
-            params["inlineResourceContent"] = inline_resource_content
 
-        # Stage local frozen copy BEFORE returning so subsequent workspace mutations never affect compile!
-        wt_root = pathlib.Path(self.session.namespace.worktree_root)
-        captured_inline: dict[str, str] = {}
-        can_stage = True
-        for rel in declared_files:
-            if inline_files and rel in inline_files:
-                captured_inline[rel] = inline_files[rel]
+        if resource_relative_path:
+            resolved_res, res_err = _resolve_within_root(wt_root, resource_relative_path)
+            if res_err is not None or resolved_res is None:
+                return self._reject_before_submit(
+                    batch_id=batch_id,
+                    trigger_kind=trigger_kind,
+                    rejection_code="CROSS_WORKTREE_WRITABLE_ARTIFACT_REJECTED",
+                    diagnostic=f"resource file escapes worktree_root: {resource_relative_path}",
+                )
+            if inline_resource_content is not None:
+                params["inlineResourceContent"] = inline_resource_content
             else:
-                p = wt_root / rel
-                if not p.is_file() or ".." in rel or pathlib.Path(rel).is_absolute():
-                    can_stage = False
-                else:
-                    captured_inline[rel] = p.read_text(encoding="utf-8")
-        if can_stage and captured_inline and not inline_files:
-            params["inlineFiles"] = [
-                {"relativePath": k, "content": v} for k, v in sorted(captured_inline.items())
-            ]
+                if not resolved_res.is_file():
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=f"missing or out-of-worktree resource input: {resource_relative_path}",
+                    )
+                try:
+                    params["inlineResourceContent"] = resolved_res.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    return self._reject_before_submit(
+                        batch_id=batch_id,
+                        trigger_kind=trigger_kind,
+                        rejection_code="INCOMPLETE_MULTI_FILE_BATCH",
+                        diagnostic=f"unreadable resource input: {resource_relative_path} ({exc})",
+                    )
+        elif inline_resource_content is not None:
+            params["inlineResourceContent"] = inline_resource_content
 
         submitted = self.session._cdp_call("KovaDev.submitEditBatch", params)
         if submitted.get("stage") != "submitted":
             return (submitted, None)
 
+        # Stage local frozen copy from the exact captured_inline bytes sent to the host.
         t_edit0 = time.perf_counter_ns()
         snap_dir = self._stage_frozen_snapshot(
             int(submitted["batchSeq"]), declared_files, captured_inline
         )
-        self._last_edit_us[int(submitted["batchSeq"])] = max(1, (time.perf_counter_ns() - t_edit0) // 1000)
+        self._last_edit_us[int(submitted["batchSeq"])] = max(
+            1, (time.perf_counter_ns() - t_edit0) // 1000
+        )
         return (submitted, snap_dir)
 
     def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
@@ -277,16 +395,25 @@ class UiEditBatchBuildAdapter:
 
         out_path = override_writable_output_path
         digest = ""
-        if comp.ok and out_path is None:
-            started = time.perf_counter()
-            try:
-                out_path = self._lower_snapshot(snap_dir, bld_id)
-                digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
-                comp.verification_stage = "view_hir_artifact"
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                comp.ok = False
-                comp.diagnostics.append(str(exc))
-            comp.compile_ms += (time.perf_counter() - started) * 1000
+        if comp.ok:
+            if out_path is None:
+                started = time.perf_counter()
+                try:
+                    out_path = self._lower_snapshot(snap_dir, bld_id)
+                    digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+                    comp.verification_stage = "view_hir_artifact"
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    comp.ok = False
+                    comp.diagnostics.append(str(exc))
+                comp.compile_ms += (time.perf_counter() - started) * 1000
+            else:
+                out_path = pathlib.Path(out_path)
+                if out_path.is_file():
+                    try:
+                        digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+                    except OSError as exc:
+                        comp.ok = False
+                        comp.diagnostics.append(str(exc))
 
         return self.session._cdp_call(
             "KovaDev.completeEditBatchArtifact",
