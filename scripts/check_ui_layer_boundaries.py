@@ -22,7 +22,59 @@ IMPORT = re.compile(r"(?<![\w.])import\s+(x\s*(?:\.\s*[A-Za-z_][A-Za-z_0-9]*)+)"
 
 # The ordering is the allowed dependency direction. A source may import its
 # own layer or any layer to its left.
-LAYER_ORDER = {"pal": 0, "infra": 1, "app": 2, "ui": 3, "dev": 4, "tooling": 4}
+LAYER_ORDER = {
+    "pal": 0,
+    "infra": 1,
+    "app": 2,
+    "ui": 3,
+    "dev": 4,
+    "tooling": 4,
+    "view_backend": 4,
+}
+
+# `ui-dev` modules are isolated from runtime packages (`ui-pal`, `ui-core`, `ui-kit`).
+UI_DEV_PREFIXES = (
+    "x.dev",
+    "x.tooling",
+    "x.view_backend",
+    "x.ui.testing",
+    "x.infra.headless",
+    "x.ui.cdp_",
+    "x.ui.dev_isolation",
+    "x.ui.incremental_oracle",
+    "x.ui.obs_bridge",
+    "x.app.mcp",
+    "x.app.plugin",
+    "x.app.service",
+)
+
+
+def is_ui_dev_source(repo: Path, path: Path) -> bool:
+    rel = path.relative_to(repo).as_posix()
+    return rel.startswith((
+        "x/dev/",
+        "x/tooling/",
+        "x/view_backend/",
+        "x/ui/testing/",
+        "x/infra/headless/",
+        "x/app/mcp/",
+        "x/app/plugin/",
+        "x/app/service/",
+        "x/ui/cdp_",
+        "x/ui/dev_isolation.kova",
+        "x/ui/incremental_oracle.kova",
+        "x/ui/obs_bridge.kova",
+    ))
+
+
+def is_ui_dev_import(target: str) -> bool:
+    for prefix in UI_DEV_PREFIXES:
+        if prefix.endswith("_"):
+            if target.startswith(prefix):
+                return True
+        elif target == prefix or target.startswith(prefix + "."):
+            return True
+    return False
 
 
 def block_comment_end(source: str, start: int) -> int:
@@ -87,6 +139,7 @@ def source_layer(path: Path) -> str:
 
 def check_file(repo: Path, path: Path) -> tuple[int, int]:
     layer = source_layer(path)
+    dev_source = is_ui_dev_source(repo, path)
     source = path.read_text(encoding="utf-8")
     code = mask_non_code(source)
     violations = 0
@@ -97,13 +150,16 @@ def check_file(repo: Path, path: Path) -> tuple[int, int]:
         imports += 1
         invalid = False
         reason = ""
-        if layer in LAYER_ORDER and target_layer in LAYER_ORDER:
+        if layer == "view_backend" and target == "x.pal.sys":
+            invalid = True
+            reason = "x.view_backend cannot import x.pal.sys"
+        elif layer in LAYER_ORDER and target_layer in LAYER_ORDER:
             invalid = LAYER_ORDER[target_layer] > LAYER_ORDER[layer]
             if invalid:
                 reason = f"x.{layer} cannot import higher layer {target}"
-        elif layer == "view_backend" and target == "x.pal.sys":
+        if not invalid and not dev_source and is_ui_dev_import(target):
             invalid = True
-            reason = "x.view_backend cannot import x.pal.sys"
+            reason = f"runtime package cannot import ui-dev module {target}"
         if invalid:
             relative = path.relative_to(repo)
             print(
