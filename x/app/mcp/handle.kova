@@ -8,6 +8,11 @@ package x.app.mcp.handle
 import std.collections.{Vec}
 import std.crypto.{ct_eq, hmac_sha256_hex, random_hex}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub const DEFAULT_MAX_RECORDS: i64 = 1024
+
+pub type SecretProvider = fn() -> Result[String, HandleError]
 
 pub enum HandleError {
     InvalidToken,
@@ -16,6 +21,7 @@ pub enum HandleError {
     Revoked,
     EpochMismatch,
     KindMismatch,
+    SecretGenerationFailed,
 }
 
 pub struct HandleRecord {
@@ -35,6 +41,7 @@ struct RegistryState {
     server_epoch: u64,
     next_id: i64,
     next_gen: u64,
+    max_records: i64,
 }
 
 pub struct HandleRegistry {
@@ -43,18 +50,64 @@ pub struct HandleRegistry {
     records: Vec[HandleRecord],
 }
 
+fn is_ascii_digits(s: String, start: i64, end: i64) -> bool {
+    if end <= start { return false }
+    let mut i = start
+    while i < end {
+        let b = byte_at(s, i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn find_underscore(s: String, start: i64, n: i64) -> i64 {
+    let mut i = start
+    while i < n {
+        if byte_at(s, i) == 95 { return i }
+        i += 1
+    }
+    return -1
+}
+
 impl HandleRegistry {
+    /// Fail-closed constructor: returns `HandleError.SecretGenerationFailed` if CSPRNG fails
+    /// or yields an empty secret. Never falls back to a known/hardcoded key.
     @io
-    pub fn create(server_epoch: u64) -> HandleRegistry {
-        let secret = random_hex(16) catch { "kova-mcp-default-epoch-secret" }
-        return HandleRegistry.with_secret(server_epoch, secret)
+    pub fn create(server_epoch: u64) -> Result[HandleRegistry, HandleError] {
+        let secret = random_hex(16) catch _ {
+            return Err(HandleError.SecretGenerationFailed)
+        }
+        if secret == "" {
+            return Err(HandleError.SecretGenerationFailed)
+        }
+        return Ok(HandleRegistry.with_secret(server_epoch, secret))
+    }
+
+    /// Fail-closed constructor accepting an injectable secret provider (used for testing failure paths).
+    pub fn create_with_secret_provider(server_epoch: u64,
+                                       provider: SecretProvider) -> Result[HandleRegistry, HandleError] {
+        let secret = provider() catch _ {
+            return Err(HandleError.SecretGenerationFailed)
+        }
+        if secret == "" {
+            return Err(HandleError.SecretGenerationFailed)
+        }
+        return Ok(HandleRegistry.with_secret(server_epoch, secret))
     }
 
     pub fn with_secret(server_epoch: u64, secret: String) -> HandleRegistry {
+        return HandleRegistry.with_secret_and_capacity(server_epoch, secret, DEFAULT_MAX_RECORDS)
+    }
+
+    pub fn with_secret_and_capacity(server_epoch: u64, secret: String,
+                                    max_records: i64) -> HandleRegistry {
+        let cap = if max_records < 1 { 1 } else { max_records }
         let st = RegistryState {
             server_epoch: server_epoch,
             next_id: 1,
             next_gen: 1,
+            max_records: cap,
         }
         return HandleRegistry {
             secret: secret,
@@ -67,8 +120,42 @@ impl HandleRegistry {
         return self.state.server_epoch
     }
 
+    pub fn record_count(self) -> i64 {
+        return self.records.len()
+    }
+
+    pub fn max_records(self) -> i64 {
+        return self.state.max_records
+    }
+
+    /// Prune expired, revoked, and old-epoch records in place without revealing cross-principal state.
+    pub fn prune(mut self, now_ns: i64) -> i64 {
+        let cur_epoch = self.state.server_epoch
+        let n = self.records.len()
+        let mut write_idx: i64 = 0
+        let mut i: i64 = 0
+        while i < n {
+            let rec = self.records.index_get(i)
+            let keep = rec.server_epoch == cur_epoch && !rec.revoked && now_ns < rec.expires_at_ns
+            if keep {
+                if write_idx != i {
+                    let _ = self.records.set(write_idx, rec)
+                }
+                write_idx += 1
+            }
+            i += 1
+        }
+        let pruned = n - write_idx
+        while self.records.len() > write_idx {
+            let _ = self.records.pop()
+        }
+        return pruned
+    }
+
     pub fn bump_epoch(mut self) -> u64 {
         self.state.server_epoch += 1
+        // All previously issued records belong to an older epoch and can never become valid again.
+        self.records.clear()
         return self.state.server_epoch
     }
 
@@ -78,10 +165,46 @@ impl HandleRegistry {
         return "h_" + fmt_u64(epoch) + "_" + fmt_i64(id) + "_" + fmt_u64(generation) + "_" + mac
     }
 
+    /// Cryptographically verify whether a pruned token is a genuine old-epoch handle owned by
+    /// `principal_subject` and `expected_kind`. Fails closed (false -> `NotFoundOrDenied`) for
+    /// cross-principal callers, forged tokens, or current-epoch tokens.
+    fn is_owned_old_epoch_token(self, token: String, principal_subject: String,
+                                expected_kind: String, cur_epoch: u64) -> bool {
+        if expected_kind == "" { return false }
+        let n = byte_len(token)
+        if n <= 2 || byte_at(token, 0) != 104 || byte_at(token, 1) != 95 {
+            return false
+        }
+        let u1 = find_underscore(token, 2, n)
+        if u1 < 0 || !is_ascii_digits(token, 2, u1) { return false }
+        let u2 = find_underscore(token, u1 + 1, n)
+        if u2 < 0 || !is_ascii_digits(token, u1 + 1, u2) { return false }
+        let u3 = find_underscore(token, u2 + 1, n)
+        if u3 < 0 || !is_ascii_digits(token, u2 + 1, u3) { return false }
+        if u3 + 1 >= n { return false }
+
+        let ep_str = byte_slice(token, 2, u1)
+        if ep_str == fmt_u64(cur_epoch) { return false }
+
+        let id_str = byte_slice(token, u1 + 1, u2)
+        let gen_str = byte_slice(token, u2 + 1, u3)
+        let body = ep_str + ":" + id_str + ":" + gen_str + ":" + principal_subject + ":" + expected_kind
+        let mac = hmac_sha256_hex(self.secret, body)
+        let expected = "h_" + ep_str + "_" + id_str + "_" + gen_str + "_" + mac
+        return ct_eq(expected, token)
+    }
+
     /// Issue a new opaque handle bound to principal, resource kind, server epoch, generation, and monotonic TTL.
+    /// Prunes stale (expired, revoked, old-epoch) records and enforces `max_records` capacity bound.
     @io
     pub fn issue(mut self, principal_subject: String, resource_kind: String, payload_ref: String,
                  ttl_ns: i64, now_ns: i64) -> String {
+        let _ = self.prune(now_ns)
+        let cap = self.state.max_records
+        while self.records.len() >= cap && self.records.len() > 0 {
+            let _ = self.records.remove(0)
+        }
+
         let mut st = self.state
         let id = st.next_id
         let generation = st.next_gen
@@ -144,6 +267,9 @@ impl HandleRegistry {
             }
             i += 1
         }
+        if self.is_owned_old_epoch_token(token, principal_subject, expected_kind, cur_epoch) {
+            return Err(HandleError.EpochMismatch)
+        }
         return Err(HandleError.NotFoundOrDenied)
     }
 
@@ -179,5 +305,142 @@ impl HandleRegistry {
             i += 1
         }
         return count
+    }
+}
+
+fn failing_secret_provider() -> Result[String, HandleError] {
+    return Err(HandleError.SecretGenerationFailed)
+}
+
+fn empty_secret_provider() -> Result[String, HandleError] {
+    return Ok("")
+}
+
+@test("handle registry fails closed when secret generation fails or returns empty")
+fn test_handle_registry_secret_generation_fail_closed() -> void {
+    match HandleRegistry.create_with_secret_provider(1, failing_secret_provider) {
+        Err(HandleError.SecretGenerationFailed) => {},
+        _ => assert_msg(false, "failing secret provider must return SecretGenerationFailed"),
+    }
+    match HandleRegistry.create_with_secret_provider(1, empty_secret_provider) {
+        Err(HandleError.SecretGenerationFailed) => {},
+        _ => assert_msg(false, "empty secret must return SecretGenerationFailed"),
+    }
+}
+
+@test("handle registry prunes expired, revoked, and old-epoch records without leaking cross-principal state")
+@io
+fn test_handle_registry_pruning_and_anti_oracle() -> void {
+    let mut reg = HandleRegistry.with_secret(1, "unit-test-secret")
+    let t0: i64 = 1000000000
+    let ttl: i64 = 1000
+
+    // TTL pruning on subsequent issue.
+    let expired_tok = reg.issue("alice", "cursor", "p-exp", ttl, t0)
+    assert(reg.resolve(expired_tok, "alice", "cursor", t0 + 500).is_ok())
+    assert_eq(reg.record_count(), 1)
+
+    let live_tok = reg.issue("alice", "cursor", "p-live", 10000, t0 + ttl + 1)
+    assert_eq(reg.record_count(), 1)
+    assert(reg.resolve(live_tok, "alice", "cursor", t0 + ttl + 5).is_ok())
+    match reg.resolve(expired_tok, "alice", "cursor", t0 + ttl + 5) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "pruned expired handle must not become valid"),
+    }
+    match reg.resolve(expired_tok, "bob", "cursor", t0 + ttl + 5) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup must return NotFoundOrDenied"),
+    }
+
+    // Revocation pruning on subsequent issue.
+    assert(reg.revoke(live_tok, "alice"))
+    match reg.resolve(live_tok, "alice", "cursor", t0 + ttl + 5) {
+        Err(HandleError.Revoked) => {},
+        _ => assert_msg(false, "revoked handle must return Revoked before pruning"),
+    }
+    match reg.resolve(live_tok, "bob", "cursor", t0 + ttl + 5) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup on revoked handle must return NotFoundOrDenied"),
+    }
+    let after_revoke = reg.issue("alice", "cursor", "p-after", 10000, t0 + ttl + 10)
+    assert_eq(reg.record_count(), 1)
+    match reg.resolve(live_tok, "alice", "cursor", t0 + ttl + 15) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "pruned revoked handle must not become valid"),
+    }
+    assert(reg.resolve(after_revoke, "alice", "cursor", t0 + ttl + 15).is_ok())
+
+    // Epoch bump clears records immediately while preserving anti-oracle behavior.
+    let _ = reg.bump_epoch()
+    assert_eq(reg.record_count(), 0)
+    match reg.resolve(after_revoke, "alice", "cursor", t0 + ttl + 20) {
+        Err(HandleError.EpochMismatch) => {},
+        _ => assert_msg(false, "owner lookup on old-epoch handle must return EpochMismatch"),
+    }
+    match reg.resolve(after_revoke, "bob", "cursor", t0 + ttl + 20) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup on old-epoch handle must return NotFoundOrDenied"),
+    }
+}
+
+@test("handle registry keeps records bounded over long-running issue loops")
+@io
+fn test_handle_registry_bounded_growth() -> void {
+    let mut reg = HandleRegistry.with_secret_and_capacity(1, "bounded-secret", 32)
+    let mut t: i64 = 1000
+    let mut i: i64 = 0
+    while i < 200 {
+        let _ = reg.issue("alice", "cursor", "expiring", 10, t)
+        t += 20
+        i += 1
+    }
+    assert_eq(reg.record_count(), 1)
+
+    // Even with unexpired handles, capacity cap keeps record count and scan cost bounded.
+    let mut j: i64 = 0
+    let mut last_tok = ""
+    while j < 100 {
+        last_tok = reg.issue("alice", "cursor", "long-lived", 1000000, t)
+        j += 1
+    }
+    assert_eq(reg.record_count(), 32)
+    assert(reg.resolve(last_tok, "alice", "cursor", t + 1).is_ok())
+    match reg.resolve(last_tok, "bob", "cursor", t + 1) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup must return NotFoundOrDenied"),
+    }
+}
+
+@test("handle registry create uses random secret and revoke_all_for_principal is pruned on issue")
+@io
+fn test_handle_registry_create_and_revoke_all_pruning() -> void {
+    let mut reg = HandleRegistry.create(1) catch _ {
+        assert_msg(false, "HandleRegistry.create should succeed with system CSPRNG")
+        return
+    }
+    let t0: i64 = 5000000
+    let a1 = reg.issue("alice", "cursor", "a1", 10000, t0)
+    let a2 = reg.issue("alice", "cursor", "a2", 10000, t0)
+    let b1 = reg.issue("bob", "cursor", "b1", 10000, t0)
+    assert_eq(reg.record_count(), 3)
+
+    assert_eq(reg.revoke_all_for_principal("alice"), 2)
+    // Cross-principal lookup on alice's revoked tokens still returns NotFoundOrDenied.
+    match reg.resolve(a1, "bob", "cursor", t0 + 10) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup must return NotFoundOrDenied"),
+    }
+    // Next issue prunes both revoked alice records while keeping bob's live handle.
+    let b2 = reg.issue("bob", "cursor", "b2", 10000, t0 + 20)
+    assert_eq(reg.record_count(), 2)
+    assert(reg.resolve(b1, "bob", "cursor", t0 + 30).is_ok())
+    assert(reg.resolve(b2, "bob", "cursor", t0 + 30).is_ok())
+    match reg.resolve(a1, "alice", "cursor", t0 + 30) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "pruned revoked handle a1 must not become valid"),
+    }
+    match reg.resolve(a2, "alice", "cursor", t0 + 30) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "pruned revoked handle a2 must not become valid"),
     }
 }
