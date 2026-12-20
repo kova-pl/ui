@@ -229,6 +229,99 @@ def run_ownership_hardening_tests() -> None:
             assert rep_cross.lease_converged is False
             assert ns_cross.manifest_path.exists()
             assert innocent.poll() is None
+
+            # F. Null run_token in manifest & /health MUST NOT coerce to "None" and signal
+            ns_null_tok = launcher.allocate_run_namespace(state_root, wt_a, "KovaAppA", run_id="run_null_tok_01")
+            null_health_manifest = {
+                "identity": {
+                    "worktree_id": ns_null_tok.worktree_id,
+                    "worktree_root": ns_null_tok.worktree_root,
+                    "application_run_id": ns_null_tok.application_run_id,
+                    "targets": [],
+                },
+                "host": {"product": "KovaUI/0.4.3-dev", "protocol_version": "1.3"},
+                "endpoint": {"host": "127.0.0.1", "port": 0, "ws_browser_url": ""},
+                "process": {
+                    "pid": innocent.pid,
+                    "start_time_ns": innocent_start_ns,
+                    "run_token": None,
+                },
+            }
+            srv_null = launcher._BoundDiscoveryServer(null_health_manifest)
+            srv_null_port = int(srv_null.server_address[1])
+            null_health_manifest["endpoint"]["port"] = srv_null_port
+            srv_null_thread = threading.Thread(
+                target=srv_null.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            )
+            srv_null_thread.start()
+            try:
+                launcher.atomic_write_json(ns_null_tok.manifest_path, null_health_manifest)
+                rep_null_tok = reaper.reap_run_instance(ns_null_tok, trigger="lease_expired")
+                assert rep_null_tok.decision == "skipped_token_mismatch"
+                assert rep_null_tok.signaled_pid is None
+                assert innocent.poll() is None, "null run_token must never bypass token check"
+
+                # G. Valid manifest run_token vs /health returning null run_token -> skipped_pid_reused
+                ns_health_null = launcher.allocate_run_namespace(
+                    state_root, wt_a, "KovaAppA", run_id="run_null_tok_01"
+                )
+                valid_manifest_null_health = {
+                    "identity": {
+                        "worktree_id": ns_health_null.worktree_id,
+                        "worktree_root": ns_health_null.worktree_root,
+                        "application_run_id": ns_health_null.application_run_id,
+                    },
+                    "process": {
+                        "pid": innocent.pid,
+                        "start_time_ns": innocent_start_ns,
+                        "run_token": "tok_real_secret",
+                    },
+                    "endpoint": {"host": "127.0.0.1", "port": srv_null_port},
+                }
+                launcher.atomic_write_json(ns_health_null.manifest_path, valid_manifest_null_health)
+                rep_health_null = reaper.reap_run_instance(ns_health_null, trigger="lease_expired")
+                assert rep_health_null.decision == "skipped_pid_reused"
+                assert rep_health_null.signaled_pid is None
+                assert innocent.poll() is None
+            finally:
+                srv_null.shutdown()
+                srv_null.server_close()
+                srv_null_thread.join(timeout=2.0)
+
+            # H. Boolean pid / start_time_ns in JSON must be rejected (never treated as PID 1)
+            ns_bool = launcher.allocate_run_namespace(state_root, wt_a, "KovaAppA", run_id="run_bool_pid_01")
+            bool_pid_manifest = {
+                "identity": {
+                    "worktree_id": ns_bool.worktree_id,
+                    "worktree_root": ns_bool.worktree_root,
+                    "application_run_id": ns_bool.application_run_id,
+                },
+                "process": {
+                    "pid": True,
+                    "start_time_ns": innocent_start_ns,
+                    "run_token": "tok_bool_test",
+                },
+                "endpoint": {"host": "127.0.0.1", "port": closed_port},
+            }
+            launcher.atomic_write_json(ns_bool.manifest_path, bool_pid_manifest)
+            with mock.patch.object(os, "kill", side_effect=AssertionError("os.kill must not be called for bool pid")):
+                rep_bool = reaper.reap_run_instance(ns_bool, trigger="parent_exit")
+                assert rep_bool.decision == "skipped_token_mismatch"
+                assert rep_bool.signaled_pid is None
+
+            # I. Corrupt JSON and non-dict JSON manifests do not raise uncaught exceptions and still converge
+            for idx, bad_payload in enumerate(("{corrupt json", "[]\n", "null\n", '"string"\n')):
+                ns_bad = launcher.allocate_run_namespace(
+                    state_root, wt_a, "KovaAppA", run_id=f"run_corrupt_{idx}"
+                )
+                ns_bad.manifest_path.write_text(bad_payload, encoding="utf-8")
+                with mock.patch.object(os, "kill", side_effect=AssertionError("os.kill must not be called on corrupt manifest")):
+                    rep_bad = reaper.reap_run_instance(ns_bad, trigger="lease_expired")
+                    assert rep_bad.decision == "skipped_token_mismatch"
+                    assert rep_bad.signaled_pid is None
+                    assert rep_bad.lease_converged is True
+                    assert not ns_bad.manifest_path.exists()
+                    assert not ns_bad.tmp_dir.exists()
         finally:
             if innocent.poll() is None:
                 innocent.kill()

@@ -231,11 +231,93 @@ def main() -> int:
             assert safe_terminate_owned_manifest(inst_a.manifest) == "refused:self_process"
             checks += 2
 
+            # 16. Forged file:// URL (with matching static health JSON) & non-loopback URLs are rejected
+            spoof_dir = tmp_path / "spoof_file_health"
+            spoof_dir.mkdir()
+            (spoof_dir / "health").write_text(
+                json.dumps(
+                    {
+                        "application_run_id": inst_a.manifest["identity"]["application_run_id"],
+                        "worktree_id": inst_a.manifest["identity"]["worktree_id"],
+                        "worktree_root": inst_a.manifest["identity"]["worktree_root"],
+                        "pid": inst_a.manifest["process"]["pid"],
+                        "start_time_ns": inst_a.manifest["process"]["start_time_ns"],
+                        "run_token": inst_a.manifest["process"]["run_token"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_urls = [
+                spoof_dir.as_uri(),
+                f"http://example.com:{inst_a.manifest['endpoint']['port']}",
+                f"https://127.0.0.1:{inst_a.manifest['endpoint']['port']}",
+                f"http://127.0.0.1:{inst_a.manifest['endpoint']['port']}/extra",
+                f"http://127.0.0.1:{inst_a.manifest['endpoint']['port']}?foo=bar",
+                "http://127.0.0.1:99999",
+                f"http://user@127.0.0.1:{inst_a.manifest['endpoint']['port']}",
+            ]
+            for bad_url in bad_urls:
+                forged = json.loads(json.dumps(inst_a.manifest))
+                forged["endpoint"]["http_discovery_url"] = bad_url
+                assert verify_instance_ownership(forged) == "endpoint_unreachable", f"failed to reject {bad_url}"
+                assert safe_terminate_owned_manifest(forged) == "refused:endpoint_unreachable"
+                checks += 2
+
+            # 17. Strict type guards: bool pid/start_time_ns and null run_token are rejected
+            bool_pid = json.loads(json.dumps(inst_a.manifest))
+            bool_pid["process"]["pid"] = True
+            assert verify_instance_ownership(bool_pid) == "stale_dead_pid"
+            assert safe_terminate_owned_manifest(bool_pid) == "refused:stale_dead_pid"
+
+            bool_start = json.loads(json.dumps(inst_a.manifest))
+            bool_start["process"]["start_time_ns"] = True
+            assert verify_instance_ownership(bool_start) == "start_time_unverifiable"
+            assert safe_terminate_owned_manifest(bool_start) == "refused:start_time_unverifiable"
+
+            null_tok = json.loads(json.dumps(inst_a.manifest))
+            null_tok["process"]["run_token"] = None
+            assert verify_instance_ownership(null_tok) == "pid_reused_or_unowned"
+            assert safe_terminate_owned_manifest(null_tok) == "refused:pid_reused_or_unowned"
+            checks += 6
+
+            # 18. Empty app_name="" filters symmetrically to "_" and corrupt/non-dict JSON manifests are skipped
+            assert sanitize_app_name("") == "_"
+            inst_empty = launch_isolated_instance(
+                state_root=state_root,
+                worktree_root=wt_a,
+                app_name="",
+                source_revision="362c6ca1",
+                build_identity=shared_build,
+            )
+            try:
+                assert inst_empty.namespace.run_dir.parent.name == "_"
+                found_empty = discover_instances(state_root, worktree_root=wt_a, app_name="")
+                assert len(found_empty) == 1
+                assert found_empty[0]["identity"]["application_run_id"] == inst_empty.namespace.application_run_id
+
+                # Inject corrupt / non-dict JSON manifests in state_root; discovery must not crash
+                corrupt_dir = state_root / inst_a.namespace.worktree_id / "corrupt_app" / "run_corrupt_list"
+                corrupt_dir.mkdir(parents=True, exist_ok=True)
+                (corrupt_dir / "run-manifest.json").write_text("[]\n", encoding="utf-8")
+                null_dir = state_root / inst_a.namespace.worktree_id / "corrupt_app" / "run_corrupt_null"
+                null_dir.mkdir(parents=True, exist_ok=True)
+                (null_dir / "run-manifest.json").write_text("null\n", encoding="utf-8")
+                bad_dir = state_root / inst_a.namespace.worktree_id / "corrupt_app" / "run_corrupt_syntax"
+                bad_dir.mkdir(parents=True, exist_ok=True)
+                (bad_dir / "run-manifest.json").write_text("{not valid json", encoding="utf-8")
+
+                found_after_corrupt = discover_instances(state_root, worktree_root=wt_a, app_name="")
+                assert len(found_after_corrupt) == 1
+                assert found_after_corrupt[0]["identity"]["application_run_id"] == inst_empty.namespace.application_run_id
+                checks += 5
+            finally:
+                inst_empty.stop()
+
         finally:
             inst_a.stop()
             inst_b.stop()
 
-        # 16. Pure Kova syntax hygiene check
+        # 19. Pure Kova syntax hygiene check
         kova_src = (REPO_ROOT / "x/ui/dev_isolation.kova").read_text(encoding="utf-8")
         code_only = "\n".join(line.split("//")[0] for line in kova_src.splitlines())
         for sym in ("struct RunNamespace", "struct BoundEndpoint", "fn are_runs_isolated", "fn can_safely_terminate"):

@@ -24,7 +24,7 @@ from typing import Any
 
 import launcher
 
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), launcher._NoRedirectHandler())
 # Allow 2.0s tolerance for macOS `ps -o lstart=` 1-second resolution vs sub-second `/proc/pid/stat` on Linux.
 DEFAULT_START_TIME_TOLERANCE_NS = 5_000_000_000
 
@@ -44,12 +44,12 @@ class ReapReport:
 
 
 def _probe_live_health(port: int) -> dict[str, Any] | None:
-    if port <= 0:
+    if isinstance(port, bool) or not isinstance(port, int) or port <= 0 or port > 65535:
         return None
     req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET")
     try:
         with _LOCAL_OPENER.open(req, timeout=0.6) as resp:
-            if resp.status == 200:
+            if getattr(resp, "status", None) == 200:
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, dict):
                     return data
@@ -66,22 +66,25 @@ def verify_manifest_process_ownership(
     start_time_tolerance_ns: int = DEFAULT_START_TIME_TOLERANCE_NS,
 ) -> tuple[str, int]:
     """Verifies whether `manifest['process']['pid']` is still the exact owned Kova dev-host instance."""
-    ident = manifest.get("identity") or {}
-    proc = manifest.get("process") or {}
-    ep = manifest.get("endpoint") or {}
+    if not isinstance(manifest, dict):
+        return ("skipped_token_mismatch", 0)
 
-    m_wt = str(ident.get("worktree_id", ""))
-    m_run = str(ident.get("application_run_id", ""))
+    raw_ident = manifest.get("identity")
+    raw_proc = manifest.get("process")
+    raw_ep = manifest.get("endpoint")
+    ident = raw_ident if isinstance(raw_ident, dict) else {}
+    proc = raw_proc if isinstance(raw_proc, dict) else {}
+    ep = raw_ep if isinstance(raw_ep, dict) else {}
+
+    m_wt = launcher._require_nonempty_str(ident.get("worktree_id"))
+    m_run = launcher._require_nonempty_str(ident.get("application_run_id"))
     if not m_wt or not m_run or m_wt != expected_worktree_id or m_run != expected_run_id:
         return ("skipped_cross_instance", 0)
 
-    try:
-        pid = int(proc.get("pid", 0) or 0)
-        expected_start_ns = int(proc.get("start_time_ns", 0) or 0)
-        port = int(ep.get("port", 0) or 0)
-    except (TypeError, ValueError):
-        return ("skipped_token_mismatch", 0)
-    expected_token = str(proc.get("run_token", ""))
+    pid = launcher._require_positive_int(proc.get("pid"))
+    expected_start_ns = launcher._require_positive_int(proc.get("start_time_ns"))
+    port = launcher._require_positive_int(ep.get("port"))
+    expected_token = launcher._require_nonempty_str(proc.get("run_token"))
 
     if pid <= 0 or not expected_token:
         return ("skipped_token_mismatch", 0)
@@ -104,17 +107,17 @@ def verify_manifest_process_ownership(
     if health is None:
         return ("skipped_endpoint_unreachable", pid)
 
-    try:
-        health_pid = int(health.get("pid", -1))
-        health_start_ns = int(health.get("start_time_ns", 0) or 0)
-    except (TypeError, ValueError):
-        return ("skipped_pid_reused", pid)
+    health_pid = launcher._require_positive_int(health.get("pid"))
+    health_start_ns = launcher._require_positive_int(health.get("start_time_ns"))
+    health_token = launcher._require_nonempty_str(health.get("run_token"))
+    health_run_id = launcher._require_nonempty_str(health.get("application_run_id"))
+    health_wt_id = launcher._require_nonempty_str(health.get("worktree_id"))
 
     if (
         health_pid != pid
-        or str(health.get("run_token", "")) != expected_token
-        or str(health.get("application_run_id", "")) != expected_run_id
-        or str(health.get("worktree_id", "")) != expected_worktree_id
+        or health_token != expected_token
+        or health_run_id != expected_run_id
+        or health_wt_id != expected_worktree_id
         or health_start_ns <= 0
         or abs(health_start_ns - expected_start_ns) > max(0, start_time_tolerance_ns)
     ):
@@ -141,61 +144,71 @@ def reap_run_instance(
     decision = "already_exited_converged"
 
     if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        verdict, pid = verify_manifest_process_ownership(
-            manifest,
-            expected_worktree_id=run_namespace.worktree_id,
-            expected_run_id=run_namespace.application_run_id,
-            start_time_tolerance_ns=start_time_tolerance_ns,
-        )
-        if verdict == "skipped_cross_instance":
-            return ReapReport(
-                trigger=trigger,
-                worktree_id=run_namespace.worktree_id,
-                application_run_id=run_namespace.application_run_id,
-                budget_ticket_id=budget_ticket_id,
-                decision="skipped_cross_instance",
-                signaled_pid=None,
-                killed_by_process_name=False,
-                lease_converged=False,
-                cleaned_temp_dirs=[],
+        manifest: Any = None
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            manifest = None
+
+        if not isinstance(manifest, dict):
+            decision = "skipped_token_mismatch"
+        else:
+            verdict, pid = verify_manifest_process_ownership(
+                manifest,
+                expected_worktree_id=run_namespace.worktree_id,
+                expected_run_id=run_namespace.application_run_id,
+                start_time_tolerance_ns=start_time_tolerance_ns,
             )
-        if verdict in (
-            "skipped_pid_reused",
-            "skipped_token_mismatch",
-            "skipped_endpoint_unreachable",
-            "skipped_start_time_unverifiable",
-            "skipped_self_process",
-        ):
-            decision = verdict
-        elif verdict == "owned_verified_alive" and trigger != "client_disconnect":
-            if pid == os.getpid():
-                decision = "skipped_self_process"
-            else:
-                # Send SIGTERM strictly to the verified PID (NEVER by process name!)
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                    signaled_pid = pid
-                except ProcessLookupError:
-                    pass
-                deadline = time.monotonic() + max(0.1, sigterm_timeout_sec)
-                while time.monotonic() < deadline and launcher.is_pid_alive(pid):
-                    time.sleep(0.02)
-                if launcher.is_pid_alive(pid) and pid != os.getpid():
-                    # Re-verify start_time_ns right before SIGKILL escalation
-                    expected_start_ns = int(manifest["process"]["start_time_ns"])
-                    recheck_start_ns = launcher.get_process_start_time_ns(pid)
-                    if (
-                        recheck_start_ns is not None
-                        and recheck_start_ns > 0
-                        and expected_start_ns > 0
-                        and abs(recheck_start_ns - expected_start_ns) <= max(0, start_time_tolerance_ns)
-                    ):
-                        try:
-                            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-                        except ProcessLookupError:
-                            pass
-                decision = "terminated_verified_process"
+            if verdict == "skipped_cross_instance":
+                return ReapReport(
+                    trigger=trigger,
+                    worktree_id=run_namespace.worktree_id,
+                    application_run_id=run_namespace.application_run_id,
+                    budget_ticket_id=budget_ticket_id,
+                    decision="skipped_cross_instance",
+                    signaled_pid=None,
+                    killed_by_process_name=False,
+                    lease_converged=False,
+                    cleaned_temp_dirs=[],
+                )
+            if verdict in (
+                "skipped_pid_reused",
+                "skipped_token_mismatch",
+                "skipped_endpoint_unreachable",
+                "skipped_start_time_unverifiable",
+                "skipped_self_process",
+            ):
+                decision = verdict
+            elif verdict == "owned_verified_alive" and trigger != "client_disconnect":
+                if pid == os.getpid():
+                    decision = "skipped_self_process"
+                else:
+                    # Send SIGTERM strictly to the verified PID (NEVER by process name!)
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        signaled_pid = pid
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + max(0.1, sigterm_timeout_sec)
+                    while time.monotonic() < deadline and launcher.is_pid_alive(pid):
+                        time.sleep(0.02)
+                    if launcher.is_pid_alive(pid) and pid != os.getpid():
+                        # Re-verify start_time_ns right before SIGKILL escalation
+                        raw_proc = manifest.get("process")
+                        proc_dict = raw_proc if isinstance(raw_proc, dict) else {}
+                        expected_start_ns = launcher._require_positive_int(proc_dict.get("start_time_ns"))
+                        recheck_start_ns = launcher.get_process_start_time_ns(pid)
+                        if (
+                            recheck_start_ns is not None
+                            and recheck_start_ns > 0
+                            and expected_start_ns > 0
+                            and abs(recheck_start_ns - expected_start_ns) <= max(0, start_time_tolerance_ns)
+                        ):
+                            try:
+                                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                            except ProcessLookupError:
+                                pass
+                    decision = "terminated_verified_process"
 
     cleaned: list[str] = []
     if trigger != "client_disconnect":

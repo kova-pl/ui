@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -52,7 +53,53 @@ def sanitize_app_name(app_name: str) -> str:
     return sanitized or "_"
 
 
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _require_nonempty_str(value: Any) -> str:
+    if isinstance(value, str) and len(value) > 0:
+        return value
+    return ""
+
+
+def _require_positive_int(value: Any) -> int:
+    if isinstance(value, (bool, float)):
+        return -1
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return -1
+    return parsed if parsed > 0 else -1
+
+
+def _parse_loopback_http_health_url(base_url: Any) -> str | None:
+    if not isinstance(base_url, str) or not base_url:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+    except ValueError:
+        return None
+    if parsed.scheme != "http":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.hostname not in ("127.0.0.1", "::1"):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or port < 1 or port > 65535:
+        return None
+    if parsed.path not in ("", "/") or parsed.query != "" or parsed.fragment != "":
+        return None
+    host_fmt = "[::1]" if parsed.hostname == "::1" else "127.0.0.1"
+    return f"http://{host_fmt}:{port}/health"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
+        return None
+
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def get_process_start_time_ns(pid: int) -> int | None:
@@ -414,57 +461,58 @@ def launch_isolated_instance(
 
 def verify_instance_ownership(manifest: dict[str, Any], timeout_s: float = 0.5) -> str:
     """Returns 'live_owned', 'worktree_missing', 'stale_dead_pid', 'start_time_unverifiable', 'pid_reused_or_unowned', or 'endpoint_unreachable'."""
-    ident = manifest.get("identity") or {}
-    wt_root = ident.get("worktree_root", "")
+    if not isinstance(manifest, dict):
+        return "worktree_missing"
+    raw_ident = manifest.get("identity")
+    ident = raw_ident if isinstance(raw_ident, dict) else {}
+    wt_root = _require_nonempty_str(ident.get("worktree_root"))
     if not wt_root or not os.path.isdir(wt_root):
         return "worktree_missing"
-    proc = manifest.get("process") or {}
-    try:
-        pid = int(proc.get("pid", -1))
-    except (TypeError, ValueError):
-        return "stale_dead_pid"
-    if not is_pid_alive(pid):
+    raw_proc = manifest.get("process")
+    proc = raw_proc if isinstance(raw_proc, dict) else {}
+    pid = _require_positive_int(proc.get("pid"))
+    if pid <= 0 or not is_pid_alive(pid):
         return "stale_dead_pid"
     actual_start = get_process_start_time_ns(pid)
     if actual_start is None or actual_start <= 0:
         return "start_time_unverifiable"
-    try:
-        expected_start = int(proc.get("start_time_ns", -1))
-    except (TypeError, ValueError):
-        return "start_time_unverifiable"
+    expected_start = _require_positive_int(proc.get("start_time_ns"))
     if expected_start <= 0:
         return "start_time_unverifiable"
     if abs(actual_start - expected_start) > 1_000_000_000:
         return "pid_reused_or_unowned"
 
-    base_url = (manifest.get("endpoint") or {}).get("http_discovery_url", "")
-    if not base_url:
+    raw_ep = manifest.get("endpoint")
+    ep = raw_ep if isinstance(raw_ep, dict) else {}
+    health_url = _parse_loopback_http_health_url(ep.get("http_discovery_url"))
+    if health_url is None:
         return "endpoint_unreachable"
-    url = base_url + "/health"
     try:
-        with _LOCAL_OPENER.open(url, timeout=timeout_s) as resp:
+        with _LOCAL_OPENER.open(health_url, timeout=timeout_s) as resp:
+            if getattr(resp, "status", None) != 200:
+                return "endpoint_unreachable"
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return "endpoint_unreachable"
     if not isinstance(data, dict):
         return "endpoint_unreachable"
 
-    expected_token = proc.get("run_token")
-    expected_run_id = ident.get("application_run_id")
-    expected_wt_id = ident.get("worktree_id")
-    try:
-        health_pid = int(data.get("pid", -1))
-        health_start = int(data.get("start_time_ns", -1))
-    except (TypeError, ValueError):
-        return "pid_reused_or_unowned"
+    expected_token = _require_nonempty_str(proc.get("run_token"))
+    expected_run_id = _require_nonempty_str(ident.get("application_run_id"))
+    expected_wt_id = _require_nonempty_str(ident.get("worktree_id"))
+    health_pid = _require_positive_int(data.get("pid"))
+    health_start = _require_positive_int(data.get("start_time_ns"))
+    health_token = _require_nonempty_str(data.get("run_token"))
+    health_run_id = _require_nonempty_str(data.get("application_run_id"))
+    health_wt_id = _require_nonempty_str(data.get("worktree_id"))
 
     if (
         not expected_token
         or not expected_run_id
         or not expected_wt_id
-        or data.get("run_token") != expected_token
-        or data.get("application_run_id") != expected_run_id
-        or data.get("worktree_id") != expected_wt_id
+        or health_token != expected_token
+        or health_run_id != expected_run_id
+        or health_wt_id != expected_wt_id
         or health_pid != pid
         or health_start <= 0
         or abs(health_start - expected_start) > 1_000_000_000
@@ -478,7 +526,11 @@ def safe_terminate_owned_manifest(manifest: dict[str, Any]) -> str:
     status = verify_instance_ownership(manifest)
     if status != "live_owned":
         return f"refused:{status}"
-    pid = int(manifest["process"]["pid"])
+    raw_proc = manifest.get("process")
+    proc = raw_proc if isinstance(raw_proc, dict) else {}
+    pid = _require_positive_int(proc.get("pid"))
+    if pid <= 0:
+        return "refused:stale_dead_pid"
     if pid == os.getpid():
         return "refused:self_process"
     os.kill(pid, signal.SIGTERM)
@@ -496,18 +548,23 @@ def discover_instances(
     if not root.exists():
         return []
     wt_filter = compute_worktree_id(worktree_root) if worktree_root is not None else None
-    app_filter = sanitize_app_name(app_name) if app_name else None
+    app_filter = sanitize_app_name(app_name) if app_name is not None else None
     live: list[dict[str, Any]] = []
     for manifest_file in sorted(root.glob("*/*/*/run-manifest.json")):
         try:
             m = json.loads(manifest_file.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if wt_filter and m.get("identity", {}).get("worktree_id") != wt_filter:
+        if not isinstance(m, dict):
             continue
-        if app_filter and manifest_file.parent.parent.name != app_filter:
+        ident = m.get("identity")
+        if not isinstance(ident, dict):
             continue
-        if run_id and m.get("identity", {}).get("application_run_id") != run_id:
+        if wt_filter is not None and ident.get("worktree_id") != wt_filter:
+            continue
+        if app_filter is not None and manifest_file.parent.parent.name != app_filter:
+            continue
+        if run_id is not None and ident.get("application_run_id") != run_id:
             continue
         if verify_instance_ownership(m) == "live_owned":
             live.append(m)
