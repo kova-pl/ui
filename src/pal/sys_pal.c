@@ -423,7 +423,13 @@ bool kova_pal_tty_get_size(uint16_t* out_cols, uint16_t* out_rows) { struct wins
 if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) return false; if (out_cols) *out_cols = ws.ws_col;
 if (out_rows) *out_rows = ws.ws_row; return true; }
 ptrdiff_t kova_pal_tty_read(uint8_t* dst, size_t max_len) { return (ptrdiff_t)read(STDIN_FILENO, dst, max_len); }
-ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) { return (ptrdiff_t)write(STDOUT_FILENO, src, len); }
+ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) {
+    if (len == 0) return 0;
+    if (!src) return -1;
+    ssize_t n;
+    do { n = write(STDOUT_FILENO, src, len); } while (n < 0 && errno == EINTR);
+    return (ptrdiff_t)n;
+}
 void* kova_pal_dynlib_open(const char* path_utf8) { return path_utf8 ? dlopen(path_utf8, RTLD_NOW | RTLD_LOCAL) : NULL; }
 void* kova_pal_dynlib_symbol(void* handle, const char* sym) { return (handle && sym) ? dlsym(handle, sym) : NULL; }
 void  kova_pal_dynlib_close(void* handle) { if (handle) (void)dlclose(handle); } static void configure_nb_socket(int fd) {
