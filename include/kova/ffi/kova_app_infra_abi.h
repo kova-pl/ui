@@ -1,5 +1,4 @@
 #pragma once
-#include "kova/ffi/kova_ui_host_abi.h"
 #include "kova/pal/kova_render_pal.h"
 #include <stdbool.h>
 #include <stddef.h>

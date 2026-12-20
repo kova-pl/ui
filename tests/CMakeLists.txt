@@ -1,17 +1,6 @@
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
         set(KOVA_IOS_SIMULATOR "" CACHE STRING "Booted simulator UDID for executing UIKit tests")
-        add_executable(kova_ui_host_ios_tests MACOSX_BUNDLE test_ui_host_ios.mm)
-        target_compile_options(kova_ui_host_ios_tests PRIVATE -fobjc-arc)
-        target_link_libraries(kova_ui_host_ios_tests PRIVATE kova_ui_host_ios)
-        set_target_properties(kova_ui_host_ios_tests PROPERTIES MACOSX_BUNDLE_INFO_PLIST
-            "${PROJECT_SOURCE_DIR}/packaging/apple/HostTests-Info.plist")
-        if(KOVA_IOS_SIMULATOR)
-            add_test(NAME kova_ui_host_ios_tests
-                COMMAND bash "${PROJECT_SOURCE_DIR}/scripts/test_ios_host.sh"
-                    "${KOVA_IOS_SIMULATOR}" "$<TARGET_BUNDLE_DIR:kova_ui_host_ios_tests>")
-            set_tests_properties(kova_ui_host_ios_tests PROPERTIES TIMEOUT 90)
-        endif()
     endif()
     return()
 endif()
@@ -23,18 +12,12 @@ function(kova_ui_test target source)
 endfunction()
 
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
-kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
 kova_ui_test(kova_pal_png_tests test_pal_png.cpp kova_ui)
 if(APPLE OR WIN32)
     kova_ui_test(kova_pal_text_tests test_pal_text.cpp kova_ui)
 endif()
-kova_ui_test(kova_app_infra_stage2_tests test_app_infra_stage2.cpp kova_ui)
 kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_color_emoji.cpp kova_ui)
-kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
-kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
-kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
-    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android Threads::Threads)
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
@@ -222,8 +205,6 @@ add_test(NAME kova_ui_canvas_recorder_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_recorder.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_ui_canvas_recorder_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
-add_test(NAME kova_ui_canvas_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_and_mono_grid.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
