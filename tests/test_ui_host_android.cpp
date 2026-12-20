@@ -2,11 +2,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <source_location>
@@ -35,6 +37,8 @@ constexpr jint JNI_VERSION_1_6 = 0x00010006;
 
 struct MockJObject {
     enum class Kind { Generic, Class, ByteArray, DirectBuffer, Runnable, Surface, HardwareBuffer };
+    MockJObject() = default;
+    explicit MockJObject(Kind k) : kind(k) {}
     Kind kind = Kind::Generic;
     std::string name;
     std::vector<uint8_t> bytes;
@@ -63,6 +67,7 @@ struct MockJNIEnv {
     std::string pending_exception_msg;
     bool fail_new_byte_array = false;
     bool fail_new_byte_array_with_oom = false;
+    bool fail_find_class_with_oom = false;
     bool fail_new_global_ref = false;
     std::atomic<int> active_global_refs{0};
     std::vector<std::unique_ptr<MockJObject>> owned_objects;
@@ -88,8 +93,12 @@ struct MockJNIEnv {
 
     jclass FindClass(const char* name) {
         const std::lock_guard lk(mutex);
-        auto obj = std::make_unique<MockJObject>();
-        obj->kind = MockJObject::Kind::Class;
+        if (fail_find_class_with_oom) {
+            pending_exception_class = "java/lang/OutOfMemoryError";
+            pending_exception_msg = "mock FindClass OOM";
+            return nullptr;
+        }
+        auto obj = std::make_unique<MockJObject>(MockJObject::Kind::Class);
         obj->name = name ? name : "";
         auto* raw = obj.get();
         owned_objects.push_back(std::move(obj));
@@ -121,8 +130,7 @@ struct MockJNIEnv {
             }
             return nullptr;
         }
-        auto obj = std::make_unique<MockJObject>();
-        obj->kind = MockJObject::Kind::ByteArray;
+        auto obj = std::make_unique<MockJObject>(MockJObject::Kind::ByteArray);
         obj->bytes.resize(static_cast<size_t>(len));
         auto* raw = obj.get();
         owned_objects.push_back(std::move(obj));
@@ -141,8 +149,7 @@ struct MockJNIEnv {
 
     jobject NewDirectByteBuffer(void* addr, jlong cap) {
         const std::lock_guard lk(mutex);
-        auto obj = std::make_unique<MockJObject>();
-        obj->kind = MockJObject::Kind::DirectBuffer;
+        auto obj = std::make_unique<MockJObject>(MockJObject::Kind::DirectBuffer);
         obj->direct_ptr = addr;
         obj->direct_cap = cap;
         auto* raw = obj.get();
@@ -263,7 +270,24 @@ struct MockSurfaceSystem {
         queued.clear();
     }
 
-    void drain_completions() {
+    int alloc_fence_fd() {
+        open_fds.fetch_add(1, std::memory_order_acq_rel);
+        return next_fd.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::vector<QueuedCompletion> take_queued() {
+        const std::lock_guard lk(mutex);
+        std::vector<QueuedCompletion> out;
+        out.swap(queued);
+        return out;
+    }
+
+    static void run_completion(const QueuedCompletion& q, int release_fence_fd = -1) {
+        ASurfaceTransactionStats stats{release_fence_fd};
+        if (q.fn) q.fn(q.ctx, &stats);
+    }
+
+    void drain_completions(int release_fence_fd = -1) {
         for (;;) {
             std::vector<QueuedCompletion> batch;
             {
@@ -272,8 +296,7 @@ struct MockSurfaceSystem {
                 batch.swap(queued);
             }
             for (const auto& q : batch) {
-                ASurfaceTransactionStats stats{-1};
-                if (q.fn) q.fn(q.ctx, &stats);
+                run_completion(q, release_fence_fd);
             }
         }
     }
@@ -349,7 +372,15 @@ struct pollfd {
     short events;
     short revents;
 };
+#ifndef POLLIN
 constexpr short POLLIN = 1;
+#endif
+inline std::function<int(int)> g_test_fence_poll_hook;
+inline std::function<void()> g_test_after_present_lookup;
+inline std::function<void()> g_test_after_destroy_revoke;
+inline std::function<void()> g_test_ax_tree_hook;
+inline std::function<void()> g_test_virtual_ax_hook;
+
 inline int fence_dup(int fd) noexcept {
     if (fd < 0) return -1;
     mock_surface().open_fds.fetch_add(1, std::memory_order_acq_rel);
@@ -359,11 +390,12 @@ inline int fence_close(int fd) noexcept {
     if (fd >= 0) mock_surface().open_fds.fetch_sub(1, std::memory_order_acq_rel);
     return 0;
 }
-inline int fence_poll(pollfd*, unsigned long, int) noexcept { return 1; }
-
-inline std::function<void()> g_test_after_present_lookup;
-inline std::function<void()> g_test_ax_tree_hook;
-inline std::function<void()> g_test_virtual_ax_hook;
+inline int fence_poll(pollfd* fds, unsigned long nfds, int) noexcept {
+    if (g_test_fence_poll_hook && fds && nfds > 0) {
+        return g_test_fence_poll_hook(fds[0].fd);
+    }
+    return 1;
+}
 } // namespace kova::ui_host
 
 #define KOVA_ANDROID_JNI_TEST_STUBS 1
@@ -377,6 +409,16 @@ namespace {
 
 void check(bool condition, std::source_location at = std::source_location::current()) {
     if (!condition) throw std::runtime_error("Android host check failed at line " + std::to_string(at.line()));
+}
+
+template <class Pred>
+bool wait_until(Pred&& pred, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
 }
 
 class Reader {
@@ -679,6 +721,97 @@ void gpu_handle_lifecycle_and_double_destroy() {
     check(env.ExceptionCheck() == JNI_FALSE);
 }
 
+void gpu_present_release_fence_not_bypassed_by_destroy() {
+    for (const bool destroy_completes_first : {false, true}) {
+        mock_surface().reset();
+        MockJavaVM vm{};
+        MockJNIEnv env{};
+        vm.env = &env;
+        env.vm = &vm;
+
+        MockJObject surface{MockJObject::Kind::Surface};
+        MockJObject buffer{MockJObject::Kind::HardwareBuffer};
+        MockJObject r1{MockJObject::Kind::Runnable};
+        MockJObject r2{MockJObject::Kind::Runnable};
+
+        const jlong h = Java_org_kova_ui_KovaGpuView_nativeCreateControl(&env, nullptr, &surface);
+        check(h > 0);
+        check(Java_org_kova_ui_KovaGpuView_nativePresent(&env, nullptr, h, &buffer, -1, 64, 64, &r1) == JNI_TRUE);
+        check(Java_org_kova_ui_KovaGpuView_nativePresent(&env, nullptr, h, &buffer, -1, 64, 64, &r2) == JNI_TRUE);
+        Java_org_kova_ui_KovaGpuView_nativeDestroyControl(&env, nullptr, h);
+
+        auto queued = mock_surface().take_queued();
+        check(queued.size() == 3);
+        check(!queued[0].is_destroy && !queued[1].is_destroy && queued[2].is_destroy);
+
+        const int fence1 = mock_surface().alloc_fence_fd();
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool poll_entered = false;
+        bool gate_open = false;
+
+        struct FenceHookGuard {
+            ~FenceHookGuard() { g_test_fence_poll_hook = nullptr; }
+        } fence_hook_guard;
+
+        g_test_fence_poll_hook = [&](int fd) -> int {
+            if (fd == fence1) {
+                std::unique_lock lk(gate_mu);
+                poll_entered = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return gate_open; });
+            }
+            return 1;
+        };
+
+        // tx1 has no previous buffer.
+        MockSurfaceSystem::run_completion(queued[0], -1);
+
+        if (destroy_completes_first) {
+            // destroy_complete runs with fence = -1 before tx2's completion arrives.
+            MockSurfaceSystem::run_completion(queued[2], -1);
+            check(r2.run_count.load() == 1);
+            check(r1.run_count.load() == 0);
+
+            // tx2's completion arrives with an unsignaled release fence for b1.
+            MockSurfaceSystem::run_completion(queued[1], fence1);
+            {
+                std::unique_lock lk(gate_mu);
+                gate_cv.wait(lk, [&] { return poll_entered; });
+            }
+            check(r1.run_count.load() == 0);
+        } else {
+            // tx2's completion starts waiting on fence1 on a background thread.
+            MockSurfaceSystem::run_completion(queued[1], fence1);
+            {
+                std::unique_lock lk(gate_mu);
+                gate_cv.wait(lk, [&] { return poll_entered; });
+            }
+            // destroy_complete runs with fence = -1 while fence1 is still unsignaled.
+            MockSurfaceSystem::run_completion(queued[2], -1);
+            check(r2.run_count.load() == 1);
+            check(r1.run_count.load() == 0);
+        }
+
+        {
+            std::lock_guard lk(gate_mu);
+            gate_open = true;
+        }
+        gate_cv.notify_all();
+
+        check(wait_until([&] {
+            return r1.run_count.load(std::memory_order_acquire) == 1 &&
+                   mock_surface().open_fds.load(std::memory_order_acquire) == 0 &&
+                   env.active_global_refs.load(std::memory_order_acquire) == 0;
+        }));
+        check(mock_surface().controls_released.load() == 1);
+        check(r1.run_count.load() == 1);
+        check(r2.run_count.load() == 1);
+        check(env.active_global_refs.load() == 0);
+        check(mock_surface().open_fds.load() == 0);
+    }
+}
+
 void gpu_present_destroy_race_window() {
     mock_surface().reset();
     MockJavaVM vm{};
@@ -734,6 +867,120 @@ void gpu_present_destroy_race_window() {
     check(mock_surface().controls_released.load() == 1);
     check(env.active_global_refs.load() == 0);
     check(mock_surface().open_fds.load() == 0);
+}
+
+void gpu_present_commits_after_revoke_before_destroy_lock() {
+    mock_surface().reset();
+    MockJavaVM vm{};
+    MockJNIEnv env{};
+    vm.env = &env;
+    env.vm = &vm;
+
+    MockJObject surface{MockJObject::Kind::Surface};
+    MockJObject buffer{MockJObject::Kind::HardwareBuffer};
+    MockJObject r_inflight{MockJObject::Kind::Runnable};
+
+    const jlong h = Java_org_kova_ui_KovaGpuView_nativeCreateControl(&env, nullptr, &surface);
+    check(h > 0);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool present_looked_up = false;
+    bool destroy_revoked = false;
+    bool present_done = false;
+
+    struct HookGuard {
+        ~HookGuard() {
+            g_test_after_present_lookup = nullptr;
+            g_test_after_destroy_revoke = nullptr;
+        }
+    } hook_guard;
+
+    g_test_after_present_lookup = [&] {
+        std::unique_lock lk(mu);
+        present_looked_up = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return destroy_revoked; });
+    };
+
+    g_test_after_destroy_revoke = [&] {
+        std::unique_lock lk(mu);
+        destroy_revoked = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return present_done; });
+    };
+
+    jboolean present_result = JNI_FALSE;
+    std::thread presenter([&] {
+        present_result = Java_org_kova_ui_KovaGpuView_nativePresent(&env, nullptr, h, &buffer, 12, 64, 64, &r_inflight);
+        {
+            std::lock_guard lk(mu);
+            present_done = true;
+        }
+        cv.notify_all();
+    });
+
+    {
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return present_looked_up; });
+    }
+
+    // Revoke happens first, then presenter acquires st->mutex and commits before destroy marks destroyed = true.
+    Java_org_kova_ui_KovaGpuView_nativeDestroyControl(&env, nullptr, h);
+    presenter.join();
+
+    check(present_result == JNI_TRUE);
+    check(mock_surface().present_tx_applied.load() == 1);
+    check(mock_surface().destroy_tx_applied.load() == 1);
+    check(mock_surface().controls_released.load() == 0);
+
+    mock_surface().drain_completions();
+
+    check(r_inflight.run_count.load() == 1);
+    check(mock_surface().controls_released.load() == 1);
+    check(env.active_global_refs.load() == 0);
+    check(mock_surface().open_fds.load() == 0);
+}
+
+void gpu_handle_table_wraparound_without_ub() {
+    mock_surface().reset();
+    MockJavaVM vm{};
+    MockJNIEnv env{};
+    vm.env = &env;
+    env.vm = &vm;
+
+    MockJObject surface{MockJObject::Kind::Surface};
+
+    // Reserve id 1 so wraparound must skip it cleanly.
+    jlong saved_next = 0;
+    {
+        const std::lock_guard lk(gpu_control_table().mutex);
+        saved_next = gpu_control_table().next_id;
+        gpu_control_table().next_id = 1;
+    }
+    const jlong h1 = Java_org_kova_ui_KovaGpuView_nativeCreateControl(&env, nullptr, &surface);
+    check(h1 == 1);
+
+    {
+        const std::lock_guard lk(gpu_control_table().mutex);
+        gpu_control_table().next_id = std::numeric_limits<jlong>::max();
+    }
+    const jlong h_max = Java_org_kova_ui_KovaGpuView_nativeCreateControl(&env, nullptr, &surface);
+    check(h_max == std::numeric_limits<jlong>::max());
+
+    const jlong h_wrap = Java_org_kova_ui_KovaGpuView_nativeCreateControl(&env, nullptr, &surface);
+    check(h_wrap == 2);
+
+    Java_org_kova_ui_KovaGpuView_nativeDestroyControl(&env, nullptr, h1);
+    Java_org_kova_ui_KovaGpuView_nativeDestroyControl(&env, nullptr, h_max);
+    Java_org_kova_ui_KovaGpuView_nativeDestroyControl(&env, nullptr, h_wrap);
+    mock_surface().drain_completions();
+    check(mock_surface().controls_released.load() == 3);
+
+    {
+        const std::lock_guard lk(gpu_control_table().mutex);
+        gpu_control_table().next_id = saved_next > 0 ? saved_next : 1;
+    }
 }
 
 void gpu_concurrent_present_and_destroy_stress() {
@@ -854,7 +1101,7 @@ void jni_accessibility_utf8_and_exception_translation() {
     check(vax_str.find("row-1\t") != std::string::npos);
     check(vax_str.find("Édit 😀") != std::string::npos);
 
-    // 3. Invalid UTF-8 in virtual AX subtree is rejected with IllegalArgumentException.
+    // 3. Invalid UTF-8 in both virtual AX subtree and accessibility tree JSON is rejected with IllegalArgumentException.
     const std::array<std::string, 4> bad_utf8_cases = {
         std::string("\xFF\xFE", 2),
         std::string("\x80", 1),
@@ -873,12 +1120,30 @@ void jni_accessibility_utf8_and_exception_translation() {
         check(Java_org_kova_ui_KovaView_nativeVirtualAxSubtree(&env, nullptr, host_ptr, 1) == nullptr);
         check(env.ExceptionCheck() == JNI_TRUE);
         check(env.pending_exception_class == "java/lang/IllegalArgumentException");
+
+        AndroidNativeHost bad_host({
+            .submit = [](auto) {},
+            .measure = [](auto, auto, auto, auto) { return ShapedText{40, 14, 1}; },
+        });
+        FrameArena bad_arena;
+        KovaMountOp bad_node{};
+        bad_node.opcode = KOVA_MOUNT_CREATE_NODE;
+        bad_node.node_id = 1;
+        bad_node.payload.create = {{kNoNode, 0}, 1, static_cast<uint8_t>(PrimitiveKind::View),
+                                   static_cast<uint8_t>(Role::Group), 0, 0, bad_arena.copy_string(bad), {}};
+        bad_arena.push(bad_node);
+        bad_host.apply(bad_arena.seal());
+        env.clear_exception();
+        check(Java_org_kova_ui_KovaView_nativeAccessibilityTreeJson(
+                  &env, nullptr, reinterpret_cast<jlong>(&bad_host)) == nullptr);
+        check(env.ExceptionCheck() == JNI_TRUE);
+        check(env.pending_exception_class == "java/lang/IllegalArgumentException");
     }
     // Restore valid virtual AX item.
     check(host.set_virtual_ax_subtree(1, std::span(&valid_item, 1)));
     env.clear_exception();
 
-    // 4. JNI allocation failure (NewByteArray returns nullptr, with and without pending OOM).
+    // 4. JNI allocation failure (NewByteArray returns nullptr, with and without pending OOM, and extreme OOM on FindClass).
     for (const bool with_oom : {false, true}) {
         env.fail_new_byte_array = true;
         env.fail_new_byte_array_with_oom = with_oom;
@@ -893,6 +1158,23 @@ void jni_accessibility_utf8_and_exception_translation() {
         check(env.ExceptionCheck() == JNI_TRUE);
         check(env.pending_exception_class == "java/lang/OutOfMemoryError");
     }
+
+    // Extreme OOM: fallback FindClass also fails with pending OutOfMemoryError; must NOT clear JVM's pending exception.
+    env.fail_new_byte_array = true;
+    env.fail_new_byte_array_with_oom = true;
+    env.fail_find_class_with_oom = true;
+
+    env.clear_exception();
+    check(Java_org_kova_ui_KovaView_nativeAccessibilityTreeJson(&env, nullptr, host_ptr) == nullptr);
+    check(env.ExceptionCheck() == JNI_TRUE);
+    check(env.pending_exception_class == "java/lang/OutOfMemoryError");
+
+    env.clear_exception();
+    check(Java_org_kova_ui_KovaView_nativeVirtualAxSubtree(&env, nullptr, host_ptr, 1) == nullptr);
+    check(env.ExceptionCheck() == JNI_TRUE);
+    check(env.pending_exception_class == "java/lang/OutOfMemoryError");
+
+    env.fail_find_class_with_oom = false;
     env.fail_new_byte_array = false;
     env.fail_new_byte_array_with_oom = false;
     env.clear_exception();
@@ -955,7 +1237,10 @@ int main() {
     mount_frames();
     scene_agent_and_hit_test();
     gpu_handle_lifecycle_and_double_destroy();
+    gpu_present_release_fence_not_bypassed_by_destroy();
     gpu_present_destroy_race_window();
+    gpu_present_commits_after_revoke_before_destroy_lock();
+    gpu_handle_table_wraparound_without_ub();
     gpu_concurrent_present_and_destroy_stress();
     jni_accessibility_utf8_and_exception_translation();
     std::cout << "PASS test_ui_host_android\n";

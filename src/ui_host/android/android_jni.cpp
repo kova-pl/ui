@@ -12,10 +12,8 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,10 +24,9 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #ifndef KOVA_ANDROID_API29_AVAILABLE
-#define KOVA_ANDROID_API29_AVAILABLE() (__builtin_available(android 29, *))
+#define KOVA_ANDROID_API29_AVAILABLE() __builtin_available(android 29, *)
 #endif
 
 namespace kova::ui_host {
@@ -153,8 +150,6 @@ void throw_java_exception(JNIEnv* env, const char* cls_name, const char* msg) no
             if (const LocalRef fallback(env, env->FindClass("java/lang/RuntimeException"));
                 fallback && !env->ExceptionCheck()) {
                 env->ThrowNew(fallback, safe_msg);
-            } else if (env->ExceptionCheck()) {
-                env->ExceptionClear();
             }
         }
     } catch (...) {
@@ -274,7 +269,7 @@ struct GpuControl {
     JavaVM* vm = nullptr;
     ASurfaceControl* control = nullptr;
     std::mutex mutex;
-    std::deque<std::shared_ptr<GpuBufferRelease>> pending;
+    std::shared_ptr<GpuBufferRelease> active;
     bool destroyed = false;
 
     ~GpuControl() {
@@ -289,14 +284,14 @@ using GpuControlHandle = std::shared_ptr<GpuControl>;
 struct GpuControlTable {
     std::mutex mutex;
     std::unordered_map<jlong, GpuControlHandle> entries;
-    int64_t next_id = 1;
+    jlong next_id = 1;
 
     jlong insert(GpuControlHandle state) {
         const std::lock_guard lk(mutex);
         jlong id = 0;
         do {
-            if (next_id <= 0) next_id = 1;
-            id = static_cast<jlong>(next_id++);
+            id = next_id;
+            next_id = (next_id == std::numeric_limits<jlong>::max()) ? 1 : (next_id + 1);
         } while (entries.find(id) != entries.end());
         entries.emplace(id, std::move(state));
         return id;
@@ -331,30 +326,24 @@ void wait_fence(int fence) noexcept {
     fence_close(fence);
 }
 
-void complete_after_release(int fence, std::vector<std::shared_ptr<GpuBufferRelease>> rels) noexcept {
+void complete_after_release(int fence, std::shared_ptr<GpuBufferRelease> rel) noexcept {
     try {
-        const bool any = std::any_of(rels.begin(), rels.end(), [](const auto& r) { return r && r->has_callback(); });
-        if (!any) {
+        if (!rel || !rel->has_callback()) {
             if (fence >= 0) fence_close(fence);
             return;
         }
-        const auto finish = [rels = std::move(rels)]() noexcept {
-            for (const auto& r : rels) {
-                if (r) r->complete();
-            }
-        };
         if (fence < 0) {
-            finish();
+            rel->complete();
             return;
         }
         try {
-            std::thread([fence, finish] {
+            std::thread([fence, rel]() noexcept {
                 wait_fence(fence);
-                finish();
+                rel->complete();
             }).detach();
         } catch (...) {
             wait_fence(fence);
-            finish();
+            rel->complete();
         }
     } catch (...) {
         if (fence >= 0) fence_close(fence);
@@ -368,7 +357,7 @@ struct PresentCompletion {
 
 struct DestroyCompletion {
     GpuControlHandle state;
-    std::vector<std::shared_ptr<GpuBufferRelease>> pending;
+    std::shared_ptr<GpuBufferRelease> active;
 };
 
 void present_complete(void* ctx, ASurfaceTransactionStats* stats) noexcept {
@@ -379,20 +368,7 @@ void present_complete(void* ctx, ASurfaceTransactionStats* stats) noexcept {
         if (KOVA_ANDROID_API29_AVAILABLE()) {
             fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, c->state->control);
         }
-        {
-            const std::lock_guard lk(c->state->mutex);
-            auto& q = c->state->pending;
-            if (auto it = std::find(q.begin(), q.end(), c->previous); it != q.end()) q.erase(it);
-        }
-        std::vector<std::shared_ptr<GpuBufferRelease>> rels;
-        try {
-            rels.push_back(std::move(c->previous));
-        } catch (...) {
-            if (fence >= 0) wait_fence(fence);
-            if (c->previous) c->previous->complete();
-            return;
-        }
-        complete_after_release(fence, std::move(rels));
+        complete_after_release(fence, std::move(c->previous));
     } catch (...) {}
 }
 
@@ -404,7 +380,7 @@ void destroy_complete(void* ctx, ASurfaceTransactionStats* stats) noexcept {
         if (KOVA_ANDROID_API29_AVAILABLE()) {
             fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, c->state->control);
         }
-        complete_after_release(fence, std::move(c->pending));
+        complete_after_release(fence, std::move(c->active));
     } catch (...) {}
 }
 
@@ -474,7 +450,7 @@ std::unique_ptr<AndroidNativeHost> attach_android_view(JNIEnv* env, jobject view
             return cancel.stop_requested() ? ui::AgentDecision::Cancel : ui::AgentDecision::Deny;
         },
         .run_on_ui = [b](const std::function<void()>& fn) {
-            UiCallback cb{&fn};
+            UiCallback cb{&fn, {}};
             Env e(b->vm);
             e->CallVoidMethod(b->view, b->run_on_ui, static_cast<jlong>(reinterpret_cast<intptr_t>(&cb)));
             checked(e);
@@ -560,25 +536,19 @@ extern "C" JNIEXPORT void JNICALL Java_org_kova_ui_KovaGpuView_nativeDestroyCont
         if (KOVA_ANDROID_API29_AVAILABLE()) {
             const auto st = gpu_control_table().revoke(handle);
             if (!st || !st->control) return;
-            std::deque<std::shared_ptr<GpuBufferRelease>> drained;
+#ifdef KOVA_ANDROID_JNI_TEST_STUBS
+            if (g_test_after_destroy_revoke) g_test_after_destroy_revoke();
+#endif
+            std::shared_ptr<GpuBufferRelease> active;
             {
                 const std::lock_guard lk(st->mutex);
                 if (st->destroyed) return;
                 st->destroyed = true;
-                drained.swap(st->pending);
-            }
-            std::vector<std::shared_ptr<GpuBufferRelease>> pending;
-            try {
-                pending.assign(std::make_move_iterator(drained.begin()), std::make_move_iterator(drained.end()));
-            } catch (...) {
-                for (auto& r : drained) {
-                    if (r) r->complete();
-                }
-                return;
+                active = std::move(st->active);
             }
             auto* tx = ASurfaceTransaction_create();
             if (!tx) {
-                complete_after_release(-1, std::move(pending));
+                complete_after_release(-1, std::move(active));
                 return;
             }
             auto* dc = new (std::nothrow) DestroyCompletion{st, {}};
@@ -586,10 +556,10 @@ extern "C" JNIEXPORT void JNICALL Java_org_kova_ui_KovaGpuView_nativeDestroyCont
                 ASurfaceTransaction_reparent(tx, st->control, nullptr);
                 ASurfaceTransaction_apply(tx);
                 ASurfaceTransaction_delete(tx);
-                complete_after_release(-1, std::move(pending));
+                complete_after_release(-1, std::move(active));
                 return;
             }
-            dc->pending = std::move(pending);
+            dc->active = std::move(active);
             ASurfaceTransaction_setOnComplete(tx, dc, destroy_complete);
             ASurfaceTransaction_reparent(tx, st->control, nullptr);
             ASurfaceTransaction_apply(tx);
@@ -646,9 +616,8 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_kova_ui_KovaGpuView_nativePresent
                     rel->release_ref(env);
                     return JNI_FALSE;
                 }
-                auto prev = st->pending.empty() ? nullptr : st->pending.back();
-                auto pc = std::make_unique<PresentCompletion>(PresentCompletion{st, std::move(prev)});
-                st->pending.push_back(rel);
+                auto pc = std::make_unique<PresentCompletion>(PresentCompletion{st, st->active});
+                st->active = std::move(rel);
                 ASurfaceTransaction_setGeometry(
                     tx, st->control, ARect{0, 0, int32_t(d.width), int32_t(d.height)}, ARect{0, 0, width, height}, 0);
                 ASurfaceTransaction_setBuffer(tx, st->control, hw, fd);
