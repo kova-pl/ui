@@ -27,6 +27,22 @@ bool kova_ui_hatch_revoke(int64_t generation);
 int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind);
 uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind);
 void kova_ui_hatch_release(int64_t lease);
+struct kova_transform2d_c_t {
+    float m00;
+    float m01;
+    float m10;
+    float m11;
+    float tx;
+    float ty;
+};
+bool kova_hit_test_inverse_transformed(
+    kova_transform2d_c_t xf,
+    kova_ui_rect_c_t local_bounds,
+    kova_ui_rect_c_t ancestor_world_clip,
+    float world_x,
+    float world_y,
+    float* out_local_x,
+    float* out_local_y);
 }
 
 namespace {
@@ -361,10 +377,37 @@ void test_dimension_bounds_and_oversized_canvas() {
     check(!kova_ui_host_sample_drawn_pixel(host, c_ok, 0, 64, &px), "oob y >= h");
     check(!kova_ui_host_sample_drawn_pixel(host, c_ok, INT_MAX, INT_MAX, &px), "oob INT_MAX");
 
+    const auto* wrap_ptr = reinterpret_cast<const kova_ui_draw_bar_c_t*>(UINTPTR_MAX - 4u);
+    check(!kova_ui_host_paint_drawn_bars(host, c_ok, {8, 9, 10, 255}, wrap_ptr, 1), "reject bars_ptr address wraparound");
+
     uint32_t hit = 999u;
     check(kova_ui_host_hit_test(host, nan_v, 10.0f) == KOVA_UI_NO_NODE, "hit_test rejects NaN");
     check(kova_ui_host_hit_test(host, 10.0f, inf_v) == KOVA_UI_NO_NODE, "hit_test rejects Inf");
     check(!kova_ui_host_click_at(host, nan_v, 10.0f, &hit) && hit == KOVA_UI_NO_NODE, "click_at rejects NaN");
+
+    // Inverse-transformed 2D hit-test NaN/Inf/overflow/negative-bounds guards.
+    const kova_transform2d_c_t id_xf{1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 20.0f};
+    const kova_ui_rect_c_t local_box{0.0f, 0.0f, 50.0f, 50.0f};
+    const kova_ui_rect_c_t clip_box{0.0f, 0.0f, 200.0f, 200.0f};
+    float lx = -999.0f, ly = -999.0f;
+    check(kova_hit_test_inverse_transformed(id_xf, local_box, clip_box, 25.0f, 35.0f, &lx, &ly) &&
+              std::fabs(lx - 15.0f) < 1e-4f && std::fabs(ly - 15.0f) < 1e-4f,
+          "inverse hit_test valid point");
+    auto check_inv_reject = [&](kova_transform2d_c_t xf, kova_ui_rect_c_t lb, kova_ui_rect_c_t cb, float wx, float wy, const char* msg) {
+        float ox = -777.0f, oy = -888.0f;
+        check(!kova_hit_test_inverse_transformed(xf, lb, cb, wx, wy, &ox, &oy) && ox == -777.0f && oy == -888.0f, msg);
+    };
+    check_inv_reject(id_xf, local_box, clip_box, nan_v, 35.0f, "inv hit rejects NaN world_x");
+    check_inv_reject(id_xf, local_box, clip_box, 25.0f, inf_v, "inv hit rejects Inf world_y");
+    check_inv_reject({1.0f, 0.0f, 0.0f, 1.0f, nan_v, 20.0f}, local_box, clip_box, 25.0f, 35.0f, "inv hit rejects NaN tx");
+    check_inv_reject({1.0f, 0.0f, 0.0f, 1.0f, 10.0f, inf_v}, local_box, clip_box, 25.0f, 35.0f, "inv hit rejects Inf ty");
+    check_inv_reject({nan_v, 0.0f, 0.0f, 1.0f, 10.0f, 20.0f}, local_box, clip_box, 25.0f, 35.0f, "inv hit rejects NaN m00");
+    check_inv_reject(id_xf, {nan_v, 0.0f, 50.0f, 50.0f}, clip_box, 25.0f, 35.0f, "inv hit rejects NaN local_bounds");
+    check_inv_reject(id_xf, local_box, {0.0f, nan_v, 200.0f, 200.0f}, 25.0f, 35.0f, "inv hit rejects NaN ancestor_world_clip");
+    check_inv_reject(id_xf, {0.0f, 0.0f, -10.0f, 50.0f}, clip_box, 25.0f, 35.0f, "inv hit rejects negative local_bounds.w");
+    check_inv_reject(id_xf, local_box, {0.0f, 0.0f, 200.0f, -5.0f}, 25.0f, 35.0f, "inv hit rejects negative clip.h");
+    check_inv_reject({1.0e-2f, 0.0f, 0.0f, 1.0e-2f, -3.0e38f, 0.0f}, local_box, {0.0f, 0.0f, 3.0e38f, 100.0f},
+                     2.0e38f, 10.0f, "inv hit rejects overflowed lx/ly");
 
     kova_ui_host_destroy(host);
 }
@@ -504,34 +547,76 @@ void test_pal_oom_injection() {
     check(png != nullptr && out_len > 8, "png encode succeeds after OOM");
     kova_pal_free(png);
 
+    // Test kova_ui_host_create OOM via kova_pal_calloc injection.
+    set_pal_alloc_fail_on(1);
+    check(kova_ui_host_create(120.0f, 80.0f) == nullptr, "host_create OOM via kova_pal_calloc returns nullptr");
+    set_pal_alloc_fail_on(0);
+    {
+        kova_ui_host_t* ok_host = kova_ui_host_create(120.0f, 80.0f);
+        check(ok_host != nullptr, "host_create succeeds after OOM");
+        kova_ui_host_destroy(ok_host);
+    }
+
 #if !defined(_WIN32)
-    // Test proc_exec_capture stdout & stderr OOM cleanup paths (initial malloc + realloc).
+    // Test proc_exec_capture stdout & stderr OOM cleanup paths across every malloc + realloc point.
     const char* argv[] = {
         "/bin/sh",
         "-c",
         "head -c 6000 /dev/zero | tr '\\0' 'O'; head -c 6000 /dev/zero | tr '\\0' 'E' >&2",
         nullptr,
     };
-    for (uintptr_t fail_nth = 1; fail_nth <= 4; ++fail_nth) {
+    uintptr_t oom_hits = 0;
+    bool reached_ok = false;
+    for (uintptr_t fail_nth = 1; fail_nth <= 64; ++fail_nth) {
         uint8_t* out_s = reinterpret_cast<uint8_t*>(0x1);
         uint8_t* err_s = reinterpret_cast<uint8_t*>(0x1);
         size_t out_n = 77, err_n = 88;
         set_pal_alloc_fail_on(fail_nth);
         const int32_t rc = kova_pal_proc_exec_capture(argv, nullptr, nullptr, &out_s, &out_n, &err_s, &err_n);
+        if (rc == 0) {
+            check(out_s != nullptr && out_n == 6000 && err_s != nullptr && err_n == 6000,
+                  "proc_exec_capture full output once past all OOM points");
+            kova_pal_free(out_s);
+            kova_pal_free(err_s);
+            reached_ok = true;
+            break;
+        }
         check(rc == -1 && out_s == nullptr && out_n == 0 && err_s == nullptr && err_n == 0,
               "proc_exec_capture OOM cleans up stdout/stderr and returns -1");
+        ++oom_hits;
     }
-    set_pal_alloc_fail_on(0);
-    {
-        uint8_t* out_s = nullptr;
-        uint8_t* err_s = nullptr;
-        size_t out_n = 0, err_n = 0;
-        const int32_t rc = kova_pal_proc_exec_capture(argv, nullptr, nullptr, &out_s, &out_n, &err_s, &err_n);
-        check(rc == 0 && out_s != nullptr && out_n == 6000 && err_s != nullptr && err_n == 6000,
-              "proc_exec_capture succeeds after OOM");
-        kova_pal_free(out_s);
-        kova_pal_free(err_s);
+    check(reached_ok && oom_hits >= 4, "proc_exec_capture covered stdout & stderr malloc + realloc OOMs");
+#else
+    // Test Win32 proc_exec_capture >4 KiB dual-stream + cwd/env OOM cleanup without pipe deadlock.
+    const char* argv[] = {
+        "cmd.exe",
+        "/c",
+        "for /L %i in (1,1,120) do @(echo OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO& echo EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE>&2)",
+        nullptr,
+    };
+    const std::string cwd_str = base.string();
+    const char* env_str = "KOVA_PAL_OOM_TEST=1\n";
+    uintptr_t oom_hits = 0;
+    bool reached_ok = false;
+    for (uintptr_t fail_nth = 1; fail_nth <= 512; ++fail_nth) {
+        uint8_t* out_s = reinterpret_cast<uint8_t*>(0x1);
+        uint8_t* err_s = reinterpret_cast<uint8_t*>(0x1);
+        size_t out_n = 77, err_n = 88;
+        set_pal_alloc_fail_on(fail_nth);
+        const int32_t rc = kova_pal_proc_exec_capture(argv, cwd_str.c_str(), env_str, &out_s, &out_n, &err_s, &err_n);
+        if (rc == 0) {
+            check(out_s != nullptr && out_n > 4096 && err_s != nullptr && err_n > 4096,
+                  "win32 proc_exec_capture full output once past all OOM points");
+            kova_pal_free(out_s);
+            kova_pal_free(err_s);
+            reached_ok = true;
+            break;
+        }
+        check(rc == -1 && out_s == nullptr && out_n == 0 && err_s == nullptr && err_n == 0,
+              "win32 proc_exec_capture OOM cleans up without deadlock and returns -1");
+        ++oom_hits;
     }
+    check(reached_ok && oom_hits >= 6, "win32 proc_exec_capture covered cmdline/cwd/env/pipe OOMs");
 #endif
 
     set_pal_alloc_fail_on(0);

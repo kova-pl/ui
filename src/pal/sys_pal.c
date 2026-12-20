@@ -72,13 +72,18 @@ static void* pal_realloc(void* ptr, size_t size) {
 }
 int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
 return snprintf(out, capacity, "%.*g", (int)precision, value); }
-void* kova_pal_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); } void  kova_pal_free(void* ptr) { free(ptr); }
+void* kova_pal_calloc(size_t nmemb, size_t size) {
+    if (pal_alloc_should_fail()) return NULL;
+    return calloc(nmemb, size);
+}
+void  kova_pal_free(void* ptr) { free(ptr); }
 void  kova_pal_fast_exit(int32_t code) { _Exit((int)code); }
 static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
-    size_t cap = 4096, len = 0;
+    size_t cap = 4097u, len = 0;
     uint8_t* buf = (uint8_t*)pal_malloc(cap);
     if (!buf) return NULL;
     while (!feof(fp)) {
+        if (len > SIZE_MAX - 4097u) { free(buf); return NULL; }
         if (len + 4096u + 1u > cap) {
             if (cap > SIZE_MAX / 2u) { free(buf); return NULL; }
             size_t ncap = cap * 2u;
@@ -91,6 +96,7 @@ static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
         len += got;
         if (got == 0) break;
     }
+    if (ferror(fp)) { free(buf); return NULL; }
     buf[len] = 0;
     if (out_len) *out_len = len;
     return buf;
@@ -431,32 +437,70 @@ FindClose(h); return out; }
 typedef struct { HANDLE pipe; uint8_t* data; size_t len; size_t cap; bool oom; } PalPipeDrain;
 static DWORD WINAPI pal_drain_pipe_thread(LPVOID param) {
     PalPipeDrain* d = (PalPipeDrain*)param;
-    d->cap = 4096; d->len = 0; d->oom = false;
+    d->cap = 4097u; d->len = 0; d->oom = false;
     d->data = (uint8_t*)pal_malloc(d->cap);
-    if (!d->data) { d->oom = true; return 1; }
+    if (!d->data) {
+        d->oom = true;
+        if (d->pipe) { CloseHandle(d->pipe); d->pipe = NULL; }
+        return 1;
+    }
     uint8_t chunk[4096]; DWORD got = 0;
     while (ReadFile(d->pipe, chunk, sizeof(chunk), &got, NULL) && got > 0) {
-        if (d->len + got + 1u > d->cap) {
+        if (d->len > SIZE_MAX - (size_t)got - 1u) {
+            free(d->data); d->data = NULL; d->len = 0; d->oom = true;
+            if (d->pipe) { CloseHandle(d->pipe); d->pipe = NULL; }
+            return 1;
+        }
+        size_t needed = d->len + (size_t)got + 1u;
+        if (needed > d->cap) {
             size_t ncap = d->cap;
-            while (ncap < d->len + got + 1u) {
-                if (ncap > SIZE_MAX / 2u) { free(d->data); d->data = NULL; d->len = 0; d->oom = true; return 1; }
+            while (ncap < needed) {
+                if (ncap > SIZE_MAX / 2u) { ncap = needed; break; }
                 ncap *= 2u;
             }
             uint8_t* nb = (uint8_t*)pal_realloc(d->data, ncap);
-            if (!nb) { free(d->data); d->data = NULL; d->len = 0; d->oom = true; return 1; }
+            if (!nb) {
+                free(d->data); d->data = NULL; d->len = 0; d->oom = true;
+                if (d->pipe) { CloseHandle(d->pipe); d->pipe = NULL; }
+                return 1;
+            }
             d->data = nb; d->cap = ncap;
         }
         memcpy(d->data + d->len, chunk, got); d->len += got;
     }
     d->data[d->len] = 0;
+    if (d->pipe) { CloseHandle(d->pipe); d->pipe = NULL; }
     return 0;
 }
 static bool pal_is_batch_ext(const wchar_t* path) {
 const wchar_t* dot = wcsrchr(path, L'.'); if (!dot) return false; return _wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0; }
-static bool pal_wstr_append(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* src, size_t slen) { if (*len + slen + 1 > *cap) {
-size_t ncap = (*cap == 0) ? 512 : (*cap * 2); while (ncap < *len + slen + 1) ncap *= 2; wchar_t* nb = (wchar_t*)pal_realloc(*buf, ncap * sizeof(wchar_t));
-if (!nb) return false; *buf = nb; *cap = ncap; } if (slen > 0) memcpy(*buf + *len, src, slen * sizeof(wchar_t)); *len += slen; (*buf)[*len] = 0;
-return true; } static bool pal_append_win_arg(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* arg) {
+static bool pal_has_bad_batch_char(const wchar_t* arg) {
+    for (const wchar_t* p = arg; *p; ++p) {
+        if (*p == L'"' || *p == L'%' || *p == L'!' || *p == L'\r' || *p == L'\n') return true;
+    }
+    return false;
+}
+static bool pal_wstr_append(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* src, size_t slen) {
+    const size_t max_wchars = SIZE_MAX / sizeof(wchar_t);
+    if (slen >= max_wchars || *len >= max_wchars - slen) return false;
+    size_t needed = *len + slen + 1u;
+    if (needed > *cap) {
+        size_t ncap = (*cap == 0) ? 512u : *cap;
+        while (ncap < needed) {
+            if (ncap > max_wchars / 2u) { ncap = needed; break; }
+            ncap *= 2u;
+        }
+        if (ncap > max_wchars) return false;
+        wchar_t* nb = (wchar_t*)pal_realloc(*buf, ncap * sizeof(wchar_t));
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+    if (slen > 0) memcpy(*buf + *len, src, slen * sizeof(wchar_t));
+    *len += slen;
+    (*buf)[*len] = 0;
+    return true;
+} static bool pal_append_win_arg(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* arg) {
 if (*len > 0 && !pal_wstr_append(buf, len, cap, L" ", 1)) return false; if (!pal_wstr_append(buf, len, cap, L"\"", 1)) return false;
 for (const wchar_t* p = arg; ; ++p) { size_t slashes = 0; while (*p == L'\\') { ++slashes; ++p; } if (*p == 0) {
 for (size_t i = 0; i < slashes * 2; ++i) if (!pal_wstr_append(buf, len, cap, L"\\", 1)) return false; break; } if (*p == L'"') {
@@ -556,14 +600,20 @@ rlen = SearchPathW(NULL, wprog, L".exe", 32768, resolved, &filename); if (rlen =
 rlen = SearchPathW(NULL, wprog, L".bat", 32768, resolved, &filename); if (rlen > 0 && rlen < 32768) is_batch = true; else {
 rlen = SearchPathW(NULL, wprog, L".cmd", 32768, resolved, &filename); if (rlen > 0 && rlen < 32768) is_batch = true; } } }
 if (rlen == 0 || rlen >= 32768) { free(wprog); return 127; } wchar_t app_path[32768]; wchar_t* cmdline = NULL; size_t clen = 0, ccap = 0;
-bool ok = true; if (is_batch) { UINT slen = GetSystemDirectoryW(app_path, 32760); if (slen == 0 || slen >= 32760) { free(wprog); return 126; }
-wcscpy(app_path + slen, L"\\cmd.exe"); ok = pal_append_win_arg(&cmdline, &clen, &ccap, app_path) &&
-pal_wstr_append(&cmdline, &clen, &ccap, L" /d /v:off /s /c \"", 18) && pal_append_batch_arg(&cmdline, &clen, &ccap, resolved, false);
+bool ok = true; bool bad_arg = false; if (is_batch) { UINT slen = GetSystemDirectoryW(app_path, 32760); if (slen == 0 || slen >= 32760) { free(wprog); return 126; }
+wcscpy(app_path + slen, L"\\cmd.exe");
+if (pal_has_bad_batch_char(resolved)) { bad_arg = true; ok = false; }
+else { ok = pal_append_win_arg(&cmdline, &clen, &ccap, app_path) &&
+pal_wstr_append(&cmdline, &clen, &ccap, L" /d /v:off /s /c \"", 18) && pal_append_batch_arg(&cmdline, &clen, &ccap, resolved, false); }
 for (size_t i = 1; ok && argv_utf8[i]; ++i) { wchar_t* warg = pal_utf8_to_wide_early(argv_utf8[i]);
-ok = warg && pal_append_batch_arg(&cmdline, &clen, &ccap, warg, true); free(warg); } ok = ok && pal_wstr_append(&cmdline, &clen, &ccap, L"\"", 1);
+if (!warg) { ok = false; } else if (pal_has_bad_batch_char(warg)) { bad_arg = true; ok = false; }
+else { ok = pal_append_batch_arg(&cmdline, &clen, &ccap, warg, true); } free(warg); }
+ok = ok && pal_wstr_append(&cmdline, &clen, &ccap, L"\"", 1);
 } else { wcscpy(app_path, resolved); ok = pal_append_win_arg(&cmdline, &clen, &ccap, wprog); for (size_t i = 1; ok && argv_utf8[i]; ++i) {
 wchar_t* warg = pal_utf8_to_wide_early(argv_utf8[i]); ok = warg && pal_append_win_arg(&cmdline, &clen, &ccap, warg); free(warg); } } free(wprog);
-if (!ok || !cmdline || clen >= 32767) { free(cmdline); return 126; } SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+if (!ok || !cmdline) { free(cmdline); return bad_arg ? 126 : -1; }
+if (clen >= 32767) { free(cmdline); return 126; }
+SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
 HANDLE child_io[3] = { INVALID_HANDLE_VALUE, NULL, NULL }; HANDLE out_read = NULL, err_read = NULL;
 child_io[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 if (child_io[0] == INVALID_HANDLE_VALUE || !CreatePipe(&out_read, &child_io[1], &sa, 0) || !SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0) ||
@@ -571,21 +621,41 @@ if (child_io[0] == INVALID_HANDLE_VALUE || !CreatePipe(&out_read, &child_io[1], 
 if (child_io[0] != INVALID_HANDLE_VALUE) CloseHandle(child_io[0]); if (child_io[1]) CloseHandle(child_io[1]);
 if (child_io[2]) CloseHandle(child_io[2]); if (out_read) CloseHandle(out_read); if (err_read) CloseHandle(err_read); free(cmdline); return -1; }
 SIZE_T attr_size = 0; InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
-LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)pal_malloc(attr_size); STARTUPINFOEXW si; memset(&si, 0, sizeof(si));
+LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (attr_size > 0) ? (LPPROC_THREAD_ATTRIBUTE_LIST)pal_malloc(attr_size) : NULL;
+const bool need_cwd = (cwd_utf8 && *cwd_utf8);
+const bool need_env = (env_lines_utf8 && *env_lines_utf8);
+wchar_t* wcwd = need_cwd ? pal_utf8_to_wide_early(cwd_utf8) : NULL;
+wchar_t* env_block = need_env ? pal_build_env_block(env_lines_utf8) : NULL;
+if (!attr_list || (need_cwd && !wcwd) || (need_env && !env_block)) {
+    free(attr_list); free(env_block); free(wcwd); free(cmdline);
+    CloseHandle(child_io[0]); CloseHandle(child_io[1]); CloseHandle(child_io[2]);
+    CloseHandle(out_read); CloseHandle(err_read);
+    return -1;
+}
+STARTUPINFOEXW si; memset(&si, 0, sizeof(si));
 si.StartupInfo.cb = sizeof(si); si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = child_io[0];
 si.StartupInfo.hStdOutput = child_io[1]; si.StartupInfo.hStdError = child_io[2]; si.lpAttributeList = attr_list;
-wchar_t* wcwd = (cwd_utf8 && *cwd_utf8) ? pal_utf8_to_wide_early(cwd_utf8) : NULL; wchar_t* env_block = pal_build_env_block(env_lines_utf8);
 PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi)); BOOL started = FALSE;
-if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
 if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, child_io, sizeof(child_io), NULL, NULL)) {
 DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (env_block ? CREATE_UNICODE_ENVIRONMENT : 0);
 started = CreateProcessW(app_path, cmdline, NULL, NULL, TRUE, flags, env_block, wcwd, &si.StartupInfo, &pi); }
 DeleteProcThreadAttributeList(attr_list); } free(attr_list); free(env_block); free(wcwd); free(cmdline); CloseHandle(child_io[0]);
 CloseHandle(child_io[1]); CloseHandle(child_io[2]); if (!started) { CloseHandle(out_read); CloseHandle(err_read); return 126; }
 CloseHandle(pi.hThread); PalPipeDrain err_drain = { err_read, NULL, 0, 0, false }; PalPipeDrain out_drain = { out_read, NULL, 0, 0, false };
-HANDLE err_thread = CreateThread(NULL, 0, pal_drain_pipe_thread, &err_drain, 0, NULL); (void)pal_drain_pipe_thread(&out_drain); if (err_thread) {
-WaitForSingleObject(err_thread, INFINITE); CloseHandle(err_thread); } else { (void)pal_drain_pipe_thread(&err_drain); } CloseHandle(out_read);
-CloseHandle(err_read); WaitForSingleObject(pi.hProcess, INFINITE); DWORD exit_code = 1; (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+HANDLE err_thread = CreateThread(NULL, 0, pal_drain_pipe_thread, &err_drain, 0, NULL);
+(void)pal_drain_pipe_thread(&out_drain);
+if (err_thread) {
+    WaitForSingleObject(err_thread, INFINITE);
+    CloseHandle(err_thread);
+} else if (out_drain.oom) {
+    if (err_drain.pipe) { CloseHandle(err_drain.pipe); err_drain.pipe = NULL; }
+} else {
+    (void)pal_drain_pipe_thread(&err_drain);
+}
+if (out_drain.pipe) { CloseHandle(out_drain.pipe); out_drain.pipe = NULL; }
+if (err_drain.pipe) { CloseHandle(err_drain.pipe); err_drain.pipe = NULL; }
+WaitForSingleObject(pi.hProcess, INFINITE); DWORD exit_code = 1; (void)GetExitCodeProcess(pi.hProcess, &exit_code);
 CloseHandle(pi.hProcess);
 if (out_drain.oom || err_drain.oom) {
     free(out_drain.data);
@@ -719,7 +789,7 @@ bool kova_pal_fs_write_file(const char* path_utf8, const uint8_t* data, size_t l
     while (off < len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n <= 0) {
-            if (errno == EINTR) continue;
+            if (n < 0 && errno == EINTR) continue;
             close(fd);
             return false;
         }
@@ -751,7 +821,7 @@ bool kova_pal_fs_write_atomic(const char* path_utf8, const uint8_t* data, size_t
     while (off < len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n <= 0) {
-            if (errno == EINTR) continue;
+            if (n < 0 && errno == EINTR) continue;
             close(fd);
             (void)unlink(tmp);
             free(tmp);
@@ -892,7 +962,7 @@ uint8_t** out_stdout, size_t* out_stdout_len, uint8_t** out_stderr, size_t* out_
     close(out_pipe[1]); close(err_pipe[1]);
     (void)fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     (void)fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
-    size_t ocap = 4096, olen = 0, ecap = 4096, elen = 0;
+    size_t ocap = 4097u, olen = 0, ecap = 4097u, elen = 0;
     uint8_t* obuf = (uint8_t*)pal_malloc(ocap);
     uint8_t* ebuf = (uint8_t*)pal_malloc(ecap);
     bool oom = (!obuf || !ebuf);
@@ -905,6 +975,7 @@ uint8_t** out_stdout, size_t* out_stdout_len, uint8_t** out_stderr, size_t* out_
         int prc = poll(pfds, 2, 100);
         if (prc < 0 && errno == EINTR) continue;
         if (o_open && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (olen > SIZE_MAX - 4097u) { oom = true; break; }
             if (olen + 4096u + 1u > ocap) {
                 if (ocap > SIZE_MAX / 2u) { oom = true; break; }
                 size_t ncap = ocap * 2u;
@@ -918,6 +989,7 @@ uint8_t** out_stdout, size_t* out_stdout_len, uint8_t** out_stderr, size_t* out_
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) o_open = false;
         }
         if (e_open && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (elen > SIZE_MAX - 4097u) { oom = true; break; }
             if (elen + 4096u + 1u > ecap) {
                 if (ecap > SIZE_MAX / 2u) { oom = true; break; }
                 size_t ncap = ecap * 2u;
