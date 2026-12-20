@@ -5,7 +5,7 @@ Track 7 converges four overlapping legacy scene and recording abstractions (`x/u
 ```text
 RetainedScene (SceneGraph) + LayoutSnapshot
     -> Dirty-Subtree Damage + Viewport/Clip Frustum Culling (SceneRenderer)
-    -> Flat Backend-Agnostic DisplayList (RenderTape recorded into FrameScratch)
+    -> Flat Backend-Agnostic RenderTape (RenderTape recorded into FrameScratch)
 ```
 
 ## Module Overview
@@ -22,9 +22,9 @@ RetainedScene (SceneGraph) + LayoutSnapshot
 
 | Legacy (`x.ui.paint`) | v2 (`x.infra.render.tape`) | Notes |
 | --- | --- | --- |
-| `Painter` + `PaintRecording` | `RenderTape` | Flat `Vec[DisplayOp]` plus compact binary recording into `FrameScratch` via `finalize_with_scratch`. |
+| `Painter` + `PaintRecording` | `RenderTape` | Flat `Vec[RenderOp]` plus compact binary recording into `FrameScratch` via `finalize_with_scratch`. |
 | Ad-hoc clip / layer push-pop | `push_clip`/`pop_clip`, `push_opacity`/`pop_opacity`, `push_transform`/`pop_transform` | Strictly balanced stacks verified on every pop (underflow error) and on `finalize()` (unclosed stack error). |
-| Manual recording hashing | `DisplayList.digest() -> u64` | Deterministic 64-bit FNV-1a hash with canonical `-0.0` normalization for golden tests and tile diffing. |
+| Manual recording hashing | `RenderTape.digest() -> u64` | Deterministic 64-bit FNV-1a hash with canonical `-0.0` normalization for golden tests and tile diffing. |
 | `PaintSlot` live mutation | `SceneGraph.set_style` / `set_opacity` / `set_scroll_offset` | Mutate retained `SceneNode` state and repaint only the resulting `DamageRect`. |
 
 ### 2. `x/ui/retained_recording.kova` (`RetainedRecordingArena`, `SubtreePlacement`, `VersionedPaintSlot`) -> `x/ui/scene/retained_scene.kova`
