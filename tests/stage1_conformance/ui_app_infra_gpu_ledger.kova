@@ -1,0 +1,189 @@
+package conformance.ui_app_infra_gpu_ledger
+
+import x.infra.headless.hot_refresh_migration.{
+    ActiveImePreeditState, GpuResourceKeepaliveLedger, ImeRefreshDisposition,
+    migrate_active_ime_on_refresh,
+}
+
+const U32_MAX_VAL: u32 = 4294967295
+
+fn test_sequential_fence_batches_10_11_12() {
+    let mut ledger = GpuResourceKeepaliveLedger {}
+    ledger.schedule_rebuild_resource_drain(3, 10)
+    ledger.schedule_rebuild_resource_drain(5, 11)
+    ledger.schedule_rebuild_resource_drain(7, 12)
+
+    assert_eq(ledger.pending_retire_batches.len(), 3)
+    assert_eq(ledger.pending_retired_resources, 15)
+    assert_eq(ledger.retire_required_fence, 12)
+
+    // Uncompleted fence must never reclaim early
+    assert_eq(ledger.advance_completed_fence(9), 0)
+    assert_eq(ledger.completed_gpu_fence, 9)
+    assert_eq(ledger.pending_retired_resources, 15)
+    assert_eq(ledger.reclaimed_resources_total, 0)
+
+    // Fence 10 completes: first batch is reclaimed immediately without waiting for 11 or 12
+    assert_eq(ledger.advance_completed_fence(10), 3)
+    assert_eq(ledger.completed_gpu_fence, 10)
+    assert_eq(ledger.pending_retire_batches.len(), 2)
+    assert_eq(ledger.pending_retired_resources, 12)
+    assert_eq(ledger.retire_required_fence, 12)
+    assert_eq(ledger.reclaimed_resources_total, 3)
+
+    // Repeating or regressing fence is a no-op
+    assert_eq(ledger.advance_completed_fence(10), 0)
+    assert_eq(ledger.advance_completed_fence(8), 0)
+    assert_eq(ledger.completed_gpu_fence, 10)
+    assert_eq(ledger.pending_retired_resources, 12)
+
+    // Fence 11 completes: second batch is reclaimed immediately, fence 12 stays pending
+    assert_eq(ledger.advance_completed_fence(11), 5)
+    assert_eq(ledger.completed_gpu_fence, 11)
+    assert_eq(ledger.pending_retire_batches.len(), 1)
+    assert_eq(ledger.pending_retired_resources, 7)
+    assert_eq(ledger.retire_required_fence, 12)
+    assert_eq(ledger.reclaimed_resources_total, 8)
+
+    // Fence 12 completes: remaining batch is reclaimed and queue drains completely
+    assert_eq(ledger.advance_completed_fence(12), 7)
+    assert_eq(ledger.completed_gpu_fence, 12)
+    assert_eq(ledger.pending_retire_batches.len(), 0)
+    assert_eq(ledger.pending_retired_resources, 0)
+    assert_eq(ledger.retire_required_fence, 0)
+    assert_eq(ledger.reclaimed_resources_total, 15)
+}
+
+fn test_same_fence_merge_and_zero_count_noop() {
+    let mut ledger = GpuResourceKeepaliveLedger {}
+    ledger.schedule_rebuild_resource_drain(0, 99)
+    assert_eq(ledger.pending_retire_batches.len(), 0)
+    assert_eq(ledger.pending_retired_resources, 0)
+    assert_eq(ledger.retire_required_fence, 0)
+
+    ledger.schedule_rebuild_resource_drain(2, 20)
+    ledger.schedule_rebuild_resource_drain(6, 20)
+    assert_eq(ledger.pending_retire_batches.len(), 1)
+    assert_eq(ledger.pending_retired_resources, 8)
+    assert_eq(ledger.retire_required_fence, 20)
+
+    assert_eq(ledger.advance_completed_fence(19), 0)
+    assert_eq(ledger.advance_completed_fence(20), 8)
+    assert_eq(ledger.pending_retire_batches.len(), 0)
+    assert_eq(ledger.pending_retired_resources, 0)
+    assert_eq(ledger.reclaimed_resources_total, 8)
+}
+
+fn test_multi_batch_jump_and_out_of_order_submission() {
+    let mut ledger = GpuResourceKeepaliveLedger {}
+    ledger.schedule_rebuild_resource_drain(4, 35)
+    ledger.schedule_rebuild_resource_drain(3, 30)
+    ledger.schedule_rebuild_resource_drain(6, 32)
+    assert_eq(ledger.pending_retire_batches.len(), 3)
+    assert_eq(ledger.pending_retired_resources, 13)
+    assert_eq(ledger.retire_required_fence, 35)
+
+    // Advancing to 32 drains both 30 and 32 while keeping 35
+    assert_eq(ledger.advance_completed_fence(32), 9)
+    assert_eq(ledger.pending_retire_batches.len(), 1)
+    assert_eq(ledger.pending_retired_resources, 4)
+    assert_eq(ledger.retire_required_fence, 35)
+    assert_eq(ledger.reclaimed_resources_total, 9)
+
+    // Scheduling a batch at an already-completed fence drains on next advance
+    ledger.schedule_rebuild_resource_drain(2, 31)
+    assert_eq(ledger.advance_completed_fence(32), 2)
+    assert_eq(ledger.pending_retired_resources, 4)
+    assert_eq(ledger.reclaimed_resources_total, 11)
+
+    assert_eq(ledger.advance_completed_fence(40), 4)
+    assert_eq(ledger.pending_retire_batches.len(), 0)
+    assert_eq(ledger.pending_retired_resources, 0)
+    assert_eq(ledger.retire_required_fence, 0)
+    assert_eq(ledger.reclaimed_resources_total, 15)
+}
+
+fn test_overflow_protection() {
+    let mut ledger = GpuResourceKeepaliveLedger {}
+    let near_max: u32 = U32_MAX_VAL - 5
+    ledger.schedule_rebuild_resource_drain(near_max, 50)
+    ledger.schedule_rebuild_resource_drain(10, 50)
+    assert_eq(ledger.pending_retire_batches.len(), 1)
+    assert_eq(ledger.pending_retired_resources, U32_MAX_VAL)
+
+    // Add a later batch while pending total is already saturated
+    ledger.schedule_rebuild_resource_drain(20, 51)
+    assert_eq(ledger.pending_retire_batches.len(), 2)
+    assert_eq(ledger.pending_retired_resources, U32_MAX_VAL)
+
+    // Draining fence 50 returns saturated batch count and recomputes exact remaining pending (20)
+    assert_eq(ledger.advance_completed_fence(50), U32_MAX_VAL)
+    assert_eq(ledger.pending_retire_batches.len(), 1)
+    assert_eq(ledger.pending_retired_resources, 20)
+    assert_eq(ledger.retire_required_fence, 51)
+    assert_eq(ledger.reclaimed_resources_total, U32_MAX_VAL)
+
+    // Draining fence 51 returns exact batch count (20) while reclaimed_resources_total stays saturated
+    assert_eq(ledger.advance_completed_fence(51), 20)
+    assert_eq(ledger.pending_retire_batches.len(), 0)
+    assert_eq(ledger.pending_retired_resources, 0)
+    assert_eq(ledger.reclaimed_resources_total, U32_MAX_VAL)
+
+    // Multi-batch drain saturation in a single advance
+    let mut ledger2 = GpuResourceKeepaliveLedger {}
+    ledger2.schedule_rebuild_resource_drain(U32_MAX_VAL - 2, 60)
+    ledger2.schedule_rebuild_resource_drain(10, 61)
+    assert_eq(ledger2.advance_completed_fence(61), U32_MAX_VAL)
+    assert_eq(ledger2.reclaimed_resources_total, U32_MAX_VAL)
+    assert_eq(ledger2.pending_retired_resources, 0)
+}
+
+fn test_preserved_device_atlas_and_ime_behavior() {
+    let mut ledger = GpuResourceKeepaliveLedger {}
+    ledger.record_compatible_hot_refresh()
+    ledger.record_compatible_hot_refresh()
+    assert_eq(ledger.compatible_refresh_count, 2)
+    assert_eq(ledger.shared_device_generation, 1)
+    assert_eq(ledger.glyph_atlas_generation, 1)
+    assert_eq(ledger.device_recreation_count, 0)
+
+    let idle_ime = ActiveImePreeditState {
+        composing: false,
+        control_key_hash: 0x1111,
+        widget_type_tag: 1,
+        schema_version: 1,
+        preedit_text: "",
+        caret_start: 0,
+        caret_end: 0,
+    }
+    let idle_out = migrate_active_ime_on_refresh(idle_ime, 0x1111, 1, 1, false)
+    assert(idle_out.disposition == ImeRefreshDisposition.IdleNoop)
+    assert(!idle_out.triggered_clean_rebuild)
+
+    let active_ime = ActiveImePreeditState {
+        composing: true,
+        control_key_hash: 0x2222,
+        widget_type_tag: 3,
+        schema_version: 1,
+        preedit_text: "kanji",
+        caret_start: 1,
+        caret_end: 5,
+    }
+    let kept = migrate_active_ime_on_refresh(active_ime, 0x2222, 3, 1, false)
+    assert(kept.disposition == ImeRefreshDisposition.PreservedActivePreedit)
+    assert(!kept.triggered_clean_rebuild)
+    assert_eq(kept.next_state.preedit_text, "kanji")
+
+    let reset = migrate_active_ime_on_refresh(kept.next_state, 0x2222, 3, 2, false)
+    assert(reset.disposition == ImeRefreshDisposition.CommittedAndResetOnIncompatibility)
+    assert(reset.triggered_clean_rebuild)
+    assert(!reset.next_state.composing)
+}
+
+fn main() {
+    test_sequential_fence_batches_10_11_12()
+    test_same_fence_merge_and_zero_count_noop()
+    test_multi_batch_jump_and_out_of_order_submission()
+    test_overflow_protection()
+    test_preserved_device_atlas_and_ime_behavior()
+}
