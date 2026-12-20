@@ -1,0 +1,258 @@
+//! Lifecycle and Disposed state-machine regression tests for `x.infra.graphics.shared_device`.
+//! Verifies:
+//! - Disposed devices reject offscreen pass submission before any handle validation
+//! - Disposed devices reject texture allocation, release, and recovery (returning sentinel 0)
+//! - Disposed devices cannot be transitioned back through `mark_device_lost` + `recover`
+//! - DeviceLost devices still recover cleanly to Ready with incremented epoch
+//! - Stale texture handles remain invalid across recovery
+
+package tests.pure_kova.test_shared_device_lifecycle
+
+import x.infra.graphics.shared_device.{
+    DeviceLostReason,
+    GpuDeviceError,
+    GpuDeviceState,
+    GpuTextureHandle,
+    INVALID_DEVICE_EPOCH,
+    SharedHostGpuDevice,
+}
+import x.ui.effects.{io}
+
+fn assert_tex_err(
+    res: Result[GpuTextureHandle, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn assert_submit_err(
+    res: Result[u64, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn assert_void_err(
+    res: Result[void, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+@io
+fn test_disposed_rejects_submit_allocate_release_and_recover() -> void {
+    let mut dev = SharedHostGpuDevice.create(1, 0) catch {
+        assert_msg(false, "create shared device must succeed")
+        return
+    }
+    defer dev.destroy()
+
+    let tex_live = dev.allocate_texture(256, 256) catch {
+        assert_msg(false, "allocate_texture before dispose must succeed")
+        return
+    }
+    let sub_ok = dev.submit_offscreen_pass(tex_live) catch {
+        assert_msg(false, "submit_offscreen_pass before dispose must succeed")
+        return
+    }
+    assert_eq(sub_ok, 1)
+
+    // Construct a completely invalid/stale handle (wrong epoch, out-of-bounds slot, wrong generation)
+    let tex_invalid = GpuTextureHandle {
+        slot: 999,
+        generation: 99,
+        device_epoch: 999,
+        width: 64,
+        height: 64,
+    }
+
+    dev.state = GpuDeviceState.Disposed
+
+    // 1. submit_offscreen_pass must reject Disposed before any handle validation
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_live),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed device rejects valid handle with DeviceDisposed",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_invalid),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed device rejects invalid/stale handle with DeviceDisposed before handle checks",
+    )
+    assert_eq(dev.total_submissions, 1)
+
+    // 2. allocate_texture must reject Disposed even for zero/invalid dimensions
+    assert_tex_err(
+        dev.allocate_texture(128, 128),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed device rejects allocate_texture with DeviceDisposed",
+    )
+    assert_tex_err(
+        dev.allocate_texture(0, 0),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed device prioritizes DeviceDisposed over InvalidTextureDimensions",
+    )
+
+    // 3. release_texture must reject Disposed
+    assert_void_err(
+        dev.release_texture(tex_live),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed device rejects release_texture with DeviceDisposed",
+    )
+
+    // 4. recover must fail with sentinel 0 and keep state=Disposed and epoch unchanged
+    let recovered_epoch = dev.recover()
+    assert_eq(recovered_epoch, INVALID_DEVICE_EPOCH)
+    assert_eq(recovered_epoch, 0)
+    assert_msg(dev.state == GpuDeviceState.Disposed, "recover must keep Disposed state")
+    assert_eq(dev.device_epoch, 1)
+
+    // 5. After failed recover, allocate and submit remain rejected
+    assert_tex_err(
+        dev.allocate_texture(64, 64),
+        GpuDeviceError.DeviceDisposed,
+        "allocate_texture remains rejected after failed recover on Disposed device",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_live),
+        GpuDeviceError.DeviceDisposed,
+        "submit_offscreen_pass remains rejected after failed recover on Disposed device",
+    )
+
+    // 6. mark_device_lost cannot downgrade Disposed back to DeviceLost to bypass recover
+    let lost_count = dev.mark_device_lost(DeviceLostReason.OutOfDeviceMemory)
+    assert_eq(lost_count, 0)
+    assert_msg(dev.state == GpuDeviceState.Disposed, "mark_device_lost must keep Disposed state")
+    assert_eq(dev.recover(), INVALID_DEVICE_EPOCH)
+    assert_msg(dev.state == GpuDeviceState.Disposed, "recover after mark_device_lost must keep Disposed state")
+}
+
+@io
+fn test_device_lost_recovery_and_stale_handle_invariance() -> void {
+    assert_msg(
+        SharedHostGpuDevice.create(2, 1).is_err(),
+        "second host device must be forbidden",
+    )
+    let mut dev = SharedHostGpuDevice.create(2, 0) catch {
+        assert_msg(false, "create host 2 device must succeed")
+        return
+    }
+    defer dev.destroy()
+
+    let tex_a = dev.allocate_texture(128, 128) catch {
+        assert_msg(false, "allocate tex_a must succeed")
+        return
+    }
+    let tex_b = dev.allocate_texture(256, 128) catch {
+        assert_msg(false, "allocate tex_b must succeed")
+        return
+    }
+    assert_eq(dev.active_textures, 2)
+
+    let sub1 = dev.submit_offscreen_pass(tex_a) catch {
+        assert_msg(false, "submit tex_a before loss must succeed")
+        return
+    }
+    assert_eq(sub1, 1)
+
+    dev.release_texture(tex_b) catch {
+        assert_msg(false, "release tex_b must succeed")
+        return
+    }
+    assert_eq(dev.active_textures, 1)
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_b),
+        GpuDeviceError.StaleTextureHandle,
+        "released handle must fail with StaleTextureHandle",
+    )
+
+    // Trigger DeviceLost
+    let invalidated = dev.mark_device_lost(DeviceLostReason.DriverReset)
+    assert_eq(invalidated, 1)
+    assert_msg(dev.state == GpuDeviceState.DeviceLost, "device should be DeviceLost")
+    assert_msg(dev.lost_reason == DeviceLostReason.DriverReset, "lost_reason should record DriverReset")
+    assert_eq(dev.active_textures, 0)
+
+    assert_tex_err(
+        dev.allocate_texture(64, 64),
+        GpuDeviceError.DeviceCurrentlyLost,
+        "DeviceLost rejects allocate_texture with DeviceCurrentlyLost",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_a),
+        GpuDeviceError.DeviceCurrentlyLost,
+        "DeviceLost rejects submit_offscreen_pass with DeviceCurrentlyLost",
+    )
+
+    // Recover DeviceLost -> Ready
+    let new_epoch = dev.recover()
+    assert_eq(new_epoch, 2)
+    assert_msg(dev.state == GpuDeviceState.Ready, "DeviceLost recovers to Ready")
+    assert_msg(dev.lost_reason == DeviceLostReason.None, "lost_reason cleared on recover")
+    assert_eq(dev.device_epoch, 2)
+
+    // Pre-loss and released handles must NOT become valid again after recovery
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_a),
+        GpuDeviceError.StaleTextureHandle,
+        "pre-loss handle stays stale after recovery",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_b),
+        GpuDeviceError.StaleTextureHandle,
+        "released handle stays stale after recovery",
+    )
+
+    // Newly allocated texture in epoch 2 works normally
+    let tex_c = dev.allocate_texture(512, 512) catch {
+        assert_msg(false, "allocate after recovery must succeed")
+        return
+    }
+    assert_eq(tex_c.device_epoch, 2)
+    let sub2 = dev.submit_offscreen_pass(tex_c) catch {
+        assert_msg(false, "submit after recovery must succeed")
+        return
+    }
+    assert_eq(sub2, 2)
+
+    // Transition DeviceLost -> Disposed: recover must not resurrect
+    let _ = dev.mark_device_lost(DeviceLostReason.SurfaceOutdated)
+    dev.state = GpuDeviceState.Disposed
+    assert_eq(dev.recover(), INVALID_DEVICE_EPOCH)
+    assert_msg(dev.state == GpuDeviceState.Disposed, "DeviceLost -> Disposed stays Disposed on recover")
+    assert_eq(dev.device_epoch, 2)
+    assert_msg(
+        dev.lost_reason == DeviceLostReason.SurfaceOutdated,
+        "lost_reason unchanged when recover fails on Disposed",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex_c),
+        GpuDeviceError.DeviceDisposed,
+        "Disposed rejects post-recovery handle with DeviceDisposed",
+    )
+}
+
+@test
+@io
+fn test_shared_device_lifecycle_suite() -> void {
+    test_disposed_rejects_submit_allocate_release_and_recover()
+    test_device_lost_recovery_and_stale_handle_invariance()
+}
+
+@io
+fn main() -> void {
+    test_shared_device_lifecycle_suite()
+    println("test_shared_device_lifecycle: PASS")
+}
