@@ -16,11 +16,10 @@ into a standalone repository without pulling in a UI runtime or host backend.
 
 ```text
 x/app/*  ->  std/*, x/app/*
-x/ui/*   ->  std/*, x/ui/* (including x/ui/lifecycle_scope)
+x/ui/*   ->  std/*, x/ui/*, x/app/*
 ```
 
-UI lifecycle coordination lives in `x/ui/lifecycle_scope.kova`. UI code must
-not import `x/app/*`, and application code must not import `x/ui/*`.
+UI lifecycle coordination lives in `x/app/scope.kova`. UI code may import `x/app/*`, and application code must not import `x/ui/*`.
 `scripts/check_ui_layer_boundaries.py` enforces both directions on every Kova
 source file.
 

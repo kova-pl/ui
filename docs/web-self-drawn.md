@@ -20,7 +20,7 @@ Following `P-KOV-166` (De-C++ Wave 2), `kova-pl/ui` already executes its entire 
 
 This document freezes the **W0-1 boundary contract** for the `wasm32-unknown-unknown` self-drawn Web target:
 
-- **Zero mutation to frozen C11 Host ABI v1**: `include/kova/ffi/kova_ui_host_abi.h` remains SHA-256-locked at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, and native C/C++ LOC ratchets in `scripts/decpp_budget.json` remain untouched (`<= 5,800` total native LOC, `0` `src/ui`, `0` `ICU`, `0` `yyjson`).
+- **Native code ratchet**: `scripts/decpp_budget.json` measures all native source and header LOC, with zero-double-track G1/G2 checks for parallel versioned paths.
 - **Architectural Golden Rule**: *100% of structure, layout geometry, reactive scheduling, text line-breaking/caching, hit-testing, and interaction state machines execute in Pure-Kova Wasm; heavy glyph rasterization, hardware GPU composition, image decoding, OS IME candidate windows, clipboard, and screen-reader bridges delegate 100% to native browser APIs across the thin `"kova:web_pal"` import namespace.*
 
 ## 2. Frozen `kova:web_pal` v1 Wasm ABI Specification

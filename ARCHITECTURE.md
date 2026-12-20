@@ -43,4 +43,3 @@ Layer 4: x/app/ App SDK (independent of the rendering pipeline)
 | :--- | :--- | :--- |
 | `kova_ui` | `src/pal/*` + Pure-Kova `@export` `.o` archives | Stateless platform raster & glyph shaping PAL (`CoreGraphics`/`CoreText` on Apple, `Direct2D`/`DirectWrite` on Windows, `Cairo`/`Pango` on Linux) + `sys_pal.c`; zero `src/ui/`, zero `ICU`, zero `yyjson` |
 | `kova_ui_host_*` | `src/ui_host/{macos,ios,win32,gtk4,android,gpui}/*` | Thin native OS window/input/IME shells & 5-OS `VirtualAX` bridges (`NSAccessibilityElement`, `UIAccessibilityElement`, Win32 UIA, GTK4 AT-SPI, Android `AccessibilityNodeProvider` JNI) |
-| Frozen C11 Host ABI | `include/kova/ffi/kova_ui_host_abi.h`, `include/kova/pal/kova_mount_wire.h` | SHA-256-locked (`KOVA_UI_ABI_VERSION == 1u`) C11 host boundary & POD mount wire contract enforced in CI by `scripts/check_decpp_budget.py --strict` |

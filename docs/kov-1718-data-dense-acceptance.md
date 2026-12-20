@@ -2,7 +2,6 @@
 
 **Date**: 2026-12-16  
 **Scope**: Native/headless minimal public data-dense component slice (`kova-pl/ui`) to unblock `DBX-13` (`[DBX M1 S7] 流式 Result Store 与 DataGrid 浏览/编辑`). Web / 3-browser / ARIA acceptance is tracked separately under `KOV-1721`.  
-**Frozen Host ABI**: `include/kova/ffi/kova_ui_host_abi.h` (`SHA-256: ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, unmodified).
 
 ---
 

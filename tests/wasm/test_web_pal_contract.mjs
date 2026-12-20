@@ -215,7 +215,6 @@ const FROZEN_V1_CONSISTENCY_MATRIX = Object.freeze({
     tier: "bit_exact_cross_platform",
     modules: [
       "x/infra/render/tape.kova",
-      "x/infra/render/display_list.kova",
       "x/infra/render/damage.kova",
       "x/ui/paint.kova",
       "x/ui/retained_recording.kova",

@@ -71,7 +71,6 @@ Enforces four redlines across `x/ui/**/*.kova`:
 | P2 | `x/ui/paragraph_shaper.kova` | 4 | 79 | 0 | Follow-up: typed `EntityStore` migration |
 | P2 | `x/ui/store/grid_layout.kova` | 15 | 55 | 0 | Follow-up: typed `EntityStore` migration |
 | P2 | `x/ui/paint.kova` | 13 | 42 | 0 | Follow-up: typed `EntityStore` migration |
-| P3 | `x/ui/ffi/host_abi_exports.kova` | 60 | 129 | 2 | FFI boundary (exempt from pure-UI zero-unsafe rule; keep isolated) |
 
 ---
 

@@ -50,7 +50,7 @@ kova run tests/pure_kova/test_ui_paint_skia_facade.kova
 kova run tests/pure_kova/test_rich_surfaces_wave_a.kova
 ```
 
-The script verifies frozen Host ABI v1 (`kova_ui_host_abi.h`), rejects reverse
+The script verifies the desktop PAL contract and rejects reverse
 `x.terminal` dependencies and terminal domain leaks (`VtParser`, `SshSession`,
 `PtyHandle`, `TerminalPane`), checks every install entry, and builds and runs
 both `main.kova` and the Wave-A rich surfaces suite outside the checkout without
@@ -66,7 +66,7 @@ python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk --cmake-bui
 
 Downstream native targets call `find_package(KovaDesktop CONFIG REQUIRED)` and
 link `KovaUI::Desktop`. Only the frozen v1 C header
-`include/kova/ffi/kova_ui_host_abi.h` is installed—no private `x/infra`
+The desktop SDK installs its public CMake target without private `x/infra`
 symlinks, copied headers, or private `src/ui_host` sources are needed.
 
 ## Six-family public inventory & owner loop contract
@@ -153,4 +153,4 @@ Out-of-tree flagship applications (such as `notebook` Dual-Engine `CodeTextEngin
 * **Headless App SDK consumers (`KOV-1720`)**: depend only on the 3-file headless closure inside `desktop-sdk/` (`x/app/scope.kova`, `x/app/supervisor.kova`, `x/app/handoff.kova`) with zero `x.ui.*`, `x.infra.*`, `x.pal.*`, renderer, window, or GPU dependencies (`examples/desktop_sdk/headless_app_sdk_consumer.kova`). `OwnedReply` is the `@unique` byte-handoff primitive and does not require Native typed RPC serialization. Note honestly that lacking renderer/window/GPU dependencies does **not** imply browser/Wasm compatibility: `x.app.scope` and `x.app.supervisor` depend on `std.task` (`TaskScope`/`TaskMgr`) and host runtime threading/cancellation semantics that differ on Web/Wasm hosts.
 * **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 102 `.kova` package files and 3 license files = 106 install entries, including the headless App SDK closure `x.app.{scope,supervisor,handoff}`, `x.ui.theme.palette`, `x.ui.paragraph_shaper`, 14 `x.ui.surfaces.*` modules, and 7 `x.ui.agent_views.*` modules).
 * **Native link consumers**: depend on `KovaDesktopConfig.cmake` (`KovaUI::Desktop`), `KOVA_SDK_DIR`, and platform libraries declared in `contracts/desktop-sdk-v1.json` (`pangocairo>=1.50` + `gtk4` on Linux; `Cocoa`/`CoreText`/`QuartzCore`/`IOSurface` on macOS; `Direct2D`/`DirectWrite`/`DComp`/`IMM32` on Windows; optional `libwebp`).
-* **Rollback**: `kova_ui_host_abi.h` SHA-256 remains frozen at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`. Reverting `feat/kov-1658-rich-surfaces-wave-a` to `68a2275` cleanly restores the 43-entry `KOV-1620` baseline without ABI breaks.
+* **Rollback**: restore the prior desktop SDK release and its matching compiler artifacts when rolling back a deployment.
