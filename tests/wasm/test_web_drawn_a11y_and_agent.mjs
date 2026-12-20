@@ -1228,3 +1228,34 @@ test("PR-06: Agent revalidates policy changes, target deletion/same-key recreati
 
   manager.dispose()
 })
+
+test("PR-01: SceneCore hardens VirtualAx string storage, strict v<host>:<vid>@g<gen> parsing, dispatch policy/disabled guards, and Hidden-filtered world-coordinate Web export", () => {
+  const sceneCoreKova = readFileSync(new URL("../../x/infra/compositor/scene_core.kova", import.meta.url), "utf8")
+  const sceneJsonKova = readFileSync(new URL("../../x/infra/compositor/scene_json_agent.kova", import.meta.url), "utf8")
+
+  // OwnedVirtualAxItem paired pointer/length copy helper & rollback on failure
+  assert.match(sceneCoreKova, /fn copy_vax_string\(/)
+  assert.match(sceneCoreKova, /free_vax_items\(new_ptr, i\)/)
+
+  // Strict v<host>:<vid>@g<gen> parser rejecting missing gen, empty digits, overflow, and trailing garbage
+  assert.match(sceneCoreKova, /fn parse_virtual_ref\(/)
+  assert.match(sceneCoreKova, /fn parse_u32_digits\(/)
+  assert.match(sceneCoreKova, /fn parse_u64_digits\(/)
+  assert.match(sceneCoreKova, /if !gok \|\| p3 != rn/)
+
+  // kova_scene_dispatch_virtual_ax_action enforces policy and disabled guards
+  const dispatchMatch = sceneCoreKova.match(/pub fn kova_scene_dispatch_virtual_ax_action\([\s\S]*?\n\}/)
+  assert.ok(dispatchMatch, "must locate kova_scene_dispatch_virtual_ax_action")
+  assert.match(dispatchMatch[0], /vax_policy_code\(matched_flags\) != 0 \|\| \(matched_flags & 8\) != 0/)
+
+  // Web VirtualAx export skips Hidden entries and transforms local bounds with ancestor transforms + scroll
+  const webExportMatch = sceneCoreKova.match(/pub fn kova_scene_web_virtual_ax_json\([\s\S]*?\n\}/)
+  assert.ok(webExportMatch, "must locate kova_scene_web_virtual_ax_json")
+  assert.match(webExportMatch[0], /vax_policy_code\(vit\.flags\) != 3/)
+  assert.match(webExportMatch[0], /virtual_ax_world_bounds\(world, vit\.local_bounds\)/)
+  assert.match(webExportMatch[0], /combine_composite\(world, scroll_comp\)/)
+
+  // JSON serializer guards null/empty pointers and emits world_bounds for bounds_in_surface
+  assert.match(sceneJsonKova, /if ptr == 0 \|\| len == 0/)
+  assert.match(sceneJsonKova, /fn emit_web_virtual_ax_entry\([^)]*world_bounds: SceneRectC\)/)
+})
