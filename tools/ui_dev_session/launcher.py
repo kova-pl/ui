@@ -47,12 +47,17 @@ def compute_build_identity(artifact_bytes: bytes) -> str:
     return f"bld_{hashlib.sha256(artifact_bytes).hexdigest()[:32]}"
 
 
-_SELF_PID = os.getpid()
-_SELF_START_TIME_NS = max(1, time.time_ns())
+def sanitize_app_name(app_name: str) -> str:
+    sanitized = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in app_name)
+    return sanitized or "_"
+
+
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def get_process_start_time_ns(pid: int) -> int:
+def get_process_start_time_ns(pid: int) -> int | None:
+    if pid <= 0:
+        return None
     if sys.platform == "win32":
         try:
             import ctypes
@@ -80,25 +85,30 @@ def get_process_start_time_ns(pid: int) -> int:
                 finally:
                     kernel32.CloseHandle(handle)
         except Exception:
-            pass
-        return _SELF_START_TIME_NS
-    stat_path = pathlib.Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
+            return None
+        return None
+    if os.path.isdir("/proc"):
+        stat_path = pathlib.Path(f"/proc/{pid}/stat")
         try:
             raw = stat_path.read_text(encoding="utf-8")
             rparen = raw.rfind(")")
+            if rparen == -1:
+                return None
             fields = raw[rparen + 2 :].split()
+            if len(fields) <= 19:
+                return None
             # field index 19 after comm is starttime in clock ticks
             ticks = int(fields[19])
             clk_tck = os.sysconf("SC_CLK_TCK")
+            if ticks < 0 or clk_tck <= 0:
+                return None
             return max(1, int((ticks * 1_000_000_000) // clk_tck))
         except Exception:
-            pass
-    if pid == os.getpid() and pid == _SELF_PID:
-        return _SELF_START_TIME_NS
+            return None
     try:
         import datetime
         import subprocess
+
         env = dict(os.environ, LC_ALL="C")
         out = subprocess.check_output(
             ["ps", "-o", "lstart=", "-p", str(pid)], env=env, stderr=subprocess.DEVNULL, text=True
@@ -107,8 +117,8 @@ def get_process_start_time_ns(pid: int) -> int:
             dt = datetime.datetime.strptime(out, "%a %b %d %H:%M:%S %Y")
             return max(1, int(dt.timestamp()) * 1_000_000_000)
     except Exception:
-        pass
-    return _SELF_START_TIME_NS
+        return None
+    return None
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -182,7 +192,7 @@ def allocate_run_namespace(
     canonical_wt = os.path.realpath(str(worktree_root))
     wt_id = compute_worktree_id(canonical_wt)
     rid = run_id or f"run_{secrets.token_hex(8)}"
-    safe_app = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in app_name)
+    safe_app = sanitize_app_name(app_name)
     base = pathlib.Path(state_root) / wt_id / safe_app / rid
     dirs = {}
     for sub in ("profile", "prefs", "sqlite", "tmp", "logs", "screenshots", "locks", "ipc"):
@@ -328,6 +338,8 @@ def launch_isolated_instance(
     ns = allocate_run_namespace(state_root, worktree_root, app_name)
     pid = os.getpid()
     start_time_ns = get_process_start_time_ns(pid)
+    if start_time_ns is None:
+        raise RuntimeError(f"unable to determine process start time for pid {pid}")
     run_token = f"tok_{secrets.token_hex(12)}"
     bld_id = build_identity or compute_build_identity(f"{app_name}:{source_revision}".encode("utf-8"))
     target_id = f"tgt_{secrets.token_hex(6)}"
@@ -401,30 +413,61 @@ def launch_isolated_instance(
 
 
 def verify_instance_ownership(manifest: dict[str, Any], timeout_s: float = 0.5) -> str:
-    """Returns 'live_owned', 'worktree_missing', 'stale_dead_pid', 'pid_reused_or_unowned', or 'endpoint_unreachable'."""
-    wt_root = manifest.get("identity", {}).get("worktree_root", "")
+    """Returns 'live_owned', 'worktree_missing', 'stale_dead_pid', 'start_time_unverifiable', 'pid_reused_or_unowned', or 'endpoint_unreachable'."""
+    ident = manifest.get("identity") or {}
+    wt_root = ident.get("worktree_root", "")
     if not wt_root or not os.path.isdir(wt_root):
         return "worktree_missing"
-    proc = manifest.get("process", {})
-    pid = int(proc.get("pid", -1))
+    proc = manifest.get("process") or {}
+    try:
+        pid = int(proc.get("pid", -1))
+    except (TypeError, ValueError):
+        return "stale_dead_pid"
     if not is_pid_alive(pid):
         return "stale_dead_pid"
     actual_start = get_process_start_time_ns(pid)
-    expected_start = int(proc.get("start_time_ns", -1))
-    if expected_start <= 0 or abs(actual_start - expected_start) > 1_000_000_000:
+    if actual_start is None or actual_start <= 0:
+        return "start_time_unverifiable"
+    try:
+        expected_start = int(proc.get("start_time_ns", -1))
+    except (TypeError, ValueError):
+        return "start_time_unverifiable"
+    if expected_start <= 0:
+        return "start_time_unverifiable"
+    if abs(actual_start - expected_start) > 1_000_000_000:
         return "pid_reused_or_unowned"
 
-    url = manifest.get("endpoint", {}).get("http_discovery_url", "") + "/health"
+    base_url = (manifest.get("endpoint") or {}).get("http_discovery_url", "")
+    if not base_url:
+        return "endpoint_unreachable"
+    url = base_url + "/health"
     try:
         with _LOCAL_OPENER.open(url, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return "endpoint_unreachable"
+    if not isinstance(data, dict):
+        return "endpoint_unreachable"
+
+    expected_token = proc.get("run_token")
+    expected_run_id = ident.get("application_run_id")
+    expected_wt_id = ident.get("worktree_id")
+    try:
+        health_pid = int(data.get("pid", -1))
+        health_start = int(data.get("start_time_ns", -1))
+    except (TypeError, ValueError):
+        return "pid_reused_or_unowned"
 
     if (
-        data.get("run_token") != proc.get("run_token")
-        or data.get("application_run_id") != manifest["identity"]["application_run_id"]
-        or int(data.get("pid", -1)) != pid
+        not expected_token
+        or not expected_run_id
+        or not expected_wt_id
+        or data.get("run_token") != expected_token
+        or data.get("application_run_id") != expected_run_id
+        or data.get("worktree_id") != expected_wt_id
+        or health_pid != pid
+        or health_start <= 0
+        or abs(health_start - expected_start) > 1_000_000_000
     ):
         return "pid_reused_or_unowned"
     return "live_owned"
@@ -453,6 +496,7 @@ def discover_instances(
     if not root.exists():
         return []
     wt_filter = compute_worktree_id(worktree_root) if worktree_root is not None else None
+    app_filter = sanitize_app_name(app_name) if app_name else None
     live: list[dict[str, Any]] = []
     for manifest_file in sorted(root.glob("*/*/*/run-manifest.json")):
         try:
@@ -461,7 +505,7 @@ def discover_instances(
             continue
         if wt_filter and m.get("identity", {}).get("worktree_id") != wt_filter:
             continue
-        if app_name and manifest_file.parent.parent.name != app_name:
+        if app_filter and manifest_file.parent.parent.name != app_filter:
             continue
         if run_id and m.get("identity", {}).get("application_run_id") != run_id:
             continue

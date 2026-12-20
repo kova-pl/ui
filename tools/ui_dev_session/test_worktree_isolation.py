@@ -7,8 +7,11 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import sys
 import tempfile
+import unittest
+from unittest import mock
 import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -16,15 +19,24 @@ sys.path.insert(0, str(REPO_ROOT / "contracts/cdp-dev-session"))
 sys.path.insert(0, str(REPO_ROOT))
 
 import verify as n1_verify  # type: ignore  # noqa: E402
+from tools.ui_dev_session import launcher as launcher_mod  # noqa: E402
 from tools.ui_dev_session.launcher import (  # noqa: E402
     AmbiguousInstanceError,
     atomic_write_json,
     compute_build_identity,
     discover_instances,
+    get_process_start_time_ns,
     launch_isolated_instance,
     safe_terminate_owned_manifest,
+    sanitize_app_name,
     verify_instance_ownership,
 )
+
+
+def _unused_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def main() -> int:
@@ -155,11 +167,75 @@ def main() -> int:
             assert tmp_files == []
             checks += 1
 
+            # 12. Same app name containing dots and spaces uses unified sanitization for dir & discovery
+            dotted_app = "Kova.UI Demo App 1.2"
+            assert sanitize_app_name(dotted_app) == "Kova_UI_Demo_App_1_2"
+            inst_dot_a = launch_isolated_instance(
+                state_root=state_root,
+                worktree_root=wt_a,
+                app_name=dotted_app,
+                source_revision="362c6ca1",
+                build_identity=shared_build,
+            )
+            inst_dot_b = launch_isolated_instance(
+                state_root=state_root,
+                worktree_root=wt_b,
+                app_name=dotted_app,
+                source_revision="362c6ca1",
+                build_identity=shared_build,
+            )
+            try:
+                assert inst_dot_a.namespace.run_dir.parent.name == sanitize_app_name(dotted_app)
+                assert inst_dot_b.namespace.run_dir.parent.name == sanitize_app_name(dotted_app)
+                raised_dot = False
+                try:
+                    discover_instances(state_root, app_name=dotted_app, require_unique=True)
+                except AmbiguousInstanceError as exc:
+                    assert exc.error_code == "AMBIGUOUS_INSTANCE"
+                    assert len(exc.candidates) == 2
+                    raised_dot = True
+                assert raised_dot
+                found_dot_a = discover_instances(state_root, worktree_root=wt_a, app_name=dotted_app)
+                assert len(found_dot_a) == 1
+                assert found_dot_a[0]["identity"]["application_run_id"] == inst_dot_a.namespace.application_run_id
+                found_dot_b = discover_instances(state_root, worktree_root=wt_b, app_name=dotted_app)
+                assert len(found_dot_b) == 1
+                assert found_dot_b[0]["identity"]["application_run_id"] == inst_dot_b.namespace.application_run_id
+                assert discover_instances(state_root, worktree_root=wt_a, app_name="Kova.UI Other App") == []
+                checks += 7
+            finally:
+                inst_dot_a.stop()
+                inst_dot_b.stop()
+
+            # 13. Start time read failure returns None / unverifiable (never falls back to current process time)
+            assert get_process_start_time_ns(99999999) is None
+            assert get_process_start_time_ns(0) is None
+            assert get_process_start_time_ns(-1) is None
+            with mock.patch.object(launcher_mod, "get_process_start_time_ns", return_value=None):
+                assert verify_instance_ownership(inst_a.manifest) == "start_time_unverifiable"
+                assert safe_terminate_owned_manifest(inst_a.manifest) == "refused:start_time_unverifiable"
+            checks += 5
+
+            # 14. Unreachable /health endpoint refuses ownership and termination
+            unreachable = json.loads(json.dumps(inst_a.manifest))
+            dead_port = _unused_loopback_port()
+            unreachable["endpoint"]["port"] = dead_port
+            unreachable["endpoint"]["http_discovery_url"] = f"http://127.0.0.1:{dead_port}"
+            assert verify_instance_ownership(unreachable) == "endpoint_unreachable"
+            assert safe_terminate_owned_manifest(unreachable) == "refused:endpoint_unreachable"
+            checks += 2
+
+            # 15. Self-PID manifest is refused by safe_terminate_owned_manifest
+            assert int(inst_a.manifest["process"]["pid"]) == os.getpid()
+            assert verify_instance_ownership(inst_a.manifest) == "live_owned"
+            assert safe_terminate_owned_manifest(inst_a.manifest) == "refused:self_process"
+            checks += 2
+
         finally:
             inst_a.stop()
             inst_b.stop()
 
-        # 12. Pure Kova syntax hygiene check
+        # 16. Pure Kova syntax hygiene check
         kova_src = (REPO_ROOT / "x/ui/dev_isolation.kova").read_text(encoding="utf-8")
         code_only = "\n".join(line.split("//")[0] for line in kova_src.splitlines())
         for sym in ("struct RunNamespace", "struct BoundEndpoint", "fn are_runs_isolated", "fn can_safely_terminate"):
@@ -171,9 +247,6 @@ def main() -> int:
 
     print(f"PASS ui-w1-worktree-isolation (KOV-603): {checks} checks")
     return 0
-
-
-import unittest
 
 
 class TestWorktreeIsolation(unittest.TestCase):
