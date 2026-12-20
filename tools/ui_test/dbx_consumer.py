@@ -326,6 +326,16 @@ class MutationReceipt:
 class SqliteDbxDriver:
     """Real temporary SQLite driver in the isolated test workspace."""
 
+    ALLOWED_COLUMNS: frozenset[str] = frozenset({"name", "amount"})
+    _SELECT_SQL_BY_COLUMN: dict[str, str] = {
+        "name": "SELECT name, version FROM grid_rows WHERE id = ?",
+        "amount": "SELECT amount, version FROM grid_rows WHERE id = ?",
+    }
+    _UPDATE_SQL_BY_COLUMN: dict[str, str] = {
+        "name": "UPDATE grid_rows SET name = ?, version = ? WHERE id = ?",
+        "amount": "UPDATE grid_rows SET amount = ?, version = ? WHERE id = ?",
+    }
+
     def __init__(self, db_path: pathlib.Path, initial_rows: list[dict[str, Any]]) -> None:
         self.db_path = db_path
         self.conn = sqlite3.connect(str(db_path))
@@ -353,6 +363,12 @@ class SqliteDbxDriver:
         clock: UiTestClock,
         on_result: Callable[[MutationReceipt], None],
     ) -> Callable[[], None]:
+        if intent.column not in self.ALLOWED_COLUMNS:
+            raise ValueError(
+                f"Disallowed column {intent.column!r}; allowed columns are {sorted(self.ALLOWED_COLUMNS)}"
+            )
+        select_sql = self._SELECT_SQL_BY_COLUMN[intent.column]
+        update_sql = self._UPDATE_SQL_BY_COLUMN[intent.column]
         cancelled = {"flag": False}
 
         def _execute() -> None:
@@ -370,10 +386,7 @@ class SqliteDbxDriver:
                     )
                 )
                 return
-            cur = self.conn.execute(
-                f"SELECT {intent.column}, version FROM grid_rows WHERE id = ?",
-                (intent.row_id,),
-            )
+            cur = self.conn.execute(select_sql, (intent.row_id,))
             row = cur.fetchone()
             if row is None:
                 on_result(
@@ -406,7 +419,7 @@ class SqliteDbxDriver:
                 return
             next_ver = current_ver + 1
             self.conn.execute(
-                f"UPDATE grid_rows SET {intent.column} = ?, version = ? WHERE id = ?",
+                update_sql,
                 (intent.new_value, next_ver, intent.row_id),
             )
             self.conn.commit()
@@ -641,6 +654,7 @@ class DbxDataGridApp:
         self.conflict_banner_text: str = ""
         self._next_op_id: int = 1
         self.inflight_ops: dict[int, tuple[MutationIntent, Callable[[], None], int]] = {}
+        self._queued_row_ops: dict[int, list[tuple[int, str, str]]] = {}
         self.receipts_by_op: dict[int, MutationReceipt] = {}
         self.latest_op_id_by_cell: dict[tuple[int, str], int] = {}
         self._revision: int = 0
@@ -687,7 +701,7 @@ class DbxDataGridApp:
                 value="Cancel",
                 bounds=(146, 52, 160, 36),
                 clickable=True,
-                disabled=(len(self.inflight_ops) == 0),
+                disabled=(len(self.inflight_ops) == 0 and not self._has_queued_ops()),
                 virtual_ax=False,
             ),
             SemanticNode(
@@ -750,105 +764,201 @@ class DbxDataGridApp:
                 x += col_w + 12
         return nodes
 
-    def _submit_drafts(self) -> list[int]:
-        op_ids: list[int] = []
-        for (row_id, col_name), new_val in list(self.draft_edits.items()):
-            row = next(r for r in self.ui_rows if int(r["id"]) == row_id)
-            op_id = self._next_op_id
-            self._next_op_id += 1
-            intent = MutationIntent(
+    @staticmethod
+    def _format_conflict_banner(receipt: MutationReceipt) -> str:
+        return (
+            f"Conflict op#{receipt.op_id}: {receipt.conflict_reason} "
+            f"(server={receipt.committed_value!r} v{receipt.data_version})"
+        )
+
+    def _has_queued_ops(self) -> bool:
+        return any(bool(q) for q in self._queued_row_ops.values())
+
+    def _has_other_column_inflight(self, row_id: int, column: str) -> bool:
+        return any(
+            intent.row_id == row_id and intent.column != column
+            for intent, _, _ in self.inflight_ops.values()
+        )
+
+    def _dispatch_next_queued_for_row(self, row_id: int) -> None:
+        if self._closed:
+            return
+        queue = self._queued_row_ops.get(row_id)
+        if not queue:
+            return
+        next_op_id, next_col, next_val = queue[0]
+        if self._has_other_column_inflight(row_id, next_col):
+            return
+        queue.pop(0)
+        if not queue:
+            self._queued_row_ops.pop(row_id, None)
+        self._dispatch_op(next_op_id, row_id, next_col, next_val)
+
+    def _cancel_queued_for_row(self, row_id: int, *, reason: str) -> list[int]:
+        queued = self._queued_row_ops.pop(row_id, [])
+        if not queued:
+            return []
+        row = next((r for r in self.ui_rows if int(r["id"]) == row_id), None)
+        cur_ver = int(row["version"]) if row is not None else 0
+        cancelled_ids: list[int] = []
+        for op_id, col_name, _new_val in queued:
+            self.receipts_by_op[op_id] = MutationReceipt(
                 op_id=op_id,
                 row_id=row_id,
                 column=col_name,
-                expected_version=int(row["version"]),
-                new_value=new_val,
+                status="Cancelled",
+                data_version=cur_ver,
+                committed_value="",
+                conflict_reason=reason,
+                ui_clock_ms=self.clock.now_ms(),
             )
-            self.latest_op_id_by_cell[(row_id, col_name)] = op_id
-            self.save_status_text = f"Saving op#{op_id}..."
+            cancelled_ids.append(op_id)
+        self._revision += 1
+        return cancelled_ids
 
-            task_holder: dict[str, int] = {}
+    def _dispatch_op(self, op_id: int, row_id: int, col_name: str, new_val: str) -> None:
+        row = next(r for r in self.ui_rows if int(r["id"]) == row_id)
+        intent = MutationIntent(
+            op_id=op_id,
+            row_id=row_id,
+            column=col_name,
+            expected_version=int(row["version"]),
+            new_value=new_val,
+        )
+        self.save_status_text = f"Saving op#{op_id}..."
 
-            def _make_handler(bound_intent: MutationIntent, holder: dict[str, int]) -> Callable[[MutationReceipt], None]:
-                def _on_receipt(raw_receipt: MutationReceipt) -> None:
-                    self.inflight_ops.pop(bound_intent.op_id, None)
-                    if "task" in holder:
-                        self.scope.complete_task(holder["task"])
-                    cell_key = (bound_intent.row_id, bound_intent.column)
-                    latest_for_cell = self.latest_op_id_by_cell.get(cell_key)
-                    # Late response arriving after a newer op superseded this cell
-                    if latest_for_cell is not None and bound_intent.op_id < latest_for_cell and raw_receipt.status != "Cancelled":
-                        late = dataclasses.replace(
-                            raw_receipt,
-                            status="LateDropped",
-                            conflict_reason=f"SUPERSEDED_BY_OP_{latest_for_cell}",
-                        )
-                        self.receipts_by_op[bound_intent.op_id] = late
-                        self.save_status_text = f"Late op#{bound_intent.op_id} dropped"
-                        self._revision += 1
-                        return
+        task_holder: dict[str, int] = {}
 
-                    self.receipts_by_op[bound_intent.op_id] = raw_receipt
-                    if raw_receipt.status == "Committed":
+        def _make_handler(bound_intent: MutationIntent, holder: dict[str, int]) -> Callable[[MutationReceipt], None]:
+            def _on_receipt(raw_receipt: MutationReceipt) -> None:
+                self.inflight_ops.pop(bound_intent.op_id, None)
+                if "task" in holder:
+                    self.scope.complete_task(holder["task"])
+                cell_key = (bound_intent.row_id, bound_intent.column)
+                latest_for_cell = self.latest_op_id_by_cell.get(cell_key)
+                # Late response arriving after a newer op superseded this cell
+                if latest_for_cell is not None and bound_intent.op_id < latest_for_cell and raw_receipt.status != "Cancelled":
+                    late = dataclasses.replace(
+                        raw_receipt,
+                        status="LateDropped",
+                        conflict_reason=f"SUPERSEDED_BY_OP_{latest_for_cell}",
+                    )
+                    self.receipts_by_op[bound_intent.op_id] = late
+                    self.save_status_text = f"Late op#{bound_intent.op_id} dropped"
+                    self._revision += 1
+                    self._dispatch_next_queued_for_row(bound_intent.row_id)
+                    return
+
+                self.receipts_by_op[bound_intent.op_id] = raw_receipt
+                if raw_receipt.status == "Committed":
+                    if self.draft_edits.get(cell_key) == bound_intent.new_value:
                         self.draft_edits.pop(cell_key, None)
-                        self.conflict_cells.pop(cell_key, None)
+                    removed_conflict = self.conflict_cells.pop(cell_key, None)
+                    if not self.conflict_cells:
                         self.conflict_banner_text = ""
-                        self.save_status_text = f"Saved op#{raw_receipt.op_id} v{raw_receipt.data_version}"
-                        self.store.apply_committed_receipt(raw_receipt)
-                    elif raw_receipt.status == "Conflict":
-                        # IMPORTANT: Draft text remains visible in the cell, while conflict state
-                        # and business receipt are preserved so draft text NEVER masks commit failure!
-                        self.conflict_cells[cell_key] = raw_receipt
-                        self.save_status_text = f"Conflict on op#{raw_receipt.op_id}"
-                        self.conflict_banner_text = (
-                            f"Conflict op#{raw_receipt.op_id}: {raw_receipt.conflict_reason} "
-                            f"(server={raw_receipt.committed_value!r} v{raw_receipt.data_version})"
-                        )
-                        self.store.apply_server_conflict_snapshot(raw_receipt)
-                    elif raw_receipt.status == "Cancelled":
-                        self.save_status_text = f"Cancelled op#{raw_receipt.op_id}"
-                        self._revision += 1
-                    else:
-                        self.save_status_text = f"Status {raw_receipt.status} op#{raw_receipt.op_id}"
-                        self._revision += 1
+                    elif removed_conflict is not None:
+                        remaining = next(reversed(self.conflict_cells.values()))
+                        self.conflict_banner_text = self._format_conflict_banner(remaining)
+                    self.save_status_text = f"Saved op#{raw_receipt.op_id} v{raw_receipt.data_version}"
+                    self.store.apply_committed_receipt(raw_receipt)
+                    self._dispatch_next_queued_for_row(bound_intent.row_id)
+                elif raw_receipt.status == "Conflict":
+                    # IMPORTANT: Draft text remains visible in the cell, while conflict state
+                    # and business receipt are preserved so draft text NEVER masks commit failure!
+                    self.conflict_cells[cell_key] = raw_receipt
+                    self.save_status_text = f"Conflict on op#{raw_receipt.op_id}"
+                    self.conflict_banner_text = self._format_conflict_banner(raw_receipt)
+                    self.store.apply_server_conflict_snapshot(raw_receipt)
+                    self._cancel_queued_for_row(
+                        bound_intent.row_id,
+                        reason="PRECEDING_ROW_MUTATION_CONFLICT",
+                    )
+                elif raw_receipt.status == "Cancelled":
+                    self.save_status_text = f"Cancelled op#{raw_receipt.op_id}"
+                    self._revision += 1
+                    self._dispatch_next_queued_for_row(bound_intent.row_id)
+                else:
+                    self.save_status_text = f"Status {raw_receipt.status} op#{raw_receipt.op_id}"
+                    self._revision += 1
+                    self._dispatch_next_queued_for_row(bound_intent.row_id)
 
-                return _on_receipt
+            return _on_receipt
 
-            cancel_driver_fn = self.driver.submit_mutation(intent, self.clock, _make_handler(intent, task_holder))
-            task_handle = self.scope.register_task(cancel_driver_fn)
-            task_holder["task"] = task_handle
-            self.inflight_ops[op_id] = (intent, cancel_driver_fn, task_handle)
+        cancel_driver_fn = self.driver.submit_mutation(intent, self.clock, _make_handler(intent, task_holder))
+        task_handle = self.scope.register_task(cancel_driver_fn)
+        task_holder["task"] = task_handle
+        self.inflight_ops[op_id] = (intent, cancel_driver_fn, task_handle)
+
+    def _submit_drafts(self) -> list[int]:
+        op_ids: list[int] = []
+        for (row_id, col_name), new_val in list(self.draft_edits.items()):
+            op_id = self._next_op_id
+            self._next_op_id += 1
+            self.latest_op_id_by_cell[(row_id, col_name)] = op_id
             op_ids.append(op_id)
+            if self._has_other_column_inflight(row_id, col_name) or self._queued_row_ops.get(row_id):
+                self._queued_row_ops.setdefault(row_id, []).append((op_id, col_name, new_val))
+            else:
+                self._dispatch_op(op_id, row_id, col_name, new_val)
         self._revision += 1
         return op_ids
 
     def cancel_pending_op(self, op_id: int) -> bool:
         entry = self.inflight_ops.pop(op_id, None)
-        if entry is None:
-            return False
-        intent, cancel_fn, task_handle = entry
-        cancel_fn()
-        self.scope.complete_task(task_handle)
-        receipt = MutationReceipt(
-            op_id=op_id,
-            row_id=intent.row_id,
-            column=intent.column,
-            status="Cancelled",
-            data_version=intent.expected_version,
-            committed_value="",
-            conflict_reason="USER_CANCELLED",
-            ui_clock_ms=self.clock.now_ms(),
-        )
-        self.receipts_by_op[op_id] = receipt
-        self.save_status_text = f"Cancelled op#{op_id}"
-        self._revision += 1
-        return True
+        if entry is not None:
+            intent, cancel_fn, task_handle = entry
+            cancel_fn()
+            self.scope.complete_task(task_handle)
+            receipt = MutationReceipt(
+                op_id=op_id,
+                row_id=intent.row_id,
+                column=intent.column,
+                status="Cancelled",
+                data_version=intent.expected_version,
+                committed_value="",
+                conflict_reason="USER_CANCELLED",
+                ui_clock_ms=self.clock.now_ms(),
+            )
+            self.receipts_by_op[op_id] = receipt
+            self.save_status_text = f"Cancelled op#{op_id}"
+            self._revision += 1
+            self._dispatch_next_queued_for_row(intent.row_id)
+            return True
+
+        for row_id, queue in list(self._queued_row_ops.items()):
+            for idx, (queued_op_id, col_name, _new_val) in enumerate(queue):
+                if queued_op_id == op_id:
+                    queue.pop(idx)
+                    if not queue:
+                        self._queued_row_ops.pop(row_id, None)
+                    row = next((r for r in self.ui_rows if int(r["id"]) == row_id), None)
+                    cur_ver = int(row["version"]) if row is not None else 0
+                    self.receipts_by_op[op_id] = MutationReceipt(
+                        op_id=op_id,
+                        row_id=row_id,
+                        column=col_name,
+                        status="Cancelled",
+                        data_version=cur_ver,
+                        committed_value="",
+                        conflict_reason="USER_CANCELLED",
+                        ui_clock_ms=self.clock.now_ms(),
+                    )
+                    self.save_status_text = f"Cancelled op#{op_id}"
+                    self._revision += 1
+                    return True
+        return False
 
     def dispatch_click(self, node: SemanticNode) -> dict[str, Any]:
         if node.stable_key == "dbx.toolbar.save":
             op_ids = self._submit_drafts()
             return {"handled": True, "op_ids": op_ids}
         if node.stable_key == "dbx.toolbar.cancel":
-            cancelled_ids = [oid for oid in list(self.inflight_ops.keys()) if self.cancel_pending_op(oid)]
+            cancelled_ids: list[int] = []
+            for row_id in list(self._queued_row_ops.keys()):
+                cancelled_ids.extend(self._cancel_queued_for_row(row_id, reason="USER_CANCELLED"))
+            for oid in list(self.inflight_ops.keys()):
+                if self.cancel_pending_op(oid):
+                    cancelled_ids.append(oid)
             return {"handled": True, "cancelled_op_ids": cancelled_ids}
         if node.role == "gridcell":
             self.focused_cell = (int(node.metadata["row_id"]), str(node.metadata["column"]))
@@ -876,6 +986,7 @@ class DbxDataGridApp:
 
     def close(self) -> None:
         self._closed = True
+        self._queued_row_ops.clear()
         for op_id in list(self.inflight_ops.keys()):
             _, cancel_fn, _ = self.inflight_ops.pop(op_id)
             cancel_fn()
