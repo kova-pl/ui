@@ -28,6 +28,21 @@ struct GradStop { CGFloat off; Color4 c; };
 struct Paint { Color4 c{0, 0, 0, 1}; int grad_kind = 0; CGFloat g[7]{}; CGAffineTransform gm = CGAffineTransformIdentity; std::vector<GradStop> stops; };
 struct State { Paint fill, stroke; Shadow4 shadow; CGFloat lw = 1; CGAffineTransform m = CGAffineTransformIdentity; bool valid = true; };
 inline bool rd_u32(const uint8_t*& p, const uint8_t* e, uint32_t& o) { if (size_t(e - p) < 4) return false; std::memcpy(&o, p, 4); p += 4; return true; }
+inline bool validate_outline(const uint8_t* bp, const uint8_t* be) {
+    while (bp < be) {
+        const uint8_t vb = *bp++;
+        if (vb > 3) return false;
+        const int nf = (vb <= 1) ? 2 : (vb == 2 ? 6 : 0);
+        if (size_t(be - bp) < size_t(nf) * 4u) return false;
+        for (int k = 0; k < nf; ++k) {
+            float pt = 0;
+            std::memcpy(&pt, bp, 4);
+            bp += 4;
+            if (!std::isfinite(pt)) return false;
+        }
+    }
+    return true;
+}
 inline Color4 clamp_c(const double* v) { return {CGFloat(std::clamp(v[0], 0., 1.)), CGFloat(std::clamp(v[1], 0., 1.)), CGFloat(std::clamp(v[2], 0., 1.)), CGFloat(std::clamp(v[3], 0., 1.))}; }
 CGGradientRef make_cg_grad(CGColorSpaceRef cs, const std::vector<GradStop>& st) {
     if (st.empty()) return nullptr;
@@ -94,23 +109,37 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
     CGContextTranslateCTM(ctx.ref, 0, height); CGContextScaleCTM(ctx.ref, 1, -1);
     if (clip_rects && clip_count > 0) {
         std::vector<CGRect> rs; rs.reserve(clip_count);
-        for (size_t i = 0; i < clip_count; ++i) rs.push_back(CGRectMake(clip_rects[i].x, clip_rects[i].y, clip_rects[i].w, clip_rects[i].h));
-        CGContextClipToRects(ctx.ref, rs.data(), rs.size()); }
+        for (size_t i = 0; i < clip_count; ++i) {
+            const auto& c = clip_rects[i];
+            const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+            if (c.w > 0 && c.h > 0 && std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(x_end) && std::isfinite(y_end))
+                rs.push_back(CGRectMake(c.x, c.y, c.w, c.h));
+        }
+        if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size());
+        else CGContextClipToRect(ctx.ref, CGRectZero);
+    }
     if (clear_clips) CGContextClearRect(ctx.ref, CGRectMake(0, 0, width, height));
     ScopedRef<CGMutablePathRef, CGPathRelease> path(CGPathCreateMutable());
     if (!path) return false;
     State st; std::vector<State> stk; Paint* agrad = nullptr;
     struct Mask { State sv; Paint pt; size_t d; }; std::vector<Mask> masks;
     const uint8_t* p = tape_bytes; const uint8_t* end = tape_bytes + tape_len; bool ok = true;
+    constexpr uint8_t kArity[31] = {0,2,2,4,6,5,7,4,5,0,0,0,2,1,2,6,4,4,1,5,7,5,7,1,1,0,3,6,4,4,0};
     auto mul_m = [&](CGAffineTransform a) { st.m = CGAffineTransformConcat(a, st.m); double det = st.m.a * st.m.d - st.m.b * st.m.c;
         st.valid = std::isfinite(det) && std::abs(det) > 1e-12; if (st.valid) CGContextConcatCTM(ctx.ref, a); };
     while (p < end && ok) {
         uint32_t hdr = 0; if (!rd_u32(p, end, hdr)) { ok = false; break; }
         const uint8_t op = hdr & 0xffu, argc = (hdr >> 8) & 0xffu, am = (hdr >> 16) & 0xffu, fl = (hdr >> 24) & 0xffu;
-        if (argc > 7 || size_t(end - p) < size_t(argc) * 4u) { ok = false; break; } double v[7]{};
-        for (uint8_t i = 0; i < argc; ++i) { uint32_t w = 0; rd_u32(p, end, w);
-            if (am & (1u << i)) { if (!anim_slots || !w || w > slot_count || !std::isfinite(anim_slots[w - 1])) { ok = false; break; } v[i] = anim_slots[w - 1]; }
-            else v[i] = std::bit_cast<float>(w); } if (!ok) break; if (op != 21) agrad = nullptr;
+        const bool argc_ok = (op <= 30) && ((op == 23 || op == 24) ? (argc <= 1) : (argc == kArity[op]));
+        if (!argc_ok || (fl & 0x10u) != 0 || (am >> argc) != 0 || size_t(end - p) < size_t(argc) * 4u) { ok = false; break; }
+        double v[7]{};
+        for (uint8_t i = 0; i < argc; ++i) {
+            uint32_t w = 0; rd_u32(p, end, w);
+            if (am & (1u << i)) { if (!anim_slots || !w || w > slot_count) { ok = false; break; } v[i] = anim_slots[w - 1]; }
+            else v[i] = std::bit_cast<float>(w);
+            if (!std::isfinite(v[i])) { ok = false; break; }
+        }
+        if (!ok) break; if (op != 21) agrad = nullptr;
         switch (op) {
         case 0: path.reset(CGPathCreateMutable()); if (!path) { ok = false; break; } break;
         case 1: if (st.valid) CGPathMoveToPoint(path.ref, &st.m, v[0], v[1]); break;
@@ -120,8 +149,12 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
         case 5: if (st.valid) CGPathAddArcToPoint(path.ref, &st.m, v[0], v[1], v[2], v[3], std::max(0., v[4])); break;
         case 6: if (st.valid) CGPathAddLineToPoint(path.ref, &st.m, v[5], v[6]); break;
         case 7: if (st.valid) CGPathAddRect(path.ref, &st.m, CGRectMake(v[0], v[1], v[2], v[3])); break;
-        case 8: if (st.valid) { CGFloat r = std::clamp<CGFloat>(v[4], 0, std::min(std::abs(v[2]), std::abs(v[3])) * .5);
-            CGPathAddRoundedRect(path.ref, &st.m, CGRectMake(v[0], v[1], v[2], v[3]), r, r); } break;
+        case 8: if (st.valid) {
+            const CGRect rc = CGRectStandardize(CGRectMake(v[0], v[1], v[2], v[3]));
+            const CGFloat r = std::clamp<CGFloat>(v[4], 0, std::min(rc.size.width, rc.size.height) * CGFloat(0.5));
+            if (r == 0) CGPathAddRect(path.ref, &st.m, rc);
+            else CGPathAddRoundedRect(path.ref, &st.m, rc, r, r);
+        } break;
         case 9: CGPathCloseSubpath(path.ref); break;
         case 10: stk.push_back(st); CGContextSaveGState(ctx.ref); break;
         case 11: if (!masks.empty() && masks.back().d == stk.size()) { ok = false; break; }
@@ -145,11 +178,15 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
             if (!draw_paint_path(ctx.ref, cs.ref, path.ref, true, false, st)) ok = false;
             CGContextRestoreGState(ctx.ref); } break;
         case 26: { uint32_t tl = 0, fln = 0; if (!rd_u32(p, end, tl) || !rd_u32(p, end, fln) || size_t(end - p) < size_t(tl) + size_t(fln)) { ok = false; break; }
-            NSString* ns = tl ? [[NSString alloc] initWithBytes:p length:tl encoding:NSUTF8StringEncoding] : @""; p += tl;
-            NSString* fm = fln ? [[NSString alloc] initWithBytes:p length:fln encoding:NSUTF8StringEncoding] : nil; p += fln;
+            const uint8_t* txt_bytes = p; p += tl;
+            const uint8_t* fam_bytes = p; p += fln;
+            if (tl > uint32_t(INT32_MAX) || v[2] >= double(INT32_MAX) / 1024.0) { ok = false; break; }
+            NSString* ns = tl ? [[NSString alloc] initWithBytes:txt_bytes length:tl encoding:NSUTF8StringEncoding] : @"";
+            if (tl > 0 && !ns) { ok = false; break; }
+            NSString* fm = (fln && std::memchr(fam_bytes, '\0', fln) == nullptr)
+                ? [[NSString alloc] initWithBytes:fam_bytes length:fln encoding:NSUTF8StringEncoding] : nil;
             if (!fm || fm.length == 0) fm = @"Helvetica";
-            if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) { ok = false; break; }
-            if (st.valid && v[2] > 0 && ns && ns.length > 0) {
+            if (st.valid && v[2] > 0 && ns.length > 0) {
                 const int fail_stage = g_test_fail_stage.load(std::memory_order_relaxed);
                 if (fail_stage == 4) @throw [NSException exceptionWithName:NSGenericException reason:@"test" userInfo:nil];
                 ScopedRef<CTFontRef, CFRelease> f(fail_stage == 1 ? nullptr : CTFontCreateWithName((__bridge CFStringRef)fm, v[2], nullptr));
@@ -166,20 +203,20 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
                 CGContextSetTextPosition(ctx.ref, v[0], v[1]); CTLineDraw(ln.ref, ctx.ref); CGContextRestoreGState(ctx.ref);
             } break; }
         case 27: { uint32_t bl = 0; if (!rd_u32(p, end, bl) || size_t(end - p) < bl) { ok = false; break; }
-            const uint8_t* bp = p; const uint8_t* be = p + bl; p += bl; if (!st.valid || !bl) break;
+            const uint8_t* bp = p; const uint8_t* be = p + bl; p += bl;
+            if (!validate_outline(bp, be)) { ok = false; break; }
+            if (!st.valid || !bl) break;
             ScopedRef<CGMutablePathRef, CGPathRelease> gp(CGPathCreateMutable());
             if (!gp) { ok = false; break; }
             CGAffineTransform tr = CGAffineTransformTranslate(st.m, v[0], v[1]);
             while (bp < be) { uint8_t vb = *bp++; int nf = (vb <= 1) ? 2 : (vb == 2 ? 6 : 0);
-                if (size_t(be - bp) < size_t(nf) * 4u) { ok = false; break; } float pts[6]{}; if (nf) { std::memcpy(pts, bp, size_t(nf) * 4u); bp += size_t(nf) * 4u; }
+                float pts[6]{}; if (nf) { std::memcpy(pts, bp, size_t(nf) * 4u); bp += size_t(nf) * 4u; }
                 if (vb == 0) CGPathMoveToPoint(gp.ref, &tr, pts[0], pts[1]); else if (vb == 1) CGPathAddLineToPoint(gp.ref, &tr, pts[0], pts[1]);
                 else if (vb == 2) CGPathAddCurveToPoint(gp.ref, &tr, pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]); else CGPathCloseSubpath(gp.ref); }
-            if (ok) {
-                State gst = st; gst.fill = {clamp_c(v + 2), 0, {}, st.m, {}};
-                CGContextSaveGState(ctx.ref); CGContextConcatCTM(ctx.ref, CGAffineTransformInvert(st.m));
-                if (!draw_paint_path(ctx.ref, cs.ref, gp.ref, false, false, gst)) ok = false;
-                CGContextRestoreGState(ctx.ref);
-            } break; }
+            State gst = st; gst.fill = {clamp_c(v + 2), 0, {}, st.m, {}};
+            CGContextSaveGState(ctx.ref); CGContextConcatCTM(ctx.ref, CGAffineTransformInvert(st.m));
+            if (!draw_paint_path(ctx.ref, cs.ref, gp.ref, false, false, gst)) ok = false;
+            CGContextRestoreGState(ctx.ref); break; }
         case 28: { uint32_t bw = 0, bh = 0; if (!rd_u32(p, end, bw) || !rd_u32(p, end, bh) || !bw || !bh || bw > UINT32_MAX / 4u || bw > size_t(end - p) / 4u / bh) { ok = false; break; }
             const uint32_t bstr = bw * 4u; const size_t nb = size_t(bstr) * bh; const uint8_t* px = p; p += nb; if (!st.valid || v[2] <= 0 || v[3] <= 0) break;
             std::unique_ptr<uint8_t[]> bpm(new (std::nothrow) uint8_t[nb]); if (!bpm) { ok = false; break; }
@@ -202,10 +239,19 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
         }
     }
     if (!masks.empty()) ok = false;
-    if (ok) { if (clip_rects && clip_count > 0) for (size_t i = 0; i < clip_count; ++i)
-            unpremul_rgba(pm.get(), rgba, stride, width, std::max(0, int(std::floor(clip_rects[i].x))), std::max(0, int(std::floor(clip_rects[i].y))),
-                          std::min(int(width), int(std::ceil(clip_rects[i].x + clip_rects[i].w))), std::min(int(height), int(std::ceil(clip_rects[i].y + clip_rects[i].h))));
-        else unpremul_rgba(pm.get(), rgba, stride, width, 0, 0, int(width), int(height)); }
+    if (ok) {
+        if (clip_rects && clip_count > 0) {
+            auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
+            for (size_t i = 0; i < clip_count; ++i) {
+                const auto& c = clip_rects[i];
+                const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+                if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
+                const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height);
+                const int x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
+                if (x1 > x0 && y1 > y0) unpremul_rgba(pm.get(), rgba, stride, width, x0, y0, x1, y1);
+            }
+        } else unpremul_rgba(pm.get(), rgba, stride, width, 0, 0, int(width), int(height));
+    }
     return ok;
 }
 } // namespace
