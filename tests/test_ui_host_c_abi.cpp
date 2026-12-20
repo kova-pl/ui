@@ -275,6 +275,7 @@ void test_invalid_bars_and_hit_test_hardening() {
 
     // Failed paint with bar_count overflow / null bars must preserve existing surface
     check(!kova_ui_host_paint_drawn_bars(host, cvs, {99, 99, 99, 255}, nullptr, 1), "reject null bars with count > 0");
+    check(!kova_ui_host_paint_drawn_bars(host, cvs, {99, 99, 99, 255}, bars.data(), std::numeric_limits<size_t>::max()), "reject overflowing bar_count");
     check_px(host, cvs, 25, 20, 12, 180, 240, "existing surface preserved on failed paint");
 
     // Non-finite hit-test and click_at inputs
@@ -309,6 +310,14 @@ void test_invalid_bars_and_hit_test_hardening() {
     check(free_count() == f_before + 1, "second destroy is a safe no-op");
     check(kova_ui_host_commit(host) == 0 && kova_ui_host_hit_test(host, 10.0f, 10.0f) == 0 &&
               kova_ui_host_focused_node(host) == 0, "post-destroy ABI calls safely rejected");
+
+    // ABA handle safety: immediate re-create after destroy must not alias stale handle
+    kova_ui_host_t* host2 = kova_ui_host_create(120.0f, 80.0f);
+    check(host2 != nullptr && host2 != host, "new host handle must not alias destroyed handle");
+    kova_ui_host_destroy(host);
+    check(kova_ui_host_commit(host) == 0, "stale handle commit rejected while host2 is live");
+    check(kova_ui_host_commit(host2) == 1, "live host2 unaffected by stale handle destroy/commit");
+    kova_ui_host_destroy(host2);
 }
 
 void test_hatch_oom_and_slot_reuse() {
@@ -317,6 +326,7 @@ void test_hatch_oom_and_slot_reuse() {
     const uintptr_t saved_slot0 = *kova_pal_global_slot(0);
     *kova_pal_global_slot(0) = 0;
 
+    // 1. Header allocation OOM on first publish
     set_alloc_fail_on(1);
     check(kova_ui_hatch_publish(0x1000u, 1) == 0, "hatch publish returns 0 on registry OOM");
     check(*kova_pal_global_slot(0) == 0, "hatch registry slot remains null after OOM");
@@ -324,21 +334,69 @@ void test_hatch_oom_and_slot_reuse() {
     check(kova_ui_hatch_acquire(1, 1) == 0, "hatch acquire safe when uninitialized");
     check(kova_ui_hatch_resolve(1, 1) == 0, "hatch resolve safe when uninitialized");
     kova_ui_hatch_release(1);
+
+    // 2. Header succeeds, initial views buffer allocation OOM (2nd alloc)
+    set_alloc_fail_on(2);
+    check(kova_ui_hatch_publish(0x1000u, 2) == 0, "hatch publish returns 0 on initial views buffer OOM");
+    check(*kova_pal_global_slot(0) != 0, "hatch registry header initialized before views OOM");
     set_alloc_fail_on(0);
 
-    // Publish, acquire, resolve, revoke, release across multiple rounds to exercise dead slot reuse
+    // 3. Fill initial views capacity (4) and trigger views growth OOM on 5th active view
+    std::array<int64_t, 5> active_views{};
+    for (size_t i = 0; i < 4; ++i) {
+        active_views[i] = kova_ui_hatch_publish(0x1100u + i * 16u, 2);
+        check(active_views[i] == static_cast<int64_t>(i + 1), "failed views OOM must not pollute generation counter");
+    }
+    set_alloc_fail_on(1);
+    check(kova_ui_hatch_publish(0x1200u, 2) == 0, "hatch publish returns 0 on views growth OOM");
+    set_alloc_fail_on(0);
+    active_views[4] = kova_ui_hatch_publish(0x1200u, 2);
+    check(active_views[4] == 5, "views growth succeeds after OOM clears without generation pollution");
+
+    // 4. Acquire OOM on initial leases buffer allocation and on leases growth
+    set_alloc_fail_on(1);
+    check(kova_ui_hatch_acquire(active_views[0], 2) == 0, "hatch acquire returns 0 on initial leases OOM");
+    set_alloc_fail_on(0);
+    std::array<int64_t, 5> active_leases{};
+    for (size_t i = 0; i < 4; ++i) {
+        active_leases[i] = kova_ui_hatch_acquire(active_views[0], 2);
+        check(active_leases[i] > 0, "hatch acquire succeeds after initial leases OOM clears");
+        check(kova_ui_hatch_resolve(active_leases[i], 2) == 0x1100u, "acquired lease resolves view_ptr");
+    }
+    set_alloc_fail_on(1);
+    check(kova_ui_hatch_acquire(active_views[0], 2) == 0, "hatch acquire returns 0 on leases growth OOM");
+    set_alloc_fail_on(0);
+    active_leases[4] = kova_ui_hatch_acquire(active_views[0], 2);
+    check(active_leases[4] > 0 && kova_ui_hatch_resolve(active_leases[4], 2) == 0x1100u, "leases growth succeeds after OOM clears");
+
+    // Clean up active views & leases so all slots are dead and reusable
+    for (int64_t l : active_leases) {
+        kova_ui_hatch_release(l);
+    }
+    for (int64_t v : active_views) {
+        check(kova_ui_hatch_revoke(v), "revoke active view before reuse loop");
+    }
+
+    // 5. Publish, acquire, resolve, revoke, release across 32 rounds:
+    // after round 1 warm-up, alloc_count must remain constant across rounds 2..=32
+    uintptr_t allocs_after_warmup = 0;
     for (uint64_t round = 1; round <= 32; ++round) {
         const uint64_t ptr_val = 0x2000u + round * 16u;
         const int64_t gen = kova_ui_hatch_publish(ptr_val, 2);
-        check(gen > 0, "hatch publish succeeds after OOM clears");
+        check(gen > 0, "hatch publish succeeds in reuse loop");
         const int64_t lease = kova_ui_hatch_acquire(gen, 2);
-        check(lease > 0, "hatch acquire succeeds");
+        check(lease > 0, "hatch acquire succeeds in reuse loop");
         check(kova_ui_hatch_resolve(lease, 2) == ptr_val, "hatch resolve returns exact view_ptr");
         check(kova_ui_hatch_resolve(lease, 3) == 0, "hatch resolve rejects mismatched kind");
         check(kova_ui_hatch_revoke(gen), "hatch revoke succeeds");
         check(!kova_ui_hatch_revoke(gen), "hatch double revoke returns false");
         check(kova_ui_hatch_resolve(lease, 2) == 0, "revoked view invalidates lease");
         kova_ui_hatch_release(lease);
+        if (round == 1) {
+            allocs_after_warmup = alloc_count();
+        } else {
+            check(alloc_count() == allocs_after_warmup, "dead view and lease slots must be reused without allocation");
+        }
     }
 
     if (saved_slot0 != 0) {
