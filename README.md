@@ -89,8 +89,8 @@ with the MCP client installed.
 ```sh
 python3 -m pip install mcp==1.26.0
 python3 scripts/test_agent_sdk.py
-python3 tools/ui_dev_session/test_agent_contract.py
-python3 tools/ui_dev_session/test_agent_loop_e2e.py kova-out/bin/kova_ui_dev_host
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_kov1517_causal_mcp.kova
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_cdp_dev_host.kova
 ```
 
 The SDK test creates a two-button case with an expected semantic snapshot,
