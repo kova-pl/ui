@@ -269,6 +269,12 @@ class UiTestClock:
                 self._now_ms = timer.deadline_ms
             fired += 1
             timer.callback()
+        remaining_due = [t for t in self._timers if not t.cancelled and t.deadline_ms <= target_ms]
+        if remaining_due:
+            raise RuntimeError(
+                f"UiTestClock exceeded MAX_CALLBACKS_PER_DRIVE ({self.MAX_CALLBACKS_PER_DRIVE}) "
+                f"while draining timers up to {target_ms}ms: {len(remaining_due)} due timer(s) remaining"
+            )
         return fired
 
     def advance(self, delta_ms: int) -> int:

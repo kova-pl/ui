@@ -178,6 +178,11 @@ class UiTestReport:
             raise ValueError("step_ms must be positive")
         if duration_ms <= 0:
             raise ValueError("duration_ms must be positive")
+        if duration_ms % step_ms != 0:
+            raise ValueError(
+                f"duration_ms ({duration_ms}) must be an exact multiple of step_ms ({step_ms}) "
+                "to keep video framerate, frame count, and scripted duration consistent"
+            )
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             raise RuntimeError("ffmpeg is required for MP4 export")
@@ -199,7 +204,7 @@ class UiTestReport:
 
         # Note: film(duration_ms - step_ms, step_ms, ...) produces exactly `duration_ms // step_ms` frames
         # so that at `fps = 1000 / step_ms`, encoded video duration equals `duration_ms / 1000.0` seconds!
-        frame_span_ms = max(0, duration_ms - step_ms)
+        frame_span_ms = duration_ms - step_ms
         timestamps = self._ctx.clock.film(frame_span_ms, step_ms, _sample)
 
         with tempfile.TemporaryDirectory(prefix="kova_ui_mp4_frames_") as tmpdir:
