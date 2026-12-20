@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -181,6 +182,9 @@ class Win32SystemTray {
 public:
     Win32SystemTray() {
 #ifdef _WIN32
+        lifetime_ = std::make_shared<TrayLifetime>();
+        lifetime_->tray = this;
+        lifetime_->alive = true;
         uid_ = g_next_tray_uid.fetch_add(1, std::memory_order_relaxed);
         register_active_tray(this);
 #endif
@@ -198,13 +202,14 @@ public:
 
     void set_visible(bool visible) {
 #ifdef _WIN32
-        if (destroying_.load(std::memory_order_acquire)) {
+        LiveTrayLease lease(lifetime_);
+        if (!lease) {
             return;
         }
 #endif
         std::lock_guard<std::mutex> lock(state_mu_);
 #ifdef _WIN32
-        if (destroying_.load(std::memory_order_acquire)) {
+        if (!lease.still_alive()) {
             return;
         }
 #endif
@@ -227,13 +232,14 @@ public:
 
     void set_icon(Win32TrayIconSpec spec) {
 #ifdef _WIN32
-        if (destroying_.load(std::memory_order_acquire)) {
+        LiveTrayLease lease(lifetime_);
+        if (!lease) {
             return;
         }
 #endif
         std::lock_guard<std::mutex> lock(state_mu_);
 #ifdef _WIN32
-        if (destroying_.load(std::memory_order_acquire)) {
+        if (!lease.still_alive()) {
             return;
         }
 #endif
@@ -301,6 +307,12 @@ public:
 
     void destroy() {
 #ifdef _WIN32
+        std::shared_ptr<TrayLifetime> life = lifetime_;
+        if (life) {
+            std::lock_guard<std::mutex> lock(life->mu);
+            life->alive = false;
+            life->tray = nullptr;
+        }
         destroying_.store(true, std::memory_order_release);
         HWND hwnd_to_destroy = nullptr;
         DWORD tid = 0;
@@ -317,25 +329,29 @@ public:
             hwnd_ = nullptr;
             owner_tid_ = 0;
         }
-        if (hwnd_to_destroy && IsWindow(hwnd_to_destroy)) {
-            if (tid == 0) {
-                tid = GetWindowThreadProcessId(hwnd_to_destroy, nullptr);
+        if (hwnd_to_destroy) {
+            if (IsWindow(hwnd_to_destroy)) {
+                if (tid == 0) {
+                    tid = GetWindowThreadProcessId(hwnd_to_destroy, nullptr);
+                }
+                if (tid != 0 && tid != GetCurrentThreadId()) {
+                    // Synchronously unbind HWND lifetime and destroy HWND on the owning thread.
+                    SendMessageW(hwnd_to_destroy, kTrayDestroyMsg, 0, 0);
+                } else {
+                    EndMenu();
+                    unbind_tray_hwnd(hwnd_to_destroy);
+                    SetWindowLongPtrW(hwnd_to_destroy, GWLP_USERDATA, 0);
+                    DestroyWindow(hwnd_to_destroy);
+                }
             }
-            if (tid != 0 && tid != GetCurrentThreadId()) {
-                // Synchronously unbind GWLP_USERDATA and destroy HWND on the owning thread.
-                SendMessageW(hwnd_to_destroy, kTrayDestroyMsg, 0, 0);
-            } else {
-                EndMenu();
-                SetWindowLongPtrW(hwnd_to_destroy, GWLP_USERDATA, 0);
-                DestroyWindow(hwnd_to_destroy);
-            }
+            unbind_tray_hwnd(hwnd_to_destroy);
         }
-        // Wait for any in-flight WndProc callback on another thread (e.g. unwinding
+        // Wait for any in-flight WndProc callback on other threads (e.g. unwinding
         // from a nested modal TrackPopupMenuEx loop) before Win32SystemTray is freed.
-        {
-            std::unique_lock<std::mutex> lock(callback_mu_);
-            const size_t self_depth = local_callback_depth();
-            callback_cv_.wait(lock, [&] { return active_callbacks_ <= self_depth; });
+        if (life) {
+            std::unique_lock<std::mutex> lock(life->mu);
+            const size_t self_depth = current_thread_depth(life.get());
+            life->cv.wait(lock, [&] { return life->in_flight <= self_depth; });
         }
 #else
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -388,65 +404,163 @@ private:
     }
 
 #ifdef _WIN32
-    static size_t& local_callback_depth() noexcept {
-        thread_local size_t depth = 0;
-        return depth;
+    struct TrayLifetime {
+        std::mutex mu;
+        std::condition_variable cv;
+        Win32SystemTray* tray = nullptr;
+        bool alive = false;
+        size_t in_flight = 0;
+    };
+
+    static std::unordered_map<const TrayLifetime*, size_t>& thread_local_depths() {
+        thread_local std::unordered_map<const TrayLifetime*, size_t> depths;
+        return depths;
     }
 
-    struct CallbackGuard {
-        Win32SystemTray* tray;
-        explicit CallbackGuard(Win32SystemTray* t) : tray(t) {
-            {
-                std::lock_guard<std::mutex> lock(tray->callback_mu_);
-                ++tray->active_callbacks_;
-            }
-            ++local_callback_depth();
+    static size_t current_thread_depth(const TrayLifetime* state) noexcept {
+        if (!state) {
+            return 0;
         }
-        ~CallbackGuard() {
-            --local_callback_depth();
-            std::lock_guard<std::mutex> lock(tray->callback_mu_);
-            if (--tray->active_callbacks_ == 0) {
-                tray->callback_cv_.notify_all();
+        auto& m = thread_local_depths();
+        auto it = m.find(state);
+        return it == m.end() ? 0 : it->second;
+    }
+
+    static void inc_thread_depth(const TrayLifetime* state) {
+        if (state) {
+            ++thread_local_depths()[state];
+        }
+    }
+
+    static void dec_thread_depth(const TrayLifetime* state) noexcept {
+        if (!state) {
+            return;
+        }
+        auto& m = thread_local_depths();
+        auto it = m.find(state);
+        if (it != m.end()) {
+            if (it->second <= 1) {
+                m.erase(it);
+            } else {
+                --it->second;
             }
         }
-        CallbackGuard(const CallbackGuard&) = delete;
-        CallbackGuard& operator=(const CallbackGuard&) = delete;
+    }
+
+    struct LiveTrayLease {
+        std::shared_ptr<TrayLifetime> state;
+        Win32SystemTray* tray = nullptr;
+
+        explicit LiveTrayLease(std::shared_ptr<TrayLifetime> s) : state(std::move(s)) {
+            if (!state) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (state->alive && state->tray) {
+                ++state->in_flight;
+                tray = state->tray;
+                inc_thread_depth(state.get());
+            }
+        }
+
+        ~LiveTrayLease() {
+            if (tray && state) {
+                dec_thread_depth(state.get());
+                std::lock_guard<std::mutex> lock(state->mu);
+                if (--state->in_flight == 0 || !state->alive) {
+                    state->cv.notify_all();
+                }
+            }
+        }
+
+        LiveTrayLease(const LiveTrayLease&) = delete;
+        LiveTrayLease& operator=(const LiveTrayLease&) = delete;
+        explicit operator bool() const noexcept { return tray != nullptr; }
+
+        [[nodiscard]] bool still_alive() const noexcept {
+            if (!state) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(state->mu);
+            return state->alive && state->tray != nullptr;
+        }
     };
+
+    static std::mutex& tray_hwnd_map_mu() {
+        static std::mutex mu;
+        return mu;
+    }
+
+    static std::unordered_map<HWND, std::shared_ptr<TrayLifetime>>& tray_hwnd_map() {
+        static std::unordered_map<HWND, std::shared_ptr<TrayLifetime>> map;
+        return map;
+    }
+
+    static void bind_tray_hwnd(HWND hwnd, const std::shared_ptr<TrayLifetime>& life) {
+        if (!hwnd || !life) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(tray_hwnd_map_mu());
+        tray_hwnd_map()[hwnd] = life;
+    }
+
+    static std::shared_ptr<TrayLifetime> lookup_tray_hwnd(HWND hwnd) {
+        if (!hwnd) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(tray_hwnd_map_mu());
+        auto it = tray_hwnd_map().find(hwnd);
+        return it == tray_hwnd_map().end() ? nullptr : it->second;
+    }
+
+    static void unbind_tray_hwnd(HWND hwnd) {
+        if (!hwnd) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(tray_hwnd_map_mu());
+        tray_hwnd_map().erase(hwnd);
+    }
 
     static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         try {
             if (msg == kTrayDestroyMsg) {
                 EndMenu();
+                unbind_tray_hwnd(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if (IsWindow(hwnd)) {
                     DestroyWindow(hwnd);
                 }
                 return 1;
             }
-            auto* self = reinterpret_cast<Win32SystemTray*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            std::shared_ptr<TrayLifetime> life = lookup_tray_hwnd(hwnd);
             if (msg == WM_NCDESTROY) {
+                unbind_tray_hwnd(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                if (self) {
-                    CallbackGuard guard(self);
-                    std::lock_guard<std::mutex> lock(self->state_mu_);
-                    if (self->hwnd_ == hwnd) {
-                        self->hwnd_ = nullptr;
-                        self->owner_tid_ = 0;
+                if (life) {
+                    LiveTrayLease lease(std::move(life));
+                    if (lease) {
+                        std::lock_guard<std::mutex> lock(lease.tray->state_mu_);
+                        if (lease.tray->hwnd_ == hwnd) {
+                            lease.tray->hwnd_ = nullptr;
+                            lease.tray->owner_tid_ = 0;
+                        }
                     }
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            if (self) {
-                CallbackGuard guard(self);
-                if (self->destroying_.load(std::memory_order_acquire)) {
+            if (life) {
+                LiveTrayLease lease(std::move(life));
+                if (!lease) {
                     if (msg == WM_DESTROY) {
+                        unbind_tray_hwnd(hwnd);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     }
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
+                Win32SystemTray* self = lease.tray;
                 if (self->taskbar_created_msg_ != 0 && msg == self->taskbar_created_msg_) {
                     std::lock_guard<std::mutex> lock(self->state_mu_);
-                    if (self->visible_ && !self->destroying_.load(std::memory_order_acquire)) {
+                    if (self->visible_ && lease.still_alive()) {
                         self->icon_added_ = false;
                         self->notify_v4_ = false;
                         self->sync_notify_icon_locked(true);
@@ -454,10 +568,11 @@ private:
                     return 0;
                 }
                 if (msg == kTrayCallbackMsg) {
-                    self->handle_tray_message(LOWORD(lp), wp);
+                    self->handle_tray_message(LOWORD(lp), wp, lease);
                     return 0;
                 }
                 if (msg == WM_DESTROY) {
+                    unbind_tray_hwnd(hwnd);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     std::lock_guard<std::mutex> lock(self->state_mu_);
                     self->remove_notify_icon_locked();
@@ -507,7 +622,7 @@ private:
             return false;
         }
         owner_tid_ = GetCurrentThreadId();
-        SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        bind_tray_hwnd(hwnd_, lifetime_);
         return true;
     }
 
@@ -659,7 +774,7 @@ private:
         return menu;
     }
 
-    void show_context_menu(POINT pt) {
+    void show_context_menu(POINT pt, const LiveTrayLease& lease) {
         HWND hwnd = nullptr;
         std::vector<Win32TrayMenuItemSpec> items_snapshot;
         {
@@ -684,7 +799,7 @@ private:
         const BOOL chosen = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, nullptr);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if (destroying_.load(std::memory_order_acquire)) {
+        if (!lease.still_alive()) {
             return;
         }
         if (chosen > 0) {
@@ -695,7 +810,7 @@ private:
         }
     }
 
-    void handle_tray_message(UINT tray_ev, WPARAM wp) {
+    void handle_tray_message(UINT tray_ev, WPARAM wp, const LiveTrayLease& lease) {
         bool is_v4 = false;
         {
             std::lock_guard<std::mutex> lock(state_mu_);
@@ -722,7 +837,7 @@ private:
                         }
                     }
                     push_event(Win32TrayEventRecord{Win32TrayEventKind::IconRightClicked, 0, false});
-                    show_context_menu(pt);
+                    show_context_menu(pt, lease);
                     break;
                 }
                 default:
@@ -742,7 +857,7 @@ private:
                 POINT pt{};
                 GetCursorPos(&pt);
                 push_event(Win32TrayEventRecord{Win32TrayEventKind::IconRightClicked, 0, false});
-                show_context_menu(pt);
+                show_context_menu(pt, lease);
                 break;
             }
             default:
@@ -758,9 +873,7 @@ private:
     bool icon_added_ = false;
     bool notify_v4_ = false;
     std::atomic<bool> destroying_{false};
-    mutable std::mutex callback_mu_;
-    std::condition_variable callback_cv_;
-    size_t active_callbacks_ = 0;
+    std::shared_ptr<TrayLifetime> lifetime_;
 #endif
 
     mutable std::mutex state_mu_;

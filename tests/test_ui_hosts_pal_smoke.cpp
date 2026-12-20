@@ -6,6 +6,8 @@
 #include "kova/ui_host/win32_host.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cassert>
 #include <thread>
 #include <cmath>
@@ -26,7 +28,10 @@
 #endif
 #include "../src/ui_host/win32/system_tray_win32.cpp"
 #include "../src/ui_host/win32/window_manager_win32.cpp"
-#if defined(__APPLE__) && defined(__OBJC__)
+#if defined(__APPLE__)
+#if !defined(__OBJC__)
+#error "test_ui_hosts_pal_smoke.cpp must be compiled as Objective-C++ on Apple platforms"
+#endif
 #include "../src/ui_host/macos/window_manager_macos.mm"
 #endif
 
@@ -450,6 +455,199 @@ void test_win32_host() {
         stop_pump.store(true, std::memory_order_release);
         owner.join();
     }
+
+    // Regression: Win32WindowManager reentrant delete inside close_veto_cb_ (both veto=true and veto=false).
+    for (bool veto_ret : {true, false}) {
+        auto* wm = new Win32WindowManager();
+        WinWindowConfig cfg{};
+        cfg.title = "ReentrantCloseWin";
+        cfg.visible = false;
+        const uint64_t wid = wm->create_window(cfg);
+        HWND h = wm->native_handle(wid);
+        require_win32(wid > 0 && h != nullptr && IsWindow(h), "reentrant wm window created");
+        bool cb_called = false;
+        wm->set_close_veto_callback([&](uint64_t) {
+            cb_called = true;
+            delete wm;
+            wm = nullptr;
+            return veto_ret;
+        });
+        (void)wm->request_close(wid);
+        require_win32(cb_called && wm == nullptr && !IsWindow(h), "reentrant delete inside close_veto_cb_ safe");
+    }
+
+    // Regression: per-instance thread_local callback depth isolation across two Win32WindowManager instances.
+    {
+        auto* wm_a = new Win32WindowManager();
+        auto* wm_b = new Win32WindowManager();
+        WinWindowConfig cfg_a{};
+        cfg_a.title = "IsolWinA";
+        cfg_a.visible = false;
+        const uint64_t wa = wm_a->create_window(cfg_a);
+        require_win32(wa > 0, "wm_a window created");
+
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool b_entered = false;
+        bool b_release = false;
+        bool b_exited = false;
+        std::atomic<uint64_t> wb_id{0};
+        std::atomic<bool> stop_b{false};
+
+        wm_b->set_close_veto_callback([&](uint64_t) {
+            {
+                std::lock_guard<std::mutex> lock(sync_mu);
+                b_entered = true;
+            }
+            sync_cv.notify_all();
+            std::unique_lock<std::mutex> lock(sync_mu);
+            sync_cv.wait(lock, [&] { return b_release; });
+            b_exited = true;
+            return true;
+        });
+
+        std::thread thread_b([&] {
+            WinWindowConfig cfg_b{};
+            cfg_b.title = "IsolWinB";
+            cfg_b.visible = false;
+            const uint64_t wb = wm_b->create_window(cfg_b);
+            wb_id.store(wb, std::memory_order_release);
+            (void)wm_b->request_close(wb);
+            while (!stop_b.load(std::memory_order_acquire)) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(sync_mu);
+            sync_cv.wait(lock, [&] { return b_entered; });
+        }
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            {
+                std::lock_guard<std::mutex> lock(sync_mu);
+                b_release = true;
+            }
+            sync_cv.notify_all();
+        });
+
+        bool waited_for_b = false;
+        wm_a->set_close_veto_callback([&](uint64_t) {
+            // Thread 1 is inside wm_a callback (depth[A] == 1) while deleting wm_b
+            // whose callback is active on thread_b (in_flight[B] == 1).
+            delete wm_b;
+            wm_b = nullptr;
+            std::lock_guard<std::mutex> lock(sync_mu);
+            waited_for_b = b_exited;
+            return true;
+        });
+        (void)wm_a->request_close(wa);
+        require_win32(waited_for_b, "wm_b destructor waited for thread_b callback despite wm_a active on caller thread");
+        stop_b.store(true, std::memory_order_release);
+        releaser.join();
+        thread_b.join();
+        delete wm_a;
+    }
+
+    // Regression: Modal child window re-enables parent window on force_close and during teardown.
+    {
+        Win32WindowManager wm;
+        WinWindowConfig parent_cfg{};
+        parent_cfg.title = "ModalParent";
+        parent_cfg.visible = false;
+        const uint64_t pid = wm.create_window(parent_cfg);
+        HWND ph = wm.native_handle(pid);
+        require_win32(pid > 0 && ph != nullptr && IsWindow(ph), "modal parent created");
+        WinWindowConfig modal_cfg{};
+        modal_cfg.title = "ModalChild";
+        modal_cfg.kind = WinWindowKind::Modal;
+        modal_cfg.parent_id = pid;
+        modal_cfg.visible = false;
+        const uint64_t mid = wm.create_window(modal_cfg);
+        require_win32(mid > 0 && !IsWindowEnabled(ph), "modal child disabled parent");
+        require_win32(wm.force_close(mid), "modal child force_close");
+        require_win32(IsWindowEnabled(ph) != FALSE, "parent re-enabled after modal child close");
+    }
+#else
+    // Cross-platform (headless) regression: reentrant delete inside close_veto_cb_ and per-instance depth isolation.
+    for (bool veto_ret : {true, false}) {
+        auto* wm = new Win32WindowManager();
+        WinWindowConfig cfg{};
+        cfg.title = "HeadlessReentrant";
+        cfg.visible = false;
+        const uint64_t wid = wm->create_window(cfg);
+        assert(wid > 0);
+        bool cb_called = false;
+        wm->set_close_veto_callback([&](uint64_t) {
+            cb_called = true;
+            delete wm;
+            wm = nullptr;
+            return veto_ret;
+        });
+        assert(!wm->request_close(wid));
+        assert(cb_called && wm == nullptr);
+    }
+    {
+        auto* wm_a = new Win32WindowManager();
+        auto* wm_b = new Win32WindowManager();
+        WinWindowConfig cfg{};
+        cfg.title = "HeadlessIsol";
+        cfg.visible = false;
+        const uint64_t wa = wm_a->create_window(cfg);
+        const uint64_t wb = wm_b->create_window(cfg);
+        assert(wa > 0 && wb > 0);
+
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool b_entered = false;
+        bool b_release = false;
+        bool b_exited = false;
+
+        wm_b->set_close_veto_callback([&](uint64_t) {
+            {
+                std::lock_guard<std::mutex> lock(sync_mu);
+                b_entered = true;
+            }
+            sync_cv.notify_all();
+            std::unique_lock<std::mutex> lock(sync_mu);
+            sync_cv.wait(lock, [&] { return b_release; });
+            b_exited = true;
+            return true;
+        });
+
+        std::thread thread_b([&] { (void)wm_b->request_close(wb); });
+        {
+            std::unique_lock<std::mutex> lock(sync_mu);
+            sync_cv.wait(lock, [&] { return b_entered; });
+        }
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            {
+                std::lock_guard<std::mutex> lock(sync_mu);
+                b_release = true;
+            }
+            sync_cv.notify_all();
+        });
+
+        bool waited_for_b = false;
+        wm_a->set_close_veto_callback([&](uint64_t) {
+            delete wm_b;
+            wm_b = nullptr;
+            std::lock_guard<std::mutex> lock(sync_mu);
+            waited_for_b = b_exited;
+            return true;
+        });
+        (void)wm_a->request_close(wa);
+        assert(waited_for_b);
+        releaser.join();
+        thread_b.join();
+        delete wm_a;
+    }
 #endif
 
     // Cross-platform Win32 tray & window manager C ABI null/headless contract checks.
@@ -474,24 +672,200 @@ void test_win32_host() {
     kova_win32_wm_destroy(wm_h);
 }
 
-#if defined(__APPLE__) && defined(__OBJC__)
+#if defined(__APPLE__)
 void test_macos_wm_lifetime() {
-    // Regression: macOS MacOsWindowManager cross-thread destroy & delegate callback during destruction.
-    auto* mgr = new MacOsWindowManager();
-    MacWindowConfig cfg{};
-    cfg.title = "MacCrossThread";
-    cfg.visible = false;
-    const uint64_t wid = mgr->create_window(cfg);
-    assert(wid > 0 && mgr->window_count() == 1);
-    std::atomic<bool> done{false};
-    std::thread bg([&] {
-        delete mgr;
-        done.store(true, std::memory_order_release);
-    });
-    while (!done.load(std::memory_order_acquire)) {
-        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+
+        // 1. Hidden window (visible == false) force_close must clean up entries/delegates and emit Closed.
+        {
+            MacOsWindowManager mgr;
+            MacWindowConfig cfg{};
+            cfg.title = "MacHiddenClose";
+            cfg.visible = false;
+            const uint64_t wid = mgr.create_window(cfg);
+            assert(wid > 0 && mgr.window_count() == 1);
+            assert(mgr.force_close(wid));
+            assert(mgr.window_count() == 0);
+            bool saw_closed = false;
+            while (auto ev = mgr.next_event()) {
+                if (ev->kind == MacWmEventKind::Closed && ev->window_id == wid) {
+                    saw_closed = true;
+                }
+            }
+            assert(saw_closed);
+        }
+
+        // 2. Cross-thread set_bounds and force_close dispatch synchronously to main thread.
+        {
+            MacOsWindowManager mgr;
+            MacWindowConfig cfg{};
+            cfg.title = "MacCrossThreadOps";
+            cfg.visible = false;
+            const uint64_t wid = mgr.create_window(cfg);
+            assert(wid > 0 && mgr.window_count() == 1);
+            std::atomic<bool> ops_done{false};
+            std::atomic<bool> bounds_ok{false};
+            std::atomic<bool> close_ok{false};
+            std::thread bg([&] {
+                bounds_ok.store(mgr.set_bounds(wid, {20, 20, 420, 300, false}), std::memory_order_release);
+                close_ok.store(mgr.force_close(wid), std::memory_order_release);
+                ops_done.store(true, std::memory_order_release);
+            });
+            while (!ops_done.load(std::memory_order_acquire)) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+            }
+            bg.join();
+            assert(bounds_ok.load(std::memory_order_acquire));
+            assert(close_ok.load(std::memory_order_acquire));
+            assert(mgr.window_count() == 0);
+        }
+
+        // 3. Concurrent delegate notifications on main thread racing against background delete,
+        //    followed by post-destruction retained-delegate callbacks remaining safe no-ops.
+        for (int iter = 0; iter < 6; ++iter) {
+            auto* mgr = new MacOsWindowManager();
+            mgr->set_close_veto_callback([](uint64_t) { return true; });
+            MacWindowConfig cfg{};
+            cfg.title = "MacCrossThreadStress";
+            cfg.visible = false;
+            const uint64_t wid = mgr->create_window(cfg);
+            assert(wid > 0 && mgr->window_count() == 1);
+            NSWindow* win = mgr->native_window(wid);
+            assert(win != nil);
+            id<NSWindowDelegate> retained_del = win.delegate;
+            assert(retained_del != nil);
+
+            std::atomic<bool> done{false};
+            std::thread bg([&] {
+                delete mgr;
+                done.store(true, std::memory_order_release);
+            });
+            while (!done.load(std::memory_order_acquire)) {
+                NSNotification* n = [NSNotification notificationWithName:NSWindowDidResizeNotification object:win];
+                [retained_del windowDidResize:n];
+                [retained_del windowDidMove:n];
+                [retained_del windowDidBecomeKey:n];
+                (void)[retained_del windowShouldClose:win];
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+            }
+            bg.join();
+
+            // Post-destruction calls on retained delegate must be safe no-ops.
+            NSNotification* post_n = [NSNotification notificationWithName:NSWindowWillCloseNotification object:win];
+            assert([retained_del windowShouldClose:win] == YES);
+            [retained_del windowWillClose:post_n];
+            [retained_del windowDidResize:post_n];
+            [retained_del windowDidMove:post_n];
+            [retained_del windowDidBecomeKey:post_n];
+            [retained_del windowDidChangeBackingProperties:post_n];
+        }
+
+        // 4. Reentrant delete inside close_veto_cb_ (both veto=true and veto=false, via request_close and delegate).
+        for (bool veto_ret : {true, false}) {
+            auto* mgr = new MacOsWindowManager();
+            MacWindowConfig cfg{};
+            cfg.title = "MacReentrant";
+            cfg.visible = false;
+            const uint64_t wid = mgr->create_window(cfg);
+            assert(wid > 0);
+            bool cb_called = false;
+            mgr->set_close_veto_callback([&](uint64_t) {
+                cb_called = true;
+                delete mgr;
+                mgr = nullptr;
+                return veto_ret;
+            });
+            assert(!mgr->request_close(wid));
+            assert(cb_called && mgr == nullptr);
+        }
+
+        // 5. Per-instance thread_local depth isolation: deleting mgr_b inside mgr_a callback on main thread
+        //    must still wait for an in-flight delegate callback on mgr_b running on a background thread.
+        {
+            auto* mgr_a = new MacOsWindowManager();
+            auto* mgr_b = new MacOsWindowManager();
+            MacWindowConfig cfg{};
+            cfg.title = "MacIsol";
+            cfg.visible = false;
+            const uint64_t wa = mgr_a->create_window(cfg);
+            const uint64_t wb = mgr_b->create_window(cfg);
+            NSWindow* win_b = mgr_b->native_window(wb);
+            id<NSWindowDelegate> del_b = win_b.delegate;
+            assert(wa > 0 && wb > 0 && win_b != nil && del_b != nil);
+
+            std::mutex sync_mu;
+            std::condition_variable sync_cv;
+            bool b_entered = false;
+            bool b_release = false;
+            bool b_exited = false;
+            mgr_b->set_close_veto_callback([&](uint64_t) {
+                {
+                    std::lock_guard<std::mutex> lock(sync_mu);
+                    b_entered = true;
+                }
+                sync_cv.notify_all();
+                std::unique_lock<std::mutex> lock(sync_mu);
+                sync_cv.wait(lock, [&] { return b_release; });
+                b_exited = true;
+                return true;
+            });
+
+            std::thread bg_b([&] { (void)[del_b windowShouldClose:win_b]; });
+            {
+                std::unique_lock<std::mutex> lock(sync_mu);
+                sync_cv.wait(lock, [&] { return b_entered; });
+            }
+            std::thread releaser([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                {
+                    std::lock_guard<std::mutex> lock(sync_mu);
+                    b_release = true;
+                }
+                sync_cv.notify_all();
+            });
+
+            bool waited_for_b = false;
+            mgr_a->set_close_veto_callback([&](uint64_t) {
+                delete mgr_b;
+                mgr_b = nullptr;
+                std::lock_guard<std::mutex> lock(sync_mu);
+                waited_for_b = b_exited;
+                return true;
+            });
+            (void)mgr_a->request_close(wa);
+            assert(waited_for_b);
+            releaser.join();
+            bg_b.join();
+            delete mgr_a;
+        }
+
+        // 6. kova_macos_wm_* C ABI null-pointer and invalid-argument contracts.
+        kova_macos_wm_destroy(nullptr);
+        assert(kova_macos_wm_open_window(nullptr, "x", 0, 0, 0, 0, 320, 200, 0, 1, 160, 120, 0, 0, 0, 36) == 0);
+        assert(kova_macos_wm_set_bounds(nullptr, 1, 0, 0, 320, 200, 0) == 0);
+        assert(kova_macos_wm_set_drag_regions(nullptr, 1, nullptr, 0, nullptr, 0) == 0);
+        assert(kova_macos_wm_set_close_veto(nullptr, 1, 1) == 0);
+        assert(kova_macos_wm_request_close(nullptr, 1) == 0);
+        assert(kova_macos_wm_force_close(nullptr, 1) == 0);
+        uint8_t ev_kind = 0, ev_max = 0;
+        uint64_t ev_id = 0;
+        float ev_sc = 0, ev_b[4]{};
+        assert(kova_macos_wm_poll_event(nullptr, &ev_kind, &ev_id, &ev_sc, ev_b, &ev_max) == 0);
+        assert(kova_macos_wm_window_count(nullptr) == 0);
+
+        void* c_mgr = kova_macos_wm_create();
+        assert(c_mgr != nullptr);
+        assert(kova_macos_wm_open_window(c_mgr, "BadKind", 9, 0, 0, 0, 320, 200, 0, 1, 160, 120, 0, 0, 0, 36) == 0);
+        assert(kova_macos_wm_set_drag_regions(c_mgr, 1, nullptr, 2, nullptr, 0) == 0);
+        const uint64_t c_wid = kova_macos_wm_open_window(c_mgr, "CAbiMac", 0, 0, 0, 0, 320, 200, 0, 1, 160, 120, 0, 0, 0, 36);
+        assert(c_wid > 0 && kova_macos_wm_window_count(c_mgr) == 1);
+        assert(kova_macos_wm_force_close(c_mgr, c_wid) == 1);
+        assert(kova_macos_wm_window_count(c_mgr) == 0);
+        kova_macos_wm_destroy(c_mgr);
     }
-    bg.join();
 }
 #endif
 
@@ -517,7 +891,7 @@ void test_android_host() {
 int main() {
     test_gtk4_host();
     test_win32_host();
-#if defined(__APPLE__) && defined(__OBJC__)
+#if defined(__APPLE__)
     test_macos_wm_lifetime();
 #endif
     test_android_host();
