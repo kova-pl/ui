@@ -35,6 +35,7 @@ import x.ui.surfaces.types.{
     DataBudgetConfig,
     DataDenseError,
     DataGridColumnSpec,
+    DataGridState,
     DataWindowStore,
     GridNavKey,
     GridViewport2D,
@@ -771,6 +772,37 @@ fn test_projection_row_shrink_clamps_active_cell_selection_and_scroll() -> void 
         Ok(_) => { assert(false) },
     }
 
+    // Clear projection back to 1:1 mode: VariableVirtualList scroll_y must sync to 0.0
+    // so visible window is not inverted, mount_scene mounts cells, and wheel scroll starts from 0.0.
+    grid.clear_view_projection()
+    assert(approx(grid.grid.viewport.scroll_y, 0.0))
+    assert(approx(grid.vlist.scroll_y(), 0.0))
+    let win_after_clear = grid.compute_visible_window()
+    assert(win_after_clear.visible_row_begin == 0)
+    assert(win_after_clear.visible_row_end > win_after_clear.visible_row_begin)
+    let mut scene = SceneGraph.new()
+    let mounted = grid.mount_scene(mut scene, mut store, default_data_grid_theme())
+    assert(mounted.visible_row_begin == 0)
+    assert(mounted.visible_row_end > mounted.visible_row_begin)
+    assert(mounted.mounted_cell_nodes > 0)
+    let wheel_y = grid.scroll_by_wheel(24.0)
+    assert(approx(wheel_y, 24.0))
+    assert(approx(grid.grid.viewport.scroll_y, 24.0))
+    assert(approx(grid.vlist.scroll_y(), 24.0))
+
+    // Reverse scenario: start at scroll_y = 0, scroll deep while projected, then clear projection.
+    grid.scroll_to(0.0, 0.0)
+    grid.clear_all_filters()
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 30)
+    grid.scroll_to(0.0, 480.0)
+    assert(approx(grid.grid.viewport.scroll_y, 480.0))
+    grid.clear_view_projection()
+    assert(approx(grid.vlist.scroll_y(), grid.grid.viewport.scroll_y))
+    let win_rev = grid.compute_visible_window()
+    assert(win_rev.visible_row_end > win_rev.visible_row_begin)
+    let mounted_rev = grid.mount_scene(mut scene, mut store, default_data_grid_theme())
+    assert(mounted_rev.mounted_cell_nodes > 0)
+
     grid.destroy()
 }
 
@@ -841,4 +873,80 @@ fn test_store_row_index_map_across_eviction_replace_and_reset() -> void {
     assert(store.cached_row_count() == 0)
     assert(store.read_cell_direct(50, 0).is_none())
     assert(store.row_key_at(50).is_none())
+}
+
+@test("headless DataGridState and KitDataGridV2 enforce row bounds during clamp, begin_edit, and commit_edit")
+@io
+fn test_data_grid_edit_row_bounds_and_clamp_cancellation() -> void {
+    // 1. Headless DataGridState: clamp_to_row_count cancels out-of-bounds or 0-row edits,
+    //    and begin_edit / commit_edit reject rows >= store.effective_row_count() when total_rows is known.
+    let cols = make_enterprise_columns(3)
+    let mut state = DataGridState.create(move cols, GridViewport2D {
+        viewport_w: 400.0,
+        viewport_h: 120.0,
+        row_height_px: 24.0,
+    }) catch { assert(false); return }
+    let mut empty_store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen0 = empty_store.begin_snapshot_load(Some(0))
+    state.sync_generation(gen0)
+    assert(state.active_cell.row == 0)
+    state.active_cell.col = 1
+    match state.begin_edit(empty_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    let gen1 = empty_store.begin_snapshot_load(Some(12))
+    state.sync_generation(gen1)
+    assert(state.select_cell(10, 1, 12).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    assert(state.editing)
+    // Shrinking row count below edit_row_index cancels active edit.
+    state.clamp_to_row_count(5)
+    assert(!state.editing)
+    assert(state.active_cell.row == 4)
+
+    // Active edit at valid row 2 survives clamp to 5, but cancels on clamp to 0.
+    assert(state.select_cell(2, 1, 5).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    state.clamp_to_row_count(5)
+    assert(state.editing)
+    state.clamp_to_row_count(0)
+    assert(!state.editing)
+
+    // Shrinking store.total_rows during an edit rejects commit_edit with OutOfBounds.
+    assert(state.select_cell(4, 1, 12).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    assert(empty_store.set_total_rows(gen1, Some(2)).is_ok())
+    match state.commit_edit(empty_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!state.editing)
+
+    // 2. KitDataGridV2: resolve_source_row rejects negative rows and commit_edit enforces
+    //    effective_row_count() even when total_logical_rows shrinks in non-projection mode.
+    let kit_cols = make_enterprise_columns(3)
+    let kit_cfg = KitDataGridV2Config {
+        root_node_id: 7900,
+        initial_row_count: 0,
+        viewport: GridViewport2D { viewport_w: 400.0, viewport_h: 120.0, row_height_px: 24.0 },
+    }
+    let mut kit = KitDataGridV2.create(move kit_cols, kit_cfg) catch { assert(false); return }
+    assert(kit.resolve_source_row(-1) == -1)
+    kit.set_total_logical_rows(5)
+    let mut kit_store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let kgen = kit_store.begin_snapshot_load(Some(5))
+    kit.grid.sync_generation(kgen)
+    seed_store_rows(mut kit_store, kgen, 0, 5, 3, Some(5))
+
+    assert(kit.double_click_cell(mut kit_store, 3, 1).is_ok())
+    assert(kit.is_editing())
+    kit.set_total_logical_rows(2)
+    match kit.commit_edit(mut kit_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!kit.is_editing())
+    kit.destroy()
 }
