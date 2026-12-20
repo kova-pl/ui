@@ -654,6 +654,7 @@ class DbxDataGridApp:
         self.conflict_banner_text: str = ""
         self._next_op_id: int = 1
         self.inflight_ops: dict[int, tuple[MutationIntent, Callable[[], None], int]] = {}
+        self._inflight_attempt_state: dict[int, dict[str, bool]] = {}
         self._queued_row_ops: dict[int, list[tuple[int, str, str]]] = {}
         self.receipts_by_op: dict[int, MutationReceipt] = {}
         self.latest_op_id_by_cell: dict[tuple[int, str], int] = {}
@@ -780,19 +781,91 @@ class DbxDataGridApp:
             for intent, _, _ in self.inflight_ops.values()
         )
 
-    def _dispatch_next_queued_for_row(self, row_id: int) -> None:
+    def _has_any_inflight_for_row(self, row_id: int) -> bool:
+        return any(intent.row_id == row_id for intent, _, _ in self.inflight_ops.values())
+
+    def _pending_target_value_for_cell(self, row_id: int, col_name: str) -> str | None:
+        queue = self._queued_row_ops.get(row_id)
+        if queue:
+            for _queued_op_id, queued_col, queued_val in reversed(queue):
+                if queued_col == col_name:
+                    return queued_val
+        latest_inflight: tuple[int, str] | None = None
+        for oid, (intent, _, _) in self.inflight_ops.items():
+            if intent.row_id == row_id and intent.column == col_name:
+                if latest_inflight is None or oid > latest_inflight[0]:
+                    latest_inflight = (oid, intent.new_value)
+        return latest_inflight[1] if latest_inflight is not None else None
+
+    def _refresh_latest_op_id_for_cell(self, row_id: int, col_name: str) -> None:
+        cell_key = (row_id, col_name)
+        candidates: list[int] = [
+            oid
+            for oid, (intent, _, _) in self.inflight_ops.items()
+            if intent.row_id == row_id and intent.column == col_name
+        ]
+        for queued_op_id, queued_col, _ in self._queued_row_ops.get(row_id, []):
+            if queued_col == col_name:
+                candidates.append(queued_op_id)
+        for oid, receipt in self.receipts_by_op.items():
+            if receipt.row_id == row_id and receipt.column == col_name and receipt.status != "Cancelled":
+                candidates.append(oid)
+        if candidates:
+            self.latest_op_id_by_cell[cell_key] = max(candidates)
+        else:
+            self.latest_op_id_by_cell.pop(cell_key, None)
+
+    def _rebase_stale_inflight_for_row(self, row_id: int, new_version: int) -> None:
         if self._closed:
+            return
+        to_rebase: list[tuple[int, MutationIntent, Callable[[], None], int]] = []
+        for oid, (intent, cancel_fn, task_handle) in list(self.inflight_ops.items()):
+            if intent.row_id != row_id or intent.expected_version >= new_version:
+                continue
+            if self.latest_op_id_by_cell.get((intent.row_id, intent.column)) != oid:
+                continue
+            to_rebase.append((oid, intent, cancel_fn, task_handle))
+
+        for oid, intent, cancel_fn, task_handle in to_rebase:
+            if oid not in self.inflight_ops:
+                continue
+            self.inflight_ops.pop(oid, None)
+            old_attempt = self._inflight_attempt_state.pop(oid, None)
+            if old_attempt is not None:
+                old_attempt["abandoned"] = True
+            cancel_fn()
+            self.scope.complete_task(task_handle)
+            self._dispatch_op(oid, intent.row_id, intent.column, intent.new_value)
+
+    def _dispatch_next_queued_for_row(self, row_id: int) -> None:
+        if self._closed or self._has_any_inflight_for_row(row_id):
             return
         queue = self._queued_row_ops.get(row_id)
         if not queue:
             return
-        next_op_id, next_col, next_val = queue[0]
-        if self._has_other_column_inflight(row_id, next_col):
+        while queue:
+            next_op_id, next_col, next_val = queue.pop(0)
+            if not queue:
+                self._queued_row_ops.pop(row_id, None)
+            latest_for_cell = self.latest_op_id_by_cell.get((row_id, next_col))
+            if latest_for_cell is not None and next_op_id < latest_for_cell:
+                row = next((r for r in self.ui_rows if int(r["id"]) == row_id), None)
+                cur_ver = int(row["version"]) if row is not None else 0
+                self.receipts_by_op[next_op_id] = MutationReceipt(
+                    op_id=next_op_id,
+                    row_id=row_id,
+                    column=next_col,
+                    status="LateDropped",
+                    data_version=cur_ver,
+                    committed_value=str(row[next_col]) if row is not None else "",
+                    conflict_reason=f"SUPERSEDED_BY_OP_{latest_for_cell}",
+                    ui_clock_ms=self.clock.now_ms(),
+                )
+                self.save_status_text = f"Late op#{next_op_id} dropped"
+                self._revision += 1
+                continue
+            self._dispatch_op(next_op_id, row_id, next_col, next_val)
             return
-        queue.pop(0)
-        if not queue:
-            self._queued_row_ops.pop(row_id, None)
-        self._dispatch_op(next_op_id, row_id, next_col, next_val)
 
     def _cancel_queued_for_row(self, row_id: int, *, reason: str) -> list[int]:
         queued = self._queued_row_ops.pop(row_id, [])
@@ -801,6 +874,7 @@ class DbxDataGridApp:
         row = next((r for r in self.ui_rows if int(r["id"]) == row_id), None)
         cur_ver = int(row["version"]) if row is not None else 0
         cancelled_ids: list[int] = []
+        affected_cols: set[str] = set()
         for op_id, col_name, _new_val in queued:
             self.receipts_by_op[op_id] = MutationReceipt(
                 op_id=op_id,
@@ -813,6 +887,9 @@ class DbxDataGridApp:
                 ui_clock_ms=self.clock.now_ms(),
             )
             cancelled_ids.append(op_id)
+            affected_cols.add(col_name)
+        for col_name in affected_cols:
+            self._refresh_latest_op_id_for_cell(row_id, col_name)
         self._revision += 1
         return cancelled_ids
 
@@ -828,10 +905,19 @@ class DbxDataGridApp:
         self.save_status_text = f"Saving op#{op_id}..."
 
         task_holder: dict[str, int] = {}
+        attempt_state: dict[str, bool] = {"abandoned": False}
 
-        def _make_handler(bound_intent: MutationIntent, holder: dict[str, int]) -> Callable[[MutationReceipt], None]:
+        def _make_handler(
+            bound_intent: MutationIntent,
+            holder: dict[str, int],
+            attempt: dict[str, bool],
+        ) -> Callable[[MutationReceipt], None]:
             def _on_receipt(raw_receipt: MutationReceipt) -> None:
-                self.inflight_ops.pop(bound_intent.op_id, None)
+                if attempt["abandoned"]:
+                    return
+                if self._inflight_attempt_state.get(bound_intent.op_id) is attempt:
+                    self._inflight_attempt_state.pop(bound_intent.op_id, None)
+                    self.inflight_ops.pop(bound_intent.op_id, None)
                 if "task" in holder:
                     self.scope.complete_task(holder["task"])
                 cell_key = (bound_intent.row_id, bound_intent.column)
@@ -845,6 +931,12 @@ class DbxDataGridApp:
                     )
                     self.receipts_by_op[bound_intent.op_id] = late
                     self.save_status_text = f"Late op#{bound_intent.op_id} dropped"
+                    if raw_receipt.status == "Committed":
+                        cur_row = next((r for r in self.ui_rows if int(r["id"]) == bound_intent.row_id), None)
+                        cur_row_ver = int(cur_row["version"]) if cur_row is not None else 0
+                        if raw_receipt.data_version > cur_row_ver:
+                            self.store.apply_committed_receipt(raw_receipt)
+                            self._rebase_stale_inflight_for_row(bound_intent.row_id, raw_receipt.data_version)
                     self._revision += 1
                     self._dispatch_next_queued_for_row(bound_intent.row_id)
                     return
@@ -861,6 +953,7 @@ class DbxDataGridApp:
                         self.conflict_banner_text = self._format_conflict_banner(remaining)
                     self.save_status_text = f"Saved op#{raw_receipt.op_id} v{raw_receipt.data_version}"
                     self.store.apply_committed_receipt(raw_receipt)
+                    self._rebase_stale_inflight_for_row(bound_intent.row_id, raw_receipt.data_version)
                     self._dispatch_next_queued_for_row(bound_intent.row_id)
                 elif raw_receipt.status == "Conflict":
                     # IMPORTANT: Draft text remains visible in the cell, while conflict state
@@ -874,6 +967,7 @@ class DbxDataGridApp:
                         reason="PRECEDING_ROW_MUTATION_CONFLICT",
                     )
                 elif raw_receipt.status == "Cancelled":
+                    self._refresh_latest_op_id_for_cell(bound_intent.row_id, bound_intent.column)
                     self.save_status_text = f"Cancelled op#{raw_receipt.op_id}"
                     self._revision += 1
                     self._dispatch_next_queued_for_row(bound_intent.row_id)
@@ -884,14 +978,21 @@ class DbxDataGridApp:
 
             return _on_receipt
 
-        cancel_driver_fn = self.driver.submit_mutation(intent, self.clock, _make_handler(intent, task_holder))
+        cancel_driver_fn = self.driver.submit_mutation(
+            intent,
+            self.clock,
+            _make_handler(intent, task_holder, attempt_state),
+        )
         task_handle = self.scope.register_task(cancel_driver_fn)
         task_holder["task"] = task_handle
+        self._inflight_attempt_state[op_id] = attempt_state
         self.inflight_ops[op_id] = (intent, cancel_driver_fn, task_handle)
 
     def _submit_drafts(self) -> list[int]:
         op_ids: list[int] = []
         for (row_id, col_name), new_val in list(self.draft_edits.items()):
+            if self._pending_target_value_for_cell(row_id, col_name) == new_val:
+                continue
             op_id = self._next_op_id
             self._next_op_id += 1
             self.latest_op_id_by_cell[(row_id, col_name)] = op_id
@@ -907,6 +1008,9 @@ class DbxDataGridApp:
         entry = self.inflight_ops.pop(op_id, None)
         if entry is not None:
             intent, cancel_fn, task_handle = entry
+            old_attempt = self._inflight_attempt_state.pop(op_id, None)
+            if old_attempt is not None:
+                old_attempt["abandoned"] = True
             cancel_fn()
             self.scope.complete_task(task_handle)
             receipt = MutationReceipt(
@@ -920,6 +1024,10 @@ class DbxDataGridApp:
                 ui_clock_ms=self.clock.now_ms(),
             )
             self.receipts_by_op[op_id] = receipt
+            self._refresh_latest_op_id_for_cell(intent.row_id, intent.column)
+            cur_row = next((r for r in self.ui_rows if int(r["id"]) == intent.row_id), None)
+            if cur_row is not None:
+                self._rebase_stale_inflight_for_row(intent.row_id, int(cur_row["version"]))
             self.save_status_text = f"Cancelled op#{op_id}"
             self._revision += 1
             self._dispatch_next_queued_for_row(intent.row_id)
@@ -943,8 +1051,12 @@ class DbxDataGridApp:
                         conflict_reason="USER_CANCELLED",
                         ui_clock_ms=self.clock.now_ms(),
                     )
+                    self._refresh_latest_op_id_for_cell(row_id, col_name)
+                    if row is not None:
+                        self._rebase_stale_inflight_for_row(row_id, cur_ver)
                     self.save_status_text = f"Cancelled op#{op_id}"
                     self._revision += 1
+                    self._dispatch_next_queued_for_row(row_id)
                     return True
         return False
 
@@ -989,7 +1101,11 @@ class DbxDataGridApp:
         self._queued_row_ops.clear()
         for op_id in list(self.inflight_ops.keys()):
             _, cancel_fn, _ = self.inflight_ops.pop(op_id)
+            old_attempt = self._inflight_attempt_state.pop(op_id, None)
+            if old_attempt is not None:
+                old_attempt["abandoned"] = True
             cancel_fn()
+        self._inflight_attempt_state.clear()
         self.driver.close()
 
 

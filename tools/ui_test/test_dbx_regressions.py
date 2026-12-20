@@ -298,5 +298,213 @@ class DbxRegressionsTest(unittest.TestCase):
             driver.close()
 
 
+    def test_same_cell_edit_and_save_while_inflight_rebases_without_self_conflict_sqlite(self) -> None:
+        @ui_test(name="dbx_same_cell_inflight_resave_sqlite", kind="app")
+        def case(t: UiTestContext) -> None:
+            app = t.launch(launch_dbx_app, viewport=ViewportSpec(width=760, height=420))
+            assert isinstance(app, DbxDataGridApp)
+
+            amount_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:amount")
+            save_loc = SemanticLocator.by_role("button", "Save")
+
+            t.fill(amount_loc, "3000")
+            op1 = t.click(save_loc)["op_ids"][0]
+
+            # While op1 is still in-flight (SQLite timer is 100ms), edit same cell and click Save again
+            t.clock.advance(50)
+            t.fill(amount_loc, "4500")
+            op2_ids = t.click(save_loc)["op_ids"]
+            self.assertEqual(len(op2_ids), 1)
+            op2 = op2_ids[0]
+
+            # Advance past op1 commit (t=100) and rebased op2 commit (t=200)
+            t.clock.advance(250)
+
+            self.assertEqual(app.receipts_by_op[op1].status, "LateDropped")
+            self.assertEqual(app.receipts_by_op[op1].conflict_reason, f"SUPERSEDED_BY_OP_{op2}")
+            self.assertEqual(app.receipts_by_op[op2].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op2].data_version, 3)
+            self.assertEqual(app.draft_edits, {})
+            self.assertEqual(app.conflict_cells, {})
+            self.assertEqual(app.conflict_banner_text, "")
+            t.assert_node_value(amount_loc, "4500")
+
+            db_path = t.workspace_dir / "dbx_test.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                amount_val, ver = conn.execute(
+                    "SELECT amount, version FROM grid_rows WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual((amount_val, ver), ("4500", 3))
+
+        res = run_ui_test(case, output_root=self.out_root)
+        self.assertTrue(res.passed, res.error_message)
+        self.assertTrue(res.teardown["quiescent"])
+
+    def test_sibling_column_edit_and_save_while_inflight_skips_unchanged_and_serializes_sqlite(self) -> None:
+        @ui_test(name="dbx_sibling_col_inflight_save_sqlite", kind="app")
+        def case(t: UiTestContext) -> None:
+            app = t.launch(launch_dbx_app, viewport=ViewportSpec(width=760, height=420))
+            assert isinstance(app, DbxDataGridApp)
+
+            name_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:name")
+            amount_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:amount")
+            save_loc = SemanticLocator.by_role("button", "Save")
+
+            t.fill(name_loc, "orders_q1_v2")
+            op1_ids = t.click(save_loc)["op_ids"]
+            self.assertEqual(len(op1_ids), 1)
+            op1 = op1_ids[0]
+
+            # While op1 is in-flight, edit sibling column on same row and click Save
+            t.clock.advance(50)
+            t.fill(amount_loc, "9500")
+            op2_ids = t.click(save_loc)["op_ids"]
+            # Unchanged in-flight name draft must NOT be re-submitted
+            self.assertEqual(len(op2_ids), 1)
+            op2 = op2_ids[0]
+
+            t.clock.advance(250)
+
+            self.assertEqual(app.receipts_by_op[op1].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op1].data_version, 2)
+            self.assertEqual(app.receipts_by_op[op2].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op2].data_version, 3)
+            self.assertEqual(app.draft_edits, {})
+            self.assertEqual(app.conflict_cells, {})
+            self.assertEqual(app.conflict_banner_text, "")
+            t.assert_node_value(name_loc, "orders_q1_v2")
+            t.assert_node_value(amount_loc, "9500")
+
+            db_path = t.workspace_dir / "dbx_test.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                name_val, amount_val, ver = conn.execute(
+                    "SELECT name, amount, version FROM grid_rows WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual((name_val, amount_val, ver), ("orders_q1_v2", "9500", 3))
+
+        res = run_ui_test(case, output_root=self.out_root)
+        self.assertTrue(res.passed, res.error_message)
+        self.assertTrue(res.teardown["quiescent"])
+
+    def test_multi_column_save_with_inflight_column_reedit_and_queue_supersede_sqlite(self) -> None:
+        @ui_test(name="dbx_multi_col_inflight_reedit_sqlite", kind="app")
+        def case(t: UiTestContext) -> None:
+            app = t.launch(launch_dbx_app, viewport=ViewportSpec(width=760, height=420))
+            assert isinstance(app, DbxDataGridApp)
+
+            name_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:name")
+            amount_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:amount")
+            save_loc = SemanticLocator.by_role("button", "Save")
+
+            # Save both columns: op1 (name) in-flight, op2 (amount) queued
+            t.fill(name_loc, "orders_q1_v2")
+            t.fill(amount_loc, "9500")
+            op1, op2 = t.click(save_loc)["op_ids"]
+
+            # While op1 is in-flight, edit name again and click Save -> op3 queued, amount not duplicated
+            t.clock.advance(40)
+            t.fill(name_loc, "orders_q1_v3")
+            op3_ids = t.click(save_loc)["op_ids"]
+            self.assertEqual(len(op3_ids), 1)
+            op3 = op3_ids[0]
+
+            # Edit name one more time before op1 finishes -> op4 supersedes queued op3
+            t.clock.advance(20)
+            t.fill(name_loc, "orders_q1_v4")
+            op4_ids = t.click(save_loc)["op_ids"]
+            self.assertEqual(len(op4_ids), 1)
+            op4 = op4_ids[0]
+
+            # Advance clock so op1 (v2), op2 (v3), op4 (v4) all complete sequentially
+            t.clock.advance(400)
+
+            self.assertEqual(app.receipts_by_op[op1].status, "LateDropped")
+            self.assertEqual(app.receipts_by_op[op2].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op2].data_version, 3)
+            self.assertEqual(app.receipts_by_op[op3].status, "LateDropped")
+            self.assertEqual(app.receipts_by_op[op3].conflict_reason, f"SUPERSEDED_BY_OP_{op4}")
+            self.assertEqual(app.receipts_by_op[op4].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op4].data_version, 4)
+            self.assertEqual(app.draft_edits, {})
+            self.assertEqual(app.conflict_cells, {})
+            self.assertEqual(app.conflict_banner_text, "")
+            t.assert_node_value(name_loc, "orders_q1_v4")
+            t.assert_node_value(amount_loc, "9500")
+
+            db_path = t.workspace_dir / "dbx_test.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                name_val, amount_val, ver = conn.execute(
+                    "SELECT name, amount, version FROM grid_rows WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual((name_val, amount_val, ver), ("orders_q1_v4", "9500", 4))
+
+        res = run_ui_test(case, output_root=self.out_root)
+        self.assertTrue(res.passed, res.error_message)
+        self.assertTrue(res.teardown["quiescent"])
+
+    def test_cancel_queued_newer_op_restores_latest_op_so_inflight_commits_and_keeps_draft_sqlite(self) -> None:
+        @ui_test(name="dbx_cancel_queued_newer_op_sqlite", kind="app")
+        def case(t: UiTestContext) -> None:
+            app = t.launch(launch_dbx_app, viewport=ViewportSpec(width=760, height=420))
+            assert isinstance(app, DbxDataGridApp)
+
+            name_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:name")
+            amount_loc = SemanticLocator.by_virtual_ax("gridcell", "row:1:col:amount")
+            save_loc = SemanticLocator.by_role("button", "Save")
+
+            # Save both columns: op1 (name) in-flight, op2 (amount) queued
+            t.fill(name_loc, "orders_q1_v2")
+            t.fill(amount_loc, "9500")
+            op1, op2 = t.click(save_loc)["op_ids"]
+
+            # While op1 is in-flight, edit name to v3 and Save -> op3 queued
+            t.clock.advance(50)
+            t.fill(name_loc, "orders_q1_v3")
+            op3_ids = t.click(save_loc)["op_ids"]
+            self.assertEqual(len(op3_ids), 1)
+            op3 = op3_ids[0]
+
+            # Cancel queued op3 before op1 finishes
+            self.assertTrue(app.cancel_pending_op(op3))
+            self.assertEqual(app.receipts_by_op[op3].status, "Cancelled")
+            self.assertEqual(app.latest_op_id_by_cell.get((1, "name")), op1)
+
+            # Advance clock: op1 must Commit (NOT LateDropped), op2 must Commit at v3,
+            # and newer uncommitted draft "orders_q1_v3" must remain preserved
+            t.clock.advance(250)
+
+            self.assertEqual(app.receipts_by_op[op1].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op1].data_version, 2)
+            self.assertEqual(app.receipts_by_op[op2].status, "Committed")
+            self.assertEqual(app.receipts_by_op[op2].data_version, 3)
+            self.assertEqual(app.draft_edits, {(1, "name"): "orders_q1_v3"})
+            self.assertEqual(app.conflict_cells, {})
+            self.assertEqual(app.conflict_banner_text, "")
+            t.assert_node_value(name_loc, "orders_q1_v3")
+            t.assert_node_value(amount_loc, "9500")
+
+            db_path = t.workspace_dir / "dbx_test.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                name_val, amount_val, ver = conn.execute(
+                    "SELECT name, amount, version FROM grid_rows WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual((name_val, amount_val, ver), ("orders_q1_v2", "9500", 3))
+
+        res = run_ui_test(case, output_root=self.out_root)
+        self.assertTrue(res.passed, res.error_message)
+        self.assertTrue(res.teardown["quiescent"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
