@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cctype>
 #include <climits>
 #include <cstddef>
@@ -128,7 +129,7 @@ constexpr UINT kTrayCallbackMsg = WM_APP + 0x101u;
 constexpr UINT kTrayDestroyMsg = WM_APP + 0x102u;
 constexpr wchar_t kTrayWindowClass[] = L"KovaSystemTrayHiddenMsgWindow";
 
-std::wstring utf8_to_wide(std::string_view utf8) {
+std::wstring tray_utf8_to_wide(std::string_view utf8) {
     if (utf8.empty() || utf8.size() > static_cast<size_t>(INT_MAX)) {
         return {};
     }
@@ -186,17 +187,27 @@ public:
     }
 
     ~Win32SystemTray() {
-        destroy();
 #ifdef _WIN32
         unregister_active_tray(this);
 #endif
+        destroy();
     }
 
     Win32SystemTray(const Win32SystemTray&) = delete;
     Win32SystemTray& operator=(const Win32SystemTray&) = delete;
 
     void set_visible(bool visible) {
+#ifdef _WIN32
+        if (destroying_.load(std::memory_order_acquire)) {
+            return;
+        }
+#endif
         std::lock_guard<std::mutex> lock(state_mu_);
+#ifdef _WIN32
+        if (destroying_.load(std::memory_order_acquire)) {
+            return;
+        }
+#endif
         visible_ = visible;
 #ifdef _WIN32
         if (visible) {
@@ -215,7 +226,17 @@ public:
     }
 
     void set_icon(Win32TrayIconSpec spec) {
+#ifdef _WIN32
+        if (destroying_.load(std::memory_order_acquire)) {
+            return;
+        }
+#endif
         std::lock_guard<std::mutex> lock(state_mu_);
+#ifdef _WIN32
+        if (destroying_.load(std::memory_order_acquire)) {
+            return;
+        }
+#endif
         icon_ = std::move(spec);
 #ifdef _WIN32
         reload_icon_handle_locked();
@@ -280,6 +301,7 @@ public:
 
     void destroy() {
 #ifdef _WIN32
+        destroying_.store(true, std::memory_order_release);
         HWND hwnd_to_destroy = nullptr;
         DWORD tid = 0;
         {
@@ -295,13 +317,25 @@ public:
             hwnd_ = nullptr;
             owner_tid_ = 0;
         }
-        if (hwnd_to_destroy) {
-            SetWindowLongPtrW(hwnd_to_destroy, GWLP_USERDATA, 0);
+        if (hwnd_to_destroy && IsWindow(hwnd_to_destroy)) {
+            if (tid == 0) {
+                tid = GetWindowThreadProcessId(hwnd_to_destroy, nullptr);
+            }
             if (tid != 0 && tid != GetCurrentThreadId()) {
-                PostMessageW(hwnd_to_destroy, kTrayDestroyMsg, 0, 0);
+                // Synchronously unbind GWLP_USERDATA and destroy HWND on the owning thread.
+                SendMessageW(hwnd_to_destroy, kTrayDestroyMsg, 0, 0);
             } else {
+                EndMenu();
+                SetWindowLongPtrW(hwnd_to_destroy, GWLP_USERDATA, 0);
                 DestroyWindow(hwnd_to_destroy);
             }
+        }
+        // Wait for any in-flight WndProc callback on another thread (e.g. unwinding
+        // from a nested modal TrackPopupMenuEx loop) before Win32SystemTray is freed.
+        {
+            std::unique_lock<std::mutex> lock(callback_mu_);
+            const size_t self_depth = local_callback_depth();
+            callback_cv_.wait(lock, [&] { return active_callbacks_ <= self_depth; });
         }
 #else
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -310,6 +344,11 @@ public:
     }
 
 #ifdef _WIN32
+    [[nodiscard]] HWND message_window_handle() const noexcept {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        return hwnd_;
+    }
+
     void emergency_delete_icon() noexcept {
         try {
             std::lock_guard<std::mutex> lock(state_mu_);
@@ -349,36 +388,96 @@ private:
     }
 
 #ifdef _WIN32
+    static size_t& local_callback_depth() noexcept {
+        thread_local size_t depth = 0;
+        return depth;
+    }
+
+    struct CallbackGuard {
+        Win32SystemTray* tray;
+        explicit CallbackGuard(Win32SystemTray* t) : tray(t) {
+            {
+                std::lock_guard<std::mutex> lock(tray->callback_mu_);
+                ++tray->active_callbacks_;
+            }
+            ++local_callback_depth();
+        }
+        ~CallbackGuard() {
+            --local_callback_depth();
+            std::lock_guard<std::mutex> lock(tray->callback_mu_);
+            if (--tray->active_callbacks_ == 0) {
+                tray->callback_cv_.notify_all();
+            }
+        }
+        CallbackGuard(const CallbackGuard&) = delete;
+        CallbackGuard& operator=(const CallbackGuard&) = delete;
+    };
+
     static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-        if (msg == kTrayDestroyMsg) {
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        auto* self = reinterpret_cast<Win32SystemTray*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (self) {
-            if (self->taskbar_created_msg_ != 0 && msg == self->taskbar_created_msg_) {
-                std::lock_guard<std::mutex> lock(self->state_mu_);
-                if (self->visible_) {
-                    self->icon_added_ = false;
-                    self->notify_v4_ = false;
-                    self->sync_notify_icon_locked(true);
+        try {
+            if (msg == kTrayDestroyMsg) {
+                EndMenu();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (IsWindow(hwnd)) {
+                    DestroyWindow(hwnd);
                 }
-                return 0;
+                return 1;
             }
-            if (msg == kTrayCallbackMsg) {
-                self->handle_tray_message(LOWORD(lp), wp);
-                return 0;
+            auto* self = reinterpret_cast<Win32SystemTray*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (msg == WM_NCDESTROY) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (self) {
+                    CallbackGuard guard(self);
+                    std::lock_guard<std::mutex> lock(self->state_mu_);
+                    if (self->hwnd_ == hwnd) {
+                        self->hwnd_ = nullptr;
+                        self->owner_tid_ = 0;
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            if (msg == WM_DESTROY) {
-                std::lock_guard<std::mutex> lock(self->state_mu_);
-                self->remove_notify_icon_locked();
-                return 0;
+            if (self) {
+                CallbackGuard guard(self);
+                if (self->destroying_.load(std::memory_order_acquire)) {
+                    if (msg == WM_DESTROY) {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    }
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                if (self->taskbar_created_msg_ != 0 && msg == self->taskbar_created_msg_) {
+                    std::lock_guard<std::mutex> lock(self->state_mu_);
+                    if (self->visible_ && !self->destroying_.load(std::memory_order_acquire)) {
+                        self->icon_added_ = false;
+                        self->notify_v4_ = false;
+                        self->sync_notify_icon_locked(true);
+                    }
+                    return 0;
+                }
+                if (msg == kTrayCallbackMsg) {
+                    self->handle_tray_message(LOWORD(lp), wp);
+                    return 0;
+                }
+                if (msg == WM_DESTROY) {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    std::lock_guard<std::mutex> lock(self->state_mu_);
+                    self->remove_notify_icon_locked();
+                    if (self->hwnd_ == hwnd) {
+                        self->hwnd_ = nullptr;
+                        self->owner_tid_ = 0;
+                    }
+                    return 0;
+                }
             }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     bool ensure_message_window_locked() {
+        if (destroying_.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (hwnd_) {
             return true;
         }
@@ -418,7 +517,7 @@ private:
             owned_hicon_ = nullptr;
         }
         if (is_safe_local_icon_path(icon_.icon_id)) {
-            const std::wstring wide_path = utf8_to_wide(icon_.icon_id);
+            const std::wstring wide_path = tray_utf8_to_wide(icon_.icon_id);
             if (!wide_path.empty()) {
                 HANDLE h = LoadImageW(
                     nullptr,
@@ -457,7 +556,7 @@ private:
             }
             tip_utf8 += "[" + icon_.badge_text + "]";
         }
-        const std::wstring tip_w = utf8_to_wide(tip_utf8);
+        const std::wstring tip_w = tray_utf8_to_wide(tip_utf8);
         constexpr size_t kTipCap = (sizeof(nid.szTip) / sizeof(nid.szTip[0])) - 1;
         size_t copy_len = std::min(tip_w.size(), kTipCap);
         if (copy_len > 0 && tip_w[copy_len - 1] >= 0xD800 && tip_w[copy_len - 1] <= 0xDBFF) {
@@ -523,7 +622,7 @@ private:
             if (!item.shortcut_hint.empty()) {
                 display += "\t" + item.shortcut_hint;
             }
-            const std::wstring label_w = utf8_to_wide(display);
+            const std::wstring label_w = tray_utf8_to_wide(display);
             UINT flags = MF_STRING;
             if (!item.enabled) {
                 flags |= MF_GRAYED | MF_DISABLED;
@@ -585,6 +684,9 @@ private:
         const BOOL chosen = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, nullptr);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        if (destroying_.load(std::memory_order_acquire)) {
+            return;
+        }
         if (chosen > 0) {
             const auto it = cmd_to_item.find(static_cast<UINT>(chosen));
             if (it != cmd_to_item.end()) {
@@ -655,6 +757,10 @@ private:
     UINT taskbar_created_msg_ = 0;
     bool icon_added_ = false;
     bool notify_v4_ = false;
+    std::atomic<bool> destroying_{false};
+    mutable std::mutex callback_mu_;
+    std::condition_variable callback_cv_;
+    size_t active_callbacks_ = 0;
 #endif
 
     mutable std::mutex state_mu_;

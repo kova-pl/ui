@@ -435,14 +435,109 @@ const graphene_rect_t vp{{0, 0}, {float(w), float(h)}}; GdkTexture* tex = gsk_re
 #else
 (void)out; (void)ow; (void)oh; return false;
 #endif
-} extern "C" { void* kova_gtk4_desktop_new(int32_t w, int32_t h) { return new Gtk4NativeHost({float(w), float(h)}); } void kova_gtk4_desktop_free(void* h) { delete static_cast<Gtk4NativeHost*>(h); }
-uint32_t kova_gtk4_desktop_open(void* h, bool nat, char* err, size_t cap) { std::string r; auto rc = static_cast<Gtk4NativeHost*>(h)->open_desktop_window(nat, &r); if (err && cap) { const size_t n = std::min(cap - 1, r.size()); std::memcpy(err, r.data(), n); err[n] = 0; } return uint32_t(rc); } uint32_t kova_gtk4_desktop_close(void* h) { return uint32_t(static_cast<Gtk4NativeHost*>(h)->close_desktop_window()); }
-uint32_t kova_gtk4_desktop_pump(void* h, uint32_t steps) { return uint32_t(static_cast<Gtk4NativeHost*>(h)->pump_desktop_loop(steps)); } bool kova_gtk4_desktop_wake(void* h, uint64_t gen) { return static_cast<Gtk4NativeHost*>(h)->wake_desktop_loop(gen); }
-void kova_gtk4_desktop_resize(void* h, int32_t w, int32_t h_px, float sc) { auto* p = static_cast<Gtk4NativeHost*>(h); p->set_scale_factor(sc); p->resize({float(w), float(h_px)}); for (int i = 0; i < 10; ++i) { (void)p->pump_desktop_loop(8); } } uint32_t kova_gtk4_desktop_backend(const void* h) { return uint32_t(static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().backend); }
-uint32_t kova_gtk4_desktop_native_count(void) { return Gtk4NativeHost::active_native_window_count(); } uint64_t kova_gtk4_desktop_generation(const void* h) { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().generation; } uint64_t kova_gtk4_desktop_wakes(const void* h) { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().wake_count; }
-bool kova_gtk4_desktop_mapped(const void* h) { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().mapped; } uint32_t kova_gtk4_desktop_phys_w(const void* h) { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().physical_w; }
-bool kova_gtk4_desktop_paint_and_hash(void* h, uint32_t bg_rgba, const char* txt, uint64_t* out_hash) { auto* host = static_cast<Gtk4NativeHost*>(h); ui::FrameArena ar; const auto vp = host->viewport(); auto mk = [&](NodeId id, NodeId p, PrimitiveKind pk, Role rl, Rect b, uint32_t bg, std::string_view t) {
-KovaMountOp c{}; c.opcode = KOVA_MOUNT_CREATE_NODE; c.node_id = id; c.payload.create = {{p, 0}, id, uint8_t(pk), uint8_t(rl), 0, 0, ar.copy_string("n"), {}}; KovaMountOp bd{}; bd.opcode = KOVA_MOUNT_SET_BOUNDS; bd.node_id = id; bd.payload.bounds = {b, 0, 0}; KovaMountOp pt{}; pt.opcode = KOVA_MOUNT_SET_PAINT; pt.node_id = id; pt.payload.paint = {bg, 0xffffffffu, 0, 0, 0, 0};
-if (!host->contains(id)) ar.push(c); ar.push(bd); ar.push(pt); if (!t.empty()) { KovaMountOp tx{}; tx.opcode = KOVA_MOUNT_SET_TEXT; tx.node_id = id; tx.payload.text = {ar.copy_string(t), 0, 18.0f, 0, 0, 0, 0}; ar.push(tx); } };
-mk(1, 0, PrimitiveKind::View, Role::Group, {0, 0, vp.w, vp.h}, bg_rgba, {}); mk(2, 1, PrimitiveKind::Input, Role::TextBox, {16, 16, std::max(80.0f, vp.w - 32.0f), 36}, 0x1e293bff, txt ? txt : ""); host->apply(ar.seal()); (void)host->pump_desktop_loop(20); std::vector<uint8_t> px; uint32_t pw = 0, ph = 0; if (!host->capture_presented_rgba(px, &pw, &ph) || px.empty()) return false;
-uint64_t fnv = 1469598103934665603ull; for (uint8_t b : px) { fnv ^= b; fnv *= 1099511628211ull; } if (out_hash) *out_hash = fnv; return true; } } }
+} extern "C" {
+void* kova_gtk4_desktop_new(int32_t w, int32_t h) noexcept {
+    if (w <= 0 || h <= 0) return nullptr;
+    try { return new Gtk4NativeHost({float(w), float(h)}); } catch (...) { return nullptr; }
+}
+void kova_gtk4_desktop_free(void* h) noexcept {
+    if (!h) return;
+    try { delete static_cast<Gtk4NativeHost*>(h); } catch (...) {}
+}
+uint32_t kova_gtk4_desktop_open(void* h, bool nat, char* err, size_t cap) noexcept {
+    auto write_err = [&](std::string_view msg) noexcept {
+        if (err && cap) {
+            const size_t n = std::min(cap - 1, msg.size());
+            if (n > 0) std::memcpy(err, msg.data(), n);
+            err[n] = 0;
+        }
+    };
+    if (cap > 0 && !err) return uint32_t(Gtk4HostError::InvalidExtent);
+    if (!h) { write_err("null GTK4 host"); return uint32_t(Gtk4HostError::Inactive); }
+    try {
+        std::string r;
+        auto rc = static_cast<Gtk4NativeHost*>(h)->open_desktop_window(nat, &r);
+        write_err(r);
+        return uint32_t(rc);
+    } catch (...) {
+        write_err("GTK4 open_desktop_window threw exception");
+        return uint32_t(Gtk4HostError::BackendInitFailed);
+    }
+}
+uint32_t kova_gtk4_desktop_close(void* h) noexcept {
+    if (!h) return uint32_t(Gtk4HostError::Inactive);
+    try { return uint32_t(static_cast<Gtk4NativeHost*>(h)->close_desktop_window()); } catch (...) { return uint32_t(Gtk4HostError::Inactive); }
+}
+uint32_t kova_gtk4_desktop_pump(void* h, uint32_t steps) noexcept {
+    if (!h) return uint32_t(Gtk4HostError::Inactive);
+    try { return uint32_t(static_cast<Gtk4NativeHost*>(h)->pump_desktop_loop(steps)); } catch (...) { return uint32_t(Gtk4HostError::BackendInitFailed); }
+}
+bool kova_gtk4_desktop_wake(void* h, uint64_t gen) noexcept {
+    if (!h) return false;
+    try { return static_cast<Gtk4NativeHost*>(h)->wake_desktop_loop(gen); } catch (...) { return false; }
+}
+void kova_gtk4_desktop_resize(void* h, int32_t w, int32_t h_px, float sc) noexcept {
+    if (!h || w <= 0 || h_px <= 0 || !std::isfinite(sc) || sc <= 0.0f || sc > 8.0f) return;
+    try {
+        auto* p = static_cast<Gtk4NativeHost*>(h);
+        p->set_scale_factor(sc);
+        p->resize({float(w), float(h_px)});
+        for (int i = 0; i < 10; ++i) { (void)p->pump_desktop_loop(8); }
+    } catch (...) {}
+}
+uint32_t kova_gtk4_desktop_backend(const void* h) noexcept {
+    if (!h) return uint32_t(Gtk4DisplayBackend::Headless);
+    try { return uint32_t(static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().backend); } catch (...) { return uint32_t(Gtk4DisplayBackend::Headless); }
+}
+uint32_t kova_gtk4_desktop_native_count(void) noexcept {
+    try { return Gtk4NativeHost::active_native_window_count(); } catch (...) { return 0; }
+}
+uint64_t kova_gtk4_desktop_generation(const void* h) noexcept {
+    if (!h) return 0;
+    try { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().generation; } catch (...) { return 0; }
+}
+uint64_t kova_gtk4_desktop_wakes(const void* h) noexcept {
+    if (!h) return 0;
+    try { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().wake_count; } catch (...) { return 0; }
+}
+bool kova_gtk4_desktop_mapped(const void* h) noexcept {
+    if (!h) return false;
+    try { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().mapped; } catch (...) { return false; }
+}
+uint32_t kova_gtk4_desktop_phys_w(const void* h) noexcept {
+    if (!h) return 0;
+    try { return static_cast<const Gtk4NativeHost*>(h)->desktop_snapshot().physical_w; } catch (...) { return 0; }
+}
+bool kova_gtk4_desktop_paint_and_hash(void* h, uint32_t bg_rgba, const char* txt, uint64_t* out_hash) noexcept {
+    if (out_hash) *out_hash = 0;
+    if (!h || !out_hash) return false;
+    try {
+        auto* host = static_cast<Gtk4NativeHost*>(h);
+        ui::FrameArena ar;
+        const auto vp = host->viewport();
+        auto mk = [&](NodeId id, NodeId p, PrimitiveKind pk, Role rl, Rect b, uint32_t bg, std::string_view t) {
+            KovaMountOp c{}; c.opcode = KOVA_MOUNT_CREATE_NODE; c.node_id = id; c.payload.create = {{p, 0}, id, uint8_t(pk), uint8_t(rl), 0, 0, ar.copy_string("n"), {}};
+            KovaMountOp bd{}; bd.opcode = KOVA_MOUNT_SET_BOUNDS; bd.node_id = id; bd.payload.bounds = {b, 0, 0};
+            KovaMountOp pt{}; pt.opcode = KOVA_MOUNT_SET_PAINT; pt.node_id = id; pt.payload.paint = {bg, 0xffffffffu, 0, 0, 0, 0};
+            if (!host->contains(id)) ar.push(c);
+            ar.push(bd);
+            ar.push(pt);
+            if (!t.empty()) { KovaMountOp tx{}; tx.opcode = KOVA_MOUNT_SET_TEXT; tx.node_id = id; tx.payload.text = {ar.copy_string(t), 0, 18.0f, 0, 0, 0, 0}; ar.push(tx); }
+        };
+        mk(1, 0, PrimitiveKind::View, Role::Group, {0, 0, vp.w, vp.h}, bg_rgba, {});
+        mk(2, 1, PrimitiveKind::Input, Role::TextBox, {16, 16, std::max(80.0f, vp.w - 32.0f), 36}, 0x1e293bff, txt ? txt : "");
+        host->apply(ar.seal());
+        (void)host->pump_desktop_loop(20);
+        std::vector<uint8_t> px;
+        uint32_t pw = 0, ph = 0;
+        if (!host->capture_presented_rgba(px, &pw, &ph) || px.empty()) return false;
+        uint64_t fnv = 1469598103934665603ull;
+        for (uint8_t b : px) { fnv ^= b; fnv *= 1099511628211ull; }
+        *out_hash = fnv;
+        return true;
+    } catch (...) {
+        *out_hash = 0;
+        return false;
+    }
+}
+} }

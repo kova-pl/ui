@@ -1,5 +1,7 @@
 // Multi-window Win32 WindowManager for Kova UI Desktop (KOV-1778).
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -139,14 +141,36 @@ WinWindowBounds bounds_from_hwnd(HWND hwnd, uint32_t dpi) noexcept {
 class Win32WindowManager {
 public:
     Win32WindowManager() = default;
-    ~Win32WindowManager() { close_all(); }
+    ~Win32WindowManager() {
+        destroying_.store(true, std::memory_order_release);
+        close_all();
+#ifdef _WIN32
+        std::vector<HWND> leftover;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (const auto& [id, h] : windows_) {
+                (void)id;
+                if (h) leftover.push_back(h);
+            }
+            windows_.clear();
+            hwnd_to_id_.clear();
+            entries_.clear();
+        }
+        for (HWND h : leftover) destroy_hwnd_sync(h);
+        {
+            std::unique_lock<std::mutex> lock(callback_mu_);
+            const size_t self_depth = local_callback_depth();
+            callback_cv_.wait(lock, [&] { return active_callbacks_ <= self_depth; });
+        }
+#endif
+    }
     Win32WindowManager(const Win32WindowManager&) = delete;
     Win32WindowManager& operator=(const Win32WindowManager&) = delete;
 
     void set_close_veto_callback(WinCloseVetoCallback cb) { std::lock_guard<std::mutex> lock(mu_); close_veto_cb_ = std::move(cb); }
 
     uint64_t create_window(const WinWindowConfig& cfg) {
-        if (!valid_bounds(cfg.bounds)) return 0;
+        if (destroying_.load(std::memory_order_acquire) || !valid_bounds(cfg.bounds)) return 0;
         const float min_w = sanitize_dim(cfg.min_w, 160), min_h = sanitize_dim(cfg.min_h, 120);
         const float border = (std::isfinite(cfg.frameless_resize_border) && cfg.frameless_resize_border >= 0) ? cfg.frameless_resize_border : 6.0f;
 #ifdef _WIN32
@@ -183,10 +207,22 @@ public:
             entries_.erase(id); return 0;
         }
         const uint32_t dpi = query_hwnd_dpi(hwnd);
+        bool aborted = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            windows_[id] = hwnd; hwnd_to_id_[hwnd] = id;
-            if (auto it = entries_.find(id); it != entries_.end()) it->second.dpi = dpi;
+            if (destroying_.load(std::memory_order_acquire)) {
+                hwnd_to_id_.erase(hwnd);
+                windows_.erase(id);
+                entries_.erase(id);
+                aborted = true;
+            } else {
+                windows_[id] = hwnd; hwnd_to_id_[hwnd] = id;
+                if (auto it = entries_.find(id); it != entries_.end()) it->second.dpi = dpi;
+            }
+        }
+        if (aborted) {
+            destroy_hwnd_sync(hwnd);
+            return 0;
         }
         if (cfg.kind == WinWindowKind::Modal && parent_hwnd) EnableWindow(parent_hwnd, FALSE);
         if (cfg.visible) { ShowWindow(hwnd, cfg.bounds.maximized ? SW_SHOWMAXIMIZED : SW_SHOW); UpdateWindow(hwnd); }
@@ -289,17 +325,28 @@ public:
     bool force_close(uint64_t id) {
         std::vector<uint64_t> order;
 #ifdef _WIN32
-        std::vector<HWND> hwnds;
+        std::vector<std::pair<uint64_t, HWND>> targets;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (entries_.find(id) == entries_.end()) return false;
             collect_descendants_bottom_up_locked(id, order);
+            targets.reserve(order.size());
             for (uint64_t cid : order) {
                 if (auto eit = entries_.find(cid); eit != entries_.end()) eit->second.close_veto_enabled = false;
-                if (auto wit = windows_.find(cid); wit != windows_.end()) hwnds.push_back(wit->second);
+                HWND h = nullptr;
+                if (auto wit = windows_.find(cid); wit != windows_.end()) h = wit->second;
+                targets.emplace_back(cid, h);
             }
         }
-        for (HWND h : hwnds) if (IsWindow(h)) DestroyWindow(h);
+        for (const auto& [cid, h] : targets) {
+            if (h && IsWindow(h)) destroy_hwnd_sync(h);
+            if (!h || !IsWindow(h)) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (h) hwnd_to_id_.erase(h);
+                windows_.erase(cid);
+                entries_.erase(cid);
+            }
+        }
         return true;
 #else
         std::lock_guard<std::mutex> lock(mu_);
@@ -325,6 +372,13 @@ public:
     }
 
     [[nodiscard]] size_t window_count() const { std::lock_guard<std::mutex> lock(mu_); return entries_.size(); }
+#ifdef _WIN32
+    [[nodiscard]] HWND native_handle(uint64_t id) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = windows_.find(id);
+        return it == windows_.end() ? nullptr : it->second;
+    }
+#endif
 
     std::optional<WinWmEvent> next_event() {
         std::lock_guard<std::mutex> lock(mu_);
@@ -353,6 +407,37 @@ private:
 #ifdef _WIN32
     struct CreateParams { Win32WindowManager* self; uint64_t id; };
     static constexpr const wchar_t* kWindowClassName = L"KovaUiManagedWindowClass";
+    static constexpr UINT kDestroyWindowMsg = WM_APP + 0x201u;
+    static size_t& local_callback_depth() noexcept {
+        thread_local size_t depth = 0;
+        return depth;
+    }
+    struct CallbackGuard {
+        Win32WindowManager* mgr;
+        explicit CallbackGuard(Win32WindowManager* m) : mgr(m) {
+            {
+                std::lock_guard<std::mutex> lock(mgr->callback_mu_);
+                ++mgr->active_callbacks_;
+            }
+            ++local_callback_depth();
+        }
+        ~CallbackGuard() {
+            --local_callback_depth();
+            std::lock_guard<std::mutex> lock(mgr->callback_mu_);
+            if (--mgr->active_callbacks_ == 0) mgr->callback_cv_.notify_all();
+        }
+        CallbackGuard(const CallbackGuard&) = delete;
+        CallbackGuard& operator=(const CallbackGuard&) = delete;
+    };
+    static void destroy_hwnd_sync(HWND h) noexcept {
+        if (!h || !IsWindow(h)) return;
+        const DWORD tid = GetWindowThreadProcessId(h, nullptr);
+        if (tid != 0 && tid != GetCurrentThreadId()) {
+            SendMessageW(h, kDestroyWindowMsg, 0, 0);
+        } else {
+            DestroyWindow(h);
+        }
+    }
     static void ensure_window_class() {
         static std::once_flag once;
         std::call_once(once, []() {
@@ -363,6 +448,10 @@ private:
     }
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         try {
+            if (msg == kDestroyWindowMsg) {
+                if (IsWindow(hwnd)) DestroyWindow(hwnd);
+                return 1;
+            }
             Win32WindowManager* self = nullptr;
             if (msg == WM_NCCREATE) {
                 auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -376,7 +465,36 @@ private:
             } else {
                 self = reinterpret_cast<Win32WindowManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             }
-            return self ? self->handle_message(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+            if (msg == WM_NCDESTROY) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (self) {
+                    CallbackGuard guard(self);
+                    std::lock_guard<std::mutex> lock(self->mu_);
+                    if (auto it = self->hwnd_to_id_.find(hwnd); it != self->hwnd_to_id_.end()) {
+                        const uint64_t wid = it->second;
+                        self->hwnd_to_id_.erase(it);
+                        self->windows_.erase(wid);
+                        self->entries_.erase(wid);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+            CallbackGuard guard(self);
+            if (self->destroying_.load(std::memory_order_acquire)) {
+                if (msg == WM_DESTROY) {
+                    std::lock_guard<std::mutex> lock(self->mu_);
+                    if (auto it = self->hwnd_to_id_.find(hwnd); it != self->hwnd_to_id_.end()) {
+                        const uint64_t wid = it->second;
+                        self->hwnd_to_id_.erase(it);
+                        self->windows_.erase(wid);
+                        self->entries_.erase(wid);
+                    }
+                    return 0;
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            return self->handle_message(hwnd, msg, wp, lp);
         } catch (...) { return msg == WM_CLOSE ? 0 : DefWindowProcW(hwnd, msg, wp, lp); }
     }
     LRESULT handle_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -458,7 +576,11 @@ private:
     }
     std::unordered_map<uint64_t, HWND> windows_;
     std::unordered_map<HWND, uint64_t> hwnd_to_id_;
+    mutable std::mutex callback_mu_;
+    std::condition_variable callback_cv_;
+    size_t active_callbacks_ = 0;
 #endif
+    std::atomic<bool> destroying_{false};
     mutable std::mutex mu_; uint64_t next_id_ = 1;
     std::unordered_map<uint64_t, Entry> entries_; std::deque<WinWmEvent> events_; WinCloseVetoCallback close_veto_cb_;
 };

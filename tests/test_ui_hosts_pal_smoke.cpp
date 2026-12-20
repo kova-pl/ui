@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <limits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -22,6 +24,28 @@
 #endif
 #include <windows.h>
 #endif
+#include "../src/ui_host/win32/system_tray_win32.cpp"
+#include "../src/ui_host/win32/window_manager_win32.cpp"
+#if defined(__APPLE__) && defined(__OBJC__)
+#include "../src/ui_host/macos/window_manager_macos.mm"
+#endif
+
+extern "C" {
+void* kova_gtk4_desktop_new(int32_t w, int32_t h) noexcept;
+void kova_gtk4_desktop_free(void* h) noexcept;
+uint32_t kova_gtk4_desktop_open(void* h, bool nat, char* err, size_t cap) noexcept;
+uint32_t kova_gtk4_desktop_close(void* h) noexcept;
+uint32_t kova_gtk4_desktop_pump(void* h, uint32_t steps) noexcept;
+bool kova_gtk4_desktop_wake(void* h, uint64_t gen) noexcept;
+void kova_gtk4_desktop_resize(void* h, int32_t w, int32_t h_px, float sc) noexcept;
+uint32_t kova_gtk4_desktop_backend(const void* h) noexcept;
+uint32_t kova_gtk4_desktop_native_count(void) noexcept;
+uint64_t kova_gtk4_desktop_generation(const void* h) noexcept;
+uint64_t kova_gtk4_desktop_wakes(const void* h) noexcept;
+bool kova_gtk4_desktop_mapped(const void* h) noexcept;
+uint32_t kova_gtk4_desktop_phys_w(const void* h) noexcept;
+bool kova_gtk4_desktop_paint_and_hash(void* h, uint32_t bg_rgba, const char* txt, uint64_t* out_hash) noexcept;
+}
 
 namespace {
 using namespace kova::ui;
@@ -204,6 +228,56 @@ void test_gtk4_host() {
     assert(host.agent_act(R"({"ref":"n2","action":"set_value","args":"kova pure"})").find("\"ok\":true") != std::string::npos);
     assert(host.node(2).text == "kova pure");
     test_gtk4_desktop_lifecycle();
+
+    // GTK4 C ABI null-host, invalid-parameter, and exception-guard checks.
+    assert(kova_gtk4_desktop_new(0, 100) == nullptr);
+    assert(kova_gtk4_desktop_new(100, -1) == nullptr);
+    kova_gtk4_desktop_free(nullptr);
+    char err_buf[64]{};
+    assert(kova_gtk4_desktop_open(nullptr, false, err_buf, sizeof(err_buf)) ==
+           static_cast<uint32_t>(Gtk4HostError::Inactive));
+    assert(err_buf[0] != '\0');
+    assert(kova_gtk4_desktop_open(nullptr, false, nullptr, 16) ==
+           static_cast<uint32_t>(Gtk4HostError::InvalidExtent));
+    assert(kova_gtk4_desktop_close(nullptr) == static_cast<uint32_t>(Gtk4HostError::Inactive));
+    assert(kova_gtk4_desktop_pump(nullptr, 4) == static_cast<uint32_t>(Gtk4HostError::Inactive));
+    assert(!kova_gtk4_desktop_wake(nullptr, 1));
+    kova_gtk4_desktop_resize(nullptr, 320, 200, 1.0f);
+    assert(kova_gtk4_desktop_backend(nullptr) == static_cast<uint32_t>(Gtk4DisplayBackend::Headless));
+    assert(kova_gtk4_desktop_generation(nullptr) == 0);
+    assert(kova_gtk4_desktop_wakes(nullptr) == 0);
+    assert(!kova_gtk4_desktop_mapped(nullptr));
+    assert(kova_gtk4_desktop_phys_w(nullptr) == 0);
+    uint64_t hash_val = 0x12345678ull;
+    assert(!kova_gtk4_desktop_paint_and_hash(nullptr, 0, "hello", &hash_val));
+    assert(hash_val == 0);
+
+    void* c_host = kova_gtk4_desktop_new(320, 200);
+    assert(c_host != nullptr);
+    assert(kova_gtk4_desktop_open(c_host, false, nullptr, 8) ==
+           static_cast<uint32_t>(Gtk4HostError::InvalidExtent));
+    assert(kova_gtk4_desktop_open(c_host, false, err_buf, sizeof(err_buf)) ==
+           static_cast<uint32_t>(Gtk4HostError::None));
+    assert(err_buf[0] == '\0');
+    const uint64_t c_gen = kova_gtk4_desktop_generation(c_host);
+    assert(c_gen > 0);
+    assert(kova_gtk4_desktop_wake(c_host, c_gen));
+    assert(kova_gtk4_desktop_wakes(c_host) == 1);
+    assert(kova_gtk4_desktop_pump(c_host, 4) == static_cast<uint32_t>(Gtk4HostError::None));
+    // Invalid resize parameters must not throw across C ABI or corrupt existing size.
+    kova_gtk4_desktop_resize(c_host, 0, 200, 1.0f);
+    kova_gtk4_desktop_resize(c_host, 400, -5, 1.0f);
+    kova_gtk4_desktop_resize(c_host, 400, 300, 0.0f);
+    kova_gtk4_desktop_resize(c_host, 400, 300, 99.0f);
+    kova_gtk4_desktop_resize(c_host, 400, 300, std::numeric_limits<float>::quiet_NaN());
+    assert(kova_gtk4_desktop_phys_w(c_host) == 320);
+    kova_gtk4_desktop_resize(c_host, 400, 300, 2.0f);
+    assert(kova_gtk4_desktop_phys_w(c_host) == 800);
+    // Invalid output parameter out_hash == nullptr must fail safely.
+    assert(!kova_gtk4_desktop_paint_and_hash(c_host, 0x112233ffu, "test", nullptr));
+    assert(kova_gtk4_desktop_close(c_host) == static_cast<uint32_t>(Gtk4HostError::None));
+    assert(!kova_gtk4_desktop_wake(c_host, c_gen));
+    kova_gtk4_desktop_free(c_host);
 }
 
 void test_win32_host() {
@@ -278,8 +352,148 @@ void test_win32_host() {
     (void)native.pump_messages(false);
     native.close_window();
     require_win32(!native.window_created() && native.native_window_handle() == nullptr, "close_window");
+
+    // Regression: Win32SystemTray cross-thread destroy while owner thread pumps messages & callbacks.
+    for (int iter = 0; iter < 6; ++iter) {
+        auto* tray = new Win32SystemTray();
+        std::atomic<HWND> tray_hwnd{nullptr};
+        std::atomic<bool> stop_pump{false};
+        std::thread owner([&] {
+            tray->set_visible(true);
+            HWND h = tray->message_window_handle();
+            tray_hwnd.store(h, std::memory_order_release);
+            while (!stop_pump.load(std::memory_order_acquire)) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (h && IsWindow(h)) {
+                    PostMessageW(h, WM_APP + 0x101u, 0, WM_LBUTTONUP);
+                }
+                std::this_thread::yield();
+            }
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        while (tray_hwnd.load(std::memory_order_acquire) == nullptr) {
+            std::this_thread::yield();
+        }
+        HWND h = tray_hwnd.load(std::memory_order_acquire);
+        require_win32(h != nullptr && IsWindow(h), "tray HWND created on owner thread");
+        delete tray;
+        require_win32(!IsWindow(h), "tray HWND destroyed synchronously before Win32SystemTray free");
+        stop_pump.store(true, std::memory_order_release);
+        owner.join();
+    }
+
+    // Regression: Win32WindowManager cross-thread force_close & cross-thread destroy with concurrent callbacks.
+    for (int iter = 0; iter < 6; ++iter) {
+        auto* wm = new Win32WindowManager();
+        wm->set_close_veto_callback([](uint64_t) { return true; });
+        std::atomic<uint64_t> wid1{0};
+        std::atomic<uint64_t> wid2{0};
+        std::atomic<HWND> hwnd1{nullptr};
+        std::atomic<HWND> hwnd2{nullptr};
+        std::atomic<bool> stop_pump{false};
+        std::thread owner([&] {
+            WinWindowConfig cfg{};
+            cfg.title = "CrossThreadWin1";
+            cfg.visible = false;
+            const uint64_t id1 = wm->create_window(cfg);
+            hwnd1.store(wm->native_handle(id1), std::memory_order_release);
+            wid1.store(id1, std::memory_order_release);
+            cfg.title = "CrossThreadWin2";
+            const uint64_t id2 = wm->create_window(cfg);
+            hwnd2.store(wm->native_handle(id2), std::memory_order_release);
+            wid2.store(id2, std::memory_order_release);
+            while (!stop_pump.load(std::memory_order_acquire)) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                HWND h2 = hwnd2.load(std::memory_order_acquire);
+                if (h2 && IsWindow(h2)) {
+                    PostMessageW(h2, WM_SETFOCUS, 0, 0);
+                }
+                std::this_thread::yield();
+            }
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        while (wid2.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        HWND h1 = hwnd1.load(std::memory_order_acquire);
+        HWND h2 = hwnd2.load(std::memory_order_acquire);
+        require_win32(h1 != nullptr && IsWindow(h1) && h2 != nullptr && IsWindow(h2), "wm HWNDs created");
+        // Cross-thread force_close must destroy h1 on its owning thread and emit Closed.
+        require_win32(wm->force_close(wid1.load(std::memory_order_acquire)), "cross-thread force_close");
+        require_win32(!IsWindow(h1), "h1 destroyed on owning thread");
+        bool saw_closed = false;
+        while (auto ev = wm->next_event()) {
+            if (ev->kind == WinWmEventKind::Closed && ev->window_id == wid1.load(std::memory_order_acquire)) {
+                saw_closed = true;
+            }
+        }
+        require_win32(saw_closed, "Closed event preserved on cross-thread force_close");
+        // Cross-thread destructor must synchronously destroy remaining h2 on its owning thread.
+        delete wm;
+        require_win32(!IsWindow(h2), "h2 destroyed synchronously before Win32WindowManager free");
+        stop_pump.store(true, std::memory_order_release);
+        owner.join();
+    }
 #endif
+
+    // Cross-platform Win32 tray & window manager C ABI null/headless contract checks.
+    kova_win32_tray_destroy(0);
+    kova_win32_tray_set_visible(0, true);
+    kova_win32_tray_event_c_t tray_ev{};
+    assert(!kova_win32_tray_poll_event(0, &tray_ev));
+    const uintptr_t tray_h = kova_win32_tray_create();
+    assert(tray_h != 0);
+    kova_win32_tray_set_visible(tray_h, true);
+    kova_win32_tray_destroy(tray_h);
+
+    kova_win32_wm_destroy(nullptr);
+    assert(kova_win32_wm_window_count(nullptr) == 0);
+    assert(kova_win32_wm_force_close(nullptr, 1) == 0);
+    void* wm_h = kova_win32_wm_create();
+    assert(wm_h != nullptr);
+    const uint64_t wid = kova_win32_wm_open_window(wm_h, "Headless", 0, 0, 0, 0, 320, 200, 0, 1, 160, 120, 0, 0, 36, 6);
+    assert(wid > 0 && kova_win32_wm_window_count(wm_h) == 1);
+    assert(kova_win32_wm_force_close(wm_h, wid) == 1);
+    assert(kova_win32_wm_window_count(wm_h) == 0);
+    kova_win32_wm_destroy(wm_h);
 }
+
+#if defined(__APPLE__) && defined(__OBJC__)
+void test_macos_wm_lifetime() {
+    // Regression: macOS MacOsWindowManager cross-thread destroy & delegate callback during destruction.
+    auto* mgr = new MacOsWindowManager();
+    MacWindowConfig cfg{};
+    cfg.title = "MacCrossThread";
+    cfg.visible = false;
+    const uint64_t wid = mgr->create_window(cfg);
+    assert(wid > 0 && mgr->window_count() == 1);
+    std::atomic<bool> done{false};
+    std::thread bg([&] {
+        delete mgr;
+        done.store(true, std::memory_order_release);
+    });
+    while (!done.load(std::memory_order_acquire)) {
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    bg.join();
+}
+#endif
 
 void test_android_host() {
     FrameArena arena;
@@ -303,6 +517,9 @@ void test_android_host() {
 int main() {
     test_gtk4_host();
     test_win32_host();
+#if defined(__APPLE__) && defined(__OBJC__)
+    test_macos_wm_lifetime();
+#endif
     test_android_host();
     std::printf("PASS smoke_hosts (gtk4, win32, android over Pure-Kova scene_core.o + host_abi_exports.o)\n");
     return 0;

@@ -2,6 +2,8 @@
 #import <Cocoa/Cocoa.h>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <memory>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -25,6 +27,44 @@ enum class MacWmEventKind : uint8_t { Created = 0, Closed = 1, CloseVetoed = 2, 
 struct MacWmEvent { MacWmEventKind kind = MacWmEventKind::Created; uint64_t window_id = 0; float backing_scale = 1; MacWindowBounds bounds{}; };
 using MacCloseVetoCallback = std::function<bool(uint64_t)>;
 class MacOsWindowManager;
+
+struct MacWmLifetime {
+    std::mutex mu;
+    MacOsWindowManager* manager = nullptr;
+    bool alive = false;
+    size_t in_flight = 0;
+    std::condition_variable cv;
+};
+
+inline size_t& local_mac_delegate_depth() noexcept {
+    thread_local size_t depth = 0;
+    return depth;
+}
+
+struct LiveManagerLease {
+    std::shared_ptr<MacWmLifetime> state;
+    MacOsWindowManager* mgr = nullptr;
+
+    explicit LiveManagerLease(std::shared_ptr<MacWmLifetime> s) : state(std::move(s)) {
+        if (!state) return;
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->alive && state->manager) {
+            ++state->in_flight;
+            mgr = state->manager;
+            ++local_mac_delegate_depth();
+        }
+    }
+    ~LiveManagerLease() {
+        if (mgr && state) {
+            --local_mac_delegate_depth();
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (--state->in_flight == 0) state->cv.notify_all();
+        }
+    }
+    LiveManagerLease(const LiveManagerLease&) = delete;
+    LiveManagerLease& operator=(const LiveManagerLease&) = delete;
+    explicit operator bool() const noexcept { return mgr != nullptr; }
+};
 
 namespace {
 constexpr bool is_finite_f(float v) noexcept { return std::isfinite(v); }
@@ -120,7 +160,7 @@ float backing_scale_of(NSWindow* w) { return static_cast<float>((w && w.backingS
 @interface KovaManagedWindowDelegate : NSObject <NSWindowDelegate> {
 @public
     uint64_t windowId;
-    kova::ui_host::MacOsWindowManager* manager;
+    std::shared_ptr<kova::ui_host::MacWmLifetime> lifetime;
 }
 @end
 
@@ -128,15 +168,62 @@ namespace kova::ui_host {
 
 class MacOsWindowManager {
 public:
-    MacOsWindowManager() = default;
+    MacOsWindowManager() : lifetime_(std::make_shared<MacWmLifetime>()) {
+        lifetime_->manager = this;
+        lifetime_->alive = true;
+    }
     ~MacOsWindowManager() {
-        close_all();
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto& [id, e] : entries_) {
-            (void)id;
-            if (e.delegate) {
-                e.delegate->manager = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(lifetime_->mu);
+            lifetime_->alive = false;
+            lifetime_->manager = nullptr;
+        }
+        auto teardown_on_main = [this]() {
+            std::vector<NSWindow*> all_windows;
+            std::vector<KovaManagedWindowDelegate*> all_delegates;
+            std::vector<uint64_t> roots;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                all_windows.reserve(windows_.size());
+                all_delegates.reserve(entries_.size());
+                for (auto& [id, win] : windows_) {
+                    (void)id;
+                    if (win) all_windows.push_back(win);
+                }
+                for (auto& [id, e] : entries_) {
+                    if (e.delegate) all_delegates.push_back(e.delegate);
+                    if (e.parent_id == 0 || windows_.find(e.parent_id) == windows_.end()) roots.push_back(id);
+                }
             }
+            for (NSWindow* win : all_windows) win.delegate = nil;
+            for (KovaManagedWindowDelegate* del : all_delegates) del->lifetime.reset();
+            for (uint64_t id : roots) force_close(id);
+            std::vector<NSWindow*> leftover_windows;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                for (auto& [id, win] : windows_) {
+                    (void)id;
+                    if (win) leftover_windows.push_back(win);
+                }
+                windows_.clear();
+                entries_.clear();
+            }
+            for (NSWindow* win : leftover_windows) {
+                win.delegate = nil;
+                [win close];
+            }
+        };
+        if ([NSThread isMainThread]) {
+            teardown_on_main();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                teardown_on_main();
+            });
+        }
+        {
+            std::unique_lock<std::mutex> lock(lifetime_->mu);
+            const size_t self_depth = local_mac_delegate_depth();
+            lifetime_->cv.wait(lock, [&] { return lifetime_->in_flight <= self_depth; });
         }
     }
     MacOsWindowManager(const MacOsWindowManager&) = delete;
@@ -146,6 +233,10 @@ public:
 
     uint64_t create_window(const MacWindowConfig& cfg) {
         if (![NSThread isMainThread] || !valid_bounds(cfg.bounds)) return 0;
+        {
+            std::lock_guard<std::mutex> llock(lifetime_->mu);
+            if (!lifetime_->alive) return 0;
+        }
         const float min_w = sanitize_dim(cfg.min_w, 160), min_h = sanitize_dim(cfg.min_h, 120);
         NSWindow* parent_win = nil;
         {
@@ -188,7 +279,7 @@ public:
         KovaManagedWindowDelegate* del = [[KovaManagedWindowDelegate alloc] init];
         {
             std::lock_guard<std::mutex> lock(mu_);
-            id = next_id_++; del->windowId = id; del->manager = this;
+            id = next_id_++; del->windowId = id; del->lifetime = lifetime_;
             windows_.emplace(id, win);
             entries_.emplace(id, Entry{cfg.kind, cfg.parent_id, cfg.close_veto_enabled,
                 (cfg.kind == MacWindowKind::Modal && cfg.present_as_sheet && parent_win != nil), min_w, min_h, del, dv});
@@ -263,10 +354,18 @@ public:
     }
 
     void close_all() {
-        if (![NSThread isMainThread]) return;
-        std::vector<uint64_t> roots;
-        { std::lock_guard<std::mutex> lock(mu_); for (const auto& [id, e] : entries_) if (e.parent_id == 0 || windows_.find(e.parent_id) == windows_.end()) roots.push_back(id); }
-        for (uint64_t id : roots) force_close(id);
+        auto do_close_all = [this]() {
+            std::vector<uint64_t> roots;
+            { std::lock_guard<std::mutex> lock(mu_); for (const auto& [id, e] : entries_) if (e.parent_id == 0 || windows_.find(e.parent_id) == windows_.end()) roots.push_back(id); }
+            for (uint64_t id : roots) force_close(id);
+        };
+        if ([NSThread isMainThread]) {
+            do_close_all();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                do_close_all();
+            });
+        }
     }
 
     [[nodiscard]] size_t window_count() const { std::lock_guard<std::mutex> lock(mu_); return windows_.size(); }
@@ -302,9 +401,15 @@ public:
         }
         for (uint64_t cid : children) force_close(cid);
         if (is_sheet && sheet_parent && win.sheetParent == sheet_parent) [sheet_parent endSheet:win];
+        KovaManagedWindowDelegate* del = nil;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (auto eit = entries_.find(id); eit != entries_.end()) del = eit->second.delegate;
+            windows_.erase(id); entries_.erase(id);
+        }
         win.delegate = nil;
+        if (del) del->lifetime.reset();
         const MacWindowBounds fb = bounds_from_nswindow(win); const float sc = backing_scale_of(win);
-        { std::lock_guard<std::mutex> lock(mu_); windows_.erase(id); entries_.erase(id); }
         push_event({MacWmEventKind::Closed, id, sc, fb});
     }
 
@@ -325,6 +430,7 @@ private:
     }
     void push_event(const MacWmEvent& ev) { std::lock_guard<std::mutex> lock(mu_); events_.push_back(ev); }
 
+    std::shared_ptr<MacWmLifetime> lifetime_;
     mutable std::mutex mu_; uint64_t next_id_ = 1;
     std::unordered_map<uint64_t, NSWindow*> windows_; std::unordered_map<uint64_t, Entry> entries_;
     std::deque<MacWmEvent> events_; MacCloseVetoCallback close_veto_cb_;
@@ -333,12 +439,42 @@ private:
 } // namespace kova::ui_host
 
 @implementation KovaManagedWindowDelegate
-- (BOOL)windowShouldClose:(NSWindow*)s { try { return (!manager || manager->on_window_should_close(windowId, s)) ? YES : NO; } catch (...) { return NO; } }
-- (void)windowWillClose:(NSNotification*)n { try { if (manager && n.object) manager->on_window_will_close(windowId, n.object); } catch (...) {} }
-- (void)windowDidChangeBackingProperties:(NSNotification*)n { try { if (manager && n.object) manager->emit_window_event(kova::ui_host::MacWmEventKind::DpiChanged, windowId, n.object); } catch (...) {} }
-- (void)windowDidResize:(NSNotification*)n { try { if (manager && n.object) manager->emit_window_event(kova::ui_host::MacWmEventKind::BoundsChanged, windowId, n.object); } catch (...) {} }
-- (void)windowDidMove:(NSNotification*)n { try { if (manager && n.object) manager->emit_window_event(kova::ui_host::MacWmEventKind::BoundsChanged, windowId, n.object); } catch (...) {} }
-- (void)windowDidBecomeKey:(NSNotification*)n { try { if (manager && n.object) manager->emit_window_event(kova::ui_host::MacWmEventKind::Focused, windowId, n.object); } catch (...) {} }
+- (BOOL)windowShouldClose:(NSWindow*)s {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        return (!lease || lease.mgr->on_window_should_close(windowId, s)) ? YES : NO;
+    } catch (...) { return NO; }
+}
+- (void)windowWillClose:(NSNotification*)n {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        if (lease && n.object) lease.mgr->on_window_will_close(windowId, n.object);
+    } catch (...) {}
+}
+- (void)windowDidChangeBackingProperties:(NSNotification*)n {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        if (lease && n.object) lease.mgr->emit_window_event(kova::ui_host::MacWmEventKind::DpiChanged, windowId, n.object);
+    } catch (...) {}
+}
+- (void)windowDidResize:(NSNotification*)n {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        if (lease && n.object) lease.mgr->emit_window_event(kova::ui_host::MacWmEventKind::BoundsChanged, windowId, n.object);
+    } catch (...) {}
+}
+- (void)windowDidMove:(NSNotification*)n {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        if (lease && n.object) lease.mgr->emit_window_event(kova::ui_host::MacWmEventKind::BoundsChanged, windowId, n.object);
+    } catch (...) {}
+}
+- (void)windowDidBecomeKey:(NSNotification*)n {
+    try {
+        kova::ui_host::LiveManagerLease lease(lifetime);
+        if (lease && n.object) lease.mgr->emit_window_event(kova::ui_host::MacWmEventKind::Focused, windowId, n.object);
+    } catch (...) {}
+}
 @end
 
 extern "C" {
