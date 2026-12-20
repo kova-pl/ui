@@ -69,6 +69,55 @@ class DecppObsAndRuntimeBudgetTest(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, "Gate must fail when src/obs is reintroduced")
             self.assertIn("src_obs", res.stderr)
 
+    def test_zero_double_track_rejects_versioned_parallel_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "ui"
+            for rel in (
+                "scripts/decpp_budget.json",
+                "CMakeLists.txt",
+                "packaging/android/CMakeLists.txt",
+                "include/kova/pal/kova_scene_pal.h",
+            ):
+                dst = fake_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            (fake_repo / "src" / "renderer_v2").mkdir(parents=True)
+            (fake_repo / "src" / "renderer_v2" / "placeholder.cpp").write_text("", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(CHECK_SCRIPT), "--repo-root", str(fake_repo), "--strict"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("G1", res.stderr)
+
+    def test_zero_double_track_rejects_suffixed_file_with_legacy_peer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "ui"
+            for rel in (
+                "scripts/decpp_budget.json",
+                "CMakeLists.txt",
+                "packaging/android/CMakeLists.txt",
+                "include/kova/pal/kova_scene_pal.h",
+            ):
+                dst = fake_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            (fake_repo / "src").mkdir(parents=True)
+            (fake_repo / "src" / "renderer.cpp").write_text("", encoding="utf-8")
+            (fake_repo / "src" / "renderer_v3.cpp").write_text("", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(CHECK_SCRIPT), "--repo-root", str(fake_repo), "--strict"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("G2", res.stderr)
+
     def test_reintroducing_include_kova_obs_fails_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_repo = Path(tmp) / "ui"
