@@ -820,13 +820,20 @@ class AgentUiDevLoopSession:
                 duration_ms=dur_ms,
             )
         )
+        st = self.status()
+        status_frame_id = st.get("frame_id")
+        latency_frame_id = (
+            int(status_frame_id)
+            if status_frame_id is not None
+            else int(rec.get("frame_id", 0))
+        )
         self.latency_log.append(
             eb.StageLatencyRecord(
                 trace_kind="input_to_image",
                 step_id=f"click_{len(self.action_log)}",
-                build_identity=self.status()["active_build_identity"],
-                code_epoch=int(self.status()["code_epoch"]),
-                frame_id=int(rec.get("frame_id", 0)),
+                build_identity=st["active_build_identity"],
+                code_epoch=int(st["code_epoch"]),
+                frame_id=latency_frame_id,
                 status="ok",
                 fallback_strategy="none",
                 compile_ms=0.0,
@@ -869,12 +876,23 @@ class AgentUiDevLoopSession:
                 )
         if text:
             self._cdp_call("Input.insertText", {"text": text})
-        if w.instance_id:
+        if w.instance_id and (clear_first or text):
             # Keep F5 incremental refresh transient control table synchronized with CDP input
-            self._cdp_call(
-                "KovaDev.setControlTransientState",
-                {"stableKey": w.instance_id, "textValue": text},
-            )
+            if clear_first:
+                synced_text: str | None = text
+            else:
+                doc = self._cdp_call("DOM.getDocument")
+                root = doc.get("root") or {}
+                if w.value == "[REDACTED]" or _is_dom_widget_redacted(root, w.backend_node_id):
+                    synced_text = None
+                else:
+                    updated = _find_dom_widget_by_backend_node_id(root, w.backend_node_id)
+                    synced_text = updated.value if updated is not None else f"{w.value}{text}"
+            if synced_text is not None:
+                self._cdp_call(
+                    "KovaDev.setControlTransientState",
+                    {"stableKey": w.instance_id, "textValue": synced_text},
+                )
         rec = self._cdp_call("KovaDev.getLastInputReceipt")
         dur_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self.action_log.append(
@@ -921,7 +939,7 @@ class AgentUiDevLoopSession:
             eb.ActionRecord(
                 seq=len(self.action_log) + 1,
                 action_kind="scroll",
-                selector_or_target=f"role={role},name={name}",
+                selector_or_target=f"role={w.role},name={w.name},bid={w.backend_node_id}",
                 payload_summary=f"deltaY={delta_y}",
                 outcome="delivered",
                 frame_id_after=int(rec.get("frame_id", 0)),

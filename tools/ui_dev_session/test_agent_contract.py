@@ -345,6 +345,229 @@ class AgentContract(unittest.TestCase):
         self.assertEqual(dispatched, [])
         self.assertEqual(self.session.action_log, [])
 
+    def test_fill_append_clear_first_false_syncs_actual_value_for_f5_refresh(self):
+        state = {"inst_input_1": "keep", "inst_input_2": "hello"}
+        transient_table = {"inst_input_1": "keep", "inst_input_2": "hello"}
+        transient_syncs: list[dict] = []
+        key_events: list[dict] = []
+        inserted_texts: list[str] = []
+
+        def fake_cdp(method: str, params: dict | None = None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 10, 90, 10, 90, 34, 10, 34]]}
+            if method == "DOM.getDocument":
+                return _duplicate_inputs_doc(second_value=state["inst_input_2"])
+            if method == "Input.dispatchKeyEvent":
+                key_events.append(params)
+                return {}
+            if method == "Input.insertText":
+                txt = str(params.get("text", ""))
+                inserted_texts.append(txt)
+                state["inst_input_2"] += txt
+                return {}
+            if method == "KovaDev.setControlTransientState":
+                transient_syncs.append(params)
+                transient_table[params["stableKey"]] = params["textValue"]
+                state[params["stableKey"]] = params["textValue"]
+                return {"ok": True}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 22, "action_delivered": "dispatched"}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 21})
+
+        self.session.fill(" world", backend_node_id=7, clear_first=False)
+        self.assertEqual(key_events, [])
+        self.assertEqual(inserted_texts, [" world"])
+        self.assertEqual(
+            transient_syncs,
+            [{"stableKey": "inst_input_2", "textValue": "hello world"}],
+        )
+        # Simulating F5 incremental refresh restoring from transient control table keeps full input
+        state["inst_input_2"] = transient_table["inst_input_2"]
+        refreshed = self.session._resolve_widget(backend_node_id=7)
+        self.assertEqual(refreshed.value, "hello world")
+
+    def test_fill_empty_clear_first_false_preserves_existing_host_text(self):
+        state = {"inst_input_1": "keep", "inst_input_2": "existing_text"}
+        transient_syncs: list[dict] = []
+        key_events: list[dict] = []
+        inserted_texts: list[str] = []
+
+        def fake_cdp(method: str, params: dict | None = None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 10, 90, 10, 90, 34, 10, 34]]}
+            if method == "DOM.getDocument":
+                return _duplicate_inputs_doc(second_value=state["inst_input_2"])
+            if method == "Input.dispatchKeyEvent":
+                key_events.append(params)
+                return {}
+            if method == "Input.insertText":
+                inserted_texts.append(str(params.get("text", "")))
+                return {}
+            if method == "KovaDev.setControlTransientState":
+                transient_syncs.append(params)
+                state[params["stableKey"]] = params["textValue"]
+                return {"ok": True}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 24, "action_delivered": "dispatched"}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 23})
+
+        self.session.fill("", backend_node_id=7, clear_first=False)
+        self.assertEqual(key_events, [])
+        self.assertEqual(inserted_texts, [])
+        self.assertEqual(transient_syncs, [])
+        self.assertEqual(state["inst_input_2"], "existing_text")
+
+    def test_fill_append_redacted_field_does_not_overwrite_with_redacted_placeholder(self):
+        transient_syncs: list[dict] = []
+        inserted_texts: list[str] = []
+
+        def fake_cdp(method: str, params: dict | None = None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[0, 0, 100, 0, 100, 30, 0, 30]]}
+            if method == "DOM.getDocument":
+                return {
+                    "root": {
+                        "backendNodeId": 1,
+                        "children": [
+                            {
+                                "backendNodeId": 11,
+                                "nodeValue": "[REDACTED]",
+                                "attributes": [
+                                    "data-kova-role", "textbox",
+                                    "data-kova-name", "PasswordInput",
+                                    "data-kova-instance-id", "inst_secret",
+                                    "data-kova-template-id", "tpl_secret",
+                                    "data-kova-redacted", "true",
+                                ],
+                            }
+                        ],
+                    }
+                }
+            if method == "Input.insertText":
+                inserted_texts.append(str(params.get("text", "")))
+                return {}
+            if method == "KovaDev.setControlTransientState":
+                transient_syncs.append(params)
+                return {"ok": True}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 62, "action_delivered": "dispatched"}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 61})
+
+        self.session.fill("suffix", backend_node_id=11, clear_first=False)
+        self.assertEqual(inserted_texts, ["suffix"])
+        self.assertEqual(transient_syncs, [])
+
+    def test_scroll_action_record_uses_resolved_widget_without_unset_sentinel(self):
+        scroll_doc = {
+            "root": {
+                "backendNodeId": 1,
+                "children": [
+                    {
+                        "backendNodeId": 15,
+                        "nodeValue": "",
+                        "attributes": [
+                            "data-kova-role", "list",
+                            "data-kova-name", "DevScrollList",
+                            "data-kova-instance-id", "inst_scroll_0",
+                            "data-kova-template-id", "tpl_scroll",
+                        ],
+                    }
+                ],
+            }
+        }
+        resolved_widget = loop.WidgetMatch(
+            backend_node_id=15,
+            role="list",
+            name="DevScrollList",
+            instance_id="inst_scroll_0",
+            template_id="tpl_scroll",
+            value="",
+        )
+        self.session.http_base = "http://127.0.0.1:9999"
+        self.session.client = Mock()
+        self.session.client.locate_widgets.return_value = [resolved_widget]
+
+        def fake_cdp(method: str, params: dict | None = None):
+            if method == "DOM.getContentQuads":
+                return {"quads": [[0, 0, 200, 0, 200, 120, 0, 120]]}
+            if method == "DOM.getDocument":
+                return scroll_doc
+            if method == "Input.dispatchMouseEvent":
+                return {}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 30, "action_delivered": "dispatched"}
+            if method == "KovaDev.setControlTransientState":
+                return {"ok": True}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+
+        with patch.object(loop, "http_json", return_value=(200, {"scroll_y": 48.0})):
+            # 1) Default scroll() where role and name are _UNSET
+            self.session.scroll(48.0)
+            # 2) scroll() by backend_node_id where role and name are _UNSET
+            self.session.scroll(24.0, backend_node_id=15)
+
+        self.assertEqual(len(self.session.action_log), 2)
+        for rec in self.session.action_log:
+            self.assertEqual(rec.action_kind, "scroll")
+            self.assertEqual(rec.selector_or_target, "role=list,name=DevScrollList,bid=15")
+            self.assertNotIn("object object at", rec.selector_or_target)
+            self.assertNotIn(str(loop._UNSET), rec.selector_or_target)
+
+    def test_click_latency_record_uses_single_coherent_status_barrier(self):
+        def fake_cdp(method: str, params: dict | None = None):
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 10, 90, 10, 90, 34, 10, 34]]}
+            if method == "DOM.getDocument":
+                return _duplicate_inputs_doc(second_value="old")
+            if method == "Input.dispatchMouseEvent":
+                return {}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 41, "action_delivered": "dispatched"}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.status = Mock(
+            side_effect=[
+                {
+                    "ok": True,
+                    "active_build_identity": "bld_barrier_1",
+                    "code_epoch": 3,
+                    "frame_id": 42,
+                },
+                {
+                    "ok": True,
+                    "active_build_identity": "bld_barrier_2",
+                    "code_epoch": 4,
+                    "frame_id": 99,
+                },
+            ]
+        )
+
+        self.session.click(backend_node_id=7)
+
+        self.session.status.assert_called_once()
+        self.assertEqual(len(self.session.latency_log), 1)
+        lat = self.session.latency_log[0]
+        self.assertEqual(lat.build_identity, "bld_barrier_1")
+        self.assertEqual(lat.code_epoch, 3)
+        self.assertEqual(lat.frame_id, 42)
+        self.assertEqual(len(self.session.action_log), 1)
+        self.assertEqual(self.session.action_log[0].frame_id_after, 41)
+
     def test_layout_error(self):
         doc = {"root": {"backendNodeId": 7, "attributes": ["data-kova-instance-id", "a"]}}
         for failure_cls, msg in (
