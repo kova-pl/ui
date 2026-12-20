@@ -141,10 +141,16 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
     if (uniforms.length) device.queue.writeBuffer(buffers[1], 0, uniforms)
     return {
         device, format, pipeline, bindings, buffers,
-        renderIntoPass(pass, width, height, timeSec, scale, clipRect) {
+        renderIntoPass(pass, width, height, timeSec, scale, clipRect, targetWidth = null, targetHeight = null) {
             device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, timeSec, scale]))
-            if (clipRect && typeof pass.setScissorRect === 'function') {
-                pass.setScissorRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h)
+            if (typeof pass.setScissorRect === 'function') {
+                if (clipRect) {
+                    pass.setScissorRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h)
+                } else {
+                    const fw = targetWidth ?? Math.max(1, Math.round(width * scale))
+                    const fh = targetHeight ?? Math.max(1, Math.round(height * scale))
+                    pass.setScissorRect(0, 0, fw, fh)
+                }
             }
             pass.setPipeline(pipeline)
             pass.setBindGroup(0, bindings)
@@ -156,42 +162,52 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
     }
 }
 
-async function prepare(layer) {
+function prepare(layer) {
     const revision = layer.revision
-    try {
-        const device = await getSharedGpuDevice(globalThis)
-        if (!device || !layer.canvas.isConnected || layers.get(layer.canvas) !== layer ||
-            layer.revision !== revision) return
-        const uniformText = layer.uniforms
-        const uniforms = unpackUniforms(uniformText)
-        const format = getSharedGpuPreferredFormat(globalThis)
-        const module = device.createShaderModule({ code: shaderModule(layer.source, uniforms.length > 0) })
-        const entries = [16, uniforms.length].filter(Boolean).map((minBindingSize, binding) => ({
-            binding, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize },
-        }))
-        const layout = device.createBindGroupLayout({ entries })
-        const pipeline = await device.createRenderPipelineAsync({
-            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-            vertex: { module, entryPoint: '_kova_vertex' },
-            fragment: { module, entryPoint: '_kova_fragment', targets: [{ format }] },
-        })
-        if (layers.get(layer.canvas) !== layer || layer.revision !== revision) return
-        const context = layer.canvas.getContext('webgpu')
-        if (!context) return
-        context.configure({ device, format, alphaMode: 'premultiplied' })
-        const buffers = entries.map(({ buffer }) => device.createBuffer({
-            size: buffer.minBindingSize, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        }))
-        const bindings = device.createBindGroup({
-            layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-        })
-        layer.gpu = { device, context, pipeline, bindings, buffers }
-        if (uniforms.length) device.queue.writeBuffer(buffers[1], 0, uniforms)
-        layer.uploaded = uniformText
-        wake(layer)
-    } catch (error) {
-        console.error('ShaderView pipeline could not be created', error)
-    }
+    let settled = false
+    let task
+    task = (async () => {
+        try {
+            const device = await getSharedGpuDevice(globalThis)
+            if (!device || !layer.canvas.isConnected || layers.get(layer.canvas) !== layer ||
+                layer.revision !== revision) return
+            const uniformText = layer.uniforms
+            const uniforms = unpackUniforms(uniformText)
+            const format = getSharedGpuPreferredFormat(globalThis)
+            const module = device.createShaderModule({ code: shaderModule(layer.source, uniforms.length > 0) })
+            const entries = [16, uniforms.length].filter(Boolean).map((minBindingSize, binding) => ({
+                binding, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize },
+            }))
+            const layout = device.createBindGroupLayout({ entries })
+            const pipeline = await device.createRenderPipelineAsync({
+                layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+                vertex: { module, entryPoint: '_kova_vertex' },
+                fragment: { module, entryPoint: '_kova_fragment', targets: [{ format }] },
+            })
+            if (!layer.canvas.isConnected || layers.get(layer.canvas) !== layer ||
+                layer.revision !== revision) return
+            const context = layer.canvas.getContext('webgpu')
+            if (!context) return
+            context.configure({ device, format, alphaMode: 'premultiplied' })
+            const buffers = entries.map(({ buffer }) => device.createBuffer({
+                size: buffer.minBindingSize, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            }))
+            const bindings = device.createBindGroup({
+                layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+            })
+            layer.gpu = { device, context, pipeline, bindings, buffers }
+            if (uniforms.length) device.queue.writeBuffer(buffers[1], 0, uniforms)
+            layer.uploaded = uniformText
+            wake(layer)
+        } catch (error) {
+            console.error('ShaderView pipeline could not be created', error)
+        } finally {
+            settled = true
+            if (layer.setup === task) layer.setup = undefined
+        }
+    })()
+    if (!settled) layer.setup = task
+    return task
 }
 
 function releaseGpu(layer) {
@@ -247,7 +263,7 @@ function render(time) {
             Object.assign(layer, { radius, clipWidth: width, clipHeight: height })
         }
         if (!layer.gpu) {
-            layer.setup ??= prepare(layer)
+            if (!layer.setup) prepare(layer)
             continue
         }
         const { device, context, pipeline, bindings, buffers } = layer.gpu

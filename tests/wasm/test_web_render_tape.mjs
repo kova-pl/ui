@@ -75,7 +75,7 @@ class TapeBuilder {
 // Mock WebGPU & OffscreenCanvas & Software Pixel Rasterizer for SSIM Oracle
 // ---------------------------------------------------------------------------
 
-function createMockWebGpuEnv({ adapterNull = false } = {}) {
+function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true } = {}) {
   const stats = {
     devicesCreated: 0,
     shaderModules: 0,
@@ -84,6 +84,8 @@ function createMockWebGpuEnv({ adapterNull = false } = {}) {
     draws: 0,
     instancedDraws: [],
     scissorRects: [],
+    renderPasses: [],
+    copyTextureCalls: [],
     copyExternalImageCalls: 0,
     writeBufferCalls: 0,
     getImageDataCalls: 0,
@@ -126,17 +128,30 @@ function createMockWebGpuEnv({ adapterNull = false } = {}) {
       createBindGroup(desc) { return { desc } },
       createCommandEncoder() {
         if (destroyed) throw new Error('GPUDevice is lost')
-        return {
+        const encoder = {
           beginRenderPass(desc) {
             let currentPipe = null
+            let currentScissor = null
+            const passRecord = {
+              desc,
+              view: desc.colorAttachments?.[0]?.view ?? null,
+              loadOp: desc.colorAttachments?.[0]?.loadOp ?? null,
+              draws: [],
+            }
+            stats.renderPasses.push(passRecord)
             return {
               desc,
               setPipeline(p) { currentPipe = p },
               setBindGroup() {},
-              setScissorRect(x, y, w, h) { stats.scissorRects.push({ x, y, w, h }) },
+              setScissorRect(x, y, w, h) {
+                currentScissor = { x, y, w, h }
+                stats.scissorRects.push(currentScissor)
+              },
               draw(vertexCount, instanceCount = 1) {
                 stats.draws++
-                if (currentPipe?.entryPoint === '_kova_vertex') stats.shaderDraws++
+                const isShader = currentPipe?.entryPoint === '_kova_vertex'
+                passRecord.draws.push({ isShader, vertexCount, instanceCount, scissor: currentScissor })
+                if (isShader) stats.shaderDraws++
                 else stats.instancedDraws.push({ vertexCount, instanceCount })
               },
               end() {},
@@ -144,6 +159,12 @@ function createMockWebGpuEnv({ adapterNull = false } = {}) {
           },
           finish() { return { ok: true } },
         }
+        if (supportCopyTexture) {
+          encoder.copyTextureToTexture = (src, dst, size) => {
+            stats.copyTextureCalls.push({ src, dst, size })
+          }
+        }
+        return encoder
       },
       queue: {
         writeBuffer() { stats.writeBufferCalls++ },
@@ -307,6 +328,11 @@ function createSoftwareCanvas2d(width, height) {
           pixels[i + 3] = Math.round((a + da * inv) * 255)
         }
       }
+    },
+    fillRect(x, y, w, h) {
+      this.beginPath()
+      this.rect(x, y, w, h)
+      this.fill()
     },
     stroke() {},
     closePath() {},
@@ -1248,4 +1274,524 @@ test('manager dispose() closes all existing ImageBitmaps and retires in-flight d
   await flushMicrotasks()
   assert.equal(bmp2.closed, 1, 'late ImageBitmap resolving after dispose() must be closed')
   assert.equal(mgr.webPalImports.web_pal_image_poll(t2, 64, 12), -4)
+})
+
+// ---------------------------------------------------------------------------
+// Test 13: MonoGrid dirty row damage under non-zero ringOriginYPx & ring scroll
+// ---------------------------------------------------------------------------
+
+test('MonoGrid dirty row damage matches ring-origin transformed coordinates and ring scroll submits full affected grid', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(),
+    logicalW: 200,
+    logicalH: 200,
+    dpr: 2, // 400x400 physical px
+  })
+  assert.equal(created.ok, true)
+
+  // Frame 1: full 10-row grid (cellH = 20 logical * 2 dpr = 40 px, bandH = 400 px)
+  const f1 = mgr.submitMonoGrid(created.handle, 1n, {
+    cols: 20, rows: 10, cellWPx: 10, cellHPx: 20, fullClear: true, dirtyRows: [],
+  }, { scrollDeltaRows: 0, bandY0Px: 0, bandY1Px: 200 })
+  assert.equal(f1.ok, true)
+  assert.equal(f1.receipt.updatedRows, 10)
+  assert.equal(f1.receipt.instanceCount, 10)
+
+  // Frame 2: ring scroll by +1 row (ringOriginYPx = 40) with 1 dirty row -> submits full affected grid
+  mockGpu.stats.scissorRects.length = 0
+  const f2 = mgr.submitMonoGrid(created.handle, 2n, {
+    cols: 20, rows: 10, cellWPx: 10, cellHPx: 20, fullClear: false, dirtyRows: [9],
+  }, { scrollDeltaRows: 1, bandY0Px: 0, bandY1Px: 200 })
+  assert.equal(f2.ok, true)
+  assert.equal(f2.receipt.updatedRows, 1)
+  assert.equal(f2.receipt.ringOriginYPx, 40)
+  assert.equal(f2.receipt.instanceCount, 10, 'ring scroll must submit full affected grid')
+  assert.deepEqual(mockGpu.stats.scissorRects, [{ x: 0, y: 0, w: 400, h: 400 }])
+
+  // Frame 3: dirty row 9 with non-zero ringOriginYPx=40 and scrollDeltaRows=0
+  // Raw y = 9 * 40 = 360 -> wrapped y = (360 + 40) % 400 = 0
+  mockGpu.stats.scissorRects.length = 0
+  const f3 = mgr.submitMonoGrid(created.handle, 3n, {
+    cols: 20, rows: 10, cellWPx: 10, cellHPx: 20, fullClear: false, dirtyRows: [9],
+  }, { scrollDeltaRows: 0, bandY0Px: 0, bandY1Px: 200 })
+  assert.equal(f3.ok, true)
+  assert.equal(f3.receipt.updatedRows, 1)
+  assert.equal(f3.receipt.instanceCount, 1)
+  assert.deepEqual(mockGpu.stats.scissorRects, [{ x: 0, y: 0, w: 400, h: 40 }])
+
+  // Frame 4: dirty row 2 with ringOriginYPx=40 -> raw y = 80, wrapped y = 120
+  mockGpu.stats.scissorRects.length = 0
+  const f4 = mgr.submitMonoGrid(created.handle, 4n, {
+    cols: 20, rows: 10, cellWPx: 10, cellHPx: 20, fullClear: false, dirtyRows: [2],
+  }, { scrollDeltaRows: 0, bandY0Px: 0, bandY1Px: 200 })
+  assert.equal(f4.ok, true)
+  assert.deepEqual(mockGpu.stats.scissorRects, [{ x: 0, y: 120, w: 400, h: 40 }])
+
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 14: Partial present across multi-frame swapchain textures
+// ---------------------------------------------------------------------------
+
+test('partial present never relies on unguaranteed swapchain texture contents across multiple frames', async () => {
+  // Arm A: Backing texture + copyTextureToTexture path
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv({ supportCopyTexture: true })
+  let swapTexId = 0
+  const swapchainTextures = []
+  const swapCanvas = {
+    width: 0,
+    height: 0,
+    getContext(kind) {
+      if (kind !== 'webgpu') return null
+      return {
+        configure() {},
+        unconfigure() {},
+        getCurrentTexture() {
+          const id = ++swapTexId
+          const tex = { id, isSwapchain: true, createView: () => ({ id, isSwapchain: true }) }
+          swapchainTextures.push(tex)
+          return tex
+        },
+      }
+    },
+  }
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({
+    canvas: swapCanvas, logicalW: 200, logicalH: 100, dpr: 1,
+  })
+  assert.equal(created.ok, true)
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_FILL_COLOR, [0.2, 0.4, 0.8, 1.0])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [0, 0, 200, 100])
+  tb.emit(OP_FILL, [0], 0)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+
+  // Frame 1: full repaint -> backing texture cleared and blitted to swapchain tex #1
+  mgr.submitDecodedTape(created.handle, 1n, ops)
+  const r1 = mgr.presentFrame(created.handle, 1n)
+  assert.equal(r1.status, FramePresentStatus.Presented)
+  assert.equal(mockGpu.stats.renderPasses[0].loadOp, 'clear')
+  assert.equal(mockGpu.stats.renderPasses[0].view.isSwapchain, undefined, 'must render into retained backing texture')
+  assert.equal(mockGpu.stats.copyTextureCalls.length, 1)
+  assert.equal(mockGpu.stats.copyTextureCalls[0].dst.texture, swapchainTextures[0])
+
+  // Frame 2: partial damage -> loads retained backing texture (NOT swapchain tex #2) and blits full image to swapchain tex #2
+  mgr.submitDecodedTape(created.handle, 2n, ops, [{ x: 20, y: 10, w: 40, h: 30 }])
+  const r2 = mgr.presentFrame(created.handle, 2n)
+  assert.equal(r2.status, FramePresentStatus.Presented)
+  assert.equal(mockGpu.stats.renderPasses[1].loadOp, 'load')
+  assert.equal(mockGpu.stats.renderPasses[1].view.isSwapchain, undefined, 'incremental loadOp must target retained backing texture, never swapchain')
+  assert.equal(mockGpu.stats.copyTextureCalls.length, 2)
+  assert.notEqual(swapchainTextures[1], swapchainTextures[0])
+  assert.equal(mockGpu.stats.copyTextureCalls[1].dst.texture, swapchainTextures[1])
+  assert.deepEqual(mockGpu.stats.renderPasses[1].draws[0].scissor, { x: 20, y: 10, w: 40, h: 30 })
+  mgr.dispose()
+
+  // Arm B: Without copyTextureToTexture -> must fall back to loadOp:'clear' and full-viewport scissor
+  resetSharedGpuDevice()
+  const mockNoCopy = createMockWebGpuEnv({ supportCopyTexture: false })
+  const mgr2 = createWebSurfaceManager({ env: mockNoCopy.env, prewarm: true })
+  const created2 = await mgr2.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(), logicalW: 200, logicalH: 100, dpr: 1,
+  })
+  mgr2.submitDecodedTape(created2.handle, 1n, ops)
+  mgr2.presentFrame(created2.handle, 1n)
+  mgr2.submitDecodedTape(created2.handle, 2n, ops, [{ x: 20, y: 10, w: 40, h: 30 }])
+  mgr2.presentFrame(created2.handle, 2n)
+  assert.equal(mockNoCopy.stats.renderPasses[1].loadOp, 'clear', 'swapchain render pass must never use loadOp:load')
+  assert.deepEqual(mockNoCopy.stats.renderPasses[1].draws[0].scissor, { x: 0, y: 0, w: 200, h: 100 })
+  mgr2.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 15: Custom shader layer without clipRect restores full-screen scissor
+// ---------------------------------------------------------------------------
+
+test('custom shader layer without clipRect explicitly restores full-screen scissor instead of inheriting damage scissor', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(), logicalW: 300, logicalH: 200, dpr: 2, // 600x400
+  })
+
+  const customSource = '@fragment fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.5, 1.0); }'
+  // Attach one clipped layer and one unclipped layer
+  assert.equal((await mgr.attachCustomShaderLayer(created.handle, {
+    source: customSource,
+    clipRect: { x: 10, y: 15, w: 80, h: 60 },
+  })).ok, true)
+  assert.equal((await mgr.attachCustomShaderLayer(created.handle, {
+    source: customSource,
+    clipRect: null,
+  })).ok, true)
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_FILL_COLOR, [0.1, 0.2, 0.3, 1.0])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [0, 0, 300, 200])
+  tb.emit(OP_FILL, [0], 0)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+
+  // Frame 1: full repaint
+  mgr.submitDecodedTape(created.handle, 1n, ops)
+  mgr.presentFrame(created.handle, 1n)
+
+  // Frame 2: small damage rect -> unclipped custom shader must still restore full 600x400 scissor
+  mgr.submitDecodedTape(created.handle, 2n, ops, [{ x: 12, y: 24, w: 50, h: 40 }])
+  const r2 = mgr.presentFrame(created.handle, 2n)
+  assert.equal(r2.status, FramePresentStatus.Presented)
+
+  const passDraws = mockGpu.stats.renderPasses[1].draws
+  assert.equal(passDraws.length, 3)
+  assert.deepEqual(passDraws[0].scissor, { x: 12, y: 24, w: 50, h: 40 })
+  assert.equal(passDraws[1].isShader, true)
+  assert.deepEqual(passDraws[1].scissor, { x: 10, y: 15, w: 80, h: 60 })
+  assert.equal(passDraws[2].isShader, true)
+  assert.deepEqual(passDraws[2].scissor, { x: 0, y: 0, w: 600, h: 400 })
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 16: Uint8Array subarray() out-of-bounds validation in decodeRenderTape
+// ---------------------------------------------------------------------------
+
+test('decodeRenderTape validates Uint8Array subarray() against byteOffset and byteLength', () => {
+  const tb = new TapeBuilder()
+  tb.emit(OP_BEGIN_PATH, [])
+  tb.emit(OP_RECT, [0, 0, 10, 10])
+  const tape = tb.toUint8Array()
+
+  // Embed valid tape inside a larger backing buffer with prefix and suffix padding
+  const backing = new Uint8Array(64 + tape.byteLength)
+  backing.fill(0xff)
+  const start = 16
+  backing.set(tape, start)
+  const sub = backing.subarray(start, start + tape.byteLength)
+
+  // Valid decodes within subarray bounds
+  const okFull = decodeRenderTape(sub)
+  assert.equal(okFull.ok, true)
+  assert.equal(okFull.ops.length, 2)
+  assert.equal(decodeRenderTape(sub, 0, sub.byteLength).ok, true)
+
+  // Length exceeding subarray.byteLength even though within backing.buffer.byteLength
+  const oobLen = decodeRenderTape(sub, 0, sub.byteLength + 4)
+  assert.equal(oobLen.ok, false)
+  assert.equal(oobLen.code, -3) // WEB_PAL_ERR_OUT_OF_BOUNDS
+
+  // Offset + length exceeding subarray.byteLength
+  const oobOffLen = decodeRenderTape(sub, 4, sub.byteLength)
+  assert.equal(oobOffLen.ok, false)
+  assert.equal(oobOffLen.code, -3)
+
+  // Offset exceeding subarray.byteLength
+  const oobPtr = decodeRenderTape(sub, sub.byteLength + 1, 0)
+  assert.equal(oobPtr.ok, false)
+  assert.equal(oobPtr.code, -3)
+
+  // Negative ptr or len rejected as INVALID_ARG
+  assert.equal(decodeRenderTape(sub, -1, 4).code, -2)
+  assert.equal(decodeRenderTape(sub, 0, -4).code, -2)
+})
+
+// ---------------------------------------------------------------------------
+// Test 17: Canvas2D OP_DRAW_BITMAP draws real RGBA pixels with transform & DPR
+// ---------------------------------------------------------------------------
+
+test('Canvas2D OP_DRAW_BITMAP draws real RGBA pixels respecting current transform and DPR', () => {
+  const tb = new TapeBuilder()
+  // Set an unrelated fillColor to prove OP_DRAW_BITMAP does NOT fall back to fillRect(fillStyle)
+  tb.emit(OP_FILL_COLOR, [0, 0, 0, 1])
+  tb.emit(OP_SAVE)
+  tb.emit(OP_TRANSLATE, [2, 3])
+  tb.emit(OP_SCALE, [2, 2])
+  // 2x2 RGBA bitmap drawn at logical (1, 1, 2, 2)
+  // Under DPR=2 + translate(2,3) + scale(2,2):
+  // physical origin = ((2 + 1*2)*2, (3 + 1*2)*2) = (8, 10), physical size = (2*2*2, 2*2*2) = (8, 8)
+  // Each source pixel covers a 4x4 physical pixel block
+  tb.emit(OP_DRAW_BITMAP, [1, 1, 2, 2])
+  tb.pushU32(2)
+  tb.pushU32(2)
+  const rgba = new Uint8Array([
+    255, 0, 0, 255,     // (0,0) red
+    0, 255, 0, 255,     // (1,0) green
+    0, 0, 255, 255,     // (0,1) blue
+    255, 255, 0, 255,   // (1,1) yellow
+  ])
+  tb.pushBytes(rgba)
+  tb.emit(OP_RESTORE)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+
+  // Path A: Software 2D canvas pixel-level verification (fallback without OffscreenCanvas/drawImage)
+  const swCanvas = createSoftwareCanvas2d(32, 32)
+  const res = replayTapeCanvas2d(swCanvas.getContext('2d'), ops, 32, 32, 2, null, {})
+  assert.equal(res.drawOps, 1)
+  const pxAt = (x, y) => {
+    const i = (y * 32 + x) * 4
+    return [swCanvas.pixels[i], swCanvas.pixels[i + 1], swCanvas.pixels[i + 2], swCanvas.pixels[i + 3]]
+  }
+  assert.deepEqual(pxAt(8, 10), [255, 0, 0, 255], 'top-left block must be red')
+  assert.deepEqual(pxAt(12, 10), [0, 255, 0, 255], 'top-right block must be green')
+  assert.deepEqual(pxAt(8, 14), [0, 0, 255, 255], 'bottom-left block must be blue')
+  assert.deepEqual(pxAt(12, 14), [255, 255, 0, 255], 'bottom-right block must be yellow')
+  assert.deepEqual(pxAt(0, 0), [0, 0, 0, 0], 'outside bitmap bounds must remain untouched')
+
+  // Path B: OffscreenCanvas + putImageData + ctx.drawImage path
+  const putCalls = []
+  const drawImageCalls = []
+  class BitmapOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h }
+    getContext(kind) {
+      if (kind !== '2d') return null
+      return {
+        createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: (img, x, y) => putCalls.push({ img, x, y }),
+      }
+    }
+  }
+  const recordingCtx = {
+    save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, clearRect() {},
+    scale() {}, translate() {},
+    drawImage(src, dx, dy, dw, dh) { drawImageCalls.push({ src, dx, dy, dw, dh }) },
+  }
+  const res2 = replayTapeCanvas2d(recordingCtx, ops, 32, 32, 2, null, { OffscreenCanvas: BitmapOffscreenCanvas })
+  assert.equal(res2.drawOps, 1)
+  assert.equal(putCalls.length, 1)
+  assert.deepEqual(Array.from(putCalls[0].img.data), Array.from(rgba))
+  assert.equal(drawImageCalls.length, 1)
+  assert.equal(drawImageCalls[0].dx, 1)
+  assert.equal(drawImageCalls[0].dy, 1)
+  assert.equal(drawImageCalls[0].dw, 2)
+  assert.equal(drawImageCalls[0].dh, 2)
+})
+
+// ---------------------------------------------------------------------------
+// Test 18: ShaderView prepare() clears layer.setup on failure and retries next frame
+// ---------------------------------------------------------------------------
+
+test('ShaderView pipeline creation failure clears layer.setup and retries on next frame', async () => {
+  const saved = {
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+    window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
+    MutationObserver: Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver'),
+    IntersectionObserver: Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver'),
+    ResizeObserver: Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver'),
+    requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame'),
+    getComputedStyle: Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle'),
+    GPUShaderStage: Object.getOwnPropertyDescriptor(globalThis, 'GPUShaderStage'),
+    GPUBufferUsage: Object.getOwnPropertyDescriptor(globalThis, 'GPUBufferUsage'),
+    consoleError: console.error,
+  }
+
+  let ioCb = null
+  let roCb = null
+  const rafQueue = []
+  let pipelineAttempts = 0
+  let shaderSubmits = 0
+  const resizeListeners = []
+
+  const canvas = {
+    isConnected: true,
+    width: 0,
+    height: 0,
+    style: {},
+    parentElement: {},
+    dataset: { kovaWgsl: '@fragment fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 1.0, 1.0); }' },
+    hasAttribute: () => false,
+    matches: (sel) => sel === 'canvas[data-kova-wgsl]',
+    querySelectorAll: () => [],
+    getContext(kind) {
+      if (kind !== 'webgpu') return null
+      return {
+        configure() {},
+        unconfigure() {},
+        getCurrentTexture: () => ({ createView: () => ({}) }),
+      }
+    },
+  }
+
+  const device = {
+    limits: { maxTextureDimension2D: 4096 },
+    lost: new Promise(() => {}),
+    createShaderModule: ({ code }) => ({ code }),
+    createBindGroupLayout: ({ entries }) => ({ entries }),
+    createPipelineLayout: ({ bindGroupLayouts }) => ({ bindGroupLayouts }),
+    async createRenderPipelineAsync(desc) {
+      pipelineAttempts++
+      await Promise.resolve()
+      if (pipelineAttempts === 1) throw new Error('transient shader pipeline compile error')
+      return { desc }
+    },
+    createBuffer: (desc) => ({ size: desc.size, destroy() {} }),
+    createBindGroup: (desc) => ({ desc }),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({
+        setPipeline() {}, setBindGroup() {}, draw() {}, end() {},
+      }),
+      finish: () => ({ ok: true }),
+    }),
+    queue: {
+      writeBuffer() {},
+      submit() { shaderSubmits++ },
+    },
+  }
+
+  try {
+    console.error = () => {}
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => device }),
+          getPreferredCanvasFormat: () => 'bgra8unorm',
+        },
+      },
+    })
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        hidden: false,
+        querySelectorAll: () => [canvas],
+        addEventListener() {},
+      },
+    })
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        devicePixelRatio: 1,
+        addEventListener(type, fn) { if (type === 'resize') resizeListeners.push(fn) },
+      },
+    })
+    Object.defineProperty(globalThis, 'MutationObserver', {
+      configurable: true,
+      value: class { observe() {} },
+    })
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      configurable: true,
+      value: class {
+        constructor(cb) { ioCb = cb }
+        observe() {}
+        unobserve() {}
+      },
+    })
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      value: class {
+        constructor(cb) { roCb = cb }
+        observe() {}
+        unobserve() {}
+      },
+    })
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+      configurable: true,
+      value: (cb) => { rafQueue.push(cb); return rafQueue.length },
+    })
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+      configurable: true,
+      value: () => ({ borderTopLeftRadius: '0px' }),
+    })
+    Object.defineProperty(globalThis, 'GPUShaderStage', {
+      configurable: true,
+      value: { VERTEX: 1, FRAGMENT: 2 },
+    })
+    Object.defineProperty(globalThis, 'GPUBufferUsage', {
+      configurable: true,
+      value: { UNIFORM: 64, COPY_DST: 8 },
+    })
+
+    // Fresh ESM instance initializes observers & mounts canvas
+    await import('../../web/runtime/kova-ui-shader.mjs?test-shader-retry=1')
+
+    assert.ok(ioCb && roCb, 'observers must be registered')
+    roCb([{ target: canvas, contentRect: { width: 200, height: 100 } }])
+    ioCb([{ target: canvas, isIntersecting: true, intersectionRect: { width: 200, height: 100 } }])
+
+    // Frame 1: triggers prepare() which fails transiently
+    assert.ok(rafQueue.length >= 1)
+    rafQueue.shift()(16)
+    await flushMicrotasks()
+    assert.equal(pipelineAttempts, 1)
+    assert.equal(shaderSubmits, 0)
+
+    // Trigger next frame (e.g. resize/wake) -> prepare() must be retried because layer.setup was cleared
+    for (const fn of resizeListeners) fn()
+    assert.ok(rafQueue.length >= 1, 'next frame must be scheduled')
+    rafQueue.shift()(32)
+    await flushMicrotasks()
+    assert.equal(pipelineAttempts, 2, 'prepare() must retry on next frame after transient failure')
+
+    // Frame 3: prepared pipeline renders cleanly
+    assert.ok(rafQueue.length >= 1)
+    rafQueue.shift()(48)
+    assert.equal(shaderSubmits, 1, 'recovered ShaderView must submit draw commands')
+  } finally {
+    console.error = saved.consoleError
+    for (const key of [
+      'navigator', 'document', 'window', 'MutationObserver', 'IntersectionObserver',
+      'ResizeObserver', 'requestAnimationFrame', 'getComputedStyle', 'GPUShaderStage', 'GPUBufferUsage',
+    ]) {
+      if (saved[key]) Object.defineProperty(globalThis, key, saved[key])
+      else delete globalThis[key]
+    }
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Test 19: prewarmWebGpuSdfPipeline evicts rejected promise so same device can retry
+// ---------------------------------------------------------------------------
+
+test('prewarmWebGpuSdfPipeline evicts rejected promise from cache and allows retry on same device', async () => {
+  let compileAttempts = 0
+  const flakyDevice = {
+    createShaderModule: ({ code }) => ({ code }),
+    createBindGroupLayout: ({ entries }) => ({ entries }),
+    createPipelineLayout: ({ bindGroupLayouts }) => ({ bindGroupLayouts }),
+    async createRenderPipelineAsync(desc) {
+      compileAttempts++
+      await Promise.resolve()
+      if (compileAttempts === 1) throw new Error('transient SDF compile failure')
+      return { desc }
+    },
+    createSampler: (desc) => ({ desc }),
+  }
+  const env = {
+    navigator: { gpu: { getPreferredCanvasFormat: () => 'bgra8unorm' } },
+    GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
+  }
+
+  // First prewarm rejects -> rejected promise must be removed from pipelineCache
+  await assert.rejects(
+    () => prewarmWebGpuSdfPipeline(env, flakyDevice),
+    /transient SDF compile failure/
+  )
+  assert.equal(compileAttempts, 1)
+
+  // Second prewarm on the exact same device succeeds
+  const pipe = await prewarmWebGpuSdfPipeline(env, flakyDevice)
+  assert.ok(pipe && pipe.device === flakyDevice)
+  assert.equal(compileAttempts, 2)
+
+  // Third prewarm hits the resolved cache without recompiling
+  const cached = await prewarmWebGpuSdfPipeline(env, flakyDevice)
+  assert.equal(cached, pipe)
+  assert.equal(compileAttempts, 2)
+})
+
+// ---------------------------------------------------------------------------
+// Test 20: Generated kova-ui-surface.mjs matches source exports
+// ---------------------------------------------------------------------------
+
+test('generated kova-ui-surface.mjs export set matches kova-ui-surface.src.mjs', async () => {
+  const distMod = await import('../../web/runtime/kova-ui-surface.mjs')
+  const srcMod = await import('../../web/runtime/kova-ui-surface.src.mjs')
+  assert.deepEqual(Object.keys(distMod).sort(), Object.keys(srcMod).sort())
 })
