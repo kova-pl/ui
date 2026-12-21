@@ -1,0 +1,414 @@
+//! Pure-Kova regression tests for `x.ui.paragraph_shaper`:
+//! - CRLF (`\r\n`) produces exactly one hard line break with intact byte & UTF-16 ranges;
+//! - Bare CR (`\r`) produces a hard line break;
+//! - `positioned_text` and `draw` emit per-line baselines across multi-line paragraphs;
+//! - Multi-scalar grapheme clusters (combining marks, ZWJ emoji, skin-tone modifiers,
+//!   regional indicator flags) are drawn as complete UTF-8 clusters from paragraph source text.
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.infra.render.tape.{OP_DRAW_TEXT}
+import x.ui.{FontInstance, FontSpec}
+import x.ui.paint.{Painter}
+import x.ui.paragraph_shaper.{
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    PureParagraph,
+    utf8_byte_to_utf16_offset,
+}
+import x.ui.text_shaper.{TextShaper}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn read_u32_le(data: []u8, off: i64) -> u32 {
+    let b0 = builtin.to[u32](data[off])
+    let b1 = builtin.to[u32](data[off + 1])
+    let b2 = builtin.to[u32](data[off + 2])
+    let b3 = builtin.to[u32](data[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+struct DrawnTextOp {
+    text: String,
+    baseline_y: f32,
+}
+
+fn decode_draw_text_ops(data: []u8) -> Vec[DrawnTextOp] {
+    let mut out = Vec[DrawnTextOp].new()
+    let n = data.len()
+    let mut pos: i64 = 0
+    while pos + 4 <= n {
+        let hdr = read_u32_le(data, pos)
+        let op = hdr & 0xff
+        let word_count = builtin.to[i64]((hdr >> 8) & 0xff)
+        pos += 4
+        if pos + word_count * 4 > n {
+            break
+        }
+        if op == OP_DRAW_TEXT && word_count >= 3 {
+            let y_word = read_u32_le(data, pos + 4)
+            let baseline_y = builtin.bitcast[f32](y_word)
+            pos += word_count * 4
+            if pos + 8 > n {
+                break
+            }
+            let text_len = builtin.to[i64](read_u32_le(data, pos))
+            let fam_len = builtin.to[i64](read_u32_le(data, pos + 4))
+            pos += 8
+            if pos + text_len + fam_len > n {
+                break
+            }
+            let mut buf = Bytes.new()
+            let mut k: i64 = 0
+            while k < text_len {
+                buf.push_byte(data[pos + k]) catch {}
+                k += 1
+            }
+            let drawn_text = buf.to_str() catch { "" }
+            out.push(DrawnTextOp {
+                text: drawn_text,
+                baseline_y: baseline_y,
+            })
+            pos += text_len + fam_len
+        } else {
+            pos += word_count * 4
+        }
+    }
+    return out
+}
+
+@io
+fn make_test_font() -> FontInstance {
+    let mut fb = Vec[String].new()
+    fb.push("Noto Sans CJK SC")
+    fb.push("Noto Color Emoji")
+    return FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: move fb,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+    })
+}
+
+@io
+fn test_crlf_single_hard_break_and_geometry() -> void {
+    let font = make_test_font()
+    defer font.destroy()
+    let shaper = TextShaper.create_default(font)
+    defer shaper.destroy()
+    let strut = ParaStrutMetrics { min_ascent: 12.0, min_descent: 3.5, enabled: true }
+
+    let crlf_text = "line1\r\nline2"
+    let lf_text = "line1\nline2"
+
+    let mut sp_crlf = Vec[ParaTextSpan].new()
+    sp_crlf.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(crlf_text)) },
+        font_size: 14.0,
+        fg_rgba: 0xffffffff,
+    })
+    let mut sp_lf = Vec[ParaTextSpan].new()
+    sp_lf.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(lf_text)) },
+        font_size: 14.0,
+        fg_rgba: 0xffffffff,
+    })
+
+    let p_crlf = PureParagraph.shape(
+        font, shaper, crlf_text, move sp_crlf, Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape CRLF paragraph")
+        return
+    }
+    defer p_crlf.destroy()
+
+    let p_lf = PureParagraph.shape(
+        font, shaper, lf_text, move sp_lf, Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape LF paragraph")
+        return
+    }
+    defer p_lf.destroy()
+
+    // CRLF produces exactly one hard break (2 lines total) and preserves full byte/UTF-16 lengths.
+    assert_eq(p_crlf.line_count(), 2)
+    assert_eq(p_crlf.byte_length(), 12)
+    assert_eq(p_crlf.utf16_length(), 12)
+    assert_msg(abs_f32(p_crlf.bounds().h - p_lf.bounds().h) < 0.01, "CRLF paragraph height must match LF")
+
+    assert_eq(p_crlf.positioned_count(), 2)
+    let Some(g0) = p_crlf.positioned_text(0) else { assert_msg(false, "missing line 0 run"); return }
+    let Some(g1) = p_crlf.positioned_text(1) else { assert_msg(false, "missing line 1 run"); return }
+    assert_msg(g0.text == "line1", "line 0 text must be line1")
+    assert_msg(g1.text == "line2", "line 1 text must be line2")
+    assert_msg(g1.baseline > g0.baseline, "line 1 baseline must be strictly below line 0")
+
+    // Caret, hit-test, and selection share the exact same byte & UTF-16 boundaries across CRLF.
+    let cm_l0_end = p_crlf.caret_metrics(5, false)
+    let cm_l1_start = p_crlf.caret_metrics(7, false)
+    assert_eq(cm_l0_end.line_index, 0)
+    assert_eq(cm_l1_start.line_index, 1)
+    assert_msg(cm_l0_end.rect.x > 0.0, "line 0 end caret must be past line1")
+    assert_msg(abs_f32(cm_l1_start.rect.x) < 0.01, "line 1 start caret must be at x=0")
+    assert_msg(abs_f32(cm_l0_end.baseline - g0.baseline) < 0.01, "line 0 caret baseline must match positioned_text")
+    assert_msg(abs_f32(cm_l1_start.baseline - g1.baseline) < 0.01, "line 1 caret baseline must match positioned_text")
+
+    let hit_l0_start = p_crlf.hit_test(0.0, 2.0)
+    let hit_l0_end = p_crlf.hit_test(200.0, 2.0)
+    let hit_l1_start = p_crlf.hit_test(0.0, cm_l1_start.rect.y + 2.0)
+    let hit_l1_end = p_crlf.hit_test(200.0, cm_l1_start.rect.y + 2.0)
+    assert_msg(hit_l0_start.byte_offset == 0 && hit_l0_start.utf16_offset == 0 && hit_l0_start.line_index == 0,
+               "line 0 leading hit")
+    assert_msg(hit_l0_end.byte_offset == 5 && hit_l0_end.utf16_offset == 5 && hit_l0_end.line_index == 0,
+               "line 0 trailing hit before CRLF")
+    assert_msg(hit_l1_start.byte_offset == 7 && hit_l1_start.utf16_offset == 7 && hit_l1_start.line_index == 1,
+               "line 1 leading hit after CRLF")
+    assert_msg(hit_l1_end.byte_offset == 12 && hit_l1_end.utf16_offset == 12 && hit_l1_end.line_index == 1,
+               "line 1 trailing hit")
+
+    let sel_u16 = p_crlf.selection_rects(0, 12)
+    let sel_bytes = p_crlf.selection_rects_for_range(0, 12)
+    assert_eq(sel_u16.len(), 2)
+    assert_eq(sel_bytes.len(), 2)
+    assert_msg(abs_f32(sel_u16.index_get(0).y - cm_l0_end.rect.y) < 0.01, "sel rect 0 y matches line 0")
+    assert_msg(abs_f32(sel_u16.index_get(1).y - cm_l1_start.rect.y) < 0.01, "sel rect 1 y matches line 1")
+    sel_u16.drop()
+    sel_bytes.drop()
+
+    // Trailing CRLF creates one empty trailing line; consecutive CRLF creates an empty middle line.
+    let p_trail = PureParagraph.shape(
+        font, shaper, "line1\r\n", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape trailing CRLF")
+        return
+    }
+    defer p_trail.destroy()
+    assert_eq(p_trail.line_count(), 2)
+    assert_eq(p_trail.byte_length(), 7)
+    assert_eq(p_trail.utf16_length(), 7)
+
+    let p_double = PureParagraph.shape(
+        font, shaper, "a\r\n\r\nb", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape double CRLF")
+        return
+    }
+    defer p_double.destroy()
+    assert_eq(p_double.line_count(), 3)
+    assert_eq(p_double.byte_length(), 6)
+    assert_eq(p_double.utf16_length(), 6)
+}
+
+@io
+fn test_bare_cr_hard_break() -> void {
+    let font = make_test_font()
+    defer font.destroy()
+    let shaper = TextShaper.create_default(font)
+    defer shaper.destroy()
+    let strut = ParaStrutMetrics { min_ascent: 12.0, min_descent: 3.5, enabled: true }
+
+    let text = "alpha\rbeta"
+    let p = PureParagraph.shape(
+        font, shaper, text, Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape bare CR paragraph")
+        return
+    }
+    defer p.destroy()
+
+    assert_eq(p.line_count(), 2)
+    assert_eq(p.byte_length(), 10)
+    assert_eq(p.utf16_length(), 10)
+    assert_eq(p.positioned_count(), 2)
+
+    let Some(g0) = p.positioned_text(0) else { assert_msg(false, "missing CR line 0"); return }
+    let Some(g1) = p.positioned_text(1) else { assert_msg(false, "missing CR line 1"); return }
+    assert_msg(g0.text == "alpha", "CR line 0 text")
+    assert_msg(g1.text == "beta", "CR line 1 text")
+    assert_msg(g1.baseline > g0.baseline, "CR line 1 baseline below line 0")
+
+    let cm1 = p.caret_metrics(6, false)
+    assert_eq(cm1.line_index, 1)
+    assert_msg(abs_f32(cm1.rect.x) < 0.01, "CR line 1 caret x=0")
+    assert_msg(abs_f32(cm1.baseline - g1.baseline) < 0.01, "CR line 1 caret baseline matches positioned_text")
+
+    let hit0 = p.hit_test(200.0, 2.0)
+    let hit1 = p.hit_test(0.0, cm1.rect.y + 2.0)
+    assert_msg(hit0.byte_offset == 5 && hit0.utf16_offset == 5 && hit0.line_index == 0, "CR line 0 end hit")
+    assert_msg(hit1.byte_offset == 6 && hit1.utf16_offset == 6 && hit1.line_index == 1, "CR line 1 start hit")
+
+    let sel = p.selection_rects_for_range(0, 10)
+    assert_eq(sel.len(), 2)
+    sel.drop()
+
+    let p_trail = PureParagraph.shape(
+        font, shaper, "alpha\r", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(), 240.0, strut,
+    ) catch {
+        assert_msg(false, "shape trailing CR")
+        return
+    }
+    defer p_trail.destroy()
+    assert_eq(p_trail.line_count(), 2)
+    assert_eq(p_trail.byte_length(), 6)
+    assert_eq(p_trail.utf16_length(), 6)
+}
+
+@io
+fn test_multiline_distinct_baselines() -> void {
+    let font = make_test_font()
+    defer font.destroy()
+    let shaper = TextShaper.create_default(font)
+    defer shaper.destroy()
+    let strut = ParaStrutMetrics { min_ascent: 10.0, min_descent: 3.0, enabled: true }
+
+    // Line 0: "Big" (bytes 0..3), "\r\n" (3..5), Line 1: "Small" (5..10), "\r" (10..11), Line 2: "Tall" (11..15)
+    let text = "Big\r\nSmall\rTall"
+    let mut spans = Vec[ParaTextSpan].new()
+    spans.push(ParaTextSpan { byte_range: ParaByteRange { start: 0, end: 5 }, font_size: 26.0, fg_rgba: 0xff0000ff })
+    spans.push(ParaTextSpan { byte_range: ParaByteRange { start: 5, end: 11 }, font_size: 12.0, fg_rgba: 0x00ff00ff })
+    spans.push(ParaTextSpan { byte_range: ParaByteRange { start: 11, end: 15 }, font_size: 32.0, fg_rgba: 0x0000ffff })
+
+    let p = PureParagraph.shape(
+        font, shaper, text, move spans, Vec[ParaInlineBoxSpec].new(), 320.0, strut,
+    ) catch {
+        assert_msg(false, "shape multi-baseline paragraph")
+        return
+    }
+    defer p.destroy()
+
+    assert_eq(p.line_count(), 3)
+    assert_eq(p.positioned_count(), 3)
+
+    let Some(g0) = p.positioned_text(0) else { assert_msg(false, "missing run 0"); return }
+    let Some(g1) = p.positioned_text(1) else { assert_msg(false, "missing run 1"); return }
+    let Some(g2) = p.positioned_text(2) else { assert_msg(false, "missing run 2"); return }
+
+    let cm0 = p.caret_metrics(0, false)
+    let cm1 = p.caret_metrics(5, false)
+    let cm2 = p.caret_metrics(11, false)
+    assert_msg(abs_f32(g0.baseline - cm0.baseline) < 0.01, "run 0 baseline matches line 0 caret")
+    assert_msg(abs_f32(g1.baseline - cm1.baseline) < 0.01, "run 1 baseline matches line 1 caret")
+    assert_msg(abs_f32(g2.baseline - cm2.baseline) < 0.01, "run 2 baseline matches line 2 caret")
+    assert_msg(g0.baseline < g1.baseline && g1.baseline < g2.baseline, "baselines strictly increase per line")
+
+    // Verify draw() places each line's glyphs at origin_y + line_baseline.
+    let origin_x: f32 = 12.0
+    let origin_y: f32 = 25.0
+    let mut painter = Painter.create(400.0, 300.0) catch { assert_msg(false, "create painter"); return }
+    p.draw(mut painter, origin_x, origin_y, 0xffffffff)
+    let rec = painter.finish() catch { assert_msg(false, "finish painter"); return }
+    defer rec.destroy()
+    let tape = rec.clone_tape_bytes() catch { assert_msg(false, "clone tape"); return }
+    let ops = decode_draw_text_ops(tape.as_slice())
+    defer ops.drop()
+
+    // "Big" (3) + "Small" (5) + "Tall" (4) = 12 grapheme clusters drawn
+    assert_eq(ops.len(), 12)
+    let mut i: i64 = 0
+    while i < 3 {
+        assert_msg(abs_f32(ops.index_get(i).baseline_y - (origin_y + g0.baseline)) < 0.01, "line 0 draw baseline")
+        i += 1
+    }
+    while i < 8 {
+        assert_msg(abs_f32(ops.index_get(i).baseline_y - (origin_y + g1.baseline)) < 0.01, "line 1 draw baseline")
+        i += 1
+    }
+    while i < 12 {
+        assert_msg(abs_f32(ops.index_get(i).baseline_y - (origin_y + g2.baseline)) < 0.01, "line 2 draw baseline")
+        i += 1
+    }
+}
+
+@io
+fn test_multiscalar_grapheme_cluster_draw() -> void {
+    let font = make_test_font()
+    defer font.destroy()
+    let shaper = TextShaper.create_default(font)
+    defer shaper.destroy()
+    let strut = ParaStrutMetrics { min_ascent: 12.0, min_descent: 3.5, enabled: true }
+
+    let combining = "e\u{0301}"
+    let skin_tone = "👍🏽"
+    let zwj_emoji = "👩‍💻"
+    let flag = "🇺🇸"
+    let text = combining + skin_tone + "\r\n" + zwj_emoji + flag
+
+    let b_comb = builtin.lossy_to[u32](byte_len(combining))
+    let b_skin = builtin.lossy_to[u32](byte_len(skin_tone))
+    let b_zwj = builtin.lossy_to[u32](byte_len(zwj_emoji))
+    let b_flag = builtin.lossy_to[u32](byte_len(flag))
+    let expected_bytes = b_comb + b_skin + 2 + b_zwj + b_flag
+    let expected_u16 = utf8_byte_to_utf16_offset(text, expected_bytes)
+
+    let mut spans = Vec[ParaTextSpan].new()
+    spans.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: expected_bytes },
+        font_size: 16.0,
+        fg_rgba: 0xffffffff,
+    })
+
+    let p = PureParagraph.shape(
+        font, shaper, text, move spans, Vec[ParaInlineBoxSpec].new(), 320.0, strut,
+    ) catch {
+        assert_msg(false, "shape multi-scalar grapheme paragraph")
+        return
+    }
+    defer p.destroy()
+
+    assert_eq(p.line_count(), 2)
+    assert_eq(p.byte_length(), expected_bytes)
+    assert_eq(p.utf16_length(), expected_u16)
+
+    let mut painter = Painter.create(400.0, 200.0) catch { assert_msg(false, "create grapheme painter"); return }
+    p.draw(mut painter, 0.0, 0.0, 0xffffffff)
+    let rec = painter.finish() catch { assert_msg(false, "finish grapheme painter"); return }
+    defer rec.destroy()
+    let tape = rec.clone_tape_bytes() catch { assert_msg(false, "clone grapheme tape"); return }
+    let ops = decode_draw_text_ops(tape.as_slice())
+    defer ops.drop()
+
+    assert_eq(ops.len(), 4)
+    assert_msg(ops.index_get(0).text == combining, "combining mark cluster must draw intact")
+    assert_msg(ops.index_get(1).text == skin_tone, "skin-tone modifier cluster must draw intact")
+    assert_msg(ops.index_get(2).text == zwj_emoji, "ZWJ emoji cluster must draw intact")
+    assert_msg(ops.index_get(3).text == flag, "regional indicator flag cluster must draw intact")
+
+    assert_msg(abs_f32(ops.index_get(0).baseline_y - ops.index_get(1).baseline_y) < 0.01,
+               "line 0 clusters share baseline")
+    assert_msg(abs_f32(ops.index_get(2).baseline_y - ops.index_get(3).baseline_y) < 0.01,
+               "line 1 clusters share baseline")
+    assert_msg(ops.index_get(2).baseline_y > ops.index_get(0).baseline_y,
+               "line 1 clusters draw below line 0")
+
+    // Verify hit-test & caret boundaries stay aligned to full UTF-8 / UTF-16 cluster edges.
+    let line0_end_bytes = b_comb + b_skin
+    let line0_end_u16 = utf8_byte_to_utf16_offset(text, line0_end_bytes)
+    let line1_start_bytes = line0_end_bytes + 2
+    let line1_start_u16 = utf8_byte_to_utf16_offset(text, line1_start_bytes)
+    let cm1 = p.caret_metrics(line1_start_u16, false)
+    assert_eq(cm1.line_index, 1)
+
+    let hit_l0_end = p.hit_test(300.0, 2.0)
+    let hit_l1_start = p.hit_test(0.0, cm1.rect.y + 2.0)
+    let hit_l1_end = p.hit_test(300.0, cm1.rect.y + 2.0)
+    assert_msg(hit_l0_end.byte_offset == line0_end_bytes && hit_l0_end.utf16_offset == line0_end_u16,
+               "line 0 end boundary after combining + skin-tone")
+    assert_msg(hit_l1_start.byte_offset == line1_start_bytes && hit_l1_start.utf16_offset == line1_start_u16,
+               "line 1 start boundary after CRLF")
+    assert_msg(hit_l1_end.byte_offset == expected_bytes && hit_l1_end.utf16_offset == expected_u16,
+               "line 1 end boundary after ZWJ + flag")
+}
+
+@io
+fn main() -> void {
+    test_crlf_single_hard_break_and_geometry()
+    test_bare_cr_hard_break()
+    test_multiline_distinct_baselines()
+    test_multiscalar_grapheme_cluster_draw()
+}
