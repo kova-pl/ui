@@ -15,7 +15,7 @@ import {
   TAPE_FLAG_COLOR_TOKEN,
   SurfaceSlotPhase, FramePresentStatus, RenderBackendKind,
   SDF_UBER_SHADER_WGSL,
-  decodeRenderTape, prewarmWebGpuSdfPipeline, buildSdfInstancesFromTape,
+  decodeRenderTape, prewarmWebGpuSdfPipeline, createZeroCopyVectorAtlas, buildSdfInstancesFromTape,
   replayTapeCanvas2d, createWebSurfaceManager,
 } from '../../web/runtime/kova-ui-surface.mjs'
 import { resetSharedGpuDevice, getSharedGpuDevice, createCustomShaderLayer } from '../../web/runtime/kova-ui-shader.mjs'
@@ -2336,5 +2336,402 @@ test('getSharedGpuDevice and initGpuBackend clear cached promise on transient nu
   assert.equal(created.ok, true)
   assert.equal(created.surface.backend, RenderBackendKind.WebGpuSdfPrimary, 'surface creation must retry GPU init after transient null')
   assert.equal(mgrAdapterCalls, 2)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 26: Vector atlas frame generation, same-frame overflow fail-closed, and scratch OffscreenCanvas reuse
+// ---------------------------------------------------------------------------
+
+test('vector atlas fences same-frame reset/overflow with frameGeneration and reuses scratch OffscreenCanvas across growth', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const createdOffscreens = []
+  const transformResets = []
+  class TrackingOffscreenCanvas {
+    constructor(width, height) {
+      this.width = width
+      this.height = height
+      createdOffscreens.push(this)
+    }
+    getContext(kind) {
+      if (kind !== '2d') return null
+      const self = this
+      return {
+        setTransform(...a) { transformResets.push({ w: self.width, h: self.height, args: a }) },
+        save() {},
+        restore() {},
+        clearRect() {},
+        fillText() {},
+      }
+    }
+  }
+  const env = { ...mockGpu.env, OffscreenCanvas: TrackingOffscreenCanvas }
+  const dev = await env.navigator.gpu.requestAdapter().then(a => a.requestDevice())
+  const atlas = createZeroCopyVectorAtlas(dev, env, 64)
+
+  assert.equal(atlas.frameGeneration, 1)
+  // First 30x30 allocation fits at (1, 1)
+  const r1 = atlas.rasterizeAndUpload(30, 30, () => {})
+  assert.equal(r1.ok, true)
+  assert.equal(r1.slot.frameGeneration, 1)
+  assert.equal(r1.slot.x, 1)
+  assert.equal(r1.slot.y, 1)
+  assert.equal(createdOffscreens.length, 1)
+
+  // Second 30x30 allocation fits on same shelf at (32, 1) -> reuses same scratch OffscreenCanvas!
+  const r2 = atlas.rasterizeAndUpload(30, 30, () => {})
+  assert.equal(r2.ok, true)
+  assert.equal(r2.slot.x, 32)
+  assert.equal(r2.slot.y, 1)
+  assert.equal(createdOffscreens.length, 1, 'scratch OffscreenCanvas must be reused')
+
+  // Same-frame reset() MUST be refused while instances reference active slots
+  assert.equal(atlas.reset(), false, 'reset() must be rejected during active frame with live slots')
+
+  // Next 30x30 fits on shelf 2 (1, 32), then a 4th 30x30 fits at (32, 32)
+  assert.equal(atlas.rasterizeAndUpload(30, 30, () => {}).ok, true)
+  assert.equal(atlas.rasterizeAndUpload(30, 30, () => {}).ok, true)
+
+  // 5th 30x30 overflows 64x64 atlas in same frame -> MUST fail closed, NEVER wrap/overwrite!
+  const uploadsBeforeOverflow = atlas.uploadCount
+  const r5 = atlas.rasterizeAndUpload(30, 30, () => {})
+  assert.equal(r5.ok, false)
+  assert.equal(r5.overflow, true)
+  assert.equal(r5.slot, null)
+  assert.equal(atlas.uploadCount, uploadsBeforeOverflow, 'overflow must not silently upload/overwrite')
+
+  // beginFrame() advances frameGeneration and unlocks shelf reuse for the new frame
+  const nextGen = atlas.beginFrame()
+  assert.equal(nextGen, 2)
+  assert.equal(atlas.frameGeneration, 2)
+  assert.equal(atlas.reset(), true, 'reset() is allowed when no slots are live in current frame')
+
+  // Larger allocation grows the reused scratch OffscreenCanvas without allocating a new one
+  const rGrow = atlas.rasterizeAndUpload(48, 40, () => {})
+  assert.equal(rGrow.ok, true)
+  assert.equal(rGrow.slot.frameGeneration, 2)
+  assert.equal(createdOffscreens.length, 1, 'growth must reuse existing scratch OffscreenCanvas')
+  assert.equal(createdOffscreens[0].width, 48)
+  assert.equal(createdOffscreens[0].height, 40)
+  assert.ok(transformResets.length >= 5, 'context transform must be reset before each draw')
+
+  // End-to-end presentFrame fail-closed on same-frame atlas overflow
+  resetSharedGpuDevice()
+  const mockGpu2 = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu2.env, prewarm: true, atlasSize: 64 })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(), logicalW: 128, logicalH: 128, dpr: 1,
+  })
+  const tb = new TapeBuilder()
+  const bmpRgba = new Uint8Array(30 * 30 * 4).fill(255)
+  for (let i = 0; i < 5; i++) {
+    tb.emit(OP_DRAW_BITMAP, [i * 10, 0, 30, 30])
+    tb.pushU32(30)
+    tb.pushU32(30)
+    tb.pushBytes(bmpRgba)
+  }
+  mgr.submitDecodedTape(created.handle, 1n, decodeRenderTape(tb.toUint8Array()).ops)
+  const receipt = mgr.presentFrame(created.handle, 1n)
+  assert.equal(receipt.status, FramePresentStatus.Dropped)
+  assert.equal(receipt.code, -8, 'same-frame atlas overflow must fail closed with WEB_PAL_ERR_EXCEEDS_LIMIT')
+  assert.equal(receipt.atlasOverflow, true)
+  assert.equal(mockGpu2.stats.submits, 0, 'overflowed frame must not submit corrupted GPU draw')
+  atlas.destroy()
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 27: Oversized OP_DRAW_TEXT and OP_DRAW_BITMAP sync instance rect to truncated atlas slot
+// ---------------------------------------------------------------------------
+
+test('oversized OP_DRAW_TEXT and OP_DRAW_BITMAP synchronize instance rect with truncated atlas slot dimensions', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, atlasSize: 64 })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(), logicalW: 400, logicalH: 200, dpr: 1,
+  })
+  const s = created.surface
+
+  // Frame 1: Oversized text (long string @ 24px -> estW >> 62px max slot width)
+  const tbText = new TapeBuilder()
+  const longText = new TextEncoder().encode('Supercalifragilisticexpialidocious')
+  tbText.emit(OP_FILL_COLOR, [1, 1, 1, 1])
+  tbText.emit(OP_DRAW_TEXT, [10, 40, 24])
+  tbText.pushU32(longText.byteLength)
+  tbText.pushU32(0)
+  tbText.pushBytes(longText)
+  mgr.submitDecodedTape(created.handle, 1n, decodeRenderTape(tbText.toUint8Array()).ops)
+  const rText = mgr.presentFrame(created.handle, 1n)
+  assert.equal(rText.status, FramePresentStatus.Presented)
+  assert.equal(s.lastInstances.length, 1)
+  assert.equal(s.lastInstances[0].rect[2], 62, 'truncated text instance width must match clamped slot.w (62)')
+  assert.ok(s.lastInstances[0].rect[3] <= 62, 'truncated text instance height must not exceed slot.h')
+
+  // Frame 2: Oversized bitmap (124x62 drawn into 248x124 rect -> truncated to 62x62 in 64x64 atlas)
+  const tbBmp = new TapeBuilder()
+  const bigW = 124, bigH = 62
+  tbBmp.emit(OP_DRAW_BITMAP, [0, 0, 248, 124])
+  tbBmp.pushU32(bigW)
+  tbBmp.pushU32(bigH)
+  tbBmp.pushBytes(new Uint8Array(bigW * bigH * 4).fill(255))
+  mgr.submitDecodedTape(created.handle, 2n, decodeRenderTape(tbBmp.toUint8Array()).ops)
+  const rBmp = mgr.presentFrame(created.handle, 2n)
+  assert.equal(rBmp.status, FramePresentStatus.Presented)
+  assert.equal(s.lastInstances.length, 1)
+  // Uploaded width is 62/124 = 0.5 of bitmap width -> instance width scales to 248 * 0.5 = 124 (not stretched to 248)
+  assert.equal(s.lastInstances[0].rect[2], 124, 'truncated bitmap instance width must scale proportionally to uploaded slot.w')
+  assert.equal(s.lastInstances[0].rect[3], 124, 'untruncated bitmap height remains 124')
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 28: Dual-surface simultaneous DeviceLost shares single manager recovery transaction
+// ---------------------------------------------------------------------------
+
+test('dual surfaces share one manager recovery transaction on DeviceLost (single epoch bump, single device rebuild)', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, autoRecover: true })
+
+  const s1 = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 200, logicalH: 150, dpr: 1 })
+  const s2 = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 300, logicalH: 200, dpr: 1 })
+  assert.equal(s1.ok, true)
+  assert.equal(s2.ok, true)
+  assert.equal(mockGpu.stats.devicesCreated, 1)
+  const dev1 = s1.surface.gpu.device
+  assert.equal(s2.surface.gpu.device, dev1)
+  const epochBefore = mgr.gpuEpoch
+
+  // Trigger single DeviceLost affecting both surfaces simultaneously
+  dev1.destroy()
+  await flushMicrotasks(10)
+
+  assert.equal(mgr.gpuEpoch, epochBefore + 1, 'single DeviceLost event must increment gpuEpoch exactly once')
+  assert.equal(mockGpu.stats.devicesCreated, 2, 'single DeviceLost must rebuild shared GPUDevice exactly once')
+  assert.equal(s1.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(s2.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(s1.surface.gpu.device, s2.surface.gpu.device, 'both surfaces must bind the exact same recovered GPUDevice')
+  assert.notEqual(s1.surface.gpu.device, dev1)
+  assert.equal(s1.surface.stats.recoveries, 1)
+  assert.equal(s2.surface.stats.recoveries, 1)
+  mgr.dispose()
+
+  // Also verify manual concurrent recovery (autoRecover: false) shares one device rebuild
+  resetSharedGpuDevice()
+  const mockGpuManual = createMockWebGpuEnv()
+  const mgr2 = createWebSurfaceManager({ env: mockGpuManual.env, prewarm: true, autoRecover: false })
+  const a1 = await mgr2.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
+  const a2 = await mgr2.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
+  mockGpuManual.stats.activeDevice.destroy()
+  await flushMicrotasks()
+  const epochAfterLoss = mgr2.gpuEpoch
+  const [r1, r2] = await Promise.all([
+    mgr2.recoverSurfaceAsync(a1.handle),
+    mgr2.recoverSurfaceAsync(a2.handle),
+  ])
+  assert.equal(r1.ok, true)
+  assert.equal(r2.ok, true)
+  assert.equal(mgr2.gpuEpoch, epochAfterLoss + 1, 'concurrent manual recovery of two surfaces bumps epoch once')
+  assert.equal(mockGpuManual.stats.devicesCreated, 2, 'concurrent manual recovery creates only one replacement GPUDevice')
+  assert.equal(a1.surface.gpu.device, a2.surface.gpu.device)
+  mgr2.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 29: Secondary loss of retired/old GPUDevice is fenced and does not disturb active manager
+// ---------------------------------------------------------------------------
+
+test('secondary DeviceLost from retired GPUDevice does not deactivate current manager or bind stale device', async () => {
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+  // Create surface on device #1
+  const pCreate = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 200, logicalH: 150, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const created = await pCreate
+  assert.equal(created.ok, true)
+  const dev1 = created.surface.gpu.device
+
+  // Manually recover to device #2 BEFORE dev1.destroy() fires
+  const pRec = mgr.recoverSurfaceAsync(created.handle)
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const rec = await pRec
+  assert.equal(rec.ok, true)
+  const dev2 = created.surface.gpu.device
+  assert.notEqual(dev2, dev1)
+  const epochOnDev2 = mgr.gpuEpoch
+
+  // Now old/retired dev1 triggers lost event -> MUST be ignored completely!
+  dev1.destroy()
+  await flushMicrotasks(6)
+  assert.equal(mgr.gpuEpoch, epochOnDev2, 'old device lost must not bump current manager gpuEpoch')
+  assert.equal(created.surface.phase, SurfaceSlotPhase.Active, 'old device lost must not mark active surface DeviceLost')
+  assert.equal(created.surface.gpu.device, dev2, 'surface must remain bound to current device #2')
+
+  // Triggering old device destroy a second time is also a complete no-op
+  dev1.destroy()
+  await flushMicrotasks(4)
+  assert.equal(mgr.gpuEpoch, epochOnDev2)
+  assert.equal(created.surface.phase, SurfaceSlotPhase.Active)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 30: RenderTape count validation, per-opcode argument schema, NaN guard, and fatal UTF-8
+// ---------------------------------------------------------------------------
+
+test('web_pal_surface_submit_tape rejects negative/invalid counts and scrollBlitCount > 1; decodeRenderTape enforces opcode schema and fatal UTF-8', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const validTb = new TapeBuilder()
+  validTb.emit(OP_BEGIN_PATH, [])
+  const validBytes = validTb.toUint8Array()
+  new Uint8Array(mem.buffer, 64, validBytes.byteLength).set(validBytes)
+
+  const canvases = new Map([[1, createSoftwareCanvas2d(100, 100)]])
+  const mgr = createWebSurfaceManager({ env: {}, memory: mem, canvases, prewarm: false })
+  const handle = mgr.webPalImports.web_pal_surface_create(1, 100, 100, 1, RenderBackendKind.Canvas2dFallback)
+  assert.ok(handle > 0n)
+
+  // Negative counts & non-integers & scrollBlitCount > 1 must return WEB_PAL_ERR_INVALID_ARG (-2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, -1, 0, 0, 0, 0), -2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 0, 0, -1, 0, 0), -2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 0, 0, 0, 0, -1), -2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 0, 0, 0, 0, 2), -2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 1.5, 0, 0, 0, 0), -2)
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 0, 0, NaN, 0, 0), -2)
+
+  // Valid counts (0, 0, 0) succeed
+  assert.equal(mgr.webPalImports.web_pal_surface_submit_tape(handle, 1n, 64, validBytes.byteLength, 0, 0, 0, 0, 0, 0), 0)
+
+  // Per-opcode schema validation: missing required arguments must fail with WEB_PAL_ERR_INVALID_ARG (-2)
+  const badArgCases = [
+    [OP_RECT, [0, 0, 10]],                         // needs 4
+    [OP_ROUNDED_RECT, [0, 0, 10, 10]],             // needs 5
+    [OP_TRANSLATE, [10]],                          // needs 2
+    [OP_TRANSFORM, [1, 0, 0, 1, 0]],               // needs 6
+    [OP_FILL_COLOR, [1, 0, 0]],                    // needs 4 without color token flag
+    [OP_COLOR_STOP, [0], TAPE_FLAG_COLOR_TOKEN],   // needs 2 with color token flag
+    [OP_SHADOW, [0, 0, 0], TAPE_FLAG_COLOR_TOKEN], // needs 4 with color token flag
+    [OP_DRAW_TEXT, [10, 20]],                      // needs 3
+    [OP_DRAW_BITMAP, [0, 0, 10]],                  // needs 4
+    [OP_BEGIN_PATH, [1]],                          // needs 0
+  ]
+  for (const [op, args, flags = 0] of badArgCases) {
+    const tb = new TapeBuilder()
+    tb.emit(op, args, flags)
+    const dec = decodeRenderTape(tb.toUint8Array())
+    assert.equal(dec.ok, false, `opcode ${op} with argc=${args.length} must be rejected`)
+    assert.equal(dec.code, -2)
+  }
+
+  // NaN / Infinity argument must be rejected before entering transform/GPU buffer
+  for (const badVal of [NaN, Infinity, -Infinity]) {
+    const tb = new TapeBuilder()
+    tb.emit(OP_TRANSLATE, [badVal, 10])
+    const dec = decodeRenderTape(tb.toUint8Array())
+    assert.equal(dec.ok, false, `non-finite arg ${badVal} must be rejected`)
+    assert.equal(dec.code, -2)
+  }
+
+  // Invalid UTF-8 in OP_DRAW_TEXT text or family must fail cleanly with WEB_PAL_ERR_INVALID_ARG (-2)
+  const badUtf8Text = new TapeBuilder()
+  badUtf8Text.emit(OP_DRAW_TEXT, [10, 20, 14])
+  badUtf8Text.pushU32(2)
+  badUtf8Text.pushU32(0)
+  badUtf8Text.pushBytes(new Uint8Array([0xff, 0xfe]))
+  const decBadText = decodeRenderTape(badUtf8Text.toUint8Array())
+  assert.equal(decBadText.ok, false)
+  assert.equal(decBadText.code, -2)
+
+  const badUtf8Fam = new TapeBuilder()
+  badUtf8Fam.emit(OP_DRAW_TEXT, [10, 20, 14])
+  badUtf8Fam.pushU32(2)
+  badUtf8Fam.pushU32(2)
+  badUtf8Fam.pushBytes(new Uint8Array([0x4f, 0x4b]))
+  badUtf8Fam.pushBytes(new Uint8Array([0xc3, 0x28]))
+  const decBadFam = decodeRenderTape(badUtf8Fam.toUint8Array())
+  assert.equal(decBadFam.ok, false)
+  assert.equal(decBadFam.code, -2)
+
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 31: Duplicate resize early-returns without bumping resizeEpoch or triggering full repaint; ResizeObserver boundary
+// ---------------------------------------------------------------------------
+
+test('applyBackingSize early-returns on identical resize and ResizeObserver keeps CSS vs backing size boundary', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const canvas = makeMockWebGpuCanvas()
+  canvas.style = { width: '320px', height: '240px' }
+  mockGpu.env.window.devicePixelRatio = 2
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({
+    canvas, logicalW: 320, logicalH: 240, dpr: 2,
+  })
+  assert.equal(created.ok, true)
+  const s = created.surface
+  assert.equal(s.pixelWidth, 640)
+  assert.equal(s.pixelHeight, 480)
+  assert.equal(canvas.width, 640)
+  assert.equal(canvas.height, 480)
+  assert.deepEqual(canvas.style, { width: '320px', height: '240px' }, 'applyBackingSize must not mutate CSS style dimensions')
+
+  // Present once to clear needsFullRepaint
+  mgr.submitDecodedTape(created.handle, 1n, [])
+  assert.equal(mgr.presentFrame(created.handle, 1n).status, FramePresentStatus.Presented)
+  assert.equal(s.needsFullRepaint, false)
+  const epochAfterInit = s.resizeEpoch
+
+  // Duplicate resize with identical logicalW, logicalH, dpr -> NO resizeEpoch bump, NO full repaint!
+  assert.equal(mgr.resizeSurface(created.handle, 320, 240, 2), 0)
+  assert.equal(s.resizeEpoch, epochAfterInit, 'duplicate resize must not increment resizeEpoch')
+  assert.equal(s.needsFullRepaint, false, 'duplicate resize must not trigger needsFullRepaint')
+
+  // Duplicate ResizeObserver notification with same CSS contentRect & DPR -> NO resizeEpoch bump, NO full repaint!
+  assert.equal(mockGpu.resizeObservers.length, 1)
+  const ro = mockGpu.resizeObservers[0]
+  ro.cb([{ target: canvas, contentRect: { width: 320, height: 240 } }])
+  assert.equal(s.resizeEpoch, epochAfterInit, 'identical ResizeObserver callback must not increment resizeEpoch')
+  assert.equal(s.needsFullRepaint, false, 'identical ResizeObserver callback must not trigger full repaint')
+
+  // Re-entrant ResizeObserver callback triggered during canvas.width mutation is fenced
+  let widthSetCount = 0
+  let backingWidth = canvas.width
+  Object.defineProperty(canvas, 'width', {
+    configurable: true,
+    get() { return backingWidth },
+    set(v) {
+      backingWidth = v
+      widthSetCount++
+      // Simulate synchronous feedback echoing backing pixels back into ResizeObserver
+      ro.cb([{ target: canvas, contentRect: { width: v, height: canvas.height } }])
+    },
+  })
+  ro.cb([{ target: canvas, contentRect: { width: 400, height: 300 } }])
+  assert.equal(widthSetCount, 1, 're-entrant ResizeObserver feedback must be ignored while applying backing size')
+  assert.equal(s.logicalW, 400)
+  assert.equal(s.logicalH, 300)
+  assert.equal(s.pixelWidth, 800)
+  assert.equal(s.pixelHeight, 600)
+  assert.equal(s.resizeEpoch, epochAfterInit + 1, 'genuine resize increments resizeEpoch exactly once')
+  assert.equal(s.needsFullRepaint, true)
+  assert.deepEqual(canvas.style, { width: '320px', height: '240px' }, 'ResizeObserver path must preserve CSS style boundary')
+
+  // Non-finite resize arguments rejected with WEB_PAL_ERR_INVALID_ARG (-2)
+  assert.equal(mgr.resizeSurface(created.handle, NaN, 300, 2), -2)
+  assert.equal(mgr.resizeSurface(created.handle, 400, Infinity, 2), -2)
+  assert.equal(mgr.resizeSurface(created.handle, 400, 300, NaN), -2)
   mgr.dispose()
 })
