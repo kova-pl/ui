@@ -1,0 +1,718 @@
+//! Pure-Kova hardening test suite for PR-01:
+//! - PaintRecording.bake_resolved_tape_for_theme_into rollback, argc/length bounds,
+//!   trailing bytes, OP_DRAW_PARAGRAPH_SPAN forwarding, OP_DRAW_BITMAP overflow/zero/truncation
+//! - compute_subpath_tape_bounds OP_ELLIPSE_TO conservative bounds & current-point update
+//! - damage.kova empty-path OP_CLIP, empty-stack OP_RESTORE, and unclosed OP_SAVE
+//! - Painter.with_clip_rect non-negative clamping consistency with damage bounds
+
+package tests.pure_kova.test_ui_render_hardening
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.damage.{
+    compute_initial_tape_damage_slice,
+    compute_tape_damage_rects_slice,
+}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_CLIP,
+    OP_DRAW_BITMAP,
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_POP_MASK,
+    OP_PUSH_LINEAR_MASK,
+    OP_RECT,
+    OP_RESTORE,
+    OP_SAVE,
+    OP_TRANSLATE,
+    TAPE_FLAG_COLOR_TOKEN,
+    TapeError,
+    TapeRect,
+    encode_literal_word,
+    encode_slot_word,
+    tape_emit_fill_color_slot,
+    tape_emit_op,
+    tape_emit_op_flags,
+    tape_has_color_token_flag,
+    tape_push_u32,
+    tape_read_u32_slice,
+}
+import x.ui.{ColorToken, ThemePalette}
+import x.ui.paint.{
+    Affine2D,
+    Paint,
+    PaintRecording,
+    Painter,
+    Path,
+    PathFillRule,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+fn pack_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let clamp_byte = |v: f32| -> u32 {
+        let z: f32 = 0.0
+        let one: f32 = 1.0
+        let clamped: f32 = if v <= z { z } else if v >= one { one } else { v }
+        return builtin.lossy_to[u32](clamped * 255.0 + 0.5) & 255
+    }
+    return (clamp_byte(r) << 24) | (clamp_byte(g) << 16) | (clamp_byte(b) << 8) | clamp_byte(a)
+}
+
+fn read_u32_or_fail(s: []u8, pos: i64, label: String) -> u32 {
+    let v = tape_read_u32_slice(s, pos) catch {
+        assert_msg(false, label)
+        return 0
+    }
+    return v
+}
+
+fn assert_slice_eq(actual: []u8, expected: []u8, label: String) -> void {
+    assert_msg(actual.len() == expected.len(), label + ": length mismatch")
+    let mut i: i64 = 0
+    while i < expected.len() {
+        assert_msg(actual[i] == expected[i], label + ": byte mismatch")
+        i = i + 1
+    }
+}
+
+fn assert_damage_invalid_tape(res: Result[Vec[TapeRect], TapeError], label: String) -> void {
+    match res {
+        Ok(_) => { assert_msg(false, label) },
+        Err(err) => { assert_msg(err == TapeError.InvalidTape, label) },
+    }
+}
+
+@io
+fn emit_solid_rect(mut buf: Bytes, x: f32, y: f32, w: f32, h: f32) -> void {
+    let empty_a: [0]u64 = []
+    let fill_a: [4]u64 = [
+        encode_literal_word(1.0),
+        encode_literal_word(0.25),
+        encode_literal_word(0.25),
+        encode_literal_word(1.0),
+    ]
+    let rect_a: [4]u64 = [
+        encode_literal_word(x),
+        encode_literal_word(y),
+        encode_literal_word(w),
+        encode_literal_word(h),
+    ]
+    let zero_a: [1]u64 = [encode_literal_word(0.0)]
+    assert_msg(tape_emit_op(mut buf, OP_FILL_COLOR, fill_a[0..4]).is_ok(), "emit fill color")
+    assert_msg(tape_emit_op(mut buf, OP_BEGIN_PATH, empty_a[0..0]).is_ok(), "emit begin path")
+    assert_msg(tape_emit_op(mut buf, OP_RECT, rect_a[0..4]).is_ok(), "emit rect")
+    assert_msg(tape_emit_op(mut buf, OP_FILL, zero_a[0..1]).is_ok(), "emit fill")
+}
+
+@io
+fn assert_bake_invalid_with_rollback(move raw_tape: Bytes, label: String) -> void {
+    let empty_slots: [0]f32 = []
+    let rec = PaintRecording.from_raw_tape(move raw_tape, empty_slots[0..0], 400.0, 400.0)
+    let mut dst = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc dst"); return }
+    let prefix: [4]u8 = [0xaa, 0xbb, 0xcc, 0xdd]
+    dst.append(prefix[0..4]) catch { assert_msg(false, "append prefix"); return }
+    let clip = Some(SurfaceRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 })
+    match rec.bake_resolved_tape_for_theme_into(mut dst, 10.0, 20.0, clip, ThemePalette.Light) {
+        Err(TapeError.InvalidTape) => {},
+        _ => { assert_msg(false, label + ": expected InvalidTape") },
+    }
+    assert_slice_eq(dst.as_slice(), prefix[0..4], label + ": dst rollback")
+}
+
+@io
+fn test_bake_argc_gt_7_and_truncated_args() -> void {
+    // 1. Valid prefix op followed by header with argc == 8 (> 7)
+    let mut t_argc8 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc t_argc8"); return }
+    let empty_a: [0]u64 = []
+    assert_msg(tape_emit_op(mut t_argc8, OP_BEGIN_PATH, empty_a[0..0]).is_ok(), "emit begin")
+    let hdr_argc8: u32 = OP_RECT | (8 << 8)
+    assert_msg(tape_push_u32(mut t_argc8, hdr_argc8).is_ok(), "push hdr argc 8")
+    let mut i: i64 = 0
+    while i < 8 {
+        assert_msg(tape_push_u32(mut t_argc8, 0).is_ok(), "push arg")
+        i = i + 1
+    }
+    assert_bake_invalid_with_rollback(move t_argc8, "BAKE_ARGC_8")
+
+    // 2. argc == 255
+    let mut t_argc255 = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc t_argc255"); return }
+    let hdr_argc255: u32 = OP_RECT | (255 << 8)
+    assert_msg(tape_push_u32(mut t_argc255, hdr_argc255).is_ok(), "push hdr argc 255")
+    assert_bake_invalid_with_rollback(move t_argc255, "BAKE_ARGC_255")
+
+    // 3. argc == 4 but only 2 arg words present
+    let mut t_short_args = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc t_short_args"); return }
+    let hdr_argc4: u32 = OP_RECT | (4 << 8)
+    assert_msg(tape_push_u32(mut t_short_args, hdr_argc4).is_ok(), "push hdr argc 4")
+    assert_msg(tape_push_u32(mut t_short_args, 0).is_ok(), "push arg0")
+    assert_msg(tape_push_u32(mut t_short_args, 0).is_ok(), "push arg1")
+    assert_bake_invalid_with_rollback(move t_short_args, "BAKE_SHORT_ARGS")
+}
+
+@io
+fn test_bake_trailing_bytes_rejected() -> void {
+    let mut extra: i64 = 1
+    while extra <= 3 {
+        // After a valid op
+        let mut after_op = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc after_op"); return }
+        let empty_a: [0]u64 = []
+        assert_msg(tape_emit_op(mut after_op, OP_BEGIN_PATH, empty_a[0..0]).is_ok(), "emit begin")
+        let mut j: i64 = 0
+        while j < extra {
+            after_op.push_byte(builtin.lossy_to[u8](0x10 + j)) catch { assert_msg(false, "push trailing"); return }
+            j = j + 1
+        }
+        assert_bake_invalid_with_rollback(move after_op, "BAKE_TRAILING_AFTER_OP")
+
+        // Bare 1..3 bytes
+        let mut bare = Bytes.try_with_capacity(8) catch { assert_msg(false, "alloc bare"); return }
+        j = 0
+        while j < extra {
+            bare.push_byte(builtin.lossy_to[u8](0x40 + j)) catch { assert_msg(false, "push bare"); return }
+            j = j + 1
+        }
+        assert_bake_invalid_with_rollback(move bare, "BAKE_TRAILING_BARE")
+        extra = extra + 1
+    }
+}
+
+@io
+fn test_bake_paragraph_span_outline_forwarding() -> void {
+    let mut raw = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc raw"); return }
+    let outline: [13]u8 = [
+        0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x80, 0x41,
+        0x10, 0x01, 0x00, 0x10, 0x03,
+    ]
+    let p_args: [6]u64 = [
+        encode_slot_word(1),
+        encode_literal_word(12.5),
+        encode_literal_word(0.25),
+        encode_literal_word(0.5),
+        encode_literal_word(0.75),
+        encode_literal_word(1.0),
+    ]
+    assert_msg(tape_emit_op_flags(mut raw, OP_DRAW_PARAGRAPH_SPAN, 0, p_args[0..6]).is_ok(), "emit para")
+    assert_msg(tape_push_u32(mut raw, builtin.lossy_to[u32](13)).is_ok(), "emit blen")
+    raw.append(outline[0..13]) catch { assert_msg(false, "append outline"); return }
+    assert_msg(tape_emit_fill_color_slot(mut raw, ColorToken.Accent.slot()).is_ok(), "emit fill token")
+
+    let slots: [1]f32 = [42.25]
+    let rec = PaintRecording.from_raw_tape(move raw, slots[0..1], 400.0, 400.0)
+    let mut dst = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc dst"); return }
+    assert_msg(
+        rec.bake_resolved_tape_for_theme_into(mut dst, 0.0, 0.0, None, ThemePalette.Dark).is_ok(),
+        "bake paragraph span ok",
+    )
+
+    // Layout: OP_SAVE(4) + OP_DRAW_PARAGRAPH_SPAN(4 + 24 + 4 + 13 = 45) + OP_FILL_COLOR(4 + 16 = 20) + OP_RESTORE(4) = 73
+    let s = dst.as_slice()
+    let mut pos: i64 = 0
+    assert_eq(read_u32_or_fail(s, pos, "save hdr") & 255, OP_SAVE)
+    pos = pos + 4
+    let phdr = read_u32_or_fail(s, pos, "para hdr")
+    pos = pos + 4
+    assert_eq(phdr & 255, OP_DRAW_PARAGRAPH_SPAN)
+    assert_eq((phdr >> 8) & 255, builtin.lossy_to[u32](6))
+    let resolved_x = builtin.bitcast[f32](read_u32_or_fail(s, pos, "para x"))
+    assert_msg(resolved_x == 42.25, "paragraph animated x resolved")
+    pos = pos + 24
+    let blen = read_u32_or_fail(s, pos, "para blen")
+    pos = pos + 4
+    assert_eq(blen, builtin.lossy_to[u32](13))
+    assert_slice_eq(s[pos..pos + 13], outline[0..13], "baked paragraph outline bytes")
+    pos = pos + 13
+
+    let fhdr = read_u32_or_fail(s, pos, "fill hdr")
+    pos = pos + 4
+    assert_eq(fhdr & 255, OP_FILL_COLOR)
+    assert_eq((fhdr >> 8) & 255, builtin.lossy_to[u32](4))
+    assert_msg(!tape_has_color_token_flag((fhdr >> 24) & 255), "fill color token flag cleared")
+    let fr = builtin.bitcast[f32](read_u32_or_fail(s, pos, "fr"))
+    let fg = builtin.bitcast[f32](read_u32_or_fail(s, pos + 4, "fg"))
+    let fb = builtin.bitcast[f32](read_u32_or_fail(s, pos + 8, "fb"))
+    let fa = builtin.bitcast[f32](read_u32_or_fail(s, pos + 12, "fa"))
+    assert_eq(pack_rgba_f32(fr, fg, fb, fa), ColorToken.Accent.resolve(ThemePalette.Dark))
+    pos = pos + 16
+    assert_eq(read_u32_or_fail(s, pos, "restore hdr") & 255, OP_RESTORE)
+    pos = pos + 4
+    assert_eq(pos, s.len())
+
+    // Truncated paragraph payload -> InvalidTape + rollback
+    let mut bad_para = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc bad_para"); return }
+    let p_lit: [6]u64 = [0, 0, 0, 0, 0, 0]
+    assert_msg(tape_emit_op_flags(mut bad_para, OP_DRAW_PARAGRAPH_SPAN, 0, p_lit[0..6]).is_ok(), "emit bad para")
+    assert_msg(tape_push_u32(mut bad_para, builtin.lossy_to[u32](10)).is_ok(), "push blen 10")
+    let short_nine: [9]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    bad_para.append(short_nine[0..9]) catch { assert_msg(false, "append nine"); return }
+    assert_bake_invalid_with_rollback(move bad_para, "BAKE_PARA_TRUNCATED")
+}
+
+@io
+fn build_bitmap_tape(bw: u32, bh: u32, payload_bytes: i64) -> Bytes {
+    let mut buf = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc bmp"); return Bytes.new() }
+    let args: [4]u64 = [
+        encode_literal_word(10.0), encode_literal_word(20.0),
+        encode_literal_word(32.0), encode_literal_word(16.0),
+    ]
+    assert_msg(tape_emit_op(mut buf, OP_DRAW_BITMAP, args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut buf, bw).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut buf, bh).is_ok(), "push bh")
+    let mut i: i64 = 0
+    while i < payload_bytes {
+        buf.push_byte(0xff) catch { assert_msg(false, "push pixel"); return buf }
+        i = i + 1
+    }
+    return buf
+}
+
+@io
+fn test_bake_bitmap_overflow_zero_and_truncation() -> void {
+    // Overflow: 0x80000000 * 0x80000000 * 4 wraps to 0 in 64-bit math
+    let w_hi: u32 = 0x80000000
+    let h_hi: u32 = 0x80000000
+    assert_bake_invalid_with_rollback(build_bitmap_tape(w_hi, h_hi, 16), "BAKE_BMP_OV_ZERO")
+
+    // Overflow: 0x80000000 * 0x40000000 * 4 wraps to i64::MIN (negative)
+    let h_mid: u32 = 0x40000000
+    assert_bake_invalid_with_rollback(build_bitmap_tape(w_hi, h_mid, 16), "BAKE_BMP_OV_NEG")
+
+    // Zero dimensions rejected
+    assert_bake_invalid_with_rollback(build_bitmap_tape(0, 1, 4), "BAKE_BMP_ZERO_W")
+    assert_bake_invalid_with_rollback(build_bitmap_tape(1, 0, 4), "BAKE_BMP_ZERO_H")
+    assert_bake_invalid_with_rollback(build_bitmap_tape(0, 0, 0), "BAKE_BMP_ZERO_BOTH")
+
+    // Truncated pixels rejected
+    assert_bake_invalid_with_rollback(build_bitmap_tape(2, 2, 15), "BAKE_BMP_SHORT_2X2")
+    assert_bake_invalid_with_rollback(build_bitmap_tape(1, 1, 3), "BAKE_BMP_SHORT_1X1")
+
+    // Valid 2x1 bitmap succeeds
+    let valid_bmp = build_bitmap_tape(2, 1, 8)
+    let empty_slots: [0]f32 = []
+    let rec = PaintRecording.from_raw_tape(move valid_bmp, empty_slots[0..0], 400.0, 400.0)
+    let mut dst = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc dst"); return }
+    assert_msg(
+        rec.bake_resolved_tape_for_theme_into(mut dst, 0.0, 0.0, None, ThemePalette.Light).is_ok(),
+        "BAKE_BMP_VALID_2X1",
+    )
+    // OP_SAVE(4) + OP_DRAW_BITMAP(4 + 16 + 8 + 8 = 36) + OP_RESTORE(4) = 44
+    assert_eq(dst.len(), 44)
+}
+
+@io
+fn test_svg_ellipse_arc_bounds_and_cur_point() -> void {
+    // Simple SVG elliptical arc from (10, 20) to (60, 20) with rx=25, ry=15
+    let path1 = Path.from_svg("M 10 20 A 25 15 0 0 1 60 20", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_ARC_PARSE_1")
+        return
+    }
+    let b1 = path1.tight_bounds()
+    assert_msg(b1.w > 50.0, "SVG_ARC_BOUNDS_W")
+    assert_msg(b1.h > 0.0, "SVG_ARC_BOUNDS_H")
+    assert_msg(b1.x <= 10.0 && (b1.x + b1.w) >= 60.0, "SVG_ARC_BOUNDS_X_COVERS_ENDPOINTS")
+    assert_msg(b1.y <= 5.0 && (b1.y + b1.h) >= 35.0, "SVG_ARC_BOUNDS_Y_COVERS_EXCURSION")
+
+    // Arc followed by quadratic curve starting from updated current point (60, 20) to (100, 80)
+    let path2 = Path.from_svg("M 10 20 A 25 15 0 0 1 60 20 Q 90 10 100 80", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_ARC_PARSE_2")
+        return
+    }
+    let b2 = path2.tight_bounds()
+    assert_msg(b2.x <= 10.0 && (b2.x + b2.w) >= 100.0, "SVG_ARC_CUR_PT_X")
+    assert_msg(b2.y <= 5.0 && (b2.y + b2.h) >= 80.0, "SVG_ARC_CUR_PT_Y")
+}
+
+@io
+fn test_damage_empty_path_clip_and_stack_balance() -> void {
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }
+    let empty_slots: [0]f32 = []
+    let empty_a: [0]u64 = []
+    let zero_a: [1]u64 = [encode_literal_word(0.0)]
+
+    // 1. Empty-path OP_CLIP must set damage clip to empty rect (suppressing inner draw)
+    let mut t_empty_clip = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc t_empty_clip"); return }
+    assert_msg(tape_emit_op(mut t_empty_clip, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_msg(tape_emit_op(mut t_empty_clip, OP_BEGIN_PATH, empty_a[0..0]).is_ok(), "emit begin")
+    assert_msg(tape_emit_op(mut t_empty_clip, OP_CLIP, zero_a[0..1]).is_ok(), "emit empty clip")
+    emit_solid_rect(mut t_empty_clip, 20.0, 20.0, 40.0, 40.0)
+    assert_msg(tape_emit_op(mut t_empty_clip, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    let r_empty = compute_initial_tape_damage_slice(t_empty_clip.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "EMPTY_CLIP_INITIAL_OK")
+        return
+    }
+    assert_eq(r_empty.len(), 0)
+
+    // After restore, subsequent draw is NOT clipped out
+    emit_solid_rect(mut t_empty_clip, 100.0, 100.0, 30.0, 30.0)
+    let r_after = compute_initial_tape_damage_slice(t_empty_clip.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "EMPTY_CLIP_AFTER_RESTORE_OK")
+        return
+    }
+    assert_eq(r_after.len(), 1)
+    let d0 = r_after.index_get(0)
+    assert_msg(d0.x <= 100.0 && d0.y <= 100.0 && (d0.x + d0.w) >= 130.0 && (d0.y + d0.h) >= 130.0, "EMPTY_CLIP_AFTER_RESTORE_COV")
+
+    // 2. Empty-stack OP_RESTORE -> InvalidTape
+    let mut t_bare_restore = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc t_bare_restore"); return }
+    assert_msg(tape_emit_op(mut t_bare_restore, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    assert_damage_invalid_tape(
+        compute_initial_tape_damage_slice(t_bare_restore.as_slice(), empty_slots[0..0], vp),
+        "DMG_EMPTY_RESTORE_INIT",
+    )
+    assert_damage_invalid_tape(
+        compute_tape_damage_rects_slice(t_bare_restore.as_slice(), empty_slots[0..0], empty_slots[0..0], vp),
+        "DMG_EMPTY_RESTORE_INC",
+    )
+
+    // Extra OP_RESTORE after balanced pair -> InvalidTape
+    let mut t_extra_restore = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc t_extra_restore"); return }
+    assert_msg(tape_emit_op(mut t_extra_restore, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_msg(tape_emit_op(mut t_extra_restore, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore 1")
+    assert_msg(tape_emit_op(mut t_extra_restore, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore 2")
+    assert_damage_invalid_tape(
+        compute_initial_tape_damage_slice(t_extra_restore.as_slice(), empty_slots[0..0], vp),
+        "DMG_EXTRA_RESTORE",
+    )
+
+    // 3. Unclosed OP_SAVE at EOF -> InvalidTape
+    let mut t_unclosed_save = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc t_unclosed_save"); return }
+    assert_msg(tape_emit_op(mut t_unclosed_save, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    emit_solid_rect(mut t_unclosed_save, 10.0, 10.0, 20.0, 20.0)
+    assert_damage_invalid_tape(
+        compute_initial_tape_damage_slice(t_unclosed_save.as_slice(), empty_slots[0..0], vp),
+        "DMG_UNCLOSED_SAVE_INIT",
+    )
+    assert_damage_invalid_tape(
+        compute_tape_damage_rects_slice(t_unclosed_save.as_slice(), empty_slots[0..0], empty_slots[0..0], vp),
+        "DMG_UNCLOSED_SAVE_INC",
+    )
+
+    // Nested unclosed OP_SAVE (2 saves, 1 restore) -> InvalidTape
+    let mut t_nested_unclosed = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc t_nested_unclosed"); return }
+    assert_msg(tape_emit_op(mut t_nested_unclosed, OP_SAVE, empty_a[0..0]).is_ok(), "emit save 1")
+    assert_msg(tape_emit_op(mut t_nested_unclosed, OP_SAVE, empty_a[0..0]).is_ok(), "emit save 2")
+    assert_msg(tape_emit_op(mut t_nested_unclosed, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore 1")
+    assert_damage_invalid_tape(
+        compute_initial_tape_damage_slice(t_nested_unclosed.as_slice(), empty_slots[0..0], vp),
+        "DMG_NESTED_UNCLOSED_SAVE",
+    )
+}
+
+@io
+fn test_painter_negative_clip_rect_consistency() -> void {
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }
+    let empty_slots: [0]f32 = []
+
+    // Negative width clip: rect (100, 100, -40, 20) clamps to (100, 100, 0, 20) -> empty clip
+    let p0 = Painter.create(400.0, 400.0) catch { assert_msg(false, "create painter 0"); return }
+    let mut p1 = p0.with_clip_rect(SurfaceRect { x: 100.0, y: 100.0, w: -40.0, h: 20.0 }, |mut p: Painter| -> Painter {
+        p.draw_rect(SurfaceRect { x: 60.0, y: 100.0, w: 40.0, h: 20.0 }, Paint.fill(0xff0000ff))
+        return move p
+    })
+    let rec1 = p1.finish() catch { assert_msg(false, "finish painter 1"); return }
+    let dmg1 = rec1.damage_bounds()
+    assert_msg(dmg1.w == 0.0 && dmg1.h == 0.0, "NEG_W_CLIP_PAINTER_DAMAGE_EMPTY")
+    let tape1 = rec1.into_tape_bytes() catch { assert_msg(false, "into tape 1"); return }
+    let tape_dmg1 = compute_initial_tape_damage_slice(tape1.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "NEG_W_CLIP_TAPE_DAMAGE_OK")
+        return
+    }
+    assert_eq(tape_dmg1.len(), 0)
+
+    // Negative height clip: rect (100, 100, 40, -20) clamps to (100, 100, 40, 0) -> empty clip
+    let p2_init = Painter.create(400.0, 400.0) catch { assert_msg(false, "create painter 2"); return }
+    let mut p2 = p2_init.with_clip_rect(SurfaceRect { x: 100.0, y: 100.0, w: 40.0, h: -20.0 }, |mut p: Painter| -> Painter {
+        p.draw_rect(SurfaceRect { x: 100.0, y: 80.0, w: 40.0, h: 20.0 }, Paint.fill(0x00ff00ff))
+        return move p
+    })
+    let rec2 = p2.finish() catch { assert_msg(false, "finish painter 2"); return }
+    let dmg2 = rec2.damage_bounds()
+    assert_msg(dmg2.w == 0.0 && dmg2.h == 0.0, "NEG_H_CLIP_PAINTER_DAMAGE_EMPTY")
+    let tape2 = rec2.into_tape_bytes() catch { assert_msg(false, "into tape 2"); return }
+    let tape_dmg2 = compute_initial_tape_damage_slice(tape2.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "NEG_H_CLIP_TAPE_DAMAGE_OK")
+        return
+    }
+    assert_eq(tape_dmg2.len(), 0)
+}
+
+@io
+fn test_svg_ellipse_arc_f66_scaling_and_close_path_reset() -> void {
+    let vp = TapeRect { x: -1000.0, y: -1000.0, w: 2000.0, h: 2000.0 }
+    let empty_slots: [0]f32 = []
+
+    // 1. SVG F.6.6 out-of-range radius scaling: rx=1, ry=1, chord=100 -> scale=50, reaches y=+/-50
+    let p_semi = Path.from_svg("M 0 0 A 1 1 0 0 1 100 0", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_F66_SEMI_PARSE")
+        return
+    }
+    let b_semi = p_semi.tight_bounds()
+    assert_msg(b_semi.x <= 0.0 && (b_semi.x + b_semi.w) >= 100.0, "SVG_F66_SEMI_X")
+    assert_msg(b_semi.y <= -50.0 && (b_semi.y + b_semi.h) >= 50.0, "SVG_F66_SEMI_Y")
+
+    let mut painter_semi = Painter.create(600.0, 600.0) catch { assert_msg(false, "painter semi"); return }
+    painter_semi = painter_semi.with_transform(
+        Affine2D.translate(100.0, 100.0),
+        |mut p: Painter| -> Painter {
+            let pp = Path.from_svg("M 0 0 A 1 1 0 0 1 100 0", PathFillRule.NonZero) catch {
+                assert_msg(false, "SVG_F66_SEMI_PARSE_2")
+                return move p
+            }
+            p.draw_path(pp, Paint.fill(0xff0000ff))
+            return move p
+        },
+    )
+    let rec_semi = painter_semi.finish() catch { assert_msg(false, "finish semi"); return }
+    let tape_semi = rec_semi.into_tape_bytes() catch { assert_msg(false, "tape semi"); return }
+    let dmg_semi = compute_initial_tape_damage_slice(tape_semi.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "DMG_F66_SEMI_OK")
+        return
+    }
+    assert_eq(dmg_semi.len(), 1)
+    let ds0 = dmg_semi.index_get(0)
+    assert_msg(ds0.y <= 50.0 && (ds0.y + ds0.h) >= 150.0, "DMG_F66_SEMI_Y_COV")
+
+    // 2. Anisotropic F.6.6 scaling: rx=1, ry=10, chord=100 -> scale=50, ry'=500, reaches y=+/-500
+    let p_aniso = Path.from_svg("M 0 0 A 1 10 0 0 1 100 0", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_F66_ANISO_PARSE")
+        return
+    }
+    let b_aniso = p_aniso.tight_bounds()
+    assert_msg(b_aniso.y <= -500.0 && (b_aniso.y + b_aniso.h) >= 500.0, "SVG_F66_ANISO_Y")
+
+    // 3. Large-arc anisotropic ellipse (l <= 1, rx=50, ry=5, large_arc=1): spans 2*rx=100 to x=200
+    let p_large = Path.from_svg("M 100 100 A 50 5 0 1 1 100 101", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_LARGE_ARC_PARSE")
+        return
+    }
+    let b_large = p_large.tight_bounds()
+    assert_msg((b_large.x + b_large.w) >= 200.0, "SVG_LARGE_ARC_X_COV")
+
+    let mut painter_large = Painter.create(400.0, 400.0) catch { assert_msg(false, "painter large"); return }
+    painter_large.draw_path(p_large, Paint.fill(0x00ff00ff))
+    let rec_large = painter_large.finish() catch { assert_msg(false, "finish large"); return }
+    let tape_large = rec_large.into_tape_bytes() catch { assert_msg(false, "tape large"); return }
+    let dmg_large = compute_initial_tape_damage_slice(tape_large.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "DMG_LARGE_ARC_OK")
+        return
+    }
+    assert_eq(dmg_large.len(), 1)
+    let dl0 = dmg_large.index_get(0)
+    assert_msg((dl0.x + dl0.w) >= 200.0, "DMG_LARGE_ARC_X_COV")
+
+    // 4. OP_CLOSE_PATH (Z) must reset current point to subpath start before Q / A
+    let p_zq = Path.from_svg("M 100 100 L 0 0 Z Q 150 100 100 100", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_ZQ_PARSE")
+        return
+    }
+    let b_zq = p_zq.tight_bounds()
+    assert_msg((b_zq.x + b_zq.w) >= 125.0, "SVG_ZQ_EXTREMA_X")
+
+    let mut painter_zq = Painter.create(400.0, 400.0) catch { assert_msg(false, "painter zq"); return }
+    painter_zq.draw_path(p_zq, Paint.fill(0x0000ffff))
+    let rec_zq = painter_zq.finish() catch { assert_msg(false, "finish zq"); return }
+    let tape_zq = rec_zq.into_tape_bytes() catch { assert_msg(false, "tape zq"); return }
+    let dmg_zq = compute_initial_tape_damage_slice(tape_zq.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "DMG_ZQ_OK")
+        return
+    }
+    assert_eq(dmg_zq.len(), 1)
+    let dzq0 = dmg_zq.index_get(0)
+    assert_msg((dzq0.x + dzq0.w) >= 125.0, "DMG_ZQ_EXTREMA_X")
+
+    let p_za = Path.from_svg("M 100 100 L 0 0 Z A 1 1 0 0 1 200 100", PathFillRule.NonZero) catch {
+        assert_msg(false, "SVG_ZA_PARSE")
+        return
+    }
+    let b_za = p_za.tight_bounds()
+    assert_msg((b_za.x + b_za.w) >= 200.0 && b_za.y <= 50.0 && (b_za.y + b_za.h) >= 150.0, "SVG_ZA_BOUNDS")
+}
+
+@io
+fn test_bake_stack_escape_and_invalid_op_validation() -> void {
+    let empty_a: [0]u64 = []
+    let mask_a: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(100.0), encode_literal_word(0.0),
+    ]
+
+    // 1. Clip/offset escape attack: [OP_RESTORE, <draw>, OP_SAVE]
+    let mut t_escape = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc escape"); return }
+    assert_msg(tape_emit_op(mut t_escape, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    emit_solid_rect(mut t_escape, 0.0, 0.0, 400.0, 400.0)
+    assert_msg(tape_emit_op(mut t_escape, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_bake_invalid_with_rollback(move t_escape, "BAKE_CLIP_ESCAPE")
+
+    // 2. Unclosed OP_SAVE inside recording
+    let mut t_unclosed_save = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc unclosed save"); return }
+    assert_msg(tape_emit_op(mut t_unclosed_save, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_bake_invalid_with_rollback(move t_unclosed_save, "BAKE_UNCLOSED_SAVE")
+
+    // 3. Cross-depth OP_RESTORE across OP_PUSH_LINEAR_MASK
+    let mut t_cross_restore = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc cross restore"); return }
+    assert_msg(tape_emit_op(mut t_cross_restore, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_msg(tape_emit_op(mut t_cross_restore, OP_PUSH_LINEAR_MASK, mask_a[0..4]).is_ok(), "emit mask")
+    assert_msg(tape_emit_op(mut t_cross_restore, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    assert_msg(tape_emit_op(mut t_cross_restore, OP_POP_MASK, empty_a[0..0]).is_ok(), "emit pop mask")
+    assert_bake_invalid_with_rollback(move t_cross_restore, "BAKE_CROSS_RESTORE_MASK")
+
+    // 4. Cross-depth OP_POP_MASK across OP_SAVE
+    let mut t_cross_pop = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc cross pop"); return }
+    assert_msg(tape_emit_op(mut t_cross_pop, OP_PUSH_LINEAR_MASK, mask_a[0..4]).is_ok(), "emit mask")
+    assert_msg(tape_emit_op(mut t_cross_pop, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_msg(tape_emit_op(mut t_cross_pop, OP_POP_MASK, empty_a[0..0]).is_ok(), "emit pop mask")
+    assert_msg(tape_emit_op(mut t_cross_pop, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    assert_bake_invalid_with_rollback(move t_cross_pop, "BAKE_CROSS_POP_MASK")
+
+    // 5. Mask depth > 16 rejected
+    let mut t_deep_mask = Bytes.try_with_capacity(512) catch { assert_msg(false, "alloc deep mask"); return }
+    let mut m: i64 = 0
+    while m < 17 {
+        assert_msg(tape_emit_op(mut t_deep_mask, OP_PUSH_LINEAR_MASK, mask_a[0..4]).is_ok(), "emit deep mask")
+        m = m + 1
+    }
+    m = 0
+    while m < 17 {
+        assert_msg(tape_emit_op(mut t_deep_mask, OP_POP_MASK, empty_a[0..0]).is_ok(), "emit deep pop")
+        m = m + 1
+    }
+    assert_bake_invalid_with_rollback(move t_deep_mask, "BAKE_MASK_DEPTH_17")
+
+    // 6. Unknown opcode 255 rejected
+    let mut t_bad_op = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc bad op"); return }
+    assert_msg(tape_push_u32(mut t_bad_op, builtin.lossy_to[u32](255)).is_ok(), "push op 255")
+    assert_bake_invalid_with_rollback(move t_bad_op, "BAKE_UNKNOWN_OP")
+
+    // 7. Wrong argc for OP_DRAW_BITMAP (argc == 0) and OP_DRAW_PARAGRAPH_SPAN (argc == 1)
+    let mut t_bad_bmp_argc = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc bad bmp argc"); return }
+    assert_msg(tape_push_u32(mut t_bad_bmp_argc, OP_DRAW_BITMAP).is_ok(), "push bmp argc 0")
+    assert_bake_invalid_with_rollback(move t_bad_bmp_argc, "BAKE_BAD_BMP_ARGC")
+
+    let mut t_bad_para_argc = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc bad para argc"); return }
+    assert_msg(tape_push_u32(mut t_bad_para_argc, OP_DRAW_PARAGRAPH_SPAN | (1 << 8)).is_ok(), "push para argc 1")
+    assert_msg(tape_push_u32(mut t_bad_para_argc, 0).is_ok(), "push para arg0")
+    assert_bake_invalid_with_rollback(move t_bad_para_argc, "BAKE_BAD_PARA_ARGC")
+
+    // 8. Residual TAPE_FLAG_COLOR_TOKEN on non-color opcode OP_RECT rejected
+    let mut t_bad_flag = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc bad flag"); return }
+    let r4: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(10.0), encode_literal_word(10.0),
+    ]
+    assert_msg(tape_emit_op_flags(mut t_bad_flag, OP_RECT, TAPE_FLAG_COLOR_TOKEN, r4[0..4]).is_ok(), "emit rect token flag")
+    assert_bake_invalid_with_rollback(move t_bad_flag, "BAKE_RESIDUAL_COLOR_TOKEN_FLAG")
+
+    // 9. anim_mask set on color token slot argument of OP_FILL_COLOR rejected
+    let mut t_anim_tok = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc anim tok"); return }
+    let hdr_anim_tok: u32 = OP_FILL_COLOR | (1 << 8) | (1 << 16) | (TAPE_FLAG_COLOR_TOKEN << 24)
+    assert_msg(tape_push_u32(mut t_anim_tok, hdr_anim_tok).is_ok(), "push hdr anim tok")
+    assert_msg(tape_push_u32(mut t_anim_tok, ColorToken.Accent.slot()).is_ok(), "push slot")
+    assert_bake_invalid_with_rollback(move t_anim_tok, "BAKE_ANIM_ON_COLOR_TOKEN")
+
+    // 10. NaN animated slot value rejected with InvalidSlot + rollback
+    let mut t_nan_slot = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc nan slot"); return }
+    let tr2: [2]u64 = [encode_slot_word(1), encode_literal_word(0.0)]
+    assert_msg(tape_emit_op(mut t_nan_slot, OP_TRANSLATE, tr2[0..2]).is_ok(), "emit anim translate")
+    let nan_f32: f32 = builtin.bitcast[f32](0x7fc00000 as u32)
+    let nan_slots: [1]f32 = [nan_f32]
+    let rec_nan = PaintRecording.from_raw_tape(move t_nan_slot, nan_slots[0..1], 400.0, 400.0)
+    let mut dst_nan = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc dst_nan"); return }
+    let prefix: [4]u8 = [0x11, 0x22, 0x33, 0x44]
+    dst_nan.append(prefix[0..4]) catch { assert_msg(false, "append prefix"); return }
+    match rec_nan.bake_resolved_tape_for_theme_into(mut dst_nan, 0.0, 0.0, None, ThemePalette.Light) {
+        Err(TapeError.InvalidSlot) => {},
+        _ => { assert_msg(false, "BAKE_NAN_SLOT_INVALID") },
+    }
+    assert_slice_eq(dst_nan.as_slice(), prefix[0..4], "BAKE_NAN_SLOT_ROLLBACK")
+
+    // 11. Balanced nested OP_SAVE + OP_PUSH_LINEAR_MASK + OP_POP_MASK + OP_RESTORE succeeds
+    let mut t_ok = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc ok"); return }
+    assert_msg(tape_emit_op(mut t_ok, OP_SAVE, empty_a[0..0]).is_ok(), "emit save")
+    assert_msg(tape_emit_op(mut t_ok, OP_PUSH_LINEAR_MASK, mask_a[0..4]).is_ok(), "emit mask")
+    emit_solid_rect(mut t_ok, 10.0, 10.0, 20.0, 20.0)
+    assert_msg(tape_emit_op(mut t_ok, OP_POP_MASK, empty_a[0..0]).is_ok(), "emit pop")
+    assert_msg(tape_emit_op(mut t_ok, OP_RESTORE, empty_a[0..0]).is_ok(), "emit restore")
+    let empty_slots: [0]f32 = []
+    let rec_ok = PaintRecording.from_raw_tape(move t_ok, empty_slots[0..0], 400.0, 400.0)
+    let mut dst_ok = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc dst_ok"); return }
+    assert_msg(
+        rec_ok.bake_resolved_tape_for_theme_into(mut dst_ok, 0.0, 0.0, None, ThemePalette.Light).is_ok(),
+        "BAKE_BALANCED_MASK_OK",
+    )
+}
+
+@io
+fn test_nan_clip_rect_sanitized() -> void {
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }
+    let empty_slots: [0]f32 = []
+    let nan_f32: f32 = builtin.bitcast[f32](0x7fc00000 as u32)
+
+    // 1. Painter.with_clip_rect with NaN width
+    let p0 = Painter.create(400.0, 400.0) catch { assert_msg(false, "create painter nan w"); return }
+    let mut p1 = p0.with_clip_rect(SurfaceRect { x: 10.0, y: 10.0, w: nan_f32, h: 20.0 }, |mut p: Painter| -> Painter {
+        p.draw_rect(SurfaceRect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }, Paint.fill(0xff0000ff))
+        return move p
+    })
+    let rec1 = p1.finish() catch { assert_msg(false, "finish nan w"); return }
+    let dmg1 = rec1.damage_bounds()
+    assert_msg(dmg1.w == 0.0 && dmg1.h == 0.0, "NAN_W_CLIP_PAINTER_EMPTY")
+    let tape1 = rec1.into_tape_bytes() catch { assert_msg(false, "tape nan w"); return }
+    let td1 = compute_initial_tape_damage_slice(tape1.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "NAN_W_CLIP_TAPE_DAMAGE_OK")
+        return
+    }
+    assert_eq(td1.len(), 0)
+
+    // 2. Painter.with_clip_rect with NaN x
+    let p2_init = Painter.create(400.0, 400.0) catch { assert_msg(false, "create painter nan x"); return }
+    let mut p2 = p2_init.with_clip_rect(SurfaceRect { x: nan_f32, y: 10.0, w: 20.0, h: 20.0 }, |mut p: Painter| -> Painter {
+        p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, Paint.fill(0x00ff00ff))
+        return move p
+    })
+    let rec2 = p2.finish() catch { assert_msg(false, "finish nan x"); return }
+    let dmg2 = rec2.damage_bounds()
+    assert_msg(dmg2.w == 0.0 && dmg2.h == 0.0, "NAN_X_CLIP_PAINTER_EMPTY")
+    let tape2 = rec2.into_tape_bytes() catch { assert_msg(false, "tape nan x"); return }
+    let td2 = compute_initial_tape_damage_slice(tape2.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "NAN_X_CLIP_TAPE_DAMAGE_OK")
+        return
+    }
+    assert_eq(td2.len(), 0)
+
+    // 3. bake_resolved_tape_for_theme_into with NaN clip_rect width -> sanitized empty clip
+    let mut raw = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc raw nan clip"); return }
+    emit_solid_rect(mut raw, 10.0, 10.0, 20.0, 20.0)
+    let rec3 = PaintRecording.from_raw_tape(move raw, empty_slots[0..0], 400.0, 400.0)
+    let mut dst3 = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc dst3"); return }
+    let nan_clip = Some(SurfaceRect { x: 10.0, y: 10.0, w: nan_f32, h: 20.0 })
+    assert_msg(
+        rec3.bake_resolved_tape_for_theme_into(mut dst3, 0.0, 0.0, nan_clip, ThemePalette.Light).is_ok(),
+        "BAKE_NAN_CLIP_OK",
+    )
+    let td3 = compute_initial_tape_damage_slice(dst3.as_slice(), empty_slots[0..0], vp) catch {
+        assert_msg(false, "BAKE_NAN_CLIP_DAMAGE_OK")
+        return
+    }
+    assert_eq(td3.len(), 0)
+}
+
+@test
+@io
+fn test_ui_render_hardening_suite() -> void {
+    test_bake_argc_gt_7_and_truncated_args()
+    test_bake_trailing_bytes_rejected()
+    test_bake_paragraph_span_outline_forwarding()
+    test_bake_bitmap_overflow_zero_and_truncation()
+    test_svg_ellipse_arc_bounds_and_cur_point()
+    test_svg_ellipse_arc_f66_scaling_and_close_path_reset()
+    test_bake_stack_escape_and_invalid_op_validation()
+    test_damage_empty_path_clip_and_stack_balance()
+    test_painter_negative_clip_rect_consistency()
+    test_nan_clip_rect_sanitized()
+}
+
+@io
+fn main() -> void {
+    test_ui_render_hardening_suite()
+    println("ui_render_hardening PASS")
+}
