@@ -14,10 +14,12 @@
 //!    preserving queued clicks under capacity pressure and discarding on shutdown.
 package tests.pure_kova.test_resource_lifecycle
 
+import rt.atomic.{atomic_fetch_add_usize}
 import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
-import std.sync.{Completion}
-import std.task.{monotonic_now_ns, worker_index}
+import std.sync.{Channel, Completion}
+import std.task.{TaskScope, monotonic_now_ns, worker_index}
 import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.binding.{UiScope, EventCtx}
@@ -31,6 +33,7 @@ import x.ui.resource.{
     ResourceHost,
     ResourceJob,
     ResourceLoader,
+    ResourceState,
     ResourceStatus,
 }
 import x.app.scope.{OwnerJob}
@@ -331,6 +334,323 @@ fn test_refresh_deferred_queue_and_capacity_preservation(write: WriteCtx) -> voi
     }))
 }
 
+
+@unique
+struct UniquePendingJob {
+    tag: String,
+    drops: usize,
+}
+
+impl Drop for UniquePendingJob {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_usize(self.drops, 1)
+    }
+}
+
+impl ResourceJob for UniquePendingJob {
+    type Output = String
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        return Some(Ok("unique:" + self.tag))
+    }
+}
+
+@unique
+struct UniqueInput {
+    tag: String,
+    drops: usize,
+}
+
+impl Drop for UniqueInput {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_usize(self.drops, 1)
+    }
+}
+
+struct UniqueInputLoader {}
+
+impl ResourceLoader for UniqueInputLoader {
+    type Input = UniqueInput
+    type Output = String
+    type Error = String
+
+    @io
+    fn load(self, input: UniqueInput) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        return Some(Ok("uinput:" + input.tag))
+    }
+}
+
+struct GatedResourceJob {
+    entered: Completion,
+    release: Completion,
+    finishing: Completion,
+    tag: String,
+}
+
+impl ResourceJob for GatedResourceJob {
+    type Output = String
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        self.entered.complete()
+        let _waited = self.release.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok()
+        self.finishing.complete()
+        return Some(Ok("gated:" + self.tag))
+    }
+}
+
+@io
+fn test_failed_deferred_launch_recovers_loading_and_preserves_inflight(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    // 1. Launcher returning false on Idle resource releases @unique arg and stays Idle.
+    let mut host = ResourceHost[String, String].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let res = host.bind(page)
+    let last_status = UnsafeCell[i64].new(-1)
+    let last_loading = UnsafeCell[bool].new(true)
+    let Some(sub_status) = page.subscribe(res.status_signal(), |_ctx: EventCtx, code: i64| {
+        last_status.set(code)
+    }) else { assert(false); return }
+    let Some(sub_loading) = page.subscribe(res.is_loading_signal(), |_ctx: EventCtx, loading: bool| {
+        last_loading.set(loading)
+    }) else { assert(false); return }
+    defer {
+        let _ = sub_status.cancel()
+        let _ = sub_loading.cancel()
+    }
+
+    let failing_trig = res.trigger_with_launcher[UniquePendingJob](
+        |_tasks: TaskScope, _replies: Channel[ResourceState[String, String]]| -> bool {
+            return false
+        },
+    )
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(failing_trig, UniquePendingJob { tag: "fail_idle", drops: drops }))
+    }))
+    assert_eq(host.queued(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+
+    let _ = host.frame(4)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert(res.is_idle())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+
+    // 2. Old task discarded while new deferred launcher is queued, then new launcher fails:
+    //    must recover Manager state and reactive signals from Loading back to Idle.
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+
+    assert(host.run_latest(res, GatedResourceJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "old_loading",
+    }))
+    assert(entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(res.is_loading())
+    let mut graph = write
+    let _ = graph.flush_frame()
+    assert_eq(last_status.get(), RESOURCE_STATUS_LOADING)
+    assert(last_loading.get())
+
+    // Queue failing deferred launch while capacity (1) is saturated.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(failing_trig, UniquePendingJob { tag: "fail_after_discard", drops: drops }))
+    }))
+    assert_eq(host.queued(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+
+    // Let old job finish, then drain: old job is discarded, new launcher fails -> recovers to Idle.
+    release.complete()
+    assert(finishing.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(host.drain_until(4, 5000000000))
+    assert_eq(host.discarded(), 1)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+    assert(res.is_idle())
+    assert_eq(res.status().to_code(), RESOURCE_STATUS_IDLE)
+    if let Some(mgr_status) = host.status(res) {
+        assert(mgr_status.is_idle())
+    } else {
+        assert(false)
+    }
+    let _ = graph.flush_frame()
+    assert_eq(last_status.get(), RESOURCE_STATUS_IDLE)
+    assert(!last_loading.get())
+
+    assert(host.shutdown(5000000000))
+
+    // 3. Failed deferred launcher MUST NOT reset Loading to Idle while another pending job
+    //    is still in-flight for the same resource (`pending_for(id) > 0`).
+    let mut host2 = ResourceHost[String, String].new(2, 2)
+    defer host2.destroy()
+
+    let res2 = host2.bind(page)
+    let failing_trig2 = res2.trigger_with_launcher[UniquePendingJob](
+        |_tasks: TaskScope, _replies: Channel[ResourceState[String, String]]| -> bool {
+            return false
+        },
+    )
+    let entered2 = Completion.new()
+    defer entered2.destroy()
+    let release2 = Completion.new()
+    defer release2.destroy()
+    let finishing2 = Completion.new()
+    defer finishing2.destroy()
+
+    assert(host2.run_latest(res2, GatedResourceJob {
+        entered: entered2,
+        release: release2,
+        finishing: finishing2,
+        tag: "still_inflight",
+    }))
+    assert(entered2.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(res2.is_loading())
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(failing_trig2, UniquePendingJob { tag: "fail_while_pending", drops: drops }))
+    }))
+    assert_eq(host2.queued(), 1)
+
+    // With capacity 2 and 1 in-flight job, launch_deferred runs immediately and fails,
+    // dropping the failed pending arg while keeping res2 Loading until the in-flight job settles.
+    let _ = host2.frame(4)
+    assert_eq(host2.queued(), 0)
+    assert_eq(host2.pending(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+    assert(res2.is_loading())
+
+    // Once the in-flight job finishes and is discarded, res2 settles cleanly to Idle.
+    release2.complete()
+    assert(finishing2.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(host2.drain_until(4, 5000000000))
+    assert(res2.is_idle())
+    assert_eq(host2.pending(), 0)
+    assert(host2.shutdown(5000000000))
+}
+
+@io
+fn test_unique_pending_arg_release_across_overrides_cancel_reset_and_retire(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut host = ResourceHost[String, String].new(2, 8)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let res = host.bind(page)
+    let trig_u = res.trigger[UniquePendingJob]()
+    let trig_id = res.trigger[SearchById]()
+    let bound_dir = BoundResource[String, String, String].from_loader(res, DirectoryLoader { prefix: "dir" })
+    let bound_u = BoundResource[UniqueInput, String, String].from_loader(res, UniqueInputLoader {})
+
+    // 1. Same-trigger supersession drops previous @unique arg immediately.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "u1", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "u2", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    }))
+
+    // 2. Heterogeneous ResourceTrigger override releases old trigger's @unique arg,
+    //    preserving the latest trigger's arg to execute cleanly.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_id, SearchById { id: 99 }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |v: String| -> String { return v }) ?? "", "id:99")
+
+    // 3. BoundResource overriding ResourceTrigger releases old trigger's @unique arg.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "u3", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+        assert(ctx.run_latest_input(bound_dir, "hello"))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |v: String| -> String { return v }) ?? "", "dir:hello")
+
+    // 4. ResourceTrigger overriding BoundResource[UniqueInput] releases old @unique input.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(bound_u, UniqueInput { tag: "in4", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+        assert(ctx.run_latest(trig_id, SearchById { id: 7 }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 4)
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |v: String| -> String { return v }) ?? "", "id:7")
+
+    // 5. EventCtx.cancel_resource and reset_resource release pending @unique args immediately.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "u5_cancel", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 4)
+        assert(ctx.cancel_resource(res))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 5)
+    }))
+    assert(host.drain_until(4, 5000000000))
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "u6_reset", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 5)
+        assert(ctx.reset_resource(res))
+        assert_eq(atomic_fetch_add_usize(drops, 0), 6)
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_idle())
+
+    // 6. Scope retire releases queued @unique arg without launching.
+    let ephemeral = UiScope.mount(write)
+    let eph_res = host.bind(ephemeral)
+    let eph_trig = eph_res.trigger[UniquePendingJob]()
+    assert(ephemeral.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(eph_trig, UniquePendingJob { tag: "u7_retire", drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 6)
+    ephemeral.close()
+    assert_eq(host.frame(4), 0)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 7)
+    assert_eq(host.queued(), 0)
+    assert(host.status(eph_res).is_none())
+
+    // 7. Normal launch settlement consumes and drops @unique arg exactly once.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "ok8", drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 7)
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |v: String| -> String { return v }) ?? "", "unique:ok8")
+    assert_eq(atomic_fetch_add_usize(drops, 0), 8)
+
+    assert(host.shutdown(5000000000))
+}
+
 fn main() -> void {
     let arena = ArenaMgr.new(ByteSize.b(2097152))
     defer arena.destroy()
@@ -339,6 +659,8 @@ fn main() -> void {
         graph.with_write(|write: WriteCtx| {
             test_resource_states_and_deferred_button_closures(write)
             test_refresh_deferred_queue_and_capacity_preservation(write)
+            test_failed_deferred_launch_recovers_loading_and_preserves_inflight(write)
+            test_unique_pending_arg_release_across_overrides_cancel_reset_and_retire(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
         })
