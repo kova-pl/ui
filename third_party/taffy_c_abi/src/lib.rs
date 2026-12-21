@@ -315,6 +315,19 @@ impl TaffyTreeHandle {
         KOVA_TAFFY_OK
     }
 
+    fn set_visible(&mut self, node_id: u64, visible: bool) -> i32 {
+        if !self.id_to_node.contains_key(&node_id) {
+            return KOVA_TAFFY_ERR_NOT_FOUND;
+        }
+        let entry = self.meta.entry(node_id).or_default();
+        if visible {
+            entry.flags |= KOVA_TAFFY_BOX_FLAG_VISIBLE;
+        } else {
+            entry.flags &= !KOVA_TAFFY_BOX_FLAG_VISIBLE;
+        }
+        KOVA_TAFFY_OK
+    }
+
     fn set_grid_rows(&mut self, node_id: u64, grid_rows: u32) -> i32 {
         let Some(&node) = self.id_to_node.get(&node_id) else {
             return KOVA_TAFFY_ERR_NOT_FOUND;
@@ -506,17 +519,23 @@ fn sanitize_non_neg(v: f32) -> f32 {
 }
 
 fn dim_from_c(d: LayoutDimC) -> Dimension {
+    if !d.value.is_finite() || d.value < 0.0 {
+        return Dimension::auto();
+    }
     match d.kind {
-        1 => Dimension::length(sanitize_finite(d.value)),
-        2 => Dimension::percent(sanitize_finite(d.value)),
+        1 => Dimension::length(d.value),
+        2 => Dimension::percent(d.value),
         _ => Dimension::auto(),
     }
 }
 
 fn lpa_from_c(d: LayoutDimC) -> LengthPercentageAuto {
+    if !d.value.is_finite() || d.value < 0.0 {
+        return LengthPercentageAuto::auto();
+    }
     match d.kind {
-        1 => LengthPercentageAuto::length(sanitize_finite(d.value)),
-        2 => LengthPercentageAuto::percent(sanitize_finite(d.value)),
+        1 => LengthPercentageAuto::length(d.value),
+        2 => LengthPercentageAuto::percent(d.value),
         _ => LengthPercentageAuto::auto(),
     }
 }
@@ -778,6 +797,21 @@ pub extern "C" fn kova_taffy_set_clips_children(
     }
     catch_unwind(AssertUnwindSafe(|| unsafe {
         (*h).set_clips_children(node_id, clips != 0)
+    }))
+    .unwrap_or(KOVA_TAFFY_ERR_PANIC)
+}
+
+#[no_mangle]
+pub extern "C" fn kova_taffy_set_visible(
+    h: *mut TaffyTreeHandle,
+    node_id: u64,
+    visible: u8,
+) -> i32 {
+    if h.is_null() {
+        return KOVA_TAFFY_ERR_NULL;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (*h).set_visible(node_id, visible != 0)
     }))
     .unwrap_or(KOVA_TAFFY_ERR_PANIC)
 }
@@ -1061,6 +1095,137 @@ mod tests {
         assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
         assert_eq!(b2.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE);
         assert_eq!(b2.z_index, 7);
+
+        kova_taffy_free(h);
+    }
+
+    fn pct(v: f32) -> LayoutDimC {
+        LayoutDimC { kind: 2, _pad0: 0, _pad1: 0, _pad2: 0, value: v }
+    }
+
+    #[test]
+    fn dim_and_lpa_sanitize_non_finite_and_negative_to_auto() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.001, -50.0] {
+            assert_eq!(dim_from_c(pts(bad)), Dimension::auto());
+            assert_eq!(dim_from_c(pct(bad)), Dimension::auto());
+            assert_eq!(lpa_from_c(pts(bad)), LengthPercentageAuto::auto());
+            assert_eq!(lpa_from_c(pct(bad)), LengthPercentageAuto::auto());
+        }
+
+        // Legal finite non-negative points and percent values stay intact.
+        assert_eq!(dim_from_c(pts(0.0)), Dimension::length(0.0));
+        assert_eq!(dim_from_c(pts(120.0)), Dimension::length(120.0));
+        assert_eq!(dim_from_c(pct(0.0)), Dimension::percent(0.0));
+        assert_eq!(dim_from_c(pct(0.5)), Dimension::percent(0.5));
+        assert_eq!(lpa_from_c(pts(0.0)), LengthPercentageAuto::length(0.0));
+        assert_eq!(lpa_from_c(pts(80.0)), LengthPercentageAuto::length(80.0));
+        assert_eq!(lpa_from_c(pct(0.0)), LengthPercentageAuto::percent(0.0));
+        assert_eq!(lpa_from_c(pct(0.25)), LengthPercentageAuto::percent(0.25));
+
+        // End-to-end layout check: invalid dimensions fall back to auto() rather than 0.0 or negative.
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+
+        let nan_w = LayoutStyleC { display: 1, width: pts(f32::NAN), height: pts(20.0), ..Default::default() };
+        let inf_w = LayoutStyleC { display: 1, width: pts(f32::INFINITY), height: pts(20.0), ..Default::default() };
+        let neg_pts = LayoutStyleC { display: 1, width: pts(-50.0), height: pts(20.0), ..Default::default() };
+        let neg_pct = LayoutStyleC { display: 1, width: pct(-0.25), height: pts(20.0), ..Default::default() };
+        let bad_bounds = LayoutStyleC {
+            display: 1,
+            width: pts(90.0),
+            height: pts(20.0),
+            min_width: pts(-30.0),
+            max_width: pts(f32::NAN),
+            min_height: pct(-0.5),
+            max_height: pts(f32::INFINITY),
+            ..Default::default()
+        };
+        let valid_pct = LayoutStyleC { display: 1, width: pct(0.5), height: pts(0.0), ..Default::default() };
+
+        assert_eq!(kova_taffy_new_leaf(h, 2, &nan_w), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 3, &inf_w), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 4, &neg_pts), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 5, &neg_pct), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 6, &bad_bounds), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 7, &valid_pct), KOVA_TAFFY_OK);
+
+        let root = LayoutStyleC { display: 1, width: pts(200.0), height: pts(200.0), ..Default::default() };
+        let kids = [2u64, 3, 4, 5, 6, 7];
+        assert_eq!(kova_taffy_new_with_children(h, 1, &root, kids.as_ptr(), kids.len()), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_compute_layout(h, 1, 200.0, 200.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+
+        // Block children with auto width stretch to parent width (200.0).
+        for id in 2u64..=5 {
+            let mut b = LayoutBoxC::default();
+            assert_eq!(kova_taffy_get_layout_box(h, id, &mut b), KOVA_TAFFY_OK);
+            assert_eq!((b.width, b.height), (200.0, 20.0));
+        }
+
+        // Invalid min/max bounds fall back to auto() instead of clamping to 0.0.
+        let mut b6 = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 6, &mut b6), KOVA_TAFFY_OK);
+        assert_eq!((b6.width, b6.height), (90.0, 20.0));
+
+        // Valid 50% width and 0.0 height remain preserved.
+        let mut b7 = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 7, &mut b7), KOVA_TAFFY_OK);
+        assert_eq!((b7.width, b7.height), (100.0, 0.0));
+
+        kova_taffy_free(h);
+    }
+
+    #[test]
+    fn set_visible_preserves_other_flags_and_z_index() {
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+
+        assert_eq!(kova_taffy_set_visible(std::ptr::null_mut(), 1, 1), KOVA_TAFFY_ERR_NULL);
+        assert_eq!(kova_taffy_set_visible(h, 999, 1), KOVA_TAFFY_ERR_NOT_FOUND);
+
+        let leaf = LayoutStyleC { display: 1, width: pts(80.0), height: pts(40.0), ..Default::default() };
+        let hidden_leaf = LayoutStyleC { display: 0, width: pts(50.0), height: pts(30.0), ..Default::default() };
+        assert_eq!(kova_taffy_new_leaf(h, 2, &leaf), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_new_leaf(h, 3, &hidden_leaf), KOVA_TAFFY_OK);
+
+        let root = LayoutStyleC { display: 1, width: pts(200.0), height: pts(120.0), ..Default::default() };
+        let kids = [2u64, 3];
+        assert_eq!(kova_taffy_new_with_children(h, 1, &root, kids.as_ptr(), kids.len()), KOVA_TAFFY_OK);
+
+        let extra_flags: u32 = KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN | 4 | (1 << 8);
+        assert_eq!(
+            kova_taffy_set_node_meta(h, 2, KOVA_TAFFY_BOX_FLAG_VISIBLE | extra_flags, 33),
+            KOVA_TAFFY_OK
+        );
+        assert_eq!(kova_taffy_set_node_meta(h, 3, extra_flags, -12), KOVA_TAFFY_OK);
+
+        // Hide node 2: only VISIBLE bit should be cleared.
+        assert_eq!(kova_taffy_set_visible(h, 2, 0), KOVA_TAFFY_OK);
+        // Attempt to show Display::None node 3: build_box must still clear VISIBLE.
+        assert_eq!(kova_taffy_set_visible(h, 3, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_compute_layout(h, 1, 200.0, 120.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+
+        let mut b2 = LayoutBoxC::default();
+        let mut b3 = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 3, &mut b3), KOVA_TAFFY_OK);
+        assert_eq!(b2.flags, extra_flags);
+        assert_eq!(b2.flags & KOVA_TAFFY_BOX_FLAG_VISIBLE, 0);
+        assert_eq!(b2.z_index, 33);
+        assert_eq!(b3.flags, extra_flags);
+        assert_eq!(b3.flags & KOVA_TAFFY_BOX_FLAG_VISIBLE, 0);
+        assert_eq!(b3.z_index, -12);
+
+        // Show node 2 again: only VISIBLE bit is set; all other flags and z_index preserved.
+        assert_eq!(kova_taffy_set_visible(h, 2, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(b2.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE | extra_flags);
+        assert_eq!(b2.z_index, 33);
+
+        // Full set_node_meta still overwrites flags and z_index.
+        assert_eq!(kova_taffy_set_node_meta(h, 2, KOVA_TAFFY_BOX_FLAG_VISIBLE, -4), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
+        assert_eq!(b2.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE);
+        assert_eq!(b2.z_index, -4);
 
         kova_taffy_free(h);
     }
