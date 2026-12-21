@@ -33,7 +33,9 @@ import x.ui.surfaces.types.{
     ColumnKey,
     ColumnPin,
     DataBudgetConfig,
+    DataDenseError,
     DataGridColumnSpec,
+    DataGridState,
     DataWindowStore,
     GridNavKey,
     GridViewport2D,
@@ -570,4 +572,381 @@ fn test_rectangular_selection_and_tsv_csv_clipboard_transfer() -> void {
 
     clipboard.destroy()
     grid.destroy()
+}
+
+@test("projection refresh, clear, and snapshot generation change fence active inline edits")
+@io
+fn test_projection_edit_fencing_during_sort_filter_and_generation_change() -> void {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(3)
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 1, name: "group" },
+        title: "Group",
+        width_px: 100.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 2, name: "name" },
+        title: "Name",
+        width_px: 140.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 3, name: "note" },
+        title: "Note",
+        width_px: 120.0,
+        pin: ColumnPin.None,
+        editable: true,
+        sortable: true,
+    })
+    let cfg = KitDataGridV2Config {
+        root_node_id: 7000,
+        initial_row_count: 4,
+        viewport: GridViewport2D { viewport_w: 400.0, viewport_h: 200.0, row_height_px: 24.0 },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen1 = store.begin_snapshot_load(Some(4))
+    grid.grid.sync_generation(gen1)
+
+    // Rows with tied keys on col 0 to also verify stable multi-column sort order.
+    let mut r0 = Vec[String].with_capacity(3); r0.push("B"); r0.push("Alpha"); r0.push("n0")
+    let mut r1 = Vec[String].with_capacity(3); r1.push("A"); r1.push("Beta"); r1.push("n1")
+    let mut r2 = Vec[String].with_capacity(3); r2.push("A"); r2.push("Beta"); r2.push("n2")
+    let mut r3 = Vec[String].with_capacity(3); r3.push("A"); r3.push("Alpha"); r3.push("n3")
+    assert(store.apply_snapshot_row(gen1, 0, RowKey { value: 100 }, move r0, Some(4)).is_ok())
+    assert(store.apply_snapshot_row(gen1, 1, RowKey { value: 101 }, move r1, Some(4)).is_ok())
+    assert(store.apply_snapshot_row(gen1, 2, RowKey { value: 102 }, move r2, Some(4)).is_ok())
+    assert(store.apply_snapshot_row(gen1, 3, RowKey { value: 103 }, move r3, Some(4)).is_ok())
+
+    let mut all_rows = Vec[i64].with_capacity(4)
+    all_rows.push(0); all_rows.push(1); all_rows.push(2); all_rows.push(3)
+
+    // Multi-column sort: group Asc, name Asc -> stable order: 3 (A,Alpha), 1 (A,Beta), 2 (A,Beta), 0 (B,Alpha).
+    let _ = grid.click_column_header_sort(0, false) catch { assert(false); return }
+    let _ = grid.click_column_header_sort(1, true) catch { assert(false); return }
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 4)
+    assert(grid.resolve_source_row(0) == 3)
+    assert(grid.resolve_source_row(1) == 1)
+    assert(grid.resolve_source_row(2) == 2)
+    assert(grid.resolve_source_row(3) == 0)
+
+    // 1. Begin editing visual row 0 (source row 3, RowKey 103), then re-sort (Desc) and refresh projection.
+    assert(grid.double_click_cell(mut store, 0, 1).is_ok())
+    assert(grid.is_editing())
+    assert(grid.grid.edit_original == "Alpha")
+    grid.update_edit_draft("MODIFIED_ROW_3")
+    let _ = grid.click_column_header_sort(0, false) catch { assert(false); return } // Desc -> visual row 0 becomes source row 0!
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 4)
+    assert(grid.resolve_source_row(0) == 0)
+    // Active edit MUST be cancelled so it cannot silently commit into source row 0.
+    assert(!grid.is_editing())
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 2. Begin editing under projection, then filter -> refresh_view_projection cancels active edit.
+    assert(grid.double_click_cell(mut store, 0, 1).is_ok())
+    assert(grid.is_editing())
+    grid.update_edit_draft("FILTER_CANCELLED")
+    assert(grid.set_column_filter(0, "a").is_ok())
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 3)
+    assert(!grid.is_editing())
+
+    // 3. Begin editing under projection, then clear_view_projection cancels active edit.
+    assert(grid.double_click_cell(mut store, 0, 1).is_ok())
+    assert(grid.is_editing())
+    grid.update_edit_draft("CLEAR_CANCELLED")
+    grid.clear_view_projection()
+    assert(!grid.is_editing())
+
+    // 4. Normal projected edit emits EditIntent with matching source row, RowKey, and snapshot_gen.
+    grid.clear_all_filters()
+    grid.clear_sort()
+    let _ = grid.click_column_header_sort(0, false) catch { assert(false); return }
+    let _ = grid.click_column_header_sort(1, true) catch { assert(false); return }
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 4)
+    assert(grid.double_click_cell(mut store, 0, 2).is_ok())
+    grid.update_edit_draft("n3_edited")
+    let intent = grid.commit_edit(mut store) catch { assert(false); return }
+    assert(intent.row_index == 3)
+    assert(intent.row_key.value == 103)
+    assert(intent.snapshot_gen == gen1)
+    assert(intent.old_value == "n3")
+    assert(intent.new_value == "n3_edited")
+
+    // 5. Same-generation row_key mutation on active edited row rejects commit with StaleRowView.
+    assert(grid.double_click_cell(mut store, 0, 2).is_ok())
+    grid.update_edit_draft("key_changed")
+    let mut r3_new_key = Vec[String].with_capacity(3); r3_new_key.push("A"); r3_new_key.push("Alpha"); r3_new_key.push("n3_replaced")
+    assert(store.apply_snapshot_row(gen1, 3, RowKey { value: 999 }, move r3_new_key, Some(4)).is_ok())
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .StaleRowView => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!grid.is_editing())
+
+    // 6. Advancing store snapshot_gen during an edit rejects commit with StaleGeneration.
+    assert(grid.double_click_cell(mut store, 1, 2).is_ok())
+    grid.update_edit_draft("cross_gen_edit")
+    let gen2 = store.begin_snapshot_load(Some(4))
+    let mut r1_gen2 = Vec[String].with_capacity(3); r1_gen2.push("A"); r1_gen2.push("Beta"); r1_gen2.push("n1_gen2")
+    assert(store.apply_snapshot_row(gen2, 1, RowKey { value: 201 }, move r1_gen2, Some(4)).is_ok())
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .StaleGeneration => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!grid.is_editing())
+
+    grid.destroy()
+}
+
+@test("projection row shrink clamps active cell, selection range, and scroll offset")
+@io
+fn test_projection_row_shrink_clamps_active_cell_selection_and_scroll() -> void {
+    let cols = make_enterprise_columns(4)
+    let cfg = KitDataGridV2Config {
+        root_node_id: 7500,
+        initial_row_count: 30,
+        viewport: GridViewport2D {
+            viewport_w: 500.0,
+            viewport_h: 120.0,
+            row_height_px: 24.0,
+            overscan_rows: 1,
+            overscan_cols: 1,
+        },
+    }
+    let mut grid = KitDataGridV2.create(move cols, cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig { max_cached_rows: 64 }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(30))
+    grid.grid.sync_generation(gen)
+
+    let mut all_rows = Vec[i64].with_capacity(30)
+    let mut i: i64 = 0
+    while i < 30 {
+        let mut cells = Vec[String].with_capacity(4)
+        let tag = if i < 10 { "keep10" } else { "drop" }
+        let tag3 = if i < 3 { "top3" } else { "rest" }
+        cells.push("id_" + fmt_i64(i))
+        cells.push(tag)
+        cells.push(tag3)
+        cells.push("end")
+        assert(store.apply_snapshot_row(gen, i, RowKey { value: 500 + builtin.lossy_to[u64](i) }, move cells, Some(30)).is_ok())
+        all_rows.push(i)
+        i += 1
+    }
+
+    // Scroll deep and select rows 18..24.
+    grid.scroll_to(0.0, 480.0)
+    assert(approx(grid.grid.viewport.scroll_y, 480.0))
+    assert(grid.select_cell(18, 1).is_ok())
+    assert(grid.extend_selection_to(24, 2).is_ok())
+
+    // Shrink projection to 10 rows -> max_y = 10 * 24 - 120 = 120.0, active/selection clamped to row 9.
+    assert(grid.set_column_filter(1, "keep10").is_ok())
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 10)
+    assert(grid.grid.active_cell.row == 9 && grid.grid.active_cell.col == 2)
+    assert(grid.grid.selection.anchor.row == 9 && grid.grid.selection.anchor.col == 1)
+    assert(grid.grid.selection.focus.row == 9 && grid.grid.selection.focus.col == 2)
+    assert(approx(grid.grid.viewport.scroll_y, 120.0))
+
+    // Shrink further to 3 rows -> max_y = max(0, 3 * 24 - 120) = 0.0, active/selection clamped to row 2.
+    assert(grid.set_column_filter(2, "top3").is_ok())
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 3)
+    assert(grid.grid.active_cell.row == 2 && grid.grid.active_cell.col == 2)
+    assert(grid.grid.selection.anchor.row == 2 && grid.grid.selection.focus.row == 2)
+    assert(approx(grid.grid.viewport.scroll_y, 0.0))
+
+    // Shrink to 0 rows -> active/selection reset to row 0, scroll_y = 0, begin_edit returns OutOfBounds.
+    assert(grid.set_column_filter(1, "no_such_row").is_ok())
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 0)
+    assert(grid.grid.active_cell.row == 0)
+    assert(grid.grid.selection.anchor.row == 0 && grid.grid.selection.focus.row == 0)
+    assert(approx(grid.grid.viewport.scroll_y, 0.0))
+    match grid.begin_edit(mut store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Clear projection back to 1:1 mode: VariableVirtualList scroll_y must sync to 0.0
+    // so visible window is not inverted, mount_scene mounts cells, and wheel scroll starts from 0.0.
+    grid.clear_view_projection()
+    assert(approx(grid.grid.viewport.scroll_y, 0.0))
+    assert(approx(grid.vlist.scroll_y(), 0.0))
+    let win_after_clear = grid.compute_visible_window()
+    assert(win_after_clear.visible_row_begin == 0)
+    assert(win_after_clear.visible_row_end > win_after_clear.visible_row_begin)
+    let mut scene = SceneGraph.new()
+    let mounted = grid.mount_scene(mut scene, mut store, default_data_grid_theme())
+    assert(mounted.visible_row_begin == 0)
+    assert(mounted.visible_row_end > mounted.visible_row_begin)
+    assert(mounted.mounted_cell_nodes > 0)
+    let wheel_y = grid.scroll_by_wheel(24.0)
+    assert(approx(wheel_y, 24.0))
+    assert(approx(grid.grid.viewport.scroll_y, 24.0))
+    assert(approx(grid.vlist.scroll_y(), 24.0))
+
+    // Reverse scenario: start at scroll_y = 0, scroll deep while projected, then clear projection.
+    grid.scroll_to(0.0, 0.0)
+    grid.clear_all_filters()
+    assert(grid.refresh_view_projection(mut store, all_rows.as_slice()) == 30)
+    grid.scroll_to(0.0, 480.0)
+    assert(approx(grid.grid.viewport.scroll_y, 480.0))
+    grid.clear_view_projection()
+    assert(approx(grid.vlist.scroll_y(), grid.grid.viewport.scroll_y))
+    let win_rev = grid.compute_visible_window()
+    assert(win_rev.visible_row_end > win_rev.visible_row_begin)
+    let mounted_rev = grid.mount_scene(mut scene, mut store, default_data_grid_theme())
+    assert(mounted_rev.mounted_cell_nodes > 0)
+
+    grid.destroy()
+}
+
+@test("DataWindowStore row index map stays consistent across insert, replace, LRU eviction, reset, and new generation")
+@io
+fn test_store_row_index_map_across_eviction_replace_and_reset() -> void {
+    let mut store = DataWindowStore.create(DataBudgetConfig {
+        max_cached_rows: 3,
+        max_cached_bytes: 4096,
+        page_size: 2,
+        max_copy_bytes: 4096,
+    }) catch { assert(false); return }
+    let gen1 = store.begin_snapshot_load(Some(100))
+
+    let mut c10 = Vec[String].with_capacity(2); c10.push("r10_v1"); c10.push("a")
+    let mut c20 = Vec[String].with_capacity(2); c20.push("r20_v1"); c20.push("b")
+    let mut c30 = Vec[String].with_capacity(2); c30.push("r30_v1"); c30.push("c")
+    assert(store.apply_snapshot_row(gen1, 10, RowKey { value: 1010 }, move c10, Some(100)).is_ok())
+    assert(store.apply_snapshot_row(gen1, 20, RowKey { value: 1020 }, move c20, Some(100)).is_ok())
+    assert(store.apply_snapshot_row(gen1, 30, RowKey { value: 1030 }, move c30, Some(100)).is_ok())
+    assert(store.cached_row_count() == 3)
+
+    // Acquire token on row 20 (will be evicted) and touch row 10 so row 20 is LRU oldest (middle slot 1).
+    let tok20 = store.acquire_row_view(20) ?? { assert(false); return }
+    let _ = store.acquire_row_view(10)
+    let _ = store.acquire_row_view(30)
+
+    // Insert row 40 -> evicts row 20 via swap_remove, moving row 30 from slot 2 into slot 1.
+    let mut c40 = Vec[String].with_capacity(2); c40.push("r40_v1"); c40.push("d")
+    assert(store.apply_snapshot_row(gen1, 40, RowKey { value: 1040 }, move c40, Some(100)).is_ok())
+    assert(store.cached_row_count() == 3)
+    assert(store.stats.eviction_count == 1)
+
+    // Evicted row 20 must not be readable directly or through its stale RowViewToken.
+    assert(store.read_cell_direct(20, 0).is_none())
+    assert(store.row_key_at(20).is_none())
+    match store.read_cell(tok20, 0) {
+        Err(e) => { assert(match e { .StaleRowView => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Swapped row 30, untouched row 10, and newly inserted row 40 must all resolve via index accurately.
+    assert((store.read_cell_direct(10, 0) ?? "") == "r10_v1")
+    assert((store.row_key_at(10) ?? RowKey { value: 0 }).value == 1010)
+    assert((store.read_cell_direct(30, 0) ?? "") == "r30_v1")
+    assert((store.row_key_at(30) ?? RowKey { value: 0 }).value == 1030)
+    assert((store.read_cell_direct(40, 0) ?? "") == "r40_v1")
+    assert((store.row_key_at(40) ?? RowKey { value: 0 }).value == 1040)
+
+    // Replace row 30 in place and verify updated value & key.
+    let mut c30_v2 = Vec[String].with_capacity(2); c30_v2.push("r30_v2"); c30_v2.push("c2")
+    assert(store.apply_snapshot_row(gen1, 30, RowKey { value: 2030 }, move c30_v2, Some(100)).is_ok())
+    assert(store.cached_row_count() == 3)
+    assert((store.read_cell_direct(30, 0) ?? "") == "r30_v2")
+    assert((store.row_key_at(30) ?? RowKey { value: 0 }).value == 2030)
+
+    // New snapshot generation clears row index completely.
+    let gen2 = store.begin_snapshot_load(Some(100))
+    assert(store.read_cell_direct(10, 0).is_none())
+    assert(store.read_cell_direct(30, 0).is_none())
+    assert(store.read_cell_direct(40, 0).is_none())
+    let mut c50 = Vec[String].with_capacity(2); c50.push("r50_g2"); c50.push("e")
+    assert(store.apply_snapshot_row(gen2, 50, RowKey { value: 3050 }, move c50, Some(100)).is_ok())
+    assert((store.read_cell_direct(50, 0) ?? "") == "r50_g2")
+
+    // Reset clears row index completely.
+    let _ = store.reset()
+    assert(store.cached_row_count() == 0)
+    assert(store.read_cell_direct(50, 0).is_none())
+    assert(store.row_key_at(50).is_none())
+}
+
+@test("headless DataGridState and KitDataGridV2 enforce row bounds during clamp, begin_edit, and commit_edit")
+@io
+fn test_data_grid_edit_row_bounds_and_clamp_cancellation() -> void {
+    // 1. Headless DataGridState: clamp_to_row_count cancels out-of-bounds or 0-row edits,
+    //    and begin_edit / commit_edit reject rows >= store.effective_row_count() when total_rows is known.
+    let cols = make_enterprise_columns(3)
+    let mut state = DataGridState.create(move cols, GridViewport2D {
+        viewport_w: 400.0,
+        viewport_h: 120.0,
+        row_height_px: 24.0,
+    }) catch { assert(false); return }
+    let mut empty_store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let gen0 = empty_store.begin_snapshot_load(Some(0))
+    state.sync_generation(gen0)
+    assert(state.active_cell.row == 0)
+    state.active_cell.col = 1
+    match state.begin_edit(empty_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    let gen1 = empty_store.begin_snapshot_load(Some(12))
+    state.sync_generation(gen1)
+    assert(state.select_cell(10, 1, 12).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    assert(state.editing)
+    // Shrinking row count below edit_row_index cancels active edit.
+    state.clamp_to_row_count(5)
+    assert(!state.editing)
+    assert(state.active_cell.row == 4)
+
+    // Active edit at valid row 2 survives clamp to 5, but cancels on clamp to 0.
+    assert(state.select_cell(2, 1, 5).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    state.clamp_to_row_count(5)
+    assert(state.editing)
+    state.clamp_to_row_count(0)
+    assert(!state.editing)
+
+    // Shrinking store.total_rows during an edit rejects commit_edit with OutOfBounds.
+    assert(state.select_cell(4, 1, 12).is_ok())
+    assert(state.begin_edit(empty_store).is_ok())
+    assert(empty_store.set_total_rows(gen1, Some(2)).is_ok())
+    match state.commit_edit(empty_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!state.editing)
+
+    // 2. KitDataGridV2: resolve_source_row rejects negative rows and commit_edit enforces
+    //    effective_row_count() even when total_logical_rows shrinks in non-projection mode.
+    let kit_cols = make_enterprise_columns(3)
+    let kit_cfg = KitDataGridV2Config {
+        root_node_id: 7900,
+        initial_row_count: 0,
+        viewport: GridViewport2D { viewport_w: 400.0, viewport_h: 120.0, row_height_px: 24.0 },
+    }
+    let mut kit = KitDataGridV2.create(move kit_cols, kit_cfg) catch { assert(false); return }
+    assert(kit.resolve_source_row(-1) == -1)
+    kit.set_total_logical_rows(5)
+    let mut kit_store = DataWindowStore.create(DataBudgetConfig {}) catch { assert(false); return }
+    let kgen = kit_store.begin_snapshot_load(Some(5))
+    kit.grid.sync_generation(kgen)
+    seed_store_rows(mut kit_store, kgen, 0, 5, 3, Some(5))
+
+    assert(kit.double_click_cell(mut kit_store, 3, 1).is_ok())
+    assert(kit.is_editing())
+    kit.set_total_logical_rows(2)
+    match kit.commit_edit(mut kit_store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(!kit.is_editing())
+    kit.destroy()
 }
