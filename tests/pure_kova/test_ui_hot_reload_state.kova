@@ -9,6 +9,10 @@ import x.dev.hot_reload_state.{
 import x.app.scope.{
     AppScopes, ScopeError, ScopeKind, ScopePhase, WorkTicket,
 }
+import x.ui.state.model.{
+    ModelError, ModelStore, decode_hot_snapshot,
+}
+import x.ui.state.signal.{StateRuntime}
 
 @test("lifecycle scope cancellation and drain")
 @io
@@ -241,4 +245,134 @@ fn test_vault_strict_encode_decode_8field_round_trip() -> void {
     decoded.destroy()
 }
 
+@test("hot snapshot rejects truncated u32 schema versions")
+fn test_hot_snapshot_rejects_truncated_schema_versions() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let m0 = store.create_model(mut rt, "doc", "k0", 0, "safe_v0") catch {
+        assert_msg(false, "create m0")
+        return
+    }
+    let m1 = store.create_model(mut rt, "doc", "k1", 1, "safe_v1") catch {
+        assert_msg(false, "create m1")
+        return
+    }
 
+    // 4294967296 == u32::MAX + 1 (would truncate to 0), 4294967297 == u32::MAX + 2 (would truncate to 1).
+    let truncated_to_zero = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\n4294967296 9 3:doc2:k07:forged0\n")
+    let rejected_zero = match truncated_to_zero {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_zero)
+
+    let truncated_to_one = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\n4294967297 9 3:doc2:k17:forged1\n")
+    let rejected_one = match truncated_to_one {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_one)
+
+    // u64::MAX, u64 overflow, and non-numeric schema versions must all return InvalidSnapshot.
+    let u64_max_sv = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\n18446744073709551615 2 3:doc2:k14:body\n")
+    let rejected_u64_max = match u64_max_sv {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_u64_max)
+
+    let u64_overflow_sv = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\n18446744073709551616 2 3:doc2:k14:body\n")
+    let rejected_u64_overflow = match u64_overflow_sv {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_u64_overflow)
+
+    let invalid_sv = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\nabc 2 3:doc2:k14:body\n")
+    let rejected_invalid = match invalid_sv {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_invalid)
+
+    let negative_sv = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n1\n-1 2 3:doc2:k14:body\n")
+    let rejected_negative = match negative_sv {
+        Err(.InvalidSnapshot) => true,
+        _ => false,
+    }
+    assert(rejected_negative)
+
+    // Existing models remain untouched since malformed snapshots never enter restore_hot_snapshot().
+    assert_eq(store.get_payload(m0) catch { "" }, "safe_v0")
+    assert_eq(store.get_payload(m1) catch { "" }, "safe_v1")
+    assert_eq(store.stats().snapshot_restores, 0)
+}
+
+@test("hot snapshot accepts u32::MAX schema version and preserves restore semantics")
+fn test_hot_snapshot_accepts_u32_max_schema_version() -> void {
+    let decoded = decode_hot_snapshot("KOVA_HOT_SNAP_V1\n2\n4294967295 7 3:doc4:maxk4:body\n0 3 3:doc5:zerok4:zero\n") catch {
+        assert_msg(false, "valid u32 boundary schema versions should decode")
+        return
+    }
+    assert_eq(decoded.entries.len(), 2)
+    assert_eq(decoded.entries.index_get(0).schema_version, 4294967295)
+    assert_eq(decoded.entries.index_get(0).revision, 7)
+    assert_eq(decoded.entries.index_get(0).type_tag, "doc")
+    assert_eq(decoded.entries.index_get(0).model_key, "maxk")
+    assert_eq(decoded.entries.index_get(0).payload, "body")
+    assert_eq(decoded.entries.index_get(1).schema_version, 0)
+    assert_eq(decoded.entries.index_get(1).payload, "zero")
+
+    // Encode -> decode -> restore round-trip at u32::MAX.
+    let mut rt_src = StateRuntime.new()
+    let mut store_src = ModelStore.new()
+    let h_src = store_src.create_model(mut rt_src, "editor.doc", "max_schema", 4294967295, "v_init") catch {
+        assert_msg(false, "create src model")
+        return
+    }
+    let _ = store_src.commit_revision(mut rt_src, h_src, "v_updated", "edit") catch {
+        assert_msg(false, "commit src model")
+        return
+    }
+    let wire = store_src.export_hot_snapshot().encode()
+    let decoded_rt = decode_hot_snapshot(wire) catch {
+        assert_msg(false, "decode u32::MAX round-trip")
+        return
+    }
+    assert_eq(decoded_rt.entries.len(), 1)
+    assert_eq(decoded_rt.entries.index_get(0).schema_version, 4294967295)
+
+    // Matching u32::MAX schema restores payload.
+    let mut rt_match = StateRuntime.new()
+    let mut store_match = ModelStore.new()
+    let h_match = store_match.create_model(mut rt_match, "editor.doc", "max_schema", 4294967295, "default") catch {
+        assert_msg(false, "create match model")
+        return
+    }
+    let rep_match = store_match.restore_hot_snapshot(mut rt_match, move decoded_rt) catch {
+        assert_msg(false, "restore match model")
+        return
+    }
+    assert_eq(rep_match.restored_existing, 1)
+    assert_eq(rep_match.skipped_schema_mismatch, 0)
+    assert_eq(store_match.get_payload(h_match) catch { "" }, "v_updated")
+
+    // Mismatched schema (1 vs 4294967295) is safely skipped without overwriting payload.
+    let decoded_mismatch = decode_hot_snapshot(wire) catch {
+        assert_msg(false, "decode for mismatch check")
+        return
+    }
+    let mut rt_mismatch = StateRuntime.new()
+    let mut store_mismatch = ModelStore.new()
+    let h_mismatch = store_mismatch.create_model(mut rt_mismatch, "editor.doc", "max_schema", 1, "keep_v1") catch {
+        assert_msg(false, "create mismatch model")
+        return
+    }
+    let rep_mismatch = store_mismatch.restore_hot_snapshot(mut rt_mismatch, move decoded_mismatch) catch {
+        assert_msg(false, "restore mismatch model")
+        return
+    }
+    assert_eq(rep_mismatch.restored_existing, 0)
+    assert_eq(rep_mismatch.skipped_schema_mismatch, 1)
+    assert_eq(store_mismatch.get_payload(h_mismatch) catch { "" }, "keep_v1")
+}

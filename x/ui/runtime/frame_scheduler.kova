@@ -8,6 +8,8 @@ import std.collections.{Vec}
 
 pub const DEFAULT_FRAME_BUDGET_MS_60HZ: u64 = 16
 pub const DEFAULT_FRAME_BUDGET_MS_120HZ: u64 = 8
+const FS_U64_MAX: u64 = 18446744073709551615
+const FS_U32_MAX: u32 = 4294967295
 
 pub enum WakeReason {
     IdleSleep,
@@ -91,6 +93,17 @@ pub struct FrameScheduler {
     pub timers: Vec[ScheduledTimer],
     next_timer_token: u64,
     last_step_ms: u64,
+    has_stepped: bool,
+    active_animation_indices: Vec[i64],
+    slot_occupied: Vec[bool],
+    slot_active: Vec[bool],
+    slot_in_active_queue: Vec[bool],
+    slot_reclaim_queued: Vec[bool],
+    free_animation_slots: Vec[i64],
+    converged_unreclaimed_indices: Vec[i64],
+    occupied_animation_count: i64,
+    active_animation_count_val: i64,
+    last_step_scanned_animations: u32,
 }
 
 impl FrameScheduler {
@@ -109,6 +122,17 @@ impl FrameScheduler {
             timers: Vec[ScheduledTimer].new(),
             next_timer_token: 1,
             last_step_ms: 0,
+            has_stepped: false,
+            active_animation_indices: Vec[i64].new(),
+            slot_occupied: Vec[bool].new(),
+            slot_active: Vec[bool].new(),
+            slot_in_active_queue: Vec[bool].new(),
+            slot_reclaim_queued: Vec[bool].new(),
+            free_animation_slots: Vec[i64].new(),
+            converged_unreclaimed_indices: Vec[i64].new(),
+            occupied_animation_count: 0,
+            active_animation_count_val: 0,
+            last_step_scanned_animations: 0,
         }
     }
 
@@ -138,27 +162,247 @@ impl FrameScheduler {
     }
 
     pub fn active_animation_count(self) -> u32 {
-        let mut count: u32 = 0
-        let mut i: i64 = 0
-        while i < self.animations.len() {
-            if !self.animations.index_get(i).converged {
-                count = count + 1
+        let mut count = self.active_animation_count_val
+        let anim_len = self.animations.len()
+        let occ_len = self.slot_occupied.len()
+        if anim_len > occ_len {
+            let mut i = occ_len
+            while i < anim_len {
+                if !self.animations.index_get(i).converged {
+                    count = count + 1
+                }
+                i = i + 1
             }
-            i = i + 1
+        } else if anim_len < occ_len {
+            let mut i = anim_len
+            while i < occ_len {
+                if self.slot_active.index_get(i) {
+                    count = count - 1
+                }
+                i = i + 1
+            }
         }
-        return count
+        return fs_i64_to_u32_saturating(count)
+    }
+
+    pub fn last_step_scanned_animations(self) -> u32 {
+        return self.last_step_scanned_animations
+    }
+
+    fn sync_animation_metadata(mut self) -> void {
+        let anim_len = self.animations.len()
+        if self.slot_occupied.len() != anim_len {
+            self.slot_occupied.clear()
+            self.slot_active.clear()
+            self.slot_in_active_queue.clear()
+            self.slot_reclaim_queued.clear()
+            self.active_animation_indices.clear()
+            self.free_animation_slots.clear()
+            self.converged_unreclaimed_indices.clear()
+            self.occupied_animation_count = 0
+            self.active_animation_count_val = 0
+            let mut idx: i64 = 0
+            while idx < anim_len {
+                let converged = self.animations.index_get(idx).converged
+                self.slot_occupied.push(true)
+                self.occupied_animation_count = self.occupied_animation_count + 1
+                if converged {
+                    self.slot_active.push(false)
+                    self.slot_in_active_queue.push(false)
+                    self.slot_reclaim_queued.push(true)
+                    self.converged_unreclaimed_indices.push(idx)
+                } else {
+                    self.slot_active.push(true)
+                    self.slot_in_active_queue.push(true)
+                    self.slot_reclaim_queued.push(false)
+                    self.active_animation_indices.push(idx)
+                    self.active_animation_count_val = self.active_animation_count_val + 1
+                }
+                idx = idx + 1
+            }
+            return
+        }
+        while self.slot_occupied.len() < anim_len {
+            let idx = self.slot_occupied.len()
+            let converged = self.animations.index_get(idx).converged
+            self.slot_occupied.push(true)
+            self.occupied_animation_count = self.occupied_animation_count + 1
+            if converged {
+                self.slot_active.push(false)
+                self.slot_in_active_queue.push(false)
+                self.slot_reclaim_queued.push(true)
+                self.converged_unreclaimed_indices.push(idx)
+            } else {
+                self.slot_active.push(true)
+                self.slot_in_active_queue.push(true)
+                self.slot_reclaim_queued.push(false)
+                self.active_animation_indices.push(idx)
+                self.active_animation_count_val = self.active_animation_count_val + 1
+            }
+        }
+        while self.slot_occupied.len() > anim_len {
+            let popped_occ = self.slot_occupied.pop() ?? false
+            if popped_occ && self.occupied_animation_count > 0 {
+                self.occupied_animation_count = self.occupied_animation_count - 1
+            }
+            let popped_act = self.slot_active.pop() ?? false
+            if popped_act && self.active_animation_count_val > 0 {
+                self.active_animation_count_val = self.active_animation_count_val - 1
+            }
+            let _ = self.slot_in_active_queue.pop()
+            let _ = self.slot_reclaim_queued.pop()
+        }
     }
 
     pub fn add_animation(mut self, track: AnimationTrack) -> i64 {
+        self.sync_animation_metadata()
+        let is_active = !track.converged
+        let mut reuse_slot: i64 = -1
+        while self.free_animation_slots.len() > 0 {
+            let slot = self.free_animation_slots.pop() ?? { break }
+            if slot >= 0 && slot < self.animations.len() && !self.slot_occupied.index_get(slot) {
+                reuse_slot = slot
+                break
+            }
+        }
+        if reuse_slot >= 0 {
+            let _ = self.animations.set(reuse_slot, move track)
+            let _ = self.slot_occupied.set(reuse_slot, true)
+            self.occupied_animation_count = self.occupied_animation_count + 1
+            if is_active {
+                let _ = self.slot_active.set(reuse_slot, true)
+                self.active_animation_count_val = self.active_animation_count_val + 1
+                if !self.slot_in_active_queue.index_get(reuse_slot) {
+                    let _ = self.slot_in_active_queue.set(reuse_slot, true)
+                    self.active_animation_indices.push(reuse_slot)
+                }
+            } else {
+                let _ = self.slot_active.set(reuse_slot, false)
+                if !self.slot_reclaim_queued.index_get(reuse_slot) {
+                    let _ = self.slot_reclaim_queued.set(reuse_slot, true)
+                    self.converged_unreclaimed_indices.push(reuse_slot)
+                }
+            }
+            return reuse_slot
+        }
         let index = self.animations.len()
-        self.animations.push(track)
+        self.animations.push(move track)
+        self.slot_occupied.push(true)
+        self.occupied_animation_count = self.occupied_animation_count + 1
+        if is_active {
+            self.slot_active.push(true)
+            self.slot_in_active_queue.push(true)
+            self.slot_reclaim_queued.push(false)
+            self.active_animation_indices.push(index)
+            self.active_animation_count_val = self.active_animation_count_val + 1
+        } else {
+            self.slot_active.push(false)
+            self.slot_in_active_queue.push(false)
+            self.slot_reclaim_queued.push(true)
+            self.converged_unreclaimed_indices.push(index)
+        }
         return index
+    }
+
+    pub fn set_animation_target(mut self, index: i64, target: f32) -> bool {
+        self.sync_animation_metadata()
+        if index < 0 || index >= self.animations.len() {
+            return false
+        }
+        if !self.slot_occupied.index_get(index) {
+            return false
+        }
+        let Some(mut track_view) = self.animations.get_mut(index) else { return false }
+        let mut track = track_view[0]
+        track.set_target(target)
+        let now_active = !track.converged
+        let _ = self.animations.set(index, move track)
+
+        let was_active = self.slot_active.index_get(index)
+        if now_active && !was_active {
+            let _ = self.slot_active.set(index, true)
+            self.active_animation_count_val = self.active_animation_count_val + 1
+            if !self.slot_in_active_queue.index_get(index) {
+                let _ = self.slot_in_active_queue.set(index, true)
+                self.active_animation_indices.push(index)
+            }
+        } else if !now_active && was_active {
+            let _ = self.slot_active.set(index, false)
+            if self.active_animation_count_val > 0 {
+                self.active_animation_count_val = self.active_animation_count_val - 1
+            }
+            if !self.slot_reclaim_queued.index_get(index) {
+                let _ = self.slot_reclaim_queued.set(index, true)
+                self.converged_unreclaimed_indices.push(index)
+            }
+        } else if !now_active && !self.slot_reclaim_queued.index_get(index) {
+            let _ = self.slot_reclaim_queued.set(index, true)
+            self.converged_unreclaimed_indices.push(index)
+        }
+        return true
     }
 
     pub fn animation(self, index: i64) -> Option[[]AnimationTrack] {
         let n = self.animations.len()
         if index < 0 || index >= n { return None }
+        if index < self.slot_occupied.len() && !self.slot_occupied.index_get(index) {
+            return None
+        }
         return self.animations.get(index)
+    }
+
+    pub fn reclaim_converged_animations(mut self) -> i64 {
+        self.sync_animation_metadata()
+        let mut reclaimed: i64 = 0
+        while self.converged_unreclaimed_indices.len() > 0 {
+            let idx = self.converged_unreclaimed_indices.pop() ?? { break }
+            if idx < 0 || idx >= self.animations.len() {
+                continue
+            }
+            let _ = self.slot_reclaim_queued.set(idx, false)
+            if !self.slot_occupied.index_get(idx) {
+                continue
+            }
+            if !self.animations.index_get(idx).converged {
+                continue
+            }
+            let _ = self.slot_occupied.set(idx, false)
+            if self.occupied_animation_count > 0 {
+                self.occupied_animation_count = self.occupied_animation_count - 1
+            }
+            if self.slot_active.index_get(idx) {
+                let _ = self.slot_active.set(idx, false)
+                if self.active_animation_count_val > 0 {
+                    self.active_animation_count_val = self.active_animation_count_val - 1
+                }
+            }
+            self.free_animation_slots.push(idx)
+            reclaimed = reclaimed + 1
+        }
+        if self.occupied_animation_count == 0 {
+            self.animations.clear()
+            self.slot_occupied.clear()
+            self.slot_active.clear()
+            self.slot_in_active_queue.clear()
+            self.slot_reclaim_queued.clear()
+            self.active_animation_indices.clear()
+            self.free_animation_slots.clear()
+            self.converged_unreclaimed_indices.clear()
+            self.active_animation_count_val = 0
+            return reclaimed
+        }
+        while self.animations.len() > 0 {
+            let last = self.animations.len() - 1
+            if self.slot_occupied.index_get(last) {
+                break
+            }
+            let _ = self.animations.pop()
+            let _ = self.slot_occupied.pop()
+            let _ = self.slot_active.pop()
+            let _ = self.slot_in_active_queue.pop()
+            let _ = self.slot_reclaim_queued.pop()
+        }
+        return reclaimed
     }
 
     pub fn schedule_once(mut self, now_ms: u64, delay_ms: u64) -> u64 {
@@ -170,11 +414,28 @@ impl FrameScheduler {
         return self.schedule_timer(now_ms, period, period)
     }
 
+    pub fn set_timer_token_seed(mut self, next_token: u64) -> void {
+        self.next_timer_token = if next_token == 0 { 1 } else { next_token }
+    }
+
     fn schedule_timer(mut self, now_ms: u64, delay_ms: u64, interval_ms: u64) -> u64 {
-        let token = self.next_timer_token
-        self.next_timer_token = token + 1
-        self.timers.push(ScheduledTimer { token: token, due_ms: now_ms + delay_ms, interval_ms: interval_ms })
+        let mut token = self.next_timer_token
+        while self.timer_token_in_use(token) {
+            if token == FS_U64_MAX { token = 1 } else { token = token + 1 }
+        }
+        self.next_timer_token = if token == FS_U64_MAX { 1 } else { token + 1 }
+        let due_ms = fs_saturating_add_u64(now_ms, delay_ms)
+        self.timers.push(ScheduledTimer { token: token, due_ms: due_ms, interval_ms: interval_ms })
         return token
+    }
+
+    fn timer_token_in_use(self, token: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.timers.len() {
+            if self.timers.index_get(i).token == token { return true }
+            i = i + 1
+        }
+        return false
     }
 
     pub fn cancel_timer(mut self, token: u64) -> bool {
@@ -192,8 +453,23 @@ impl FrameScheduler {
     pub fn pending_timers(self) -> i64 { return self.timers.len() }
 
     pub fn step(mut self, now_ms: u64) -> SchedulerTickReport {
-        let elapsed = if now_ms > self.last_step_ms { now_ms - self.last_step_ms } else { 0 }
-        self.last_step_ms = now_ms
+        self.sync_animation_metadata()
+        let raw_elapsed: u64 = if !self.has_stepped {
+            self.has_stepped = true
+            self.last_step_ms = now_ms
+            0
+        } else if now_ms > self.last_step_ms {
+            let delta = now_ms - self.last_step_ms
+            self.last_step_ms = now_ms
+            delta
+        } else {
+            0
+        }
+        let elapsed: u64 = if raw_elapsed > self.frame_budget_ms {
+            self.frame_budget_ms
+        } else {
+            raw_elapsed
+        }
         let mut fired: u32 = 0
         let mut i: i64 = 0
         while i < self.timers.len() {
@@ -202,43 +478,84 @@ impl FrameScheduler {
                 i = i + 1
                 continue
             }
-            fired = fired + 1
+            fired = fs_saturating_add_u32(fired, 1)
             if timer.interval_ms == 0 {
                 let _ = self.timers.remove(i)
                 continue
             }
             // Coalesce missed ticks without shifting the original cadence.
             let late = (now_ms - timer.due_ms) % timer.interval_ms
-            timer.due_ms = now_ms + (timer.interval_ms - late)
+            timer.due_ms = fs_saturating_add_u64(now_ms, timer.interval_ms - late)
             let _ = self.timers.set(i, move timer)
             i = i + 1
         }
         let mut advanced = false
-        let mut active: u32 = 0
-        let mut a: i64 = 0
-        while a < self.animations.len() {
-            let Some(mut track_view) = self.animations.get_mut(a) else { break }
-            let mut track = track_view[0]
-            if !track.converged {
+        let mut scanned: u32 = 0
+        if self.active_animation_indices.len() > 0 {
+            let mut next_active = Vec[i64].new()
+            let mut idx_pos: i64 = 0
+            while idx_pos < self.active_animation_indices.len() {
+                let a = self.active_animation_indices.index_get(idx_pos)
+                idx_pos = idx_pos + 1
+                if a < 0 || a >= self.animations.len() {
+                    continue
+                }
+                let _ = self.slot_in_active_queue.set(a, false)
+                if !self.slot_occupied.index_get(a) {
+                    continue
+                }
+                if !self.slot_active.index_get(a) {
+                    continue
+                }
+                scanned = fs_saturating_add_u32(scanned, 1)
+                let Some(mut track_view) = self.animations.get_mut(a) else { continue }
+                let mut track = track_view[0]
+                if track.converged {
+                    let _ = self.slot_active.set(a, false)
+                    if self.active_animation_count_val > 0 {
+                        self.active_animation_count_val = self.active_animation_count_val - 1
+                    }
+                    if !self.slot_reclaim_queued.index_get(a) {
+                        let _ = self.slot_reclaim_queued.set(a, true)
+                        self.converged_unreclaimed_indices.push(a)
+                    }
+                    continue
+                }
                 if self.prefers_reduced_motion {
+                    advanced = true
                     track.value = track.target
                     track.velocity = 0.0
+                    track.elapsed_ms = track.duration_ms
                     track.converged = true
                 } else {
                     advanced = true
-                    track.elapsed_ms = track.elapsed_ms + elapsed
+                    track.elapsed_ms = fs_saturating_add_u64(track.elapsed_ms, elapsed)
                     track.value = fs_interpolate(track)
-                    if fs_abs(track.target - track.value) <= track.epsilon {
+                    if track.elapsed_ms >= track.duration_ms || fs_abs(track.target - track.value) <= track.epsilon {
                         track.value = track.target
                         track.velocity = 0.0
                         track.converged = true
                     }
                 }
-                if !track.converged { active = active + 1 }
+                if !track.converged {
+                    let _ = self.slot_in_active_queue.set(a, true)
+                    next_active.push(a)
+                } else {
+                    let _ = self.slot_active.set(a, false)
+                    if self.active_animation_count_val > 0 {
+                        self.active_animation_count_val = self.active_animation_count_val - 1
+                    }
+                    if !self.slot_reclaim_queued.index_get(a) {
+                        let _ = self.slot_reclaim_queued.set(a, true)
+                        self.converged_unreclaimed_indices.push(a)
+                    }
+                }
                 let _ = self.animations.set(a, move track)
             }
-            a = a + 1
+            self.active_animation_indices = move next_active
         }
+        self.last_step_scanned_animations = scanned
+        let active: u32 = self.active_animation_count()
         let dirty = self.signal_dirty || self.layout_dirty || self.paint_dirty
         self.signal_dirty = false
         self.layout_dirty = false
@@ -269,6 +586,24 @@ impl FrameScheduler {
     }
 }
 
+fn fs_saturating_add_u64(a: u64, b: u64) -> u64 {
+    return a.checked_add(b) ?? FS_U64_MAX
+}
+
+fn fs_saturating_add_u32(a: u32, b: u32) -> u32 {
+    return a.checked_add(b) ?? FS_U32_MAX
+}
+
+fn fs_i64_to_u32_saturating(value: i64) -> u32 {
+    if value <= 0 {
+        return 0
+    }
+    if value >= 4294967295 {
+        return FS_U32_MAX
+    }
+    return builtin.lossy_to[u32](value)
+}
+
 fn fs_is_nan(value: f32) -> bool {
     return value != value
 }
@@ -290,20 +625,19 @@ fn fs_sanitize(value: f32, fallback: f32) -> f32 {
 }
 
 fn fs_interpolate(track: AnimationTrack) -> f32 {
-    if track.duration_ms == 0 {
+    if track.duration_ms == 0 || track.elapsed_ms >= track.duration_ms {
         return track.target
     }
     let one: f32 = 1.0
-    let ratio: f32 = if track.elapsed_ms >= track.duration_ms {
-        one
-    } else {
-        builtin.lossy_to[f32](track.elapsed_ms) / builtin.lossy_to[f32](track.duration_ms)
-    }
+    let ratio: f32 = builtin.lossy_to[f32](track.elapsed_ms) / builtin.lossy_to[f32](track.duration_ms)
     let eased = match track.easing {
         .Linear => { ratio },
         .EaseOut => { one - (one - ratio) * (one - ratio) },
         .SpringDamped => { ratio },
     }
-    let delta = track.target - track.start
-    return track.start + delta * eased
+    let interpolated = (one - eased) * track.start + eased * track.target
+    if !fs_finite(interpolated) {
+        return track.target
+    }
+    return interpolated
 }
