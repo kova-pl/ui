@@ -1,6 +1,8 @@
 //! Pure-Kova variable-height prefix-sum virtualized viewport (`VariableVirtualList`) with `f32`
 //! bidirectional scroll anchoring, parent `ViewportWindowY` projection for oversized child
 //! surfaces, and fixed-slot `OP_SET_COMPOSITE` recycling (`0 DIRTY_TREE`) — Wave A (`KOV-1658`).
+//! `f64` scroll and prefix-sum queries preserve large-dataset precision without changing the
+//! existing `f32` render/anchor contract.
 //! Zero `native sys-pal` imports and zero raw pointer allocations.
 
 package x.ui.surfaces.variable_list
@@ -13,7 +15,7 @@ import x.ui.collection.{Collection}
 import x.ui.effects.{io}
 import x.ui.math_util.{max_f32 as vl_max_f32, min_f32 as vl_min_f32}
 import x.ui.surfaces.sum_tree.{SumTree}
-import x.ui.surfaces.types.{ScrollAnchorMode, ViewportWindowY, VirtualSlotRange}
+import x.ui.surfaces.types.{ScrollAnchorMode, ScrollAnchorModeF64, ViewportWindowY, VirtualSlotRange, VirtualSlotRangeF64}
 
 const VL_MOUNT_MAGIC: u32 = 0x31424d4b
 const VL_MOUNT_VERSION: u16 = 1
@@ -54,6 +56,38 @@ fn vl_clamp_scroll(total_h: f32, vp_h: f32, y: f32) -> f32 {
     let z: f32 = 0.0
     if y != y || y <= z { return z }
     return vl_min_f32(y, vl_max_scroll(total_h, vp_h))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn vl_max_scroll_f64(total_h: f64, vp_h: f64) -> f64 {
+    let z: f64 = 0.0
+    let out = total_h - vp_h
+    return if out > z { out } else { z }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn vl_max_f64(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn vl_clamp_scroll_f64(total_h: f64, vp_h: f64, y: f64) -> f64 {
+    let z: f64 = 0.0
+    if y != y || y <= z { return z }
+    return vl_min_f64(y, vl_max_scroll_f64(total_h, vp_h))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn vl_min_f64(a: f64, b: f64) -> f64 {
+    return if a < b { a } else { b }
 }
 
 fn vl_find_key_index(keys: []u64, target_key: u64) -> i64 {
@@ -153,18 +187,25 @@ struct VariableVirtualListInner {
     slot_scene_heights: Vec[f32],
     fs: Vec[f32],
     us: Vec[u64],
+    scroll_y_f64: f64,
+    pinned_intra_y_f64: f64,
+    synced_scroll_y_f32: f32,
+    synced_pinned_intra_y_f32: f32,
     alive: bool,
 }
 
 struct VlReadCache {
     len: i64 = 0,
     total_height: f32 = 0.0,
+    total_height_f64: f64 = 0.0,
     viewport_width: f32 = 640.0,
     viewport_height: f32 = 480.0,
     overscan_px: f32 = 128.0,
     scroll_y: f32 = 0.0,
+    scroll_y_f64: f64 = 0.0,
     detach_threshold_px: f32 = 8.0,
     pinned_intra_y: f32 = 0.0,
+    pinned_intra_y_f64: f64 = 0.0,
     anchor_kind: u64 = 2,
     pinned_key: u64 = 0,
     slot_cap: u32 = 32,
@@ -213,6 +254,7 @@ impl VariableVirtualListInner {
         let mut pkey: u64 = 0
         let mut pintra: f32 = 0.0
         let mut sy: f32 = 0.0
+        let mut sy_f64: f64 = 0.0
         match anchor {
             .FollowBottom(th) => {
                 ak = 0
@@ -226,6 +268,7 @@ impl VariableVirtualListInner {
             .FreeScroll(y) => {
                 ak = 2
                 sy = y
+                sy_f64 = builtin.lossy_to[f64](y)
             },
         }
         let mut fs = Vec[f32].with_capacity(6)
@@ -253,9 +296,26 @@ impl VariableVirtualListInner {
             slot_scene_heights: move slot_scene_heights,
             fs: move fs,
             us: move us,
+            scroll_y_f64: sy_f64,
+            pinned_intra_y_f64: builtin.lossy_to[f64](pintra),
+            synced_scroll_y_f32: sy,
+            synced_pinned_intra_y_f32: pintra,
         }
         vlist.reconcile_anchor_scroll()
         return vlist
+    }
+
+    fn sync_precise_scroll_mirrors(mut self) -> void {
+        let f32_y = self.fs.index_get(3)
+        if f32_y != self.synced_scroll_y_f32 {
+            self.scroll_y_f64 = builtin.lossy_to[f64](f32_y)
+        }
+        self.synced_scroll_y_f32 = f32_y
+        let f32_intra = self.fs.index_get(5)
+        if f32_intra != self.synced_pinned_intra_y_f32 {
+            self.pinned_intra_y_f64 = builtin.lossy_to[f64](f32_intra)
+        }
+        self.synced_pinned_intra_y_f32 = f32_intra
     }
 
     fn find_live_index_at_y(mut self, y: f32) -> (i64, f32) {
@@ -276,40 +336,75 @@ impl VariableVirtualListInner {
         return (idx, top)
     }
 
+    fn find_live_index_at_y_f64(mut self, y: f64) -> (i64, f64) {
+        let n = self.keys.len()
+        if n <= 0 { return (0, 0.0) }
+        let z: f64 = 0.0
+        if y <= z || y != y { return (0, 0.0) }
+        let total = self.tree.total_height_f64()
+        if y >= total {
+            let last = n - 1
+            return (last, self.tree.prefix_y_f64(last))
+        }
+        let (idx, top) = self.tree.find_index_at_y_f64(y)
+        if idx >= n {
+            let last = n - 1
+            return (last, self.tree.prefix_y_f64(last))
+        }
+        return (idx, top)
+    }
+
     fn capture_top_pin(mut self) -> void {
         if self.keys.len() <= 0 {
             let _ = self.us.set(0, 2)
             return
         }
-        let sy = self.fs.index_get(3)
-        let (idx, item_top) = self.find_live_index_at_y(sy)
+        let sy = self.scroll_y_f64
+        let (idx, item_top) = self.find_live_index_at_y_f64(sy)
         let _ = self.us.set(0, 1)
         let _ = self.us.set(1, self.keys.index_get(idx))
-        let _ = self.fs.set(5, sy - item_top)
+        let intra = sy - item_top
+        self.pinned_intra_y_f64 = intra
+        let intra_f32 = builtin.lossy_to[f32](intra)
+        let _ = self.fs.set(5, { let __cp = intra_f32; __cp })
+        self.synced_pinned_intra_y_f32 = intra_f32
     }
 
     fn reconcile_anchor_scroll(mut self) -> void {
         let ak = self.us.index_get(0)
-        let vp_h = self.fs.index_get(1)
-        let total_h = self.tree.total_height()
+        let vp_h = builtin.lossy_to[f64](self.fs.index_get(1))
+        let total_h = self.tree.total_height_f64()
         if ak == 0 {
-            let _ = self.fs.set(3, vl_max_scroll(total_h, vp_h))
+            let next_y = vl_max_scroll_f64(total_h, vp_h)
+            self.scroll_y_f64 = next_y
+            let next_y_f32 = builtin.lossy_to[f32](next_y)
+            let _ = self.fs.set(3, { let __cp = next_y_f32; __cp })
+            self.synced_scroll_y_f32 = next_y_f32
             return
         }
         if ak == 1 {
             let idx = vl_find_key_index(self.keys.as_slice(), self.us.index_get(1))
             if idx >= 0 {
-                let item_top = self.tree.prefix_y(idx)
-                let _ = self.fs.set(3, vl_clamp_scroll(total_h, vp_h, item_top + self.fs.index_get(5)))
+                let item_top = self.tree.prefix_y_f64(idx)
+                let next_y = vl_clamp_scroll_f64(total_h, vp_h, item_top + self.pinned_intra_y_f64)
+                self.scroll_y_f64 = next_y
+                let next_y_f32 = builtin.lossy_to[f32](next_y)
+                let _ = self.fs.set(3, { let __cp = next_y_f32; __cp })
+                self.synced_scroll_y_f32 = next_y_f32
                 return
             }
         }
-        let _ = self.fs.set(3, vl_clamp_scroll(total_h, vp_h, self.fs.index_get(3)))
+        let next_y = vl_clamp_scroll_f64(total_h, vp_h, self.scroll_y_f64)
+        self.scroll_y_f64 = next_y
+        let next_y_f32 = builtin.lossy_to[f32](next_y)
+        let _ = self.fs.set(3, { let __cp = next_y_f32; __cp })
+        self.synced_scroll_y_f32 = next_y_f32
     }
 
     fn len(mut self) -> i64 { return self.keys.len() }
     fn total_height(mut self) -> f32 { return self.tree.total_height() }
     fn scroll_y(mut self) -> f32 { return self.fs.index_get(3) }
+    fn scroll_y_f64(mut self) -> f64 { return self.scroll_y_f64 }
     fn rebind_count(mut self) -> u64 { return self.us.index_get(5) }
     fn slot_cap(mut self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(4)) }
     fn item_top_y(mut self, index: i64) -> f32 {
@@ -317,6 +412,12 @@ impl VariableVirtualListInner {
         if index <= 0 || n <= 0 { return 0.0 }
         if index >= n { return self.tree.total_height() }
         return self.tree.prefix_y(index)
+    }
+    fn item_top_y_f64(mut self, index: i64) -> f64 {
+        let n = self.keys.len()
+        if index <= 0 || n <= 0 { return 0.0 }
+        if index >= n { return self.tree.total_height_f64() }
+        return self.tree.prefix_y_f64(index)
     }
     fn item_height(mut self, index: i64) -> f32 {
         if index < 0 || index >= self.keys.len() { return 0.0 }
@@ -346,9 +447,20 @@ impl VariableVirtualListInner {
             return ScrollAnchorMode.FollowBottom(self.fs.index_get(4))
         }
         if ak == 1 {
-            return ScrollAnchorMode.PinItemOffset(self.us.index_get(1), self.fs.index_get(5))
+            return ScrollAnchorMode.PinItemOffset(self.us.index_get(1), builtin.lossy_to[f32](self.pinned_intra_y_f64))
         }
-        return ScrollAnchorMode.FreeScroll(self.fs.index_get(3))
+        return ScrollAnchorMode.FreeScroll(builtin.lossy_to[f32](self.scroll_y_f64))
+    }
+
+    fn anchor_mode_f64(mut self) -> ScrollAnchorModeF64 {
+        let ak = self.us.index_get(0)
+        if ak == 0 {
+            return ScrollAnchorModeF64.FollowBottom(builtin.lossy_to[f64](self.fs.index_get(4)))
+        }
+        if ak == 1 {
+            return ScrollAnchorModeF64.PinItemOffset(self.us.index_get(1), self.pinned_intra_y_f64)
+        }
+        return ScrollAnchorModeF64.FreeScroll(self.scroll_y_f64)
     }
 
     @io
@@ -368,11 +480,41 @@ impl VariableVirtualListInner {
             .PinItemOffset(k, iy) => {
                 let _ = self.us.set(0, 1)
                 let _ = self.us.set(1, { let __cp = k; __cp })
+                self.pinned_intra_y_f64 = builtin.lossy_to[f64](iy)
                 let _ = self.fs.set(5, { let __cp = iy; __cp })
+                self.synced_pinned_intra_y_f32 = iy
             },
             .FreeScroll(y) => {
                 let _ = self.us.set(0, 2)
+                self.scroll_y_f64 = builtin.lossy_to[f64](y)
                 let _ = self.fs.set(3, { let __cp = y; __cp })
+                self.synced_scroll_y_f32 = y
+            },
+        }
+        self.reconcile_anchor_scroll()
+    }
+
+    @io
+    fn set_anchor_mode_f64(mut self, mode: ScrollAnchorModeF64) -> void {
+        match mode {
+            .FollowBottom(th) => {
+                let _ = self.us.set(0, 0)
+                let _ = self.fs.set(4, { let __cp = builtin.lossy_to[f32](th); __cp })
+            },
+            .PinItemOffset(k, iy) => {
+                let _ = self.us.set(0, 1)
+                let _ = self.us.set(1, { let __cp = k; __cp })
+                self.pinned_intra_y_f64 = iy
+                let iy_f32 = builtin.lossy_to[f32](iy)
+                let _ = self.fs.set(5, { let __cp = iy_f32; __cp })
+                self.synced_pinned_intra_y_f32 = iy_f32
+            },
+            .FreeScroll(y) => {
+                let _ = self.us.set(0, 2)
+                self.scroll_y_f64 = y
+                let y_f32 = builtin.lossy_to[f32](y)
+                let _ = self.fs.set(3, { let __cp = y_f32; __cp })
+                self.synced_scroll_y_f32 = y_f32
             },
         }
         self.reconcile_anchor_scroll()
@@ -561,8 +703,15 @@ impl VariableVirtualListInner {
         }
         let added_h = self.tree.prepend_heights(heights)
         if self.us.index_get(0) == 2 {
-            let next_y = vl_clamp_scroll(self.tree.total_height(), self.fs.index_get(1), self.fs.index_get(3) + added_h)
+            let next_y64 = vl_clamp_scroll_f64(
+                self.tree.total_height_f64(),
+                builtin.lossy_to[f64](self.fs.index_get(1)),
+                self.scroll_y_f64 + builtin.lossy_to[f64](added_h),
+            )
+            self.scroll_y_f64 = next_y64
+            let next_y = builtin.lossy_to[f32](next_y64)
             let _ = self.fs.set(3, { let __cp = next_y; __cp })
+            self.synced_scroll_y_f32 = next_y
         } else {
             self.reconcile_anchor_scroll()
         }
@@ -574,31 +723,50 @@ impl VariableVirtualListInner {
     /// `PinItemOffset` re-attaches to `FollowBottom` near bottom, while `FreeScroll` only updates `scroll_y`.
     @io
     fn scroll_by_wheel(mut self, delta_y: f32) -> f32 {
-        let z: f32 = 0.0
-        let total_h = self.tree.total_height()
-        let vp_h = self.fs.index_get(1)
-        let cur_sy = self.fs.index_get(3)
-        let detach_th = self.fs.index_get(4)
-        let max_sy = vl_max_scroll(total_h, vp_h)
-        let next_sy = vl_clamp_scroll(total_h, vp_h, cur_sy + delta_y)
+        let out = self.scroll_by_wheel_f64(builtin.lossy_to[f64](delta_y))
+        return builtin.lossy_to[f32](out)
+    }
+
+    /// Applies a `f64` wheel delta with the same FollowBottom / PinItemOffset / FreeScroll transitions.
+    @io
+    fn scroll_by_wheel_f64(mut self, delta_y: f64) -> f64 {
+        let z: f64 = 0.0
+        let total_h = self.tree.total_height_f64()
+        let vp_h = builtin.lossy_to[f64](self.fs.index_get(1))
+        let cur_sy = self.scroll_y_f64
+        let detach_th = builtin.lossy_to[f64](self.fs.index_get(4))
+        let max_sy = vl_max_scroll_f64(total_h, vp_h)
+        let next_sy = vl_clamp_scroll_f64(total_h, vp_h, cur_sy + delta_y)
         let ak = self.us.index_get(0)
         if ak == 0 {
-            let _ = self.fs.set(3, { let __cp = next_sy; __cp })
+            self.scroll_y_f64 = next_sy
+            let next_sy_f32 = builtin.lossy_to[f32](next_sy)
+            let _ = self.fs.set(3, { let __cp = next_sy_f32; __cp })
+            self.synced_scroll_y_f32 = next_sy_f32
             if delta_y < z && (max_sy - next_sy) >= detach_th && next_sy < max_sy {
                 self.capture_top_pin()
             }
         } else if ak == 1 {
-            let _ = self.fs.set(3, { let __cp = next_sy; __cp })
+            self.scroll_y_f64 = next_sy
+            let next_sy_f32 = builtin.lossy_to[f32](next_sy)
+            let _ = self.fs.set(3, { let __cp = next_sy_f32; __cp })
+            self.synced_scroll_y_f32 = next_sy_f32
             if max_sy - next_sy <= detach_th {
                 let _ = self.us.set(0, 0)
-                let _ = self.fs.set(3, { let __cp = max_sy; __cp })
+                self.scroll_y_f64 = max_sy
+                let max_sy_f32 = builtin.lossy_to[f32](max_sy)
+                let _ = self.fs.set(3, { let __cp = max_sy_f32; __cp })
+                self.synced_scroll_y_f32 = max_sy_f32
             } else {
                 self.capture_top_pin()
             }
         } else {
-            let _ = self.fs.set(3, { let __cp = next_sy; __cp })
+            self.scroll_y_f64 = next_sy
+            let next_sy_f32 = builtin.lossy_to[f32](next_sy)
+            let _ = self.fs.set(3, { let __cp = next_sy_f32; __cp })
+            self.synced_scroll_y_f32 = next_sy_f32
         }
-        return self.fs.index_get(3)
+        return self.scroll_y_f64
     }
 
     @io
@@ -614,14 +782,15 @@ impl VariableVirtualListInner {
         if n <= 0 {
             return VirtualSlotRange { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
         }
-        let z: f32 = 0.0
-        let sy = self.fs.index_get(3)
-        let vp_h = self.fs.index_get(1)
-        let overscan = self.fs.index_get(2)
-        let win_top = vl_max_f32(z, sy - overscan)
+        let z: f64 = 0.0
+        let sy = self.scroll_y_f64
+        let vp_h = builtin.lossy_to[f64](self.fs.index_get(1))
+        let overscan = builtin.lossy_to[f64](self.fs.index_get(2))
+        let win_top = vl_max_f64(z, sy - overscan)
         let win_bot = sy + vp_h + overscan
-        let (first_idx, first_top) = self.find_live_index_at_y(win_top)
-        let (last_cand, _) = self.find_live_index_at_y(win_bot)
+        let (first_idx, first_top64) = self.find_live_index_at_y_f64(win_top)
+        let (last_cand, _) = self.find_live_index_at_y_f64(win_bot)
+        let first_top = builtin.lossy_to[f32](first_top64)
         let max_span = builtin.lossy_to[i64](self.us.index_get(4))
         let mut end_idx = if last_cand + 1 < n { last_cand + 1 } else { n }
         if end_idx - first_idx > max_span {
@@ -635,16 +804,45 @@ impl VariableVirtualListInner {
         }
     }
 
+    fn visible_range_f64(mut self) -> VirtualSlotRangeF64 {
+        let n = self.keys.len()
+        if n <= 0 {
+            return VirtualSlotRangeF64 { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
+        }
+        let z: f64 = 0.0
+        let sy = self.scroll_y_f64
+        let vp_h = builtin.lossy_to[f64](self.fs.index_get(1))
+        let overscan = builtin.lossy_to[f64](self.fs.index_get(2))
+        let win_top = vl_max_f64(z, sy - overscan)
+        let win_bot = sy + vp_h + overscan
+        let (first_idx, first_top) = self.find_live_index_at_y_f64(win_top)
+        let (last_cand, _) = self.find_live_index_at_y_f64(win_bot)
+        let max_span = builtin.lossy_to[i64](self.us.index_get(4))
+        let mut end_idx = if last_cand + 1 < n { last_cand + 1 } else { n }
+        if end_idx - first_idx > max_span {
+            end_idx = first_idx + max_span
+        }
+        return VirtualSlotRangeF64 {
+            first_index: first_idx,
+            end_index: end_idx,
+            total_height: self.tree.total_height_f64(),
+            first_top_y: first_top,
+        }
+    }
+
     /// Projects parent `[scroll_y, scroll_y + viewport_height]` into child item local Y space
     /// so oversized `RichDocumentSurface` (`50,000px`) draws strictly visible blocks with zero nested VirtualLists.
     fn child_viewport_window(mut self, item_index: i64) -> ViewportWindowY {
-        let z: f32 = 0.0
-        let sy = self.fs.index_get(3)
-        let vp_h = self.fs.index_get(1)
-        let item_top = self.item_top_y(item_index)
+        let z: f64 = 0.0
+        let sy = self.scroll_y_f64
+        let vp_h = builtin.lossy_to[f64](self.fs.index_get(1))
+        let item_top = self.item_top_y_f64(item_index)
         let item_h = self.item_height(item_index)
-        let local_top = vl_min_f32(item_h, vl_max_f32(z, sy - item_top))
-        let local_bot = vl_min_f32(item_h, vl_max_f32(z, (sy + vp_h) - item_top))
+        let item_h_f64 = builtin.lossy_to[f64](item_h)
+        let local_top64 = vl_min_f64(item_h_f64, vl_max_f64(z, sy - item_top))
+        let local_bot64 = vl_min_f64(item_h_f64, vl_max_f64(z, (sy + vp_h) - item_top))
+        let local_top = builtin.lossy_to[f32](local_top64)
+        let local_bot = builtin.lossy_to[f32](local_bot64)
         return ViewportWindowY {
             top_y: local_top,
             bottom_y: local_bot,
@@ -656,10 +854,10 @@ impl VariableVirtualListInner {
     /// entering items while already-visible items keep their exact slot without moving tree nodes.
     @io
     fn recycle_slots(mut self) -> Vec[RecycledSlotBinding] {
-        let rng = self.visible_range()
+        let rng = self.visible_range_f64()
         let scap_i64 = builtin.lossy_to[i64](self.us.index_get(4))
         let slot_base = builtin.lossy_to[u32](self.us.index_get(3))
-        let sy = self.fs.index_get(3)
+        let sy = self.scroll_y_f64
         let mut out = Vec[RecycledSlotBinding].with_capacity(if scap_i64 > 0 { scap_i64 } else { 4 })
         let mut used_flags = Vec[bool].with_capacity(scap_i64)
         let mut s: i64 = 0
@@ -700,13 +898,13 @@ impl VariableVirtualListInner {
                 node_id: slot_base + slot_u32,
                 item_index: idx,
                 item_key: cur_key,
-                top_y: cur_y,
-                visual_y: cur_y - sy,
+                top_y: builtin.lossy_to[f32](cur_y),
+                visual_y: builtin.lossy_to[f32](cur_y - sy),
                 height: h,
                 visible: true,
                 rebound: rebound,
             })
-            cur_y = cur_y + h
+            cur_y = cur_y + builtin.lossy_to[f64](h)
             idx = idx + 1
         }
         let _ = self.us.set(5, { let __cp = rebinds; __cp })
@@ -806,12 +1004,15 @@ impl VariableVirtualListInner {
         return VlReadCache {
             len: self.keys.len(),
             total_height: self.tree.total_height(),
+            total_height_f64: self.tree.total_height_f64(),
             viewport_width: self.fs.index_get(0),
             viewport_height: self.fs.index_get(1),
             overscan_px: self.fs.index_get(2),
             scroll_y: self.fs.index_get(3),
+            scroll_y_f64: self.scroll_y_f64,
             detach_threshold_px: self.fs.index_get(4),
             pinned_intra_y: self.fs.index_get(5),
+            pinned_intra_y_f64: self.pinned_intra_y_f64,
             anchor_kind: self.us.index_get(0),
             pinned_key: self.us.index_get(1),
             slot_cap: builtin.lossy_to[u32](self.us.index_get(4)),
@@ -912,9 +1113,19 @@ impl VariableVirtualList {
         return c.total_height
     }
 
+    pub fn total_height_f64(self) -> f64 {
+        let c = self.read_cache() ?? { return 0.0 }
+        return c.total_height_f64
+    }
+
     pub fn scroll_y(self) -> f32 {
         let c = self.read_cache() ?? { return 0.0 }
         return c.scroll_y
+    }
+
+    pub fn scroll_y_f64(self) -> f64 {
+        let c = self.read_cache() ?? { return 0.0 }
+        return c.scroll_y_f64
     }
 
     pub fn rebind_count(self) -> u64 {
@@ -932,6 +1143,16 @@ impl VariableVirtualList {
         defer self.unlock_gate()
         let mut state = self.take_inner_locked() ?? { return 0.0 }
         let out = state.item_top_y(index)
+        self.restore_inner_locked(move state)
+        return out
+    }
+
+    pub fn item_top_y_f64(self, index: i64) -> f64 {
+        self.lock_gate()
+        defer self.unlock_gate()
+        let mut state = self.take_inner_locked() ?? { return 0.0 }
+        state.sync_precise_scroll_mirrors()
+        let out = state.item_top_y_f64(index)
         self.restore_inner_locked(move state)
         return out
     }
@@ -996,6 +1217,17 @@ impl VariableVirtualList {
         return ScrollAnchorMode.FreeScroll(c.scroll_y)
     }
 
+    pub fn anchor_mode_f64(self) -> ScrollAnchorModeF64 {
+        let c = self.read_cache() ?? { return ScrollAnchorModeF64.FreeScroll(0.0) }
+        if c.anchor_kind == 0 {
+            return ScrollAnchorModeF64.FollowBottom(builtin.lossy_to[f64](c.detach_threshold_px))
+        }
+        if c.anchor_kind == 1 {
+            return ScrollAnchorModeF64.PinItemOffset(c.pinned_key, c.pinned_intra_y_f64)
+        }
+        return ScrollAnchorModeF64.FreeScroll(c.scroll_y_f64)
+    }
+
     @io
     pub fn set_item_key(self, index: i64, key: u64) -> void {
         self.lock_gate()
@@ -1010,7 +1242,18 @@ impl VariableVirtualList {
         self.lock_gate()
         defer self.unlock_gate()
         let mut state = self.take_inner_locked() ?? { return }
+        state.sync_precise_scroll_mirrors()
         state.set_anchor_mode(mode)
+        self.put_inner_locked(move state)
+    }
+
+    @io
+    pub fn set_anchor_mode_f64(self, mode: ScrollAnchorModeF64) -> void {
+        self.lock_gate()
+        defer self.unlock_gate()
+        let mut state = self.take_inner_locked() ?? { return }
+        state.sync_precise_scroll_mirrors()
+        state.set_anchor_mode_f64(mode)
         self.put_inner_locked(move state)
     }
 
@@ -1116,7 +1359,19 @@ impl VariableVirtualList {
         self.lock_gate()
         defer self.unlock_gate()
         let mut state = self.take_inner_locked() ?? { return 0.0 }
+        state.sync_precise_scroll_mirrors()
         let out = state.scroll_by_wheel(delta_y)
+        self.put_inner_locked(move state)
+        return out
+    }
+
+    @io
+    pub fn scroll_by_wheel_f64(self, delta_y: f64) -> f64 {
+        self.lock_gate()
+        defer self.unlock_gate()
+        let mut state = self.take_inner_locked() ?? { return 0.0 }
+        state.sync_precise_scroll_mirrors()
+        let out = state.scroll_by_wheel_f64(delta_y)
         self.put_inner_locked(move state)
         return out
     }
@@ -1136,7 +1391,20 @@ impl VariableVirtualList {
         let mut state = self.take_inner_locked() ?? {
             return VirtualSlotRange { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
         }
+        state.sync_precise_scroll_mirrors()
         let out = state.visible_range()
+        self.restore_inner_locked(move state)
+        return out
+    }
+
+    pub fn visible_range_f64(self) -> VirtualSlotRangeF64 {
+        self.lock_gate()
+        defer self.unlock_gate()
+        let mut state = self.take_inner_locked() ?? {
+            return VirtualSlotRangeF64 { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
+        }
+        state.sync_precise_scroll_mirrors()
+        let out = state.visible_range_f64()
         self.restore_inner_locked(move state)
         return out
     }
