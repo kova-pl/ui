@@ -3,10 +3,15 @@ const layers = new Map()
 const pending = new Set()
 const deviceLostListeners = new Set()
 const compositorHooks = new Map()
-let animation = 0, devicePromise, activeDevice = null
+const retiredDevices = new WeakSet()
+let animation = 0, devicePromise, activeDevice = null, deviceGeneration = 0
 
-function notifyDeviceLost(device, info) {
-    if (activeDevice && device && activeDevice !== device) return
+function notifyDeviceLost(device, info, gen) {
+    if (device && retiredDevices.has(device)) return
+    if (gen !== undefined && gen !== deviceGeneration) return
+    if (device && activeDevice && activeDevice !== device) return
+    if (device) retiredDevices.add(device)
+    deviceGeneration++
     devicePromise = undefined
     activeDevice = null
     for (const layer of layers.values()) {
@@ -17,30 +22,35 @@ function notifyDeviceLost(device, info) {
     }
 }
 
-async function requestDevice(env = globalThis) {
+async function requestDevice(env = globalThis, gen = deviceGeneration) {
     const gpu = env?.navigator?.gpu
     if (!gpu?.requestAdapter) return null
     const adapter = await gpu.requestAdapter()
-    if (!adapter) return null
+    if (!adapter || gen !== deviceGeneration) return null
     const device = await adapter.requestDevice()
     if (!device) return null
+    if (gen !== deviceGeneration) {
+        retiredDevices.add(device)
+        return null
+    }
     activeDevice = device
     if (device.lost && typeof device.lost.then === 'function') {
-        device.lost.then(info => notifyDeviceLost(device, info)).catch(() => notifyDeviceLost(device, { reason: 'unknown' }))
+        device.lost.then(info => notifyDeviceLost(device, info, gen)).catch(() => notifyDeviceLost(device, { reason: 'unknown' }, gen))
     }
     return device
 }
 
 export function getSharedGpuDevice(env = globalThis) {
-    if (activeDevice) return Promise.resolve(activeDevice)
+    if (activeDevice && !retiredDevices.has(activeDevice)) return Promise.resolve(activeDevice)
     if (!devicePromise) {
+        const gen = deviceGeneration
         let pending
-        pending = requestDevice(env).then(device => {
+        pending = requestDevice(env, gen).then(device => {
             if (!device && devicePromise === pending) devicePromise = undefined
             return device
         }, err => {
             if (devicePromise === pending) devicePromise = undefined
-            activeDevice = null
+            if (gen === deviceGeneration) activeDevice = null
             throw err
         })
         devicePromise = pending
@@ -54,8 +64,11 @@ export function prewarmSharedGpuDevice(env = globalThis) {
 }
 
 export function resetSharedGpuDevice(failedDevice = null) {
+    if (failedDevice && retiredDevices.has(failedDevice)) return
     if (failedDevice && activeDevice && activeDevice !== failedDevice) return
     const prev = failedDevice ?? activeDevice
+    if (prev) retiredDevices.add(prev)
+    deviceGeneration++
     devicePromise = undefined
     activeDevice = null
     for (const layer of layers.values()) {
