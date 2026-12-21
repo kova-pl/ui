@@ -150,6 +150,13 @@ class MockElement {
     this.dispatchEvent({ type: "focus", target: this })
   }
 
+  blur() {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body ?? null
+      this.dispatchEvent({ type: "blur", target: this })
+    }
+  }
+
   compareDocumentPosition(other) {
     if (this === other) return 0
     const ordered = []
@@ -1461,53 +1468,121 @@ test("PR-05: refresh synchronizes semantic focus transitions (A -> B) to virtual
   assert.deepEqual(focusActions, ["btn-c"])
   assert.deepEqual(focusChanges, ["btn-a", "btn-b", "btn-c"])
 
-  // If semantic tree reports multiple focused nodes in one frame, at most one virtual focus is active (first valid wins).
+  // If semantic tree reports multiple focused nodes in one frame, at most one virtual focus is active (first valid wins),
+  // and both overlay snapshot and Agent adapter snapshot normalize fragment.focused to the single active focus.
   descriptors = [
     { stable_key: "btn-a", node_id: 1, virtual_id: 1, role: "Button", label: "A", focused: true, disabled: true, bounds_in_surface: { x: 10, y: 15, w: 80, h: 30 } },
     { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", focused: true, bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
     { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: true, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
-  manager.refresh()
+  const multiSnap = manager.refresh()
   assert.equal(manager.getFocusedNode()?.stable_key, "btn-b")
   assert.equal(document.activeElement, manager.getElementByKey("btn-b"))
   assert.equal(manager.getMetrics().focusedKey, "btn-b")
+  assert.deepEqual(
+    multiSnap.map(item => [item.stable_key, item.focused]),
+    [["btn-a", false], ["btn-b", true], ["btn-c", false]],
+  )
+  const agentAdapter = createCanvasAgentAdapter(manager)
+  assert.deepEqual(
+    agentAdapter.snapshot().entries.map(item => [item.stable_key, item.focused]),
+    [["btn-a", false], ["btn-b", true], ["btn-c", false]],
+  )
 
-  // Disabling the currently focused node (even if still flagged focused) clears virtual focus.
+  // Disabling the currently focused node (even if still flagged focused) clears virtual focus AND blurs its mirror DOM node,
+  // allowing clean DOM .focus() re-focus once re-enabled.
+  const btnBEl = manager.getElementByKey("btn-b")
   descriptors = [
     { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", focused: true, disabled: true, bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
     { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
-  manager.refresh()
+  const disabledSnap = manager.refresh()
   assert.equal(manager.getFocusedNode(), null)
   assert.equal(manager.getFocusRect(), null)
+  assert.notEqual(document.activeElement, btnBEl)
+  assert.deepEqual(disabledSnap.map(item => [item.stable_key, item.focused]), [["btn-b", false], ["btn-c", false]])
 
-  // Making the focused node non-focusable clears virtual focus.
+  descriptors = [
+    { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", focused: false, disabled: false, bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
+    { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
+  ]
+  manager.refresh()
+  assert.notEqual(document.activeElement, btnBEl)
+  btnBEl.focus()
+  assert.equal(document.activeElement, btnBEl)
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-b")
+
+  // Making the focused node non-focusable clears virtual focus AND blurs its mirror DOM node,
+  // and restoring focusable: true allows DOM .focus() re-focus.
   descriptors = [
     { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: true, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
   manager.refresh()
+  const btnCEl = manager.getElementByKey("btn-c")
   assert.equal(manager.getFocusedNode()?.stable_key, "btn-c")
+  assert.equal(document.activeElement, btnCEl)
   descriptors = [
     { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: true, focusable: false, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
   manager.refresh()
   assert.equal(manager.getFocusedNode(), null)
   assert.equal(manager.getFocusRect(), null)
+  assert.notEqual(document.activeElement, btnCEl)
 
-  // Deleting the focused node clears virtual focus.
+  descriptors = [
+    { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: false, focusable: true, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
+  ]
+  manager.refresh()
+  btnCEl.focus()
+  assert.equal(document.activeElement, btnCEl)
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-c")
+
+  // Explicit semantic focus clear (focused: true -> false with no focused node in the frame) clears virtual focus and blurs mirror DOM.
   descriptors = [
     { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: true, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
   manager.refresh()
   assert.equal(manager.getFocusedNode()?.stable_key, "btn-c")
+  assert.equal(document.activeElement, manager.getElementByKey("btn-c"))
+  const beforeSemanticClearLen = focusChanges.length
+  descriptors = [
+    { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: false, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
+  ]
+  const clearedSnap = manager.refresh()
+  assert.equal(manager.getFocusedNode(), null)
+  assert.equal(manager.getFocusRect(), null)
+  assert.notEqual(document.activeElement, manager.getElementByKey("btn-c"))
+  assert.deepEqual(focusChanges.slice(beforeSemanticClearLen), [null])
+  assert.deepEqual(clearedSnap.map(item => [item.stable_key, item.focused]), [["btn-c", false]])
+
+  // Deleting focused node A while B becomes focused in the same frame must transition A -> B with no spurious intermediate null.
+  descriptors = [
+    { stable_key: "btn-a", node_id: 1, virtual_id: 1, role: "Button", label: "A", focused: true, bounds_in_surface: { x: 10, y: 15, w: 80, h: 30 } },
+    { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
+  ]
+  manager.refresh()
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-a")
+  assert.equal(document.activeElement, manager.getElementByKey("btn-a"))
+  const beforeDeleteReplaceLen = focusChanges.length
+  descriptors = [
+    { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", focused: true, bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
+  ]
+  manager.refresh()
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-b")
+  assert.equal(document.activeElement, manager.getElementByKey("btn-b"))
+  assert.deepEqual(focusChanges.slice(beforeDeleteReplaceLen), ["btn-b"])
+
+  // Deleting the focused node (with no replacement) clears virtual focus.
   descriptors = []
   manager.refresh()
   assert.equal(manager.getFocusedNode(), null)
   assert.equal(manager.getFocusRect(), null)
 
-  // External native DOM focus still clears semantic-synced virtual focus.
+  // External native DOM focus clears semantic-synced virtual focus AND subsequent refresh() with unchanged semantic focus
+  // must not steal DOM focus back; later semantic focus change to a different node (btn-c) syncs normally.
   descriptors = [
     { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", focused: true, bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
+    { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
   ]
   manager.refresh()
   assert.equal(manager.getFocusedNode()?.stable_key, "btn-b")
@@ -1518,6 +1593,32 @@ test("PR-05: refresh synchronizes semantic focus transitions (A -> B) to virtual
   assert.equal(document.activeElement, nativeBtn)
   assert.equal(manager.getFocusedNode(), null)
   assert.equal(manager.getFocusRect(), null)
+
+  // Regular next-frame refresh with unchanged semantic focus on btn-b must preserve external native focus.
+  const unchangedSnap = manager.refresh()
+  assert.equal(document.activeElement, nativeBtn)
+  assert.equal(manager.getFocusedNode(), null)
+  assert.equal(manager.getFocusRect(), null)
+  assert.deepEqual(unchangedSnap.map(item => [item.stable_key, item.focused]), [["btn-b", false], ["btn-c", false]])
+
+  // When semantic tree actively transitions reported focus to btn-c, refresh() syncs to btn-c.
+  descriptors = [
+    { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", bounds_in_surface: { x: 120, y: 45, w: 90, h: 34 } },
+    { stable_key: "btn-c", node_id: 1, virtual_id: 3, role: "Button", label: "C", focused: true, bounds_in_surface: { x: 240, y: 80, w: 100, h: 36 } },
+  ]
+  manager.refresh()
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-c")
+  assert.equal(document.activeElement, manager.getElementByKey("btn-c"))
+
+  // Self-drawn IME proxy textarea focus must not be stolen back by refresh() during composition.
+  const imeProxy = document.createElement("textarea")
+  imeProxy.setAttribute("data-kova-ime-proxy", "true")
+  root.appendChild(imeProxy)
+  imeProxy.focus()
+  for (const fn of [...(docListeners.get("focusin") ?? [])]) fn({ type: "focusin", target: imeProxy })
+  manager.refresh()
+  assert.equal(document.activeElement, imeProxy)
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-c")
 
   manager.dispose()
 })
