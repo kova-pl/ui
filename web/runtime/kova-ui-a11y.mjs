@@ -286,6 +286,10 @@ function docOrderCompare(a, b, win) {
   return 0
 }
 
+function isImeProxyElement(el) {
+  return Boolean(el?.getAttribute?.("data-kova-ime-proxy") === "true")
+}
+
 function focusElement(el, document) {
   if (!el) return
   if (typeof el.focus === "function") el.focus()
@@ -305,7 +309,8 @@ export function createAccessibilityOverlay(state, options = {}) {
   const maxNodes = Math.max(1, Math.min(MAX_VIRTUAL_AX_NODES, Number(options.maxNodes) || MAX_VIRTUAL_AX_NODES))
   let nextSurfaceSeq = 0, nextNodeInstanceSeq = 0
   let active = false, overlay = null, frame = null, disposed = false
-  let focusedScopedKey = null, focusedDomSynced = false
+  let focusedScopedKey = null, focusedDomSynced = false, focusedBySemantic = false
+  let lastReportedFocusedKey = null, hasReportedFocusSnapshot = false
   let programmaticFocusNode = null
   let lastViewportSignature = undefined
   let lastSnapshot = []
@@ -329,15 +334,20 @@ export function createAccessibilityOverlay(state, options = {}) {
   const rendered = surface => surface === root || root.contains(surface)
   const remove = node => {
     if (!node) return
+    nodeMeta.delete(node)
     if (document.activeElement === node) {
-      node.blur?.()
+      programmaticFocusNode = node
       try {
-        if (document.activeElement === node) document.activeElement = document.body ?? null
-      } catch {
-        // Real browser clears activeElement on DOM removal.
+        node.blur?.()
+        try {
+          if (document.activeElement === node) document.activeElement = document.body ?? null
+        } catch {
+          // Real browser clears activeElement on DOM removal.
+        }
+      } finally {
+        programmaticFocusNode = null
       }
     }
-    nodeMeta.delete(node)
     node.parentNode?.removeChild(node)
   }
   const schedule = () => {
@@ -348,10 +358,32 @@ export function createAccessibilityOverlay(state, options = {}) {
     })
   }
 
+  function syncSnapshotFocusedFlags() {
+    for (const record of scopedEntries.values()) {
+      record.fragment.focused = record.fragment.scoped_key === focusedScopedKey
+    }
+  }
+
   function clearVirtualFocus({ notify = true, tabStepBackward = undefined } = {}) {
     const hadFocus = focusedScopedKey !== null
     focusedScopedKey = null
     focusedDomSynced = false
+    focusedBySemantic = false
+    const activeEl = document.activeElement
+    if (overlay && activeEl && overlay.contains?.(activeEl)) {
+      programmaticFocusNode = activeEl
+      try {
+        activeEl.blur?.()
+        try {
+          if (document.activeElement === activeEl) document.activeElement = document.body ?? null
+        } catch {
+          // Real browser clears activeElement on blur().
+        }
+      } finally {
+        programmaticFocusNode = null
+      }
+    }
+    syncSnapshotFocusedFlags()
     if (hadFocus && tabStepBackward !== undefined) {
       options.tabStep?.(tabStepBackward, null)
     }
@@ -373,12 +405,14 @@ export function createAccessibilityOverlay(state, options = {}) {
       if (focusedDomSynced) clearVirtualFocus()
       return
     }
-    if (activeEl === entry.node) return
+    if (activeEl === entry.node || isImeProxyElement(activeEl)) return
     if (overlay && overlay.contains?.(activeEl)) {
       const otherMeta = nodeMeta.get(activeEl)
       if (otherMeta && otherMeta.focusable && !otherMeta.disabled && scopedEntries.has(otherMeta.scoped_key)) {
         focusedScopedKey = otherMeta.scoped_key
         focusedDomSynced = true
+        focusedBySemantic = false
+        syncSnapshotFocusedFlags()
         return
       }
     }
@@ -458,6 +492,8 @@ export function createAccessibilityOverlay(state, options = {}) {
     const changed = focusedScopedKey !== current.fragment.scoped_key
     focusedScopedKey = current.fragment.scoped_key
     focusedDomSynced = true
+    focusedBySemantic = false
+    syncSnapshotFocusedFlags()
     if (tabStepBackward !== undefined) {
       options.tabStep?.(tabStepBackward, current.fragment)
     }
@@ -481,6 +517,7 @@ export function createAccessibilityOverlay(state, options = {}) {
     const target = event?.target ?? document.activeElement
     if (!target) return
     if (programmaticFocusNode && target === programmaticFocusNode) return
+    if (isImeProxyElement(target)) return
     if (overlay && overlay.contains?.(target)) return
     clearVirtualFocus()
   }
@@ -505,6 +542,7 @@ export function createAccessibilityOverlay(state, options = {}) {
       const meta = nodeMeta.get(node)
       if (!meta || focusedScopedKey !== meta.scoped_key) return
       const activeEl = document.activeElement
+      if (isImeProxyElement(activeEl)) return
       if (!activeEl || activeEl === node || !overlay || !overlay.contains?.(activeEl)) {
         clearVirtualFocus()
       }
@@ -571,6 +609,7 @@ export function createAccessibilityOverlay(state, options = {}) {
     scopedEntries.clear()
     byStableKey.clear()
     let previous = null
+    let reportedFocusedEntry = null
     for (const [surface, fragments] of projected) {
       const surfaceId = getSurfaceId(surface)
       const old = elements.get(surface) ?? new Map(), next = new Map()
@@ -615,9 +654,8 @@ export function createAccessibilityOverlay(state, options = {}) {
         }
         bucket.push(record)
         snapshot.push(entry)
-        if (entry.focused && entry.focusable && !entry.disabled && focusedScopedKey === null) {
-          focusedScopedKey = scopedKey
-          focusedDomSynced = false
+        if (entry.focused && entry.focusable && !entry.disabled && reportedFocusedEntry === null) {
+          reportedFocusedEntry = record
         }
       }
       for (const node of old.values()) {
@@ -626,12 +664,60 @@ export function createAccessibilityOverlay(state, options = {}) {
       }
       elements.set(surface, next)
     }
+    const activeEl = document.activeElement
+    const isImeProxyFocused = isImeProxyElement(activeEl)
+    const isExternalNativeFocused = Boolean(
+      activeEl &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      !isImeProxyFocused &&
+      !(overlay && overlay.contains?.(activeEl)) &&
+      !projected.has(activeEl) &&
+      !elements.has(activeEl),
+    )
+    const nextReportedKey = reportedFocusedEntry ? reportedFocusedEntry.fragment.scoped_key : null
+    const semanticFocusChanged = hasReportedFocusSnapshot
+      ? (nextReportedKey !== lastReportedFocusedKey)
+      : (nextReportedKey !== null && !isExternalNativeFocused)
+    lastReportedFocusedKey = nextReportedKey
+    hasReportedFocusSnapshot = true
+
+    if (reportedFocusedEntry !== null) {
+      if (!(isExternalNativeFocused && !semanticFocusChanged)) {
+        const nextKey = reportedFocusedEntry.fragment.scoped_key
+        const changed = focusedScopedKey !== nextKey
+        const nextDomSynced = !isImeProxyFocused
+        const needsDomFocus = nextDomSynced && document.activeElement !== reportedFocusedEntry.node
+        if (changed || focusedDomSynced !== nextDomSynced || needsDomFocus) {
+          focusedScopedKey = nextKey
+          focusedDomSynced = nextDomSynced
+          focusedBySemantic = true
+          syncSnapshotFocusedFlags()
+          if (needsDomFocus) {
+            programmaticFocusNode = reportedFocusedEntry.node
+            try {
+              focusElement(reportedFocusedEntry.node, document)
+            } finally {
+              programmaticFocusNode = null
+            }
+          }
+          if (changed) {
+            options.onFocusChange?.(reportedFocusedEntry.fragment)
+          }
+        } else {
+          focusedBySemantic = true
+        }
+      }
+    } else if (focusedScopedKey !== null && focusedBySemantic) {
+      clearVirtualFocus()
+    }
     if (focusedScopedKey !== null) {
       const focusedEntry = scopedEntries.get(focusedScopedKey)
       if (!focusedEntry || !focusedEntry.fragment.focusable || focusedEntry.fragment.disabled) {
         clearVirtualFocus()
       }
     }
+    syncSnapshotFocusedFlags()
     lastSnapshot = snapshot
     return snapshot
   }
@@ -779,6 +865,8 @@ export function createAccessibilityOverlay(state, options = {}) {
       scopedEntries.clear()
       byStableKey.clear()
       clearVirtualFocus()
+      lastReportedFocusedKey = null
+      hasReportedFocusSnapshot = false
       lastViewportSignature = undefined
       lastSnapshot = []
     }
