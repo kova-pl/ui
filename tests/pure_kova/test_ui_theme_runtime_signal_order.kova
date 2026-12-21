@@ -1,0 +1,435 @@
+//! Pure-Kova verification suite for ThemeRuntime publish-before-flush signal order.
+//!
+//! Verifies that synchronous `ComputedId` and `EffectId` subscribers reading
+//! `ThemeRuntime` (`mode`, `density`, `tokens`, `revision`) during `set_mode`,
+//! `set_density`, and `sync_system_appearance` always observe the updated,
+//! internally consistent state matching the backing `SignalId` revision, and
+//! that failed bumps roll back all fields cleanly.
+
+package tests.pure_kova.test_ui_theme_runtime_signal_order
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ArenaRef}
+import x.ui.platform_services.{SystemAppearance}
+import x.ui.state.signal.{
+    DepId,
+    EffectId,
+    StateRuntime,
+    StateValue,
+}
+import x.ui.theme.theme_runtime.{
+    DensityMode,
+    ThemeMode,
+    ThemeRuntime,
+    resolve_theme_tokens,
+}
+
+struct ObservedSnapshot {
+    signal_rev: u64,
+    theme_rev: u64,
+    mode_code: u64,
+    density_code: u64,
+    tokens_match: bool,
+    surface: u32,
+    space_md: f32,
+    computed_rev_code: u64,
+}
+
+struct ThemeOrderProbe {
+    theme: ThemeRuntime,
+    computed_calls: u64,
+    effect_calls: u64,
+    last_computed: ObservedSnapshot,
+    last_effect: ObservedSnapshot,
+    computed_all_consistent: bool,
+    effect_all_consistent: bool,
+}
+
+impl ThemeOrderProbe {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn record_computed(mut self, signal_rev: u64) -> u64 {
+        let mode = self.theme.mode()
+        let density = self.theme.density()
+        let tokens = self.theme.tokens()
+        let theme_rev = self.theme.revision()
+        let expected_tokens = resolve_theme_tokens(mode, density)
+        let tokens_ok = tokens.equals(expected_tokens)
+        let rev_ok = theme_rev == signal_rev
+        let encoded = encode_theme_state(theme_rev, mode.to_code(), density.to_code())
+
+        self.computed_calls += 1
+        self.last_computed = ObservedSnapshot {
+            signal_rev: signal_rev,
+            theme_rev: theme_rev,
+            mode_code: mode.to_code(),
+            density_code: density.to_code(),
+            tokens_match: tokens_ok,
+            surface: tokens.surface,
+            space_md: tokens.space_md,
+            computed_rev_code: encoded,
+        }
+        if !tokens_ok || !rev_ok {
+            self.computed_all_consistent = false
+        }
+        return encoded
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn record_effect(mut self, signal_rev: u64, computed_code: u64) -> void {
+        let mode = self.theme.mode()
+        let density = self.theme.density()
+        let tokens = self.theme.tokens()
+        let theme_rev = self.theme.revision()
+        let expected_tokens = resolve_theme_tokens(mode, density)
+        let tokens_ok = tokens.equals(expected_tokens)
+        let rev_ok = theme_rev == signal_rev
+        let expected_code = encode_theme_state(theme_rev, mode.to_code(), density.to_code())
+
+        self.effect_calls += 1
+        self.last_effect = ObservedSnapshot {
+            signal_rev: signal_rev,
+            theme_rev: theme_rev,
+            mode_code: mode.to_code(),
+            density_code: density.to_code(),
+            tokens_match: tokens_ok,
+            surface: tokens.surface,
+            space_md: tokens.space_md,
+            computed_rev_code: computed_code,
+        }
+        if !tokens_ok || !rev_ok || computed_code != expected_code {
+            self.effect_all_consistent = false
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn reset_consistency(mut self) -> void {
+        self.computed_all_consistent = true
+        self.effect_all_consistent = true
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn empty_snapshot() -> ObservedSnapshot {
+    return ObservedSnapshot {
+        signal_rev: 0,
+        theme_rev: 0,
+        mode_code: 99,
+        density_code: 99,
+        tokens_match: false,
+        surface: 0,
+        space_md: 0.0,
+        computed_rev_code: 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn encode_theme_state(rev: u64, mode_code: u64, density_code: u64) -> u64 {
+    return (rev << 16) | (mode_code << 8) | density_code
+}
+
+@pure
+@no_suspend
+fn eval_theme_probe(args: []StateValue) -> StateValue {
+    let signal_rev = args[0].as_u64() ?? 0
+    let probe_addr = builtin.lossy_to[usize](args[1].as_u64() ?? 0)
+    let p = unsafe { ptr.from_addr[*mut ThemeOrderProbe](probe_addr) }
+    let encoded = unsafe { (*p).record_computed(signal_rev) }
+    return StateValue.Uint(encoded)
+}
+
+@pure
+@no_suspend
+fn on_theme_probe_effect(_id: EffectId, _epoch: u64, values: []StateValue) -> void {
+    let signal_rev = values[0].as_u64() ?? 0
+    let computed_code = values[1].as_u64() ?? 0
+    let probe_addr = builtin.lossy_to[usize](values[2].as_u64() ?? 0)
+    let p = unsafe { ptr.from_addr[*mut ThemeOrderProbe](probe_addr) }
+    unsafe { (*p).record_effect(signal_rev, computed_code) }
+}
+
+@test("synchronous effect and computed observe updated mode, density, tokens, and revision during flush")
+fn test_theme_subscribers_observe_published_state_during_flush() -> void {
+    let mut rt = StateRuntime.new()
+    let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[ThemeOrderProbe]() + 4096)))
+    defer arena.destroy()
+
+    let r = ArenaRef[ThemeOrderProbe].new(arena) ?? {
+        assert_msg(false, "allocate probe")
+        return
+    }
+    let addr = r.address()
+    let p = unsafe { ptr.from_addr[*mut ThemeOrderProbe](addr) }
+    unsafe {
+        *p = ThemeOrderProbe {
+            theme: ThemeRuntime.new_default(mut rt),
+            computed_calls: 0,
+            effect_calls: 0,
+            last_computed: empty_snapshot(),
+            last_effect: empty_snapshot(),
+            computed_all_consistent: true,
+            effect_all_consistent: true,
+        }
+    }
+
+    let ctx_sig = rt.create_signal_u64(builtin.lossy_to[u64](addr))
+    let theme_sig = unsafe { (*p).theme.signal() }
+
+    let mut comp_deps = Vec[DepId].new()
+    comp_deps.push(DepId.Signal(theme_sig))
+    comp_deps.push(DepId.Signal(ctx_sig))
+    let comp = rt.create_computed(comp_deps.as_slice(), eval_theme_probe) catch {
+        assert_msg(false, "create computed")
+        return
+    }
+
+    let mut eff_deps = Vec[DepId].new()
+    eff_deps.push(DepId.Signal(theme_sig))
+    eff_deps.push(DepId.Computed(comp))
+    eff_deps.push(DepId.Signal(ctx_sig))
+    let eff = rt.create_effect(eff_deps.as_slice(), Some(on_theme_probe_effect)) catch {
+        assert_msg(false, "create effect")
+        return
+    }
+
+    // Initial attach flush: Light + Default, revision 1.
+    unsafe {
+        assert_eq((*p).computed_calls, 1)
+        assert_eq((*p).effect_calls, 1)
+        assert_eq((*p).last_computed.signal_rev, 1)
+        assert_eq((*p).last_computed.theme_rev, 1)
+        assert_eq((*p).last_computed.mode_code, ThemeMode.Light.to_code())
+        assert_eq((*p).last_computed.density_code, DensityMode.Default.to_code())
+        assert((*p).last_computed.tokens_match)
+        assert_eq((*p).last_effect.signal_rev, 1)
+        assert_eq((*p).last_effect.theme_rev, 1)
+        assert_eq((*p).last_effect.mode_code, ThemeMode.Light.to_code())
+        assert_eq((*p).last_effect.density_code, DensityMode.Default.to_code())
+        assert((*p).last_effect.tokens_match)
+    }
+
+    // 1) set_mode(Dark): subscribers MUST see Dark, Default, Dark+Default tokens, rev 2 during flush.
+    let changed_mode = unsafe { (*p).theme.set_mode(mut rt, ThemeMode.Dark) } catch {
+        assert_msg(false, "set_mode Dark")
+        return
+    }
+    assert(changed_mode)
+    let dark_default_tokens = resolve_theme_tokens(ThemeMode.Dark, DensityMode.Default)
+    unsafe {
+        assert_eq((*p).computed_calls, 2)
+        assert_eq((*p).effect_calls, 2)
+        assert_eq((*p).last_computed.signal_rev, 2)
+        assert_eq((*p).last_computed.theme_rev, 2)
+        assert_eq((*p).last_computed.mode_code, ThemeMode.Dark.to_code())
+        assert_eq((*p).last_computed.density_code, DensityMode.Default.to_code())
+        assert_eq((*p).last_computed.surface, dark_default_tokens.surface)
+        assert((*p).last_computed.tokens_match)
+        assert_eq((*p).last_effect.signal_rev, 2)
+        assert_eq((*p).last_effect.theme_rev, 2)
+        assert_eq((*p).last_effect.mode_code, ThemeMode.Dark.to_code())
+        assert_eq((*p).last_effect.density_code, DensityMode.Default.to_code())
+        assert_eq((*p).last_effect.surface, dark_default_tokens.surface)
+        assert((*p).last_effect.tokens_match)
+        assert_eq((*p).theme.revision(), rt.signal_revision(theme_sig) catch { 0 })
+    }
+
+    // 2) set_density(Compact): subscribers MUST see Dark, Compact, Dark+Compact tokens, rev 3 during flush.
+    let changed_density = unsafe { (*p).theme.set_density(mut rt, DensityMode.Compact) } catch {
+        assert_msg(false, "set_density Compact")
+        return
+    }
+    assert(changed_density)
+    let dark_compact_tokens = resolve_theme_tokens(ThemeMode.Dark, DensityMode.Compact)
+    unsafe {
+        assert_eq((*p).computed_calls, 3)
+        assert_eq((*p).effect_calls, 3)
+        assert_eq((*p).last_computed.signal_rev, 3)
+        assert_eq((*p).last_computed.theme_rev, 3)
+        assert_eq((*p).last_computed.mode_code, ThemeMode.Dark.to_code())
+        assert_eq((*p).last_computed.density_code, DensityMode.Compact.to_code())
+        assert_eq((*p).last_computed.space_md, dark_compact_tokens.space_md)
+        assert((*p).last_computed.tokens_match)
+        assert_eq((*p).last_effect.signal_rev, 3)
+        assert_eq((*p).last_effect.theme_rev, 3)
+        assert_eq((*p).last_effect.mode_code, ThemeMode.Dark.to_code())
+        assert_eq((*p).last_effect.density_code, DensityMode.Compact.to_code())
+        assert_eq((*p).last_effect.space_md, dark_compact_tokens.space_md)
+        assert((*p).last_effect.tokens_match)
+        assert_eq((*p).theme.revision(), rt.signal_revision(theme_sig) catch { 0 })
+    }
+
+    // 3) sync_system_appearance(HighContrast): delegates to set_mode, subscribers see rev 4 consistently.
+    let synced = unsafe { (*p).theme.sync_system_appearance(mut rt, SystemAppearance.HighContrast) } catch {
+        assert_msg(false, "sync HighContrast")
+        return
+    }
+    assert(synced)
+    let hc_compact_tokens = resolve_theme_tokens(ThemeMode.HighContrast, DensityMode.Compact)
+    unsafe {
+        assert_eq((*p).computed_calls, 4)
+        assert_eq((*p).effect_calls, 4)
+        assert_eq((*p).last_effect.signal_rev, 4)
+        assert_eq((*p).last_effect.theme_rev, 4)
+        assert_eq((*p).last_effect.mode_code, ThemeMode.HighContrast.to_code())
+        assert_eq((*p).last_effect.density_code, DensityMode.Compact.to_code())
+        assert_eq((*p).last_effect.surface, hc_compact_tokens.surface)
+        assert((*p).computed_all_consistent)
+        assert((*p).effect_all_consistent)
+        assert_eq((*p).theme.revision(), rt.signal_revision(theme_sig) catch { 0 })
+    }
+
+    // 4) No-op suppression and follow_system == false must not bump signal or flush subscribers.
+    assert(!(unsafe { (*p).theme.set_mode(mut rt, ThemeMode.HighContrast) } catch { true }))
+    assert(!(unsafe { (*p).theme.set_density(mut rt, DensityMode.Compact) } catch { true }))
+    assert(!(unsafe { (*p).theme.sync_system_appearance(mut rt, SystemAppearance.HighContrast) } catch { true }))
+    unsafe { (*p).theme.set_follow_system(false) }
+    assert(!(unsafe { (*p).theme.sync_system_appearance(mut rt, SystemAppearance.Light) } catch { true }))
+    unsafe {
+        assert_eq((*p).theme.noop_suppressions(), 4)
+        assert_eq((*p).computed_calls, 4)
+        assert_eq((*p).effect_calls, 4)
+        assert((*p).theme.mode().equals(ThemeMode.HighContrast))
+        assert_eq((*p).theme.revision(), 4)
+        assert_eq(rt.effect_run_count(eff) catch { 999 }, 4)
+    }
+
+    assert(rt.dispose_effect(eff).is_ok())
+    assert(rt.dispose_computed(comp).is_ok())
+    assert(rt.dispose_signal(ctx_sig).is_ok())
+    assert((unsafe { (*p).theme.dispose(mut rt) }).is_ok())
+}
+
+@test("bump failure rolls back mode, density, tokens, and revision")
+fn test_theme_bump_failure_rolls_back_fields() -> void {
+    let mut rt = StateRuntime.new()
+    let mut theme = ThemeRuntime.new(mut rt, ThemeMode.Dark, DensityMode.Compact)
+    let before_tokens = theme.tokens()
+    let before_rev = theme.revision()
+    let before_noops = theme.noop_suppressions()
+
+    // Dispose backing signal so subsequent bump_signal fails with StateError.Disposed.
+    assert(theme.dispose(mut rt).is_ok())
+
+    let mode_res = theme.set_mode(mut rt, ThemeMode.Light)
+    let mode_disposed = match mode_res {
+        Err(.Disposed) => true,
+        _ => false,
+    }
+    assert(mode_disposed)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert(theme.density().equals(DensityMode.Compact))
+    assert(theme.tokens().equals(before_tokens))
+    assert_eq(theme.revision(), before_rev)
+    assert_eq(theme.noop_suppressions(), before_noops)
+
+    let density_res = theme.set_density(mut rt, DensityMode.Comfortable)
+    let density_disposed = match density_res {
+        Err(.Disposed) => true,
+        _ => false,
+    }
+    assert(density_disposed)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert(theme.density().equals(DensityMode.Compact))
+    assert(theme.tokens().equals(before_tokens))
+    assert_eq(theme.revision(), before_rev)
+    assert_eq(theme.noop_suppressions(), before_noops)
+}
+
+@test("revision calibrates with StateRuntime signal revision and stays consistent in batches")
+fn test_theme_revision_calibration_and_batch_flush() -> void {
+    let mut rt = StateRuntime.new()
+    let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[ThemeOrderProbe]() + 4096)))
+    defer arena.destroy()
+
+    let r = ArenaRef[ThemeOrderProbe].new(arena) ?? {
+        assert_msg(false, "allocate probe")
+        return
+    }
+    let addr = r.address()
+    let p = unsafe { ptr.from_addr[*mut ThemeOrderProbe](addr) }
+    unsafe {
+        *p = ThemeOrderProbe {
+            theme: ThemeRuntime.new_default(mut rt),
+            computed_calls: 0,
+            effect_calls: 0,
+            last_computed: empty_snapshot(),
+            last_effect: empty_snapshot(),
+            computed_all_consistent: true,
+            effect_all_consistent: true,
+        }
+    }
+
+    let ctx_sig = rt.create_signal_u64(builtin.lossy_to[u64](addr))
+    let theme_sig = unsafe { (*p).theme.signal() }
+
+    // Advance backing signal externally so signal_revision (3) > theme.revision (1).
+    assert_eq(rt.bump_signal(theme_sig) catch { 0 }, 2)
+    assert_eq(rt.bump_signal(theme_sig) catch { 0 }, 3)
+
+    let mut comp_deps = Vec[DepId].new()
+    comp_deps.push(DepId.Signal(theme_sig))
+    comp_deps.push(DepId.Signal(ctx_sig))
+    let comp = rt.create_computed(comp_deps.as_slice(), eval_theme_probe) catch {
+        assert_msg(false, "create computed")
+        return
+    }
+
+    let mut eff_deps = Vec[DepId].new()
+    eff_deps.push(DepId.Signal(theme_sig))
+    eff_deps.push(DepId.Computed(comp))
+    eff_deps.push(DepId.Signal(ctx_sig))
+    let eff = rt.create_effect(eff_deps.as_slice(), Some(on_theme_probe_effect)) catch {
+        assert_msg(false, "create effect")
+        return
+    }
+
+    // Reset consistency flags after attach so we specifically verify set_mode/set_density calibration.
+    unsafe { (*p).reset_consistency() }
+
+    // set_mode bumps backing signal 3 -> 4 and calibrates ThemeRuntime.revision to 4 before flush.
+    assert(unsafe { (*p).theme.set_mode(mut rt, ThemeMode.Dark) } catch { false })
+    unsafe {
+        assert_eq((*p).theme.revision(), 4)
+        assert_eq(rt.signal_revision(theme_sig) catch { 0 }, 4)
+        assert_eq((*p).last_computed.theme_rev, 4)
+        assert_eq((*p).last_effect.theme_rev, 4)
+        assert((*p).computed_all_consistent)
+        assert((*p).effect_all_consistent)
+    }
+
+    // Batched mode + density update flushes once on end_batch with consistent final state (rev 6).
+    let prev_effects = unsafe { (*p).effect_calls }
+    rt.begin_batch()
+    assert(unsafe { (*p).theme.set_mode(mut rt, ThemeMode.HighContrast) } catch { false })
+    assert(unsafe { (*p).theme.set_density(mut rt, DensityMode.Comfortable) } catch { false })
+    assert_eq(unsafe { (*p).effect_calls }, prev_effects)
+    assert(rt.end_batch().is_ok())
+
+    unsafe {
+        assert_eq((*p).effect_calls, prev_effects + 1)
+        assert_eq((*p).theme.revision(), 6)
+        assert_eq(rt.signal_revision(theme_sig) catch { 0 }, 6)
+        assert_eq((*p).last_effect.signal_rev, 6)
+        assert_eq((*p).last_effect.theme_rev, 6)
+        assert_eq((*p).last_effect.mode_code, ThemeMode.HighContrast.to_code())
+        assert_eq((*p).last_effect.density_code, DensityMode.Comfortable.to_code())
+        assert((*p).last_effect.tokens_match)
+        assert((*p).computed_all_consistent)
+        assert((*p).effect_all_consistent)
+    }
+
+    assert(rt.dispose_effect(eff).is_ok())
+    assert(rt.dispose_computed(comp).is_ok())
+    assert(rt.dispose_signal(ctx_sig).is_ok())
+    assert((unsafe { (*p).theme.dispose(mut rt) }).is_ok())
+}
