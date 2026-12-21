@@ -157,8 +157,65 @@ fn eval_gradient(it: Inst, p: vec2f) -> vec4f {
 }
 `.trim()
 
+const DAMAGE_CLEAR_WGSL = `
+@vertex fn vs_clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
+}
+@fragment fn fs_clear() -> @location(0) vec4f {
+  return vec4f(0.0);
+}
+`.trim()
+
 const UTF8_DEC = new TextDecoder('utf-8')
 const pipelineCache = new WeakMap()
+const clearPipelineCache = new WeakMap()
+
+function getOrCreateDamageClearPipeline(device, format) {
+  if (!device || typeof device.createRenderPipeline !== 'function') return null
+  let byFormat = clearPipelineCache.get(device)
+  if (byFormat && byFormat.has(format)) return byFormat.get(format)
+  const module = device.createShaderModule({ code: DAMAGE_CLEAR_WGSL })
+  const layout = typeof device.createPipelineLayout === 'function'
+    ? device.createPipelineLayout({ bindGroupLayouts: [] })
+    : 'auto'
+  const pipeline = device.createRenderPipeline({
+    layout,
+    vertex: { module, entryPoint: 'vs_clear' },
+    fragment: { module, entryPoint: 'fs_clear', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  })
+  if (!byFormat) {
+    byFormat = new Map()
+    clearPipelineCache.set(device, byFormat)
+  }
+  byFormat.set(format, pipeline)
+  return pipeline
+}
+
+function premultiplyRgba8(rgba, byteLen) {
+  const out = new Uint8Array(byteLen)
+  for (let i = 0; i < byteLen; i += 4) {
+    const a = rgba[i + 3]
+    if (a === 255) {
+      out[i] = rgba[i]
+      out[i + 1] = rgba[i + 1]
+      out[i + 2] = rgba[i + 2]
+      out[i + 3] = 255
+    } else if (a === 0) {
+      out[i] = 0
+      out[i + 1] = 0
+      out[i + 2] = 0
+      out[i + 3] = 0
+    } else {
+      out[i] = Math.round((rgba[i] * a) / 255)
+      out[i + 1] = Math.round((rgba[i + 1] * a) / 255)
+      out[i + 2] = Math.round((rgba[i + 2] * a) / 255)
+      out[i + 3] = a
+    }
+  }
+  return out
+}
 
 export function snapPhysicalPx(logical, dpr = 1) {
   if (!Number.isFinite(logical) || logical <= 0 || !Number.isFinite(dpr) || dpr <= 0) return 0
@@ -227,9 +284,15 @@ function intersectRect(a, b) {
 export function decodeRenderTape(source, ptr = 0, len = 0, slots = null, colorPalette = null, maxOps = MAX_RENDER_TAPE_OPS) {
   let buf, off, byteLen
   if (source instanceof Uint8Array) {
+    if (!Number.isInteger(ptr) || ptr < 0 || !Number.isInteger(len) || len < 0) {
+      return { ok: false, code: WEB_PAL_ERR_INVALID_ARG, ops: null }
+    }
+    if (ptr > source.byteLength) return { ok: false, code: WEB_PAL_ERR_OUT_OF_BOUNDS, ops: null }
+    const maxLen = source.byteLength - ptr
+    byteLen = len > 0 ? len : maxLen
+    if (byteLen > maxLen) return { ok: false, code: WEB_PAL_ERR_OUT_OF_BOUNDS, ops: null }
     buf = source.buffer
-    off = source.byteOffset + (ptr >>> 0)
-    byteLen = len > 0 ? len >>> 0 : source.byteLength
+    off = source.byteOffset + ptr
     if (off + byteLen > buf.byteLength) return { ok: false, code: WEB_PAL_ERR_OUT_OF_BOUNDS, ops: null }
   } else {
     const check = validateLinearSlice(source, ptr, len)
@@ -353,37 +416,45 @@ export async function prewarmWebGpuSdfPipeline(env = globalThis, explicitDevice 
   let cached = pipelineCache.get(device)
   if (cached) return cached
   const format = getSharedGpuPreferredFormat(env)
-  const promise = (async () => {
-    const module = device.createShaderModule({ code: SDF_UBER_SHADER_WGSL })
-    const GpuStage = env?.GPUShaderStage ?? globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2 }
-    const bindGroupLayout = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GpuStage.VERTEX | GpuStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GpuStage.VERTEX | GpuStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GpuStage.FRAGMENT, texture: { sampleType: 'float' } },
-        { binding: 3, visibility: GpuStage.FRAGMENT, sampler: { type: 'filtering' } },
-      ],
-    })
-    const pipeline = await device.createRenderPipelineAsync({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
-      vertex: { module, entryPoint: 'vs_main' },
-      fragment: {
-        module,
-        entryPoint: 'fs_main',
-        targets: [{
-          format,
-          blend: {
-            color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-          },
-        }],
-      },
-      primitive: { topology: 'triangle-list' },
-    })
-    const sampler = device.createSampler?.({ magFilter: 'linear', minFilter: 'linear' }) ?? {}
-    return { device, format, module, bindGroupLayout, pipeline, sampler }
+  let failed = false
+  let promise
+  promise = (async () => {
+    try {
+      const module = device.createShaderModule({ code: SDF_UBER_SHADER_WGSL })
+      const GpuStage = env?.GPUShaderStage ?? globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2 }
+      const bindGroupLayout = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GpuStage.VERTEX | GpuStage.FRAGMENT, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GpuStage.VERTEX | GpuStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GpuStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 3, visibility: GpuStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ],
+      })
+      const pipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
+        vertex: { module, entryPoint: 'vs_main' },
+        fragment: {
+          module,
+          entryPoint: 'fs_main',
+          targets: [{
+            format,
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          }],
+        },
+        primitive: { topology: 'triangle-list' },
+      })
+      const sampler = device.createSampler?.({ magFilter: 'linear', minFilter: 'linear' }) ?? {}
+      return { device, format, module, bindGroupLayout, pipeline, sampler }
+    } catch (err) {
+      failed = true
+      if (pipelineCache.get(device) === promise) pipelineCache.delete(device)
+      throw err
+    }
   })()
-  pipelineCache.set(device, promise)
+  if (!failed) pipelineCache.set(device, promise)
   return promise
 }
 
@@ -449,11 +520,16 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
   }
 
   function uploadRgba(rgba, w, h) {
+    const expectedBytes = w * h * 4
+    if (!rgba || w <= 0 || h <= 0 || rgba.byteLength < expectedBytes) {
+      return { ok: false, slot: null }
+    }
     const slot = allocate(w, h)
     if (typeof device.queue.writeTexture === 'function') {
+      const premul = premultiplyRgba8(rgba, expectedBytes)
       device.queue.writeTexture(
         { texture, origin: { x: slot.x, y: slot.y } },
-        rgba,
+        premul,
         { bytesPerRow: w * 4, rowsPerImage: h },
         { width: Math.min(w, slot.w), height: Math.min(h, slot.h) }
       )
@@ -869,8 +945,11 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       }
       case OP_DRAW_BITMAP: {
         if (!op.bitmap || !atlas) break
+        const { width: bw, height: bh, rgba } = op.bitmap
+        if (!rgba || bw <= 0 || bh <= 0 || a[2] <= 0 || a[3] <= 0 || rgba.byteLength < bw * bh * 4) break
         const r = mapRectPx(a[0], a[1], a[2], a[3], 0)
-        const res = atlas.uploadRgba(op.bitmap.rgba, op.bitmap.width, op.bitmap.height)
+        if (r.w <= 0 || r.h <= 0) break
+        const res = atlas.uploadRgba(rgba, bw, bh)
         if (res.ok && res.slot) {
           pushInst(
             [r.x, r.y, r.w, r.h], clipPx(), [1, 1, 1, 1], [0, 0, 0, 0],
@@ -911,7 +990,90 @@ export function packInstancesToFloat32(instances) {
 /**
  * Thin Canvas 2D damage-clip() replayer executing the exact same 31-opcode RenderTape.
  */
-export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects = null) {
+function drawBitmapOnCanvas2d(ctx, bitmap, dx, dy, dw, dh, env = globalThis) {
+  const { width: bw, height: bh, rgba } = bitmap
+  const expectedBytes = bw * bh * 4
+  if (!rgba || bw <= 0 || bh <= 0 || dw <= 0 || dh <= 0 || rgba.byteLength < expectedBytes) return false
+  if (typeof ctx.drawImage === 'function') {
+    let tmp = null
+    const Offscreen = env?.OffscreenCanvas ?? globalThis.OffscreenCanvas
+    if (typeof Offscreen === 'function') {
+      try { tmp = new Offscreen(bw, bh) } catch {}
+    }
+    if (!tmp) {
+      const doc = env?.document ?? globalThis.document
+      if (doc && typeof doc.createElement === 'function') {
+        try {
+          tmp = doc.createElement('canvas')
+          tmp.width = bw
+          tmp.height = bh
+        } catch { tmp = null }
+      }
+    }
+    const tmpCtx = tmp?.getContext?.('2d')
+    if (tmpCtx && typeof tmpCtx.putImageData === 'function') {
+      const bytes = new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, expectedBytes)
+      let imgData = null
+      if (typeof tmpCtx.createImageData === 'function') {
+        imgData = tmpCtx.createImageData(bw, bh)
+        imgData.data.set(bytes)
+      } else {
+        const ImageDataCtor = env?.ImageData ?? globalThis.ImageData
+        imgData = typeof ImageDataCtor === 'function'
+          ? new ImageDataCtor(new Uint8ClampedArray(bytes), bw, bh)
+          : { width: bw, height: bh, data: new Uint8ClampedArray(bytes) }
+      }
+      tmpCtx.putImageData(imgData, 0, 0)
+      ctx.save()
+      ctx.shadowColor = 'rgba(0,0,0,0)'
+      ctx.shadowBlur = 0
+      ctx.shadowOffsetX = 0
+      ctx.shadowOffsetY = 0
+      ctx.drawImage(tmp, dx, dy, dw, dh)
+      ctx.restore()
+      return true
+    }
+  }
+  const sx = dw / bw
+  const sy = dh / bh
+  ctx.save()
+  ctx.shadowColor = 'rgba(0,0,0,0)'
+  ctx.shadowBlur = 0
+  ctx.shadowOffsetX = 0
+  ctx.shadowOffsetY = 0
+  for (let py = 0; py < bh; py++) {
+    const ry = dy + py * sy
+    const rh = dy + (py + 1) * sy - ry
+    for (let px = 0; px < bw; px++) {
+      const i = (py * bw + px) * 4
+      const a = rgba[i + 3]
+      if (a === 0) continue
+      const rx = dx + px * sx
+      const rw = dx + (px + 1) * sx - rx
+      ctx.fillStyle = `rgba(${rgba[i]},${rgba[i + 1]},${rgba[i + 2]},${a / 255})`
+      if (typeof ctx.fillRect === 'function') {
+        ctx.fillRect(rx, ry, rw, rh)
+      } else {
+        ctx.beginPath()
+        ctx.rect(rx, ry, rw, rh)
+        ctx.fill()
+      }
+    }
+  }
+  ctx.restore()
+  return true
+}
+
+function mapRingRowYPx(yPx, bandY0, bandY1, ringOriginYPx) {
+  const bandH = Math.max(bandY1 - bandY0, 1)
+  if (yPx >= bandY0 && yPx < bandY1) {
+    const rel = (yPx - bandY0 + ringOriginYPx) % bandH
+    return bandY0 + (rel < 0 ? rel + bandH : rel)
+  }
+  return yPx
+}
+
+export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects = null, env = globalThis) {
   const damages = damageRects && damageRects.length
     ? damageRects
     : [{ x: 0, y: 0, w: widthPx, h: heightPx }]
@@ -1059,8 +1221,7 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
           }
           break
         case OP_DRAW_BITMAP:
-          if (op.bitmap && typeof ctx.putImageData === 'function') {
-            ctx.fillRect?.(a[0], a[1], a[2], a[3])
+          if (op.bitmap && drawBitmapOnCanvas2d(ctx, op.bitmap, a[0], a[1], a[2], a[3], env)) {
             drawOps++
           }
           break
@@ -1111,7 +1272,8 @@ export function createWebSurfaceManager(options = {}) {
     if (!env?.navigator?.gpu) return null
     if (!sharedGpuReady) {
       const epoch = gpuEpoch
-      const pending = (async () => {
+      let pending
+      pending = (async () => {
         const device = await getSharedGpuDevice(env)
         if (!device || disposed || epoch !== gpuEpoch) return null
         lastDevice = device
@@ -1119,7 +1281,10 @@ export function createWebSurfaceManager(options = {}) {
         if (!pipe || disposed || epoch !== gpuEpoch) return null
         resolvedGpuPipe = pipe
         return pipe
-      })().catch(() => {
+      })().then(pipe => {
+        if (!pipe && sharedGpuReady === pending) sharedGpuReady = null
+        return pipe
+      }, () => {
         if (sharedGpuReady === pending) sharedGpuReady = null
         return null
       })
@@ -1160,6 +1325,21 @@ export function createWebSurfaceManager(options = {}) {
     return s
   }
 
+  function createBackingTexture(device, format, width, height) {
+    if (typeof device?.createTexture !== 'function') return null
+    const TexUsage = env?.GPUTextureUsage ?? globalThis.GPUTextureUsage ?? {
+      COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16,
+    }
+    const w = Math.max(1, width)
+    const h = Math.max(1, height)
+    const texture = device.createTexture({
+      size: { width: w, height: h, depthOrArrayLayers: 1 },
+      format,
+      usage: (TexUsage.RENDER_ATTACHMENT ?? 16) | (TexUsage.COPY_SRC ?? 1) | (TexUsage.COPY_DST ?? 2),
+    })
+    return { texture, view: texture.createView(), width: w, height: h }
+  }
+
   function applyBackingSize(s, logicalW, logicalH, dpr) {
     const limit = s.gpu?.device?.limits?.maxTextureDimension2D ?? 8192
     const safeDpr = Math.max(0.25, Number(dpr) || 1)
@@ -1174,6 +1354,14 @@ export function createWebSurfaceManager(options = {}) {
       if (s.canvas.width !== s.pixelWidth) s.canvas.width = s.pixelWidth
       if (s.canvas.height !== s.pixelHeight) s.canvas.height = s.pixelHeight
     }
+    if (s.gpu && (s.gpu.backingWidth !== s.pixelWidth || s.gpu.backingHeight !== s.pixelHeight)) {
+      try { s.gpu.backingTexture?.destroy?.() } catch {}
+      const backing = createBackingTexture(s.gpu.device, s.gpu.format, s.pixelWidth, s.pixelHeight)
+      s.gpu.backingTexture = backing?.texture ?? null
+      s.gpu.backingView = backing?.view ?? null
+      s.gpu.backingWidth = backing?.width ?? 0
+      s.gpu.backingHeight = backing?.height ?? 0
+    }
     s.resizeEpoch++
     s.needsFullRepaint = true
   }
@@ -1185,8 +1373,15 @@ export function createWebSurfaceManager(options = {}) {
     let globalsBuffer = null
     let instanceBuffer = null
     let atlas = null
+    let backing = null
     try {
-      context.configure({ device, format, alphaMode: 'premultiplied' })
+      const TexUsage = env?.GPUTextureUsage ?? globalThis.GPUTextureUsage ?? {
+        COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16,
+      }
+      context.configure({
+        device, format, alphaMode: 'premultiplied',
+        usage: (TexUsage.RENDER_ATTACHMENT ?? 16) | (TexUsage.COPY_DST ?? 2),
+      })
       const BufUsage = env?.GPUBufferUsage ?? globalThis.GPUBufferUsage ?? {
         UNIFORM: 64, STORAGE: 128, COPY_DST: 8,
       }
@@ -1200,6 +1395,12 @@ export function createWebSurfaceManager(options = {}) {
         usage: BufUsage.STORAGE | BufUsage.COPY_DST,
       })
       atlas = createZeroCopyVectorAtlas(device, env, options.atlasSize ?? 1024)
+      const limit = device?.limits?.maxTextureDimension2D ?? 8192
+      const safeDpr = Math.max(0.25, Number(s.dpr) || 1)
+      const clampedW = Math.max(1, Math.min(limit, snapPhysicalPx(s.logicalW, safeDpr)))
+      const clampedH = Math.max(1, Math.min(limit, snapPhysicalPx(s.logicalH, safeDpr)))
+      backing = createBackingTexture(device, format, clampedW, clampedH)
+      const clearPipeline = getOrCreateDamageClearPipeline(device, format)
       const bindGroup = device.createBindGroup({
         layout: bindGroupLayout,
         entries: [
@@ -1210,8 +1411,12 @@ export function createWebSurfaceManager(options = {}) {
         ],
       })
       s.gpu = {
-        device, format, context, bindGroupLayout, pipeline, sampler,
+        device, format, context, bindGroupLayout, pipeline, clearPipeline, sampler,
         globalsBuffer, instanceBuffer, instanceCapacity, atlas, bindGroup,
+        backingTexture: backing?.texture ?? null,
+        backingView: backing?.view ?? null,
+        backingWidth: backing?.width ?? 0,
+        backingHeight: backing?.height ?? 0,
       }
       s.ctx2d = null
       s.backend = RenderBackendKind.WebGpuSdfPrimary
@@ -1221,6 +1426,7 @@ export function createWebSurfaceManager(options = {}) {
       try { globalsBuffer?.destroy?.() } catch {}
       try { instanceBuffer?.destroy?.() } catch {}
       try { atlas?.destroy?.() } catch {}
+      try { backing?.texture?.destroy?.() } catch {}
       return false
     }
   }
@@ -1263,6 +1469,8 @@ export function createWebSurfaceManager(options = {}) {
       ringBandY0Px: 0,
       ringBandY1Px: 0,
       monoGridInstances: [],
+      monoGridRowCache: new Map(),
+      monoGridMeta: null,
       stats: { submissions: 0, drawCalls: 0, skippedStaticFrames: 0, recoveries: 0, complexAtlasUploads: 0 },
       resizeObserver: null,
     }
@@ -1309,10 +1517,16 @@ export function createWebSurfaceManager(options = {}) {
     try { s.gpu.globalsBuffer?.destroy?.() } catch {}
     try { s.gpu.instanceBuffer?.destroy?.() } catch {}
     try { s.gpu.atlas?.destroy?.() } catch {}
+    try { s.gpu.backingTexture?.destroy?.() } catch {}
     for (const layer of s.customLayers) {
       try { layer.gpuLayer?.destroy?.() } catch {}
       layer.gpuLayer = null
     }
+    s.monoGridRowCache?.clear?.()
+    s.monoGridMeta = null
+    s.ringOriginYPx = 0
+    s.ringBandY0Px = 0
+    s.ringBandY1Px = 0
     s.gpu = null
   }
 
@@ -1473,18 +1687,57 @@ export function createWebSurfaceManager(options = {}) {
         },
       }
     }
-    const cellH = Math.max(1, Math.round((batch.cellHPx ?? 18) * s.dpr))
+    const totalRows = Math.max(0, Math.floor(batch.rows ?? 0))
+    const logicalCellH = batch.cellHPx ?? 18
+    const cellH = Math.max(1, Math.round(logicalCellH * s.dpr))
     const cellW = Math.max(1, Math.round((batch.cellWPx ?? 9) * s.dpr))
-    const bandY0 = Math.round((scroll?.bandY0Px ?? 0) * s.dpr)
-    const bandY1 = Math.round((scroll?.bandY1Px ?? (batch.rows * (batch.cellHPx ?? 18))) * s.dpr)
-    const bandH = Math.max(cellH, bandY1 - bandY0)
+    const gridH = Math.max(cellH, totalRows * cellH)
+    const hasScrollBandY0 = scroll?.bandY0Px != null
+    const hasScrollBandY1 = scroll?.bandY1Px != null
+    const bandY0Logical = hasScrollBandY0
+      ? scroll.bandY0Px
+      : (s.monoGridMeta ? s.monoGridMeta.bandY0Logical : 0)
+    const bandY0 = Math.round(bandY0Logical * s.dpr)
+    const explicitBandY1Logical = hasScrollBandY1
+      ? scroll.bandY1Px
+      : (scroll == null && s.monoGridMeta?.hasExplicitBandY1 ? s.monoGridMeta.bandY1Logical : null)
+    let bandH
+    if (explicitBandY1Logical != null) {
+      const rawBandH = Math.round(explicitBandY1Logical * s.dpr) - bandY0
+      const coversFullGrid = explicitBandY1Logical >= bandY0Logical + totalRows * logicalCellH - 1e-6
+      const snappedRows = Math.max(1, Math.ceil(Math.max(cellH, rawBandH) / cellH))
+      bandH = coversFullGrid
+        ? Math.max(gridH, snappedRows * cellH)
+        : Math.min(gridH, snappedRows * cellH)
+    } else {
+      bandH = gridH
+    }
+    const bandY1 = bandY0 + bandH
+    const metaChanged = !s.monoGridMeta ||
+      s.monoGridMeta.rows !== totalRows ||
+      s.monoGridMeta.cols !== batch.cols ||
+      s.monoGridMeta.cellH !== cellH ||
+      s.monoGridMeta.cellW !== cellW ||
+      s.monoGridMeta.bandY0 !== bandY0 ||
+      s.monoGridMeta.bandY1 !== bandY1
+
+    const fullRebuild = !!(batch.fullClear || s.needsFullRepaint || metaChanged)
     s.ringBandY0Px = bandY0
     s.ringBandY1Px = bandY1
-    s.ringOriginYPx = ((s.ringOriginYPx + deltaRows * cellH) % bandH + bandH) % bandH
+    const baseOrigin = fullRebuild ? 0 : s.ringOriginYPx
+    s.ringOriginYPx = ((baseOrigin + deltaRows * cellH) % bandH + bandH) % bandH
 
-    const rowsToUpdate = batch.fullClear || s.needsFullRepaint
-      ? Array.from({ length: batch.rows }, (_, i) => i)
-      : dirtyRows
+    const rowsToUpdate = fullRebuild
+      ? Array.from({ length: totalRows }, (_, i) => i)
+      : dirtyRows.filter(r => Number.isInteger(r) && r >= 0 && r < totalRows)
+
+    if (fullRebuild) {
+      s.monoGridRowCache.clear()
+      s.monoGridMeta = {
+        rows: totalRows, cols: batch.cols, cellH, cellW, bandY0, bandY1,
+        bandY0Logical, hasExplicitBandY1: explicitBandY1Logical != null, bandY1Logical: explicitBandY1Logical,
+      }
+    }
 
     const clip = [0, 0, s.pixelWidth, s.pixelHeight]
     const updatedInstances = []
@@ -1492,7 +1745,7 @@ export function createWebSurfaceManager(options = {}) {
       const yPx = bandY0 + row * cellH
       const bg = batch.rowBgColors?.[row] ?? batch.defaultBg ?? [0.08, 0.09, 0.12, 1]
       const fg = batch.rowFgColors?.[row] ?? [0.92, 0.94, 0.98, 1]
-      updatedInstances.push({
+      const inst = {
         rect: [0, yPx, batch.cols * cellW, cellH],
         clip,
         color0: premultiplySrgb(...fg),
@@ -1501,12 +1754,29 @@ export function createWebSurfaceManager(options = {}) {
         uvRect: [0, 0, 0, 0],
         gradVec: [0, 0, 0, 0],
         extra: [1, 1, row, 0],
-      })
+      }
+      updatedInstances.push(inst)
+      s.monoGridRowCache.set(row, inst)
     }
-    s.monoGridInstances = updatedInstances
+
+    const fullGridInstances = Array.from(s.monoGridRowCache.values())
+    const scrolled = deltaRows !== 0
+    const instancesToSubmit = (fullRebuild || scrolled) ? fullGridInstances : updatedInstances
+    s.monoGridInstances = instancesToSubmit
     s.pendingOps = null
-    s.pendingDamage = rowsToUpdate.map(r => ({ x: 0, y: bandY0 + r * cellH, w: s.pixelWidth, h: cellH }))
-    const receipt = presentFrame(handle, frameId, updatedInstances)
+    if (fullRebuild) {
+      s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
+    } else if (scrolled) {
+      s.pendingDamage = [{ x: 0, y: bandY0, w: s.pixelWidth, h: bandH }]
+    } else {
+      s.pendingDamage = rowsToUpdate.map(r => ({
+        x: 0,
+        y: mapRingRowYPx(bandY0 + r * cellH, bandY0, bandY1, s.ringOriginYPx),
+        w: s.pixelWidth,
+        h: cellH,
+      }))
+    }
+    const receipt = presentFrame(handle, frameId, instancesToSubmit, fullGridInstances)
     receipt.updatedRows = rowsToUpdate.length
     receipt.ringOriginYPx = s.ringOriginYPx
     return { ok: true, code: WEB_PAL_OK, receipt }
@@ -1533,7 +1803,7 @@ export function createWebSurfaceManager(options = {}) {
     })
   }
 
-  function presentFrame(handle, frameId = 0n, explicitInstances = null) {
+  function presentFrame(handle, frameId = 0n, explicitInstances = null, fallbackFullInstances = null) {
     const s = lookupSurface(handle)
     if (!s) {
       return {
@@ -1562,14 +1832,34 @@ export function createWebSurfaceManager(options = {}) {
       }
     }
 
-    const damageRects = s.needsFullRepaint || !s.pendingDamage
-      ? [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
+    const fullViewportRect = { x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }
+    let damageRects = s.needsFullRepaint || !s.pendingDamage
+      ? [fullViewportRect]
       : s.pendingDamage
+    if (s.pendingScrollBlit && s.pendingScrollBlit.scrollDeltaPx) {
+      const bandH = Math.max(0, s.ringBandY1Px - s.ringBandY0Px)
+      damageRects = bandH > 0
+        ? [{ x: 0, y: s.ringBandY0Px, w: s.pixelWidth, h: bandH }]
+        : [fullViewportRect]
+    }
 
     if (s.backend === RenderBackendKind.WebGpuSdfPrimary && s.gpu) {
       try {
         const gpu = s.gpu
-        let instances = explicitInstances
+        const encoder = gpu.device.createCommandEncoder()
+        const currentTexture = gpu.context.getCurrentTexture()
+        const canRetainBacking = !!(
+          gpu.backingTexture &&
+          gpu.backingView &&
+          gpu.backingWidth === s.pixelWidth &&
+          gpu.backingHeight === s.pixelHeight &&
+          typeof encoder.copyTextureToTexture === 'function' &&
+          currentTexture
+        )
+
+        let instances = canRetainBacking
+          ? explicitInstances
+          : (fallbackFullInstances ?? explicitInstances)
         if (!instances) {
           const built = buildSdfInstancesFromTape(s.pendingOps ?? [], s.logicalW, s.logicalH, s.dpr, gpu.atlas)
           instances = built.instances
@@ -1587,40 +1877,88 @@ export function createWebSurfaceManager(options = {}) {
         ])
         gpu.device.queue.writeBuffer(gpu.globalsBuffer, 0, globals)
 
-        const encoder = gpu.device.createCommandEncoder()
-        const targetView = gpu.context.getCurrentTexture().createView()
+        const effectiveDamage = canRetainBacking ? damageRects : [fullViewportRect]
+        const targetView = canRetainBacking ? gpu.backingView : currentTexture.createView()
+        const loadOp = canRetainBacking ? (s.needsFullRepaint ? 'clear' : 'load') : 'clear'
         const pass = encoder.beginRenderPass({
           colorAttachments: [{
             view: targetView,
             clearValue: [0, 0, 0, 0],
-            loadOp: s.needsFullRepaint ? 'clear' : 'load',
+            loadOp,
             storeOp: 'store',
           }],
         })
 
         let drawCalls = 0
-        if (instances.length > 0) {
+        const needDamageClear = canRetainBacking && !s.needsFullRepaint
+        const clearPipeline = needDamageClear
+          ? (gpu.clearPipeline ?? (gpu.clearPipeline = getOrCreateDamageClearPipeline(gpu.device, gpu.format)))
+          : null
+        if (!clearPipeline && instances.length > 0) {
           pass.setPipeline(gpu.pipeline)
           pass.setBindGroup(0, gpu.bindGroup)
-          for (const d of damageRects) {
-            const sx = Math.max(0, Math.min(s.pixelWidth, Math.floor(d.x)))
-            const sy = Math.max(0, Math.min(s.pixelHeight, Math.floor(d.y)))
-            const sw = Math.max(0, Math.min(s.pixelWidth - sx, Math.ceil(d.w)))
-            const sh = Math.max(0, Math.min(s.pixelHeight - sy, Math.ceil(d.h)))
-            if (sw <= 0 || sh <= 0) continue
+        }
+        for (const d of effectiveDamage) {
+          const sx = Math.max(0, Math.min(s.pixelWidth, Math.floor(d.x)))
+          const sy = Math.max(0, Math.min(s.pixelHeight, Math.floor(d.y)))
+          const sw = Math.max(0, Math.min(s.pixelWidth - sx, Math.ceil(d.w)))
+          const sh = Math.max(0, Math.min(s.pixelHeight - sy, Math.ceil(d.h)))
+          if (sw <= 0 || sh <= 0) continue
+          if (clearPipeline) {
+            pass.setScissorRect?.(sx, sy, sw, sh)
+            pass.setPipeline(clearPipeline)
+            pass.draw(3, 1, 0, 0)
+            drawCalls++
+            if (instances.length > 0) {
+              pass.setPipeline(gpu.pipeline)
+              pass.setBindGroup(0, gpu.bindGroup)
+              pass.draw(6, instances.length, 0, 0)
+              drawCalls++
+            }
+          } else if (instances.length > 0) {
             pass.setScissorRect?.(sx, sy, sw, sh)
             pass.draw(6, instances.length, 0, 0)
             drawCalls++
           }
         }
-        // Zero-copy ShaderView compositing on the exact same GPUDevice
-        for (const layer of s.customLayers) {
-          if (layer.gpuLayer) {
-            layer.gpuLayer.renderIntoPass(pass, s.logicalW, s.logicalH, Number(frameId) * 0.016, s.dpr, layer.clipRect)
-            drawCalls++
+        const activeCustomLayers = s.customLayers.filter(layer => !!layer.gpuLayer)
+        if (!canRetainBacking) {
+          // Direct swapchain path: composite ShaderView in the same render pass
+          for (const layer of activeCustomLayers) {
+            const drew = layer.gpuLayer.renderIntoPass(
+              pass, s.logicalW, s.logicalH, Number(frameId) * 0.016, s.dpr,
+              layer.clipRect, s.pixelWidth, s.pixelHeight
+            )
+            if (drew !== false) drawCalls++
           }
         }
         pass.end()
+        if (canRetainBacking) {
+          encoder.copyTextureToTexture(
+            { texture: gpu.backingTexture },
+            { texture: currentTexture },
+            { width: s.pixelWidth, height: s.pixelHeight, depthOrArrayLayers: 1 }
+          )
+          // Keep backingTexture pure UI/MonoGrid; composite customLayers onto currentTexture in same encoder
+          if (activeCustomLayers.length > 0) {
+            const compositePass = encoder.beginRenderPass({
+              colorAttachments: [{
+                view: currentTexture.createView(),
+                clearValue: [0, 0, 0, 0],
+                loadOp: 'load',
+                storeOp: 'store',
+              }],
+            })
+            for (const layer of activeCustomLayers) {
+              const drew = layer.gpuLayer.renderIntoPass(
+                compositePass, s.logicalW, s.logicalH, Number(frameId) * 0.016, s.dpr,
+                layer.clipRect, s.pixelWidth, s.pixelHeight
+              )
+              if (drew !== false) drawCalls++
+            }
+            compositePass.end()
+          }
+        }
         gpu.device.queue.submit([encoder.finish()])
         s.stats.submissions++
         s.stats.drawCalls += drawCalls
@@ -1642,7 +1980,7 @@ export function createWebSurfaceManager(options = {}) {
     }
 
     if (s.backend === RenderBackendKind.Canvas2dFallback && s.ctx2d) {
-      const res = replayTapeCanvas2d(s.ctx2d, s.pendingOps ?? [], s.pixelWidth, s.pixelHeight, s.dpr, damageRects)
+      const res = replayTapeCanvas2d(s.ctx2d, s.pendingOps ?? [], s.pixelWidth, s.pixelHeight, s.dpr, damageRects, env)
       s.stats.submissions++
       s.stats.drawCalls += res.drawOps
       s.needsFullRepaint = false
@@ -1707,7 +2045,7 @@ export function createWebSurfaceManager(options = {}) {
         resizeEpoch: 0, needsFullRepaint: true,
         gpu: null, ctx2d: null, customLayers: [],
         pendingOps: null, pendingDamage: null, pendingScrollBlit: null, lastOps: null, lastInstances: [],
-        ringOriginYPx: 0, ringBandY0Px: 0, ringBandY1Px: 0, monoGridInstances: [],
+        ringOriginYPx: 0, ringBandY0Px: 0, ringBandY1Px: 0, monoGridInstances: [], monoGridRowCache: new Map(), monoGridMeta: null,
         stats: { submissions: 0, drawCalls: 0, skippedStaticFrames: 0, recoveries: 0, complexAtlasUploads: 0 },
         resizeObserver: null,
       }
