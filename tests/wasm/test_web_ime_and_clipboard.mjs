@@ -519,3 +519,179 @@ test('AsyncClipboardBridge KVT1 multi-format, 64 KiB limit, ExceedsLimit, Permis
     assert.equal(wasmBridge.kova_transfer_poll(ticket), BigInt(TransferErrorCode.PermissionDenied))
     wasmBridge.kova_transfer_destroy(ticket)
 })
+
+test('InputImeRouter mirror fences stale onFocusLost and clears commit dedup state on focus switch and blur', () => {
+    const router = createInputImeRouterMirror()
+
+    // Focus node 10, hold key, compose & commit "你好" at seq 3, hold another key at seq 4
+    const gen1 = router.focusTarget(10, true)
+    assert.equal(router.onKeyTransition(1, gen1, 0x04, false).ok, true)
+    assert.equal(router.beginOrUpdatePreedit(2, 'nihao', 0, 5).ok, true)
+    assert.equal(router.commitImeText(3, '你好').ok, true)
+    assert.equal(router.state.lastCommitSeq, 3)
+    assert.equal(router.state.lastCommitChunk, '你好')
+    assert.equal(router.onKeyTransition(4, gen1, 0x05, false).ok, true)
+
+    // Stale onFocusLost (eventSeq <= lastDispatchedSeq) must be ignored without clearing focus or state
+    assert.equal(router.onFocusLost(3), null)
+    assert.equal(router.onFocusLost(4), null)
+    assert.equal(router.state.focusedNodeId, 10)
+    assert.equal(router.state.focusedIsDrawn, true)
+    assert.equal(router.state.focusGeneration, gen1)
+    assert.equal(router.state.heldPhysicalKey, 0x05)
+    assert.equal(router.state.lastCommitSeq, 3)
+    assert.equal(router.state.lastCommitChunk, '你好')
+
+    // Re-focusing the same (nodeId, isDrawn) is a no-op and keeps commit dedup intact
+    assert.equal(router.focusTarget(10, true), gen1)
+    assert.equal(router.state.lastCommitSeq, 3)
+    assert.equal(router.state.lastCommitChunk, '你好')
+
+    // Real focus switch clears lastCommitSeq and lastCommitChunk so new focus accepts same text
+    const gen2 = router.focusTarget(20, true)
+    assert.ok(gen2 > gen1)
+    assert.equal(router.state.lastCommitSeq, 0)
+    assert.equal(router.state.lastCommitChunk, '')
+    const nextRes = router.dispatchTextInput(5, InputActorOrigin.HumanInteractive, '你好')
+    assert.equal(nextRes.ok, true)
+    assert.equal(nextRes.value, 20)
+
+    // Fresh onFocusLost (> lastDispatchedSeq) clears focus, held key, and commit dedup state
+    assert.equal(router.onKeyTransition(6, gen2, 0x06, false).ok, true)
+    assert.equal(router.commitImeText(7, '世界').ok, true)
+    assert.equal(router.state.lastCommitSeq, 7)
+    assert.equal(router.state.lastCommitChunk, '世界')
+    assert.equal(router.onFocusLost(8), 0x06)
+    assert.equal(router.state.focusedNodeId, 0)
+    assert.equal(router.state.focusedIsDrawn, false)
+    assert.equal(router.state.lastCommitSeq, 0)
+    assert.equal(router.state.lastCommitChunk, '')
+
+    // New focus after blur can immediately dispatch identical text without DuplicatePostCommitChar
+    router.focusTarget(30, true)
+    const postBlurRes = router.dispatchTextInput(9, InputActorOrigin.HumanInteractive, '世界')
+    assert.equal(postBlurRes.ok, true)
+    assert.equal(postBlurRes.value, 30)
+})
+
+test('Web IME proxy resets post-commit guard on focus switch and enforces composition session boundaries', async () => {
+    const srcMod = await import('../../web/runtime/kova-ui-ime.src.mjs')
+    const implementations = [
+        ['minified', { createWebImeProxy, createInputImeRouterMirror, ImePhase, RouterRejectReason }],
+        ['source', srcMod],
+    ]
+
+    for (const [label, mod] of implementations) {
+        const { win, doc, canvas } = createMockDomEnv()
+        const events = []
+        let clock = 2000
+        const proxy = mod.createWebImeProxy(canvas, {
+            window: win,
+            document: doc,
+            now: () => clock,
+            onEvent: ev => events.push(ev),
+        })
+
+        try {
+            // 1. Old focus commit text must not trigger DuplicatePostCommitChar on new focus
+            proxy.focusTarget(42, true, { ime_candidate_anchor: { x: 10, y: 20, w: 2, h: 16 } })
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'nihao' })
+            fire(proxy.textarea, 'compositionend', { data: '你好' })
+            assert.equal(proxy.router.state.committedUtf8, '你好', label)
+
+            clock += 2 // Still inside 60ms postCommitWindowMs
+            proxy.focusTarget(43, true, { ime_candidate_anchor: { x: 20, y: 40, w: 2, h: 16 } })
+            const sameTextOnNewFocus = fire(proxy.textarea, 'beforeinput', {
+                inputType: 'insertText',
+                data: '你好',
+            })
+            assert.equal(sameTextOnNewFocus.defaultPrevented, true, label)
+            assert.equal(proxy.router.state.committedUtf8, '你好你好', label)
+            assert.equal(
+                events.some(e => e.suppressed && e.reason === mod.RouterRejectReason.DuplicatePostCommitChar),
+                false,
+                label,
+            )
+
+            // Trailing Process/229 keydown on new focus must also not be suppressed by old commit guard
+            clock += 10
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionend', { data: '测试' })
+            clock += 2
+            proxy.focusTarget(44, true)
+            const keyAfterSwitch = fire(proxy.textarea, 'keydown', { key: '试', code: 'Enter', keyCode: 229 })
+            assert.equal(keyAfterSwitch.defaultPrevented, false, label)
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '试' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试', label)
+
+            // 2. Mid-composition switch between drawn inputs suppresses old session events and allows new session
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'jiu' })
+            assert.equal(proxy.router.state.preeditUtf8, 'jiu', label)
+
+            proxy.focusTarget(45, true)
+            assert.equal(proxy.active, true, label)
+            assert.equal(proxy.composing, false, label)
+            assert.equal(proxy.router.state.imePhase, mod.ImePhase.Idle, label)
+
+            // Stale events from node 44's composition must be suppressed on node 45
+            fire(proxy.textarea, 'compositionupdate', { data: 'jiu2' })
+            assert.equal(proxy.router.state.preeditUtf8, '', label)
+            assert.equal(proxy.composing, false, label)
+            const staleCompBefore = fire(proxy.textarea, 'beforeinput', {
+                inputType: 'insertCompositionText',
+                data: 'jiu2',
+            })
+            assert.equal(staleCompBefore.defaultPrevented, true, label)
+            const staleFromComp = fire(proxy.textarea, 'beforeinput', {
+                inputType: 'insertFromComposition',
+                data: '旧',
+            })
+            assert.equal(staleFromComp.defaultPrevented, true, label)
+            fire(proxy.textarea, 'compositionend', { data: '旧' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试', label)
+
+            // New focus starts a fresh composition and routes compositionstart/update/beforeinput/end cleanly
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            assert.equal(proxy.composing, true, label)
+            const validCompBefore = fire(proxy.textarea, 'beforeinput', {
+                inputType: 'insertCompositionText',
+                data: 'xin',
+            })
+            assert.equal(validCompBefore.defaultPrevented, false, label)
+            fire(proxy.textarea, 'compositionupdate', { data: 'xin' })
+            assert.equal(proxy.router.state.preeditUtf8, 'xin', label)
+            fire(proxy.textarea, 'compositionend', { data: '新' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试新', label)
+
+            // 3. Window blur mid-composition followed by quick refocus must still fence delayed old compositionend
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'blurring' })
+            fire(win, 'blur')
+            assert.equal(proxy.active, false, label)
+            assert.equal(proxy.composing, false, label)
+
+            proxy.focusTarget(46, true)
+            fire(proxy.textarea, 'compositionupdate', { data: 'stale_after_blur' })
+            assert.equal(proxy.router.state.preeditUtf8, '', label)
+            fire(proxy.textarea, 'compositionend', { data: '失焦残留' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试新', label)
+
+            // New focus accepts both direct beforeinput(insertText) and a new composition session without prior end
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '!' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试新!', label)
+
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'ok' })
+            proxy.focusTarget(47, true) // switch without firing compositionend
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: 'A' })
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'wan' })
+            fire(proxy.textarea, 'compositionend', { data: '完' })
+            assert.equal(proxy.router.state.committedUtf8, '你好你好测试试新!A完', label)
+        } finally {
+            proxy.dispose()
+        }
+    }
+})
