@@ -228,6 +228,12 @@ impl TreeMountReport {
     }
 }
 
+struct PendingLazyDropEntry {
+    folder_key: u64,
+    rel_depth: i32,
+    node: LazyTreeNode,
+}
+
 pub struct KitTreeView {
     pub tree: LazyTreeState,
     pub config: KitTreeViewConfig,
@@ -242,6 +248,7 @@ pub struct KitTreeView {
     typeahead_buf: String = "",
     typeahead_last_ms: u64 = 0,
     mounted_row_ids: Vec[u64],
+    pending_lazy_drops: Vec[PendingLazyDropEntry],
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +517,7 @@ impl KitTreeView {
             typeahead_buf: "",
             typeahead_last_ms: 0,
             mounted_row_ids: Vec[u64].new(),
+            pending_lazy_drops: Vec[PendingLazyDropEntry].new(),
         }
     }
 
@@ -668,53 +676,152 @@ impl KitTreeView {
     // Lazy Expansion & Collapse
     // -----------------------------------------------------------------------
 
+    fn stash_pending_lazy_drop(mut self, folder_key: u64, rel_depth: i32, node: LazyTreeNode) -> void {
+        let mut i: i64 = 0
+        while i < self.pending_lazy_drops.len() {
+            let entry = self.pending_lazy_drops.index_get(i)
+            if entry.folder_key == folder_key && entry.node.key.value == node.key.value {
+                let _ = self.pending_lazy_drops.set(i, PendingLazyDropEntry {
+                    folder_key: folder_key,
+                    rel_depth: rel_depth,
+                    node: node,
+                })
+                return
+            }
+            i += 1
+        }
+        self.pending_lazy_drops.push(PendingLazyDropEntry {
+            folder_key: folder_key,
+            rel_depth: rel_depth,
+            node: node,
+        })
+    }
+
     /// Splices lazily-loaded children directly below `parent_key` in the flat
-    /// `LazyTreeState.visible_nodes` projection, preserving focus and anchor invariants.
+    /// `LazyTreeState.visible_nodes` projection, preserving focus, anchor, and
+    /// any locally-dropped children (both currently visible and stashed before
+    /// collapsing an unloaded folder or ancestor).
     pub fn provide_children(mut self, parent_key: TreeNodeKey, children: []LazyTreeNode) -> bool {
         let idx = self.tree.find_visible_index(parent_key)
         if idx < 0 { return false }
         let cur = self.tree.visible_nodes.index_get(idx)
-        if cur.expanded { return true }
-        let add_len = children.len()
-        let hint_len = if cur.child_count_hint > add_len {
-            cur.child_count_hint
-        } else {
-            add_len
-        }
-        let updated = LazyTreeNode {
-            key: cur.key,
-            parent_key: cur.parent_key,
-            depth: cur.depth,
-            label: cur.label,
-            kind_tag: cur.kind_tag,
-            has_children: cur.has_children,
-            expanded: true,
-            children_loaded: true,
-            child_count_hint: hint_len,
-        }
-        let _ = self.tree.visible_nodes.set(idx, updated)
-        if add_len == 0 { return true }
+        if cur.expanded && cur.children_loaded { return true }
 
-        let old_len = self.tree.visible_nodes.len()
-        let mut rebuilt = Vec[LazyTreeNode].with_capacity(old_len + add_len)
-        let mut i: i64 = 0
-        while i <= idx {
-            rebuilt.push(self.tree.visible_nodes.index_get(i))
-            i += 1
+        let existing_end = self.subtree_end_index(idx)
+        let mut seen_keys = HashMap[u64, bool].new()
+        let _ = seen_keys.insert(cur.key.value, true)
+        let mut existing_direct_children: i64 = 0
+        let mut e = idx + 1
+        while e < existing_end {
+            let existing = self.tree.visible_nodes.index_get(e)
+            let _ = seen_keys.insert(existing.key.value, true)
+            if existing.depth == cur.depth + 1 {
+                existing_direct_children += 1
+            }
+            e += 1
         }
+
+        // Extract any locally-dropped subtrees stashed when this unloaded folder
+        // (or one of its ancestors) was collapsed before `provide_children` ran.
+        let mut restored = Vec[LazyTreeNode].new()
+        let mut restored_direct_children: i64 = 0
+        if self.pending_lazy_drops.len() > 0 {
+            let mut remaining_pending = Vec[PendingLazyDropEntry].with_capacity(self.pending_lazy_drops.len())
+            let mut p: i64 = 0
+            while p < self.pending_lazy_drops.len() {
+                let entry = self.pending_lazy_drops.index_get(p)
+                if entry.folder_key == cur.key.value {
+                    if !seen_keys.contains(entry.node.key.value) {
+                        let _ = seen_keys.insert(entry.node.key.value, true)
+                        let r_depth = cur.depth + entry.rel_depth
+                        let r_parent = if entry.rel_depth == 1 {
+                            Some(cur.key)
+                        } else {
+                            entry.node.parent_key
+                        }
+                        if r_depth == cur.depth + 1 {
+                            restored_direct_children += 1
+                        }
+                        restored.push(LazyTreeNode {
+                            key: entry.node.key,
+                            parent_key: r_parent,
+                            depth: r_depth,
+                            label: entry.node.label,
+                            kind_tag: entry.node.kind_tag,
+                            has_children: entry.node.has_children,
+                            expanded: entry.node.expanded,
+                            children_loaded: entry.node.children_loaded,
+                            child_count_hint: entry.node.child_count_hint,
+                        })
+                    }
+                } else {
+                    remaining_pending.push(entry)
+                }
+                p += 1
+            }
+            self.pending_lazy_drops = move remaining_pending
+        }
+
+        let raw_len = children.len()
+        let mut to_insert = Vec[LazyTreeNode].with_capacity(raw_len + restored.len())
+        let mut skipped_keys = HashMap[u64, bool].new()
+        let mut depth_by_key = HashMap[u64, i32].new()
+        let _ = depth_by_key.insert(cur.key.value, cur.depth)
+        let mut active_depth_delta: i32 = 0
+        let mut added_direct_children: i64 = 0
         let mut c: i64 = 0
-        while c < add_len {
+        while c < raw_len {
             let raw_child = children[c]
+            let is_skipped_parent = match raw_child.parent_key {
+                Some(pk) => skipped_keys.contains(pk.value),
+                None => false,
+            }
+            if seen_keys.contains(raw_child.key.value) || is_skipped_parent {
+                let skip_depth = raw_child.depth
+                let _ = skipped_keys.insert(raw_child.key.value, true)
+                c += 1
+                while c < raw_len {
+                    let next = children[c]
+                    let next_skipped_parent = match next.parent_key {
+                        Some(pk) => skipped_keys.contains(pk.value),
+                        None => false,
+                    }
+                    if next.depth > skip_depth || next_skipped_parent {
+                        let _ = skipped_keys.insert(next.key.value, true)
+                        c += 1
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+
+            let _ = seen_keys.insert(raw_child.key.value, true)
             let norm_parent = match raw_child.parent_key {
                 Some(pk) => Some(pk),
                 None => Some(cur.key),
             }
-            let norm_depth = if raw_child.depth <= cur.depth {
-                cur.depth + 1
+            let norm_depth: i32 = if same_opt_key(norm_parent, Some(cur.key)) {
+                let d = cur.depth + 1
+                active_depth_delta = d - raw_child.depth
+                d
             } else {
-                raw_child.depth
+                match norm_parent {
+                    Some(pk) => match depth_by_key.get(pk.value) {
+                        Some(parent_depth) => parent_depth + 1,
+                        None => {
+                            let shifted = raw_child.depth + active_depth_delta
+                            if shifted <= cur.depth { cur.depth + 1 } else { shifted }
+                        },
+                    },
+                    None => cur.depth + 1,
+                }
             }
-            rebuilt.push(LazyTreeNode {
+            let _ = depth_by_key.insert(raw_child.key.value, norm_depth)
+            if norm_depth == cur.depth + 1 {
+                added_direct_children += 1
+            }
+            to_insert.push(LazyTreeNode {
                 key: raw_child.key,
                 parent_key: norm_parent,
                 depth: norm_depth,
@@ -726,6 +833,47 @@ impl KitTreeView {
                 child_count_hint: raw_child.child_count_hint,
             })
             c += 1
+        }
+
+        let mut ri: i64 = 0
+        while ri < restored.len() {
+            to_insert.push(restored.index_get(ri))
+            ri += 1
+        }
+
+        let merged_direct_children = existing_direct_children + added_direct_children + restored_direct_children
+        let hint_len = if cur.child_count_hint > merged_direct_children {
+            cur.child_count_hint
+        } else {
+            merged_direct_children
+        }
+        let updated = LazyTreeNode {
+            key: cur.key,
+            parent_key: cur.parent_key,
+            depth: cur.depth,
+            label: cur.label,
+            kind_tag: cur.kind_tag,
+            has_children: cur.has_children || merged_direct_children > 0,
+            expanded: true,
+            children_loaded: true,
+            child_count_hint: hint_len,
+        }
+        let _ = self.tree.visible_nodes.set(idx, updated)
+
+        let add_len = to_insert.len()
+        if add_len == 0 { return true }
+
+        let old_len = self.tree.visible_nodes.len()
+        let mut rebuilt = Vec[LazyTreeNode].with_capacity(old_len + add_len)
+        let mut i: i64 = 0
+        while i <= idx {
+            rebuilt.push(self.tree.visible_nodes.index_get(i))
+            i += 1
+        }
+        let mut ins: i64 = 0
+        while ins < add_len {
+            rebuilt.push(to_insert.index_get(ins))
+            ins += 1
         }
         while i < old_len {
             rebuilt.push(self.tree.visible_nodes.index_get(i))
@@ -748,7 +896,28 @@ impl KitTreeView {
     pub fn collapse_node(mut self, node_key: TreeNodeKey) -> i64 {
         let idx = self.tree.find_visible_index(node_key)
         if idx < 0 { return 0 }
+        if !self.tree.visible_nodes.index_get(idx).expanded { return 0 }
         let desc_end = self.subtree_end_index(idx)
+        // Preserve locally-dropped subtrees under any expanded, unloaded folder
+        // within `[idx, desc_end)` before `self.tree.collapse` removes them from
+        // `visible_nodes`.
+        let mut f = idx
+        while f < desc_end {
+            let folder = self.tree.visible_nodes.index_get(f)
+            if folder.expanded && !folder.children_loaded {
+                let f_end = self.subtree_end_index(f)
+                let mut k = f + 1
+                while k < f_end {
+                    let child = self.tree.visible_nodes.index_get(k)
+                    let rel_depth = child.depth - folder.depth
+                    if rel_depth > 0 {
+                        self.stash_pending_lazy_drop(folder.key.value, rel_depth, child)
+                    }
+                    k += 1
+                }
+            }
+            f += 1
+        }
         let mut d = idx + 1
         while d < desc_end {
             let desc_key = self.tree.visible_nodes.index_get(d).key
@@ -795,6 +964,9 @@ impl KitTreeView {
         let node = self.tree.visible_nodes.index_get(row_index)
         if !node.has_children {
             return TreeAction.None
+        }
+        if !node.children_loaded {
+            return TreeAction.LoadChildrenRequested(node.key)
         }
         if node.expanded {
             let removed = self.collapse_node(node.key)
@@ -1291,8 +1463,22 @@ impl KitTreeView {
         }
 
         // If dropping Inside a folder, mark it expanded so moved nodes stay visible.
+        // Only folders with unloaded backend children (`has_children && !children_loaded`)
+        // remain `children_loaded: false` with their original `child_count_hint`; known-empty
+        // folders (`!has_children`) become loaded with their updated direct child count.
         if pos.equals(DropPosition.Inside) {
             let tn = remaining.index_get(rem_target)
+            let has_unloaded = tn.has_children && !tn.children_loaded
+            let next_loaded = !has_unloaded
+            let next_hint = if !has_unloaded {
+                if same_opt_key(src_root.parent_key, Some(tn.key)) {
+                    if tn.child_count_hint > 1 { tn.child_count_hint } else { 1 }
+                } else {
+                    tn.child_count_hint + 1
+                }
+            } else {
+                tn.child_count_hint
+            }
             let _ = remaining.set(rem_target, LazyTreeNode {
                 key: tn.key,
                 parent_key: tn.parent_key,
@@ -1301,8 +1487,8 @@ impl KitTreeView {
                 kind_tag: tn.kind_tag,
                 has_children: true,
                 expanded: true,
-                children_loaded: true,
-                child_count_hint: tn.child_count_hint + 1,
+                children_loaded: next_loaded,
+                child_count_hint: next_hint,
             })
         }
 
@@ -1574,6 +1760,13 @@ impl KitTreeView {
         }
 
         if ev.key == KEY_ARROW_RIGHT {
+            let cur_idx = self.tree.focused_index
+            if cur_idx >= 0 && cur_idx < n {
+                let cur = self.tree.visible_nodes.index_get(cur_idx)
+                if cur.has_children && !cur.children_loaded {
+                    return TreeAction.LoadChildrenRequested(cur.key)
+                }
+            }
             let req = self.tree.handle_key(TreeNavKey.Right, pr)
             if let Some(load_key) = req {
                 return TreeAction.LoadChildrenRequested(load_key)
@@ -1602,6 +1795,13 @@ impl KitTreeView {
         }
 
         if ev.key == KEY_ENTER {
+            let cur_idx = self.tree.focused_index
+            if cur_idx >= 0 && cur_idx < n {
+                let cur = self.tree.visible_nodes.index_get(cur_idx)
+                if cur.has_children && !cur.children_loaded {
+                    return TreeAction.LoadChildrenRequested(cur.key)
+                }
+            }
             let req = self.tree.handle_key(TreeNavKey.Enter, pr)
             if let Some(load_key) = req {
                 return TreeAction.LoadChildrenRequested(load_key)
