@@ -106,7 +106,8 @@ export function createInputImeRouterMirror() {
     return {
         state,
         focusTarget(nodeId, isDrawn) {
-            if (state.focusedNodeId !== nodeId || state.focusedIsDrawn !== isDrawn) {
+            const nextIsDrawn = Boolean(isDrawn)
+            if (state.focusedNodeId !== nodeId || state.focusedIsDrawn !== nextIsDrawn) {
                 if (state.imePhase === ImePhase.ComposingPreedit) {
                     state.imePhase = ImePhase.Idle
                     state.preeditUtf8 = ''
@@ -115,14 +116,17 @@ export function createInputImeRouterMirror() {
                 }
                 state.pointerCaptureNode = 0
                 state.heldPhysicalKey = 0
+                state.lastCommitSeq = 0
+                state.lastCommitChunk = ''
                 state.focusGeneration += 1
             }
             state.focusedNodeId = nodeId
-            state.focusedIsDrawn = Boolean(isDrawn)
+            state.focusedIsDrawn = nextIsDrawn
             return state.focusGeneration
         },
         onFocusLost(eventSeq) {
-            if (eventSeq > state.lastDispatchedSeq) state.lastDispatchedSeq = eventSeq
+            if (eventSeq <= state.lastDispatchedSeq) return null
+            state.lastDispatchedSeq = eventSeq
             if (state.imePhase === ImePhase.ComposingPreedit) {
                 state.imePhase = ImePhase.Idle
                 state.preeditUtf8 = ''
@@ -134,6 +138,8 @@ export function createInputImeRouterMirror() {
             state.heldPhysicalKey = 0
             state.focusedNodeId = 0
             state.focusedIsDrawn = false
+            state.lastCommitSeq = 0
+            state.lastCommitChunk = ''
             state.focusGeneration += 1
             return resetCode
         },
@@ -288,6 +294,7 @@ export function createWebImeProxy(canvas, options = {}) {
     let seq = 0
     let active = false
     let composing = false
+    let compositionFocusGeneration = 0
     let canceledDuringComposition = false
     let lastAnchor = { x: 0, y: 0, width: 1.5, height: 16 }
     let lastTransform = {}
@@ -305,6 +312,19 @@ export function createWebImeProxy(canvas, options = {}) {
         }
     }
 
+    const clearPostCommitGuard = () => {
+        pendingPostCommitGuard = false
+        lastCommitText = ''
+        lastCommitTime = -Infinity
+    }
+
+    const hasActiveComposition = () => (
+        active &&
+        composing &&
+        !canceledDuringComposition &&
+        compositionFocusGeneration === router.state.focusGeneration
+    )
+
     const syncAnchor = (geometry, transform = lastTransform) => {
         if (geometry) lastGeometry = geometry
         if (transform) lastTransform = transform
@@ -321,12 +341,17 @@ export function createWebImeProxy(canvas, options = {}) {
         return screen
     }
 
-    const isPostCommitDuplicate = candidateText => {
+    const hasActivePostCommitGuard = () => {
         if (!pendingPostCommitGuard || !lastCommitText) return false
         if (now() - lastCommitTime > postCommitWindowMs) {
-            pendingPostCommitGuard = false
+            clearPostCommitGuard()
             return false
         }
+        return true
+    }
+
+    const isPostCommitDuplicate = candidateText => {
+        if (!hasActivePostCommitGuard()) return false
         return candidateText === lastCommitText || (
             candidateText.length === 1 && lastCommitText.endsWith(candidateText)
         )
@@ -339,7 +364,7 @@ export function createWebImeProxy(canvas, options = {}) {
         const res = candidateText === lastCommitText
             ? router.dispatchTextInput(s, InputActorOrigin.HumanInteractive, candidateText)
             : { ok: false, reason: RouterRejectReason.DuplicatePostCommitChar }
-        pendingPostCommitGuard = false
+        clearPostCommitGuard()
         onEvent({
             type,
             suppressed: true,
@@ -353,9 +378,10 @@ export function createWebImeProxy(canvas, options = {}) {
 
     const cancelActiveComposition = reason => {
         const hadComposition = composing || router.state.imePhase === ImePhase.ComposingPreedit
-        if (composing) {
+        if (hadComposition) {
             canceledDuringComposition = true
             composing = false
+            compositionFocusGeneration = 0
         }
         clearTextarea()
         if (hadComposition) {
@@ -378,8 +404,9 @@ export function createWebImeProxy(canvas, options = {}) {
     listen(textarea, 'compositionstart', event => {
         if (!active) return
         composing = true
+        compositionFocusGeneration = router.state.focusGeneration
         canceledDuringComposition = false
-        pendingPostCommitGuard = false
+        clearPostCommitGuard()
         const text = typeof event.data === 'string' ? event.data : ''
         const s = nextSeq()
         const res = router.beginOrUpdatePreedit(s, text, 0, text.length)
@@ -396,8 +423,10 @@ export function createWebImeProxy(canvas, options = {}) {
     })
 
     listen(textarea, 'compositionupdate', event => {
-        if (!active || canceledDuringComposition) return
-        composing = true
+        if (!hasActiveComposition()) {
+            if (canceledDuringComposition) clearTextarea()
+            return
+        }
         const text = typeof event.data === 'string' ? event.data : (textarea.value ?? '')
         const selStart = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : 0
         const selEnd = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : text.length
@@ -419,16 +448,18 @@ export function createWebImeProxy(canvas, options = {}) {
     })
 
     listen(textarea, 'compositionend', event => {
+        const hadActiveSession = hasActiveComposition()
         const wasCanceled = canceledDuringComposition
         composing = false
+        compositionFocusGeneration = 0
         canceledDuringComposition = false
         const committed = typeof event.data === 'string' ? event.data : (textarea.value ?? '')
         clearTextarea()
-        if (!active || wasCanceled) {
+        if (!hadActiveSession) {
             onEvent({
                 type: 'compositionend',
                 suppressed: true,
-                reason: wasCanceled ? 'canceled' : 'inactive',
+                reason: wasCanceled ? 'canceled' : (!active ? 'inactive' : 'stale_session'),
             })
             return
         }
@@ -458,14 +489,14 @@ export function createWebImeProxy(canvas, options = {}) {
         const data = typeof event.data === 'string' ? event.data : ''
 
         if (inputType === 'insertCompositionText' || inputType === 'insertFromComposition') {
-            if (canceledDuringComposition) {
+            if (!hasActiveComposition()) {
                 event.preventDefault?.()
                 clearTextarea()
             }
             return
         }
 
-        if (composing) {
+        if (hasActiveComposition()) {
             if (inputType === 'insertText') event.preventDefault?.()
             return
         }
@@ -477,7 +508,7 @@ export function createWebImeProxy(canvas, options = {}) {
                 suppressDuplicatePostCommit('beforeinput', data)
                 return
             }
-            pendingPostCommitGuard = false
+            clearPostCommitGuard()
             const s = nextSeq()
             const res = router.dispatchTextInput(s, InputActorOrigin.HumanInteractive, data)
             clearTextarea()
@@ -500,7 +531,7 @@ export function createWebImeProxy(canvas, options = {}) {
         const inputType = event.inputType ?? ''
         const data = typeof event.data === 'string' ? event.data : (textarea.value ?? '')
         if (composing || event.isComposing || inputType === 'insertCompositionText') {
-            if (canceledDuringComposition) clearTextarea()
+            if (!hasActiveComposition()) clearTextarea()
             return
         }
         if (data && isPostCommitDuplicate(data)) {
@@ -514,7 +545,7 @@ export function createWebImeProxy(canvas, options = {}) {
     listen(textarea, 'keydown', event => {
         if (!active) return
         const isEsc = event.key === 'Escape' || event.code === 'Escape'
-        if (composing) {
+        if (hasActiveComposition()) {
             if (isEsc) {
                 event.preventDefault?.()
                 cancelActiveComposition('escape')
@@ -527,7 +558,7 @@ export function createWebImeProxy(canvas, options = {}) {
         }
         const keyText = typeof event.key === 'string' ? event.key : ''
         if (
-            pendingPostCommitGuard &&
+            hasActivePostCommitGuard() &&
             (event.keyCode === 229 || event.key === 'Process' || isPostCommitDuplicate(keyText))
         ) {
             event.preventDefault?.()
@@ -544,9 +575,11 @@ export function createWebImeProxy(canvas, options = {}) {
 
     const handleBlurOrHidden = reason => {
         if (!active && !composing && router.state.focusedNodeId === 0) return null
+        const wasComposing = composing || router.state.imePhase === ImePhase.ComposingPreedit
         composing = false
-        canceledDuringComposition = false
-        pendingPostCommitGuard = false
+        compositionFocusGeneration = 0
+        canceledDuringComposition = wasComposing
+        clearPostCommitGuard()
         active = false
         clearTextarea()
         const s = nextSeq()
@@ -578,12 +611,18 @@ export function createWebImeProxy(canvas, options = {}) {
         get lastAnchor() { return lastAnchor },
         focusTarget(nodeId, isDrawn, geometry = null, transform = lastTransform) {
             const prevNode = router.state.focusedNodeId
+            const prevDrawn = router.state.focusedIsDrawn
+            const nextDrawn = Boolean(isDrawn)
+            const focusChanged = prevNode !== nodeId || prevDrawn !== nextDrawn
             const wasComposing = composing || router.state.imePhase === ImePhase.ComposingPreedit
-            if (prevNode !== nodeId && wasComposing) {
+            if (focusChanged && wasComposing) {
                 cancelActiveComposition('focus_switch')
             }
-            const gen = router.focusTarget(nodeId, isDrawn)
-            if (nodeId > 0 && isDrawn) {
+            if (focusChanged) {
+                clearPostCommitGuard()
+            }
+            const gen = router.focusTarget(nodeId, nextDrawn)
+            if (nodeId > 0 && nextDrawn) {
                 active = true
                 if (geometry) syncAnchor(geometry, transform)
                 try { textarea.focus?.({ preventScroll: true }) } catch { textarea.focus?.() }
@@ -605,6 +644,9 @@ export function createWebImeProxy(canvas, options = {}) {
             controller.abort()
             active = false
             composing = false
+            compositionFocusGeneration = 0
+            canceledDuringComposition = false
+            clearPostCommitGuard()
             clearTextarea()
             if (!options.textarea) textarea.remove?.()
         },
