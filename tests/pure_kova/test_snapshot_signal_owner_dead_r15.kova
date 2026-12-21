@@ -1,0 +1,295 @@
+//! Regression tests for `SnapshotSignal.dispose` after owner teardown (PR-04 / R15):
+//! 1. Parent owner disposed before `SnapshotSignal.dispose`:
+//!    - local one-time cleanup runs (`disposed = true`, ring cleared, `buffered_bytes == 0`,
+//!      `retired_snapshots` incremented, `release_hook(last_snap)` invoked exactly once);
+//!    - re-entrant `dispose` inside `release_hook` and subsequent `dispose` calls return `false`
+//!      without releasing again;
+//!    - post-dispose `publish`, `pull`, `pull_for_write`, `pull_tracked`, `peek_epoch`,
+//!      `peek_snapshot`, `validated_epoch_word`, and `register_consumer` all report `Disposed`.
+//! 2. Foreign graph `dispose` is still rejected after owner teardown without releasing;
+//!    subsequent owning-graph `dispose` succeeds once.
+//! 3. Compute-phase `dispose` is still rejected after owner teardown without releasing;
+//!    subsequent out-of-compute `dispose` succeeds once.
+//! 4. Live owner continues to execute graph owner disposal, respects signal-word verification,
+//!    and releases the final snapshot exactly once.
+package main
+
+import std.mem.{UnsafeCell}
+import x.ui.{
+    ReadCtx,
+    ReactiveGraph,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.store.snapshot_signal.{
+    SnapshotSignal,
+    SnapshotSignalError,
+}
+
+struct SnapToken {
+    pub id: u64 = 0,
+}
+
+struct DeltaToken {
+    pub seq: u32 = 0,
+}
+
+fn is_disposed_err[T](res: Result[T, SnapshotSignalError]) -> bool {
+    return match res {
+        Ok(_) => false,
+        Err(err) => match err {
+            .Disposed => true,
+            _ => false,
+        },
+    }
+}
+
+fn verify_parent_owner_teardown_releases_snapshot_once() -> void {
+    let mut graph = ReactiveGraph.create()
+    let release_calls = UnsafeCell[i64].new(0)
+    let last_released_id = UnsafeCell[u64].new(0)
+    let reentrant_dispose_res = UnsafeCell[bool].new(true)
+    let sig_cell = UnsafeCell[Option[SnapshotSignal[SnapToken, DeltaToken]]].new(None)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev_owner = wm.current_owner()
+        let parent_owner = wm.push_owner()
+
+        let snap = SnapshotSignal[SnapToken, DeltaToken].create_with_release(
+            wm,
+            SnapToken { id: 10 },
+            32,
+            4,
+            256,
+            Some(|old: SnapToken| {
+                release_calls.set(release_calls.get() + 1)
+                last_released_id.set(old.id)
+                if old.id == 30 {
+                    if let Some(live_sig) = sig_cell.get() {
+                        reentrant_dispose_res.set(live_sig.dispose(w))
+                    }
+                }
+            }),
+        )
+        sig_cell.set(Some(snap))
+        wm.restore_owner(prev_owner)
+
+        let cid = snap.register_consumer(8) catch { assert(false); return }
+        let e2 = snap.publish(wm, SnapToken { id: 20 }, DeltaToken { seq: 1 }, 40, 32) catch { assert(false); 0 }
+        let e3 = snap.publish(wm, SnapToken { id: 30 }, DeltaToken { seq: 2 }, 48, 32) catch { assert(false); 0 }
+        assert_msg(e2 == 2 && e3 == 3, "R15_PUB_2_3")
+        assert_msg(release_calls.get() == 2 && last_released_id.get() == 20, "R15_PRE_TEARDOWN_RELEASES")
+        let st_before = snap.stats()
+        assert_msg(st_before.buffered_deltas == 2 && st_before.buffered_bytes == 88, "R15_PRE_TEARDOWN_RING")
+
+        // Tear down parent owner before SnapshotSignal.dispose.
+        assert_msg(wm.dispose_owner(parent_owner), "R15_PARENT_DISPOSED")
+        assert_msg(!wm.owner_is_live(snap.owner_handle()), "R15_CHILD_OWNER_DEAD")
+        assert_msg(release_calls.get() == 2, "R15_NO_RELEASE_BEFORE_DISPOSE")
+        assert_msg(snap.stats().buffered_deltas == 2, "R15_RING_STILL_POPULATED")
+
+        // Dispose must run local one-time cleanup even though owner is already dead.
+        assert_msg(snap.dispose(wm), "R15_DISPOSE_AFTER_PARENT_TEARDOWN_OK")
+        assert_msg(!reentrant_dispose_res.get(), "R15_REENTRANT_DISPOSE_FALSE")
+        assert_msg(release_calls.get() == 3 && last_released_id.get() == 30, "R15_FINAL_SNAPSHOT_RELEASED_ONCE")
+
+        let st_after = snap.stats()
+        assert_msg(
+            st_after.buffered_deltas == 0 && st_after.buffered_bytes == 0 && st_after.retired_snapshots == 3,
+            "R15_LOCAL_CLEANUP_STATS",
+        )
+
+        // Second dispose must return false and never double-release.
+        assert_msg(!snap.dispose(wm), "R15_SECOND_DISPOSE_FALSE")
+        assert_msg(release_calls.get() == 3, "R15_NO_DOUBLE_RELEASE")
+
+        // Post-dispose publish, pull, validated read, and consumer registration must report Disposed.
+        assert_msg(
+            is_disposed_err(snap.publish(wm, SnapToken { id: 40 }, DeltaToken { seq: 3 }, 16, 32)),
+            "R15_POST_DISPOSE_PUBLISH",
+        )
+        assert_msg(is_disposed_err(snap.validated_epoch_word(wm)), "R15_POST_DISPOSE_VALIDATED_READ")
+        assert_msg(is_disposed_err(snap.pull_for_write(wm, cid)), "R15_POST_DISPOSE_PULL_WRITE")
+        assert_msg(is_disposed_err(snap.register_consumer(8)), "R15_POST_DISPOSE_REGISTER")
+
+        wm.with_read(|r: ReadCtx| {
+            assert_msg(is_disposed_err(snap.peek_epoch(r)), "R15_POST_DISPOSE_PEEK_EPOCH")
+            assert_msg(is_disposed_err(snap.peek_snapshot(r)), "R15_POST_DISPOSE_PEEK_SNAP")
+            assert_msg(is_disposed_err(snap.pull(r, cid)), "R15_POST_DISPOSE_PULL_READ")
+        })
+
+        let track_disposed = UnsafeCell[bool].new(false)
+        let track_pull_disposed = UnsafeCell[bool].new(false)
+        let m_owner = wm.push_owner()
+        let memo = wm.create_memo(|tr: TrackCtx, _ctx: i64| -> i64 {
+            track_disposed.set(is_disposed_err(snap.track_epoch(tr)))
+            track_pull_disposed.set(is_disposed_err(snap.pull_tracked(tr, cid)))
+            return 1
+        }, 0)
+        wm.restore_owner(prev_owner)
+        assert_msg((wm.refresh_memo(memo) ?? 0) == 1, "R15_TRACK_MEMO_RAN")
+        assert_msg(track_disposed.get() && track_pull_disposed.get(), "R15_POST_DISPOSE_TRACKED")
+        assert_msg(wm.dispose_owner(m_owner), "R15_CLEANUP_MEMO_OWNER")
+
+        snap.destroy()
+    })
+
+    graph.destroy()
+}
+
+fn verify_foreign_graph_rejected_after_owner_teardown() -> void {
+    let mut graph = ReactiveGraph.create()
+    let mut foreign = ReactiveGraph.create()
+    let release_calls = UnsafeCell[i64].new(0)
+    let last_released_id = UnsafeCell[u64].new(0)
+
+    let snap = graph.with_write_result(|w: WriteCtx| {
+        let mut wm = w
+        let prev_owner = wm.current_owner()
+        let parent_owner = wm.push_owner()
+        let s = SnapshotSignal[SnapToken, DeltaToken].create_with_release(
+            wm,
+            SnapToken { id: 101 },
+            16,
+            4,
+            128,
+            Some(|old: SnapToken| {
+                release_calls.set(release_calls.get() + 1)
+                last_released_id.set(old.id)
+            }),
+        )
+        wm.restore_owner(prev_owner)
+        let _ = s.publish(wm, SnapToken { id: 102 }, DeltaToken { seq: 1 }, 24, 16) catch { assert(false); 0 }
+        assert_msg(wm.dispose_owner(parent_owner), "R15_FOREIGN_PARENT_DEAD")
+        assert_msg(!wm.owner_is_live(s.owner_handle()), "R15_FOREIGN_OWNER_DEAD")
+        return s
+    })
+
+    assert_msg(release_calls.get() == 1 && last_released_id.get() == 101, "R15_FOREIGN_PRE")
+
+    // Foreign graph dispose MUST still be rejected even when owner is already dead.
+    foreign.with_write(|fw: WriteCtx| {
+        assert_msg(!snap.dispose(fw), "R15_FOREIGN_DISPOSE_REJECTED")
+    })
+    assert_msg(release_calls.get() == 1, "R15_FOREIGN_NO_RELEASE")
+    assert_msg(snap.stats().buffered_deltas == 1, "R15_FOREIGN_RING_INTACT")
+
+    // Owning graph can still finalize once afterwards.
+    graph.with_write(|w: WriteCtx| {
+        assert_msg(snap.dispose(w), "R15_OWNING_DISPOSE_OK")
+        assert_msg(!snap.dispose(w), "R15_OWNING_DISPOSE_SECOND_FALSE")
+        snap.destroy()
+    })
+    assert_msg(release_calls.get() == 2 && last_released_id.get() == 102, "R15_OWNING_FINAL_RELEASE")
+
+    foreign.destroy()
+    graph.destroy()
+}
+
+fn verify_compute_phase_rejected_after_owner_teardown() -> void {
+    let mut graph = ReactiveGraph.create()
+    let release_calls = UnsafeCell[i64].new(0)
+    let last_released_id = UnsafeCell[u64].new(0)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev_owner = wm.current_owner()
+        let parent_owner = wm.push_owner()
+        let snap = SnapshotSignal[SnapToken, DeltaToken].create_with_release(
+            wm,
+            SnapToken { id: 201 },
+            16,
+            4,
+            128,
+            Some(|old: SnapToken| {
+                release_calls.set(release_calls.get() + 1)
+                last_released_id.set(old.id)
+            }),
+        )
+        wm.restore_owner(prev_owner)
+        let _ = snap.publish(wm, SnapToken { id: 202 }, DeltaToken { seq: 1 }, 24, 16) catch { assert(false); 0 }
+        assert_msg(wm.dispose_owner(parent_owner), "R15_COMPUTE_PARENT_DEAD")
+        assert_msg(!wm.owner_is_live(snap.owner_handle()), "R15_COMPUTE_OWNER_DEAD")
+        assert_msg(release_calls.get() == 1, "R15_COMPUTE_PRE_RELEASE")
+
+        let compute_dispose_res = UnsafeCell[bool].new(true)
+        let memo_owner = wm.push_owner()
+        let guard_memo = wm.create_memo(|_tr: TrackCtx, _ctx: i64| -> i64 {
+            assert_msg(w.is_in_compute_phase(), "R15_IN_COMPUTE_PHASE")
+            compute_dispose_res.set(snap.dispose(w))
+            return 1
+        }, 0)
+        wm.restore_owner(prev_owner)
+        assert_msg((wm.refresh_memo(guard_memo) ?? 0) == 1, "R15_COMPUTE_MEMO_RAN")
+        assert_msg(!compute_dispose_res.get(), "R15_COMPUTE_DISPOSE_REJECTED")
+        assert_msg(release_calls.get() == 1, "R15_COMPUTE_NO_RELEASE")
+        assert_msg(snap.stats().buffered_deltas == 1, "R15_COMPUTE_RING_INTACT")
+        assert_msg(wm.dispose_owner(memo_owner), "R15_COMPUTE_MEMO_OWNER_CLEANUP")
+
+        // Outside compute phase, dispose succeeds once.
+        assert_msg(snap.dispose(wm), "R15_POST_COMPUTE_DISPOSE_OK")
+        assert_msg(!snap.dispose(wm), "R15_POST_COMPUTE_DISPOSE_SECOND_FALSE")
+        assert_msg(release_calls.get() == 2 && last_released_id.get() == 202, "R15_POST_COMPUTE_RELEASED_ONCE")
+        snap.destroy()
+    })
+
+    graph.destroy()
+}
+
+fn verify_live_owner_still_disposes_graph_owner_and_verifies_word() -> void {
+    let mut graph = ReactiveGraph.create()
+    let release_calls = UnsafeCell[i64].new(0)
+    let last_released_id = UnsafeCell[u64].new(0)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev_owner = wm.current_owner()
+        let parent_owner = wm.push_owner()
+        let snap = SnapshotSignal[SnapToken, DeltaToken].create_with_release(
+            wm,
+            SnapToken { id: 301 },
+            16,
+            4,
+            128,
+            Some(|old: SnapToken| {
+                release_calls.set(release_calls.get() + 1)
+                last_released_id.set(old.id)
+            }),
+        )
+        wm.restore_owner(prev_owner)
+
+        let _ = snap.publish(wm, SnapToken { id: 302 }, DeltaToken { seq: 1 }, 32, 16) catch { assert(false); 0 }
+        assert_msg(wm.owner_is_live(snap.owner_handle()), "R15_LIVE_OWNER_BEFORE")
+
+        // Tampering with epoch signal while owner is live must reject dispose.
+        let valid_word = snap.validated_epoch_word(wm) catch { assert(false); 0 }
+        let _ = wm.set_i64(snap.epoch_signal(), -1)
+        assert_msg(!snap.dispose(wm), "R15_LIVE_TAMPERED_WORD_REJECTED")
+        assert_msg(wm.owner_is_live(snap.owner_handle()), "R15_LIVE_OWNER_STILL_LIVE")
+        assert_msg(release_calls.get() == 1, "R15_LIVE_NO_RELEASE_ON_TAMPER")
+
+        // Restore valid signal word -> live owner is disposed and snapshot released once.
+        let _ = wm.set_i64(snap.epoch_signal(), valid_word)
+        assert_msg(snap.dispose(wm), "R15_LIVE_DISPOSE_OK")
+        assert_msg(!wm.owner_is_live(snap.owner_handle()), "R15_LIVE_OWNER_DISPOSED")
+        assert_msg(wm.owner_is_live(parent_owner), "R15_LIVE_PARENT_UNTOUCHED")
+        assert_msg(release_calls.get() == 2 && last_released_id.get() == 302, "R15_LIVE_RELEASED_ONCE")
+        assert_msg(!snap.dispose(wm), "R15_LIVE_SECOND_DISPOSE_FALSE")
+        assert_msg(release_calls.get() == 2, "R15_LIVE_NO_DOUBLE_RELEASE")
+
+        assert_msg(wm.dispose_owner(parent_owner), "R15_LIVE_CLEANUP_PARENT")
+        snap.destroy()
+    })
+
+    graph.destroy()
+}
+
+@io
+fn main() -> void {
+    verify_parent_owner_teardown_releases_snapshot_once()
+    verify_foreign_graph_rejected_after_owner_teardown()
+    verify_compute_phase_rejected_after_owner_teardown()
+    verify_live_owner_still_disposes_graph_owner_and_verifies_word()
+    println("snapshot_signal_owner_dead_r15 PASS")
+}
