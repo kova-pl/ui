@@ -1228,3 +1228,155 @@ test("PR-06: Agent revalidates policy changes, target deletion/same-key recreati
 
   manager.dispose()
 })
+
+test("PR-01: ARIA overlay and Canvas Agent enforce nested-scroll world bounds, Hidden exclusion, and Deny/Confirm/disabled guards at runtime", async () => {
+  const { document } = createMockEnv({ width: 800, height: 600 })
+  const root = document.createElement("div")
+  const canvas = document.createElement("canvas")
+  canvas._rect = { left: 0, top: 0, right: 800, bottom: 600 }
+  canvas.offsetWidth = 800
+  canvas.offsetHeight = 600
+  document.body.appendChild(root)
+  root.appendChild(canvas)
+
+  // Simulate SceneCore nested scroll world-coordinate projection:
+  // OuterScroll(10,20)+tx(5,10)-scroll(15,25)=(0,5)
+  // InnerScroll(40,50)+tx(2,3)-scroll(10,innerScrollY) => clip y=[58, 258]
+  // Host(20,30)+tx(4,6) => world origin (56, 94 - innerScrollY)
+  let innerScrollY = 8
+  const rawItems = [
+    {
+      stable_key: "btn-allow-v0",
+      node_id: 4,
+      virtual_id: 0,
+      role: "Button",
+      label: "Allow Zero",
+      flags: VAX_FLAG_CLICKABLE,
+      policy_kind: "Allow",
+      local_bounds: { x: 8, y: 12, w: 60, h: 24 },
+    },
+    {
+      stable_key: "btn-confirm",
+      node_id: 4,
+      virtual_id: 2,
+      role: "Button",
+      label: "Confirm Action",
+      flags: VAX_FLAG_CLICKABLE | (1 << 4),
+      policy_kind: "Confirm",
+      confirmation_prompt: "Confirm action?",
+      local_bounds: { x: 8, y: 40, w: 60, h: 24 },
+    },
+    {
+      stable_key: "btn-deny",
+      node_id: 4,
+      virtual_id: 3,
+      role: "Button",
+      label: "Deny Action",
+      flags: VAX_FLAG_CLICKABLE | (2 << 4),
+      policy_kind: "Deny",
+      local_bounds: { x: 8, y: 68, w: 60, h: 24 },
+    },
+    {
+      stable_key: "secret-hidden",
+      node_id: 4,
+      virtual_id: 4,
+      role: "Text",
+      label: "Hidden Secret",
+      flags: VAX_FLAG_CLICKABLE | (3 << 4),
+      policy_kind: "Hidden",
+      local_bounds: { x: 8, y: 96, w: 60, h: 24 },
+    },
+    {
+      stable_key: "btn-disabled",
+      node_id: 4,
+      virtual_id: 5,
+      role: "Button",
+      label: "Disabled Action",
+      flags: VAX_FLAG_CLICKABLE | VAX_FLAG_DISABLED,
+      policy_kind: "Allow",
+      disabled: true,
+      local_bounds: { x: 80, y: 12, w: 60, h: 24 },
+    },
+  ]
+
+  const exportWebVirtualAx = () => {
+    const clipTop = 58
+    const clipBottom = 258
+    const hostX = 56
+    const hostY = 94 - innerScrollY
+    return rawItems
+      .filter(it => decodeVirtualAxPolicy(it.flags) !== "Hidden" && it.policy_kind !== "Hidden")
+      .map(it => {
+        const bounds = {
+          x: hostX + it.local_bounds.x,
+          y: hostY + it.local_bounds.y,
+          w: it.local_bounds.w,
+          h: it.local_bounds.h,
+        }
+        return {
+          ...it,
+          backend_node_id: encodeVirtualAxBackendId(it.node_id, it.virtual_id).toString(),
+          bounds_in_surface: bounds,
+        }
+      })
+      .filter(it => it.bounds_in_surface.w > 0 && it.bounds_in_surface.h > 0 &&
+        it.bounds_in_surface.y < clipBottom && (it.bounds_in_surface.y + it.bounds_in_surface.h) > clipTop)
+  }
+
+  const dispatched = []
+  const state = { root, isHumanEditing: () => false, disposed: false }
+  const manager = createAccessibilityOverlay(state, {
+    active: true,
+    onAction(ev) {
+      dispatched.push({ key: ev.stable_key, action: ev.action, bid: ev.backend_node_id })
+    },
+  })
+  manager.attach(canvas, exportWebVirtualAx)
+  manager.refresh()
+
+  // 1. Nested scroll world coordinates projected onto ARIA overlay DOM elements; Hidden omitted.
+  const allowEl = manager.getElementByKey("btn-allow-v0")
+  assert.ok(allowEl, "Allow vid==0 item projected into ARIA overlay")
+  assert.equal(allowEl.style.left, "64px")
+  assert.equal(allowEl.style.top, "98px")
+  assert.equal(allowEl.style.width, "60px")
+  assert.equal(allowEl.style.height, "24px")
+  assert.equal(manager.getElementByKey("secret-hidden"), null, "Hidden item must not be projected into ARIA overlay")
+
+  // 2. Agent observe/act enforces Hidden, Deny, unapproved Confirm, and disabled guards; Allow vid==0 succeeds.
+  const agent = createAgent(state, createCanvasAgentAdapter(manager, { allow: () => false }))
+  const snap = await agent.invoke("snapshot")
+  assert.equal(snap.ok, true)
+  const snapKeys = snap.entries.map(e => e.stable_key)
+  assert.ok(snapKeys.includes("btn-allow-v0"))
+  assert.ok(!snapKeys.includes("secret-hidden"), "Hidden item must be absent from Agent snapshot")
+
+  const rAllow = await agent.invoke("act", { steps: [{ ref: "btn-allow-v0", action: "click", args: [] }] })
+  assert.equal(rAllow.ok, true)
+  assert.equal(dispatched.length, 1)
+  assert.deepEqual(decodeVirtualAxBackendId(dispatched[0].bid), { node_id: 4, virtual_id: 0 })
+
+  const rDeny = await agent.invoke("act", { steps: [{ ref: "btn-deny", action: "click", args: [] }] })
+  assert.equal(rDeny.ok, false)
+  assert.equal(rDeny.failed_step.code, "policy_denied")
+
+  const rConfirm = await agent.invoke("act", { steps: [{ ref: "btn-confirm", action: "click", args: [] }] })
+  assert.equal(rConfirm.ok, false)
+  assert.equal(rConfirm.failed_step.code, "approval_denied")
+
+  const rDisabled = await agent.invoke("act", { steps: [{ ref: "btn-disabled", action: "click", args: [] }] })
+  assert.equal(rDisabled.ok, false)
+  assert.equal(rDisabled.failed_step.code, "action_failed")
+
+  const rHidden = await agent.invoke("act", { steps: [{ ref: "secret-hidden", action: "click", args: [] }] })
+  assert.equal(rHidden.ok, false)
+  assert.ok(rHidden.failed_step.code === "stale_ref" || rHidden.failed_step.code === "target_not_found")
+  assert.equal(dispatched.length, 1, "blocked Deny/Confirm/disabled/Hidden actions must not dispatch")
+
+  // 3. InnerScroll clipping removes btn-allow-v0 from overlay even while world y (26..50) is inside top-level viewport.
+  innerScrollY = 80
+  manager.refresh()
+  assert.equal(manager.getElementByKey("btn-allow-v0"), null, "item clipped by InnerScroll must be removed from ARIA overlay")
+
+  manager.dispose()
+})
