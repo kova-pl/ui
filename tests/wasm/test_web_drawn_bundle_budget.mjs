@@ -391,3 +391,100 @@ test('Pure-Kova tooling wires --target=web-drawn across web_drawn_pack.kova, pac
   assert.match(mainKova, /opts\.target == "web-drawn"/);
   assert.match(pkgKova, /name: "web-drawn"/);
 });
+
+function extractStaticRelativeImports(source) {
+  const specs = new Set();
+  const re = /\b(?:import|export)\s*(?:[^;'"]*?\bfrom\s*)?['"](\.[^'"]+)['"]/g;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    specs.add(match[1]);
+  }
+  return Array.from(specs);
+}
+
+test('default web-drawn bundle packs kova-ui-shader.mjs as a core dependency without duplicating lazy/CDN entries', async () => {
+  const packKova = fs.readFileSync(path.join(REPO_ROOT, 'x/tooling/web_drawn_pack.kova'), 'utf8');
+  const mainKova = fs.readFileSync(path.join(REPO_ROOT, 'cmd/kova_ui/main.kova'), 'utf8');
+
+  const coreMods = Array.from(packKova.matchAll(/core_mods\.push\("([^"]+)"\)/g), (m) => m[1]);
+  const lazyMods = Array.from(packKova.matchAll(/lazy_mods\.push\("([^"]+)"\)/g), (m) => m[1]);
+
+  assert.ok(coreMods.includes('kova-ui-surface.mjs'), 'core_mods must include kova-ui-surface.mjs');
+  assert.ok(coreMods.includes('kova-ui-shader.mjs'), 'core_mods must include kova-ui-shader.mjs');
+  assert.equal(new Set(coreMods).size, coreMods.length, 'core_mods must not contain duplicates');
+  assert.equal(
+    lazyMods.includes('kova-ui-shader.mjs'),
+    false,
+    'kova-ui-shader.mjs must not remain in lazy_mods (prevents duplicate copy and CDN header rules)'
+  );
+  for (const mod of coreMods) {
+    assert.equal(
+      lazyMods.includes(mod),
+      false,
+      `Module ${mod} must not appear in both core_mods and lazy_mods`
+    );
+  }
+
+  // --include-shader remains accepted as a compatibility flag
+  assert.match(packKova, /pub include_shader: bool/);
+  assert.match(packKova, /include_shader: false/);
+  assert.match(mainKova, /ex == "--include-shader"/);
+  assert.match(mainKova, /include_shader: true/);
+
+  // Materialize an isolated default web-drawn output directory using only core_mods + boot runtime
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-default-deps-'));
+  try {
+    fs.copyFileSync(path.join(RUNTIME_DIR, 'kova-ui-boot.mjs'), path.join(tmpDir, 'runtime.test00000000.mjs'));
+    for (const mod of coreMods) {
+      const src = path.join(RUNTIME_DIR, mod);
+      assert.ok(fs.existsSync(src), `Missing core module source on disk: ${src}`);
+      fs.copyFileSync(src, path.join(tmpDir, mod));
+    }
+
+    assert.ok(fs.existsSync(path.join(tmpDir, 'kova-ui-surface.mjs')));
+    assert.ok(fs.existsSync(path.join(tmpDir, 'kova-ui-shader.mjs')));
+
+    // Every static relative ESM import from every core module must resolve inside the default output dir
+    for (const mod of coreMods) {
+      const modPath = path.join(tmpDir, mod);
+      const src = fs.readFileSync(modPath, 'utf8');
+      const relImports = extractStaticRelativeImports(src);
+      for (const spec of relImports) {
+        const resolved = path.resolve(path.dirname(modPath), spec);
+        assert.ok(
+          fs.existsSync(resolved),
+          `Static import ${spec} from ${mod} failed to resolve in default web-drawn output`
+        );
+      }
+    }
+
+    // Confirm kova-ui-surface.mjs specifically imports ./kova-ui-shader.mjs and loads via Node ESM
+    const surfaceSrc = fs.readFileSync(path.join(tmpDir, 'kova-ui-surface.mjs'), 'utf8');
+    const surfaceImports = extractStaticRelativeImports(surfaceSrc);
+    assert.ok(
+      surfaceImports.includes('./kova-ui-shader.mjs'),
+      'Expected kova-ui-surface.mjs to statically import ./kova-ui-shader.mjs'
+    );
+
+    const surfaceMod = await import(pathToFileURL(path.join(tmpDir, 'kova-ui-surface.mjs')).href);
+    assert.equal(typeof surfaceMod.createWebSurfaceManager, 'function');
+    assert.equal(typeof surfaceMod.prewarmWebGpuSdfPipeline, 'function');
+    assert.equal(typeof surfaceMod.SDF_UBER_SHADER_WGSL, 'string');
+
+    // CDN headers manifest built from default outputs must not duplicate any module path
+    const cdn = bootMin.buildCdnHeadersManifest([
+      { file: 'index.html' },
+      { file: 'app.test00000000.wasm' },
+      { file: 'app.test00000000.wasm.br' },
+      { file: 'app.test00000000.wasm.gz' },
+      { file: 'runtime.test00000000.mjs' },
+      ...coreMods.map((file) => ({ file })),
+    ]);
+    const rulePaths = cdn.rules.map((r) => r.path);
+    assert.equal(new Set(rulePaths).size, rulePaths.length, 'cdn-headers.json must not contain duplicate paths');
+    assert.equal(rulePaths.filter((p) => p === '/kova-ui-shader.mjs').length, 1);
+    assert.equal(rulePaths.filter((p) => p === '/kova-ui-surface.mjs').length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
