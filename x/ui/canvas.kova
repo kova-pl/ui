@@ -8,6 +8,7 @@
 package x.ui.canvas
 
 import std.bytes.{Bytes}
+import std.mem.{PoolMgr}
 import std.mem.object_pool.{ObjectPool, PoolHandle}
 import std.mem.pinned_buffer.{PinnedBuffer}
 import std.mem.shared_handle.{LocalHandle, LocalWeak}
@@ -407,23 +408,47 @@ impl CanvasStateRaw {
     fn emit_paragraph_outlines(mut self, owner: usize, ob_ptr: usize, ob_len: usize,
                                span_cnt: i64, wx: u64, wy: u64,
                                colors: []CanvasColor) -> Result[void, CanvasError] {
+        if span_cnt < 0 {
+            return Err(CanvasError.Backend)
+        }
+        if ob_len == 0 {
+            return if span_cnt == 0 { Ok({}) } else { Err(CanvasError.Backend) }
+        }
+        if ob_ptr == 0 || ob_len > 0xffffffff || ob_ptr.wrapping_add(ob_len) < ob_ptr {
+            return Err(CanvasError.Backend)
+        }
+        // Pass 1: validate exactly span_cnt span headers, verb tags, and float payloads
+        // within ob_len so mismatched, truncated, or unknown spans never reach self.tape.
+        let mut scan: usize = 0
+        let mut parsed: i64 = 0
+        while parsed < span_cnt {
+            if ob_len.wrapping_sub(scan) < 8 {
+                return Err(CanvasError.Backend)
+            }
+            let elem_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(scan.wrapping_add(4))), 0) }
+            scan = scan.wrapping_add(8)
+            scan = scan_paragraph_outline_span(ob_ptr, ob_len, scan, elem_cnt)?
+            parsed = parsed + 1
+        }
+        if scan != ob_len {
+            return Err(CanvasError.Backend)
+        }
+        // Pass 2: emit each validated span into self.tape atomically (roll back on error/OOM).
+        let saved_tape_len = self.tape.len()
         let mut cur: usize = 0
-        while cur.wrapping_add(8) <= ob_len {
+        let mut emitted: i64 = 0
+        while emitted < span_cnt {
+            if ob_len.wrapping_sub(cur) < 8 {
+                self.tape.set_len(saved_tape_len)
+                return Err(CanvasError.Backend)
+            }
             let sp_idx = builtin.to[i64](unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) })
             let elem_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur.wrapping_add(4))), 0) }
             cur = cur.wrapping_add(8)
             let block_start = cur
-            if span_cnt == 1 {
-                cur = ob_len
-            } else {
-                let mut ei: u32 = 0
-                while ei < elem_cnt && cur < ob_len {
-                    let vb = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) }
-                    cur = cur.wrapping_add(1)
-                    let nf: usize = if vb == 0 || vb == 1 { 8 } else if vb == 2 { 24 } else { 0 }
-                    cur = cur.wrapping_add(nf)
-                    ei = ei + 1
-                }
+            cur = scan_paragraph_outline_span(ob_ptr, ob_len, cur, elem_cnt) catch {
+                self.tape.set_len(saved_tape_len)
+                return Err(CanvasError.Backend)
             }
             let blen = cur.wrapping_sub(block_start)
             let c = if sp_idx >= 0 && sp_idx < colors.len() { colors[sp_idx] }
@@ -433,21 +458,42 @@ impl CanvasStateRaw {
             assert_msg(c.b.owner == 0 || c.b.owner == owner, "animation belongs to another canvas")
             assert_msg(c.a.owner == 0 || c.a.owner == owner, "animation belongs to another canvas")
             let args: [6]u64 = [wx, wy, c.r.word, c.g.word, c.b.word, c.a.word]
-            tape_emit_op_flags(mut self.tape, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6])
-                catch { return Err(CanvasError.OutOfMemory) }
-            tape_push_u32(mut self.tape, builtin.lossy_to[u32](blen))
-                catch { return Err(CanvasError.OutOfMemory) }
-            self.tape.try_reserve(blen) catch { return Err(CanvasError.OutOfMemory) }
+            tape_emit_op_flags(mut self.tape, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]) catch {
+                self.tape.set_len(saved_tape_len)
+                return Err(CanvasError.OutOfMemory)
+            }
+            tape_push_u32(mut self.tape, builtin.lossy_to[u32](blen)) catch {
+                self.tape.set_len(saved_tape_len)
+                return Err(CanvasError.OutOfMemory)
+            }
+            self.tape.try_reserve(blen) catch {
+                self.tape.set_len(saved_tape_len)
+                return Err(CanvasError.OutOfMemory)
+            }
             let src_base = ob_ptr.wrapping_add(block_start)
             let mut bi: usize = 0
             while bi < blen {
                 let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](src_base.wrapping_add(bi)), 0) }
-                self.tape.push_byte(b) catch { return Err(CanvasError.OutOfMemory) }
+                self.tape.push_byte(b) catch {
+                    self.tape.set_len(saved_tape_len)
+                    return Err(CanvasError.OutOfMemory)
+                }
                 bi = bi.wrapping_add(1)
             }
+            emitted = emitted + 1
         }
         self.tape_dirty = true
         return Ok({})
+    }
+
+    @io
+    fn copy_tape_bytes(self) -> Result[Bytes, CanvasError] {
+        let s = self.tape.as_slice()
+        let mut out = Bytes.try_with_capacity(s.len()) catch { return Err(CanvasError.OutOfMemory) }
+        if s.len() > 0 {
+            out.append_bytes(s) catch { return Err(CanvasError.OutOfMemory) }
+        }
+        return Ok(move out)
     }
 
     @io
@@ -590,6 +636,33 @@ fn cv_set_sample(owner: usize, pool_handle: PoolHandle[AnimSlot], value: f32) ->
     return unsafe { (*p).update_anim(pool_handle, value) }
 }
 
+fn scan_paragraph_outline_span(ob_ptr: usize, ob_len: usize, start: usize, elem_cnt: u32) -> Result[usize, CanvasError] {
+    let mut cur = start
+    let mut ei: u32 = 0
+    while ei < elem_cnt {
+        if cur >= ob_len {
+            return Err(CanvasError.Backend)
+        }
+        let vb = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) }
+        cur = cur.wrapping_add(1)
+        let nf: usize = if vb == 0 || vb == 1 {
+            8
+        } else if vb == 2 {
+            24
+        } else if vb == 3 {
+            0
+        } else {
+            return Err(CanvasError.Backend)
+        }
+        if ob_len.wrapping_sub(cur) < nf {
+            return Err(CanvasError.Backend)
+        }
+        cur = cur.wrapping_add(nf)
+        ei = ei + 1
+    }
+    return Ok(cur)
+}
+
 fn cv_rule_flag(rule: FillRule) -> u32 {
     let z: u32 = 0
     let o: u32 = 1
@@ -601,6 +674,7 @@ fn cv_paint_flag(paint: CanvasPaint) -> f32 {
 }
 
 pub struct Canvas {
+    pool: PoolMgr,
     handle: usize,
 }
 
@@ -611,11 +685,24 @@ impl Canvas {
         let px_bytes = builtin.to[i64](width) * builtin.to[i64](height) * 4
         let rgba = PinnedBuffer[u8].try_zeroed(px_bytes, 0) catch { return Err(CanvasError.OutOfMemory) }
         let tape = Bytes.try_with_capacity(256) catch { return Err(CanvasError.OutOfMemory) }
-        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[CanvasStateRaw]())) }
-        if raw_ptr == 0 { return Err(CanvasError.OutOfMemory) }
-        let liveness = LocalHandle[CanvasLiveness].try_new(CanvasLiveness { owner: raw_ptr }) catch {
-            unsafe { kova_pal_free(raw_ptr) }
+        let slot_size = sizeof[CanvasStateRaw]()
+        let pool = PoolMgr.new(slot_size, 1)
+        let slot = pool.alloc_slot()
+        if slot == 0 {
+            pool.destroy()
             return Err(CanvasError.OutOfMemory)
+        }
+        let raw_ptr = builtin.lossy_to[usize](slot)
+        let liveness = LocalHandle[CanvasLiveness].try_new(CanvasLiveness { owner: raw_ptr }) catch {
+            pool.destroy()
+            return Err(CanvasError.OutOfMemory)
+        }
+        // PoolMgr uses malloc and stores freelist sentinel (-1) in free slots; zero-fill
+        // before assigning CanvasStateRaw so any Drop on destination sees zeroed fields.
+        let mut zi: i64 = 0
+        while zi < slot_size {
+            unsafe { ptr_store[u8](slot, zi, 0) }
+            zi = zi + 1
         }
         let p = cv_state_ptr(raw_ptr)
         unsafe {
@@ -632,7 +719,7 @@ impl Canvas {
                 liveness: move liveness,
             }
         }
-        return Ok(Canvas { handle: raw_ptr })
+        return Ok(Canvas { pool: pool, handle: raw_ptr })
     }
 
     pub fn context(self) -> CanvasContext2D { return CanvasContext2D { handle: self.handle } }
@@ -664,12 +751,18 @@ impl Canvas {
     }
 
     @io
+    pub fn tape_bytes_copy(self) -> Result[Bytes, CanvasError] {
+        let p = cv_state_ptr(self.handle)
+        return unsafe { (*p).copy_tape_bytes() }
+    }
+
+    @io
     pub fn destroy(self) -> void {
         if self.handle == 0 { return }
         let p = cv_state_ptr(self.handle)
         unsafe {
             builtin.drop_in_place[CanvasStateRaw](*p)
-            kova_pal_free(self.handle)
+            self.pool.destroy()
         }
     }
 }
@@ -958,6 +1051,34 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         return unsafe {
             (*p).emit_paragraph_outlines(self.handle, ob_ptr, ob_len, span_cnt, self.word(x), self.word(y), colors)
+        }
+    }
+
+    @io
+    pub fn draw_paragraph_outline_bytes(self, outline: []u8, span_cnt: i64,
+                                        x: CanvasValue, y: CanvasValue,
+                                        colors: []CanvasColor) -> Result[void, CanvasError] {
+        if outline.len() == 0 {
+            return if span_cnt == 0 { Ok({}) } else { Err(CanvasError.Backend) }
+        }
+        let n = outline.len()
+        let mut buf = PinnedBuffer[u8].try_zeroed(n, 0) catch { return Err(CanvasError.OutOfMemory) }
+        let mut i: i64 = 0
+        while i < n {
+            buf.set(i, outline[i]) catch { return Err(CanvasError.Backend) }
+            i = i + 1
+        }
+        let p = cv_state_ptr(self.handle)
+        return unsafe {
+            (*p).emit_paragraph_outlines(
+                self.handle,
+                buf.ptr_addr(),
+                builtin.lossy_to[usize](n),
+                span_cnt,
+                self.word(x),
+                self.word(y),
+                colors,
+            )
         }
     }
 
