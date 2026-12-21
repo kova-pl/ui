@@ -5,7 +5,7 @@
 //! without leaking whether the handle exists, is expired, or is revoked.
 package x.app.mcp.handle
 
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.crypto.{ct_eq, hmac_sha256_hex, random_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len, byte_slice}
@@ -61,6 +61,20 @@ fn is_ascii_digits(s: String, start: i64, end: i64) -> bool {
     return true
 }
 
+fn is_ascii_hex(s: String, start: i64, end: i64) -> bool {
+    if end <= start { return false }
+    let mut i = start
+    while i < end {
+        let b = byte_at(s, i)
+        let is_digit = b >= 48 && b <= 57
+        let is_lower = b >= 97 && b <= 102
+        let is_upper = b >= 65 && b <= 70
+        if !is_digit && !is_lower && !is_upper { return false }
+        i += 1
+    }
+    return true
+}
+
 fn find_underscore(s: String, start: i64, n: i64) -> i64 {
     let mut i = start
     while i < n {
@@ -68,6 +82,11 @@ fn find_underscore(s: String, start: i64, n: i64) -> i64 {
         i += 1
     }
     return -1
+}
+
+/// Injective length-prefixed encoding for variable-length MAC fields.
+fn len_prefixed(s: String) -> String {
+    return fmt_i64(byte_len(s)) + ":" + s
 }
 
 impl HandleRegistry {
@@ -160,17 +179,27 @@ impl HandleRegistry {
     }
 
     fn sign_token(self, epoch: u64, id: i64, generation: u64, principal: String, kind: String) -> String {
-        let body = fmt_u64(epoch) + ":" + fmt_i64(id) + ":" + fmt_u64(generation) + ":" + principal + ":" + kind
-        let mac = hmac_sha256_hex(self.secret, body)
-        return "h_" + fmt_u64(epoch) + "_" + fmt_i64(id) + "_" + fmt_u64(generation) + "_" + mac
+        let ep_str = fmt_u64(epoch)
+        let id_str = fmt_i64(id)
+        let gen_str = fmt_u64(generation)
+        let p_enc = len_prefixed(principal)
+        let k_enc = len_prefixed(kind)
+        let owner_mac = hmac_sha256_hex(
+            self.secret,
+            "owner:" + ep_str + ":" + id_str + ":" + gen_str + ":" + p_enc,
+        )
+        let full_mac = hmac_sha256_hex(
+            self.secret,
+            "full:" + ep_str + ":" + id_str + ":" + gen_str + ":" + p_enc + ":" + k_enc,
+        )
+        return "h_" + ep_str + "_" + id_str + "_" + gen_str + "_" + owner_mac + "_" + full_mac
     }
 
     /// Cryptographically verify whether a pruned token is a genuine old-epoch handle owned by
-    /// `principal_subject` and `expected_kind`. Fails closed (false -> `NotFoundOrDenied`) for
-    /// cross-principal callers, forged tokens, or current-epoch tokens.
-    fn is_owned_old_epoch_token(self, token: String, principal_subject: String,
-                                expected_kind: String, cur_epoch: u64) -> bool {
-        if expected_kind == "" { return false }
+    /// `principal_subject`. Uses domain-separated, length-prefixed `owner_mac` so cross-principal
+    /// callers (including colon-shifted principal/kind pairs) always fail closed (`NotFoundOrDenied`),
+    /// while the true owner receives `EpochMismatch` regardless of `expected_kind` (including wildcard `""`).
+    fn is_owned_old_epoch_token(self, token: String, principal_subject: String, cur_epoch: u64) -> bool {
         let n = byte_len(token)
         if n <= 2 || byte_at(token, 0) != 104 || byte_at(token, 1) != 95 {
             return false
@@ -181,28 +210,90 @@ impl HandleRegistry {
         if u2 < 0 || !is_ascii_digits(token, u1 + 1, u2) { return false }
         let u3 = find_underscore(token, u2 + 1, n)
         if u3 < 0 || !is_ascii_digits(token, u2 + 1, u3) { return false }
-        if u3 + 1 >= n { return false }
+        let u4 = find_underscore(token, u3 + 1, n)
+        if u4 < 0 || u4 <= u3 + 1 || u4 + 1 >= n { return false }
 
         let ep_str = byte_slice(token, 2, u1)
         if ep_str == fmt_u64(cur_epoch) { return false }
 
         let id_str = byte_slice(token, u1 + 1, u2)
         let gen_str = byte_slice(token, u2 + 1, u3)
-        let body = ep_str + ":" + id_str + ":" + gen_str + ":" + principal_subject + ":" + expected_kind
-        let mac = hmac_sha256_hex(self.secret, body)
-        let expected = "h_" + ep_str + "_" + id_str + "_" + gen_str + "_" + mac
-        return ct_eq(expected, token)
+        let given_owner_mac = byte_slice(token, u3 + 1, u4)
+        let expected_owner_mac = hmac_sha256_hex(
+            self.secret,
+            "owner:" + ep_str + ":" + id_str + ":" + gen_str + ":" + len_prefixed(principal_subject),
+        )
+        let mac_len = byte_len(expected_owner_mac)
+        if n - (u4 + 1) != mac_len || !is_ascii_hex(token, u4 + 1, n) {
+            return false
+        }
+        return ct_eq(expected_owner_mac, given_owner_mac)
+    }
+
+    /// Select the record to evict when at capacity: pick from the principal with the highest
+    /// active count (including the incoming record for `incoming_principal`), breaking ties by
+    /// earliest `expires_at_ns`, then earliest `created_ns`, then lowest index.
+    fn select_eviction_index(self, incoming_principal: String) -> i64 {
+        let n = self.records.len()
+        if n <= 1 { return 0 }
+
+        let mut counts = HashMap[String, i64].new()
+        let mut i: i64 = 0
+        while i < n {
+            let p = self.records.index_get(i).principal_subject
+            let prev = if let Some(v) = counts.get(p) { v[0] } else { 0 }
+            let _ = counts.insert(p, prev + 1)
+            i += 1
+        }
+        if let Some(v) = counts.get(incoming_principal) {
+            let _ = counts.insert(incoming_principal, v[0] + 1)
+        }
+
+        let mut best_idx: i64 = 0
+        let first = self.records.index_get(0)
+        let mut best_count = if let Some(v) = counts.get(first.principal_subject) { v[0] } else { 1 }
+        let mut best_exp = first.expires_at_ns
+        let mut best_created = first.created_ns
+
+        let mut j: i64 = 1
+        while j < n {
+            let rec = self.records.index_get(j)
+            let cnt = if let Some(v) = counts.get(rec.principal_subject) { v[0] } else { 1 }
+            let better = if cnt > best_count {
+                true
+            } else if cnt == best_count {
+                if rec.expires_at_ns < best_exp {
+                    true
+                } else if rec.expires_at_ns == best_exp {
+                    rec.created_ns < best_created
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if better {
+                best_idx = j
+                best_count = cnt
+                best_exp = rec.expires_at_ns
+                best_created = rec.created_ns
+            }
+            j += 1
+        }
+        return best_idx
     }
 
     /// Issue a new opaque handle bound to principal, resource kind, server epoch, generation, and monotonic TTL.
-    /// Prunes stale (expired, revoked, old-epoch) records and enforces `max_records` capacity bound.
+    /// Prunes stale (expired, revoked, old-epoch) records and enforces `max_records` capacity bound
+    /// using per-principal fair eviction so a single flooding principal cannot evict other principals' live handles.
     @io
     pub fn issue(mut self, principal_subject: String, resource_kind: String, payload_ref: String,
                  ttl_ns: i64, now_ns: i64) -> String {
         let _ = self.prune(now_ns)
         let cap = self.state.max_records
         while self.records.len() >= cap && self.records.len() > 0 {
-            let _ = self.records.remove(0)
+            let victim = self.select_eviction_index(principal_subject)
+            let _ = self.records.remove(victim)
         }
 
         let mut st = self.state
@@ -214,7 +305,11 @@ impl HandleRegistry {
         self.state = st
 
         let safe_ttl = if ttl_ns < 0 { 0 } else { ttl_ns }
-        let exp = if safe_ttl > 9223372036854775807 - now_ns { 9223372036854775807 } else { now_ns + safe_ttl }
+        let exp = if now_ns > 0 && safe_ttl > 9223372036854775807 - now_ns {
+            9223372036854775807
+        } else {
+            now_ns + safe_ttl
+        }
         let token = self.sign_token(ep, id, generation, principal_subject, resource_kind)
         self.records.push(HandleRecord {
             handle_id: id,
@@ -267,7 +362,7 @@ impl HandleRegistry {
             }
             i += 1
         }
-        if self.is_owned_old_epoch_token(token, principal_subject, expected_kind, cur_epoch) {
+        if self.is_owned_old_epoch_token(token, principal_subject, cur_epoch) {
             return Err(HandleError.EpochMismatch)
         }
         return Err(HandleError.NotFoundOrDenied)
@@ -383,6 +478,62 @@ fn test_handle_registry_pruning_and_anti_oracle() -> void {
     }
 }
 
+@test("old-epoch token resists colon-shift cross-principal probing and preserves wildcard/mismatched kind EpochMismatch")
+@io
+fn test_old_epoch_domain_separation_and_kind_semantics() -> void {
+    let mut reg = HandleRegistry.with_secret(1, "domain-sep-secret")
+    let t0: i64 = 10000
+    let tok_a = reg.issue("tenant:alice", "cursor", "pa", 5000, t0)
+    let tok_b = reg.issue("tenant", "alice:cursor", "pb", 5000, t0)
+
+    // Active records reject colon-shifted cross-principal probes.
+    match reg.resolve(tok_a, "tenant", "alice:cursor", t0 + 10) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "active colon-shifted cross-principal lookup must return NotFoundOrDenied"),
+    }
+    match reg.resolve(tok_b, "tenant:alice", "cursor", t0 + 10) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "active reverse colon-shifted lookup must return NotFoundOrDenied"),
+    }
+
+    // After bump_epoch clears records, colon-shifted cross-principal probes must STILL return NotFoundOrDenied.
+    let _ = reg.bump_epoch()
+    assert_eq(reg.record_count(), 0)
+
+    match reg.resolve(tok_a, "tenant", "alice:cursor", t0 + 20) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "old-epoch colon-shifted cross-principal probe must return NotFoundOrDenied"),
+    }
+    match reg.resolve(tok_a, "tenant", "", t0 + 20) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "old-epoch cross-principal wildcard probe must return NotFoundOrDenied"),
+    }
+    match reg.resolve(tok_b, "tenant:alice", "cursor", t0 + 20) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "old-epoch reverse colon-shifted probe must return NotFoundOrDenied"),
+    }
+
+    // True owner receives EpochMismatch for exact kind, wildcard "", and mismatched kind.
+    match reg.resolve(tok_a, "tenant:alice", "cursor", t0 + 20) {
+        Err(HandleError.EpochMismatch) => {},
+        _ => assert_msg(false, "owner exact-kind old-epoch lookup must return EpochMismatch"),
+    }
+    match reg.resolve(tok_a, "tenant:alice", "", t0 + 20) {
+        Err(HandleError.EpochMismatch) => {},
+        _ => assert_msg(false, "owner wildcard-kind old-epoch lookup must return EpochMismatch"),
+    }
+    match reg.resolve(tok_a, "tenant:alice", "other_kind", t0 + 20) {
+        Err(HandleError.EpochMismatch) => {},
+        _ => assert_msg(false, "owner mismatched-kind old-epoch lookup must return EpochMismatch"),
+    }
+
+    // Malformed suffix must fail closed even for the owning principal.
+    match reg.resolve(tok_a + "_extra", "tenant:alice", "cursor", t0 + 20) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "malformed old-epoch token must return NotFoundOrDenied"),
+    }
+}
+
 @test("handle registry keeps records bounded over long-running issue loops")
 @io
 fn test_handle_registry_bounded_growth() -> void {
@@ -408,6 +559,73 @@ fn test_handle_registry_bounded_growth() -> void {
     match reg.resolve(last_tok, "bob", "cursor", t + 1) {
         Err(HandleError.NotFoundOrDenied) => {},
         _ => assert_msg(false, "cross-principal lookup must return NotFoundOrDenied"),
+    }
+}
+
+@test("fair per-principal eviction prevents one flooding principal from evicting another's live handles")
+@io
+fn test_handle_registry_per_principal_eviction_isolation() -> void {
+    let mut reg = HandleRegistry.with_secret_and_capacity(1, "isolation-secret", 8)
+    let t0: i64 = 50000
+    let ttl: i64 = 100000
+
+    let alice_tok1 = reg.issue("alice", "cursor", "alice-1", ttl, t0)
+    let alice_tok2 = reg.issue("alice", "cursor", "alice-2", ttl, t0 + 1)
+
+    // Bob floods more than max_records unexpired handles.
+    let mut bob_first = ""
+    let mut bob_last = ""
+    let mut i: i64 = 0
+    while i < 32 {
+        let tok = reg.issue("bob", "cursor", "bob-" + fmt_i64(i), ttl, t0 + 10 + i)
+        if i == 0 { bob_first = tok }
+        bob_last = tok
+        i += 1
+    }
+
+    assert_eq(reg.record_count(), 8)
+    // Both of Alice's live handles remain resolvable within TTL.
+    assert(reg.resolve(alice_tok1, "alice", "cursor", t0 + 100).is_ok())
+    assert(reg.resolve(alice_tok2, "alice", "cursor", t0 + 100).is_ok())
+    // Bob's latest handle is live, while his earliest handle was evicted.
+    assert(reg.resolve(bob_last, "bob", "cursor", t0 + 100).is_ok())
+    match reg.resolve(bob_first, "bob", "cursor", t0 + 100) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "bob's earliest flooded handle must be evicted"),
+    }
+    // Cross-principal lookup remains NotFoundOrDenied.
+    match reg.resolve(alice_tok1, "bob", "cursor", t0 + 100) {
+        Err(HandleError.NotFoundOrDenied) => {},
+        _ => assert_msg(false, "cross-principal lookup must return NotFoundOrDenied"),
+    }
+}
+
+@test("issue handles negative now_ns without signed overflow and saturates positive i64::MAX TTL")
+@io
+fn test_handle_registry_negative_now_and_ttl_saturation() -> void {
+    let mut reg = HandleRegistry.with_secret(1, "overflow-secret")
+
+    // Negative now_ns must NOT overflow `i64::MAX - now_ns` into a never-expiring record.
+    let neg_tok = reg.issue("alice", "cursor", "neg", 40, -100)
+    match reg.resolve(neg_tok, "alice", "cursor", -70) {
+        Ok(rec) => {
+            assert_eq(rec.expires_at_ns, -60)
+        },
+        _ => assert_msg(false, "handle issued at negative now_ns must be valid before expiry"),
+    }
+    match reg.resolve(neg_tok, "alice", "cursor", -60) {
+        Err(HandleError.Expired) => {},
+        _ => assert_msg(false, "handle issued at negative now_ns must expire at now_ns + ttl_ns"),
+    }
+
+    // Subsequent issue prunes the expired negative-timestamp record.
+    let sat_tok = reg.issue("alice", "cursor", "sat", 1000, 9223372036854775800)
+    assert_eq(reg.record_count(), 1)
+    match reg.resolve(sat_tok, "alice", "cursor", 9223372036854775806) {
+        Ok(rec) => {
+            assert_eq(rec.expires_at_ns, 9223372036854775807)
+        },
+        _ => assert_msg(false, "positive now_ns + ttl_ns overflow must saturate to i64::MAX"),
     }
 }
 
