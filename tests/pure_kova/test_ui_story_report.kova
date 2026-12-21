@@ -1,0 +1,1248 @@
+//! Unit tests and rich single-file demo report generator for Kova UI Studio
+//! (`x.ui.story.{report_model,report_json,report_html}`).
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.compress.{zlib_compress_bytes}
+import std.encoding.{ByteString}
+import std.fmt.{Buf}
+import std.fs.{OsFs}
+import std.hash.{crc32_ieee}
+import std.json.{JsonCursor}
+import std.text.{contains, find_byte_offset, byte_slice}
+import x.ui.story.report_html.{build_verification_html, escape_html_text}
+import x.ui.story.report_json.{build_evidence_manifest_json, build_summary_json}
+import x.ui.story.report_model.{
+    HtmlReportOptions,
+    ReportAxNode,
+    ReportCaptureKind,
+    ReportDiagnostic,
+    ReportDiffStats,
+    ReportMediaPayload,
+    ReportOverlayKind,
+    ReportOverlayRect,
+    ReportPlayClip,
+    ReportPlayFrame,
+    ReportStatus,
+    ReportStory,
+    ReportSuite,
+    ReportTelemetry,
+    ReportVariant,
+    ReportVideoClip,
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Kova RGBA rasterizer + PNG & Lossless APNG encoder (std.compress + std.hash)
+// ---------------------------------------------------------------------------
+
+struct DemoCanvas {
+    width: i64,
+    height: i64,
+    pixels: Bytes,
+}
+
+impl DemoCanvas {
+    fn new(width: i64, height: i64, r: u8, g: u8, b: u8, a: u8) -> DemoCanvas {
+        let total = width * height * 4
+        let mut pixels = Bytes.with_capacity(total)
+        let mut i: i64 = 0
+        while i < width * height {
+            let _ = pixels.push_byte(r)
+            let _ = pixels.push_byte(g)
+            let _ = pixels.push_byte(b)
+            let _ = pixels.push_byte(a)
+            i += 1
+        }
+        return DemoCanvas { width: width, height: height, pixels: move pixels }
+    }
+
+    fn set_px(mut self, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) -> void {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return
+        }
+        let off = (y * self.width + x) * 4
+        let _ = self.pixels.set(off, r)
+        let _ = self.pixels.set(off + 1, g)
+        let _ = self.pixels.set(off + 2, b)
+        let _ = self.pixels.set(off + 3, a)
+    }
+
+    fn fill_rect(mut self, rx: i64, ry: i64, rw: i64, rh: i64, r: u8, g: u8, b: u8, a: u8) -> void {
+        let mut y = ry
+        let y_end = ry + rh
+        let x_end = rx + rw
+        while y < y_end {
+            let mut x = rx
+            while x < x_end {
+                self.set_px(x, y, r, g, b, a)
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    fn stroke_rect(mut self, rx: i64, ry: i64, rw: i64, rh: i64, thick: i64, r: u8, g: u8, b: u8, a: u8) -> void {
+        self.fill_rect(rx, ry, rw, thick, r, g, b, a)
+        self.fill_rect(rx, ry + rh - thick, rw, thick, r, g, b, a)
+        self.fill_rect(rx, ry, thick, rh, r, g, b, a)
+        self.fill_rect(rx + rw - thick, ry, thick, rh, r, g, b, a)
+    }
+}
+
+fn push_u32_be(mut dst: Bytes, v: u32) -> void {
+    let _ = dst.push_byte(builtin.truncate[u8]((v >> 24) & 0xff))
+    let _ = dst.push_byte(builtin.truncate[u8]((v >> 16) & 0xff))
+    let _ = dst.push_byte(builtin.truncate[u8]((v >> 8) & 0xff))
+    let _ = dst.push_byte(builtin.truncate[u8](v & 0xff))
+}
+
+fn push_u16_be(mut dst: Bytes, v: u16) -> void {
+    let _ = dst.push_byte(builtin.truncate[u8]((v >> 8) & 0xff))
+    let _ = dst.push_byte(builtin.truncate[u8](v & 0xff))
+}
+
+fn push_png_chunk(mut out: Bytes, tag: String, payload: []u8) -> void {
+    push_u32_be(mut out, builtin.lossy_to[u32](payload.len()))
+    let mut crc_buf = Bytes.with_capacity(4 + payload.len())
+    let _ = crc_buf.append_str(tag)
+    let _ = crc_buf.append_slice(payload)
+    let crc = crc32_ieee(ByteString.from_slice(crc_buf.as_slice()))
+    let _ = out.append_slice(crc_buf.as_slice())
+    push_u32_be(mut out, crc)
+}
+
+fn compress_rgba_scanlines(canvas: DemoCanvas) -> Bytes {
+    let row_bytes = canvas.width * 4
+    let mut raw = Bytes.with_capacity(canvas.height * (row_bytes + 1))
+    let px = canvas.pixels.as_slice()
+    let mut y: i64 = 0
+    while y < canvas.height {
+        let _ = raw.push_byte(0)
+        let row_start = y * row_bytes
+        let _ = raw.append_slice(px[row_start..(row_start + row_bytes)])
+        y += 1
+    }
+    let compressed = zlib_compress_bytes(raw.as_slice()) catch {
+        assert_msg(false, "zlib compression failed")
+        return Bytes.new()
+    }
+    return compressed
+}
+
+fn encode_png_rgba(canvas: DemoCanvas) -> Bytes {
+    let mut out = Bytes.with_capacity(1024)
+    let sig: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    let _ = out.append_slice(sig[0..8])
+
+    let mut ihdr = Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, builtin.lossy_to[u32](canvas.width))
+    push_u32_be(mut ihdr, builtin.lossy_to[u32](canvas.height))
+    let _ = ihdr.push_byte(8) // bit depth
+    let _ = ihdr.push_byte(6) // RGBA
+    let _ = ihdr.push_byte(0)
+    let _ = ihdr.push_byte(0)
+    let _ = ihdr.push_byte(0)
+    push_png_chunk(mut out, "IHDR", ihdr.as_slice())
+
+    let zdata = compress_rgba_scanlines(canvas)
+    push_png_chunk(mut out, "IDAT", zdata.as_slice())
+    let empty: [0]u8 = []
+    push_png_chunk(mut out, "IEND", empty[0..0])
+    return out
+}
+
+fn encode_apng_rgba(frames: []DemoCanvas, delay_num: u16, delay_den: u16) -> Bytes {
+    assert(frames.len() > 0)
+    let w = frames[0].width
+    let h = frames[0].height
+    let mut out = Bytes.with_capacity(4096)
+    let sig: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    let _ = out.append_slice(sig[0..8])
+
+    let mut ihdr = Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, builtin.lossy_to[u32](w))
+    push_u32_be(mut ihdr, builtin.lossy_to[u32](h))
+    let _ = ihdr.push_byte(8)
+    let _ = ihdr.push_byte(6)
+    let _ = ihdr.push_byte(0)
+    let _ = ihdr.push_byte(0)
+    let _ = ihdr.push_byte(0)
+    push_png_chunk(mut out, "IHDR", ihdr.as_slice())
+
+    let mut actl = Bytes.with_capacity(8)
+    push_u32_be(mut actl, builtin.lossy_to[u32](frames.len()))
+    push_u32_be(mut actl, 0) // infinite loop
+    push_png_chunk(mut out, "acTL", actl.as_slice())
+
+    let mut seq: u32 = 0
+    let mut fi: i64 = 0
+    while fi < frames.len() {
+        let mut fctl = Bytes.with_capacity(26)
+        push_u32_be(mut fctl, seq)
+        seq += 1
+        push_u32_be(mut fctl, builtin.lossy_to[u32](w))
+        push_u32_be(mut fctl, builtin.lossy_to[u32](h))
+        push_u32_be(mut fctl, 0)
+        push_u32_be(mut fctl, 0)
+        push_u16_be(mut fctl, delay_num)
+        push_u16_be(mut fctl, delay_den)
+        let _ = fctl.push_byte(0) // dispose none
+        let _ = fctl.push_byte(0) // blend source
+        push_png_chunk(mut out, "fcTL", fctl.as_slice())
+
+        let zdata = compress_rgba_scanlines(frames[fi])
+        if fi == 0 {
+            push_png_chunk(mut out, "IDAT", zdata.as_slice())
+        } else {
+            let mut fdat = Bytes.with_capacity(4 + zdata.len())
+            push_u32_be(mut fdat, seq)
+            seq += 1
+            let _ = fdat.append_slice(zdata.as_slice())
+            push_png_chunk(mut out, "fdAT", fdat.as_slice())
+        }
+        fi += 1
+    }
+
+    let empty: [0]u8 = []
+    push_png_chunk(mut out, "IEND", empty[0..0])
+    return out
+}
+
+fn png_payload_from_canvas(canvas: DemoCanvas, file_path: String) -> ReportMediaPayload {
+    let bytes = encode_png_rgba(canvas)
+    return ReportMediaPayload.from_bytes(
+        "image/png",
+        bytes.as_slice(),
+        builtin.lossy_to[u32](canvas.width),
+        builtin.lossy_to[u32](canvas.height),
+        file_path,
+    )
+}
+
+fn compute_diff_heatmap(baseline: DemoCanvas, actual: DemoCanvas) -> (DemoCanvas, u64, u32, f64) {
+    let w = baseline.width
+    let h = baseline.height
+    let mut heat = DemoCanvas.new(w, h, 14, 18, 26, 255)
+    let bpx = baseline.pixels.as_slice()
+    let apx = actual.pixels.as_slice()
+    let mut changed: u64 = 0
+    let mut max_d: u32 = 0
+    let mut sum_err: u64 = 0
+    let mut y: i64 = 0
+    while y < h {
+        let mut x: i64 = 0
+        while x < w {
+            let off = (y * w + x) * 4
+            let dr = if apx[off] >= bpx[off] { apx[off] - bpx[off] } else { bpx[off] - apx[off] }
+            let dg = if apx[off + 1] >= bpx[off + 1] { apx[off + 1] - bpx[off + 1] } else { bpx[off + 1] - apx[off + 1] }
+            let db = if apx[off + 2] >= bpx[off + 2] { apx[off + 2] - bpx[off + 2] } else { bpx[off + 2] - apx[off + 2] }
+            let m = if dr >= dg && dr >= db { dr } else if dg >= db { dg } else { db }
+            let m32 = builtin.to[u32](m)
+            sum_err = sum_err + builtin.to[u64](dr) + builtin.to[u64](dg) + builtin.to[u64](db)
+            if m32 > 0 {
+                changed += 1
+                if m32 > max_d { max_d = m32 }
+                if m32 > 110 {
+                    heat.set_px(x, y, 239, 68, 68, 255)
+                } else if m32 > 45 {
+                    heat.set_px(x, y, 245, 158, 11, 255)
+                } else {
+                    heat.set_px(x, y, 34, 211, 238, 255)
+                }
+            } else {
+                // Dim grayscale reference of unchanged context
+                let lum = builtin.truncate[u8]((builtin.to[u32](bpx[off]) + builtin.to[u32](bpx[off + 1]) + builtin.to[u32](bpx[off + 2])) / 12)
+                heat.set_px(x, y, lum + 10, lum + 12, lum + 16, 255)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let total = builtin.lossy_to[u64](w * h)
+    let mae = if total > 0 { builtin.lossy_to[f64](sum_err) / (builtin.lossy_to[f64](total) * 3.0) } else { 0.0 }
+    return (move heat, changed, max_d, mae)
+}
+
+// ---------------------------------------------------------------------------
+// Realistic procedural UI mockups for all 6 Studio groups
+// ---------------------------------------------------------------------------
+
+fn draw_tokens_card(dark: bool) -> DemoCanvas {
+    let bg_r: u8 = if dark { 11 } else { 247 }
+    let bg_g: u8 = if dark { 13 } else { 248 }
+    let bg_b: u8 = if dark { 16 } else { 250 }
+    let card_r: u8 = if dark { 24 } else { 255 }
+    let card_g: u8 = if dark { 28 } else { 255 }
+    let card_b: u8 = if dark { 36 } else { 255 }
+    let bd_r: u8 = if dark { 38 } else { 228 }
+    let bd_g: u8 = if dark { 44 } else { 231 }
+    let bd_b: u8 = if dark { 56 } else { 236 }
+
+    let mut c = DemoCanvas.new(320, 180, bg_r, bg_g, bg_b, 255)
+    c.fill_rect(14, 14, 292, 152, card_r, card_g, card_b, 255)
+    c.stroke_rect(14, 14, 292, 152, 1, bd_r, bd_g, bd_b, 255)
+    // Header title bar
+    c.fill_rect(28, 28, 120, 10, if dark { 243 } else { 16 }, if dark { 245 } else { 24 }, if dark { 248 } else { 40 }, 255)
+    c.fill_rect(28, 44, 180, 6, 152, 162, 179, 255)
+    // 5 semantic swatches
+    c.fill_rect(28, 64, 48, 36, 34, 211, 238, 255)   // cyan
+    c.fill_rect(84, 64, 48, 36, 16, 185, 129, 255)   // emerald
+    c.fill_rect(140, 64, 48, 36, 245, 158, 11, 255)  // amber
+    c.fill_rect(196, 64, 48, 36, 239, 68, 68, 255)   // crimson
+    c.fill_rect(252, 64, 40, 36, 56, 189, 248, 255)  // sky
+    // Deliberately low-contrast badge (triggers W1301 APCA failure)
+    c.fill_rect(28, 116, 136, 30, if dark { 36 } else { 234 }, if dark { 41 } else { 238 }, if dark { 52 } else { 244 }, 255)
+    c.fill_rect(40, 127, 94, 8, if dark { 72 } else { 196 }, if dark { 79 } else { 203 }, if dark { 94 } else { 214 }, 255)
+    c.stroke_rect(28, 116, 136, 30, 2, 239, 68, 68, 255)
+    // Passing high-contrast pill
+    c.fill_rect(176, 116, 116, 30, 16, 185, 129, 255)
+    c.fill_rect(192, 127, 84, 8, 11, 13, 16, 255)
+    return c
+}
+
+fn draw_button_card(dark: bool, state: String, shift_focus: bool) -> DemoCanvas {
+    let mut c = DemoCanvas.new(320, 180, if dark { 11 } else { 247 }, if dark { 13 } else { 248 }, if dark { 16 } else { 250 }, 255)
+    c.fill_rect(18, 18, 284, 144, if dark { 24 } else { 255 }, if dark { 28 } else { 255 }, if dark { 36 } else { 255 }, 255)
+    c.stroke_rect(18, 18, 284, 144, 1, if dark { 38 } else { 228 }, if dark { 44 } else { 231 }, if dark { 56 } else { 236 }, 255)
+    // Primary button center
+    let bx: i64 = if shift_focus { 66 } else { 62 }
+    let by: i64 = 66
+    let bw: i64 = 128
+    let bh: i64 = 40
+    if state == "hover" {
+        c.fill_rect(bx, by, bw, bh, 56, 224, 245, 255)
+    } else if state == "disabled" {
+        c.fill_rect(bx, by, bw, bh, 48, 55, 68, 255)
+    } else if state == "error" {
+        c.fill_rect(bx, by, bw, bh, 239, 68, 68, 255)
+    } else {
+        c.fill_rect(bx, by, bw, bh, if shift_focus { 20 } else { 34 }, if shift_focus { 184 } else { 211 }, if shift_focus { 166 } else { 238 }, 255)
+    }
+    // Button label bar
+    c.fill_rect(bx + 26, by + 16, 76, 8, if state == "disabled" { 110 } else { 11 }, if state == "disabled" { 118 } else { 13 }, if state == "disabled" { 132 } else { 16 }, 255)
+    // Secondary ghost button
+    c.fill_rect(204, 66, 76, 40, if dark { 30 } else { 241 }, if dark { 35 } else { 243 }, if dark { 46 } else { 247 }, 255)
+    c.stroke_rect(204, 66, 76, 40, 1, if dark { 54 } else { 203 }, if dark { 64 } else { 213 }, if dark { 82 } else { 225 }, 255)
+    c.fill_rect(220, 82, 44, 8, if dark { 200 } else { 52 }, if dark { 208 } else { 64 }, if dark { 220 } else { 84 }, 255)
+    // Focus ring
+    if state == "focus" || shift_focus {
+        c.stroke_rect(bx - 4, by - 4, bw + 8, bh + 8, 2, 245, 158, 11, 255)
+    }
+    // Status strip at bottom
+    c.fill_rect(34, 130, 252, 8, if dark { 36 } else { 228 }, if dark { 42 } else { 231 }, if dark { 54 } else { 236 }, 255)
+    c.fill_rect(34, 130, if shift_focus { 168 } else { 140 }, 8, 16, 185, 129, 255)
+    return c
+}
+
+fn draw_table_frame(dark: bool, active_row: i64, cursor_x: i64, cursor_y: i64) -> DemoCanvas {
+    let mut c = DemoCanvas.new(320, 180, if dark { 11 } else { 247 }, if dark { 13 } else { 248 }, if dark { 16 } else { 250 }, 255)
+    c.fill_rect(12, 12, 296, 156, if dark { 18 } else { 255 }, if dark { 21 } else { 255 }, if dark { 27 } else { 255 }, 255)
+    c.stroke_rect(12, 12, 296, 156, 1, if dark { 38 } else { 228 }, if dark { 44 } else { 231 }, if dark { 56 } else { 236 }, 255)
+    // Sticky table header
+    c.fill_rect(13, 13, 294, 24, if dark { 28 } else { 241 }, if dark { 33 } else { 243 }, if dark { 44 } else { 247 }, 255)
+    c.fill_rect(24, 21, 56, 7, 152, 162, 179, 255)
+    c.fill_rect(112, 21, 64, 7, 152, 162, 179, 255)
+    c.fill_rect(224, 21, 54, 7, 152, 162, 179, 255)
+    // 5 dense data rows
+    let mut row: i64 = 0
+    while row < 5 {
+        let ry = 41 + row * 24
+        if row == active_row {
+            c.fill_rect(14, ry, 292, 22, if dark { 20 } else { 224 }, if dark { 44 } else { 242 }, if dark { 54 } else { 254 }, 255)
+            c.fill_rect(14, ry, 3, 22, 34, 211, 238, 255)
+        } else if (row % 2) == 1 {
+            c.fill_rect(14, ry, 292, 22, if dark { 22 } else { 248 }, if dark { 26 } else { 250 }, if dark { 34 } else { 252 }, 255)
+        }
+        c.fill_rect(24, ry + 7, 68, 7, if dark { 230 } else { 20 }, if dark { 235 } else { 28 }, if dark { 242 } else { 42 }, 255)
+        c.fill_rect(112, ry + 7, 84, 7, 152, 162, 179, 255)
+        // Semantic status pill
+        if row == 1 {
+            c.fill_rect(224, ry + 5, 58, 12, 245, 158, 11, 255)
+        } else {
+            c.fill_rect(224, ry + 5, 58, 12, 16, 185, 129, 255)
+        }
+        row += 1
+    }
+    // Simulated pointer cursor indicator
+    if cursor_x > 0 && cursor_y > 0 {
+        c.fill_rect(cursor_x - 3, cursor_y - 3, 7, 7, 34, 211, 238, 255)
+        c.stroke_rect(cursor_x - 7, cursor_y - 7, 15, 15, 1, 34, 211, 238, 255)
+    }
+    return c
+}
+
+fn draw_spring_drawer_frame(progress_px: i64) -> DemoCanvas {
+    let mut c = DemoCanvas.new(320, 180, 11, 13, 16, 255)
+    // Underlying workspace grid
+    c.fill_rect(12, 12, 296, 156, 18, 21, 27, 255)
+    c.stroke_rect(12, 12, 296, 156, 1, 38, 44, 56, 255)
+    c.fill_rect(26, 28, 120, 10, 102, 112, 133, 255)
+    c.fill_rect(26, 48, 240, 42, 24, 28, 36, 255)
+    c.fill_rect(26, 100, 240, 52, 24, 28, 36, 255)
+    // Spring-animated right drawer sliding in
+    let dw = progress_px
+    if dw > 4 {
+        let dx = 308 - dw
+        c.fill_rect(dx, 13, dw, 154, 26, 32, 42, 255)
+        c.fill_rect(dx, 13, 2, 154, 34, 211, 238, 255)
+        if dw > 36 {
+            c.fill_rect(dx + 14, 28, dw - 28, 10, 243, 245, 248, 255)
+            c.fill_rect(dx + 14, 50, dw - 28, 22, 16, 185, 129, 255)
+            c.fill_rect(dx + 14, 82, dw - 28, 16, 38, 44, 56, 255)
+            c.fill_rect(dx + 14, 106, dw - 28, 16, 38, 44, 56, 255)
+        }
+    }
+    return c
+}
+
+fn draw_agent_card(dark: bool) -> DemoCanvas {
+    let mut c = DemoCanvas.new(320, 180, if dark { 11 } else { 247 }, if dark { 13 } else { 248 }, if dark { 16 } else { 250 }, 255)
+    c.fill_rect(18, 14, 284, 152, if dark { 24 } else { 255 }, if dark { 28 } else { 255 }, if dark { 36 } else { 255 }, 255)
+    c.stroke_rect(18, 14, 284, 152, 1, 56, 189, 248, 255)
+    // Policy pill + title
+    c.fill_rect(32, 28, 72, 16, 245, 158, 11, 255)
+    c.fill_rect(114, 31, 140, 10, if dark { 243 } else { 16 }, if dark { 245 } else { 24 }, if dark { 248 } else { 40 }, 255)
+    // Tool invocation diff block
+    c.fill_rect(32, 56, 256, 56, if dark { 15 } else { 241 }, if dark { 18 } else { 243 }, if dark { 24 } else { 247 }, 255)
+    c.fill_rect(42, 66, 180, 7, 16, 185, 129, 255)
+    c.fill_rect(42, 80, 210, 7, 152, 162, 179, 255)
+    c.fill_rect(42, 94, 145, 7, 34, 211, 238, 255)
+    // Approve / Reject buttons
+    c.fill_rect(32, 124, 118, 28, 16, 185, 129, 255)
+    c.fill_rect(162, 124, 126, 28, if dark { 36 } else { 236 }, if dark { 42 } else { 240 }, if dark { 54 } else { 246 }, 255)
+    c.stroke_rect(162, 124, 126, 28, 1, 239, 68, 68, 255)
+    return c
+}
+
+fn draw_palette_card(dark: bool) -> DemoCanvas {
+    let mut c = DemoCanvas.new(320, 180, if dark { 11 } else { 247 }, if dark { 13 } else { 248 }, if dark { 16 } else { 250 }, 255)
+    c.fill_rect(32, 16, 256, 148, if dark { 24 } else { 255 }, if dark { 28 } else { 255 }, if dark { 36 } else { 255 }, 255)
+    c.stroke_rect(32, 16, 256, 148, 1, 34, 211, 238, 255)
+    // Search input
+    c.fill_rect(44, 28, 232, 24, if dark { 15 } else { 241 }, if dark { 18 } else { 243 }, if dark { 24 } else { 247 }, 255)
+    c.fill_rect(54, 36, 92, 8, 34, 211, 238, 255)
+    // Active command row
+    c.fill_rect(44, 62, 232, 24, if dark { 24 } else { 224 }, if dark { 52 } else { 242 }, if dark { 62 } else { 254 }, 255)
+    c.fill_rect(54, 70, 128, 8, if dark { 243 } else { 16 }, if dark { 245 } else { 24 }, if dark { 248 } else { 40 }, 255)
+    c.fill_rect(236, 68, 30, 12, 34, 211, 238, 255)
+    // Secondary rows
+    c.fill_rect(54, 98, 108, 7, 152, 162, 179, 255)
+    c.fill_rect(54, 122, 140, 7, 152, 162, 179, 255)
+    c.fill_rect(54, 144, 96, 7, 102, 112, 133, 255)
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Realistic full-studio demo suite spanning all 6 categories
+// ---------------------------------------------------------------------------
+
+fn build_demo_suite() -> ReportSuite {
+    let mut suite = ReportSuite.new(
+        "Kova UI Studio",
+        "ee992eec",
+        "2026-12-20T12:00:00Z",
+        "feat/ui-studio-report-html",
+        "macOS arm64 · Metal + SoftwareReference",
+    )
+
+    let jpg_dark = ReportMediaPayload.from_base64("image/jpeg", fixture_jpg_dark_b64(), FIXTURE_JPG_DARK_BYTE_SIZE, 320, 180, "assets/card-dark.jpg")
+    let jpg_light = ReportMediaPayload.from_base64("image/jpeg", fixture_jpg_light_b64(), FIXTURE_JPG_LIGHT_BYTE_SIZE, 320, 180, "assets/card-light.jpg")
+    let mp4_media = ReportMediaPayload.from_base64("video/mp4", fixture_mp4_b64(), FIXTURE_MP4_BYTE_SIZE, 320, 180, "assets/clip.mp4")
+    let webm_media = ReportMediaPayload.from_base64("video/webm", fixture_webm_b64(), FIXTURE_WEBM_BYTE_SIZE, 320, 180, "assets/clip.webm")
+
+    // 1. Tokens — FAIL (APCA contrast violation, sorts first!)
+    let mut s_tokens = ReportStory.new(
+        "tokens/obsidian-palette-contrast",
+        "Tokens",
+        "Obsidian & Alabaster Semantic Palette",
+        "Verifies APCA Lc contrast across dark Obsidian Precision and light Crisp Alabaster semantic tokens.",
+        ReportStatus.Fail,
+        ReportCaptureKind.SoftwareReference,
+    )
+    s_tokens.add_tag("tokens")
+    s_tokens.add_tag("apca")
+    s_tokens.add_tag("a11y")
+    s_tokens.telemetry = ReportTelemetry {
+        apca_lc: 38.4,
+        layout_us: 19,
+        paint_us: 64,
+        arena_peak_kb: 28,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    s_tokens.add_diagnostic(ReportDiagnostic {
+        code: "W1301",
+        severity: "error",
+        message: "APCA contrast Lc 38.4 on muted badge falls below minimum threshold Lc 60.0.",
+        node_key: "token.badge.muted",
+    })
+    s_tokens.add_diagnostic(ReportDiagnostic {
+        code: "W1304",
+        severity: "warning",
+        message: "Secondary caption uses non-tabular numeral spacing in metric slot.",
+        node_key: "token.metric.caption",
+    })
+    s_tokens.add_ax_node(ReportAxNode { stable_key: "tokens.root", role: "Region", label: "Semantic Palette", depth: 0, x: 14.0, y: 14.0, w: 292.0, h: 152.0 })
+    s_tokens.add_ax_node(ReportAxNode { stable_key: "token.badge.muted", role: "Status", label: "Muted Badge", value: "Lc 38.4", depth: 1, x: 28.0, y: 116.0, w: 136.0, h: 30.0 })
+    s_tokens.add_ax_node(ReportAxNode { stable_key: "token.badge.pass", role: "Status", label: "Emerald Pass Pill", value: "Lc 88.2", depth: 1, x: 176.0, y: 116.0, w: 116.0, h: 30.0 })
+    s_tokens.add_overlay(ReportOverlayRect {
+        kind: ReportOverlayKind.Violation,
+        label: "W1301 Lc 38.4",
+        detail: "APCA contrast below 60.0 threshold",
+        x: 28.0, y: 116.0, w: 136.0, h: 30.0, frame_index: -1,
+    })
+    s_tokens.add_variant(ReportVariant {
+        id: "tokens-dark",
+        label: "Dark / Obsidian",
+        theme: "dark",
+        state: "default",
+        viewport_label: "1280x720",
+        width: 320,
+        height: 180,
+        png: png_payload_from_canvas(draw_tokens_card(true), "assets/tokens-dark.png"),
+        jpeg: jpg_dark,
+    })
+    s_tokens.add_variant(ReportVariant {
+        id: "tokens-light",
+        label: "Light / Alabaster",
+        theme: "light",
+        state: "default",
+        viewport_label: "1280x720",
+        width: 320,
+        height: 180,
+        png: png_payload_from_canvas(draw_tokens_card(false), "assets/tokens-light.png"),
+        jpeg: jpg_light,
+    })
+    suite.add_story(move s_tokens)
+
+    // 2. Core Kit — DIFF (Golden visual diff with Baseline, Actual, and computed Diff Heatmap!)
+    let mut s_btn = ReportStory.new(
+        "core-kit/button-state-matrix",
+        "Core Kit",
+        "Button Interactive State Matrix",
+        "Compares Default, Hover, Focus, Disabled, and Error states across dark/light themes with Golden Diff verification.",
+        ReportStatus.Diff,
+        ReportCaptureKind.GpuMetalOffscreen,
+    )
+    s_btn.add_tag("button")
+    s_btn.add_tag("golden-diff")
+    s_btn.add_tag("states")
+    s_btn.telemetry = ReportTelemetry {
+        apca_lc: 94.6,
+        layout_us: 34,
+        paint_us: 112,
+        arena_peak_kb: 44,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    s_btn.add_diagnostic(ReportDiagnostic {
+        code: "W1302",
+        severity: "warning",
+        message: "Golden diff exceeds 0.50% pixel tolerance on Focus state primary button.",
+        node_key: "btn.primary",
+    })
+    s_btn.add_ax_node(ReportAxNode { stable_key: "btn.group", role: "Group", label: "Button Actions", depth: 0, x: 18.0, y: 18.0, w: 284.0, h: 144.0 })
+    s_btn.add_ax_node(ReportAxNode { stable_key: "btn.primary", role: "Button", label: "Deploy Release", clickable: true, focused: true, depth: 1, x: 66.0, y: 66.0, w: 128.0, h: 40.0 })
+    s_btn.add_ax_node(ReportAxNode { stable_key: "btn.cancel", role: "Button", label: "Cancel", clickable: true, depth: 1, x: 204.0, y: 66.0, w: 76.0, h: 40.0 })
+
+    let base_c = draw_button_card(true, "focus", false)
+    let act_c = draw_button_card(true, "focus", true)
+    let (heat_c, changed_px, max_delta, mae_val) = compute_diff_heatmap(base_c, act_c)
+    let total_px: u64 = 320 * 180
+    let ratio_pct = (builtin.lossy_to[f64](changed_px) * 100.0) / builtin.lossy_to[f64](total_px)
+    s_btn.diff = ReportDiffStats {
+        has_diff: true,
+        changed_pixels: changed_px,
+        total_pixels: total_px,
+        diff_ratio_pct: ratio_pct,
+        max_channel_delta: max_delta,
+        mae: mae_val,
+        baseline_media: png_payload_from_canvas(base_c, "assets/btn-baseline.png"),
+        actual_media: png_payload_from_canvas(act_c, "assets/btn-actual.png"),
+        heatmap_media: png_payload_from_canvas(heat_c, "assets/btn-heatmap.png"),
+    }
+    s_btn.add_variant(ReportVariant {
+        id: "btn-dark-default", label: "Dark / Default", theme: "dark", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(true, "default", false), "assets/btn-dark-default.png"), jpeg: jpg_dark,
+    })
+    s_btn.add_variant(ReportVariant {
+        id: "btn-light-default", label: "Light / Default", theme: "light", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(false, "default", false), "assets/btn-light-default.png"), jpeg: jpg_light,
+    })
+    s_btn.add_variant(ReportVariant {
+        id: "btn-dark-hover", label: "Dark / Hover", theme: "dark", state: "hover", viewport_label: "720x480",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(true, "hover", false), "assets/btn-dark-hover.png"), jpeg: jpg_dark,
+    })
+    s_btn.add_variant(ReportVariant {
+        id: "btn-dark-focus", label: "Dark / Focus", theme: "dark", state: "focus", viewport_label: "720x480",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(true, "focus", true), "assets/btn-dark-focus.png"), jpeg: jpg_dark,
+    })
+    s_btn.add_variant(ReportVariant {
+        id: "btn-dark-disabled", label: "Dark / Disabled", theme: "dark", state: "disabled", viewport_label: "720x480",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(true, "disabled", false), "assets/btn-dark-disabled.png"), jpeg: jpg_dark,
+    })
+    s_btn.add_variant(ReportVariant {
+        id: "btn-dark-error", label: "Dark / Error", theme: "dark", state: "error", viewport_label: "720x480",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_button_card(true, "error", false), "assets/btn-dark-error.png"), jpeg: jpg_dark,
+    })
+    suite.add_story(move s_btn)
+
+    // 3. Data-Dense Surfaces — PASS (Embedded Lossless APNG + 5-Frame Play Scrubber + SVG Overlays!)
+    let mut s_table = ReportStory.new(
+        "surfaces/virtual-table-10k-scroll",
+        "Data-Dense Surfaces",
+        "VirtualTable 10K Row Selection & Sort",
+        "Verifies virtualized dense row rendering, keyboard selection, and deterministic click-target overlays.",
+        ReportStatus.Pass,
+        ReportCaptureKind.GpuMetalOffscreen,
+    )
+    s_table.add_tag("virtual-table")
+    s_table.add_tag("apng")
+    s_table.add_tag("play-clip")
+    s_table.telemetry = ReportTelemetry {
+        apca_lc: 91.2,
+        layout_us: 86,
+        paint_us: 215,
+        arena_peak_kb: 112,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    s_table.add_ax_node(ReportAxNode { stable_key: "table.grid", role: "Table", label: "Telemetry Runs", depth: 0, x: 12.0, y: 12.0, w: 296.0, h: 156.0 })
+    s_table.add_ax_node(ReportAxNode { stable_key: "table.row.0", role: "Row", label: "run-9841 · PASS", clickable: true, selected: true, depth: 1, x: 14.0, y: 41.0, w: 292.0, h: 22.0 })
+    s_table.add_ax_node(ReportAxNode { stable_key: "table.row.1", role: "Row", label: "run-9842 · DIFF", clickable: true, depth: 1, x: 14.0, y: 65.0, w: 292.0, h: 22.0 })
+    s_table.add_ax_node(ReportAxNode { stable_key: "table.row.2", role: "Row", label: "run-9843 · PASS", clickable: true, focused: true, depth: 1, x: 14.0, y: 89.0, w: 292.0, h: 22.0 })
+
+    s_table.add_overlay(ReportOverlayRect { kind: ReportOverlayKind.VirtualAx, label: "Table#telemetry", detail: "VirtualAX window (5 visible / 10,000 rows)", x: 12.0, y: 12.0, w: 296.0, h: 156.0, frame_index: -1 })
+    s_table.add_overlay(ReportOverlayRect { kind: ReportOverlayKind.ClickTarget, label: "Click Row 2", detail: "pointer_down(154, 76)", x: 144.0, y: 66.0, w: 20.0, h: 20.0, frame_index: 1 })
+    s_table.add_overlay(ReportOverlayRect { kind: ReportOverlayKind.FocusRing, label: "Focus Row 3", detail: "Keyboard ArrowDown focus ring", x: 14.0, y: 89.0, w: 292.0, h: 22.0, frame_index: 2 })
+    s_table.add_overlay(ReportOverlayRect { kind: ReportOverlayKind.ClickTarget, label: "Click Sort Header", detail: "Sort by latency_us DESC", x: 230.0, y: 16.0, w: 36.0, h: 16.0, frame_index: 3 })
+
+    s_table.add_variant(ReportVariant {
+        id: "table-dark", label: "Dark / Dense Grid", theme: "dark", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_table_frame(true, 0, 0, 0), "assets/table-dark.png"), jpeg: jpg_dark,
+    })
+    s_table.add_variant(ReportVariant {
+        id: "table-light", label: "Light / Dense Grid", theme: "light", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_table_frame(false, 2, 0, 0), "assets/table-light.png"), jpeg: jpg_light,
+    })
+
+    let mut tbl_canvases = Vec[DemoCanvas].new()
+    tbl_canvases.push(draw_table_frame(true, 0, 80, 52))
+    tbl_canvases.push(draw_table_frame(true, 1, 154, 76))
+    tbl_canvases.push(draw_table_frame(true, 2, 154, 100))
+    tbl_canvases.push(draw_table_frame(true, 3, 248, 24))
+    tbl_canvases.push(draw_table_frame(true, 4, 180, 148))
+    let tbl_apng_bytes = encode_apng_rgba(tbl_canvases.as_slice(), 45, 100)
+    let mut tbl_clip = ReportPlayClip.new(
+        "table-row-walk",
+        "Row Selection & Header Sort Walkthrough",
+        "5-step recorded user play script with lossless embedded APNG + frame scrubber + SVG overlays.",
+    )
+    tbl_clip.apng = ReportMediaPayload.from_bytes("image/png", tbl_apng_bytes.as_slice(), 320, 180, "assets/table-walk.apng")
+    let captions: [5]String = [
+        "Initial mount — row #1 selected (run-9841)",
+        "Pointer click -> row #2 (run-9842 DIFF)",
+        "Keyboard ArrowDown -> focus moves to row #3",
+        "Click sticky header [Status] -> re-sort descending",
+        "Scroll & settle -> row #5 focused in VirtualAX window",
+    ]
+    let mut fi: i64 = 0
+    while fi < tbl_canvases.len() {
+        tbl_clip.add_frame(ReportPlayFrame {
+            index: builtin.lossy_to[u32](fi),
+            timestamp_ms: builtin.lossy_to[u64](fi * 450),
+            duration_ms: 450,
+            action_caption: captions[fi],
+            image: png_payload_from_canvas(tbl_canvases.as_slice()[fi], "assets/table-frame.png"),
+        })
+        fi += 1
+    }
+    s_table.add_play_clip(move tbl_clip)
+    suite.add_story(move s_table)
+
+    // 4. Workbench Shell — PASS (Native Embedded MP4 + WebM Videos!)
+    let mut s_wb = ReportStory.new(
+        "workbench/command-palette-flow",
+        "Workbench Shell",
+        "Command Palette Keyboard Navigation",
+        "Validates Cmd+K open, fuzzy filtering, and keyboard execution with inline embedded MP4 & WebM recordings.",
+        ReportStatus.Pass,
+        ReportCaptureKind.SoftwareReference,
+    )
+    s_wb.add_tag("workbench")
+    s_wb.add_tag("video-mp4")
+    s_wb.add_tag("video-webm")
+    s_wb.telemetry = ReportTelemetry {
+        apca_lc: 96.4,
+        layout_us: 27,
+        paint_us: 79,
+        arena_peak_kb: 38,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    s_wb.add_ax_node(ReportAxNode { stable_key: "palette.dialog", role: "Dialog", label: "Command Palette", depth: 0, x: 32.0, y: 16.0, w: 256.0, h: 148.0 })
+    s_wb.add_ax_node(ReportAxNode { stable_key: "palette.input", role: "TextBox", label: "Search commands", value: "deploy", focused: true, depth: 1, x: 44.0, y: 28.0, w: 232.0, h: 24.0 })
+    s_wb.add_overlay(ReportOverlayRect { kind: ReportOverlayKind.FocusRing, label: "Input Focus", detail: "Command search input focused", x: 44.0, y: 28.0, w: 232.0, h: 24.0, frame_index: -1 })
+    let pal_dark_png = png_payload_from_canvas(draw_palette_card(true), "assets/palette-dark.png")
+    s_wb.add_variant(ReportVariant {
+        id: "palette-dark", label: "Dark / Command Palette", theme: "dark", state: "focus", viewport_label: "1280x720",
+        width: 320, height: 180, png: pal_dark_png, jpeg: jpg_dark,
+    })
+    s_wb.add_variant(ReportVariant {
+        id: "palette-light", label: "Light / Command Palette", theme: "light", state: "focus", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_palette_card(false), "assets/palette-light.png"), jpeg: jpg_light,
+    })
+    s_wb.add_video_clip(ReportVideoClip {
+        id: "palette-mp4",
+        label: "Palette Open & Filter (H.264 MP4)",
+        description: "Self-contained Base64 data:video/mp4 clip playable offline via file://.",
+        duration_ms: 1600,
+        fps: 15,
+        media: mp4_media,
+        poster: pal_dark_png,
+    })
+    s_wb.add_video_clip(ReportVideoClip {
+        id: "palette-webm",
+        label: "Palette Open & Filter (VP8 WebM)",
+        description: "Self-contained Base64 data:video/webm alternative stream.",
+        duration_ms: 1600,
+        fps: 15,
+        media: webm_media,
+        poster: pal_dark_png,
+    })
+    suite.add_story(move s_wb)
+
+    // 5. Agent Views — NEW (Honest SoftwareFallbackFromGpu badge!)
+    let mut s_agent = ReportStory.new(
+        "agent-views/tool-approval-card",
+        "Agent Views",
+        "Agent Tool Approval Policy Card",
+        "Displays confirmation gate for VAX_POLICY_CONFIRM actions; captured with honest SoftwareFallbackFromGpu badge.",
+        ReportStatus.New,
+        ReportCaptureKind.SoftwareFallbackFromGpu,
+    )
+    s_agent.add_tag("agent-views")
+    s_agent.add_tag("policy")
+    s_agent.add_tag("fallback-honesty")
+    s_agent.telemetry = ReportTelemetry {
+        apca_lc: 89.5,
+        layout_us: 41,
+        paint_us: 138,
+        arena_peak_kb: 52,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    s_agent.add_diagnostic(ReportDiagnostic {
+        code: "W1305",
+        severity: "info",
+        message: "GPU surface unavailable in headless runner; honestly recorded as SoftwareFallbackFromGpu.",
+        node_key: "agent.approval.root",
+    })
+    s_agent.add_ax_node(ReportAxNode { stable_key: "agent.approval.root", role: "AlertDialog", label: "Confirm Tool Call", depth: 0, x: 18.0, y: 14.0, w: 284.0, h: 152.0 })
+    s_agent.add_ax_node(ReportAxNode { stable_key: "agent.btn.approve", role: "Button", label: "Approve Execution", clickable: true, focused: true, depth: 1, x: 32.0, y: 124.0, w: 118.0, h: 28.0 })
+    s_agent.add_ax_node(ReportAxNode { stable_key: "agent.btn.deny", role: "Button", label: "Deny", clickable: true, depth: 1, x: 162.0, y: 124.0, w: 126.0, h: 28.0 })
+    s_agent.add_variant(ReportVariant {
+        id: "agent-dark", label: "Dark / Approval Gate", theme: "dark", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_agent_card(true), "assets/agent-dark.png"), jpeg: jpg_dark,
+    })
+    s_agent.add_variant(ReportVariant {
+        id: "agent-light", label: "Light / Approval Gate", theme: "light", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: png_payload_from_canvas(draw_agent_card(false), "assets/agent-light.png"), jpeg: jpg_light,
+    })
+    suite.add_story(move s_agent)
+
+    // 6. Motion & GPU Lab — PASS (Spring drawer 6-frame APNG + embedded MP4!)
+    let mut s_motion = ReportStory.new(
+        "motion-gpu/spring-drawer-60fps",
+        "Motion & GPU Lab",
+        "Spring Physics Inspector Drawer",
+        "Tests critically damped spring drawer transition with embedded 6-frame lossless APNG and MP4 playback.",
+        ReportStatus.Pass,
+        ReportCaptureKind.GpuD3d11Offscreen,
+    )
+    s_motion.add_tag("motion")
+    s_motion.add_tag("spring")
+    s_motion.add_tag("gpu")
+    s_motion.telemetry = ReportTelemetry {
+        apca_lc: 93.1,
+        layout_us: 22,
+        paint_us: 94,
+        arena_peak_kb: 76,
+        virtual_ax_count: 0,
+        warning_count: 0,
+        error_count: 0,
+    }
+    let mut sp_canvases = Vec[DemoCanvas].new()
+    let widths: [6]i64 = [8, 42, 92, 134, 156, 160]
+    let sp_caps: [6]String = [
+        "t=0ms — Drawer closed (x=300)",
+        "t=80ms — Spring impulse launch (w=42px)",
+        "t=160ms — Peak velocity mid-slide (w=92px)",
+        "t=240ms — Deceleration curve (w=134px)",
+        "t=320ms — Near-settle damping (w=156px)",
+        "t=400ms — Settled at rest (w=160px, 0px overshoot)",
+    ]
+    let mut si: i64 = 0
+    while si < 6 {
+        sp_canvases.push(draw_spring_drawer_frame(widths[si]))
+        si += 1
+    }
+    let sp_apng_bytes = encode_apng_rgba(sp_canvases.as_slice(), 22, 100)
+    let mut sp_clip = ReportPlayClip.new(
+        "spring-open",
+        "Spring Drawer Open Curve (APNG + Scrubber)",
+        "6 keyframes sampled along critically damped spring trajectory.",
+    )
+    sp_clip.apng = ReportMediaPayload.from_bytes("image/png", sp_apng_bytes.as_slice(), 320, 180, "assets/spring.apng")
+    let mut sj: i64 = 0
+    while sj < 6 {
+        sp_clip.add_frame(ReportPlayFrame {
+            index: builtin.lossy_to[u32](sj),
+            timestamp_ms: builtin.lossy_to[u64](sj * 80),
+            duration_ms: 220,
+            action_caption: sp_caps[sj],
+            image: png_payload_from_canvas(sp_canvases.as_slice()[sj], "assets/spring-frame.png"),
+        })
+        sj += 1
+    }
+    let sp_poster = png_payload_from_canvas(sp_canvases.as_slice()[5], "assets/spring-settled.png")
+    s_motion.add_variant(ReportVariant {
+        id: "spring-settled", label: "Dark / Settled Drawer", theme: "dark", state: "default", viewport_label: "1280x720",
+        width: 320, height: 180, png: sp_poster, jpeg: jpg_dark,
+    })
+    s_motion.add_play_clip(move sp_clip)
+    s_motion.add_video_clip(ReportVideoClip {
+        id: "spring-mp4",
+        label: "GPU Spring Capture (MP4)",
+        description: "Inline Base64 MP4 recording of GPU spring transition.",
+        duration_ms: 1600,
+        fps: 15,
+        media: mp4_media,
+        poster: sp_poster,
+    })
+    suite.add_story(move s_motion)
+
+    return suite
+}
+
+fn validate_json_strict(text: String) -> bool {
+    let cursor = JsonCursor.new(text)
+    cursor.skip_value() catch { return false }
+    cursor.expect_eof() catch { return false }
+    return true
+}
+
+@io
+fn write_demo_report_file(html: String) -> void {
+    let fs = OsFs.open("/private/tmp") catch {
+        let fs2 = OsFs.open("/tmp") catch {
+            assert_msg(false, "failed to open /private/tmp or /tmp")
+            return
+        }
+        defer fs2.destroy()
+        fs2.write_all("kova-ui-studio-demo-report.html", html) catch {
+            assert_msg(false, "failed to write /tmp/kova-ui-studio-demo-report.html")
+            return
+        }
+        assert(fs2.exists("kova-ui-studio-demo-report.html"))
+        return
+    }
+    defer fs.destroy()
+    fs.write_all("kova-ui-studio-demo-report.html", html) catch {
+        assert_msg(false, "failed to write /private/tmp/kova-ui-studio-demo-report.html")
+        return
+    }
+    assert(fs.exists("kova-ui-studio-demo-report.html"))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+@test("HtmlReportOptions.default() enables single_file embedded mode by default")
+fn test_default_options_single_file_true() -> void {
+    let def = HtmlReportOptions.default()
+    assert(def.single_file)
+    assert(def.sort_failures_first)
+    assert_eq(def.default_theme, "dark")
+
+    let dm = HtmlReportOptions.dir_mode()
+    assert(!dm.single_file)
+}
+
+@test("Single-file HTML embeds PNG, JPEG, APNG, MP4, and WebM with zero external CDN links")
+fn test_single_file_embeds_all_media_zero_cdn() -> void {
+    let suite = build_demo_suite()
+    let opts = HtmlReportOptions.default()
+    let html = build_verification_html(suite, opts)
+
+    // Inline Base64 media URIs
+    assert(contains(html, "data:image/png;base64,"))
+    assert(contains(html, "data:image/jpeg;base64,"))
+    assert(contains(html, "data:video/mp4;base64,"))
+    assert(contains(html, "data:video/webm;base64,"))
+
+    // Interactive Studio controls & panels
+    assert(contains(html, "id=\"kova-studio-data\""))
+    assert(contains(html, "frame-scrubber"))
+    assert(contains(html, "btn-play-toggle"))
+    assert(contains(html, "overlay-svg"))
+    assert(contains(html, "diff-split-stage"))
+    assert(contains(html, "onion-range"))
+    assert(contains(html, "zoom-modal"))
+    assert(contains(html, "kova-ui-studio-theme"))
+
+    // Strict offline guarantee: zero external CDN scripts, stylesheets, or URLs
+    assert(!contains(html, "https://"))
+    assert(!contains(html, "http://"))
+    assert(!contains(html, "<link "))
+
+    // FAIL and DIFF stories sort ahead of PASS and NEW stories
+    let fail_pos = find_byte_offset(html, "tokens/obsidian-palette-contrast", 0) ?? -1
+    let diff_pos = find_byte_offset(html, "core-kit/button-state-matrix", 0) ?? -1
+    let new_pos = find_byte_offset(html, "agent-views/tool-approval-card", 0) ?? -1
+    let pass_pos = find_byte_offset(html, "surfaces/virtual-table-10k-scroll", 0) ?? -1
+    assert(fail_pos > 0 && diff_pos > fail_pos && new_pos > diff_pos && pass_pos > new_pos)
+}
+
+@test("Dir mode resolves relative file_path references cleanly")
+fn test_dir_mode_uses_external_paths() -> void {
+    let suite = build_demo_suite()
+    let html = build_verification_html(suite, HtmlReportOptions.dir_mode())
+    assert(contains(html, "\"single_file\":false"))
+    assert(contains(html, "assets/tokens-dark.png"))
+    assert(contains(html, "assets/clip.mp4"))
+}
+
+@test("XSS and </script> breakout payloads are strictly escaped in HTML and embedded JSON")
+fn test_xss_and_script_breakout_escaping() -> void {
+    let mut suite = ReportSuite.new(
+        "Studio </script><script>alert(1)</script>",
+        "abc123",
+        "2026-12-20T00:00:00Z",
+        "main",
+        "test",
+    )
+    let mut st = ReportStory.new(
+        "xss/script-breakout",
+        "Core Kit",
+        "Evil </script><img src=x onerror=alert(1)>",
+        "Comment breakout <!-- danger --> & \"quotes\"",
+        ReportStatus.Fail,
+        ReportCaptureKind.SoftwareReference,
+    )
+    st.add_ax_node(ReportAxNode {
+        stable_key: "ax.evil",
+        role: "Button",
+        label: "<svg onload=alert(2)></script>",
+        depth: 0,
+    })
+    suite.add_story(move st)
+
+    let mut opts = HtmlReportOptions.default()
+    opts.page_title = "Title </title><script>alert(9)</script>"
+    let html = build_verification_html(suite, opts)
+
+    // No raw script breakout or unescaped HTML tags from user input
+    assert(!contains(html, "</script><script>"))
+    assert(!contains(html, "<img src=x onerror="))
+    assert(!contains(html, "<svg onload="))
+    assert(!contains(html, "</title><script>"))
+    assert(contains(html, "&lt;/title&gt;&lt;script&gt;"))
+    assert(contains(html, "\\u003c/script\\u003e"))
+
+    // Embedded JSON payload inside <script id="kova-studio-data"> must still parse strictly!
+    let marker = "<script id=\"kova-studio-data\" type=\"application/json\">"
+    let start_idx = (find_byte_offset(html, marker, 0) ?? -1) + marker.len()
+    let end_idx = find_byte_offset(html, "</script>", start_idx) ?? -1
+    assert(start_idx > marker.len() && end_idx > start_idx)
+    let json_payload = byte_slice(html, start_idx, end_idx)
+    assert(validate_json_strict(json_payload))
+    assert_eq(escape_html_text("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&#39;")
+}
+
+@test("summary.json and evidence-manifest.json are valid JSON with exact counts")
+fn test_summary_and_manifest_json_valid() -> void {
+    let suite = build_demo_suite()
+    let summary = build_summary_json(suite)
+    let manifest = build_evidence_manifest_json(suite)
+
+    assert(validate_json_strict(summary))
+    assert(validate_json_strict(manifest))
+
+    assert(contains(summary, "\"schema_version\":\"kova.ui.studio.summary/v1\""))
+    assert(contains(summary, "\"total\":6"))
+    assert(contains(summary, "\"fail\":1"))
+    assert(contains(summary, "\"diff\":1"))
+    assert(contains(summary, "\"new\":1"))
+    assert(contains(summary, "\"pass\":3"))
+    assert(contains(summary, "\"play_clips\":2"))
+    assert(contains(summary, "\"video_clips\":3"))
+
+    assert(contains(manifest, "\"schema_version\":\"kova.ui.studio.evidence-manifest/v1\""))
+    assert(contains(manifest, "\"mime\":\"image/png\""))
+    assert(contains(manifest, "\"mime\":\"image/jpeg\""))
+    assert(contains(manifest, "\"mime\":\"video/mp4\""))
+    assert(contains(manifest, "\"mime\":\"video/webm\""))
+    assert(contains(manifest, "\"embedded\":true"))
+}
+
+@test("generates realistic single-file demo report at /tmp/kova-ui-studio-demo-report.html")
+@io
+fn test_generate_demo_report_artifact() -> void {
+    let suite = build_demo_suite()
+    let html = build_verification_html(suite, HtmlReportOptions.default())
+    write_demo_report_file(html)
+}
+
+@io
+pub fn main() -> void {
+    let suite = build_demo_suite()
+    let html = build_verification_html(suite, HtmlReportOptions.default())
+    write_demo_report_file(html)
+}
+
+// ---------------------------------------------------------------------------
+// Embedded valid MP4, WebM, and JPEG binary test fixtures (Base64)
+// ---------------------------------------------------------------------------
+fn fixture_mp4_b64() -> String {
+    let mut b = Buf.with_capacity(3752)
+    b.push_str("AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAOGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAABkAAAQAAAQAA")
+    b.push_str("AAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAA")
+    b.push_str("ArB0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAABkAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAA")
+    b.push_str("AAAAAAAAAAAAAABAAAAAAUAAAAC0AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAZAAAAAAAABAAAAAAIobWRpYQAAACBtZGhk")
+    b.push_str("AAAAAAAAAAAAAAAAAAA8AAAAYABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAAB021p")
+    b.push_str("bmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAZNzdGJsAAAAu3N0c2QA")
+    b.push_str("AAAAAAAAAQAAAKthdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAUAAtABIAAAASAAAAAAAAAABFUxhdmM2My4yNC4xMDAgbGli")
+    b.push_str("eDI2NAAAAAAAAAAAAAAAGP//AAAAMWF2Y0MBQsAe/+EAGWdCwB7ZAUGfnwEQAAADABAAAAMB4PFi5IABAAVoy4ESyAAAABBwYXNw")
+    b.push_str("AAAAAQAAAAEAAAAUYnRydAAAAAAAACQnAAAAAAAAABhzdHRzAAAAAAAAAAEAAAAYAAAEAAAAABRzdHNzAAAAAAAAAAEAAAABAAAA")
+    b.push_str("HHN0c2MAAAAAAAAAAQAAAAEAAAAYAAAAAQAAAHRzdHN6AAAAAAAAAAAAAAAYAAAEOgAAABYAAAAgAAAAGQAAABgAAAAZAAAAPgAA")
+    b.push_str("ABgAAABFAAAAGwAAABYAAAAWAAAAFwAAABYAAAAZAAAAGwAAABgAAAA0AAAAGQAAADQAAABFAAAANAAAABcAAAAVAAAAFHN0Y28A")
+    b.push_str("AAAAAAAAAQAAA7YAAABidWR0YQAAAFptZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAC1pbHN0AAAA")
+    b.push_str("Jal0b28AAAAdZGF0YQAAAAEAAAAATGF2ZjYzLjE2LjEwMAAAAAhmcmVlAAAHQ21kYXQAAAJxBgX//23cRem95tlIt5Ys2CDZI+7v")
+    b.push_str("eDI2NCAtIGNvcmUgMTY1IHIzMjIyIGIzNTYwNWEgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1")
+    b.push_str("IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MyBkZWJsb2NrPTE6MDow")
+    b.push_str("IGFuYWx5c2U9MHgxOjB4MTExIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFu")
+    b.push_str("Z2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJv")
+    b.push_str("bWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9NiBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0")
+    b.push_str("ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtl")
+    b.push_str("eWludD0yNTAga2V5aW50X21pbj0xNSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNyZiBt")
+    b.push_str("YnRyZWU9MSBjcmY9MzAuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEu")
+    b.push_str("MDAAgAAAAcFliIQO8RigACWfHADHBk5OTk5OTk5OTk5OTk5OTk5OTk6+If/4IhwcAA9QdFH1xjvvvvvvvvvvvvvvvx/D/gjGw2ew")
+    b.push_str("REpj9dQ0/j4f4IiYoAAgNfX33333+PD/yKH666666666euvAMA/9AtDGByAMEZaIBKvwOQxJYchiS2tra2tra2tra2v/48Agu5so")
+    b.push_str("B/wOQxJe++++umGa68P4BgHCIaOgwACYWbW1tbW1tbW1tbX//AOHyKu8+PvvqWmG666WlpaWlpaWlpaWlpa66666euFsMUxa/Wvx")
+    b.push_str("Kq1/iH/+CsFAHhmZfGgAEEIQABALQXZZOy/A8hSw8hS///+gVhcfZfyu02/2iiuPD/8FQaEpgYBLAuy/geQpf0wZ111111111111")
+    b.push_str("09dP/4hgHBaDUHQiPBtDEGvJpNwOmcsOmcsLoJkz/QSC0EguPyGSGetsWj0iyGiGshohr//8FQU4B8KZfgdMcvTBfXXXXXXXXXXX")
+    b.push_str("XT109LS0tLXXXXXXXXXXXXXT109dddddddddddddddddPXgAf/4eDAb999999999999999998fr8d7/6YR10tLS0tLS0tLS0tLS0")
+    b.push_str("tLS0tLa14AAAABJBmjgd4HuDHcGOEDvv7gxwL8AAAAAcQZpUB3ge8CD8BAaGIZTrgQcIYEHl//oQu/4F6AAAABVBmmA7wPYmJ8CD")
+    b.push_str("vAg4QP7/vAg4F6AAAAAUQZqAO8D5gx2IXwY4QwY7ELr+BdgAAAAVQZqgO8D4Ii/Ag7wIOED+v7wIOBdgAAAAOkGawDvA+4EHYhcw")
+    b.push_str("h//sFQKhKgQAlC/svgIKkMOvLhsQhgQdiEGc3//sFQWIQlkTHGe8AjW9i7XgXIAAAAAUQZrgO8D6eN8GO8GOED+v7wY4FyAAAABB")
+    b.push_str("QZsAO8D9gQdiFzYf/2CsFAECZkhuf9ckQTkhCm5gEC6jE8hMdzCGBB2MQX/zf7f2C0LAnam/voDe/gE9fkJ4FuAAAAAXQZsgO8D8")
+    b.push_str("eJ8CDvAg4QP7/vAg4UrgR4AAAAASQZtAO8D+8GPugEjhHBjsQsC3AAAAEkGbYDvA/nhGTAg4QPyYEHAtQAAAABNBm4A7wEBgQd4E")
+    b.push_str("HCOBB2MQ68C1AAAAEkGboDvAQGDHJgxwhgxyYMcCzAAAABVBm8A7wEAeP8CDvAg4QP6/vAg4FmAAAAAXQZvgO8BA4EHYhfAg4QwI")
+    b.push_str("OxiCljX8CxAAAAAUQZoAO8BAni/BjvBjhA/r+8GOBYgAAAAwQZogO8BBYEHYhcwh//sFQKhKgQAlC/svgIKkMOvLhsQhgQd4Ie8E")
+    b.push_str("PhP4U+FPhT4iAAAAFUGaQDvAQQiL6AQO8CDhA/13gQcCvAAAADBBmmA7wEHgx2IXNh//YKwUAQJmSG5/1yRBOSEKbmAQLqMTyEx3")
+    b.push_str("MIYMd2AofYRwK0AAAABBQZqAN8BBnj/wsDEB6b7KAugygLoMoC6DPEq88ICY/oH2JXN4EHCB4MvwsDMoC6DKAugwdbff4AfKSuaj")
+    b.push_str("t4EHArQAAAAwQZqgN8BCYEHeBR5sP/7BWCgCBbSG5/p5Ii5IRi5gEC6jE8hM7mEMCDsQgj4EHAqwAAAAE0GawDfAQgiNkdAQfCB+")
+    b.push_str("R4OfAqwAAAARQZrgL8BC4EHYhYRwIOxCwKs=")
+    return b.into_string()
+}
+const FIXTURE_MP4_BYTE_SIZE: u64 = 2801
+
+fn fixture_webm_b64() -> String {
+    let mut b = Buf.with_capacity(11956)
+    b.push_str("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAACLJEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZU")
+    b.push_str("rmtTrIHYTbuMU6uEElTDZ1OsggE6TbuMU6uEHFO7a1OsgiKz7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    b.push_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1M")
+    b.push_str("YXZmNjMuMTYuMTAwV0GNTGF2ZjYzLjE2LjEwMESJiECZAAAAAAAAFlSua92uAQAAAAAAAFTXgQFzxYjuA7e8OlX4yZyBACK1nIN1")
+    b.push_str("bmSGhVZfVlA4g4EBI+ODhAP5QKrgmbCCAUC6gbSagQJVsIxVuYEBVbeBAVW4gQJV7oEA7AEAAAAAAAACAAASVMNnQJ1zc6BjwIBn")
+    b.push_str("yJpFo4dFTkNPREVSRIeNTGF2ZjYzLjE2LjEwMHNz92PAi2PFiO4Dt7w6VfjJZ8ihRaOHRU5DT0RFUkSHlExhdmM2My4yNC4xMDAg")
+    b.push_str("bGlidnB4Z8ieRaOMSEFORExFUl9OQU1FRIeMVmlkZW9IYW5kbGVyZ8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMS42MDAwMDAwMDAA")
+    b.push_str("H0O2dWDQ54EAo0QngQAAgDAjAJ0BKkABtAAABwiFhYiFhIgCA6aNkoRvBvy8OPAHlKsL98/AH9d/6T08kAcmL/F7Z/85/CXeM/UD")
+    b.push_str("5gf0B/gPt0XY1/Vf8B2eOcGxB9wH9AWNH+ALid0t9rl3IcWd+fZCKRMU1C+yAaoK+CqWQDVBXvFoOK+kCzCVAcb6FgTPaJIB47Zg")
+    b.push_str("yMu5DWaFe4eAxGvmRf5f9CVIjY1b9/T5uxQfuJaFe3l7wdSxevQLvf5GJRuCyNe6uSonGyvFkEJJAva5dyHFm0Ec14Evbidl4g3n")
+    b.push_str("tG289jvz7XLQFvat3IeKS5j6alvn+pfHPPtcu4yfpgwaAZUGolnfnRUpNiz7XLuQ4s7eknM5kPbd1KkBtXznmmcPZAgBpcUy3TIB")
+    b.push_str("4FeDGJUYAP7/eNi8yQbhZtMRo+4PXHLAATvXFAAAAAAAAAAAFSuyYAAAB/tASHxIAAAAAAA+2CMgAACEGUAAAAAAAAACpQAAAAAA")
+    b.push_str("LfLpgAlgAAAAAAAAAABDAB4AAAAAAAA///+PqAAAAAAAAAAAAFGCQuAAAABYKEMAAAAAAA4AAAAA36AAAAAAAAAAAAAAAAAAAAAA")
+    b.push_str("AP/8ExVfMmGAAAAAAAAAAH5vbNJLYM8AjfarIAAAAAAAAAAbcAAAAAAAAADbgAAAAAAAAAbcAAAAAAAAADbgAAAAAAAAAbcAAAAA")
+    b.push_str("AAAADbgAAAAAAAAAbcAAAAAAAAADbgAAAAAAAAAbcAAAAAAAAAAAAAAAAAAAAAAAAAP32XrgAAAAAACKUlQ8YDeoAAAAAABwBigA")
+    b.push_str("AAAAAAAAMUAAAAAAAAANkAAAAAAAAAFAAAAAAAAAAAAAAAAATVoAOrk/8MKBwAOiKAAG1yAAAPhMAAAAAALgAAQgwgKx+JbIwAAA")
+    b.push_str("AAAAAAAAARImAAAAAAAAAAESJgAAAAAAAABOSAAAAAAAAAAAAAAAAAAAAAAANVI8LgAAAAAAAAAAAbIAAAAAAAAA3S4khcC4FwMK")
+    b.push_str("DwQAAAAD//0Kc1yzWIwAAJisADqAAAAAAAAP2pM3QQAMHmvUyUnS1aVqtNaqyr8/qVGkFV/MyizaoAAAAAAANAAAUAAABkX05aY3")
+    b.push_str("PBiAAAD3JAMAcAAAAAAAAAAAAAAAAAAAAAAAAZXCK6fni1Ba2zbmN/rj5RbGVjnAHdDAAAACwigAAAAAAAAAAAAAAAAAAAAAAAAA")
+    b.push_str("AAAAAAAMeMAx2c4AAAAAAAUSnokzPH8jYPQWXBZS7/NMojbHVoj+ADWowY0xAAAAAAAuzrciaf9pGEfCV4QwrAAAACY18FjYH3Al")
+    b.push_str("Y2fKxsAAAAAAAAAAAD0ABoJbr4HEP/4htSwjif+Az3JdtAOfWB7RPjQAAAAAAAAAAAAAAAAC4HQAAAAAAAB7IhCjwAAAAAAAAAAA")
+    b.push_str("AAAAAAFwAAAAHq6GXuN3AAAAAAAAAAAAAKNAvoEAQwCxBAAAEBQAGAAZ2C/0ADbs1eDWFulBwiIm9fV8F0cMQfsqNy63V7LM3qAA")
+    b.push_str("AAAAAAALeAAAAAAAAAAABsgAAAAAAAABsgAAAAAAAAA9ZgAAAAAAAAAADIzxgAAAAAAAAAFZgAAAAAAAAAFZgAAAAAAAAAegAAAA")
+    b.push_str("AAAACH4AAAAAAAAA2QAAAAAAAABJIAAAAAAAAAAAAKSAAAAAAAABY89qIK4fFGqSexlwAAAAAAAABhWAAAAAAAAAAACjQVeBAIUA")
+    b.push_str("cQcAAxAQABhu9AB4q6Pbl+Qh4CWLHlGiTbSRt23+O8ShBEA8Lahvw6nFSgCdnU+kY8r+AnCDvOeCogxwWgDeoAAAAAAAAAznAAAA")
+    b.push_str("AAAAAZAmAAAAAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAAAAADHAAA")
+    b.push_str("AAAAAABjgAAAAAAAAAxwAAAAAAAABj6gAAAAAAAAAWAAAAAAAAAALAAAAAAAAAAZzgAAAAAAAAOPfS5IUAAAAAAAAAFgyqMAAAAA")
+    b.push_str("AAAAAIkTAAAAAAAAADgAAAAAAAAAQ/AAAAAAAAAM5wAAAAAAAAAAJfBPoAA1MAf9MAAAAAAAAAYxAxEAAAAAAAAAAAuoTAAAAAAA")
+    b.push_str("AAXUJzEAAAAAAAAAAAR9AAAAAB/0wAAAAAAAAA/6YAAAAAAAAAAAo0E0gQDIANEHAAcQEAAYABrgjafoY381oxx2f0kvsQRo0apo")
+    b.push_str("g1/Z5/Z2GhoA0BHqyDTUNB8vbnR3AwWEJwfUtATUDM7O81IAAIAAAAAAAG/QAAAAAAAABnOAAAAAAAAAyBMAAAAAAAAAMcAAAAAA")
+    b.push_str("AAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAAAAAMfUAAAAAAAAACwAAAAA")
+    b.push_str("AAAAGc4AAAAAAAADIzxgAAAAAAAACgokiAAAAAAAAAAAFBRJEAAAAAAAAAAAHAAAAAAAAAAh+AAAAAAAAAZzgAAAAAAAAKMFgAAA")
+    b.push_str("AAAAAGc7oAAAAAAAAC6hOYgAAAAAAAAAAABWyAAAFGCwAAAAAAAACjBYAAAAAAAAAACjQUaBAQsA8QcABRAQABgAGxCNp+hntWbK")
+    b.push_str("klu3BTZhrGjWwNxqgVpYaARWn2NINJEbIA8DrxSdUtqGnTJOeRF5mO0g62qtqqywADmAAAAAAAb9AAAAAAAAAGc4AAAAAAAADIEw")
+    b.push_str("AAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMc")
+    b.push_str("AAAAAAAAAY+oAAAAAAAAAZzgAAAAAAAAHvuBcAAAAAAAAAAIXMAAAAAAAAAAABwAAAAAAAAADgAAAAAAAAAHAAAAAAAAAAh+AAAA")
+    b.push_str("AAAAAZzgAAAAAAAADJLYAAAAAAAAAAAAAAAAswBkgABnO6AAAAAAAAAuoTmIAAAAABdQmAAAAAAAAAy3HAAAAAAAAAA/6YAAAAAA")
+    b.push_str("AAAAAKNBG4EBTQDRBgAHEBAAGAAasF5n6FM/t8Fc05+PgDRo0aWqGAaNorw9jCcROLx7JDzrqxQHTJflusJQWGd8g9reoAAAAAAA")
+    b.push_str("AAznAAAAAAAAAZAmAAAAAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAA")
+    b.push_str("AAADHAAAAAAAAABjgAAAAAAAADH1AAAAAAAAADOcAAAAAAAAAhcwAAAAAAAAAhdxcAAAAAAAAAAAIXcXAAAAAAAAAAABwAAAAAAA")
+    b.push_str("AAIfgAAAAAAAAGc4AAAAAAAADOd2BAAAAAAF1CYAAAAAAAAAAAAAAAiDAAAAMz7+AAAAAAAAAUYLAAAAAAAAAACjQX6BAZAAkQgA")
+    b.push_str("BRAQABiJGVyA+cP/HA/EKNnyODvOQ5gO2SgngSJIkpQMyAkRWEVkX9dpgPPwBzdXs0Mp502Bbmax14/CxmsAarNU14BwgAAAAAAA")
+    b.push_str("AGc4AAAAAAAAALFAAAAAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAAA")
+    b.push_str("AADHAAAAAAAAABjgAAAAAAAAAKAAAAAAAAAAQ/AAAAAAAAAAE6gAAAAAAAAAAAA5PoAAAAAAAAAcAAAAAAAAAA4AAAAAAAAACcgA")
+    b.push_str("AAAAAAACH4AAAAAAAABnOAAAAAAAAAAABIkAGCYAHRjodWuAAAAActsvF9D/Z9MQjToxrjjhAWAAHdrL/cPb4u+s4EFJV0DBfQ4+")
+    b.push_str("p4AAAAAABdQmAAAAAAAAAuoThAAAAAAAAFHMU+dTooBtzOJHrV2c1oLRaOZmkAAUfqSLB7ngBgzosAAAAAAAAAf9MAAAAAAAAAAA")
+    b.push_str("o0EsgQHTAHEGAAcQEBRgAGuBGx+hbYwxMpVSke2BEiSJSM6kpI02Q6wCNOc02QcCnKeKROizVbYpvL99gHCAAAAAAAAAZzgAAAAA")
+    b.push_str("AAAAsUAAAAAAAAAY4AAAAAAAAAMcAAAAAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAAAA")
+    b.push_str("AAAAGOAAAAAAAAAAoAAAAAAAAABD8AAAAAAAAADk+gAAAAAAAACF3FwAAAAAAAAAAAhdxcAAAAAAAAAAAJyAAAAAAAAAIfgAAAAA")
+    b.push_str("AAAGc4AAAAAAAAAAAAuAAAAAAAAOccAF5YAAAAAJvoAAAAAAAABdQmAAAAAAAAAAAAAAAIDuAAAAnsVPfQAAAAAAAAFGCwAAAAAA")
+    b.push_str("AAAAo0HTgQIVAHEKAAMQEAAYBTDdf3lvejl+sxZgf0BXCLRuVKOuRPBFlUFiHDHWPrAKiCKzq1K3ZVCQFiI9N/fsYcxOQdm7JXgn")
+    b.push_str("RhaYWmPtMk8LShAg9cJJwhN71isAcIAAAAAAAABnOAAAAAAAAACxQAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAMcAAA")
+    b.push_str("AAAAAAGOAAAAAAAAADHAAAAAAAAABjgAAAAAAAAAxwAAAAAAAAAY4AAAAAAAAAznAAAAAAAAAByfQAAAAAAAAA4AAAAAAAAABwAA")
+    b.push_str("AAAAAAADgAAAAAAAAAQ/AAAAAAAAAM5wAAAAAAAAAAAQMCUAAAWB4AAAIMYAISaBMFAJ5KeAAAABz40E+DEz2XtHOoM5UwVTnrSG")
+    b.push_str("Tq4560hk6uDZ62bdw67wAVrv1P9obiXTYuBzU+r6DlrDA8sPDLq4f9MAAAAAAAAAJwAAAAAAAAAYnAAAAAAAAAGMvaUFcC4lqwAA")
+    b.push_str("AlQE9z1pDJ1cc9ZYWzqv7oh83tZ7lOnPQKyAdGMFDcHpPtTO2/9P/4dL9TMaeQNBwQD/e2Gf/3piizfbAsD/pgAAAAAAAAAAAAAA")
+    b.push_str("ZbyAAcBwNMDwPA8Vw/6YAAAAAAAAAACjQTmBAlgA0QYAABAQABgk2YBgv6vqiV812XYuZo9tG0bVLJJkViKzErPhF25FFy8cJojn")
+    b.push_str("FGwNBd4m/UuaYj0AcIAAAAAAAABnOAAAAAAAAAB/gAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAA")
+    b.push_str("AAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAADOcAAAAAAAAAHJ9AAAAAAAAADgAAAAAAAAAHAAAAAAA")
+    b.push_str("AAAOAAAAAAAAABD8AAAAAAAAAznAAAAAAAAAAAAAAAAAFgAAIrOkmAAAALngAAI/BSkAAEk+FKAAAAAAAAATgAAAAAAAAAIYAAAA")
+    b.push_str("AAAAAoM01DQA7UAAAAAAAAAUfv72oAAAAAAAACgaEAAAAAAAAAAAo0ElgQKbAJEFAAAQEAAYABrgL8/oWFRSPFgDHkiSJI987InS")
+    b.push_str("vCSWQYgCFPbIMDIpy2cmsJAEcIAAAAAAAABnOAAAAAAAAAB/gAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAA")
+    b.push_str("AhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAADOcAAAAAAAAAHJ9AAAAAAAAADgAAAAAAAAA")
+    b.push_str("HAAAAAAAAAAOAAAAAAAAABD8AAAAAAAAAznAAAAAAAAACpmIFCrvGt8JcC4FwAAAAAAAAAD44IAAAAAAAAATgAAAAAAAAAIYAAAA")
+    b.push_str("AAAABfPAAAAAAAJFwF1cPjggAAAAAAAAB8cEAAAAAAAAAACjQQuBAt0AEQUAABAQABgAGsgvoBhUMJherXCIRJEkTCP+RNUt7r0n")
+    b.push_str("MoUEcBToWGqpeHCAAAAAAAAAZzgAAAAAAAAAf4AAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAA")
+    b.push_str("AQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAznAAAAAAAAAByfQAAAAAAAAA4AAAAAAAAABwAAAAAAAAA")
+    b.push_str("DgAAAAAAAAAQ/AAAAAAAAAM5wAAAAAAAAFA0IAAAAAAAAATgAAAAAAAAAIYAAAAAAAABfPAAAAAAAAAUDQgAAAAAAAACgaEAAAAA")
+    b.push_str("AAAAAACjQRiBAyAAcQUAABAQABgAGuAv9ABYaJtjn9zciSJInSIZE7Hnv4ApOb/DwWPznwMnp4JbAHCAAAAAAAAAZzgAAAAAAAAA")
+    b.push_str("f4AAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGA")
+    b.push_str("AAAAAAAAEMAAAAAAAAAznAAAAAAAAAByfQAAAAAAAAA4AAAAAAAAABwAAAAAAAAADgAAAAAAAAAQ/AAAAAAAAAM5wAAAAAAAAD44")
+    b.push_str("IAAAAAAAAAHTAAAAAAAAAEMAAAAAAAAAvngAAAAAAAAL54AAAALg4DgaY+OCAAAAAAAAAHxwQAAAAAAAAAAAo0EMgQNjADEFAAAQ")
+    b.push_str("EAAYABrIL/QAVDhdp572GJEiSJtgmJMrQyoweyFI0Au/K6DebPGAcIAAAAAAAABnOAAAAAAAAAB/gAAAAAAAACGAAAAAAAAAEMAA")
+    b.push_str("AAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAADOcAAAA")
+    b.push_str("AAAAAHJ9AAAAAAAAADgAAAAAAAAAHAAAAAAAAAAOAAAAAAAAABD8AAAAAAAAAznAAAAAAAAAUDQgAAAAAAAAAH+AAAAAAAAAvngA")
+    b.push_str("AAAAAAAL54AAAAAAAACgaEAAAAAAAAAUDQgAAAAAAAAAAKNBGYEDpQCxBQAAEBAAGAAa4C+P+FhShh83sNwkiSJMRKRE2LzipSeB")
+    b.push_str("fAPjcMQpR293VauhSHhwgAAAAAAAAGc4AAAAAAAAAH+AAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAA")
+    b.push_str("AAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAAM5wAAAAAAAAAcn0AAAAAAAAAOAAAAAAAAAAcAAAA")
+    b.push_str("AAAAAA4AAAAAAAAAEPwAAAAAAAADOcAAAAAAAAA+OCAAAAAAAAAAf4AAAAAAAAC+eAAAAAAAAAvngAAAAAAAAL54AAAAAAAAB8cE")
+    b.push_str("AAAAAAAAAPjggAAAAAAAAAAAo0EVgQPoAPEFAAAQEAAYABrIL6voVDCYXq1wiESRJEwj/kTVLS3G9idjG/hWB/JuV85NvJQH3jTC")
+    b.push_str("cIAAAAAAAABnOAAAAAAAAAB/gAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACG")
+    b.push_str("AAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAADOcAAAAAAAAAHJ9AAAAAAAAADgAAAAAAAAAHAAAAAAAAAAOAAAAAAAAABD8")
+    b.push_str("AAAAAAAAAznAAAAAAAAAUDQgAAAAAAAAA14AAAAAAAAC+eAAAAAAAAAx73OAAA9gJQAAAAFA0IAAAAAAAAAoGhAAAAAAAAAAAKNB")
+    b.push_str("FoEEKwBxBQAAEBAAGAAa4C+gGFhUKdoiTRZEkSRNzepI+dEGAf/uQNRgIIUl7S/8bPsocIAAAAAAAABnOAAAAAAAAAB/gAAAAAAA")
+    b.push_str("ACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQ")
+    b.push_str("wAAAAAAAADOcAAAAAAAAAHJ9AAAAAAAAADgAAAAAAAAAHAAAAAAAAAAOAAAAAAAAABD8AAAAAAAAAznAAAAAAAAAPjggAAAAAAAA")
+    b.push_str("AH+AAAAAAAAAvngAAAAAAAACGAAAAAAAAAEMAAAAAAAAAfHBAAAAAAAAAD44IAAAAAAAAAAAo0EygQRtALEFAAAQEAAYABrgL/QA")
+    b.push_str("WGibY5/c3IkiSJ0iGROx5YTM0JwyHwBzAuucqDW3NHCcAHCAAAAAAAAAZzgAAAAAAAAAf4AAAAAAAAAhgAAAAAAAABDAAAAAAAAA")
+    b.push_str("CGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAznAAAAAAAAABy")
+    b.push_str("fQAAAAAAAAA4AAAAAAAAABwAAAAAAAAADgAAAAAAAAAQ/AAAAAAAAAM5wAAAAAAAAAAC7A+L4f7Tcup2ZFSVCiH4AAsqJ/uHt7Pm")
+    b.push_str("dd8IEFJV0BdNU08AAAAAAAAABrwAAAAAAAABDAAAAAAAAACGAAAAAAuAACgaEAAAAAAAAAUDQgAAAAAAAAAAo0EbgQSwALEFAAAQ")
+    b.push_str("EBRgAGuAvl/BYUoYfN7DcJIkiTESkRNjPibU6ThjfAKFgCI5yiTswXrXAHCAAAAAAAAAZzgAAAAAAAAAf4AAAAAAAAAhgAAAAAAA")
+    b.push_str("ABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAz")
+    b.push_str("nAAAAAAAAAByfQAAAAAAAAA4AAAAAAAAABwAAAAAAAAADgAAAAAAAAAQ/AAAAAAAAAJGAAAAAAAAAAAAAR9J0AAAAAAAfHBAAAAA")
+    b.push_str("AAAAAP8AAAAAAsAB4QwAAAAAAAAAhgAAAAAAAAD44IAAAAAAAAAfHBAAAAAAAAAAAKNBYYEE8wDRBQADEBAAGAAbEC/0AFyUChlh")
+    b.push_str("j+5JIkk0LwknN8OqLKCchqZQ0mAwMFZSF+aecgOAcIAAAAAAAABnOAAAAAAAAAB/gAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAA")
+    b.push_str("AAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAADOcAAAAAAAAAHJ9AAAA")
+    b.push_str("AAAAADgAAAAAAAAAHAAAAAAAAAAOAAAAAAAAABD8AAAAAAAAAznAAAAAAAAAAIMYAAAAAAAAAA58aCfBiZ7L2jnUGcqYKpz1pDJ1")
+    b.push_str("cdCyzPmgrEjbw17JDgA27n7/Y9wLpsXA5qfWBcfLVVsen9gE7tgCgaEAAAAAAAAAA/wAAAAAAAABDAAAAAAAAACGAAAAAWAAAAAn")
+    b.push_str("7EAAAAAAAAAAAKBoQAAAAAAAABQNCAAAAAAAAAAAo0G6gQU1AHEIAAAQEAAYBCAYAB/UA1QFAhClRy2kIaUlunxS4wEiRJGPH0dE")
+    b.push_str("w/t7yYkScFVenDHrFAxEeBq9yJLqZmDFg61fak8SS9BwgAAAAAAAAGc4AAAAAAAAAH+AAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhg")
+    b.push_str("AAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAAGc4AAAAAAAAAOT6AAAAAAAAAHAA")
+    b.push_str("AAAAAAAAOAAAAAAAAAAcAAAAAAAAACH4AAAAAAAABnOAAAAAAAAAzaXHdX5tqoH+AcEQ5b9QAABxVH8CgWDPABye71YxADk93qxi")
+    b.push_str("AFURx/5iSHDD3g3wO8wzn/J4N7h/+gx7/G2IICLwL/TP+dQwAFiSGgACIJoEAAiqAAAAAABzAAAAAAD44IAAAAAAAAAAWMAACa4e")
+    b.push_str("Q9AAH/8v/z7/sEFjyYG9sZVqhhwAHb2qFSKKAxk34NOHJE8OyA//sCa/+Z+byPdr/7AP8/o5zweUM4Vp8ywk68AAAAAAAAAAIYAA")
+    b.push_str("AAAAAAA+OCAAAAAAAAAHxwQAAAAAAAAAAKNBdoEFeADRBgABEBAAGALsB0wEMQtVftWv40sA6U8GJJJIpjT5JypOvZIY4nJAS47U")
+    b.push_str("81hh6msiHU4Jsgbx9QBwgAAAAAAAAGc4AAAAAAAAAH+AAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAA")
+    b.push_str("AAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAAM5wAAAAAAAAAcn0AAAAAAAAAOAAAAAAAAAAcAAAA")
+    b.push_str("AAAAAA4AAAAAAAAAEPwAAAAAAAADOcAAAAAAAAALIAAAAAAAAAAUcAAAAAAAAAAAAZ/U20PkmT1+OdNkBC2benzwaYMPDY/iHD5B")
+    b.push_str("k9AFtBXX0XUJAlK/HAFcoArn4AFA0IAAAAAAAAAbQAIGAlmFAAAAqpHXEMM0UsABcHAE0AAAAAAAAAIYAAAABYHgABmo1jAKi4AA")
+    b.push_str("AAAAAAAAAFA0IAAAAAAAAAoGhAAAAAAAAAAAo0FSgQW7ALEFAAMQEAAYABsQL2ZYXIT7EZYZiJJEkidxpiR/dNIMOMJ8Ywq7QBO9")
+    b.push_str("FuS8Te6gAHCAAAAAAAAAZzgAAAAAAAAAf4AAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwA")
+    b.push_str("AAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAznAAAAAAAAAByfQAAAAAAAAA4AAAAAAAAABwAAAAAAAAADgAA")
+    b.push_str("AAAAAAAQ/AAAAAAAAAM5wAAAAAAAAACZOQAAAAAAAAAAAAOaAADm3/989o6IUsU3HLNhO3Ch0ld7ir0UjTXP8jxoRO+YTXRv4gGR")
+    b.push_str("BMQwHccPjggAAAAAAAAAAARkFYAABcAAf4AAAAAAAAAhgAAAAAAAAAAAAAAADwAAHxwQAAAAAAAAA+OCAAAAAAAAAACjQTaBBf0A")
+    b.push_str("EQcAAxAQABgAGxAuliBbcSnIkuRPj1IkiSJv1omRPxIEsCrQa2418KFEFIiLOkgZe2+RNqxjnItQnYBwgAAAAAAAAGc4AAAAAAAA")
+    b.push_str("AH+AAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAhgAAAAAAAABDAAAAAAAAACGAAAAAAAAAEMAAAAAAAAAIYAAAAAAAAAQwAAAAAAAAAh")
+    b.push_str("gAAAAAAAABDAAAAAAAAAM5wAAAAAAAAAcn0AAAAAAAAAOAAAAAAAAAAcAAAAAAAAAA4AAAAAAAAAEPwAAAAAAAADOcAAAAAAAAAA")
+    b.push_str("nuAAAAAAAAAAAApyAAAAAAAAAKBoQAAAAAAAAAOmAEDAAAABLngAAAAAAAABDAAAAAAAAAEn4AAAAAAAACgaEAAAAAAAAAUDQgAA")
+    b.push_str("AAAAAAAAHFO7a5G7j7OBALeK94EB8YIB3fCBAw==")
+    return b.into_string()
+}
+const FIXTURE_WEBM_BYTE_SIZE: u64 = 8953
+
+fn fixture_jpg_dark_b64() -> String {
+    let mut b = Buf.with_capacity(2492)
+    b.push_str("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI0LjEwMAD/2wBDAAgMDA4MDhAQEBAQEBMSExQUFBMTExMUFBQVFRUZGRkV")
+    b.push_str("FRUUFBUVGBgZGRscGxoaGRocHB4eHiQkIiIqKiszMz7/xACNAAEAAwEBAQEBAAAAAAAAAAAAAwIHBAUBCAYBAQEAAwEBAQAAAAAA")
+    b.push_str("AAAAAAABBQIGBAMHEAEAAAIIBAcBAQEAAAAAAAAAAhIBFeGhUjJR0lOiBAMWpGTjEQWjIVTTEQEAAAMFBgUDBQEAAAAAAAAAAwIR")
+    b.push_str("AdEUUxIVkgTiomMxUZETUgWT0kIhoWEi8f/AABEIALQBQAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AMUAbtAAAAAAAAAAAAAAAAAA")
+    b.push_str("AAAAAAAAAAAAAAAAAAAAAAHdFFTRSpPFqR5qVGwtPFqTxaqCC88WpPFqoAvPFqTxaqALzxak8WqgC88WpPFqoAvPFqTxaqALzxak")
+    b.push_str("8WqgC88WpPFqoAvPFqTxaqALzxak8WqgC88WpPFqoAvPFqTxaqALzxak8WqgC88WpPFqoAvPFqTxaqALzxak8WqgC88WqSCKmmlA")
+    b.push_str("kgzUKOQBqAAOqPNSovHmpUUbB4F9f5f3zwL6/wAv77YBBj/gX1/l/fPAvr/L++2ABj/gX1/l/fPAvr/L++2AUY/4F9f5f3zwL6/y")
+    b.push_str("/vtgAY/4F9f5f3zwL6/y/vtgAY/4F9f5f3zwL6/y/vtgAY/4F9f5f3zwL6/y/vtgAY/4F9f5f32Pv2A/H4AAAAAAAAAAAAAAAACS")
+    b.push_str("DNQjSQZqAcgCAADqjzUqLx5qVFAe1VXW8Lng3FVdbwueDcPNiYGdC35b3ij2qq63hc8G4qrreFzwbgxMDOhb8t7xR7VVdbwueDcV")
+    b.push_str("V1vC54NwYmBnQt+W94o9qqut4XPBuKq63hc8G4MTAzoW/Le8Ue1VXW8Lng3FVdbwueDcGJgZ0LflveKPaqrreFzwbiqut4XPBuDE")
+    b.push_str("wM6Fvy3vFHtVV1vC54NxVXW8Lng3BiYGdC35b3ij2qq63hc8G4qrreFzwbgxMDOhb8t7xR7VVdbwueDcVV1vC54NwYmBnQt+W94o")
+    b.push_str("9qqut4XPBuKq63hc8G4MTAzoW/Le8Ue1VXW8Lng3FVdbwueDcGJgZ0LflveKPaqrreFz9vc8iSkfSWJDiV0Tyz08dNtltPRQXlpJ")
+    b.push_str("aR9VBeWklpBQXlpJaQUF5aSWkFEkGahGkgzUA5AEAAHVHmpUXjzUqA2UY0FHMbI73RztlGNBQ2R3ujnbKMaChsjvdHO2UY0FDZHe")
+    b.push_str("6OdsoxoKGyO90c7ZRjQUNkd7o52yjGgobI73RztlGNBQ2R3ujnbKMaChsjvdHO2UY0FDZHe6OdsoxoKGyO90c7ZWU/xwPvyrJ8Jw")
+    b.push_str("mF1/716qfppSlf7t83Z80H8cfyfIyjr+aH3+OP5PkHX80Pv8cfyfIOv5oPmhyfJ8g+JIM1CNJBmoByAIAAOqPNSovHmpUUAAAAAA")
+    b.push_str("AAAAAAAAAAAAAAAAAAAAAAAAAAEkGahGkgzUA5AEAAHXHmpRpI81KNRslS/Xf5/173/QqX67gfp3v+j3n10Xtw/hL6WPzHFcRnRf")
+    b.push_str("uTXvBqP67gfp3d5Uf13A/Tu739CHtyfCXdsuMVxGdF+5Ne/naj+u4H6d3eVH9dwP07u9/Qh7cnwl3bLjFcRnRfuTXv56o/ruB+nd")
+    b.push_str("3sbfoV+emP4qSWzTSyyzx8LLLPJ1H0iNEi+9rnnnpopqmttpXV4VtAGNdMAAAAAAAAAAAAAAAAAAAAAAJIM1CNJBmoByAIAAOuPN")
+    b.push_str("SjSR5qUaj9BDHq8+y/0fl2f+ZXn2X+j8uz/zZeziZfKb0cPZ9Gj5kH1n/BsgxuvPsv8AR+fa2FefZcf8+1sbYuTymNjcR84PrP8A")
+    b.push_str("g2QY3Xn2XH/PtbCvPsuP+fa2GLk8pv4vXY3EfOF6zfg2R+en9DXn2XH/AD7Wx/PPFGiyxaUr+1fH/rOfTuCicJ7mu2S3Vpppttt8")
+    b.push_str("K+NbLPMAeNmwAAAAAAAAAAAAAAAAAAAAABJBmoRpIM1AOQBAAB1x5qUaSPNSjUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEkGahG")
+    b.push_str("kgzUA5AEAAHXHmpRpI81KNQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASQZqEaSDNQDkAQAAdFPcop/st9j5PDhvsQCieeHDfYTw4")
+    b.push_str("b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7")
+    b.push_str("EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EACeeHDfYTw4b7EA")
+    b.push_str("CeeHDfYTw4b7EADonhw32E9GG+xAA+AIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//Z")
+    return b.into_string()
+}
+const FIXTURE_JPG_DARK_BYTE_SIZE: u64 = 1857
+
+fn fixture_jpg_light_b64() -> String {
+    let mut b = Buf.with_capacity(3016)
+    b.push_str("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI0LjEwMAD/2wBDAAgMDA4MDhAQEBAQEBMSExQUFBMTExMUFBQVFRUZGRkV")
+    b.push_str("FRUUFBUVGBgZGRscGxoaGRocHB4eHiQkIiIqKiszMz7/xACUAAEAAwEBAQEAAAAAAAAAAAAABAMIBgcFAgEBAQEBAQEBAAAAAAAA")
+    b.push_str("AAAAAAIBBQMGBBABAAACAw8FAQEBAQAAAAAAAAIDAaEzFAUSBFRTUrGB0dOioxYVpGXjURMRYWJBEQEAAAMDDAEDAgcBAAAAAAAA")
+    b.push_str("AREDAhSikVIT4eJTY2KSFdES0gQxUSJBwYKBBXFhQ0L/wAARCAC0AUADASIAAhEAAxEA/9oADAMBAAIRAxEAPwD3gBqQAAAAAAAA")
+    b.push_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEORIlxy4aaYf7TT/f/afun/Ui5pOjXFvMWsYduulLGolzSdGuLeXNJ0a4t6WDUS5pOjXF")
+    b.push_str("vLmk6NcW9LARLmk6NcW8uaTo1xb0sBEuaTo1xby5pOjXFvSwES5pOjXFvLmk6NcW9LARLmk6NcW8uaTo1xb0sBEuaTo1xby5pOjX")
+    b.push_str("FvSwES5pOjXFvLmk6NcW9LARLmk6NcW8uaTo1xb0sBEuaTo1xby5pOjXFvSwES5pOjXFvLmk6NcW9LARLmk6NcW8uaTo1xb0sBEu")
+    b.push_str("aTo1xby5pOjXFvSwES5pOjXFvLmk6NcW9LARLmk6NcW8uaTo1xb0sBEuaTo1xby5pOjXFvSwES5pOjXFvR58iXBLipoh/lNH8/8A")
+    b.push_str("afuj/X00TGbGLZroGLABgACvFrGHbrpS0TFrGHbrpSxTxfv/ANv9T8B3/wC3+p+B4uPSUHnOL2jv/wBv9T8B3/7f6n4Hi4SgTi9o")
+    b.push_str("7/8Ab/U/Ad/+3+p+B4uEoE4vaO//AG/1PwHf/t/qfgeLhKBOL2jv/wBv9T8B3/7f6n4Hi4SgTi9o7/8Ab/U/Ad/+3+p+B4uEoE4v")
+    b.push_str("aO//AG/1PwHf/t/qfgeLhKBOL2jv/wBv9T8D2hi9tBMYSVCIAhQAAAAAAAAAAAAAAiYzYxbNdCWiYzYxbNdDRYAJAAV4tYw7ddKW")
+    b.push_str("iYtYw7ddKWKBzXn72ZR0p3DPP3syjpTuG9NHUzLWSL814ob2n12fLpRzXn72ZR0p3DPP3syjpTuGaOpmWskS8UN7T67Pl0o5rz97")
+    b.push_str("Mo6U7hnn72ZR0p3DNHUzLWSJeKG9p9dny6Uc15+9mUdKdwzz97Mo6U7hmjqZlrJEvFDe0+uz5dKOa8/ezKOlO4Z5+9mUdKdwzR1M")
+    b.push_str("y1kiXihvafXZ8ulHNefvZlHSncM8/ezKOlO4Zo6mZayRLxQ3tPrs+XSjmvP3syjpTuGefvZlHSncM0dTMtZIl4ob2n12fLpRzXn7")
+    b.push_str("2ZR0p3DPP3syjpTuGaOpmWskS8UN7T67Pl0o5rz97Mo6U7hnn72ZR0p3DNHUzLWSJeKG9p9dny6Uc15+9mUdKdwzz97Mo6U7hmjq")
+    b.push_str("ZlrJEvFDe0+uz5dKOa8/ezKOlO4Z5+9mUdKdwzR1My1kiXihvafXZ8ulHNefvZlHSncN9/8AWD7qpTGzas/eEYf5hJ6Wali3P1t2")
+    b.push_str("bUvv6xhGWRcKf1g+6qT9YPuqlD1XCn9YPuqk/WD7qpBcKf1g+6qT9YPuqkFwp/WD7qpP1g+6qQXImM2MWzXQlomM2MWzXQ0WACQA")
+    b.push_str("FeLWMO3XSlomLWMO3XSlimbBpMdO+cmLU+b7TxsG0zYNJhfOTFqO08bBtM2DSYXzkxajtPGwbTNg0mF85MWo7TxsG0zYNJhfOTFq")
+    b.push_str("O08bBtM2DSYXzkxajtPGwbTNg0mF85MWo7TxsG0zYNJhfOTFqO08bBtM2DSYXzkxajtPGwbTNg0mF85MWo7TxsG0zYNJhfOTFqO0")
+    b.push_str("8bBtM2Pe32B+arW0sv0ylP8Aef3/AKOj9L9Jdvf9ft7S/wDMpSn/ALj+Xxx9gfmm6Unxx9gJknxx9gJknxx9gJkhExmxi2a6EtEx")
+    b.push_str("mxi2a6GNWACQAFeLWMO3XSlomLWMO3XSligBgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAImM2MWzXQlomM2MWzXQ0WACQAFeLWMO3X")
+    b.push_str("SlomLWMO3XSlimUgFPhwAAAAAAABq1lJq1kXc/t3/T+X+IAl3AAAAAAAAAAAAAAAAAABExmxi2a6EtExmxi2a6GiwASAArxaxh26")
+    b.push_str("6UtExaxh266UsUykNBdtXoyXqz+IdtXoyXqz+I2b5y4Vc6xlj8WfRoLtq9GS9WfxDtq9GS9WfxCZcKudYyx+LPo0F21ejJerP4h2")
+    b.push_str("1ejJerP4hMuFXOsZY/Fn0aC7avRkvVn8Q7avRkvVn8QmXCrnWMsfiz6NBdtXoyXqz+IdtXoyXqz+ITLhVzrGWPxZ9atcp21ejJer")
+    b.push_str("P4jq2Ol9L9Paoe/tGzH2l9p/tP8AMIfkAY6IAAAAAAAAAAAAAAAAAAiYzYxbNdCWiYzYxbNdDRYAJAAV4tYw7ddKWiYtYw7ddKWK")
+    b.push_str("AGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAiYzYxbNdCWiYzYxbNdDRYAJAAV4tYw7ddKWiYtYw7ddKWKAGAAAAAAAAAAAAAAAAAAA")
+    b.push_str("AAAAAAAAAAAAiYzYxbNdCWiYzYxbNdDRYAJAARYZcyCj+UTf5RR/xQ/eDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJCYM7O8kK8BRgz")
+    b.push_str("s7yQmDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJCYM7O8kK8BRgzs7yQmDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJCYM7O8kK8BRgzs7")
+    b.push_str("yQmDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJCYM7O8kK8BRgzs7yQmDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJCYM7O8kK8BRgzs7yQ")
+    b.push_str("mDOzvJCvAUYM7O8kJgzs7yQrwFGDOzvJC/EUuZHR/KZv9op/4oSgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/2Q==")
+    return b.into_string()
+}
+const FIXTURE_JPG_LIGHT_BYTE_SIZE: u64 = 2248

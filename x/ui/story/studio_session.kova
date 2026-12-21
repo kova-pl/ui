@@ -1,0 +1,740 @@
+//! Pure-Kova state and CLI session orchestration for the native Storybook executable.
+package x.ui.story.studio_session
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_f64, fmt_i64, fmt_u64}
+import std.fs.{OsFs}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_slice, contains, starts_with}
+import x.ui.story.catalog.{
+    CATALOG_HEIGHT,
+    CATALOG_WIDTH,
+    build_catalog,
+    render_button_cluster_scene,
+    render_command_palette_scene,
+    render_data_grid_scene,
+    render_shader_viewport_scene,
+    render_story_variant,
+}
+import x.ui.story.codec.{
+    ApngClipBuilder,
+    RgbaCanvas,
+    encode_jpeg_rgba,
+    encode_png_rgba,
+}
+import x.ui.story.offscreen.{CaptureBackend}
+import x.ui.story.report_html.{build_verification_html}
+import x.ui.story.report_model.{
+    HtmlReportOptions,
+    ReportOverlayRect,
+    ReportStory,
+}
+import x.ui.story.runner.{
+    StudioVerifyConfig,
+    format_ax_tree_summary,
+    suite_for_catalog,
+}
+import x.ui.story.spec.{ControlKind}
+
+pub struct StudioOptions {
+    pub help: bool,
+    pub list: bool,
+    pub json: bool,
+    pub play: bool,
+    pub inspect: bool,
+    pub interactive: bool,
+    pub dir_mode: bool,
+    pub story: String,
+    pub theme: String,
+    pub backend: String,
+    pub viewport: String,
+    pub png_path: String,
+    pub jpg_path: String,
+    pub apng_path: String,
+    pub html_path: String,
+    pub commands: String,
+    pub controls: Vec[String],
+}
+
+pub struct StudioSession {
+    pub theme: String,
+    pub viewport: String,
+    pub story_filter: String,
+}
+
+pub fn default_options() -> StudioOptions {
+    return StudioOptions {
+        help: false,
+        list: false,
+        json: false,
+        play: false,
+        inspect: false,
+        interactive: false,
+        dir_mode: false,
+        story: "",
+        theme: "dark",
+        backend: "auto",
+        viewport: "desktop",
+        png_path: "",
+        jpg_path: "",
+        apng_path: "",
+        html_path: "",
+        commands: "",
+        controls: Vec[String].new(),
+    }
+}
+
+pub fn parse_args(args: Vec[String]) -> StudioOptions {
+    let mut out = default_options()
+    let slice = args.as_slice()
+    let mut i: i64 = 0
+    while i < slice.len() {
+        let arg = slice[i]
+        if arg == "--help" || arg == "-h" { out.help = true }
+        else if arg == "--list" { out.list = true }
+        else if arg == "--json" { out.json = true }
+        else if arg == "--play" { out.play = true }
+        else if arg == "--inspect" { out.inspect = true }
+        else if arg == "--interactive" { out.interactive = true }
+        else if arg == "--dir-mode" { out.dir_mode = true }
+        else if arg == "--story" && i + 1 < slice.len() { i += 1; out.story = slice[i] }
+        else if arg == "--theme" && i + 1 < slice.len() { i += 1; out.theme = slice[i] }
+        else if arg == "--backend" && i + 1 < slice.len() { i += 1; out.backend = slice[i] }
+        else if arg == "--viewport" && i + 1 < slice.len() { i += 1; out.viewport = slice[i] }
+        else if arg == "--control" && i + 1 < slice.len() { i += 1; out.controls.push(slice[i]) }
+        else if arg == "--commands" && i + 1 < slice.len() { i += 1; out.commands = slice[i] }
+        else if arg == "--export-png" && i + 1 < slice.len() { i += 1; out.png_path = slice[i] }
+        else if arg == "--export-jpg" && i + 1 < slice.len() { i += 1; out.jpg_path = slice[i] }
+        else if arg == "--export-apng" && i + 1 < slice.len() { i += 1; out.apng_path = slice[i] }
+        else if (arg == "--export-html" || arg == "--out") && i + 1 < slice.len() { i += 1; out.html_path = slice[i] }
+        i += 1
+    }
+    return out
+}
+
+pub fn usage() -> String {
+    return "kova-studio [options]\n  --list [--json]\n  --story <id> [--theme dark|light] [--backend sw|gpu|auto] [--viewport compact|desktop|wide]\n  --control <key=value> [--inspect] [--play]\n  --export-png <path> --export-jpg <path> --export-apng <path>\n  --export-html <path> [--dir-mode]\n  --interactive [--commands <cmd1;cmd2;quit>]\n"
+}
+
+fn copy_slice(src: []u8) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return out
+}
+
+fn copy_strings(src: []String) -> Vec[String] {
+    let mut out = Vec[String].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return out
+}
+
+fn find_last_slash(path: String) -> i64 {
+    let mut i: i64 = path.len() - 1
+    while i >= 0 {
+        if byte_at(path, i) == 47 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn trim_ascii(text: String) -> String {
+    let mut start: i64 = 0
+    let mut end: i64 = text.len()
+    while start < end {
+        let ch = byte_at(text, start)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let ch = byte_at(text, end - 1)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    return byte_slice(text, start, end)
+}
+
+fn split_semicolon(text: String) -> Vec[String] {
+    let mut parts = Vec[String].new()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= text.len() {
+        let at_end = i == text.len()
+        if at_end || byte_at(text, i) == 59 {
+            let item = trim_ascii(byte_slice(text, start, i))
+            if item.len() > 0 {
+                parts.push(item)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return parts
+}
+
+fn control_kind_name(kind: ControlKind) -> String {
+    return match kind {
+        .Bool => "bool",
+        .Text => "text",
+        .Choice => "choice",
+        .IntRange => "int_range",
+    }
+}
+
+pub fn resolve_backend(backend: String) -> CaptureBackend {
+    if backend == "sw" || backend == "software" || backend == "software-reference" {
+        return CaptureBackend.SoftwareReference
+    }
+    if backend == "gpu" || backend == "gpu-offscreen" {
+        return CaptureBackend.GpuOffscreen
+    }
+    return CaptureBackend.Auto
+}
+
+pub fn viewport_dimensions(viewport: String) -> String {
+    if viewport == "compact" { return "390x844" }
+    if viewport == "wide" { return "1440x900" }
+    return "1280x800"
+}
+
+pub fn is_dark_theme(theme: String) -> bool {
+    return theme != "light"
+}
+
+pub fn selected_story(options: StudioOptions) -> String {
+    if options.story != "" { return resolve_story_id(options.story) }
+    return "kit/action-button-cluster"
+}
+
+pub fn resolve_story_id(query: String) -> String {
+    if query == "" { return "kit/action-button-cluster" }
+    let registry = build_catalog()
+    let stories = registry.stories.as_slice()
+    let mut i: i64 = 0
+    while i < stories.len() {
+        if stories[i].id == query { return stories[i].id }
+        i += 1
+    }
+    let glob_hits = registry.filter_by_glob(query)
+    if glob_hits.len() > 0 {
+        return glob_hits.as_slice()[0].id
+    }
+    let sub_hits = registry.filter_by_substring(query)
+    if sub_hits.len() > 0 {
+        return sub_hits.as_slice()[0].id
+    }
+    return query
+}
+
+fn verify_config_for(story_filter: String, options: StudioOptions) -> StudioVerifyConfig {
+    let mut cfg = StudioVerifyConfig.default()
+    cfg.story_filter = story_filter
+    cfg.backend = resolve_backend(options.backend)
+    cfg.single_file = !options.dir_mode
+    return cfg
+}
+
+@io
+fn write_bytes_data(path: String, data: Bytes) -> bool {
+    let slash = find_last_slash(path)
+    let root = if slash > 0 { byte_slice(path, 0, slash) } else if slash == 0 { "/" } else { "." }
+    let name = if slash >= 0 { byte_slice(path, slash + 1, path.len()) } else { path }
+    if name.len() == 0 { return false }
+
+    let mut target_name = name
+    let fs = OsFs.open(root) catch {
+        // On macOS, /tmp is a symlink to /private/tmp which OsFs.open rejects.
+        if root == "/tmp" {
+            OsFs.open("/private/tmp") catch { return false }
+        } else if starts_with(root, "/tmp/") && root.len() > 5 {
+            let sub = byte_slice(root, 5, root.len())
+            let priv_root = OsFs.open("/private/tmp") catch { return false }
+            let _ = priv_root.mkdir_all(sub)
+            target_name = sub + "/" + name
+            priv_root
+        } else if starts_with(root, "/private/tmp/") && root.len() > 13 {
+            let sub = byte_slice(root, 13, root.len())
+            let priv_root = OsFs.open("/private/tmp") catch { return false }
+            let _ = priv_root.mkdir_all(sub)
+            target_name = sub + "/" + name
+            priv_root
+        } else {
+            return false
+        }
+    }
+    let result = fs.write_bytes_atomic(target_name, move data)
+    fs.destroy()
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+@io
+pub fn write_bytes(path: String, bytes: Vec[u8]) -> bool {
+    let mut data = Bytes.new()
+    let _ = data.append_bytes(bytes.as_slice())
+    return write_bytes_data(path, move data)
+}
+
+@io
+fn write_text_file(path: String, content: String) -> bool {
+    let mut bytes = Bytes.new()
+    let _ = bytes.append_bytes(content.as_bytes())
+    return write_bytes_data(path, move bytes)
+}
+
+pub fn list_output(json: bool) -> String {
+    let registry = build_catalog()
+    let stories = registry.stories.as_slice()
+    if !json {
+        let mut b = Buf.with_capacity(1024)
+        let mut prev_group = ""
+        let mut i: i64 = 0
+        while i < stories.len() {
+            if stories[i].group != prev_group {
+                b.push_str(stories[i].group)
+                b.push_str("\n")
+                prev_group = stories[i].group
+            }
+            b.push_str("  ")
+            b.push_str(stories[i].id)
+            b.push_str(" — ")
+            b.push_str(stories[i].title)
+            b.push_str(" [")
+            b.push_str(stories[i].capture_backend_hint)
+            b.push_str("]\n")
+            i += 1
+        }
+        return b.into_string()
+    }
+
+    let mut jb = JsonBuilder.new()
+    jb.begin_array()
+    let mut i: i64 = 0
+    while i < stories.len() {
+        jb.begin_object()
+        jb.field_str("group", stories[i].group)
+        jb.field_str("id", stories[i].id)
+        jb.field_str("title", stories[i].title)
+        jb.field_str("description", stories[i].description)
+        jb.begin_field_array("tags")
+        let tags = stories[i].tags.as_slice()
+        let mut ti: i64 = 0
+        while ti < tags.len() {
+            jb.elem_str(tags[ti])
+            ti += 1
+        }
+        jb.end_array()
+        jb.begin_field_array("controls")
+        let ctrls = stories[i].controls.as_slice()
+        let mut ci: i64 = 0
+        while ci < ctrls.len() {
+            jb.begin_object()
+            jb.field_str("id", ctrls[ci].id)
+            jb.field_str("label", ctrls[ci].label)
+            jb.field_str("kind", control_kind_name(ctrls[ci].kind))
+            jb.end_object()
+            ci += 1
+        }
+        jb.end_array()
+        jb.field_str("backend", stories[i].capture_backend_hint)
+        jb.end_object()
+        i += 1
+    }
+    jb.end_array()
+    return jb.finish()
+}
+
+pub fn render_story_apng(story_id: String, dark: bool) -> Vec[u8] {
+    let id = resolve_story_id(story_id)
+    let mut clip = ApngClipBuilder.new(CATALOG_WIDTH, CATALOG_HEIGHT, 0)
+    if id == "kit/action-button-cluster" {
+        let mut fi: i64 = 0
+        while fi < 4 {
+            let frame = render_button_cluster_scene(dark, fi)
+            let _ = clip.add_frame(copy_slice(frame.pixels.as_slice()), 55, 100)
+            fi += 1
+        }
+    } else if id == "workbench/command-palette" {
+        let mut fi: i64 = 0
+        while fi < 4 {
+            let frame = render_command_palette_scene(dark, fi)
+            let _ = clip.add_frame(copy_slice(frame.pixels.as_slice()), 60, 100)
+            fi += 1
+        }
+    } else if id == "gpu/shader-viewport-probe" {
+        let mut fi: i64 = 0
+        while fi < 5 {
+            let frame = render_shader_viewport_scene(dark, fi)
+            let _ = clip.add_frame(copy_slice(frame.pixels.as_slice()), 24, 100)
+            fi += 1
+        }
+    } else if id == "surfaces/data-grid-virtual" {
+        let base_c = render_data_grid_scene(dark, false)
+        let act_c = render_data_grid_scene(dark, true)
+        let _ = clip.add_frame(copy_slice(base_c.pixels.as_slice()), 65, 100)
+        let _ = clip.add_frame(copy_slice(act_c.pixels.as_slice()), 65, 100)
+    } else {
+        let primary = render_story_variant(id, dark)
+        let alt = render_story_variant(id, !dark)
+        let _ = clip.add_frame(copy_slice(primary.pixels.as_slice()), 75, 100)
+        let _ = clip.add_frame(copy_slice(alt.pixels.as_slice()), 75, 100)
+    }
+    return clip.build() catch { Vec[u8].new() }
+}
+
+pub fn build_report_html(options: StudioOptions) -> String {
+    let filter = if options.story == "" {
+        "*"
+    } else if contains(options.story, "*") {
+        options.story
+    } else {
+        resolve_story_id(options.story)
+    }
+    let cfg = verify_config_for(filter, options)
+    let suite = suite_for_catalog(cfg)
+    let mut html_opts = if options.dir_mode {
+        HtmlReportOptions.dir_mode()
+    } else {
+        HtmlReportOptions.default()
+    }
+    html_opts.default_theme = if is_dark_theme(options.theme) { "dark" } else { "light" }
+    return build_verification_html(suite, html_opts)
+}
+
+fn format_overlay_coords(overlays: []ReportOverlayRect, frame_idx: i64) -> String {
+    let mut i: i64 = 0
+    while i < overlays.len() {
+        if overlays[i].frame_index == frame_idx {
+            return "(" + fmt_i64(builtin.lossy_to[i64](overlays[i].x)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].y)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].w)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].h)) + ")"
+        }
+        i += 1
+    }
+    i = 0
+    while i < overlays.len() {
+        if overlays[i].frame_index < 0 {
+            return "(" + fmt_i64(builtin.lossy_to[i64](overlays[i].x)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].y)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].w)) + "," + fmt_i64(builtin.lossy_to[i64](overlays[i].h)) + ")"
+        }
+        i += 1
+    }
+    return "(0,0," + fmt_i64(CATALOG_WIDTH) + "," + fmt_i64(CATALOG_HEIGHT) + ")"
+}
+
+fn format_controls_line(story_id: String, overrides: []String) -> String {
+    let registry = build_catalog()
+    let specs = registry.stories.as_slice()
+    let mut b = Buf.with_capacity(256)
+    b.push_str("Controls: [")
+    let mut first = true
+    let mut si: i64 = 0
+    while si < specs.len() {
+        if specs[si].id == story_id {
+            let ctrls = specs[si].controls.as_slice()
+            let mut ci: i64 = 0
+            while ci < ctrls.len() {
+                if !first { b.push_str(", ") }
+                first = false
+                b.push_str(ctrls[ci].id)
+                b.push_str(":")
+                b.push_str(control_kind_name(ctrls[ci].kind))
+                ci += 1
+            }
+            break
+        }
+        si += 1
+    }
+    b.push_str("]")
+    if overrides.len() > 0 {
+        b.push_str(" overrides=[")
+        let mut oi: i64 = 0
+        while oi < overrides.len() {
+            if oi > 0 { b.push_str(", ") }
+            b.push_str(overrides[oi])
+            oi += 1
+        }
+        b.push_str("]")
+    }
+    b.push_str("\n")
+    return b.into_string()
+}
+
+pub fn inspect_story(options: StudioOptions) -> String {
+    let id = selected_story(options)
+    let suite = suite_for_catalog(verify_config_for(id, options))
+    let stories = suite.stories.as_slice()
+    if stories.len() == 0 {
+        return "Story not found: " + id + "\n"
+    }
+    let mut b = Buf.with_capacity(1024)
+    b.push_str("Story: ")
+    b.push_str(stories[0].id)
+    b.push_str(" (")
+    b.push_str(stories[0].group)
+    b.push_str(") — ")
+    b.push_str(stories[0].title)
+    b.push_str("\n")
+    b.push_str("Status: ")
+    b.push_str(stories[0].status.as_str())
+    b.push_str(" | Capture: ")
+    b.push_str(stories[0].capture_kind.as_str())
+    b.push_str(" | Theme: ")
+    b.push_str(if is_dark_theme(options.theme) { "dark" } else { "light" })
+    b.push_str(" | Viewport: ")
+    b.push_str(options.viewport)
+    b.push_str(" (")
+    b.push_str(viewport_dimensions(options.viewport))
+    b.push_str(")\n")
+
+    b.push_str(format_controls_line(stories[0].id, options.controls.as_slice()))
+
+    b.push_str("VirtualAX: ")
+    b.push_str(fmt_u64(builtin.to[u64](stories[0].telemetry.virtual_ax_count)))
+    b.push_str("\n")
+    b.push_str(format_ax_tree_summary(stories[0]))
+
+    let a11y_ok = stories[0].telemetry.error_count == 0 && stories[0].telemetry.warning_count == 0
+    b.push_str("APCA/W1301-W1306: ")
+    if a11y_ok {
+        b.push_str("pass")
+    } else {
+        b.push_str("fail (errors=")
+        b.push_str(fmt_u64(builtin.to[u64](stories[0].telemetry.error_count)))
+        b.push_str(", warnings=")
+        b.push_str(fmt_u64(builtin.to[u64](stories[0].telemetry.warning_count)))
+        b.push_str(")")
+    }
+    b.push_str(" | apca_lc=")
+    b.push_str(fmt_f64(stories[0].telemetry.apca_lc))
+    b.push_str("\n")
+
+    let diags = stories[0].diagnostics.as_slice()
+    let mut di: i64 = 0
+    while di < diags.len() {
+        b.push_str("  [")
+        b.push_str(diags[di].severity)
+        b.push_str("] ")
+        b.push_str(diags[di].code)
+        b.push_str(" (")
+        b.push_str(diags[di].node_key)
+        b.push_str("): ")
+        b.push_str(diags[di].message)
+        b.push_str("\n")
+        di += 1
+    }
+
+    if stories[0].diff.has_diff {
+        b.push_str("GoldenDiff: changed=")
+        b.push_str(fmt_u64(stories[0].diff.changed_pixels))
+        b.push_str("/")
+        b.push_str(fmt_u64(stories[0].diff.total_pixels))
+        b.push_str(" max_delta=")
+        b.push_str(fmt_u64(builtin.to[u64](stories[0].diff.max_channel_delta)))
+        b.push_str(" mae=")
+        b.push_str(fmt_f64(stories[0].diff.mae))
+        b.push_str("\n")
+    }
+
+    b.push_str("OBS: layout_us=")
+    b.push_str(fmt_u64(stories[0].telemetry.layout_us))
+    b.push_str(" paint_us=")
+    b.push_str(fmt_u64(stories[0].telemetry.paint_us))
+    b.push_str(" arena_peak_kb=")
+    b.push_str(fmt_u64(stories[0].telemetry.arena_peak_kb))
+    b.push_str(" variants=")
+    b.push_str(fmt_i64(stories[0].variants.len()))
+    b.push_str(" play_clips=")
+    b.push_str(fmt_i64(stories[0].play_clips.len()))
+    b.push_str(" video_clips=")
+    b.push_str(fmt_i64(stories[0].video_clips.len()))
+    b.push_str("\n")
+    return b.into_string()
+}
+
+pub fn play_story(options: StudioOptions) -> String {
+    let id = selected_story(options)
+    let suite = suite_for_catalog(verify_config_for(id, options))
+    let stories = suite.stories.as_slice()
+    if stories.len() == 0 {
+        return "Story not found: " + id + "\n"
+    }
+    let overlays = stories[0].overlays.as_slice()
+    let clips = stories[0].play_clips.as_slice()
+    let mut b = Buf.with_capacity(1024)
+    let telem = "ax=" + fmt_u64(builtin.to[u64](stories[0].telemetry.virtual_ax_count)) + ",layout_us=" + fmt_u64(stories[0].telemetry.layout_us) + ",paint_us=" + fmt_u64(stories[0].telemetry.paint_us)
+
+    if clips.len() > 0 {
+        let frames = clips[0].frames.as_slice()
+        b.push_str("PlayClip: ")
+        b.push_str(clips[0].id)
+        b.push_str(" — ")
+        b.push_str(clips[0].label)
+        b.push_str(" (")
+        b.push_str(fmt_i64(frames.len()))
+        b.push_str(" frames, ")
+        b.push_str(fmt_u64(clips[0].total_duration_ms))
+        b.push_str("ms)\n")
+        let mut fi: i64 = 0
+        while fi < frames.len() {
+            b.push_str("step ")
+            b.push_str(fmt_u64(builtin.to[u64](frames[fi].index)))
+            b.push_str(" [")
+            b.push_str(fmt_u64(frames[fi].timestamp_ms))
+            b.push_str("ms/+")
+            b.push_str(fmt_u64(builtin.to[u64](frames[fi].duration_ms)))
+            b.push_str("ms] ")
+            b.push_str(frames[fi].action_caption)
+            b.push_str(" | status=")
+            b.push_str(stories[0].status.as_str())
+            b.push_str(" overlay=")
+            b.push_str(format_overlay_coords(overlays, fi))
+            b.push_str(" telemetry=")
+            b.push_str(telem)
+            b.push_str("\n")
+            fi += 1
+        }
+        return b.into_string()
+    }
+
+    b.push_str("step 0 snapshot: ")
+    b.push_str(stories[0].status.as_str())
+    b.push_str(" overlay=")
+    b.push_str(format_overlay_coords(overlays, -1))
+    b.push_str(" telemetry=")
+    b.push_str(telem)
+    b.push_str("\n")
+    return b.into_string()
+}
+
+pub fn scripted_commands(commands: String, options: StudioOptions) -> String {
+    let mut cur = StudioOptions {
+        help: options.help,
+        list: options.list,
+        json: options.json,
+        play: options.play,
+        inspect: options.inspect,
+        interactive: options.interactive,
+        dir_mode: options.dir_mode,
+        story: options.story,
+        theme: options.theme,
+        backend: options.backend,
+        viewport: options.viewport,
+        png_path: options.png_path,
+        jpg_path: options.jpg_path,
+        apng_path: options.apng_path,
+        html_path: options.html_path,
+        commands: options.commands,
+        controls: copy_strings(options.controls.as_slice()),
+    }
+    let parts = split_semicolon(commands)
+    let cmds = parts.as_slice()
+    let mut b = Buf.with_capacity(1024)
+    let mut i: i64 = 0
+    while i < cmds.len() {
+        let cmd = cmds[i]
+        if cmd == "list" {
+            b.push_str(list_output(false))
+        } else if cmd == "list json" {
+            b.push_str(list_output(true))
+            b.push_str("\n")
+        } else if starts_with(cmd, "search ") {
+            let q = trim_ascii(byte_slice(cmd, 7, cmd.len()))
+            let registry = build_catalog()
+            let hits = registry.filter_by_substring(q)
+            let hs = hits.as_slice()
+            b.push_str("search: ")
+            b.push_str(q)
+            b.push_str(" (")
+            b.push_str(fmt_i64(hs.len()))
+            b.push_str(" matches)\n")
+            let mut hi: i64 = 0
+            while hi < hs.len() {
+                b.push_str("  ")
+                b.push_str(hs[hi].id)
+                b.push_str("\n")
+                hi += 1
+            }
+        } else if starts_with(cmd, "select ") {
+            let target = trim_ascii(byte_slice(cmd, 7, cmd.len()))
+            cur.story = resolve_story_id(target)
+            b.push_str("selected: ")
+            b.push_str(cur.story)
+            b.push_str("\n")
+        } else if starts_with(cmd, "theme ") {
+            let t = trim_ascii(byte_slice(cmd, 6, cmd.len()))
+            cur.theme = if t == "light" { "light" } else { "dark" }
+            b.push_str("theme: ")
+            b.push_str(cur.theme)
+            b.push_str("\n")
+        } else if starts_with(cmd, "viewport ") {
+            let v = trim_ascii(byte_slice(cmd, 9, cmd.len()))
+            cur.viewport = v
+            b.push_str("viewport: ")
+            b.push_str(cur.viewport)
+            b.push_str(" (")
+            b.push_str(viewport_dimensions(cur.viewport))
+            b.push_str(")\n")
+        } else if starts_with(cmd, "set ") {
+            let kv = trim_ascii(byte_slice(cmd, 4, cmd.len()))
+            cur.controls.push(kv)
+            b.push_str("control: ")
+            b.push_str(kv)
+            b.push_str("\n")
+        } else if cmd == "inspect" {
+            b.push_str(inspect_story(cur))
+        } else if cmd == "play" {
+            b.push_str(play_story(cur))
+        } else if cmd == "quit" || cmd == "exit" {
+            b.push_str("quit\n")
+            break
+        }
+        i += 1
+    }
+    return b.into_string()
+}
+
+@io
+pub fn export_media(options: StudioOptions) -> String {
+    let id = selected_story(options)
+    let dark = is_dark_theme(options.theme)
+    let canvas = render_story_variant(id, dark)
+    if options.png_path != "" {
+        let png = encode_png_rgba(copy_slice(canvas.pixels.as_slice()), canvas.width, canvas.height) catch { Vec[u8].new() }
+        if png.len() == 0 || !write_bytes(options.png_path, png) { return "failed to write PNG" }
+    }
+    if options.jpg_path != "" {
+        let jpg = encode_jpeg_rgba(copy_slice(canvas.pixels.as_slice()), canvas.width, canvas.height, 84) catch { Vec[u8].new() }
+        if jpg.len() == 0 || !write_bytes(options.jpg_path, jpg) { return "failed to write JPEG" }
+    }
+    if options.apng_path != "" {
+        let apng = render_story_apng(id, dark)
+        if apng.len() == 0 || !write_bytes(options.apng_path, apng) { return "failed to write APNG" }
+    }
+    if options.html_path != "" {
+        let html = build_report_html(options)
+        if html.len() == 0 || !write_text_file(options.html_path, html) { return "failed to write HTML" }
+    }
+    let label = if options.story == "" && options.png_path == "" && options.jpg_path == "" && options.apng_path == "" && options.html_path != "" {
+        "catalog"
+    } else {
+        id
+    }
+    return "exported " + label + " (theme=" + (if dark { "dark" } else { "light" }) + ")"
+}
+
+impl StudioSession {
+    pub fn new() -> StudioSession {
+        return StudioSession { theme: "dark", viewport: "desktop", story_filter: "" }
+    }
+}
