@@ -650,12 +650,15 @@ pub type FontCacheKey = u64
 
 const DEFAULT_FONT_SIZE_PT: f32 = 14.0
 const DEFAULT_DPI_SCALE: f32 = 1.0
+const MAX_FINITE_F32: f32 = 3.4028234663852886e38
+const F32_EXACT_INT_MIN: f32 = 8388608.0
+const U64_SAFE_QUANT_LIMIT: f32 = 9223372036854775808.0
 
 @pure
 @no_alloc
 @no_suspend
 fn is_finite_f32(value: f32) -> bool {
-    return value == value && (value - value) == 0.0
+    return (builtin.bitcast[u32](value) & 0x7f800000) != 0x7f800000
 }
 
 @pure
@@ -681,11 +684,58 @@ fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
 @pure
 @no_alloc
 @no_suspend
-fn clamp_min_finite_f32(value: f32, min_value: f32) -> f32 {
-    if is_finite_f32(value) && value >= min_value {
-        return value
+fn effective_font_px(safe_size_pt: f32, safe_dpi_scale: f32) -> f32 {
+    let raw: f32 = safe_size_pt * safe_dpi_scale
+    if raw != raw {
+        return DEFAULT_FONT_SIZE_PT
     }
-    return min_value
+    if !is_finite_f32(raw) {
+        return if raw > 0.0 { MAX_FINITE_F32 } else { DEFAULT_FONT_SIZE_PT }
+    }
+    return if raw >= 0.0 { raw } else { DEFAULT_FONT_SIZE_PT }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn round_grid_metric_px(raw: f32) -> f32 {
+    if raw != raw {
+        return 1.0
+    }
+    if !is_finite_f32(raw) {
+        return if raw > 0.0 { MAX_FINITE_F32 } else { 1.0 }
+    }
+    if raw <= 0.5 {
+        return 1.0
+    }
+    if raw >= F32_EXACT_INT_MIN {
+        return raw
+    }
+    return builtin.lossy_to[f32](builtin.lossy_to[i32](raw + 0.5))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sanitize_non_neg_metric_px(value: f32) -> f32 {
+    if value != value || value <= 0.0 {
+        return 0.0
+    }
+    if !is_finite_f32(value) {
+        return MAX_FINITE_F32
+    }
+    return value
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn quantize_font_axis(safe_value: f32, scale: f32) -> u64 {
+    let scaled: f32 = safe_value * scale + 0.5
+    if is_finite_f32(scaled) && scaled >= 0.0 && scaled < U64_SAFE_QUANT_LIMIT {
+        return builtin.lossy_to[u64](scaled)
+    }
+    return 0x8000000000000000 | builtin.lossy_to[u64](builtin.bitcast[u32](safe_value))
 }
 
 fn compute_font_cache_key_parts(
@@ -722,8 +772,8 @@ fn compute_font_cache_key_parts(
         h = (h ^ builtin.lossy_to[u64](fi + 17)).wrapping_mul(prime)
         fi += 1
     }
-    let q_size = builtin.lossy_to[u64](safe_size_pt * 64.0 + 0.5)
-    let q_scale = builtin.lossy_to[u64](safe_dpi_scale * 1024.0 + 0.5)
+    let q_size = quantize_font_axis(safe_size_pt, 64.0)
+    let q_scale = quantize_font_axis(safe_dpi_scale, 1024.0)
     let style_bits: u64 = (builtin.lossy_to[u64](weight) << 2) |
         (if italic { 2 } else { 0 }) |
         (if monospace { 1 } else { 0 })
@@ -883,18 +933,17 @@ impl FontInstance {
         let st = unsafe { *self.ptr }
         let safe_size_pt = sanitize_font_size_pt(st.size_pt)
         let safe_dpi_scale = sanitize_dpi_scale(st.dpi_scale)
-        let raw_eff_px = safe_size_pt * safe_dpi_scale
-        let eff_px = if is_finite_f32(raw_eff_px) && raw_eff_px > 0.0 { raw_eff_px } else { DEFAULT_FONT_SIZE_PT }
+        let eff_px = effective_font_px(safe_size_pt, safe_dpi_scale)
         let factor = family_metric_factor(st.primary_family, st.monospace)
-        let cw = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * factor + 0.5))
-        let ch = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * 1.35 + 0.5))
-        let base = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * 1.05 + 0.5))
+        let cw = round_grid_metric_px(eff_px * factor)
+        let ch = round_grid_metric_px(eff_px * 1.35)
+        let base = round_grid_metric_px(eff_px * 1.05)
         return FontGridMetrics {
             cache_key: st.cache_key,
             instance_generation: st.instance_generation,
-            cell_w_px: clamp_min_finite_f32(cw, 1.0),
-            cell_h_px: clamp_min_finite_f32(ch, 1.0),
-            baseline_px: clamp_min_finite_f32(base, 1.0),
+            cell_w_px: cw,
+            cell_h_px: ch,
+            baseline_px: base,
             dpi_scale: safe_dpi_scale,
         }
     }
@@ -925,16 +974,19 @@ impl FontInstance {
         }
         let safe_size_pt = sanitize_font_size_pt(st.size_pt)
         let safe_dpi_scale = sanitize_dpi_scale(st.dpi_scale)
-        let raw_eff = safe_size_pt * safe_dpi_scale
-        let eff = if is_finite_f32(raw_eff) && raw_eff > 0.0 { raw_eff } else { DEFAULT_FONT_SIZE_PT }
-        let raw_adv = if st.monospace {
+        let eff = effective_font_px(safe_size_pt, safe_dpi_scale)
+        let raw_adv: f32 = if cols == 0 {
+            0.0
+        } else if st.monospace {
             gm.cell_w_px * builtin.lossy_to[f32](cols)
+        } else if cols >= 2 {
+            eff * 1.0
         } else {
-            if cols == 0 { 0.0 } else if cols >= 2 { eff * 1.0 } else { eff * 0.54 }
+            eff * 0.54
         }
-        let adv = clamp_min_finite_f32(raw_adv, 0.0)
-        let height_px = clamp_min_finite_f32(gm.cell_h_px, 0.0)
-        let baseline_px = clamp_min_finite_f32(gm.baseline_px, 0.0)
+        let adv = sanitize_non_neg_metric_px(raw_adv)
+        let height_px = sanitize_non_neg_metric_px(gm.cell_h_px)
+        let baseline_px = sanitize_non_neg_metric_px(gm.baseline_px)
         st.cached_entries += 1
         unsafe { *self.ptr = st }
         return ClusterGlyphRun {
