@@ -215,8 +215,9 @@ if (out_cols) *out_cols = (uint16_t)(csbi.srWindow.Right - csbi.srWindow.Left + 
 if (out_rows) *out_rows = (uint16_t)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1); return true; }
 ptrdiff_t kova_pal_tty_read(uint8_t* dst, size_t max_len) { DWORD got = 0;
 return ReadFile(GetStdHandle(STD_INPUT_HANDLE), dst, (DWORD)max_len, &got, NULL) ? (ptrdiff_t)got : -1; }
-ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) { DWORD put = 0;
-return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), src, (DWORD)len, &put, NULL) ? (ptrdiff_t)put : -1; }
+ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) { if (len == 0) return 0; if (!src) return -1;
+DWORD chunk = (len > 0x7fffffffu) ? (DWORD)0x7fffffffu : (DWORD)len; DWORD put = 0;
+return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), src, chunk, &put, NULL) ? (ptrdiff_t)put : -1; }
 void* kova_pal_dynlib_open(const char* path_utf8) { wchar_t* wbuf = pal_utf8_to_wide_early(path_utf8); if (!wbuf) return NULL;
 HMODULE mod = LoadLibraryW(wbuf); free(wbuf); return (void*)mod; } void* kova_pal_dynlib_symbol(void* handle, const char* symbol_name) {
 return (handle && symbol_name) ? (void*)GetProcAddress((HMODULE)handle, symbol_name) : NULL; } void kova_pal_dynlib_close(void* handle) {
@@ -423,7 +424,28 @@ bool kova_pal_tty_get_size(uint16_t* out_cols, uint16_t* out_rows) { struct wins
 if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) return false; if (out_cols) *out_cols = ws.ws_col;
 if (out_rows) *out_rows = ws.ws_row; return true; }
 ptrdiff_t kova_pal_tty_read(uint8_t* dst, size_t max_len) { return (ptrdiff_t)read(STDIN_FILENO, dst, max_len); }
-ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) { return (ptrdiff_t)write(STDOUT_FILENO, src, len); }
+static size_t g_tty_write_max_chunk = 0;
+static int32_t g_tty_write_eintr_remaining = 0, g_tty_write_zero_remaining = 0;
+static int64_t g_tty_write_eintr_retries = 0, g_tty_write_short_count = 0;
+void kova_pal_tty_test_configure_write(size_t max_chunk, int32_t eintr_count, int32_t zero_count) {
+    g_tty_write_max_chunk = max_chunk; g_tty_write_eintr_remaining = eintr_count;
+    g_tty_write_zero_remaining = zero_count; g_tty_write_eintr_retries = 0; g_tty_write_short_count = 0;
+}
+int64_t kova_pal_tty_test_eintr_retries(void) { return g_tty_write_eintr_retries; }
+int64_t kova_pal_tty_test_short_writes(void) { return g_tty_write_short_count; }
+ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len) {
+    if (len == 0) return 0;
+    if (!src) return -1;
+    size_t req = (len > 0x7fffffffu) ? (size_t)0x7fffffffu : len;
+    if (g_tty_write_zero_remaining > 0) { --g_tty_write_zero_remaining; return 0; }
+    if (g_tty_write_max_chunk > 0 && req > g_tty_write_max_chunk) { req = g_tty_write_max_chunk; ++g_tty_write_short_count; }
+    ssize_t n;
+    do {
+        if (g_tty_write_eintr_remaining > 0) { --g_tty_write_eintr_remaining; ++g_tty_write_eintr_retries; errno = EINTR; n = -1; }
+        else { n = write(STDOUT_FILENO, src, req); }
+    } while (n < 0 && errno == EINTR);
+    return (ptrdiff_t)n;
+}
 void* kova_pal_dynlib_open(const char* path_utf8) { return path_utf8 ? dlopen(path_utf8, RTLD_NOW | RTLD_LOCAL) : NULL; }
 void* kova_pal_dynlib_symbol(void* handle, const char* sym) { return (handle && sym) ? dlsym(handle, sym) : NULL; }
 void  kova_pal_dynlib_close(void* handle) { if (handle) (void)dlclose(handle); } static void configure_nb_socket(int fd) {

@@ -1,22 +1,30 @@
-//! Memory hygiene, PTY raw-mode restore & height-shrink differential cache regression suite
-//! for `AnsiTuiHost` (KOV-1714).
+//! Memory hygiene, PTY raw-mode restore, write-failure redraw & height-shrink
+//! differential cache regression suite for `AnsiTuiHost` (KOV-1714).
 //!
 //! Covers:
 //! 1. Real POSIX PTY (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname` / `dup2`) raw-mode
-//!    teardown regression:
+//!    teardown & flush recovery regression:
 //!    - Active branch (`enter_raw() -> destroy()`): proves kernel `termios` on `fd 0` genuinely
-//!      mutates on `enter_raw()` and is byte-for-byte restored to the pre-raw `termios` snapshot
-//!      by `AnsiTuiHost.destroy()` (fails deterministically if `kova_pal_tty_leave_raw()` in
-//!      `AnsiTuiHost.destroy()` is removed);
-//!    - Inactive branch (`raw_active == false -> destroy()`): proves `destroy()` does NOT call
-//!      `kova_pal_tty_leave_raw()` or clobber ambient raw `termios` when `raw_active` is false;
+//!      mutates on `enter_raw()`, restores byte-for-byte on `destroy()`, and emits SGR reset +
+//!      show-cursor (`\x1b[0m\x1b[?25h`) to the PTY;
+//!    - Explicit `leave_raw()` idempotence (`enter_raw() -> leave_raw() -> leave_raw() -> destroy()`):
+//!      proves `leave_raw()` restores `termios` and terminal state exactly once, and neither a
+//!      second `leave_raw()` nor subsequent `destroy()` emits duplicate restore sequences;
+//!    - Inactive branch (`raw_active == false -> leave_raw() / destroy()`): proves neither
+//!      `leave_raw()` nor `destroy()` calls `kova_pal_tty_leave_raw()`, alters ambient raw
+//!      `termios`, or writes restore sequences when `raw_active` is false;
+//!    - Flush failure cache invalidation: proves a failed `flush_ansi_to_tty()` returns `false`,
+//!      clears `prev_lines` and resets `frame_epoch` to `0`, forcing the next frame to emit a
+//!      full redraw (`\x1b[?25l\x1b[2J` + all rows) even for identical row content;
 //! 2. `TestDomain` resource leak audit (`50 rows -> 20 rows -> 50 rows` + `AnsiAgentItem`
 //!    registration/clear + `AnsiTuiHost.destroy()`) AND `keel_rt_audit_live_handles` /
-//!    `keel_rt_audit_live_bytes` legacy counter parity plus exact pool slot accounting (proving non-vacuous live
-//!    buffer detection before `destroy()` and zero surviving handles/bytes after `destroy()`);
+//!    `keel_rt_audit_live_bytes` legacy counter parity plus exact pool slot accounting (proving
+//!    non-vacuous live buffer detection before `destroy()` and zero surviving handles/bytes
+//!    after `destroy()`);
 //! 3. Differential output correctness across height shrink and re-expansion (surviving unchanged
-//!    rows `1..20` are not redundantly re-emitted, while regrown rows `21..50` with identical
-//!    historical strings MUST re-emit instead of hitting stale `prev_lines` cache entries);
+//!    rows `1..20` are not redundantly re-emitted, shrink emits `\x1b[21;1H\x1b[J` to erase
+//!    residual lines below the new height, and regrown rows `21..50` with identical historical
+//!    strings MUST re-emit instead of hitting stale `prev_lines` cache entries);
 //! 4. Edge & negative boundary cases: zero-height (`0` rows) initial/shrink/repeated/regrow frames,
 //!    shrink with simultaneous surviving-row mutation, `(0, 0)` fallback host dimensions, empty TTY
 //!    flush fast path, and immutable-binding `destroy()`.
@@ -27,9 +35,10 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr, ByteSize, PoolMgr}
 import std.testing.{TestDomain}
-import std.text.{contains}
+import std.text.{byte_at, byte_len, contains}
 import x.pal.sys.{
-    fs_exists_kind, kova_pal_calloc, kova_pal_free, kova_pal_tty_enter_raw, kova_pal_tty_leave_raw,
+    alloc_cstr, fs_exists_kind, kova_pal_calloc, kova_pal_free, kova_pal_net_poll,
+    kova_pal_tty_enter_raw, kova_pal_tty_leave_raw, ptr_to_string_len, sb_finish, sb_new, sb_str,
 }
 import x.ui.tui.ansi_host.{AnsiAgentItem, AnsiTuiHost}
 
@@ -45,13 +54,34 @@ extern "C" fn memcmp(s1: usize, s2: usize, n: usize) -> i32
 extern "C" fn open(path: usize, flags: i32) -> i32
 extern "C" fn posix_openpt(flags: i32) -> i32
 extern "C" fn ptsname(fd: i32) -> usize
+extern "C" fn read(fd: i32, buf: usize, count: usize) -> i64
+extern "C" fn _exit(status: i32) -> void
+extern "C" fn fclose(stream: usize) -> i32
+extern "C" fn fileno(stream: usize) -> i32
+extern "C" fn fork() -> i32
+extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
+extern "C" fn pipe(fds: usize) -> i32
 extern "C" fn tcgetattr(fd: i32, termios_p: usize) -> i32
+extern "C" fn tmpfile() -> usize
 extern "C" fn unlockpt(fd: i32) -> i32
+extern "C" fn waitpid(pid: i32, status: usize, options: i32) -> i32
+extern "C" fn write(fd: i32, buf: usize, count: usize) -> i64
+extern "C" fn kova_pal_tty_test_configure_write(max_chunk: usize, eintr_count: i32, zero_count: i32) -> void
+extern "C" fn kova_pal_tty_test_eintr_retries() -> i64
+extern "C" fn kova_pal_tty_test_short_writes() -> i64
 
 const TERMIOS_SNAP_BYTES: usize = 256
+const POSIX_O_RDONLY: i32 = 0
 const POSIX_O_RDWR: i32 = 2
 const LINUX_O_NOCTTY: i32 = 256
 const DARWIN_O_NOCTTY: i32 = 131072
+fn ansi_preamble_expected() -> String {
+    return "\x1b[0m\x1b[?25l\x1b[2J"
+}
+
+fn ansi_restore_expected() -> String {
+    return "\x1b[0m\x1b[?25h"
+}
 
 fn make_row_line(idx: i64, tag: String) -> String {
     // Exceeds 23-byte SSO threshold so dynamic string storage is exercised alongside Vec slots.
@@ -68,7 +98,199 @@ fn build_frame(count: i64, tag: String) -> Vec[String] {
     return lines
 }
 
+fn drain_fd(fd: i32) -> String {
+    let fds = unsafe { kova_pal_calloc(1, 4) }
+    let evs = unsafe { kova_pal_calloc(1, 2) }
+    let rev = unsafe { kova_pal_calloc(1, 2) }
+    let buf = unsafe { kova_pal_calloc(1, 4096) }
+    assert_msg(fds != 0 && evs != 0 && rev != 0 && buf != 0, "drain_fd alloc failed")
+    defer {
+        unsafe { kova_pal_free(buf) }
+        unsafe { kova_pal_free(rev) }
+        unsafe { kova_pal_free(evs) }
+        unsafe { kova_pal_free(fds) }
+    }
+    unsafe { ptr_store[i32](builtin.lossy_to[i64](fds), 0, fd) }
+    unsafe { ptr_store[u16](builtin.lossy_to[i64](evs), 0, 1) }
+
+    let out = sb_new()
+    let mut polls: i64 = 0
+    while polls < 64 {
+        unsafe { ptr_store[u16](builtin.lossy_to[i64](rev), 0, 0) }
+        let ready = unsafe { kova_pal_net_poll(fds, evs, rev, 1, 5) }
+        if ready <= 0 {
+            break
+        }
+        let revents = unsafe { ptr_load[u16](builtin.lossy_to[i64](rev), 0) }
+        if (revents & 1) == 0 {
+            break
+        }
+        let got = unsafe { read(fd, buf, 4096) }
+        if got <= 0 {
+            break
+        }
+        let chunk = ptr_to_string_len(buf, builtin.lossy_to[usize](got))
+        sb_str(out, chunk)
+        polls += 1
+    }
+    return sb_finish(out)
+}
+
+fn write_all_fd(fd: i32, buf: usize, len: i64) -> void {
+    let mut off: i64 = 0
+    while off < len {
+        let rem = builtin.lossy_to[usize](len - off)
+        let n = unsafe { write(fd, buf.wrapping_add(builtin.lossy_to[usize](off)), rem) }
+        if n <= 0 {
+            break
+        }
+        off += n
+    }
+}
+
+fn read_all_fd(fd: i32) -> String {
+    let buf = unsafe { kova_pal_calloc(1, 4096) }
+    assert_msg(buf != 0, "read_all_fd alloc failed")
+    defer {
+        unsafe { kova_pal_free(buf) }
+    }
+    let out = sb_new()
+    while true {
+        let got = unsafe { read(fd, buf, 4096) }
+        if got <= 0 {
+            break
+        }
+        let chunk = ptr_to_string_len(buf, builtin.lossy_to[usize](got))
+        sb_str(out, chunk)
+    }
+    return sb_finish(out)
+}
+
+fn verify_pty_oversized_short_write_and_eintr(master_fd: i32, orig_termios: usize, final_termios: usize) -> void {
+    let tmp_fp = unsafe { tmpfile() }
+    assert_msg(tmp_fp != 0, "tmpfile() failed for oversized PTY capture")
+    defer {
+        let _ = unsafe { fclose(tmp_fp) }
+    }
+    let cap_fd = unsafe { fileno(tmp_fp) }
+    assert_msg(cap_fd >= 0, "fileno(tmpfile) failed")
+
+    let stop_fds = unsafe { kova_pal_calloc(2, 4) }
+    let wait_status = unsafe { kova_pal_calloc(1, 4) }
+    assert_msg(stop_fds != 0 && wait_status != 0, "pipe/waitpid buffer alloc failed")
+    defer {
+        unsafe { kova_pal_free(wait_status) }
+        unsafe { kova_pal_free(stop_fds) }
+    }
+    assert_eq(unsafe { pipe(stop_fds) }, 0)
+    let stop_rd = unsafe { ptr_load[i32](builtin.lossy_to[i64](stop_fds), 0) }
+    let stop_wr = unsafe { ptr_load[i32](builtin.lossy_to[i64](stop_fds), 1) }
+
+    let mut host_big = AnsiTuiHost.create(120, 40)
+    assert_msg(host_big.enter_raw(), "host_big.enter_raw() must succeed on PTY")
+
+    // Build an 800-row ANSI frame (> 40 KiB), well beyond Linux (4 KiB) & macOS (8 KiB) PTY buffers.
+    let f_large = build_frame(800, "pty-oversized-frame")
+    let ansi_large = host_big.encode_diff_ansi(move f_large)
+    assert_msg(byte_len(ansi_large) > 40960, "oversized PTY frame must exceed 40 KiB")
+
+    let pid = unsafe { fork() }
+    assert_msg(pid >= 0, "fork() failed for concurrent PTY reader")
+    if pid == 0 {
+        let _ = unsafe { close(stop_wr) }
+        let pfds = unsafe { kova_pal_calloc(2, 4) }
+        let pevs = unsafe { kova_pal_calloc(2, 2) }
+        let prev = unsafe { kova_pal_calloc(2, 2) }
+        let rbuf = unsafe { kova_pal_calloc(1, 256) }
+        if pfds == 0 || pevs == 0 || prev == 0 || rbuf == 0 {
+            unsafe { _exit(2) }
+        }
+        unsafe { ptr_store[i32](builtin.lossy_to[i64](pfds), 0, master_fd) }
+        unsafe { ptr_store[i32](builtin.lossy_to[i64](pfds), 1, stop_rd) }
+        unsafe { ptr_store[u16](builtin.lossy_to[i64](pevs), 0, 1) }
+        unsafe { ptr_store[u16](builtin.lossy_to[i64](pevs), 1, 1) }
+        while true {
+            unsafe { ptr_store[u16](builtin.lossy_to[i64](prev), 0, 0) }
+            unsafe { ptr_store[u16](builtin.lossy_to[i64](prev), 1, 0) }
+            let ready = unsafe { kova_pal_net_poll(pfds, pevs, prev, 2, 50) }
+            if ready < 0 {
+                continue
+            }
+            let r0 = unsafe { ptr_load[u16](builtin.lossy_to[i64](prev), 0) }
+            let r1 = unsafe { ptr_load[u16](builtin.lossy_to[i64](prev), 1) }
+            if (r0 & 1) != 0 {
+                let got = unsafe { read(master_fd, rbuf, 256) }
+                if got > 0 {
+                    write_all_fd(cap_fd, rbuf, got)
+                }
+            } else if r1 != 0 {
+                // Parent signaled completion; drain any trailing bytes in the PTY kernel buffer.
+                let mut tail_polls: i64 = 0
+                while tail_polls < 128 {
+                    unsafe { ptr_store[u16](builtin.lossy_to[i64](prev), 0, 0) }
+                    let tr = unsafe { kova_pal_net_poll(pfds, pevs, prev, 1, 20) }
+                    if tr <= 0 {
+                        break
+                    }
+                    let tr0 = unsafe { ptr_load[u16](builtin.lossy_to[i64](prev), 0) }
+                    if (tr0 & 1) == 0 {
+                        break
+                    }
+                    let tail_got = unsafe { read(master_fd, rbuf, 256) }
+                    if tail_got <= 0 {
+                        break
+                    }
+                    write_all_fd(cap_fd, rbuf, tail_got)
+                    tail_polls += 1
+                }
+                break
+            }
+        }
+        unsafe { _exit(0) }
+    }
+
+    let _ = unsafe { close(stop_rd) }
+    defer {
+        unsafe { kova_pal_tty_test_configure_write(0, 0, 0) }
+    }
+
+    // Force deterministic short writes (384-byte chunks) and 24 EINTR retries over the real PTY.
+    unsafe { kova_pal_tty_test_configure_write(384, 24, 0) }
+    let flushed = host_big.flush_ansi_to_tty(ansi_large)
+    let eintr_retries = unsafe { kova_pal_tty_test_eintr_retries() }
+    let short_writes = unsafe { kova_pal_tty_test_short_writes() }
+    unsafe { kova_pal_tty_test_configure_write(0, 0, 0) }
+
+    assert_msg(flushed, "oversized PTY flush_ansi_to_tty must succeed across short writes & EINTR")
+    assert_eq(eintr_retries, 24)
+    assert_msg(short_writes >= 100, "oversized PTY flush must exercise >= 100 short-write chunks")
+
+    // Teardown emits SGR reset + show-cursor and restores termios.
+    host_big.destroy()
+    let _ = unsafe { close(stop_wr) }
+
+    let waited = unsafe { waitpid(pid, wait_status, 0) }
+    assert_eq(waited, pid)
+    assert_eq(unsafe { ptr_load[i32](builtin.lossy_to[i64](wait_status), 0) }, 0)
+
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "oversized PTY host_big.destroy() must restore original termios",
+    )
+
+    assert_eq(unsafe { lseek(cap_fd, 0, 0) }, 0)
+    let captured = read_all_fd(cap_fd)
+    assert_eq(captured, ansi_large + ansi_restore_expected())
+}
+
 fn verify_pty_raw_restore_on_destroy() -> void {
+    // Sanity-check that ANSI escape sequences carry real 0x1b ESC bytes (not literal text).
+    assert_eq(byte_len(ansi_restore_expected()), 10)
+    assert_eq(byte_at(ansi_restore_expected(), 0) as i64, 27)
+    assert_eq(byte_len(ansi_preamble_expected()), 14)
+    assert_eq(byte_at(ansi_preamble_expected(), 0) as i64, 27)
+
     let orig_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
     let raw_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
     let after_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
@@ -88,9 +310,12 @@ fn verify_pty_raw_restore_on_destroy() -> void {
     }
 
     let saved_stdin = unsafe { dup(0) }
-    assert_msg(saved_stdin >= 0, "dup(0) failed while saving stdin")
+    let saved_stdout = unsafe { dup(1) }
+    assert_msg(saved_stdin >= 0 && saved_stdout >= 0, "dup(0/1) failed while saving stdio")
     defer {
+        let _ = unsafe { dup2(saved_stdout, 1) }
         let _ = unsafe { dup2(saved_stdin, 0) }
+        let _ = unsafe { close(saved_stdout) }
         let _ = unsafe { close(saved_stdin) }
     }
 
@@ -124,10 +349,12 @@ fn verify_pty_raw_restore_on_destroy() -> void {
     }
 
     assert_eq(unsafe { dup2(slave_fd, 0) }, 0)
+    assert_eq(unsafe { dup2(slave_fd, 1) }, 1)
     assert_eq(unsafe { isatty(0) }, 1)
     assert_eq(unsafe { tcgetattr(0, orig_termios) }, 0)
 
-    // 1. Active raw-mode branch: `enter_raw() -> destroy()` MUST restore kernel termios on fd 0.
+    // 1. Active raw-mode branch: `enter_raw() -> destroy()` MUST restore kernel termios
+    //    and emit SGR reset + show-cursor to the PTY.
     let mut host_active = AnsiTuiHost.create(80, 24)
     assert_eq(host_active.raw_active, false)
     assert_msg(host_active.enter_raw(), "AnsiTuiHost.enter_raw() must succeed on PTY slave stdin")
@@ -146,9 +373,31 @@ fn verify_pty_raw_restore_on_destroy() -> void {
         unsafe { memcmp(orig_termios, after_termios, TERMIOS_SNAP_BYTES) } == 0,
         "AnsiTuiHost.destroy() failed to restore pre-raw PTY termios when raw_active was true",
     )
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
 
-    // 2. Inactive branch: when `raw_active == false`, `destroy()` MUST NOT call `kova_pal_tty_leave_raw()`
-    // or overwrite an ambient raw termios configuration owned outside this host instance.
+    // 2. Explicit `leave_raw()` idempotence: `enter_raw() -> leave_raw() -> leave_raw() -> destroy()`
+    //    MUST restore terminal state exactly once (no duplicate SGR/cursor restore).
+    let mut host_leave = AnsiTuiHost.create(80, 24)
+    assert_msg(host_leave.enter_raw(), "host_leave.enter_raw() must succeed on PTY")
+    assert_eq(host_leave.raw_active, true)
+
+    host_leave.leave_raw()
+    assert_eq(host_leave.raw_active, false)
+    assert_eq(unsafe { tcgetattr(0, after_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, after_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "AnsiTuiHost.leave_raw() failed to restore pre-raw PTY termios",
+    )
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
+
+    host_leave.leave_raw()
+    assert_eq(drain_fd(master_fd), "")
+
+    host_leave.destroy()
+    assert_eq(drain_fd(master_fd), "")
+
+    // 3. Inactive branch: when `raw_active == false`, neither `leave_raw()` nor `destroy()`
+    //    may call `kova_pal_tty_leave_raw()`, alter ambient raw termios, or write restore ANSI.
     assert_msg(unsafe { kova_pal_tty_enter_raw() }, "ambient kova_pal_tty_enter_raw() must succeed on PTY")
     assert_eq(unsafe { tcgetattr(0, raw_termios) }, 0)
     assert_msg(
@@ -156,9 +405,12 @@ fn verify_pty_raw_restore_on_destroy() -> void {
         "ambient PTY stdin must be in raw mode before inactive host.destroy()",
     )
 
-    let host_inactive = AnsiTuiHost.create(80, 24)
+    let mut host_inactive = AnsiTuiHost.create(80, 24)
     assert_eq(host_inactive.raw_active, false)
+    host_inactive.leave_raw()
+    assert_eq(drain_fd(master_fd), "")
     host_inactive.destroy()
+    assert_eq(drain_fd(master_fd), "")
 
     assert_eq(unsafe { tcgetattr(0, still_raw_termios) }, 0)
     assert_msg(
@@ -172,6 +424,127 @@ fn verify_pty_raw_restore_on_destroy() -> void {
         unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
         "explicit kova_pal_tty_leave_raw() must restore original PTY termios",
     )
+
+    // 4. Flush delivery & write-failure cache invalidation -> full redraw on next frame.
+    let mut host_flush = AnsiTuiHost.create(80, 24)
+    assert_msg(host_flush.enter_raw(), "host_flush.enter_raw() must succeed on PTY")
+
+    let f_ok = build_frame(3, "pty-ok")
+    let ansi_ok = host_flush.encode_diff_ansi(move f_ok)
+    assert_msg(host_flush.flush_ansi_to_tty(ansi_ok), "PTY flush_ansi_to_tty must succeed")
+    assert_eq(drain_fd(master_fd), ansi_ok)
+    assert_eq(host_flush.prev_lines.len(), 3)
+    assert_eq(host_flush.frame_epoch, builtin.lossy_to[u64](1))
+
+    // Redirect stdout to a read-only fd so write(1, ...) fails deterministically with EBADF.
+    let devnull_path = alloc_cstr("/dev/null")
+    assert_msg(devnull_path != 0, "alloc_cstr(/dev/null) failed")
+    let rdonly_fd = unsafe { open(devnull_path, POSIX_O_RDONLY) }
+    unsafe { kova_pal_free(devnull_path) }
+    assert_msg(rdonly_fd >= 0, "open(/dev/null, O_RDONLY) failed")
+    defer {
+        let _ = unsafe { close(rdonly_fd) }
+    }
+
+    let f_fail = build_frame(3, "pty-fail")
+    let ansi_fail = host_flush.encode_diff_ansi(f_fail.clone())
+    assert_eq(host_flush.prev_lines.len(), 3)
+    assert_eq(host_flush.frame_epoch, builtin.lossy_to[u64](2))
+
+    assert_eq(unsafe { dup2(rdonly_fd, 1) }, 1)
+    assert_msg(!host_flush.flush_ansi_to_tty(ansi_fail), "flush to read-only stdout must fail")
+    assert_eq(host_flush.prev_lines.len(), 0)
+    assert_eq(host_flush.frame_epoch, builtin.lossy_to[u64](0))
+
+    // Restore stdout to PTY slave; identical frame MUST now emit a full redraw.
+    assert_eq(unsafe { dup2(slave_fd, 1) }, 1)
+    let ansi_redraw = host_flush.encode_diff_ansi(move f_fail)
+    assert_msg(contains(ansi_redraw, ansi_preamble_expected()), "post-failure redraw must emit full clear preamble")
+    assert_msg(contains(ansi_redraw, "\x1b[1;1H" + make_row_line(0, "pty-fail") + "\x1b[K"), "redraw row 1 missing")
+    assert_msg(contains(ansi_redraw, "\x1b[2;1H" + make_row_line(1, "pty-fail") + "\x1b[K"), "redraw row 2 missing")
+    assert_msg(contains(ansi_redraw, "\x1b[3;1H" + make_row_line(2, "pty-fail") + "\x1b[K"), "redraw row 3 missing")
+    assert_msg(host_flush.flush_ansi_to_tty(ansi_redraw), "post-failure PTY flush must succeed")
+    assert_eq(drain_fd(master_fd), ansi_redraw)
+
+    host_flush.destroy()
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "host_flush.destroy() must restore original PTY termios",
+    )
+
+    // 5. `leave_raw() -> enter_raw()` re-entry MUST invalidate diff cache so the first
+    //    post-reentry frame re-hides the cursor, clears the screen, and redraws all rows.
+    let mut host_reenter = AnsiTuiHost.create(80, 24)
+    assert_msg(host_reenter.enter_raw(), "host_reenter.enter_raw() #1 must succeed on PTY")
+    let f_reenter = build_frame(3, "pty-reenter")
+    let ansi_re1 = host_reenter.encode_diff_ansi(f_reenter.clone())
+    assert_msg(host_reenter.flush_ansi_to_tty(ansi_re1), "reenter frame #1 flush must succeed")
+    assert_eq(drain_fd(master_fd), ansi_re1)
+    assert_eq(host_reenter.prev_lines.len(), 3)
+    assert_eq(host_reenter.frame_epoch, builtin.lossy_to[u64](1))
+
+    host_reenter.leave_raw()
+    assert_eq(host_reenter.raw_active, false)
+    assert_eq(host_reenter.prev_lines.len(), 0)
+    assert_eq(host_reenter.frame_epoch, builtin.lossy_to[u64](0))
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
+    assert_eq(unsafe { tcgetattr(0, after_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, after_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "host_reenter.leave_raw() must restore pre-raw termios",
+    )
+
+    assert_msg(host_reenter.enter_raw(), "host_reenter.enter_raw() #2 must succeed on PTY")
+    assert_eq(host_reenter.raw_active, true)
+    let ansi_re2 = host_reenter.encode_diff_ansi(move f_reenter)
+    assert_msg(contains(ansi_re2, ansi_preamble_expected()), "re-entry frame must re-emit hide-cursor + clear preamble")
+    assert_msg(contains(ansi_re2, "\x1b[1;1H" + make_row_line(0, "pty-reenter") + "\x1b[K"), "re-entry row 1 missing")
+    assert_msg(contains(ansi_re2, "\x1b[2;1H" + make_row_line(1, "pty-reenter") + "\x1b[K"), "re-entry row 2 missing")
+    assert_msg(contains(ansi_re2, "\x1b[3;1H" + make_row_line(2, "pty-reenter") + "\x1b[K"), "re-entry row 3 missing")
+    assert_msg(host_reenter.flush_ansi_to_tty(ansi_re2), "re-entry frame #2 flush must succeed")
+    assert_eq(drain_fd(master_fd), ansi_re2)
+
+    host_reenter.destroy()
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "host_reenter.destroy() must restore original PTY termios",
+    )
+
+    // 6. Deterministic `written == 0` failure path -> cache invalidation & full redraw.
+    let mut host_zero = AnsiTuiHost.create(80, 24)
+    assert_msg(host_zero.enter_raw(), "host_zero.enter_raw() must succeed on PTY")
+    let f_zero = build_frame(3, "pty-zero")
+    let ansi_z1 = host_zero.encode_diff_ansi(f_zero.clone())
+    assert_eq(host_zero.prev_lines.len(), 3)
+    assert_eq(host_zero.frame_epoch, builtin.lossy_to[u64](1))
+
+    unsafe { kova_pal_tty_test_configure_write(0, 0, 1) }
+    let z_ok = host_zero.flush_ansi_to_tty(ansi_z1)
+    unsafe { kova_pal_tty_test_configure_write(0, 0, 0) }
+    assert_msg(!z_ok, "flush_ansi_to_tty must fail when PAL returns written == 0")
+    assert_eq(host_zero.prev_lines.len(), 0)
+    assert_eq(host_zero.frame_epoch, builtin.lossy_to[u64](0))
+    assert_eq(drain_fd(master_fd), "")
+
+    let ansi_z2 = host_zero.encode_diff_ansi(move f_zero)
+    assert_msg(contains(ansi_z2, ansi_preamble_expected()), "post-zero-write redraw must emit full clear preamble")
+    assert_msg(host_zero.flush_ansi_to_tty(ansi_z2), "post-zero-write PTY flush must succeed")
+    assert_eq(drain_fd(master_fd), ansi_z2)
+
+    host_zero.destroy()
+    assert_eq(drain_fd(master_fd), ansi_restore_expected())
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "host_zero.destroy() must restore original PTY termios",
+    )
+
+    // 7. Oversized ANSI frame (> 40 KiB) with concurrent PTY reader + short-write & EINTR injection.
+    verify_pty_oversized_short_write_and_eintr(master_fd, orig_termios, final_termios)
 }
 
 fn verify_shrink_regrow_50_20_50() -> void {
@@ -203,16 +576,17 @@ fn verify_shrink_regrow_50_20_50() -> void {
     let ansi1 = host.encode_diff_ansi(move f50_initial)
     assert_eq(host.prev_lines.len(), 50)
     assert_eq(host.frame_epoch, builtin.lossy_to[u64](1))
-    assert_msg(contains(ansi1, "\x1b[?25l\x1b[2J"), "first frame must emit hide-cursor + clear")
+    assert_msg(contains(ansi1, ansi_preamble_expected()), "first frame must emit hide-cursor + clear")
     assert_msg(contains(ansi1, "\x1b[1;1H" + make_row_line(0, "v1") + "\x1b[K"), "row 1 missing")
     assert_msg(contains(ansi1, "\x1b[20;1H" + make_row_line(19, "v1") + "\x1b[K"), "row 20 missing")
     assert_msg(contains(ansi1, "\x1b[21;1H" + make_row_line(20, "v1") + "\x1b[K"), "row 21 missing")
     assert_msg(contains(ansi1, "\x1b[50;1H" + make_row_line(49, "v1") + "\x1b[K"), "row 50 missing")
 
     // Frame 2: Shrink 50 -> 20 with identical top-20 lines.
+    // Unchanged rows 1..20 must not re-emit; rows 21..50 must be cleared via ED below row 20.
     let f20_shrunk = build_frame(20, "v1")
     let ansi2 = host.encode_diff_ansi(move f20_shrunk)
-    assert_eq(ansi2, "")
+    assert_eq(ansi2, "\x1b[0m\x1b[21;1H\x1b[J")
     assert_eq(host.prev_lines.len(), 20)
     assert_msg(host.prev_lines.get(20).is_none(), "stale row index 20 must be truncated")
     assert_msg(host.prev_lines.get(49).is_none(), "stale row index 49 must be truncated")
@@ -222,7 +596,7 @@ fn verify_shrink_regrow_50_20_50() -> void {
     let f50_regrown = build_frame(50, "v1")
     let ansi3 = host.encode_diff_ansi(f50_regrown.clone())
     assert_eq(host.prev_lines.len(), 50)
-    assert_msg(!contains(ansi3, "\x1b[?25l\x1b[2J"), "subsequent frame must not re-emit epoch-0 clear")
+    assert_msg(!contains(ansi3, ansi_preamble_expected()), "subsequent frame must not re-emit epoch-0 clear")
     let mut r_kept: i64 = 0
     while r_kept < 20 {
         let cup = "\x1b[" + fmt_i64(r_kept + 1) + ";1H"
@@ -257,7 +631,7 @@ fn verify_edge_and_negative_boundaries() -> void {
 
     // Initial 0-row frame still emits epoch-0 cursor-hide + clear preamble, keeping prev_lines empty.
     let ansi_e0 = host.encode_diff_ansi(empty.clone())
-    assert_eq(ansi_e0, "\x1b[?25l\x1b[2J")
+    assert_eq(ansi_e0, ansi_preamble_expected())
     assert_eq(host.prev_lines.len(), 0)
     assert_eq(host.frame_epoch, builtin.lossy_to[u64](1))
 
@@ -282,10 +656,11 @@ fn verify_edge_and_negative_boundaries() -> void {
     assert_msg(!contains(ansi_s3, "\x1b[1;1H"), "row 1 unchanged during shrink")
     assert_msg(contains(ansi_s3, "\x1b[2;1H" + make_row_line(1, "mutated-on-shrink") + "\x1b[K"), "row 2 mutated during shrink")
     assert_msg(!contains(ansi_s3, "\x1b[3;1H"), "row 3 unchanged during shrink")
+    assert_msg(contains(ansi_s3, "\x1b[0m\x1b[4;1H\x1b[J"), "shrink 8->3 must clear residual rows from row 4")
     assert_msg(host.prev_lines.get(3).is_none(), "row index 3 must be truncated")
 
-    // Collapse 3 -> 0 -> 0 -> regrow 0 -> 8 with original f8 lines: ALL 8 rows must re-emit!
-    assert_eq(host.encode_diff_ansi(empty.clone()), "")
+    // Collapse 3 -> 0 clears from row 1; repeated 0 -> 0 is a no-op; regrow 0 -> 8 re-emits all 8 rows!
+    assert_eq(host.encode_diff_ansi(empty.clone()), "\x1b[0m\x1b[1;1H\x1b[J")
     assert_eq(host.prev_lines.len(), 0)
     assert_eq(host.encode_diff_ansi(move empty), "")
     assert_eq(host.prev_lines.len(), 0)
@@ -372,5 +747,5 @@ fn verify_test_domain_and_heap_handle_audit() -> void {
 
 fn main() -> void {
     verify_test_domain_and_heap_handle_audit()
-    println("PASS: test_ansi_tui_host_hygiene (KOV-1714 PTY raw-restore + height-shrink truncation + TestDomain/heap audit)")
+    println("PASS: test_ansi_tui_host_hygiene (KOV-1714 PTY raw-restore + flush recovery + height-shrink clear + TestDomain/heap audit)")
 }
