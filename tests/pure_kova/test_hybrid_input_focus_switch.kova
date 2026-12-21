@@ -1,6 +1,6 @@
 //! Regression tests for PR-03: reset IME post-commit deduplication state across
 //! real focus changes, prevent unfocused route_key calls from polluting last_seq,
-//! and guard u64::MAX sequence arithmetic against overflow.
+//! and guard u64::MAX sequence arithmetic and saturation dedup window expiration.
 package main
 
 import x.ui.{
@@ -204,7 +204,8 @@ fn verify_unfocused_high_sequence_no_pollution() -> void {
 }
 
 fn verify_u64_max_sequence_boundaries() -> void {
-    // 1. Commit at U64_MAX - 1 followed by U64_MAX duplicate character text (no overflow)
+    // 1. Commit at U64_MAX - 1 followed by U64_MAX duplicate character text (no overflow),
+    //    then subsequent seq=0 identical text must NOT be stuck-deduped.
     let mut s1 = UnifiedInputSession { platform: HostInputPlatform.Win32 }
     let g1 = s1.switch_focus(10, false, None, 1).new_focus_generation
     assert(s1.route_composition(CompositionEvent {
@@ -217,8 +218,13 @@ fn verify_u64_max_sequence_boundaries() -> void {
         InputReject.DuplicatePostCommitText,
     )
     assert(s1.last_seq == U64_MAX && s1.committed_drawn == "界")
+    // Subsequent unnumbered event (distance >= 2) must commit normally and expire dedup state
+    assert(s1.route_character_text(0, g1, "界").is_ok())
+    assert(s1.last_seq == U64_MAX && s1.committed_drawn == "界界")
+    assert(s1.last_ime_commit_seq == 0 && s1.last_ime_commit_text == "")
 
-    // 2. Commit at U64_MAX - 1 followed by U64_MAX duplicate key text (no overflow)
+    // 2. Commit at U64_MAX - 1 followed by U64_MAX duplicate key text (no overflow),
+    //    then subsequent seq=0 identical key text must commit normally.
     let mut s2 = UnifiedInputSession { platform: HostInputPlatform.AppKit }
     let g2 = s2.switch_focus(20, false, None, 1).new_focus_generation
     assert(s2.route_composition(CompositionEvent {
@@ -227,8 +233,13 @@ fn verify_u64_max_sequence_boundaries() -> void {
     }, None).is_ok())
     assert(s2.route_key(make_key_event(U64_MAX, g2, "键", 2), false).is_ok())
     assert(s2.last_seq == U64_MAX && s2.committed_drawn == "键")
+    // Subsequent unnumbered key event (distance >= 2) must commit normally and expire dedup state
+    assert(s2.route_key(make_key_event(0, g2, "键", 3), false).is_ok())
+    assert(s2.last_seq == U64_MAX && s2.committed_drawn == "键键")
+    assert(s2.last_ime_commit_seq == 0 && s2.last_ime_commit_text == "")
 
-    // 3. Commit at exact U64_MAX: numbered duplicate rejected, unnumbered events saturate safely
+    // 3. Commit at exact U64_MAX: numbered duplicate rejected, immediate unnumbered duplicate
+    //    is deduped ONCE, and subsequent unnumbered identical text commits cleanly.
     let mut s3 = UnifiedInputSession { platform: HostInputPlatform.Win32 }
     let g3 = s3.switch_focus(30, false, None, 1).new_focus_generation
     assert(s3.route_composition(CompositionEvent {
@@ -247,48 +258,106 @@ fn verify_u64_max_sequence_boundaries() -> void {
         InputReject.DuplicateSequence,
     )
 
-    // Unnumbered (seq=0) duplicate character text at U64_MAX saturates and is deduped without overflow
+    // Immediate unnumbered (seq=0) duplicate character text at U64_MAX is deduped and expires window
     assert_void_reject(
         s3.route_character_text(0, g3, "终"),
         InputReject.DuplicatePostCommitText,
     )
     assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终")
+    assert(s3.last_ime_commit_seq == 0 && s3.last_ime_commit_text == "")
+
+    // Subsequent unnumbered (seq=0) identical text succeeds because +1 dedup window already expired
+    assert(s3.route_character_text(0, g3, "终").is_ok())
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终终")
 
     // Unnumbered (seq=0) different text succeeds and saturates at U64_MAX
     assert(s3.route_character_text(0, g3, "新").is_ok())
-    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新")
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终终新")
 
-    // Unnumbered (seq=0) route_key with matching text is suppressed without overflow
+    // Unnumbered (seq=0) route_key with same text "终" after window expiration appends normally
     assert(s3.route_key(make_key_event(0, g3, "终", 3), false).is_ok())
-    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新")
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终终新终")
 
     // Unnumbered (seq=0) route_key with distinct text appends without overflow
     assert(s3.route_key(make_key_event(0, g3, "!", 4), false).is_ok())
-    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新!")
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终终新终!")
 
-    // Unnumbered (seq=0) route_composition and route_pointer_capture saturate at U64_MAX without overflow
+    // New saturated Commit (seq=0 at U64_MAX) re-arms dedup window; intervening composition
+    // Begin/Cancel expires it so subsequent identical text commits normally.
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "续", cursor_utf8_offset: 0,
+        seq: 0, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_seq == U64_MAX && s3.last_ime_commit_seq == U64_MAX && s3.last_ime_commit_text == "续")
+    assert(s3.committed_drawn == "终终新终!续")
+
     assert(s3.route_composition(CompositionEvent {
         phase: CompositionPhase.Begin, text: "pre", cursor_utf8_offset: 3,
         seq: 0, focus_generation: g3,
     }, None).is_ok())
     assert(s3.last_seq == U64_MAX && s3.composing && s3.preedit_text == "pre")
+    assert(s3.last_ime_commit_seq == 0 && s3.last_ime_commit_text == "")
     assert(s3.route_composition(CompositionEvent {
         phase: CompositionPhase.Cancel, text: "", cursor_utf8_offset: 0,
         seq: 0, focus_generation: g3,
     }, None).is_ok())
     assert(s3.last_seq == U64_MAX && !s3.composing)
+    assert(s3.route_character_text(0, g3, "续").is_ok())
+    assert(s3.committed_drawn == "终终新终!续续")
 
+    // New saturated Commit followed by pointer capture expires dedup window too
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "点", cursor_utf8_offset: 0,
+        seq: 0, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_ime_commit_seq == U64_MAX && s3.last_ime_commit_text == "点")
     let cap = s3.route_pointer_capture(PointerEvent {
         kind: PointerKind.Down, x: 5.0, y: 6.0, button: PointerButton.Primary,
         clicks: 1, mods: 0, timestamp_ms: 5, seq: 0, focus_generation: g3,
     }, 30) catch { assert(false); return }
     assert(cap == 30 && s3.last_seq == U64_MAX && s3.captured_target == 30)
+    assert(s3.last_ime_commit_seq == 0 && s3.last_ime_commit_text == "")
+    assert(s3.route_character_text(0, g3, "点").is_ok())
+    assert(s3.committed_drawn == "终终新终!续续点点")
 
-    // Focus switch at U64_MAX clears IME dedup state so unnumbered identical text on new target succeeds
+    // Focus switch at U64_MAX clears active IME dedup state so immediate unnumbered identical text on new target succeeds
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "终", cursor_utf8_offset: 0,
+        seq: 0, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_ime_commit_seq == U64_MAX && s3.last_ime_commit_text == "终")
     let g4 = s3.switch_focus(40, true, None, 6).new_focus_generation
     assert(s3.last_ime_commit_seq == 0 && s3.last_ime_commit_text == "")
     assert(s3.route_character_text(0, g4, "终").is_ok())
     assert(s3.last_seq == U64_MAX && s3.committed_native == "终")
+
+    // 4. Independent U64_MAX Commit verifying immediate route_key(seq=0) dedup once,
+    //    followed by subsequent route_key(seq=0) identical text committing normally,
+    //    and host-shortcut-consumed route_key(seq=0) expiring the dedup window.
+    let mut s4 = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+    let g5 = s4.switch_focus(50, false, None, 1).new_focus_generation
+    assert(s4.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "终", cursor_utf8_offset: 0,
+        seq: U64_MAX, focus_generation: g5,
+    }, None).is_ok())
+    // Immediate route_key(seq=0) with matching text is suppressed once and clears dedup window
+    assert(s4.route_key(make_key_event(0, g5, "终", 2), false).is_ok())
+    assert(s4.last_seq == U64_MAX && s4.committed_drawn == "终")
+    assert(s4.last_ime_commit_seq == 0 && s4.last_ime_commit_text == "")
+    // Next route_key(seq=0) with identical text commits cleanly
+    assert(s4.route_key(make_key_event(0, g5, "终", 3), false).is_ok())
+    assert(s4.last_seq == U64_MAX && s4.committed_drawn == "终终")
+
+    // Saturated Commit followed by host-consumed key event expires dedup window
+    assert(s4.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "捷", cursor_utf8_offset: 0,
+        seq: 0, focus_generation: g5,
+    }, None).is_ok())
+    assert(s4.last_ime_commit_seq == U64_MAX && s4.last_ime_commit_text == "捷")
+    assert(s4.route_key(make_key_event(0, g5, "", 4), true).is_ok())
+    assert(s4.last_ime_commit_seq == 0 && s4.last_ime_commit_text == "")
+    assert(s4.route_key(make_key_event(0, g5, "捷", 5), false).is_ok())
+    assert(s4.committed_drawn == "终终捷捷")
 }
 
 fn run_all() -> void {
