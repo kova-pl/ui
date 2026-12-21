@@ -22,7 +22,7 @@ import std.mem.pinned_buffer.{PinnedBuffer}
 import std.text.{byte_len}
 import x.infra.render.tape.{
     OP_ARC_TO, OP_BEGIN_PATH, OP_CLIP, OP_CLOSE_PATH, OP_COLOR_STOP, OP_CUBIC_TO,
-    OP_DRAW_BITMAP, OP_DRAW_TEXT, OP_FILL, OP_FILL_COLOR, OP_LINEAR_GRADIENT, OP_LINE_TO,
+    OP_DRAW_BITMAP, OP_DRAW_PARAGRAPH_SPAN, OP_DRAW_TEXT, OP_ELLIPSE_TO, OP_FILL, OP_FILL_COLOR, OP_LINEAR_GRADIENT, OP_LINE_TO,
     OP_MOVE_TO, OP_POP_MASK, OP_PUSH_LINEAR_MASK, OP_QUAD_TO, OP_RADIAL_GRADIENT, OP_RECT,
     OP_RESTORE, OP_ROUNDED_RECT, OP_SAVE, OP_SHADOW, OP_STROKE, OP_STROKE_COLOR,
     OP_STROKE_WIDTH, OP_TRANSFORM, OP_TRANSLATE, TAPE_FLAG_COLOR_TOKEN, TapeError,
@@ -578,6 +578,16 @@ fn compute_subpath_tape_bounds(tape_s: []u8) -> Result[(SurfaceRect, u32), Paint
             acc = bounds_add_pt(acc, pt_min(cx, pt_min(v[0], v[2])) - r, pt_min(cy, pt_min(v[1], v[3])) - r)
             acc = bounds_add_pt(acc, pt_max(cx, pt_max(v[0], v[2])) + r, pt_max(cy, pt_max(v[1], v[3])) + r)
             cx = v[2]; cy = v[3]
+        } else if op == OP_ELLIPSE_TO {
+            if argc != 7 { return Err(PaintError.InvalidPath) }
+            let rx = pt_abs(v[0])
+            let ry = pt_abs(v[1])
+            let rad: f32 = if rx == 0.0 || ry == 0.0 { 0.0 } else { pt_max(rx, ry) * 2.0 }
+            let nx = v[5]
+            let ny = v[6]
+            acc = bounds_add_pt(acc, pt_min(cx, nx) - rad, pt_min(cy, ny) - rad)
+            acc = bounds_add_pt(acc, pt_max(cx, nx) + rad, pt_max(cy, ny) + rad)
+            cx = nx; cy = ny
         }
     }
     return Ok((bounds_to_surface_rect(acc), verbs))
@@ -1066,7 +1076,46 @@ impl PaintRecording {
     }
 
     @io
+    pub fn from_raw_tape(move tape: Bytes, slots: []f32, viewport_w: f32, viewport_h: f32) -> PaintRecording {
+        let mut pinned = PinnedBuffer[f32].new()
+        let mut i: i64 = 0
+        while i < slots.len() {
+            pinned.push(slots[i])
+            i = i + 1
+        }
+        return PaintRecording {
+            tape: move tape,
+            slots: move pinned,
+            vp_w: viewport_w,
+            vp_h: viewport_h,
+            damage: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            fast_ops: 0,
+            slow_ops: 0,
+            glyphs: 0,
+            slot_updates_count: 0,
+            consumed: false,
+        }
+    }
+
+    @io
     pub fn bake_resolved_tape_for_theme_into(
+        self,
+        mut dst: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+        palette: ThemePalette,
+    ) -> Result[void, TapeError] {
+        let dst_start_len = dst.len()
+        self.bake_resolved_tape_for_theme_into_inner(mut dst, offset_x, offset_y, clip_rect, palette) catch err {
+            dst.set_len(dst_start_len)
+            return Err(err)
+        }
+        return Ok(void)
+    }
+
+    @io
+    fn bake_resolved_tape_for_theme_into_inner(
         self,
         mut dst: Bytes,
         offset_x: f32,
@@ -1096,17 +1145,20 @@ impl PaintRecording {
         let slots_s = self.slots.as_slice()
         let n = tape_s.len()
         let mut pos: i64 = 0
-        while pos + 4 <= n {
+        while n - pos >= 4 {
             let hdr = tape_read_u32_slice(tape_s, pos)?
             let opcode = hdr & 255
             let argc = (hdr >> 8) & 255
             let anim_mask = (hdr >> 16) & 255
             let flags = (hdr >> 24) & 255
             pos = pos + 4
+            if argc > 7 { return Err(TapeError.InvalidTape) }
+            let args_bytes = builtin.to[i64](argc) * 4
+            if args_bytes > n - pos { return Err(TapeError.InvalidTape) }
             let mut raw_words: [7]u32 = [0, 0, 0, 0, 0, 0, 0]
             let mut ai: u32 = 0
             let one_u32: u32 = 1
-            while ai < argc && ai < 7 {
+            while ai < argc {
                 raw_words[builtin.to[i64](ai)] = tape_read_u32_slice(tape_s, pos)?
                 pos = pos + 4
                 ai = ai + 1
@@ -1168,7 +1220,7 @@ impl PaintRecording {
             } else {
                 let mut resolved_args: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
                 ai = 0
-                while ai < argc && ai < 7 {
+                while ai < argc {
                     let raw_w = raw_words[builtin.to[i64](ai)]
                     let is_anim = (anim_mask & (one_u32 << ai)) != 0
                     let fval = if is_anim {
@@ -1184,27 +1236,51 @@ impl PaintRecording {
                 tape_emit_op_flags(mut dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
             }
             if opcode == OP_DRAW_TEXT {
+                if n - pos < 8 { return Err(TapeError.InvalidTape) }
                 let tlen = tape_read_u32_slice(tape_s, pos)?
                 let flen = tape_read_u32_slice(tape_s, pos + 4)?
                 pos = pos + 8
+                let payload_n = builtin.to[i64](tlen) + builtin.to[i64](flen)
+                if payload_n > n - pos { return Err(TapeError.InvalidTape) }
                 tape_push_u32(mut dst, tlen)?
                 tape_push_u32(mut dst, flen)?
-                let payload_n = builtin.to[i64](tlen) + builtin.to[i64](flen)
-                if pos + payload_n > n { return Err(TapeError.InvalidTape) }
-                dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
+                if payload_n > 0 {
+                    dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
+                }
+                pos = pos + payload_n
+            } else if opcode == OP_DRAW_PARAGRAPH_SPAN {
+                if n - pos < 4 { return Err(TapeError.InvalidTape) }
+                let blen = tape_read_u32_slice(tape_s, pos)?
+                pos = pos + 4
+                let payload_n = builtin.to[i64](blen)
+                if payload_n > n - pos { return Err(TapeError.InvalidTape) }
+                tape_push_u32(mut dst, blen)?
+                if payload_n > 0 {
+                    dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
+                }
                 pos = pos + payload_n
             } else if opcode == OP_DRAW_BITMAP {
+                if n - pos < 8 { return Err(TapeError.InvalidTape) }
                 let bw = tape_read_u32_slice(tape_s, pos)?
                 let bh = tape_read_u32_slice(tape_s, pos + 4)?
                 pos = pos + 8
+                let bw_i = builtin.to[i64](bw)
+                let bh_i = builtin.to[i64](bh)
+                if bw_i <= 0 || bh_i <= 0 { return Err(TapeError.InvalidTape) }
+                let rem = n - pos
+                let max_pixels = rem / 4
+                if bw_i > max_pixels || bh_i > (max_pixels / bw_i) {
+                    return Err(TapeError.InvalidTape)
+                }
+                let payload_n = bw_i * bh_i * 4
+                if payload_n < 0 || payload_n > rem { return Err(TapeError.InvalidTape) }
                 tape_push_u32(mut dst, bw)?
                 tape_push_u32(mut dst, bh)?
-                let payload_n = builtin.to[i64](bw) * builtin.to[i64](bh) * 4
-                if pos + payload_n > n { return Err(TapeError.InvalidTape) }
                 dst.append(tape_s[pos..(pos + payload_n)]) catch { return Err(TapeError.OutOfMemory) }
                 pos = pos + payload_n
             }
         }
+        if pos != n { return Err(TapeError.InvalidTape) }
         tape_emit_op(mut dst, OP_RESTORE, empty[0..0])?
         return Ok(void)
     }
@@ -1541,10 +1617,16 @@ impl Painter {
         let base_depth = me.save_depth()
         me.save()
         if !me.is_finished() {
+            let clamped_rect = SurfaceRect {
+                x: rect.x,
+                y: rect.y,
+                w: pt_max(0.0, rect.w),
+                h: pt_max(0.0, rect.h),
+            }
             let empty: [0]u64 = []
             let a4: [4]u64 = [
-                encode_literal_word(rect.x), encode_literal_word(rect.y),
-                encode_literal_word(pt_max(0.0, rect.w)), encode_literal_word(pt_max(0.0, rect.h)),
+                encode_literal_word(clamped_rect.x), encode_literal_word(clamped_rect.y),
+                encode_literal_word(clamped_rect.w), encode_literal_word(clamped_rect.h),
             ]
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
@@ -1554,7 +1636,7 @@ impl Painter {
             if !ok {
                 me.mark_failed()
             } else {
-                let world_clip = me.ctm.map_rect_bounds(rect)
+                let world_clip = me.ctm.map_rect_bounds(clamped_rect)
                 me.clip = intersect_surface_rect(me.clip, world_clip)
             }
         }
