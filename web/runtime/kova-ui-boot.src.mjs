@@ -184,10 +184,14 @@ export async function instantiateWasmStreaming(wasmUrl, importObject = {}, optio
       warn(
         `[kova-ui-boot] WebAssembly.instantiateStreaming failed for "${wasmUrl}" (${fallbackReason}); falling back to ArrayBuffer instantiation.`
       );
-      const fallbackRes =
-        response && typeof response.clone === 'function' && response.bodyUsed
-          ? await fetchFn(wasmUrl, { credentials: options.credentials ?? 'same-origin' })
-          : response;
+      const fallbackRes = response?.bodyUsed
+        ? await fetchFn(wasmUrl, { credentials: options.credentials ?? 'same-origin' })
+        : response;
+      if (!fallbackRes || fallbackRes.ok === false) {
+        throw new Error(
+          `kova-ui-boot: failed to fetch ${wasmUrl} (HTTP ${fallbackRes?.status ?? 'unknown'})`
+        );
+      }
       const bytes = await fallbackRes.arrayBuffer();
       result = await wasmApi.instantiate(bytes, importObject);
     }
