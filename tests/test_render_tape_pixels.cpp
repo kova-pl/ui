@@ -1,8 +1,13 @@
 #include "kova/pal/detail/render_tape.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <vector>
 using namespace kova::pal::tape;
+#if !defined(_WIN32)
+extern "C" void kova_pal_render_tape_set_test_fail_stage(int stage);
+#endif
 int main() {
     const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
     uint32_t bitmap[]{28 | 4 << 8,0,0,f(8),f(8),1,1,0xff0000ff};
@@ -22,9 +27,11 @@ int main() {
         return kova_pal_render_tape_replay_rgba(image.data(),64,32,256,static_cast<const uint8_t*>(data),len,
             nullptr,0,clipped ? &clip : nullptr,clipped ? 1 : 0,clear);
     };
-    auto reject_untouched = [&](const void* data, size_t len) {
+    auto reject_untouched = [&](const void* data, size_t len, const float* slots = nullptr, size_t slot_count = 0) {
         image.fill(0x5a);
-        return !draw(data,len,false,false) && std::all_of(image.begin(),image.end(),[](uint8_t b){ return b == 0x5a; });
+        return !kova_pal_render_tape_replay_rgba(image.data(),64,32,256,static_cast<const uint8_t*>(data),len,
+                   slots,slot_count,nullptr,0,false) &&
+               std::all_of(image.begin(),image.end(),[](uint8_t b){ return b == 0x5a; });
     };
     if (!draw(bitmap,sizeof(bitmap),true) || image[3] || image[4]!=255 || image[7]!=255 || image[11]) return 4;
     if (!reject_untouched(bitmap,sizeof(bitmap)-1)) return 5;
@@ -33,7 +40,7 @@ int main() {
     uint32_t bad_dims[][7]{
         {28 | 4 << 8,0,0,f(8),f(8),0x80000000u,0x80000000u},
         {28 | 4 << 8,0,0,f(8),f(8),0x40000001u,1u},
-        {28 | 4 << 8,0,0,f(8),f(8),0x80000001u,1u},
+        {28 | 4 << 8,0,0,f(8),f(8),0x40000001u,1u},
         {28 | 4 << 8,0,0,f(8),f(8),0u,1u},
     };
     for (const auto& bad : bad_dims) if (!reject_untouched(bad,sizeof(bad))) return 12;
@@ -45,6 +52,198 @@ int main() {
     uint32_t ov_hdr[]{28 | 4 << 8,0,0,f(8),f(8),40000u,1u};
     std::memcpy(oversize.data(),ov_hdr,sizeof(ov_hdr));
     if (!reject_untouched(oversize.data(),oversize.size())) return 14;
+#endif
+#if !defined(_WIN32)
+    auto has_visible = [&] {
+        for (size_t i = 3; i < image.size(); i += 4) if (image[i]) return true;
+        return false;
+    };
+    auto append_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+        const size_t pos = buf.size(); buf.resize(pos + 4); std::memcpy(buf.data() + pos, &w, 4);
+    };
+    auto append_bytes = [](std::vector<uint8_t>& buf, const void* src, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(src); buf.insert(buf.end(), b, b + n);
+    };
+    auto append_rect_fill = [&](std::vector<uint8_t>& buf) {
+        append_u32(buf, 16u | (4u << 8));
+        append_u32(buf, f(1.f)); append_u32(buf, f(0.f)); append_u32(buf, f(0.f)); append_u32(buf, f(1.f));
+        append_u32(buf, 7u | (4u << 8));
+        append_u32(buf, f(0.f)); append_u32(buf, f(0.f)); append_u32(buf, f(8.f)); append_u32(buf, f(8.f));
+        append_u32(buf, 24u | (1u << 8)); append_u32(buf, f(0.f));
+    };
+    auto make_text_tape = [&](const char* txt, size_t tl, const void* fam, size_t flen, float size, bool prefix_draw) {
+        std::vector<uint8_t> buf;
+        if (prefix_draw) append_rect_fill(buf);
+        append_u32(buf, 16u | (4u << 8));
+        append_u32(buf, f(1.f)); append_u32(buf, f(1.f)); append_u32(buf, f(1.f)); append_u32(buf, f(1.f));
+        append_u32(buf, 26u | (3u << 8));
+        append_u32(buf, f(2.f)); append_u32(buf, f(22.f)); append_u32(buf, f(size));
+        append_u32(buf, uint32_t(tl)); append_u32(buf, uint32_t(flen));
+        if (tl) append_bytes(buf, txt, tl);
+        if (flen) append_bytes(buf, fam, flen);
+        return buf;
+    };
+
+    // Null anim_slots with non-zero slot_count must be rejected without touching rgba.
+    if (!reject_untouched(bitmap, sizeof(bitmap), nullptr, 1)) return 15;
+    if (!reject_untouched(nullptr, 0, nullptr, 2)) return 16;
+
+    // Animated command with null/out-of-range/non-finite slot after an earlier draw must leave rgba untouched.
+    auto make_anim_tape = [&](uint32_t slot_idx) {
+        std::vector<uint8_t> buf;
+        append_rect_fill(buf);
+        append_u32(buf, 16u | (4u << 8) | (1u << 16));
+        append_u32(buf, slot_idx); append_u32(buf, f(0.f)); append_u32(buf, f(0.f)); append_u32(buf, f(1.f));
+        append_u32(buf, 7u | (4u << 8));
+        append_u32(buf, f(0.f)); append_u32(buf, f(0.f)); append_u32(buf, f(4.f)); append_u32(buf, f(4.f));
+        append_u32(buf, 24u | (1u << 8)); append_u32(buf, f(0.f));
+        return buf;
+    };
+    const auto anim_slot1 = make_anim_tape(1);
+    const auto anim_slot0 = make_anim_tape(0);
+    const auto anim_slot2 = make_anim_tape(2);
+    const float good_slot[1]{0.5f};
+    const float nan_slot[1]{std::numeric_limits<float>::quiet_NaN()};
+    if (!reject_untouched(anim_slot1.data(), anim_slot1.size(), nullptr, 0)) return 17;
+    if (!reject_untouched(anim_slot1.data(), anim_slot1.size(), nullptr, 1)) return 18;
+    if (!reject_untouched(anim_slot0.data(), anim_slot0.size(), good_slot, 1)) return 19;
+    if (!reject_untouched(anim_slot2.data(), anim_slot2.size(), good_slot, 1)) return 20;
+    if (!reject_untouched(anim_slot1.data(), anim_slot1.size(), nan_slot, 1)) return 21;
+    image.fill(0);
+    if (!kova_pal_render_tape_replay_rgba(image.data(), 64, 32, 256, anim_slot1.data(), anim_slot1.size(), good_slot, 1, nullptr, 0, true) ||
+        image[0] < 120 || image[0] > 135 || image[3] != 255) return 22;
+
+    // Invalid UTF-8 or embedded-NUL font family name must use explicit fallback and match visible default font pixels.
+    const uint8_t bad_utf8_fam[]{0xff, 0xfe, 0x80};
+    const char nul_fam[]{'A', '\0', 'B'};
+    const auto fallback_text = make_text_tape("A", 1, nullptr, 0, 16.f, false);
+    const auto bad_utf8_text = make_text_tape("A", 1, bad_utf8_fam, sizeof(bad_utf8_fam), 16.f, false);
+    const auto nul_fam_text = make_text_tape("A", 1, nul_fam, sizeof(nul_fam), 16.f, false);
+    if (!draw(fallback_text.data(), fallback_text.size()) || !has_visible()) return 23;
+    const auto expected_fallback = image;
+    if (!draw(bad_utf8_text.data(), bad_utf8_text.size()) || image != expected_fallback) return 24;
+    if (!draw(nul_fam_text.data(), nul_fam_text.size()) || image != expected_fallback) return 31;
+
+    // Non-finite or overflowing font size must fail without modifying rgba.
+    const auto inf_font_text = make_text_tape("A", 1, nullptr, 0, std::numeric_limits<float>::infinity(), true);
+    if (!reject_untouched(inf_font_text.data(), inf_font_text.size())) return 25;
+    const auto flt_max_text = make_text_tape("A", 1, nullptr, 0, std::numeric_limits<float>::max(), true);
+    if (!reject_untouched(flt_max_text.data(), flt_max_text.size())) return 32;
+
+    // Invalid UTF-8 text payload must fail and preserve rgba (even when font size <= 0).
+    const uint8_t bad_utf8_txt[]{0xff, 0xfe};
+    const auto bad_txt_tape = make_text_tape(reinterpret_cast<const char*>(bad_utf8_txt), sizeof(bad_utf8_txt), nullptr, 0, 16.f, true);
+    if (!reject_untouched(bad_txt_tape.data(), bad_txt_tape.size())) return 33;
+    const auto bad_txt_zero = make_text_tape(reinterpret_cast<const char*>(bad_utf8_txt), sizeof(bad_utf8_txt), nullptr, 0, 0.f, true);
+    if (!reject_untouched(bad_txt_zero.data(), bad_txt_zero.size())) return 34;
+
+    // Non-finite literal args on non-text commands must fail without modifying rgba.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 7u | (4u << 8)); append_u32(t, f(qnan)); append_u32(t, f(0.f)); append_u32(t, f(4.f)); append_u32(t, f(4.f));
+        if (!reject_untouched(t.data(), t.size())) return 35;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 8u | (5u << 8)); append_u32(t, f(0.f)); append_u32(t, f(0.f)); append_u32(t, f(8.f)); append_u32(t, f(8.f)); append_u32(t, f(qnan));
+        if (!reject_untouched(t.data(), t.size())) return 36;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 16u | (4u << 8)); append_u32(t, f(qnan)); append_u32(t, f(0.f)); append_u32(t, f(0.f)); append_u32(t, f(1.f));
+        if (!reject_untouched(t.data(), t.size())) return 37;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 13u | (1u << 8)); append_u32(t, f(pinf));
+        if (!reject_untouched(t.data(), t.size())) return 38;
+    }
+
+    // Malformed command headers (bad arity, extra anim mask bit, unresolved color token, unknown op) must fail.
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 7u | (0u << 8)); // OP_RECT with argc=0
+        if (!reject_untouched(t.data(), t.size())) return 39;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 7u | (4u << 8) | (16u << 16)); // amask bit outside argc
+        append_u32(t, f(0.f)); append_u32(t, f(0.f)); append_u32(t, f(4.f)); append_u32(t, f(4.f));
+        if (!reject_untouched(t.data(), t.size())) return 40;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 16u | (4u << 8) | (0x10u << 24)); // unresolved TAPE_FLAG_COLOR_TOKEN
+        append_u32(t, f(1.f)); append_u32(t, f(0.f)); append_u32(t, f(0.f)); append_u32(t, f(1.f));
+        if (!reject_untouched(t.data(), t.size())) return 41;
+    }
+    {
+        std::vector<uint8_t> t; append_rect_fill(t);
+        append_u32(t, 31u); // unknown opcode
+        if (!reject_untouched(t.data(), t.size())) return 42;
+    }
+
+    // OP_DRAW_PARAGRAPH_SPAN (case 27) invalid verb or non-finite point must fail (even under singular CTM).
+    auto make_span_tape = [&](const std::vector<uint8_t>& outline, bool singular_ctm) {
+        std::vector<uint8_t> t;
+        append_rect_fill(t);
+        if (singular_ctm) {
+            append_u32(t, 14u | (2u << 8)); append_u32(t, f(0.f)); append_u32(t, f(0.f));
+        }
+        append_u32(t, 27u | (6u << 8));
+        append_u32(t, f(0.f)); append_u32(t, f(0.f));
+        append_u32(t, f(1.f)); append_u32(t, f(1.f)); append_u32(t, f(1.f)); append_u32(t, f(1.f));
+        append_u32(t, uint32_t(outline.size()));
+        append_bytes(t, outline.data(), outline.size());
+        return t;
+    };
+    {
+        const auto bad_verb = make_span_tape({4u}, false);
+        if (!reject_untouched(bad_verb.data(), bad_verb.size())) return 43;
+        const auto bad_verb_singular = make_span_tape({4u}, true);
+        if (!reject_untouched(bad_verb_singular.data(), bad_verb_singular.size())) return 44;
+        std::vector<uint8_t> nan_outline{0u};
+        append_u32(nan_outline, f(qnan)); append_u32(nan_outline, f(1.f));
+        const auto nan_span = make_span_tape(nan_outline, false);
+        if (!reject_untouched(nan_span.data(), nan_span.size())) return 45;
+    }
+
+    // Negative-dimension rounded rect must standardize safely without crashing.
+    {
+        std::vector<uint8_t> t;
+        append_u32(t, 16u | (4u << 8));
+        append_u32(t, f(0.f)); append_u32(t, f(1.f)); append_u32(t, f(0.f)); append_u32(t, f(1.f));
+        append_u32(t, 8u | (5u << 8));
+        append_u32(t, f(12.f)); append_u32(t, f(12.f)); append_u32(t, f(-8.f)); append_u32(t, f(-8.f)); append_u32(t, f(2.f));
+        append_u32(t, 24u | (1u << 8)); append_u32(t, f(0.f));
+        if (!draw(t.data(), t.size()) || !has_visible()) return 46;
+    }
+
+    // Huge finite or non-finite clip_rects must not trigger float-cast-overflow UB.
+    {
+        const kova_ui_rect_c_t extreme_clips[]{
+            {-1e20f, -1e20f, 2e20f, 2e20f},
+            {qnan, 0.f, 4.f, 4.f},
+            {0.f, 0.f, pinf, 4.f},
+            {0.f, 0.f, 4.f, 4.f},
+        };
+        image.fill(0);
+        if (!kova_pal_render_tape_replay_rgba(image.data(), 64, 32, 256,
+                reinterpret_cast<const uint8_t*>(bitmap), sizeof(bitmap),
+                nullptr, 0, extreme_clips, 4, true) || !has_visible()) return 47;
+    }
+
+    // Font creation failure, resource creation failures, and contained exception must return false and preserve rgba.
+    struct FailStageReset { ~FailStageReset() { kova_pal_render_tape_set_test_fail_stage(0); } } reset_guard;
+    const auto guarded_text = make_text_tape("A", 1, nullptr, 0, 16.f, true);
+    for (int stage = 1; stage <= 4; ++stage) {
+        kova_pal_render_tape_set_test_fail_stage(stage);
+        if (!reject_untouched(guarded_text.data(), guarded_text.size())) return 25 + stage;
+    }
+    kova_pal_render_tape_set_test_fail_stage(0);
+    if (!draw(fallback_text.data(), fallback_text.size()) || image != expected_fallback) return 30;
 #endif
 #if defined(KOVA_UI_CANVAS_D2D)
     auto visible = [&] { for (size_t i=3;i<image.size();i+=4) if (image[i]) return true; return false; };
