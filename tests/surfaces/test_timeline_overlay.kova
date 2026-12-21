@@ -6,7 +6,7 @@ package tests.surfaces.test_timeline_overlay
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.mem.{ArenaMgr, ByteSize}
+import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
 import std.text.{byte_len, contains}
 import std.time.{Instant}
 import x.infra.compositor.scene_core.{
@@ -41,6 +41,7 @@ import x.ui.surfaces.timeline_lane.{
     TimelineIntervalSpan,
     TimelineLaneDef,
     TimelineLaneSurface,
+    TimelinePaintProps,
 }
 import x.ui.surfaces.types.{SurfaceRect, SurfaceThemeTokens}
 import x.ui.surfaces.waveform_strip.{WaveformStripSurface}
@@ -611,6 +612,187 @@ fn test_timeline_unsorted_block_culling_regression() -> void {
     assert_eq(pstats2.visible_spans_emitted + density_merged + pstats2.culled_spans, pstats2.total_spans)
 }
 
+
+fn test_timeline_virtual_ax_snapshot_and_post_destroy() -> void {
+    let tl = TimelineLaneSurface.create(1140.0, 200.0, 1000.0, 1000.0)
+    let mut lanes = Vec[TimelineLaneDef].new()
+    lanes.push(TimelineLaneDef { lane_id: 0, title: "Lane 0" })
+    tl.set_lanes(lanes.as_slice())
+
+    let mut spans10 = Vec[TimelineIntervalSpan].new()
+    let mut i: i64 = 0
+    while i < 10 {
+        let s_us = 1050.0 + builtin.lossy_to[f64](i) * 90.0
+        spans10.push(TimelineIntervalSpan {
+            span_id: builtin.lossy_to[u64](50 + i),
+            lane_id: 0,
+            start_us: s_us,
+            end_us: Some(s_us + 60.0),
+            label: "frame1-span-" + fmt_i64(i),
+        })
+        i = i + 1
+    }
+    tl.set_spans(spans10.as_slice(), 2000.0)
+    let _ = tl.cull_and_build_commands(true)
+    assert_eq(tl.ax_badge_count(), 10)
+
+    // Direct ax_badge_at bounds checks.
+    assert_eq(tl.ax_badge_at(-1).virtual_id, 0)
+    assert_eq(tl.ax_badge_at(-1).stable_key, "")
+    assert_eq(tl.ax_badge_at(10).virtual_id, 0)
+    assert_eq(tl.ax_badge_at(99).stable_key, "")
+
+    let comp = TimelineLaneSurface.paint_component()
+    let props = TimelinePaintProps { surface: tl }
+    let canvas_props = (comp.surface)(props)
+    let provider = canvas_props.virtual_accessibility ?? {
+        assert_msg(false, "TimelineLaneSurface must expose virtual_accessibility provider")
+        tl.destroy()
+        return
+    }
+    let snap10 = provider()
+    assert_eq(snap10.len, 10)
+    assert_eq((snap10.at)(0).stable_key, "span-50")
+    assert_eq((snap10.at)(7).stable_key, "span-57")
+    assert_eq((snap10.at)(8).stable_key, "span-58")
+    assert_eq((snap10.at)(9).stable_key, "span-59")
+    assert_eq((snap10.at)(-1).stable_key, "")
+    assert_eq((snap10.at)(10).stable_key, "")
+
+    // Frame 2 shrinks visible spans from 10 -> 1.
+    let mut spans1 = Vec[TimelineIntervalSpan].new()
+    spans1.push(TimelineIntervalSpan {
+        span_id: 777,
+        lane_id: 0,
+        start_us: 1200.0,
+        end_us: Some(1350.0),
+        label: "frame2-only",
+    })
+    tl.set_spans(spans1.as_slice(), 2000.0)
+    let _ = tl.cull_and_build_commands(true)
+    assert_eq(tl.ax_badge_count(), 1)
+
+    // Previous 10-item multi-chunk snapshot stays valid and consistent.
+    assert_eq(snap10.len, 10)
+    assert_eq((snap10.at)(0).stable_key, "span-50")
+    assert_eq((snap10.at)(7).stable_key, "span-57")
+    assert_eq((snap10.at)(8).stable_key, "span-58")
+    assert_eq((snap10.at)(9).stable_key, "span-59")
+    assert_eq((snap10.at)(10).stable_key, "")
+
+    // Fresh invocation of the same provider reflects shrunk count (1) without OOB.
+    let snap1 = provider()
+    assert_eq(snap1.len, 1)
+    assert_eq((snap1.at)(0).stable_key, "span-777")
+    assert_eq((snap1.at)(-1).stable_key, "")
+    assert_eq((snap1.at)(8).stable_key, "")
+    assert_eq((snap1.at)(9).stable_key, "")
+
+    // Destroy surface twice and confirm provider + direct accessors stay safe.
+    let retained = UnsafeCell[TimelineLaneSurface].new(tl)
+    retained.get().destroy()
+    retained.get().destroy()
+
+    assert_eq(snap10.len, 10)
+    assert_eq((snap10.at)(7).stable_key, "span-57")
+    assert_eq((snap10.at)(8).stable_key, "span-58")
+    assert_eq((snap10.at)(9).stable_key, "span-59")
+    assert_eq(snap1.len, 1)
+    assert_eq((snap1.at)(0).stable_key, "span-777")
+
+    let after_destroy = provider()
+    assert_eq(after_destroy.len, 0)
+    assert_eq(tl.ax_badge_count(), 0)
+    assert_eq(tl.ax_badge_at(0).virtual_id, 0)
+    assert_eq(tl.ax_badge_at(0).stable_key, "")
+}
+
+fn test_timeline_unsorted_density_spans_regression() -> void {
+    // Viewport [1000.0, 2000.0], track width 1000px (1px/us), gutter 140px.
+    let tl = TimelineLaneSurface.create(1140.0, 180.0, 1000.0, 1000.0)
+    defer tl.destroy()
+
+    let mut lanes = Vec[TimelineLaneDef].new()
+    lanes.push(TimelineLaneDef { lane_id: 0, title: "Lane 0" })
+    tl.set_lanes(lanes.as_slice())
+
+    // Out-of-order micro-spans (raw_w = 0.2 < 0.5):
+    // 1) x=640 (start=1500.0) starts bar 1 at [640, 641]
+    // 2) x=340 (start=1200.0) is strictly left of dens_x0=640 -> MUST flush bar 1 and start bar 2 at [340, 341]
+    // 3) x=340 (start=1200.4) is in same bucket [340, 341] -> merges into bar 2 (count=2)
+    // 4) x=339 (start=1199.0) is strictly left of dens_x0=340 -> MUST NOT cross left boundary; starts bar 3 at [339, 340]
+    let mut spans = Vec[TimelineIntervalSpan].new()
+    spans.push(TimelineIntervalSpan { span_id: 1, lane_id: 0, start_us: 1500.0, end_us: Some(1500.2), label: "m1" })
+    spans.push(TimelineIntervalSpan { span_id: 2, lane_id: 0, start_us: 1200.0, end_us: Some(1200.2), label: "m2" })
+    spans.push(TimelineIntervalSpan { span_id: 3, lane_id: 0, start_us: 1200.4, end_us: Some(1200.6), label: "m3" })
+    spans.push(TimelineIntervalSpan { span_id: 4, lane_id: 0, start_us: 1199.0, end_us: Some(1199.2), label: "m4" })
+    tl.set_spans(spans.as_slice(), 2000.0)
+
+    let stats = tl.cull_and_build_commands(false)
+    assert_eq(stats.visible_spans_emitted, 0)
+    assert_eq(stats.coalesced_density_bars, 3)
+
+    let cmds = tl.draw_commands()
+    assert_eq(cmds.len(), 3)
+    assert_msg(cmds.index_get(0).is_density_bar, "bar 0 is density bar")
+    assert_eq(cmds.index_get(0).merged_count, 1)
+    assert_msg(m4_abs_f32(cmds.index_get(0).rect.x - 640.0) < 0.01, "bar 0 stays at x=640")
+
+    assert_msg(cmds.index_get(1).is_density_bar, "bar 1 is density bar")
+    assert_eq(cmds.index_get(1).merged_count, 2)
+    assert_msg(m4_abs_f32(cmds.index_get(1).rect.x - 340.0) < 0.01, "bar 1 stays at x=340")
+
+    assert_msg(cmds.index_get(2).is_density_bar, "bar 2 is density bar")
+    assert_eq(cmds.index_get(2).merged_count, 1)
+    assert_msg(m4_abs_f32(cmds.index_get(2).rect.x - 339.0) < 0.01, "bar 2 starts separately at x=339")
+}
+
+fn test_timeline_invisible_dependency_edges_regression() -> void {
+    let tl = TimelineLaneSurface.create(1140.0, 220.0, 1000.0, 1000.0)
+    defer tl.destroy()
+
+    let d1: u8 = 1
+    let mut lanes = Vec[TimelineLaneDef].new()
+    lanes.push(TimelineLaneDef { lane_id: 0, title: "Visible 0" })
+    lanes.push(TimelineLaneDef { lane_id: 1, title: "Visible 1" })
+    lanes.push(TimelineLaneDef { lane_id: 2, collapsed: true, title: "Collapsed Root" })
+    lanes.push(TimelineLaneDef { lane_id: 3, parent_lane_id: Some(2), depth: d1, title: "Hidden Child" })
+    tl.set_lanes(lanes.as_slice())
+
+    let mut spans = Vec[TimelineIntervalSpan].new()
+    spans.push(TimelineIntervalSpan { span_id: 1, lane_id: 0, start_us: 1100.0, end_us: Some(1200.0), label: "vis-src" })
+    spans.push(TimelineIntervalSpan { span_id: 2, lane_id: 1, start_us: 1400.0, end_us: Some(1500.0), label: "vis-dst" })
+    spans.push(TimelineIntervalSpan { span_id: 3, lane_id: 0, start_us: 5000.0, end_us: Some(5100.0), label: "culled-time" })
+    spans.push(TimelineIntervalSpan { span_id: 4, lane_id: 3, start_us: 1250.0, end_us: Some(1350.0), label: "culled-lane" })
+    spans.push(TimelineIntervalSpan { span_id: 5, lane_id: 0, start_us: 1600.0, end_us: Some(1600.2), label: "micro-density" })
+    tl.set_spans(spans.as_slice(), 2000.0)
+
+    let mut edges = Vec[TimelineDependencyEdge].new()
+    edges.push(TimelineDependencyEdge { from_span_id: 1, to_span_id: 2, style: ConnectorStyle.CubicBezier })
+    edges.push(TimelineDependencyEdge { from_span_id: 1, to_span_id: 3, style: ConnectorStyle.CubicBezier })
+    edges.push(TimelineDependencyEdge { from_span_id: 3, to_span_id: 2, style: ConnectorStyle.OrthogonalPolyline })
+    edges.push(TimelineDependencyEdge { from_span_id: 1, to_span_id: 4, style: ConnectorStyle.CubicBezier })
+    edges.push(TimelineDependencyEdge { from_span_id: 1, to_span_id: 5, style: ConnectorStyle.CubicBezier })
+    edges.push(TimelineDependencyEdge { from_span_id: 1, to_span_id: 999, style: ConnectorStyle.CubicBezier })
+    tl.set_dependency_edges(edges.as_slice())
+
+    let cstats = tl.cull_and_build_commands(true)
+    assert_eq(cstats.dependency_edges_drawn, 1)
+
+    let painter = Painter.create(tl.viewport_width(), tl.viewport_height()) catch {
+        assert_msg(false, "create painter for invisible edges test")
+        return
+    }
+    let pstats = tl.paint(painter, SurfaceThemeTokens {}, None)
+    let rec = painter.finish() catch {
+        painter.destroy()
+        assert_msg(false, "finish painter for invisible edges test")
+        return
+    }
+    rec.destroy()
+    assert_eq(pstats.dependency_edges_drawn, 1)
+}
+
 fn main() -> void {
     let bench_arena = ArenaMgr.create(ByteSize.b(67108864))
     defer bench_arena.destroy()
@@ -618,6 +800,9 @@ fn main() -> void {
         test_pure_kova_uax_oracle_t()
         test_timeline_10k_4k_120hz_gate()
         test_timeline_unsorted_block_culling_regression()
+        test_timeline_virtual_ax_snapshot_and_post_destroy()
+        test_timeline_unsorted_density_spans_regression()
+        test_timeline_invisible_dependency_edges_regression()
         test_annotation_overlay_hidpi_hit_test_and_ax()
         test_wave2_agent_views_and_waveform()
     }
