@@ -8,8 +8,10 @@ package cmd.kova_service_gen
 import std.mem.{ByteSize}
 import std.collections.{Vec}
 import std.fs.{OsFs, path_dirname, path_join}
-import std.os.{args, cwd, exit}
-import std.text.{byte_len, byte_slice, split_vec, starts_with, trim}
+import std.io.{eprintln}
+import std.os.{args, cwd}
+import std.process.{exit}
+import std.text.{byte_len, byte_slice, contains, split_vec, starts_with, trim}
 import x.app.service.codegen.{generate_service_bundle}
 import x.app.service.compat.{check_compatibility}
 import x.app.service.ir.{parse_service_ir, validate_service_ir}
@@ -103,107 +105,293 @@ fn write_text_file_atomic(abs_path: String, content: String) -> Result[bool, Str
     return Ok(true)
 }
 
-fn main() -> void {
-    let argv = args()
-    let mut ir_path = ""
-    let mut out_kova = ""
-    let mut out_schema = ""
-    let mut out_mcp = ""
-    let mut pkg_name = "generated.service"
-    let mut mcp_allow_csv = ""
-    let mut compat_base_path = ""
+fn rollback_output(abs_path: String, existed: bool, previous: String) -> void {
+    if existed {
+        let _ = write_text_file_atomic(abs_path, previous)
+    } else {
+        let dir = path_dirname(abs_path)
+        let total = byte_len(abs_path)
+        let base_start = byte_len(dir)
+        let fs = OsFs.open(dir) catch { return }
+        defer fs.destroy()
+        let rel = if dir == "/" {
+            byte_slice(abs_path, 1, total)
+        } else if base_start + 1 < total {
+            byte_slice(abs_path, base_start + 1, total)
+        } else {
+            abs_path
+        }
+        if fs.exists(rel) {
+            fs.remove(rel) catch {}
+        }
+    }
+}
+
+fn write_outputs_transactionally(
+    abs_kova: String,
+    kova_source: String,
+    abs_schema: String,
+    schema_json: String,
+    has_schema: bool,
+    abs_mcp: String,
+    mcp_json: String,
+    has_mcp: bool,
+) -> Result[bool, String] {
+    let kova_exists = test_file_exists(abs_kova)
+    let previous_kova = if kova_exists {
+        read_text_file(abs_kova) catch err { return Err(err) }
+    } else { "" }
+    let schema_exists = if has_schema { test_file_exists(abs_schema) } else { false }
+    let previous_schema = if has_schema && schema_exists {
+        read_text_file(abs_schema) catch err { return Err(err) }
+    } else { "" }
+    let mcp_exists = if has_mcp { test_file_exists(abs_mcp) } else { false }
+    let previous_mcp = if has_mcp && mcp_exists {
+        read_text_file(abs_mcp) catch err { return Err(err) }
+    } else { "" }
+
+    let _ = write_text_file_atomic(abs_kova, kova_source) catch err {
+        rollback_output(abs_kova, kova_exists, previous_kova)
+        return Err(err)
+    }
+    if has_schema {
+        let _ = write_text_file_atomic(abs_schema, schema_json) catch err {
+            rollback_output(abs_schema, schema_exists, previous_schema)
+            rollback_output(abs_kova, kova_exists, previous_kova)
+            return Err(err)
+        }
+    }
+    if has_mcp {
+        let _ = write_text_file_atomic(abs_mcp, mcp_json) catch err {
+            rollback_output(abs_mcp, mcp_exists, previous_mcp)
+            rollback_output(abs_kova, kova_exists, previous_kova)
+            if has_schema {
+                rollback_output(abs_schema, schema_exists, previous_schema)
+            }
+            return Err(err)
+        }
+    }
+    return Ok(true)
+}
+
+struct CliOptions {
+    show_help: bool,
+    ir_path: String,
+    out_kova: String,
+    out_schema: String,
+    out_mcp: String,
+    pkg_name: String,
+    mcp_allow_csv: String,
+    compat_base_path: String,
+}
+
+struct CliRunResult {
+    exit_code: i64,
+    stdout_lines: Vec[String],
+    stderr_lines: Vec[String],
+}
+
+fn usage_text() -> String {
+    return "Usage: kova_service_gen --ir <ir.json> --out-kova <out.kova> [--out-schema <schema.json>] [--out-mcp <mcp.json>] [--package <pkg>] [--mcp-allow <id1,id2>] [--compat-base <base_ir.json>] [-h|--help]"
+}
+
+fn is_flag_token(arg: String) -> bool {
+    return byte_len(arg) > 1 && starts_with(arg, "-")
+}
+
+fn take_flag_value(argv: Vec[String], index: i64, flag: String) -> Result[String, String] {
+    if index + 1 >= argv.len() {
+        return Err("missing value for flag: " + flag)
+    }
+    let val = argv[index + 1]
+    if byte_len(val) == 0 || is_flag_token(val) {
+        return Err("missing value for flag: " + flag)
+    }
+    return Ok(val)
+}
+
+fn parse_cli_args(argv: Vec[String]) -> Result[CliOptions, String] {
+    let mut opts = CliOptions {
+        show_help: false,
+        ir_path: "",
+        out_kova: "",
+        out_schema: "",
+        out_mcp: "",
+        pkg_name: "generated.service",
+        mcp_allow_csv: "",
+        compat_base_path: "",
+    }
 
     let mut i: i64 = 1
     while i < argv.len() {
         let flag = argv[i]
-        if flag == "--ir" && i + 1 < argv.len() {
-            ir_path = argv[i + 1]
+        if flag == "--help" || flag == "-h" {
+            opts.show_help = true
+            i = i + 1
+        } else if flag == "--ir" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.ir_path = val
             i = i + 2
-        } else if flag == "--out-kova" && i + 1 < argv.len() {
-            out_kova = argv[i + 1]
+        } else if flag == "--out-kova" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.out_kova = val
             i = i + 2
-        } else if flag == "--out-schema" && i + 1 < argv.len() {
-            out_schema = argv[i + 1]
+        } else if flag == "--out-schema" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.out_schema = val
             i = i + 2
-        } else if flag == "--out-mcp" && i + 1 < argv.len() {
-            out_mcp = argv[i + 1]
+        } else if flag == "--out-mcp" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.out_mcp = val
             i = i + 2
-        } else if flag == "--package" && i + 1 < argv.len() {
-            pkg_name = argv[i + 1]
+        } else if flag == "--package" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.pkg_name = val
             i = i + 2
-        } else if flag == "--mcp-allow" && i + 1 < argv.len() {
-            mcp_allow_csv = argv[i + 1]
+        } else if flag == "--mcp-allow" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.mcp_allow_csv = val
             i = i + 2
-        } else if flag == "--compat-base" && i + 1 < argv.len() {
-            compat_base_path = argv[i + 1]
+        } else if flag == "--compat-base" {
+            let val = take_flag_value(argv, i, flag) catch err {
+                return Err(err)
+            }
+            opts.compat_base_path = val
             i = i + 2
         } else {
-            println("kova_service_gen error: unknown or incomplete flag: " + flag)
-            exit(2)
-            return
+            return Err("unknown flag: " + flag)
         }
     }
 
-    if byte_len(ir_path) == 0 || byte_len(out_kova) == 0 {
-        println("Usage: kova_service_gen --ir <ir.json> --out-kova <out.kova> [--out-schema <schema.json>] [--out-mcp <mcp.json>] [--package <pkg>] [--mcp-allow <id1,id2>] [--compat-base <base_ir.json>]")
-        exit(2)
-        return
+    if opts.show_help {
+        return Ok(opts)
     }
 
+    if byte_len(opts.ir_path) == 0 || byte_len(opts.out_kova) == 0 {
+        return Err("missing required flags: --ir and --out-kova are required")
+    }
+
+    return Ok(opts)
+}
+
+fn run_service_gen_cli(argv: Vec[String]) -> CliRunResult {
+    let mut stdout_lines = Vec[String].new()
+    let mut stderr_lines = Vec[String].new()
+
+    let opts = parse_cli_args(argv) catch err {
+        stderr_lines.push("kova_service_gen error: " + err)
+        stderr_lines.push(usage_text())
+        return CliRunResult {
+            exit_code: 2,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
+    }
+
+    if opts.show_help {
+        stderr_lines.push(usage_text())
+        return CliRunResult {
+            exit_code: 0,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
+    }
+
+    let ir_path = opts.ir_path
+    let out_kova = opts.out_kova
+    let out_schema = opts.out_schema
+    let out_mcp = opts.out_mcp
+    let pkg_name = opts.pkg_name
+    let mcp_allow_csv = opts.mcp_allow_csv
+    let compat_base_path = opts.compat_base_path
+
     let cur_dir = cwd() catch {
-        println("kova_service_gen error: failed to determine cwd")
-        exit(1)
-        return
+        stderr_lines.push("kova_service_gen error: failed to determine cwd")
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
     }
 
     let abs_ir = resolve_abs(cur_dir, ir_path)
     let ir_json = read_text_file(abs_ir) catch err {
-        println("kova_service_gen error: " + err)
-        exit(1)
-        return
+        stderr_lines.push("kova_service_gen error: " + err)
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
     }
 
     // Parse and validate candidate IR before touching any output file
     let cand_ir = parse_service_ir(ir_json) catch err {
-        println("kova_service_gen error [" + err.code + "] at " + err.path + ": " + err.message)
-        exit(1)
-        return
+        stderr_lines.push("kova_service_gen error [" + err.code + "] at " + err.path + ": " + err.message)
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
     }
     let val_errs = validate_service_ir(cand_ir.view())
     if val_errs.len() > 0 {
         let mut ei: i64 = 0
         while ei < val_errs.len() {
             let e = val_errs[ei]
-            println("kova_service_gen validation error [" + e.code + "] at " + e.path + ": " + e.message)
+            stderr_lines.push("kova_service_gen validation error [" + e.code + "] at " + e.path + ": " + e.message)
             ei = ei + 1
         }
-        exit(1)
-        return
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
     }
 
     // Optional compatibility check against baseline IR
     if byte_len(compat_base_path) > 0 {
         let abs_base = resolve_abs(cur_dir, compat_base_path)
         let base_json = read_text_file(abs_base) catch err {
-            println("kova_service_gen error: " + err)
-            exit(1)
-            return
+            stderr_lines.push("kova_service_gen error: " + err)
+            return CliRunResult {
+                exit_code: 1,
+                stdout_lines: move stdout_lines,
+                stderr_lines: move stderr_lines,
+            }
         }
         let base_ir = parse_service_ir(base_json) catch err {
-            println("kova_service_gen baseline parse error [" + err.code + "]: " + err.message)
-            exit(1)
-            return
+            stderr_lines.push("kova_service_gen baseline parse error [" + err.code + "]: " + err.message)
+            return CliRunResult {
+                exit_code: 1,
+                stdout_lines: move stdout_lines,
+                stderr_lines: move stderr_lines,
+            }
         }
         let report = check_compatibility(base_ir.view(), cand_ir.view())
         if !report.compatible {
             let mut ci: i64 = 0
             while ci < report.issues.len() {
                 let iss = report.issues[ci]
-                println("kova_service_gen compat error [" + iss.code + "] at " + iss.path + ": " + iss.message)
+                stderr_lines.push("kova_service_gen compat error [" + iss.code + "] at " + iss.path + ": " + iss.message)
                 ci = ci + 1
             }
-            exit(1)
-            return
+            return CliRunResult {
+                exit_code: 1,
+                stdout_lines: move stdout_lines,
+                stderr_lines: move stderr_lines,
+            }
         }
     }
 
@@ -223,35 +411,377 @@ fn main() -> void {
 
     // Generate all outputs in memory first; only write atomically if everything succeeded
     let bundle = generate_service_bundle(ir_json, pkg_name, allowlist.as_slice()) catch err {
-        println("kova_service_gen codegen error [" + err.code + "] at " + err.path + ": " + err.message)
-        exit(1)
-        return
+        stderr_lines.push("kova_service_gen codegen error [" + err.code + "] at " + err.path + ": " + err.message)
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
     }
 
     let abs_kova = resolve_abs(cur_dir, out_kova)
-    let _ = write_text_file_atomic(abs_kova, bundle.kova_source) catch err {
-        println("kova_service_gen write error: " + err)
-        exit(1)
+    let has_schema = byte_len(out_schema) > 0
+    let abs_schema = resolve_abs(cur_dir, out_schema)
+    let has_mcp = byte_len(out_mcp) > 0
+    let abs_mcp = resolve_abs(cur_dir, out_mcp)
+    let _ = write_outputs_transactionally(
+        abs_kova,
+        bundle.kova_source,
+        abs_schema,
+        bundle.schema_json,
+        has_schema,
+        abs_mcp,
+        bundle.mcp_json,
+        has_mcp,
+    ) catch err {
+        stderr_lines.push("kova_service_gen write error: " + err)
+        return CliRunResult {
+            exit_code: 1,
+            stdout_lines: move stdout_lines,
+            stderr_lines: move stderr_lines,
+        }
+    }
+
+    stdout_lines.push("kova_service_gen OK: fingerprint=" + bundle.ir_fingerprint + " generator=" + bundle.generator_version)
+    return CliRunResult {
+        exit_code: 0,
+        stdout_lines: move stdout_lines,
+        stderr_lines: move stderr_lines,
+    }
+}
+
+fn main() -> void {
+    let argv = args()
+    let res = run_service_gen_cli(argv)
+    let mut si: i64 = 0
+    while si < res.stdout_lines.len() {
+        println(res.stdout_lines[si])
+        si = si + 1
+    }
+    let mut ei: i64 = 0
+    while ei < res.stderr_lines.len() {
+        eprintln(res.stderr_lines[ei])
+        ei = ei + 1
+    }
+    exit(res.exit_code)
+}
+
+fn test_tmp_path(name: String) -> String {
+    let cur = cwd() catch {
+        return "/tmp/" + name
+    }
+    return path_join(cur, name)
+}
+
+fn test_lines_contain(lines: Vec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < lines.len() {
+        if contains(lines[i], needle) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn test_file_exists(abs_path: String) -> bool {
+    let dir = path_dirname(abs_path)
+    let total = byte_len(abs_path)
+    let base_start = byte_len(dir)
+    let fs = OsFs.open(dir) catch {
+        return false
+    }
+    defer fs.destroy()
+    let rel = if dir == "/" {
+        byte_slice(abs_path, 1, total)
+    } else if base_start + 1 < total {
+        byte_slice(abs_path, base_start + 1, total)
+    } else {
+        abs_path
+    }
+    return fs.exists(rel)
+}
+
+fn test_remove_file_if_exists(abs_path: String) -> void {
+    let dir = path_dirname(abs_path)
+    let total = byte_len(abs_path)
+    let base_start = byte_len(dir)
+    let fs = OsFs.open(dir) catch {
+        return
+    }
+    defer fs.destroy()
+    let rel = if dir == "/" {
+        byte_slice(abs_path, 1, total)
+    } else if base_start + 1 < total {
+        byte_slice(abs_path, base_start + 1, total)
+    } else {
+        abs_path
+    }
+    if fs.exists(rel) {
+        fs.remove(rel) catch {}
+    }
+}
+
+@test("missing value at end of argv for --ir and optional flags returns 2 on stderr")
+fn test_missing_flag_values_at_end() -> void {
+    let out_path = test_tmp_path(".kova_service_gen_test_missing_val.kova")
+    test_remove_file_if_exists(out_path)
+
+    let mut argv_ir = Vec[String].new()
+    argv_ir.push("kova_service_gen")
+    argv_ir.push("--ir")
+    let res_ir = run_service_gen_cli(argv_ir)
+    assert_eq(res_ir.exit_code, 2)
+    assert_eq(res_ir.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_ir.stderr_lines, "missing value for flag: --ir"))
+    assert(test_lines_contain(res_ir.stderr_lines, "Usage: kova_service_gen"))
+
+    let mut opt_flags = Vec[String].new()
+    opt_flags.push("--out-kova")
+    opt_flags.push("--out-schema")
+    opt_flags.push("--out-mcp")
+    opt_flags.push("--package")
+    opt_flags.push("--mcp-allow")
+    opt_flags.push("--compat-base")
+
+    let mut fi: i64 = 0
+    while fi < opt_flags.len() {
+        let flag = opt_flags[fi]
+        let mut argv = Vec[String].new()
+        argv.push("kova_service_gen")
+        argv.push("--ir")
+        argv.push("examples/service_ir_consumer/service_ir.json")
+        if flag != "--out-kova" {
+            argv.push("--out-kova")
+            argv.push(out_path)
+        }
+        argv.push(flag)
+        let res = run_service_gen_cli(argv)
+        assert_eq(res.exit_code, 2)
+        assert_eq(res.stdout_lines.len(), 0)
+        assert(test_lines_contain(res.stderr_lines, "missing value for flag: " + flag))
+        assert(test_lines_contain(res.stderr_lines, "Usage: kova_service_gen"))
+        assert(!test_file_exists(out_path))
+        fi = fi + 1
+    }
+}
+
+@test("next token starting with dash is rejected as flag value without creating output")
+fn test_flag_token_not_consumed_as_value() -> void {
+    let out_path = test_tmp_path(".kova_service_gen_test_flag_as_val.kova")
+    test_remove_file_if_exists(out_path)
+
+    let mut argv1 = Vec[String].new()
+    argv1.push("kova_service_gen")
+    argv1.push("--ir")
+    argv1.push("--out-kova")
+    argv1.push(out_path)
+    let res1 = run_service_gen_cli(argv1)
+    assert_eq(res1.exit_code, 2)
+    assert_eq(res1.stdout_lines.len(), 0)
+    assert(test_lines_contain(res1.stderr_lines, "missing value for flag: --ir"))
+    assert(test_lines_contain(res1.stderr_lines, "Usage: kova_service_gen"))
+    assert(!test_file_exists(out_path))
+
+    let mut argv2 = Vec[String].new()
+    argv2.push("kova_service_gen")
+    argv2.push("--ir")
+    argv2.push("-h")
+    let res2 = run_service_gen_cli(argv2)
+    assert_eq(res2.exit_code, 2)
+    assert_eq(res2.stdout_lines.len(), 0)
+    assert(test_lines_contain(res2.stderr_lines, "missing value for flag: --ir"))
+    assert(test_lines_contain(res2.stderr_lines, "Usage: kova_service_gen"))
+
+    let mut argv3 = Vec[String].new()
+    argv3.push("kova_service_gen")
+    argv3.push("--ir")
+    argv3.push("")
+    argv3.push("--out-kova")
+    argv3.push(out_path)
+    let res3 = run_service_gen_cli(argv3)
+    assert_eq(res3.exit_code, 2)
+    assert_eq(res3.stdout_lines.len(), 0)
+    assert(test_lines_contain(res3.stderr_lines, "missing value for flag: --ir"))
+    assert(!test_file_exists(out_path))
+}
+
+@test("unknown flags and --help followed by invalid args return 2")
+fn test_unknown_flags_and_help_order_invariance() -> void {
+    let mut argv_unk = Vec[String].new()
+    argv_unk.push("kova_service_gen")
+    argv_unk.push("--unknown")
+    let res_unk = run_service_gen_cli(argv_unk)
+    assert_eq(res_unk.exit_code, 2)
+    assert_eq(res_unk.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_unk.stderr_lines, "unknown flag: --unknown"))
+    assert(test_lines_contain(res_unk.stderr_lines, "Usage: kova_service_gen"))
+
+    let mut argv_help_unk = Vec[String].new()
+    argv_help_unk.push("kova_service_gen")
+    argv_help_unk.push("--help")
+    argv_help_unk.push("--unknown")
+    let res_help_unk = run_service_gen_cli(argv_help_unk)
+    assert_eq(res_help_unk.exit_code, 2)
+    assert_eq(res_help_unk.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_help_unk.stderr_lines, "unknown flag: --unknown"))
+
+    let mut argv_h_bogus = Vec[String].new()
+    argv_h_bogus.push("kova_service_gen")
+    argv_h_bogus.push("-h")
+    argv_h_bogus.push("--bogus")
+    let res_h_bogus = run_service_gen_cli(argv_h_bogus)
+    assert_eq(res_h_bogus.exit_code, 2)
+    assert_eq(res_h_bogus.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_h_bogus.stderr_lines, "unknown flag: --bogus"))
+
+    let mut argv_help_ir = Vec[String].new()
+    argv_help_ir.push("kova_service_gen")
+    argv_help_ir.push("--help")
+    argv_help_ir.push("--ir")
+    let res_help_ir = run_service_gen_cli(argv_help_ir)
+    assert_eq(res_help_ir.exit_code, 2)
+    assert_eq(res_help_ir.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_help_ir.stderr_lines, "missing value for flag: --ir"))
+
+    let mut argv_mid_h = Vec[String].new()
+    argv_mid_h.push("kova_service_gen")
+    argv_mid_h.push("--ir")
+    argv_mid_h.push("a.json")
+    argv_mid_h.push("-h")
+    argv_mid_h.push("--out-kova")
+    let res_mid_h = run_service_gen_cli(argv_mid_h)
+    assert_eq(res_mid_h.exit_code, 2)
+    assert_eq(res_mid_h.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_mid_h.stderr_lines, "missing value for flag: --out-kova"))
+
+    let mut argv_empty = Vec[String].new()
+    argv_empty.push("kova_service_gen")
+    let res_empty = run_service_gen_cli(argv_empty)
+    assert_eq(res_empty.exit_code, 2)
+    assert_eq(res_empty.stdout_lines.len(), 0)
+    assert(test_lines_contain(res_empty.stderr_lines, "missing required flags"))
+}
+
+@test("standalone --help, -h, and valid args with --help return 0 on stderr")
+fn test_help_success() -> void {
+    let mut argv1 = Vec[String].new()
+    argv1.push("kova_service_gen")
+    argv1.push("--help")
+    let res1 = run_service_gen_cli(argv1)
+    assert_eq(res1.exit_code, 0)
+    assert_eq(res1.stdout_lines.len(), 0)
+    assert_eq(res1.stderr_lines.len(), 1)
+    assert(test_lines_contain(res1.stderr_lines, "Usage: kova_service_gen"))
+
+    let mut argv2 = Vec[String].new()
+    argv2.push("kova_service_gen")
+    argv2.push("-h")
+    let res2 = run_service_gen_cli(argv2)
+    assert_eq(res2.exit_code, 0)
+    assert_eq(res2.stdout_lines.len(), 0)
+    assert_eq(res2.stderr_lines.len(), 1)
+    assert(test_lines_contain(res2.stderr_lines, "Usage: kova_service_gen"))
+
+    let mut argv3 = Vec[String].new()
+    argv3.push("kova_service_gen")
+    argv3.push("--ir")
+    argv3.push("a.json")
+    argv3.push("--help")
+    let res3 = run_service_gen_cli(argv3)
+    assert_eq(res3.exit_code, 0)
+    assert_eq(res3.stdout_lines.len(), 0)
+    assert_eq(res3.stderr_lines.len(), 1)
+    assert(test_lines_contain(res3.stderr_lines, "Usage: kova_service_gen"))
+}
+
+@test("valid ir generates output files and prints summary to stdout")
+fn test_valid_generation_path() -> void {
+    let out_kova = test_tmp_path(".kova_service_gen_test_valid_out.kova")
+    let out_schema = test_tmp_path(".kova_service_gen_test_valid_schema.json")
+    let out_mcp = test_tmp_path(".kova_service_gen_test_valid_mcp.json")
+    test_remove_file_if_exists(out_kova)
+    test_remove_file_if_exists(out_schema)
+    test_remove_file_if_exists(out_mcp)
+    defer test_remove_file_if_exists(out_kova)
+    defer test_remove_file_if_exists(out_schema)
+    defer test_remove_file_if_exists(out_mcp)
+
+    let mut argv = Vec[String].new()
+    argv.push("kova_service_gen")
+    argv.push("--ir")
+    argv.push("examples/service_ir_consumer/service_ir.json")
+    argv.push("--out-kova")
+    argv.push(out_kova)
+    argv.push("--out-schema")
+    argv.push(out_schema)
+    argv.push("--out-mcp")
+    argv.push(out_mcp)
+
+    let res = run_service_gen_cli(argv)
+    assert_eq(res.exit_code, 0)
+    assert_eq(res.stderr_lines.len(), 0)
+    assert_eq(res.stdout_lines.len(), 1)
+    assert(test_lines_contain(res.stdout_lines, "kova_service_gen OK: fingerprint="))
+
+    assert(test_file_exists(out_kova))
+    assert(test_file_exists(out_schema))
+    assert(test_file_exists(out_mcp))
+    let generated = read_text_file(out_kova) catch {
+        assert(false)
+        return
+    }
+    assert(byte_len(generated) > 0)
+}
+
+@test("missing input file and invalid ir return 1 without overwriting existing output")
+fn test_runtime_errors_preserve_existing_output() -> void {
+    let out_kova = test_tmp_path(".kova_service_gen_test_preserve.kova")
+    let bad_ir = test_tmp_path(".kova_service_gen_test_bad_ir.json")
+    let sentinel = "// SENTINEL_DO_NOT_OVERWRITE"
+    test_remove_file_if_exists(out_kova)
+    test_remove_file_if_exists(bad_ir)
+    defer test_remove_file_if_exists(out_kova)
+    defer test_remove_file_if_exists(bad_ir)
+
+    let _ = write_text_file_atomic(out_kova, sentinel) catch {
+        assert(false)
         return
     }
 
-    if byte_len(out_schema) > 0 {
-        let abs_schema = resolve_abs(cur_dir, out_schema)
-        let _ = write_text_file_atomic(abs_schema, bundle.schema_json) catch err {
-            println("kova_service_gen write error: " + err)
-            exit(1)
-            return
-        }
+    let mut argv_missing = Vec[String].new()
+    argv_missing.push("kova_service_gen")
+    argv_missing.push("--ir")
+    argv_missing.push(test_tmp_path(".kova_service_gen_nonexistent_ir_file.json"))
+    argv_missing.push("--out-kova")
+    argv_missing.push(out_kova)
+    let res_missing = run_service_gen_cli(argv_missing)
+    assert_eq(res_missing.exit_code, 1)
+    assert_eq(res_missing.stdout_lines.len(), 0)
+    assert(res_missing.stderr_lines.len() > 0)
+    let after_missing = read_text_file(out_kova) catch {
+        assert(false)
+        return
     }
+    assert_eq(after_missing, sentinel)
 
-    if byte_len(out_mcp) > 0 {
-        let abs_mcp = resolve_abs(cur_dir, out_mcp)
-        let _ = write_text_file_atomic(abs_mcp, bundle.mcp_json) catch err {
-            println("kova_service_gen write error: " + err)
-            exit(1)
-            return
-        }
+    let _ = write_text_file_atomic(bad_ir, "{not valid json") catch {
+        assert(false)
+        return
     }
-
-    println("kova_service_gen OK: fingerprint=" + bundle.ir_fingerprint + " generator=" + bundle.generator_version)
+    let mut argv_bad = Vec[String].new()
+    argv_bad.push("kova_service_gen")
+    argv_bad.push("--ir")
+    argv_bad.push(bad_ir)
+    argv_bad.push("--out-kova")
+    argv_bad.push(out_kova)
+    let res_bad = run_service_gen_cli(argv_bad)
+    assert_eq(res_bad.exit_code, 1)
+    assert_eq(res_bad.stdout_lines.len(), 0)
+    assert(res_bad.stderr_lines.len() > 0)
+    let after_bad = read_text_file(out_kova) catch {
+        assert(false)
+        return
+    }
+    assert_eq(after_bad, sentinel)
 }
