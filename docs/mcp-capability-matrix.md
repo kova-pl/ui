@@ -37,7 +37,7 @@ This document specifies the authoritative capability surface, protocol boundarie
 
 ## 7-Stage Microsecond Timing & Falsification Threshold
 
-Both `kova-ui mcp` (`dev.refresh`) and `kova_ui_dev_host` (`KovaDev.completeEditBatchArtifact` / `KovaDev.loadReadyEditBatches` / `KovaDev.getEditBatchBuildTrace` via `tools/ui_dev_session/edit_batch_builder.py`) report 7 non-conflated microsecond stages:
+Both `kova-ui mcp` (`dev.refresh`) and `kova_ui_dev_host` (`KovaDev.completeEditBatchArtifact` / `KovaDev.loadReadyEditBatches` / `KovaDev.getEditBatchBuildTrace`) report 7 non-conflated microsecond stages:
 
 1. `edit_us` — frozen snapshot staging / source edit capture
 2. `compile_us` — real `kova check` + `lowerer` `.kview` (`KVW1`) emission

@@ -10,7 +10,7 @@
 
 namespace kova::ui_host::rtp2 {
 
-// Wire constants matching x/ui/scene/display_list.kova byte-for-byte.
+// Wire constants matching x/infra/render/tape.kova byte-for-byte.
 inline constexpr uint32_t kRtp2Magic = 0x52545032u;  // LE bytes: 32 50 54 52 ("2PTR")
 inline constexpr size_t kRtp2HeaderBytes = 8;
 inline constexpr uint64_t kFnv1aOffsetBasis = 14695981039346656037ULL;

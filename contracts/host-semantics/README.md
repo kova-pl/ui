@@ -25,17 +25,15 @@ shared behavioral cases are under [fixtures/](fixtures/).
 
 ## Verify
 
-The verifier uses only the Python 3 standard library:
+The executable reference cases are covered by the pure-Kova suites:
 
 ```sh
-python3 contracts/host-semantics/verify.py
-python3 contracts/host-semantics/verify.py --json
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_component_sim_verify.kova
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_cdp_focus_press_guard.kova
 ```
 
-It validates every schema and fixture, executes the focus, accessibility,
-text-position, file-grant and window-lifecycle reference cases, checks host
-adapter completeness, and requires the semantically shared results to match
-across all participating hosts.
+The suites execute focus and accessibility assertions through the shared Kova
+models. The fixture JSON and schemas remain the reviewable contract data.
 
 The fixture suite is a reference model. It does not replace native
 VoiceOver/TalkBack/Narrator/Orca certification, hardware IME testing, or an

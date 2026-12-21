@@ -15,7 +15,6 @@ install(TARGETS ${_desktop_targets} ${_desktop_host} EXPORT KovaDesktopTargets
         ARCHIVE DESTINATION lib COMPONENT DesktopSDK)
 install(EXPORT KovaDesktopTargets NAMESPACE KovaUI::
         DESTINATION lib/cmake/KovaDesktop COMPONENT DesktopSDK)
-install(FILES include/kova/ffi/kova_ui_host_abi.h DESTINATION include/kova/ffi COMPONENT DesktopSDK)
 configure_file(cmake/KovaDesktopConfig.cmake.in
                "${CMAKE_CURRENT_BINARY_DIR}/KovaDesktopConfig.cmake" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/KovaDesktopConfig.cmake" cmake/KovaRuntimeLibraries.cmake

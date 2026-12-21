@@ -15,6 +15,8 @@ import scene_json_agent
 import std.mem.pinned_buffer.{PinnedBuffer}
 import std.fmt.{fmt_u64}
 import std.text.{byte_at, byte_len}
+import std.collections.{Vec, HashMap}
+import x.infra.layout.contract.{LayoutSnapshot, LayoutDirtyTracker, LayoutBoxC}
 import x.pal.sys.{
     slice_bytes_exact,
     StringBuffer, alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free, ptr_to_string_len,
@@ -237,7 +239,7 @@ fn commit_remove_subtree(mut st: SceneCoreRaw, root_id: u32) -> SceneCoreRaw {
     return st
 }
 
-fn node_is_editing(st: SceneCoreRaw, n: SceneNode) -> bool {
+fn node_is_editing(st: SceneCoreRaw, n: HostSceneNode) -> bool {
     if n.primitive != PRIM_INPUT { return false }
     return st.global_editing || n.edit_focused || n.edit_composing
 }
@@ -606,7 +608,7 @@ pub fn kova_scene_create(flags: u32) -> usize {
         focused_id: 0,
         global_editing: false,
         roots: ScVec[u32].new_in(vpool),
-        nodes: ScVec[SceneNode].new_in(vpool),
+        nodes: ScVec[HostSceneNode].new_in(vpool),
         free_slots: ScVec[u32].new_in(vpool),
         pages_dir_ptr: pages.ptr_addr(),
         sparse_ids: ScVec[u32].new_in(vpool),
@@ -671,7 +673,7 @@ impl SceneStorage {
         st.batch_epoch = 0
         st.focused_id = 0
         st.roots = ScVec[u32].new_in(vpool)
-        st.nodes = ScVec[SceneNode].new_in(vpool)
+        st.nodes = ScVec[HostSceneNode].new_in(vpool)
         st.free_slots = ScVec[u32].new_in(vpool)
         st.sparse_ids = ScVec[u32].new_in(vpool)
         st.sparse_slots = ScVec[u32].new_in(vpool)
@@ -999,7 +1001,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
 
             let node_gen = st.next_generation
             st.next_generation = st.next_generation + 1
-            let new_node = SceneNode {
+            let new_node = HostSceneNode {
                 alive: true,
                 id: id,
                 parent: parent,
@@ -2412,4 +2414,772 @@ pub fn kova_scene_web_virtual_ax_json(
     }
     sb_byte(b, 93)
     return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}
+
+
+// Unified retained UI scene graph and dirty-region compositor contract.
+
+pub const DIRTY_NONE: u32 = 0
+pub const DIRTY_LAYOUT: u32 = 1
+pub const DIRTY_PAINT: u32 = 2
+pub const DIRTY_SUBTREE: u32 = 4
+
+fn rs_finite_f32(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+fn retained_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { return a }
+    return b
+}
+
+fn retained_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { return a }
+    return b
+}
+
+pub fn node_id_to_layout_u32(node_id: u64) -> Option[u32] {
+    if node_id == 0 || node_id > 4294967295 { return None }
+    return Some(builtin.lossy_to[u32](node_id))
+}
+
+pub struct SceneDirtyFlags {
+    pub bits: u32 = 0,
+}
+
+impl SceneDirtyFlags {
+    pub fn none() -> SceneDirtyFlags { return SceneDirtyFlags { bits: DIRTY_NONE } }
+    pub fn from_bits(bits: u32) -> SceneDirtyFlags { return SceneDirtyFlags { bits: bits } }
+    pub fn has(self, mask: u32) -> bool { return (self.bits & mask) != 0 }
+    pub fn is_dirty(self) -> bool { return self.bits != DIRTY_NONE }
+    pub fn set(mut self, mask: u32) { self.bits = self.bits | mask }
+    pub fn clear(mut self, mask: u32) { self.bits = self.bits & (~mask) }
+    pub fn clear_all(mut self) { self.bits = DIRTY_NONE }
+}
+
+pub struct DamageRect {
+    pub valid: bool = false,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+}
+
+impl DamageRect {
+    pub fn empty() -> DamageRect {
+        return DamageRect { valid: false, x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    }
+
+    pub fn from_xywh(x: f32, y: f32, width: f32, height: f32) -> DamageRect {
+        if !rs_finite_f32(x) || !rs_finite_f32(y) || !rs_finite_f32(width) || !rs_finite_f32(height) {
+            return DamageRect.empty()
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return DamageRect.empty()
+        }
+        return DamageRect { valid: true, x: x, y: y, width: width, height: height }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return !self.valid || self.width <= 0.0 || self.height <= 0.0
+    }
+
+    pub fn union_with(self, other: DamageRect) -> DamageRect {
+        if self.is_empty() { return other }
+        if other.is_empty() { return self }
+        let x0 = retained_min_f32(self.x, other.x)
+        let y0 = retained_min_f32(self.y, other.y)
+        let x1 = retained_max_f32(self.x + self.width, other.x + other.width)
+        let y1 = retained_max_f32(self.y + self.height, other.y + other.height)
+        return DamageRect.from_xywh(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    pub fn intersect(self, other: DamageRect) -> DamageRect {
+        if self.is_empty() || other.is_empty() { return DamageRect.empty() }
+        let x0 = retained_max_f32(self.x, other.x)
+        let y0 = retained_max_f32(self.y, other.y)
+        let x1 = retained_min_f32(self.x + self.width, other.x + other.width)
+        let y1 = retained_min_f32(self.y + self.height, other.y + other.height)
+        if x1 <= x0 || y1 <= y0 { return DamageRect.empty() }
+        return DamageRect.from_xywh(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    pub fn intersects(self, other: DamageRect) -> bool {
+        return !self.intersect(other).is_empty()
+    }
+
+    pub fn contains_point(self, px: f32, py: f32) -> bool {
+        if self.is_empty() || !rs_finite_f32(px) || !rs_finite_f32(py) { return false }
+        return px >= self.x && py >= self.y && px < self.x + self.width && py < self.y + self.height
+    }
+}
+
+pub struct NodePaintStyle {
+    pub background_rgba: u32 = 0,
+    pub border_rgba: u32 = 0,
+    pub border_width: f32 = 0.0,
+    pub corner_radius: f32 = 0.0,
+    pub text: String = "",
+    pub text_color_rgba: u32 = 0,
+    pub font_size: f32 = 14.0,
+    pub text_offset_x: f32 = 0.0,
+    pub text_offset_y: f32 = 0.0,
+}
+
+pub struct SceneNode {
+    pub node_id: u64,
+    pub parent_id: u64 = 0,
+    pub first_child_id: u64 = 0,
+    pub last_child_id: u64 = 0,
+    pub prev_sibling_id: u64 = 0,
+    pub next_sibling_id: u64 = 0,
+    pub child_count: i64 = 0,
+    pub z_order: i32 = 0,
+    pub has_explicit_z: bool = false,
+    pub visible: bool = true,
+    pub opacity: f32 = 1.0,
+    pub clips_children: bool = false,
+    pub scroll_x: f32 = 0.0,
+    pub scroll_y: f32 = 0.0,
+    pub style: NodePaintStyle = NodePaintStyle {},
+    pub dirty: SceneDirtyFlags = SceneDirtyFlags { bits: DIRTY_LAYOUT | DIRTY_PAINT },
+    pub prev_bounds: DamageRect = DamageRect {},
+    pub alive: bool = true,
+}
+
+impl SceneNode {
+    pub fn new(node_id: u64, parent_id: u64) -> SceneNode {
+        return SceneNode { node_id: node_id, parent_id: parent_id }
+    }
+
+    pub fn effective_z(self, box_z: i32) -> i32 {
+        if self.has_explicit_z { return self.z_order }
+        if self.z_order != 0 { return self.z_order }
+        return box_z
+    }
+}
+
+pub struct SceneGraph {
+    nodes: Vec[SceneNode],
+    indices: HashMap[u64, i64],
+    first_root_id: u64 = 0,
+    last_root_id: u64 = 0,
+    live_count: i64 = 0,
+    pending_removed_damage: DamageRect = DamageRect {},
+}
+
+impl SceneGraph {
+    pub fn new() -> SceneGraph {
+        return SceneGraph {
+            nodes: Vec[SceneNode].new(),
+            indices: HashMap[u64, i64].new(),
+        }
+    }
+
+    pub fn node_count(self) -> i64 { return self.live_count }
+
+    pub fn contains(self, node_id: u64) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        return self.nodes.index_get(idx).alive
+    }
+
+    fn find_idx(self, node_id: u64) -> Option[i64] {
+        let entry = self.indices.get(node_id) ?? { return None }
+        return Some(entry[0])
+    }
+
+    pub fn get_node(self, node_id: u64) -> Option[SceneNode] {
+        let idx = self.find_idx(node_id) ?? { return None }
+        let node = self.nodes.index_get(idx)
+        if !node.alive { return None }
+        return Some(node)
+    }
+
+    fn propagate_subtree_dirty(mut self, start_parent_id: u64) {
+        let mut pid = start_parent_id
+        while pid != 0 {
+            let pidx = self.find_idx(pid) ?? { break }
+            let mut p = self.nodes.index_get(pidx)
+            if !p.alive { break }
+            if p.dirty.has(DIRTY_SUBTREE) { break }
+            p.dirty.set(DIRTY_SUBTREE)
+            let next_pid = p.parent_id
+            let _ = self.nodes.set(pidx, p)
+            pid = next_pid
+        }
+    }
+
+    fn link_child(mut self, child_id: u64, parent_id: u64) {
+        let cidx = self.find_idx(child_id) ?? { return }
+        let mut child = self.nodes.index_get(cidx)
+        child.parent_id = parent_id
+        child.prev_sibling_id = 0
+        child.next_sibling_id = 0
+        if parent_id == 0 {
+            if self.last_root_id == 0 {
+                self.first_root_id = child_id
+                self.last_root_id = child_id
+            } else {
+                let lidx = self.find_idx(self.last_root_id) ?? { return }
+                let mut last_root = self.nodes.index_get(lidx)
+                last_root.next_sibling_id = child_id
+                let _ = self.nodes.set(lidx, last_root)
+                child.prev_sibling_id = self.last_root_id
+                self.last_root_id = child_id
+            }
+            let _ = self.nodes.set(cidx, child)
+            return
+        }
+        let pidx = self.find_idx(parent_id) ?? { return }
+        let mut parent = self.nodes.index_get(pidx)
+        if parent.last_child_id == 0 {
+            parent.first_child_id = child_id
+            parent.last_child_id = child_id
+        } else {
+            let lidx = self.find_idx(parent.last_child_id) ?? { return }
+            let mut prev = self.nodes.index_get(lidx)
+            prev.next_sibling_id = child_id
+            let _ = self.nodes.set(lidx, prev)
+            child.prev_sibling_id = parent.last_child_id
+            parent.last_child_id = child_id
+        }
+        parent.child_count += 1
+        let _ = self.nodes.set(pidx, parent)
+        let _ = self.nodes.set(cidx, child)
+    }
+
+    fn unlink_child(mut self, child_id: u64) {
+        let cidx = self.find_idx(child_id) ?? { return }
+        let mut child = self.nodes.index_get(cidx)
+        let prev_id = child.prev_sibling_id
+        let next_id = child.next_sibling_id
+        let parent_id = child.parent_id
+
+        if prev_id != 0 {
+            if let Some(pidx) = self.find_idx(prev_id) {
+                let mut prev = self.nodes.index_get(pidx)
+                prev.next_sibling_id = next_id
+                let _ = self.nodes.set(pidx, prev)
+            }
+        } else if parent_id == 0 {
+            self.first_root_id = next_id
+        } else if let Some(pidx) = self.find_idx(parent_id) {
+            let mut parent = self.nodes.index_get(pidx)
+            parent.first_child_id = next_id
+            let _ = self.nodes.set(pidx, parent)
+        }
+
+        if next_id != 0 {
+            if let Some(nidx) = self.find_idx(next_id) {
+                let mut next = self.nodes.index_get(nidx)
+                next.prev_sibling_id = prev_id
+                let _ = self.nodes.set(nidx, next)
+            }
+        } else if parent_id == 0 {
+            self.last_root_id = prev_id
+        } else if let Some(pidx) = self.find_idx(parent_id) {
+            let mut parent = self.nodes.index_get(pidx)
+            parent.last_child_id = prev_id
+            let _ = self.nodes.set(pidx, parent)
+        }
+
+        if parent_id != 0 {
+            if let Some(pidx) = self.find_idx(parent_id) {
+                let mut parent = self.nodes.index_get(pidx)
+                if parent.child_count > 0 { parent.child_count -= 1 }
+                let _ = self.nodes.set(pidx, parent)
+            }
+        }
+
+        child.prev_sibling_id = 0
+        child.next_sibling_id = 0
+        child.parent_id = 0
+        let _ = self.nodes.set(cidx, child)
+    }
+
+    pub fn insert_node(mut self, input: SceneNode) -> bool {
+        if input.node_id == 0 { return false }
+        if self.contains(input.node_id) { return false }
+        if input.parent_id != 0 && !self.contains(input.parent_id) { return false }
+        let mut node = input
+        node.first_child_id = 0
+        node.last_child_id = 0
+        node.prev_sibling_id = 0
+        node.next_sibling_id = 0
+        node.child_count = 0
+        node.alive = true
+        node.dirty.set(DIRTY_LAYOUT | DIRTY_PAINT)
+
+        let node_id = node.node_id
+        let parent_id = node.parent_id
+        let idx = self.nodes.len()
+        self.nodes.push(node)
+        let _ = self.indices.insert(node_id, idx)
+        self.live_count += 1
+        self.link_child(node_id, parent_id)
+        if parent_id != 0 {
+            self.propagate_subtree_dirty(parent_id)
+        }
+        return true
+    }
+
+    pub fn remove_node(mut self, node_id: u64) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let root = self.nodes.index_get(idx)
+        if !root.alive { return false }
+        let parent_id = root.parent_id
+        self.unlink_child(node_id)
+
+        // Collect the entire removed subtree iteratively to record removed damage.
+        let mut stack = Vec[u64].new()
+        stack.push(node_id)
+        while stack.len() > 0 {
+            let cur_id = stack.pop() ?? { break }
+            let cidx = self.find_idx(cur_id) ?? { continue }
+            let mut cur = self.nodes.index_get(cidx)
+            if !cur.alive { continue }
+            let mut cid = cur.first_child_id
+            while cid != 0 {
+                let next_cid = if let Some(ch_idx) = self.find_idx(cid) {
+                    self.nodes.index_get(ch_idx).next_sibling_id
+                } else {
+                    0
+                }
+                stack.push(cid)
+                cid = next_cid
+            }
+            if !cur.prev_bounds.is_empty() {
+                self.pending_removed_damage = self.pending_removed_damage.union_with(cur.prev_bounds)
+            }
+            cur.alive = false
+            cur.first_child_id = 0
+            cur.last_child_id = 0
+            cur.prev_sibling_id = 0
+            cur.next_sibling_id = 0
+            cur.child_count = 0
+            let _ = self.nodes.set(cidx, cur)
+            if self.live_count > 0 { self.live_count -= 1 }
+        }
+        if parent_id != 0 {
+            self.propagate_subtree_dirty(parent_id)
+        }
+        return true
+    }
+
+    pub fn root_ids(self) -> Vec[u64] {
+        let mut out = Vec[u64].new()
+        let mut id = self.first_root_id
+        while id != 0 {
+            let idx = self.find_idx(id) ?? { break }
+            let n = self.nodes.index_get(idx)
+            if n.alive { out.push(id) }
+            id = n.next_sibling_id
+        }
+        return out
+    }
+
+    pub fn children_of(self, parent_id: u64) -> Vec[u64] {
+        if parent_id == 0 { return self.root_ids() }
+        let mut out = Vec[u64].new()
+        let pidx = self.find_idx(parent_id) ?? { return out }
+        let p = self.nodes.index_get(pidx)
+        if !p.alive { return out }
+        let mut cid = p.first_child_id
+        while cid != 0 {
+            let cidx = self.find_idx(cid) ?? { break }
+            let c = self.nodes.index_get(cidx)
+            if c.alive { out.push(cid) }
+            cid = c.next_sibling_id
+        }
+        return out
+    }
+
+    pub fn set_style(mut self, node_id: u64, style: NodePaintStyle) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.style = style
+        n.dirty.set(DIRTY_PAINT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn set_visible(mut self, node_id: u64, visible: bool) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.visible = visible
+        n.dirty.set(DIRTY_PAINT | DIRTY_LAYOUT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn set_opacity(mut self, node_id: u64, opacity: f32) -> bool {
+        if !rs_finite_f32(opacity) { return false }
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        let mut cl = opacity
+        if cl < 0.0 { cl = 0.0 }
+        if cl > 1.0 { cl = 1.0 }
+        n.opacity = cl
+        n.dirty.set(DIRTY_PAINT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn set_z_order(mut self, node_id: u64, z_order: i32) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.z_order = z_order
+        n.has_explicit_z = true
+        n.dirty.set(DIRTY_PAINT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn set_scroll_offset(mut self, node_id: u64, scroll_x: f32, scroll_y: f32) -> bool {
+        if !rs_finite_f32(scroll_x) || !rs_finite_f32(scroll_y) { return false }
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.scroll_x = scroll_x
+        n.scroll_y = scroll_y
+        n.dirty.set(DIRTY_LAYOUT | DIRTY_PAINT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn set_clips_children(mut self, node_id: u64, clips: bool) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.clips_children = clips
+        n.dirty.set(DIRTY_PAINT)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 { self.propagate_subtree_dirty(pid) }
+        return true
+    }
+
+    pub fn mark_dirty(mut self, node_id: u64, mask: u32) -> bool {
+        let idx = self.find_idx(node_id) ?? { return false }
+        let mut n = self.nodes.index_get(idx)
+        if !n.alive { return false }
+        n.dirty.set(mask)
+        let pid = n.parent_id
+        let _ = self.nodes.set(idx, n)
+        if pid != 0 && mask != DIRTY_NONE {
+            self.propagate_subtree_dirty(pid)
+        }
+        return true
+    }
+
+    pub fn mark_dirty_with_tracker(
+        mut self,
+        node_id: u64,
+        mask: u32,
+        mut tracker: LayoutDirtyTracker,
+    ) -> bool {
+        if !self.mark_dirty(node_id, mask) { return false }
+        if (mask & DIRTY_LAYOUT) != 0 {
+            if let Some(lid) = node_id_to_layout_u32(node_id) {
+                tracker.mark_dirty(lid)
+            }
+        }
+        return true
+    }
+
+    // Imports minimal dirty layout roots from Track 4's LayoutDirtyTracker.
+    pub fn sync_dirty_from_layout(mut self, mut tracker: LayoutDirtyTracker) -> i64 {
+        let mut marked: i64 = 0
+        let n = self.nodes.len()
+        let mut i: i64 = 0
+        while i < n {
+            let node = self.nodes.index_get(i)
+            if node.alive {
+                if let Some(lid) = node_id_to_layout_u32(node.node_id) {
+                    if tracker.is_dirty(lid) {
+                        let _ = self.mark_dirty(node.node_id, DIRTY_LAYOUT | DIRTY_PAINT)
+                        marked += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return marked
+    }
+
+    pub fn dirty_root_ids(self) -> Vec[u64] {
+        let mut roots = Vec[u64].new()
+        let mut stack = self.root_ids()
+        let mut i: i64 = 0
+        while i < stack.len() {
+            let id = stack.index_get(i)
+            i += 1
+            let node = self.get_node(id) ?? { continue }
+            if node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT) {
+                roots.push(id)
+                continue
+            }
+            if node.dirty.has(DIRTY_SUBTREE) {
+                let mut cid = node.first_child_id
+                while cid != 0 {
+                    let next_cid = if let Some(c) = self.get_node(cid) {
+                        c.next_sibling_id
+                    } else {
+                        0
+                    }
+                    stack.push(cid)
+                    cid = next_cid
+                }
+            }
+        }
+        return roots
+    }
+
+    fn compute_node_screen_bounds(
+        self,
+        node: SceneNode,
+        mut snapshot: LayoutSnapshot,
+        scroll_x: f32,
+        scroll_y: f32,
+        has_clip: bool,
+        clip: DamageRect,
+    ) -> DamageRect {
+        let lid = node_id_to_layout_u32(node.node_id) ?? { return DamageRect.empty() }
+        let b = snapshot.get(lid) ?? { return DamageRect.empty() }
+        if (b.flags & 1) == 0 || !node.visible || node.opacity <= 0.0 {
+            return DamageRect.empty()
+        }
+        let raw = DamageRect.from_xywh(b.x - scroll_x, b.y - scroll_y, b.width, b.height)
+        if has_clip { return raw.intersect(clip) }
+        return raw
+    }
+
+    fn node_clip_rect(
+        self,
+        b: LayoutBoxC,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> DamageRect {
+        if (b.flags & 2) != 0 {
+            return DamageRect.from_xywh(
+                b.content_x - scroll_x,
+                b.content_y - scroll_y,
+                b.content_width,
+                b.content_height,
+            )
+        }
+        if b.content_width > 0.0 || b.content_height > 0.0 {
+            return DamageRect.from_xywh(
+                b.content_x - scroll_x,
+                b.content_y - scroll_y,
+                b.content_width,
+                b.content_height,
+            )
+        }
+        return DamageRect.from_xywh(b.x - scroll_x, b.y - scroll_y, b.width, b.height)
+    }
+
+    fn collect_damage_rec(
+        self,
+        node_id: u64,
+        mut snapshot: LayoutSnapshot,
+        ancestor_layout_dirty: bool,
+        scroll_x: f32,
+        scroll_y: f32,
+        has_clip: bool,
+        clip: DamageRect,
+        acc: DamageRect,
+    ) -> DamageRect {
+        let node = self.get_node(node_id) ?? { return acc }
+        let self_dirty = ancestor_layout_dirty || node.dirty.has(DIRTY_LAYOUT | DIRTY_PAINT)
+        if !self_dirty && !node.dirty.has(DIRTY_SUBTREE) {
+            return acc
+        }
+        let mut out = acc
+        let cur_bounds = self.compute_node_screen_bounds(
+            node,
+            mut snapshot,
+            scroll_x,
+            scroll_y,
+            has_clip,
+            clip,
+        )
+        if self_dirty {
+            out = out.union_with(node.prev_bounds)
+            out = out.union_with(cur_bounds)
+        }
+
+        let next_layout_dirty = ancestor_layout_dirty || node.dirty.has(DIRTY_LAYOUT)
+        let mut next_has_clip = has_clip
+        let mut next_clip = clip
+        let mut next_sx = scroll_x
+        let mut next_sy = scroll_y
+
+        if let Some(lid) = node_id_to_layout_u32(node.node_id) {
+            if let Some(b) = snapshot.get(lid) {
+                if node.clips_children || (b.flags & 2) != 0 {
+                    let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
+                    if next_has_clip {
+                        next_clip = next_clip.intersect(local_clip)
+                    } else {
+                        next_has_clip = true
+                        next_clip = local_clip
+                    }
+                }
+            }
+        }
+        next_sx += node.scroll_x
+        next_sy += node.scroll_y
+
+        let mut cid = node.first_child_id
+        while cid != 0 {
+            out = self.collect_damage_rec(
+                cid,
+                mut snapshot,
+                next_layout_dirty,
+                next_sx,
+                next_sy,
+                next_has_clip,
+                next_clip,
+                out,
+            )
+            if let Some(c) = self.get_node(cid) {
+                cid = c.next_sibling_id
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    // Computes the union of previous and current screen bounds for all dirty subtrees
+    // plus any recently removed nodes.
+    pub fn compute_damage_rect(self, mut snapshot: LayoutSnapshot) -> DamageRect {
+        let mut damage = self.pending_removed_damage
+        let mut rid = self.first_root_id
+        while rid != 0 {
+            damage = self.collect_damage_rec(
+                rid,
+                mut snapshot,
+                false,
+                0.0,
+                0.0,
+                false,
+                DamageRect.empty(),
+                damage,
+            )
+            if let Some(r) = self.get_node(rid) {
+                rid = r.next_sibling_id
+            } else {
+                break
+            }
+        }
+        return damage
+    }
+
+    fn commit_bounds_rec(
+        mut self,
+        node_id: u64,
+        mut snapshot: LayoutSnapshot,
+        scroll_x: f32,
+        scroll_y: f32,
+        has_clip: bool,
+        clip: DamageRect,
+    ) {
+        let idx = self.find_idx(node_id) ?? { return }
+        let mut node = self.nodes.index_get(idx)
+        if !node.alive { return }
+
+        let bounds = self.compute_node_screen_bounds(
+            node,
+            mut snapshot,
+            scroll_x,
+            scroll_y,
+            has_clip,
+            clip,
+        )
+        node.prev_bounds = bounds
+        node.dirty.clear_all()
+        let first_child = node.first_child_id
+        let node_clips = node.clips_children
+        let node_sx = node.scroll_x
+        let node_sy = node.scroll_y
+        let _ = self.nodes.set(idx, node)
+
+        let mut next_has_clip = has_clip
+        let mut next_clip = clip
+        if let Some(lid) = node_id_to_layout_u32(node_id) {
+            if let Some(b) = snapshot.get(lid) {
+                if node_clips || (b.flags & 2) != 0 {
+                    let local_clip = self.node_clip_rect(b, scroll_x, scroll_y)
+                    if next_has_clip {
+                        next_clip = next_clip.intersect(local_clip)
+                    } else {
+                        next_has_clip = true
+                        next_clip = local_clip
+                    }
+                }
+            }
+        }
+
+        let mut cid = first_child
+        while cid != 0 {
+            self.commit_bounds_rec(
+                cid,
+                mut snapshot,
+                scroll_x + node_sx,
+                scroll_y + node_sy,
+                next_has_clip,
+                next_clip,
+            )
+            if let Some(c) = self.get_node(cid) {
+                cid = c.next_sibling_id
+            } else {
+                break
+            }
+        }
+    }
+
+    // Commits current screen-space bounds as prev_bounds for next-frame damage diffing
+    // and clears all dirty bits and pending removed damage.
+    pub fn commit_frame(mut self, mut snapshot: LayoutSnapshot) {
+        let mut rid = self.first_root_id
+        while rid != 0 {
+            self.commit_bounds_rec(rid, mut snapshot, 0.0, 0.0, false, DamageRect.empty())
+            if let Some(r) = self.get_node(rid) {
+                rid = r.next_sibling_id
+            } else {
+                break
+            }
+        }
+        self.pending_removed_damage = DamageRect.empty()
+    }
+
+    pub fn clear_dirty(mut self) {
+        let n = self.nodes.len()
+        let mut i: i64 = 0
+        while i < n {
+            let mut node = self.nodes.index_get(i)
+            if node.alive && node.dirty.is_dirty() {
+                node.dirty.clear_all()
+                let _ = self.nodes.set(i, node)
+            }
+            i += 1
+        }
+        self.pending_removed_damage = DamageRect.empty()
+    }
 }

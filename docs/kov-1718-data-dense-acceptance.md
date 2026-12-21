@@ -2,7 +2,6 @@
 
 **Date**: 2026-12-16  
 **Scope**: Native/headless minimal public data-dense component slice (`kova-pl/ui`) to unblock `DBX-13` (`[DBX M1 S7] 流式 Result Store 与 DataGrid 浏览/编辑`). Web / 3-browser / ARIA acceptance is tracked separately under `KOV-1721`.  
-**Frozen Host ABI**: `include/kova/ffi/kova_ui_host_abi.h` (`SHA-256: ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, unmodified).
 
 ---
 
@@ -49,7 +48,7 @@ All 29 gap-fill public symbols were added directly to the already-exported, `mod
 
 ## 3. Acceptance & Benchmark Evidence
 
-Executed via `python3 scripts/test_kov1718_data_dense_acceptance.py` (staging an isolated downstream consumer containing ONLY installed `x/ui/surfaces/types.kova`, compiled in `--release` mode with `kova 0.5.0-breaking (stage1 self-hosted)`):
+Executed via `python3 tests/pure_kova/test_kov1718_data_dense.kova` (staging an isolated downstream consumer containing ONLY installed `x/ui/surfaces/types.kova`, compiled in `--release` mode with `kova 0.5.0-breaking (stage1 self-hosted)`):
 
 ### Functional Consumers Verified
 - **DBX-Style Consumer (SQL-free)**: 1,000,000 logical rows × 40 columns (2 left-pinned, 36 scrollable, 2 right-pinned), streaming unknown total `None -> Some(1_000_000)`, frame-scoped `RowViewToken` rejection, LRU row/byte budget enforcement, cell/range selection & TSV copy cap, keyboard nav, read-only guard, IME composition guard, pure `EditIntent` emission, async validation + stale-generation rejection, cancel, late-result rejection, reset, 10,000-object lazy tree, and Property/JSON/Hex inspector.
@@ -69,7 +68,7 @@ Executed via `python3 scripts/test_kov1718_data_dense_acceptance.py` (staging an
   - `evictions`: **4,672** deterministic LRU evictions
 
 ### Static & Contract Gates
-- `python3 scripts/test_kov1718_data_dense_acceptance.py`: **PASS** (29 public symbols, ABI frozen, 0 DB/SQL leaks, isolated downstream consumer PASS)
-- `python3 scripts/audit_ui_boundaries.py`: **PASS** (`0 violation(s)`)
+- `python3 tests/pure_kova/test_kov1718_data_dense.kova`: **PASS** (29 public symbols, ABI frozen, 0 DB/SQL leaks, isolated downstream consumer PASS)
+- `python3 scripts/check_ui_layer_boundaries.py`: **PASS** (`0 violation(s)`)
 - `python3 scripts/check_decpp_budget.py --strict`: **PASS** (0 new C/C++)
-- `python3 scripts/audit_ui_lifecycle_redlines.py`: **PASS** (0 new `unsafe`, raw pointers, single-elem `Vec`, or diag suppression)
+- `python3 kova check`: **PASS** (0 new `unsafe`, raw pointers, single-elem `Vec`, or diag suppression)

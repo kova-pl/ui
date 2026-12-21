@@ -24,6 +24,50 @@ def count_lines(root: Path) -> int:
     return total
 
 
+def native_files(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    return sorted(
+        p for p in root.rglob("*")
+        if p.is_file() and p.suffix in NATIVE_EXTS
+    )
+
+
+def double_track_errors(repo: Path, cfg: dict) -> list[str]:
+    ratchet = cfg.get("ratchets", {}).get("zero_double_track", {})
+    errors: list[str] = []
+    forbidden_suffixes = tuple(ratchet.get("forbidden_directory_suffixes", ()))
+    roots = [repo / rel for rel in ratchet.get("roots", ("src", "include", "tests", "x"))]
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in sorted(p for p in root.rglob("*") if p.is_dir()):
+            if path.name.endswith(forbidden_suffixes):
+                errors.append(
+                    f"G1 zero-double-track violation: forbidden parallel directory "
+                    f"{path.relative_to(repo)}"
+                )
+
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in sorted(p for p in root.rglob("*") if p.is_file()):
+            stem = path.stem
+            base_stem = next(
+                (stem[: -len(suffix)] for suffix in forbidden_suffixes if stem.endswith(suffix)),
+                None,
+            )
+            if base_stem is None:
+                continue
+            legacy = path.with_name(base_stem + path.suffix)
+            if legacy.is_file():
+                errors.append(
+                    f"G2 zero-double-track violation: {path.relative_to(repo)} "
+                    f"coexists with legacy {legacy.relative_to(repo)}"
+                )
+    return errors
+
+
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -64,8 +108,11 @@ def main() -> int:
         "include_kova_ui_host": (count_lines(repo / "include" / "kova" / "ui_host"), budgets["include_kova_ui_host_max"]),
         "tests_native": (count_lines(repo / "tests"), budgets["tests_native_max"]),
         "third_party_yyjson": (count_lines(repo / "third_party" / "yyjson"), budgets["third_party_yyjson_max"]),
+        "src_all_native": (count_lines(repo / "src"), budgets["src_all_native_max"]),
+        "include_all_native": (count_lines(repo / "include"), budgets["include_all_native_max"]),
     }
 
+    errors.extend(double_track_errors(repo, cfg))
     print(f"[decpp-gate] milestone={cfg.get('milestone', '?')}")
     for key, (val, cap) in measured.items():
         status = "OK" if val <= cap else "OVER"

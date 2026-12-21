@@ -18,8 +18,9 @@ root. Keep source builds under `mod.kova`. Use `kova-ui vocab --recipes`
 for command examples. Start with `check` and `lint`, inspect the ViewHIR
 trace and reproduce the failing business assertion before editing.
 Use the native host for input and screenshot checks. For MCP changes run
-`python3 scripts/test_agent_sdk.py` with the standard MCP client installed.
-For observation changes run both Python tests under the quick start.
+`kova test tests/pure_kova/test_kov1517_causal_mcp.kova` with the locked
+compiler and stdlib. For observation changes run the pure-Kova suites under
+the quick start.
 Compare hot results against an independent cold start and keep the original
 failure when either arm fails. Include source revision, artifact digest,
 frame identity and measurement origin in reports. Never substitute a

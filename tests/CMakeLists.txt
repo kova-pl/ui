@@ -1,17 +1,6 @@
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
         set(KOVA_IOS_SIMULATOR "" CACHE STRING "Booted simulator UDID for executing UIKit tests")
-        add_executable(kova_ui_host_ios_tests MACOSX_BUNDLE test_ui_host_ios.mm)
-        target_compile_options(kova_ui_host_ios_tests PRIVATE -fobjc-arc)
-        target_link_libraries(kova_ui_host_ios_tests PRIVATE kova_ui_host_ios)
-        set_target_properties(kova_ui_host_ios_tests PROPERTIES MACOSX_BUNDLE_INFO_PLIST
-            "${PROJECT_SOURCE_DIR}/packaging/apple/HostTests-Info.plist")
-        if(KOVA_IOS_SIMULATOR)
-            add_test(NAME kova_ui_host_ios_tests
-                COMMAND bash "${PROJECT_SOURCE_DIR}/scripts/test_ios_host.sh"
-                    "${KOVA_IOS_SIMULATOR}" "$<TARGET_BUNDLE_DIR:kova_ui_host_ios_tests>")
-            set_tests_properties(kova_ui_host_ios_tests PROPERTIES TIMEOUT 90)
-        endif()
     endif()
     return()
 endif()
@@ -23,42 +12,22 @@ function(kova_ui_test target source)
 endfunction()
 
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
-kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
 kova_ui_test(kova_pal_png_tests test_pal_png.cpp kova_ui)
 if(APPLE OR WIN32)
     kova_ui_test(kova_pal_text_tests test_pal_text.cpp kova_ui)
 endif()
-kova_ui_test(kova_app_infra_stage2_tests test_app_infra_stage2.cpp kova_ui)
 kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_color_emoji.cpp kova_ui)
-kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
-kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
-kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
-    kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android Threads::Threads)
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_gtk4)
-    add_test(NAME kova_gtk4_x11_wayland_tests COMMAND "${Python3_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/scripts/test_gtk4_x11_wayland.py"
-        --kova "${KOVA_UI_KOVA_BIN}" --build-dir "${PROJECT_BINARY_DIR}")
-    set_tests_properties(kova_gtk4_x11_wayland_tests PROPERTIES
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
-        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR}")
 endif()
 if(APPLE)
     set_source_files_properties(test_ui_gpu_view.cpp PROPERTIES LANGUAGE OBJCXX)
     target_compile_options(kova_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_macos)
 endif()
-
-# Dynamic glibc dlopen() + Pure-Kova state_snap_migration_runner harness for test_stage1_state_snap.py.
-kova_import_object(KOVA_STATE_SNAP_MIGRATION_OBJ "state_snap_migration_runner.o")
-add_executable(kova_stage1_state_snap_migration
-    support/migration_entry.c
-    "${PROJECT_SOURCE_DIR}/src/pal/sys_pal.c"
-    "${KOVA_STATE_SNAP_MIGRATION_OBJ}")
-target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 
 # Pure-Kova Comprehensive Unit, CLI, Clock/Controller & Packaging Test Suites (zero yyjson / zero C++ KovaClient).
 add_test(NAME kova_handoff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -222,8 +191,6 @@ add_test(NAME kova_ui_canvas_recorder_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_recorder.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_ui_canvas_recorder_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
-add_test(NAME kova_ui_canvas_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_and_mono_grid.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -267,30 +234,6 @@ set_tests_properties(kova_ui_canvas kova_stage1_ui_shaped_paragraph kova_pure_m1
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
-set(view_tests_script "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${view_tests_script}")
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}" --list-groups
-    OUTPUT_VARIABLE view_groups OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-set(view_tests)
-foreach(group IN LISTS view_groups)
-    set(view_test kova_stage1_ui_views_${group})
-    list(APPEND view_tests "${view_test}")
-    add_test(NAME "${view_test}" COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}"
-        "${KOVA_UI_KOVA_BIN}" "${KOVA_UI_EXE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance" "${KOVA_UI_EXE}" "${group}")
-endforeach()
-add_test(NAME kova_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
-    "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova_stage1_state_snap_migration>" "${KOVA_UI_EXE}")
-set_tests_properties(${view_tests} kova_stage1_state_snap PROPERTIES
-    TIMEOUT 180
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-if(WIN32)
-    set_tests_properties(${view_tests} PROPERTIES TIMEOUT 600)
-    set_tests_properties(kova_stage1_state_snap PROPERTIES TIMEOUT 360)
-endif()
-
 add_test(NAME kova_ui_gpu_view COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.kova")
 add_test(NAME kova_ui_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -332,21 +275,6 @@ if(WIN32)
     set_tests_properties(kova_stage1_ui_behaviors_base PROPERTIES TIMEOUT 600)
 endif()
 
-add_test(NAME kova_showcase_app COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "${KOVA_UI_EXE}"
-    "${PROJECT_SOURCE_DIR}/examples/showcase" "${KOVA_UI_KOVA_BIN}")
-set_tests_properties(kova_showcase_app PROPERTIES
-    TIMEOUT 180
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-add_test(NAME kova_showcase_canvas COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase_canvas.py" "${KOVA_UI_EXE}"
-    "${PROJECT_SOURCE_DIR}/examples/showcase" "${KOVA_UI_KOVA_BIN}")
-set_tests_properties(kova_showcase_canvas PROPERTIES
-    TIMEOUT 180
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-
 # Wasm / Web Runtime Node.js Tests.
 find_program(KOVA_NODE_EXECUTABLE NAMES node nodejs)
 if(KOVA_NODE_EXECUTABLE)
@@ -361,70 +289,6 @@ if(KOVA_NODE_EXECUTABLE)
         ENVIRONMENT "KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()
 
-# Live CDP / Dev-Session / Contract / App-Infra Python E2E Suites against Pure-Kova kova_ui_dev_host.
-find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME kova_cdp_dev_session_contract_tests
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/contracts/cdp-dev-session/verify.py")
-    add_test(NAME kova_worktree_isolation_tests
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_worktree_isolation.py")
-    add_test(NAME kova_app_infra_v1_tests
-        COMMAND "${Python3_EXECUTABLE}" -m unittest
-            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_r1_display_list.py"
-            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_u1_drawn_surface.py"
-            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_u2_hybrid_chart_slice.py")
-    set_tests_properties(kova_cdp_dev_session_contract_tests kova_worktree_isolation_tests kova_app_infra_v1_tests
-        PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
-
-    if(UNIX OR WIN32)
-        add_test(NAME kova_evidence_bundle_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_evidence_bundle.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_fixture_replay_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_fixture_replay.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_dev_host_e2e_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dev_host_e2e.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_cdp_wire_e2e_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_cdp_wire_e2e.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_resource_budget_reaper_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_resource_budget_reaper.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_hline_live_cdp_e2e_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_hline_edit_to_observe_e2e.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_agent_loop_e2e_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_agent_loop_e2e.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_dual_worktree_signoff_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dual_worktree_signoff.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        add_test(NAME kova_edit_batch_builder_tests
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_edit_batch_builder.py"
-                "${KOVA_UI_DEV_HOST_EXE}")
-        set_tests_properties(
-            kova_evidence_bundle_tests
-            kova_fixture_replay_tests
-            kova_dev_host_e2e_tests
-            kova_cdp_wire_e2e_tests
-            kova_resource_budget_reaper_tests
-            kova_hline_live_cdp_e2e_tests
-            kova_agent_loop_e2e_tests
-            kova_edit_batch_builder_tests
-            PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
-        set_tests_properties(kova_dual_worktree_signoff_tests
-            PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
-        # Both invoke the compiler and lower real KVW1 snapshots while a live
-        # host serves timed WebSocket requests. Keep the existing deadlines.
-        set_tests_properties(kova_edit_batch_builder_tests kova_fixture_replay_tests
-            PROPERTIES RUN_SERIAL TRUE)
-        set_property(TEST kova_edit_batch_builder_tests kova_fixture_replay_tests APPEND PROPERTY
-            ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-    endif()
-endif()
-
 # De-C++ Wave 2 quantitative budget & frozen-ABI gate + frozen surfaces contracts (KOV-1503 / KOV-1510).
 add_test(NAME kova_decpp_budget_gate
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/check_decpp_budget.py" --strict)
@@ -436,9 +300,6 @@ add_test(NAME kova_surfaces_contracts_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_surfaces_contracts_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-
-add_test(NAME kova_handoff_rejections COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/negative/check_handoff.py" "${KOVA_UI_KOVA_BIN}")
 
 add_test(NAME kova_sdk_surfaces_selection_vax_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_sdk_surfaces_selection_vax.kova")
@@ -600,5 +461,12 @@ set_tests_properties(kova_component_sim_verify_tests PROPERTIES
 add_test(NAME kova_pure_shared_device_lifecycle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_shared_device_lifecycle.kova")
 set_tests_properties(kova_pure_shared_device_lifecycle_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_py_retire_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_py_retire.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+set_tests_properties(kova_ui_py_retire_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

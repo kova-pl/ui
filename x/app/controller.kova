@@ -1,0 +1,637 @@
+//! Validated UI writes with explicit provenance, UI-thread single-owner `EntityStore[T]`,
+//! generational `ControllerId`, business-epoch fencing (KOV-1515), and deferred reclamation.
+//!
+//! KOV-1762 (M1):
+//! - Pure safe Kova: no raw pointers, no unmanaged blocks, no manual arena lifecycle.
+//! - UI thread exclusively owns `ControllerStore[T]` backed by `std.collections.entity_store.EntityStore`.
+//! - `ControllerId` wraps `EntityId` + monotonic `store_epoch` (guards against slot reuse and
+//!   store destroy/rebuild address reuse).
+//! - `MutationTicket` carries only pure value identity (`ControllerId`) and business `epoch: u64`
+//!   across suspension boundaries; UI thread re-looks up and commits via `ControllerStore.commit_ticket`.
+
+package x.app.scope
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.mem.{UnsafeCell}
+import std.collections.entity_store.{EntityId, EntityStore}
+import x.pal.effects.{io}
+
+pub enum ChangeSource {
+    Mouse,
+    Touch,
+    Pen,
+    Keyboard,
+    Shortcut,
+    Virtual,
+    Programmatic,
+    Agent { turn_id: u64 },
+    Human,
+}
+
+pub enum ChangeReason {
+    TriggerPress,
+    TriggerHover,
+    TriggerFocus,
+    ItemPress,
+    Press,
+    ClosePress,
+    ClearPress,
+    RemovePress,
+    ListNavigation,
+    InputChange,
+    OutsidePress,
+    EscapeKey,
+    FocusOut,
+    WindowBlur,
+    ParentClose,
+    SubmenuSwitch,
+    Swipe,
+    Back,
+    Shortcut,
+    CommandPalette,
+    FindInPage,
+    ItemRemoved,
+    Reset,
+    Restore,
+    ActionResolved,
+    Timeout,
+    Unmount,
+    Imperative,
+}
+
+impl ChangeReason {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_dismissal(self) -> bool {
+        return match self {
+            .EscapeKey | .OutsidePress | .FocusOut | .WindowBlur | .Back | .Swipe => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct ChangeMeta {
+    pub id: u64 = 0,
+    pub reason: ChangeReason,
+    pub source: ChangeSource,
+    pub committed: bool = true,
+}
+
+impl ChangeMeta {
+    // Event adapters with a known source pass explicit ChangeMeta instead.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn programmatic(reason: ChangeReason, committed: bool) -> ChangeMeta {
+        return ChangeMeta { reason: reason, source: ChangeSource.Programmatic, committed: committed }
+    }
+}
+
+pub type ValidateFn[T] =
+    @pure
+    @no_alloc
+    @no_suspend
+    fn(T, ChangeMeta) -> Result[void, String]
+
+// Generational handle wrapping `EntityId` plus a monotonic `store_epoch` to prevent
+// cross-rebuild collisions if a destroyed `EntityStore`'s address tag is reused.
+pub struct ControllerId {
+    entity: EntityId,
+    store_epoch: u64,
+}
+
+impl ControllerId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn store_id(self) -> u64 { return self.entity.store_id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn index(self) -> usize { return self.entity.index }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u32 { return self.entity.generation }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn store_epoch(self) -> u64 { return self.store_epoch }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: ControllerId) -> bool {
+        return self.store_epoch == other.store_epoch && self.entity.store_id == other.entity.store_id && self.entity.index == other.entity.index && self.entity.generation == other.entity.generation
+    }
+}
+
+// Pure value async write ticket. Safe to carry across suspension boundaries because it holds
+// no references, no raw pointers, and no store handle. Consumed on the UI thread via
+// `ControllerStore.commit_ticket` or `ControllerStore.cancel_ticket`.
+@unique
+pub struct MutationTicket {
+    id: ControllerId,
+    epoch: u64,
+}
+
+impl MutationTicket {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn controller_id(self) -> ControllerId { return self.id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn epoch(self) -> u64 { return self.epoch }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn discard(move self) -> void {
+        let MutationTicket { id: _, epoch: _ } = move self
+    }
+}
+
+// Deferred reclamation queue for deterministic frame-boundary / quiescent cleanup when
+// entities are retired during a synchronous busy window or explicit deferred destroy.
+@unique
+pub struct DeferredReclaimQueue {
+    entries: Vec[EntityId],
+}
+
+impl DeferredReclaimQueue {
+    pub fn new() -> DeferredReclaimQueue {
+        return DeferredReclaimQueue { entries: Vec[EntityId].new() }
+    }
+
+    @no_suspend
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    @no_suspend
+    pub fn is_empty(self) -> bool { return self.entries.is_empty() }
+
+    @no_suspend
+    @io
+    pub fn enqueue(mut self, id: EntityId) -> void {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let existing = { let __s = self.entries.as_slice(); __s[i] }
+            if existing.store_id == id.store_id && existing.index == id.index && existing.generation == id.generation
+            {
+                return
+            }
+            i += 1
+        }
+        self.entries.push(id)
+    }
+
+    @no_suspend
+    @io
+    pub fn take_all(mut self) -> Vec[EntityId] {
+        let mut out = Vec[EntityId].new()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = { let __s = self.entries.as_slice(); __s[i] }
+            out.push(entry)
+            i += 1
+        }
+        while !self.entries.is_empty() { let _ = self.entries.pop() }
+        return out
+    }
+}
+
+impl Drop for DeferredReclaimQueue {
+    fn drop(move self) -> void {
+        let DeferredReclaimQueue { entries: move entries } = move self
+        let _ = move entries
+    }
+}
+
+// Owned controller state stored inside `EntityStore[ControllerState[T]]`.
+// Notice: `pending` refcount is no longer required for memory safety because `MutationTicket`
+// carries only value identity (`ControllerId` + `epoch`); `destroy` can reclaim backing storage
+// immediately (or at the next safe point when `busy_depth == 0`) without UAF.
+// A validator receives ownership and returns the accepted value. Rejecting
+// a candidate must release it without changing the installed state.
+pub type AcceptFn[T] =
+    @pure
+    @no_alloc
+    @no_suspend
+    fn(T, ChangeMeta) -> Result[T, String]
+
+struct StoredValue[T] {
+    value: T,
+}
+
+struct ControllerState[T] {
+    value_key: SlotKey,
+    unmounted: bool = false,
+    retiring: bool = false,
+    mutation_epoch: u64 = 0,
+    validate: Option[AcceptFn[T]],
+    on_value_change: Option[@no_suspend fn(T, ChangeMeta) -> void],
+}
+
+// UI-thread single-owner store for `ControllerState[T]`.
+@unique
+pub struct ControllerStore[T] {
+    store: EntityStore[ControllerState[T]],
+    values: SlotMap[StoredValue[T]],
+    store_epoch: u64,
+    instance: u64,
+    reclaim_queue: DeferredReclaimQueue,
+    busy_depth: i64,
+    in_flight_tickets: i64,
+}
+
+impl[T] ControllerStore[T] {
+    @io
+    pub fn new(store_epoch: u64) -> ControllerStore[T] {
+        assert_msg(store_epoch > 0, "store_epoch must be nonzero")
+        return ControllerStore[T] {
+            store: EntityStore[ControllerState[T]].new(),
+            values: SlotMap[StoredValue[T]].new(),
+            store_epoch: store_epoch,
+            instance: 0,
+            reclaim_queue: DeferredReclaimQueue.new(),
+            busy_depth: 0,
+            in_flight_tickets: 0,
+        }
+    }
+
+    @no_suspend
+    pub fn store_epoch(self) -> u64 { return self.store_epoch }
+
+    pub fn len(self) -> i64 { return self.store.len() }
+
+    pub fn is_empty(self) -> bool { return self.store.is_empty() }
+
+    @no_suspend
+    pub fn pending_reclaim_len(self) -> i64 { return self.reclaim_queue.len() }
+
+    @no_suspend
+    pub fn in_flight_count(self) -> i64 { return self.in_flight_tickets }
+
+    @no_suspend
+    pub fn is_busy(self) -> bool { return self.busy_depth > 0 }
+
+    @no_suspend
+    pub fn enter_busy(mut self) -> void {
+        self.busy_depth += 1
+    }
+
+    @io
+    pub fn leave_busy(mut self) -> i64 {
+        assert_msg(self.busy_depth > 0, "unbalanced leave_busy")
+        self.busy_depth -= 1
+        if self.busy_depth == 0 {
+            return self.flush_reclaim()
+        }
+        return 0
+    }
+
+    @no_suspend
+    fn is_valid_id(self, id: ControllerId) -> bool {
+        if id.store_epoch != self.store_epoch { return false }
+        return self.store.validate_id(id.entity).is_ok()
+    }
+
+    @no_suspend
+    pub fn is_alive(self, id: ControllerId) -> bool {
+        return self.is_valid_id(id)
+    }
+
+    @io
+    pub fn create(
+        mut self,
+        move initial: T,
+        validate: Option[AcceptFn[T]],
+        on_value_change: Option[@no_suspend fn(T, ChangeMeta) -> void],
+    ) -> ControllerId {
+        let value_key = self.values.insert(StoredValue[T] { value: move initial })
+        let entity = self.store.insert(ControllerState[T] {
+            value_key: value_key,
+            unmounted: false,
+            retiring: false,
+            mutation_epoch: 0,
+            validate: validate,
+            on_value_change: on_value_change,
+        })
+        self.instance = entity.store_id
+        return ControllerId { entity: entity, store_epoch: self.store_epoch }
+    }
+
+    @io
+    @no_suspend
+    pub fn read_value[R](self, id: ControllerId, reader: @no_suspend fn(T) -> R) -> Result[R, String] {
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        let val_key = view[0].value_key
+        let Some(val_view) = self.values.get(val_key) else { return Err("unmounted") }
+        return Ok(reader(val_view[0].value))
+    }
+
+    // UI-thread exclusive ownership handoff: atomically swaps in `next` and
+    // returns the previously owned `T` by move without requiring `Copy`.
+    @io
+    @no_suspend
+    pub fn replace_value(mut self, id: ControllerId, move next: T) -> Result[T, String] {
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        if view[0].unmounted || view[0].retiring { return Err("unmounted") }
+        let val_key = view[0].value_key
+        match self.values.replace(val_key, StoredValue[T] { value: move next }) {
+            Ok(move previous) => {
+                let StoredValue { value: move old } = move previous
+                return Ok(move old)
+            },
+            Err(move rejected) => {
+                let _ = move rejected
+                return Err("unmounted")
+            },
+        }
+    }
+
+    // Advances the business mutation epoch on a mounted controller without
+    // unmounting it, fencing any previously issued in-flight tickets as stale.
+    @no_suspend
+    pub fn advance_epoch(mut self, id: ControllerId) -> Result[u64, String] {
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(mut view) = self.store.get_mut(id.entity) else { return Err("unmounted") }
+        if view[0].unmounted || view[0].retiring { return Err("unmounted") }
+        view[0].mutation_epoch += 1
+        return Ok(view[0].mutation_epoch)
+    }
+
+    @no_suspend
+    pub fn is_mounted(self, id: ControllerId) -> bool {
+        if !self.is_valid_id(id) { return false }
+        let Some(view) = self.store.get(id.entity) else { return false }
+        return !view[0].unmounted && !view[0].retiring
+    }
+
+    @no_suspend
+    pub fn current_epoch(self, id: ControllerId) -> Result[u64, String] {
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        return Ok(view[0].mutation_epoch)
+    }
+
+    // Prepare phase (UI thread, synchronous): rejects unmounted/retiring/stale IDs,
+    // advances business `mutation_epoch`, and returns a value-only `MutationTicket`.
+    @no_suspend
+    pub fn issue_epoch(mut self, id: ControllerId) -> Result[MutationTicket, String] {
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(mut view) = self.store.get_mut(id.entity) else { return Err("unmounted") }
+        if view[0].unmounted || view[0].retiring { return Err("unmounted") }
+        view[0].mutation_epoch += 1
+        let epoch = view[0].mutation_epoch
+        self.in_flight_tickets += 1
+        return Ok(MutationTicket { id: id, epoch: epoch })
+    }
+
+    // Settle even rejected writes after unmount or slot reuse. A foreign ticket
+    // cannot settle work here, even if both stores use the same business epoch.
+    @no_suspend
+    fn settle_ticket(mut self, id: ControllerId) -> void {
+        if id.store_epoch == self.store_epoch && id.entity.store_id == self.instance && self.in_flight_tickets > 0 {
+            self.in_flight_tickets -= 1
+        }
+    }
+
+    // Consume once on the issuing store. Decrements its outstanding count
+    // without changing the controller value or notifying observers.
+    @no_suspend
+    pub fn cancel_ticket(mut self, move ticket: MutationTicket) -> void {
+        let MutationTicket { id: id, epoch: _ } = move ticket
+        self.settle_ticket(id)
+    }
+
+    // Settle a ticket exactly once. There is no user code
+    // or suspension between checking the generation and taking the write view.
+    @no_suspend
+    fn accept_ticket(mut self, move ticket: MutationTicket) -> Result[ControllerId, String] {
+        let MutationTicket { id: id, epoch: epoch } = move ticket
+        self.settle_ticket(id)
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        if view[0].unmounted || view[0].retiring { return Err("unmounted") }
+        if epoch != view[0].mutation_epoch { return Err("stale_mutation") }
+        return Ok(id)
+    }
+
+    // Commit settles the issuing store ticket even on rejection. Validates object generation + store_epoch + mounted status +
+    // business epoch, runs pure validator, writes new value inside `@no_suspend` modify lease,
+    // and invokes `on_value_change` outside the write lease.
+    @io
+    pub fn commit_ticket(
+        mut self,
+        move ticket: MutationTicket,
+        move next: T,
+        change: ChangeMeta,
+    ) -> Result[void, String] {
+        let id = self.accept_ticket(move ticket)?
+        let mut val_key = SlotKey { index: 0, generation: 0, instance: 0 }
+        let mut validate_fn: Option[AcceptFn[T]] = None
+        {
+            let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+            val_key = view[0].value_key
+            validate_fn = view[0].validate
+        }
+        if let Some(validate) = validate_fn {
+            // The validator borrows next and returns an independent value.
+            let accepted = validate(next, change)?
+            match self.values.replace(val_key, StoredValue[T] { value: move accepted }) {
+                Ok(move previous) => { let _ = move previous },
+                Err(move rejected) => {
+                    let _ = move rejected
+                    return Err("unmounted")
+                },
+            }
+        } else {
+            match self.values.replace(val_key, StoredValue[T] { value: move next }) {
+                Ok(move previous) => { let _ = move previous },
+                Err(move rejected) => {
+                    let _ = move rejected
+                    return Err("unmounted")
+                },
+            }
+        }
+        self.enter_busy()
+        {
+            let Some(current) = self.store.get(id.entity) else {
+                let _ = self.leave_busy()
+                return Err("unmounted")
+            }
+            let notify_opt = current[0].on_value_change
+            let cur_key = current[0].value_key
+            if let Some(notify) = notify_opt {
+                let Some(val_view) = self.values.get(cur_key) else {
+                    let _ = self.leave_busy()
+                    return Err("unmounted")
+                }
+                notify(val_view[0].value, change)
+            }
+        }
+        let _ = self.leave_busy()
+        return Ok(void)
+    }
+
+    @io
+    pub fn apply_change(
+        mut self,
+        id: ControllerId,
+        move next: T,
+        change: ChangeMeta,
+    ) -> Result[void, String] {
+        let ticket = self.issue_epoch(id)?
+        return self.commit_ticket(move ticket, move next, change)
+    }
+
+    // Marks the controller unmounted and advances business epoch so in-flight tickets are
+    // rejected with `Err("unmounted")` and no new tickets can be issued.
+    @no_suspend
+    pub fn unmount(mut self, id: ControllerId) -> bool {
+        if !self.is_valid_id(id) { return false }
+        let updated = self.store.modify(id.entity, |state| -> bool {
+            if state.unmounted { return false }
+            state.unmounted = true
+            state.mutation_epoch += 1
+            return true
+        }) catch _ { false }
+        return updated
+    }
+
+    // Marks the controller retiring/unmounted and queues it for deterministic reclamation at
+    // the next `flush_reclaim()` safe point (safe to call during busy traversal/callbacks).
+    @no_suspend
+    @io
+    pub fn defer_reclaim(mut self, id: ControllerId) -> bool {
+        if !self.is_valid_id(id) { return false }
+        let marked = self.store.modify(id.entity, |state| -> bool {
+            if state.retiring { return false }
+            state.unmounted = true
+            state.retiring = true
+            state.mutation_epoch += 1
+            return true
+        }) catch _ { false }
+        if marked {
+            self.reclaim_queue.enqueue(id.entity)
+        }
+        return marked
+    }
+
+    // Unmounts and reclaims backing storage immediately when not busy, or defers to
+    // `reclaim_queue` when `busy_depth > 0`. Repeat calls are idempotent and never double-drop.
+    @io
+    pub fn destroy(mut self, id: ControllerId) -> bool {
+        if !self.is_valid_id(id) { return false }
+        if self.busy_depth > 0 {
+            return self.defer_reclaim(id)
+        }
+        if let Some(state) = self.store.remove(id.entity) {
+            let _ = self.values.remove(state.value_key)
+            return true
+        }
+        return false
+    }
+
+    // Drains all deferred retirements deterministically when `busy_depth == 0`.
+    // Each queued entity is removed at most once; returns the number of reclaimed slots.
+    @io
+    pub fn flush_reclaim(mut self) -> i64 {
+        if self.busy_depth > 0 { return 0 }
+        let mut batch = self.reclaim_queue.take_all()
+        defer batch.drop()
+        let mut reclaimed: i64 = 0
+        let mut i: i64 = 0
+        while i < batch.len() {
+            let entity_id = { let __s = batch.as_slice(); __s[i] }
+            if let Some(state) = self.store.remove(entity_id) {
+                let _ = self.values.remove(state.value_key)
+                reclaimed += 1
+            }
+            i += 1
+        }
+        return reclaimed
+    }
+}
+
+impl[T] Drop for ControllerStore[T] {
+    fn drop(move self) -> void {
+        let ControllerStore {
+            store: move store,
+            values: move values,
+            store_epoch: _,
+            instance: _,
+            reclaim_queue: move reclaim_queue,
+            busy_depth: _,
+            in_flight_tickets: _,
+        } = move self
+        let _ = move reclaim_queue
+        let _ = move store
+        let _ = move values
+    }
+}
+
+// Mount-local value storage. The host owns the memory scope. No alias may
+// outlive that scope, and unmount retires all aliases together.
+struct WidgetLocalValue[T] {
+    value: T,
+    mounted: bool = true,
+}
+
+/// UI-thread control for non-owning widget values. Create it inside the
+/// enclosing UI memory scope. Copies share one state until unmount. For
+/// work that can outlive the mount, pass ControllerStore IDs and tickets.
+@thread_bound
+pub struct Controller[T] {
+    state: UnsafeCell[WidgetLocalValue[T]],
+    validate: Option[ValidateFn[T]],
+    notify: Option[@no_suspend fn(T, ChangeMeta) -> void],
+}
+
+impl[T] Controller[T] {
+    pub fn create(
+        initial: T,
+        validate: Option[ValidateFn[T]],
+        notify: Option[@no_suspend fn(T, ChangeMeta) -> void],
+    ) -> Controller[T] {
+        return Controller[T] {
+            state: UnsafeCell[WidgetLocalValue[T]].new(WidgetLocalValue[T] { value: initial }),
+            validate: validate,
+            notify: notify,
+        }
+    }
+
+    /// Last committed value remains readable until the mount scope ends.
+    @no_suspend
+    pub fn value(self) -> T { return self.state.get().value }
+
+    @io
+    @no_suspend
+    pub fn apply_change(self, next: T, change: ChangeMeta) -> Result[void, String] {
+        if !self.state.get().mounted { return Err("unmounted") }
+        if let Some(validate) = self.validate {
+            validate(next, change) catch message { return Err(message) }
+        }
+        self.state.set(WidgetLocalValue[T] { value: next })
+        // Commit before dispatch. Reentrant changes and unmounts must win.
+        if let Some(notify) = self.notify { notify(next, change) }
+        return Ok(void)
+    }
+
+    @no_suspend
+    pub fn unmount(self) -> void {
+        self.state.set(WidgetLocalValue[T] { value: self.value(), mounted: false })
+    }
+
+    @no_suspend
+    pub fn destroy(self) -> void { self.unmount() }
+}

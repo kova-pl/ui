@@ -97,5 +97,5 @@ fn mirror(scope: UiScope, unread: Signal[i64], title: State[String]) -> bool {
 kova run tests/pure_kova/test_graph_lifetime.kova --verify-llvm --sanitize=mem
 kova run tests/pure_kova/test_ui_binding.kova --verify-llvm --sanitize=mem
 kova run tests/pure_kova/test_ui_subscribe.kova --verify-llvm --sanitize=mem
-python3 tests/negative/check_binding.py "$(command -v kova)"
+python3 tests/pure_kova/test_ui_binding.kova "$(command -v kova)"
 ```

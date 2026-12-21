@@ -1,11 +1,13 @@
 #pragma once
-#include "kova/ffi/kova_ui_host_abi.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef struct kova_ui_host kova_ui_host_t;
+typedef struct { float x; float y; float w; float h; } kova_ui_rect_c_t;
+typedef struct { uint8_t r; uint8_t g; uint8_t b; uint8_t a; } kova_ui_rgba_c_t;
 typedef struct kova_gpu_device kova_gpu_device_t; typedef struct kova_pal_surface kova_pal_surface_t;
 typedef struct kova_pal_mono_font kova_pal_mono_font_t;
 typedef struct { uint16_t row, start_col, span_cols, layer; uint32_t rgba8; float radius_px; } kova_mono_bg_span_c_t;

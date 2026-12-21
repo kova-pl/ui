@@ -1,0 +1,268 @@
+//! Dev-layer KLHP1 hot-reload bridge for `x.ui.runtime.app_loop.AppFrameLoop`.
+//!
+//! Keeps `x.ui.runtime.app_loop` free of `x.dev` dependencies by bridging
+//! `AppFrameLoop.export_hot_snapshot` / `restore_hot_snapshot` to `HotReloadVault`
+//! strictly inside `x.dev`.
+package x.dev.app_loop_hot_reload
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, parse_i64, parse_u64, split_vec}
+import std.url.{percent_decode}
+import x.dev.hot_reload_state.{
+    HotReloadVault, RestoreOutcome, VAULT_FORMAT, VaultStats, decode_vault,
+}
+import x.ui.runtime.app_loop.{AppFrameLoop}
+import x.ui.state.model.{
+    HotRestoreReport, ModelError, decode_hot_snapshot,
+}
+
+const MODEL_STORE_VAULT_KEY: String = "__kova_model_store__"
+const MODEL_STORE_SCHEMA_HASH: u64 = 5426630789427058225 // "KOVAMSV1"
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64 = 1099511628211
+
+fn model_schema_hash(type_tag: String, schema_version: u32) -> u64 {
+    let mut h: u64 = FNV1A_OFFSET_BASIS
+    let n = byte_len(type_tag)
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.to[u64](builtin.lossy_to[u8](byte_at(type_tag, i)))
+        h = (h ^ b).wrapping_mul(FNV1A_PRIME)
+        i += 1
+    }
+    let v = builtin.to[u64](schema_version)
+    h = (h ^ (v & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 8) & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 16) & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 24) & 255)).wrapping_mul(FNV1A_PRIME)
+    if h == 0 { return 1 }
+    return h
+}
+
+fn model_err_msg(err: ModelError) -> String {
+    return match err {
+        .NotFound => "model: not found",
+        .Disposed => "model: disposed",
+        .DuplicateKey => "model: duplicate key",
+        .NothingToUndo => "model: nothing to undo",
+        .NothingToRedo => "model: nothing to redo",
+        .InvalidSnapshot => "model: invalid snapshot",
+        .InvalidCapacity => "model: invalid capacity",
+        .SignalError => "model: signal error",
+    }
+}
+
+// Parses canonical KLHP1 wire text emitted by `HotReloadVault.encode_vault()`.
+// Accepts the 8-field `V` record format (`V <key> <hash> <gen> R <rgen> <claimed> <payload>`).
+fn decode_klhp1_vault_compat(text: String) -> Result[HotReloadVault, String] {
+    let lines = split_vec(text, "\n")
+    if lines.len() < 3 || lines.index_get(0) != VAULT_FORMAT {
+        return Err("hot_reload: bad KLHP1 header")
+    }
+    let mut vault = HotReloadVault.new()
+    let mut saw_generation = false
+    let mut saw_stats = false
+    let mut seen_keys = Vec[String].new()
+    let mut idx: i64 = 1
+    while idx < lines.len() {
+        let line = lines.index_get(idx)
+        idx += 1
+        if byte_len(line) == 0 { continue }
+        let fields = split_vec(line, " ")
+        let tag = fields.index_get(0)
+        if tag == "G" {
+            if saw_generation || fields.len() != 2 {
+                return Err("hot_reload: malformed G record")
+            }
+            let generation = parse_u64(fields.index_get(1)) ?? {
+                return Err("hot_reload: invalid generation")
+            }
+            if generation > 0 {
+                let _ = vault.begin_reload(generation)
+            }
+            saw_generation = true
+        } else if tag == "S" {
+            if saw_stats || fields.len() != 6 {
+                return Err("hot_reload: malformed S record")
+            }
+            let mut s_i: i64 = 1
+            while s_i < 6 {
+                let n = parse_i64(fields.index_get(s_i)) ?? {
+                    return Err("hot_reload: invalid S counter")
+                }
+                if n < 0 { return Err("hot_reload: negative S counter") }
+                s_i += 1
+            }
+            saw_stats = true
+        } else if tag == "V" {
+            if !saw_generation || fields.len() != 8 {
+                return Err("hot_reload: malformed V record")
+            }
+            let key = percent_decode(fields.index_get(1)) catch {
+                return Err("hot_reload: invalid encoded key")
+            }
+            if byte_len(key) == 0 {
+                return Err("hot_reload: empty key")
+            }
+            let mut k_i: i64 = 0
+            while k_i < seen_keys.len() {
+                if seen_keys.index_get(k_i) == key {
+                    return Err("hot_reload: duplicate key")
+                }
+                k_i += 1
+            }
+            let key_seen = percent_decode(fields.index_get(1)) catch {
+                return Err("hot_reload: invalid encoded key")
+            }
+            seen_keys.push(key_seen)
+            let schema_hash = parse_u64(fields.index_get(2)) ?? {
+                return Err("hot_reload: invalid schema hash")
+            }
+            let slot_gen = parse_u64(fields.index_get(3)) ?? {
+                return Err("hot_reload: invalid slot generation")
+            }
+            if slot_gen > vault.generation() {
+                return Err("hot_reload: slot generation exceeds vault generation")
+            }
+            if fields.index_get(4) != "R" {
+                return Err("hot_reload: missing R marker")
+            }
+            let restored_gen = parse_u64(fields.index_get(5)) ?? {
+                return Err("hot_reload: invalid restored generation")
+            }
+            if restored_gen != 0 && restored_gen != slot_gen {
+                return Err("hot_reload: inconsistent restored generation")
+            }
+            let claimed_str = fields.index_get(6)
+            if claimed_str != "0" && claimed_str != "1" {
+                return Err("hot_reload: invalid claimed flag")
+            }
+            let payload = percent_decode(fields.index_get(7)) catch {
+                return Err("hot_reload: invalid encoded payload")
+            }
+            if !vault.preserve(key, schema_hash, payload) {
+                return Err("hot_reload: failed to preserve decoded slot")
+            }
+            if claimed_str == "1" {
+                let key_claim = percent_decode(fields.index_get(1)) catch {
+                    return Err("hot_reload: invalid encoded key")
+                }
+                let _ = vault.restore(key_claim, schema_hash)
+            }
+        } else {
+            return Err("hot_reload: unknown record tag")
+        }
+    }
+    if !saw_generation || !saw_stats {
+        return Err("hot_reload: incomplete KLHP1 wire")
+    }
+    return Ok(vault)
+}
+
+pub struct AppLoopHotReloadBridge {
+    vault: HotReloadVault,
+}
+
+impl AppLoopHotReloadBridge {
+    pub fn new() -> AppLoopHotReloadBridge {
+        return AppLoopHotReloadBridge {
+            vault: HotReloadVault.new(),
+        }
+    }
+
+    pub fn vault_stats(self) -> VaultStats {
+        return self.vault.stats()
+    }
+
+    pub fn clear(mut self) -> void {
+        self.vault.clear()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.vault.destroy()
+    }
+
+    /// Exports all live `ModelStore` state from `app` into `HotReloadVault` under generation
+    /// `generation` and encodes the canonical `KLHP1` wire snapshot.
+    pub fn export_hot_reload_wire(
+        mut self,
+        mut app: AppFrameLoop,
+        generation: u64,
+    ) -> Result[String, String] {
+        if generation == 0 {
+            return Err("export_hot_reload_wire: generation must be > 0")
+        }
+        if !self.vault.begin_reload(generation) {
+            return Err("export_hot_reload_wire: generation must strictly increase")
+        }
+        let snap = app.export_hot_snapshot()
+        let encoded_models = snap.encode()
+        let mut i: i64 = 0
+        while i < snap.entries.len() {
+            let e = snap.entries.index_get(i)
+            let slot_key = "model:" + e.type_tag + ":" + e.model_key
+            let schema_hash = model_schema_hash(e.type_tag, e.schema_version)
+            if !self.vault.preserve(slot_key, schema_hash, e.payload) {
+                return Err("export_hot_reload_wire: failed to preserve model slot")
+            }
+            i += 1
+        }
+        if !self.vault.preserve(MODEL_STORE_VAULT_KEY, MODEL_STORE_SCHEMA_HASH, encoded_models) {
+            return Err("export_hot_reload_wire: failed to preserve model store manifest")
+        }
+        return Ok(self.vault.encode_vault())
+    }
+
+    /// Decodes a `KLHP1` hot-reload wire snapshot into `HotReloadVault`, verifies
+    /// schema hashes, and restores all models into `app` (bumping backing signals).
+    pub fn restore_hot_reload_wire(
+        mut self,
+        mut app: AppFrameLoop,
+        wire: String,
+    ) -> Result[HotRestoreReport, String] {
+        let mut decoded = match move decode_vault(wire) {
+            Ok(move v) => move v,
+            Err(_) => decode_klhp1_vault_compat(wire)?,
+        }
+        let manifest_payload = match decoded.restore(MODEL_STORE_VAULT_KEY, MODEL_STORE_SCHEMA_HASH) {
+            .Restored(p) => p,
+            .SchemaMismatch => {
+                decoded.clear()
+                return Err("restore_hot_reload_wire: model store schema mismatch")
+            },
+            .Missing => {
+                decoded.clear()
+                return Err("restore_hot_reload_wire: missing model store manifest")
+            },
+        }
+        let snap = match decode_hot_snapshot(manifest_payload) {
+            Ok(move s) => move s,
+            Err(e) => {
+                decoded.clear()
+                return Err(model_err_msg(e))
+            },
+        }
+
+        // Claim matching per-model vault slots so vault stats reflect restored models.
+        let mut i: i64 = 0
+        while i < snap.entries.len() {
+            let e = snap.entries.index_get(i)
+            let slot_key = "model:" + e.type_tag + ":" + e.model_key
+            let schema_hash = model_schema_hash(e.type_tag, e.schema_version)
+            let _ = decoded.restore(slot_key, schema_hash)
+            i += 1
+        }
+
+        let report = match app.restore_hot_snapshot(move snap) {
+            Ok(r) => r,
+            Err(msg) => {
+                decoded.clear()
+                return Err(msg)
+            },
+        }
+
+        self.vault.clear()
+        self.vault = move decoded
+        return Ok(report)
+    }
+}

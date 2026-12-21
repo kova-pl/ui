@@ -3,6 +3,8 @@
 package x.infra.render.tape
 
 import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.frame_arena.{FrameScratch}
 import std.text.{byte_at, byte_len}
 
 pub const OP_BEGIN_PATH: u32 = 0
@@ -75,6 +77,8 @@ pub fn tape_push_u32(mut buf: Bytes, v: u32) -> Result[void, TapeError] {
     return Ok(void)
 }
 
+@no_alloc
+@no_suspend
 pub fn tape_read_u32_slice(s: []u8, pos: i64) -> Result[u32, TapeError] {
     if pos < 0 || pos + 4 > s.len() { return Err(TapeError.InvalidTape) }
     let b0 = builtin.to[u32](s[pos])
@@ -84,6 +88,8 @@ pub fn tape_read_u32_slice(s: []u8, pos: i64) -> Result[u32, TapeError] {
     return Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
 }
 
+@no_alloc
+@no_suspend
 pub fn tape_read_u32(buf: Bytes, pos: i64) -> Result[u32, TapeError] {
     return tape_read_u32_slice(buf.as_slice(), pos)
 }
@@ -492,4 +498,574 @@ pub fn parse_svg_path_to_tape(svg: String) -> Result[Bytes, TapeError] {
         }
     }
     return Ok(out)
+}
+
+// RenderTape is the shared render IR. TapeReader keeps decoding state without
+// allocating per operation, and AnimSlot names the animated scalar payload.
+pub struct AnimSlot {
+    pub value: f32,
+}
+
+pub struct PremultipliedRgba {
+    pub packed: u32,
+}
+
+pub fn premultiplied_rgba(packed: u32) -> PremultipliedRgba {
+    return PremultipliedRgba { packed: packed }
+}
+
+pub fn premultiplied_rgba_is_valid(packed: u32) -> bool {
+    let alpha = packed & 255
+    let red = (packed >> 24) & 255
+    let green = (packed >> 16) & 255
+    let blue = (packed >> 8) & 255
+    return red <= alpha && green <= alpha && blue <= alpha
+}
+
+pub struct TapeOp {
+    pub opcode: u32,
+    pub flags: u32,
+    pub argc: u32,
+    pub anim_mask: u32,
+    pub args: [7]u32,
+}
+
+pub struct TapeReader {
+    tape: Bytes,
+    pos: i64,
+}
+
+impl TapeReader {
+    @no_alloc
+    @no_suspend
+    pub fn new(tape: Bytes) -> TapeReader {
+        return TapeReader { tape: move tape, pos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn next(mut self) -> Option[TapeOp] {
+        if self.pos >= self.tape.len() { return None }
+        let hdr = tape_read_u32(self.tape, self.pos) catch { return None }
+        self.pos = self.pos + 4
+        let mut op = TapeOp {
+            opcode: hdr & 255,
+            flags: (hdr >> 24) & 255,
+            argc: (hdr >> 8) & 255,
+            anim_mask: (hdr >> 16) & 255,
+            args: [0, 0, 0, 0, 0, 0, 0],
+        }
+        if op.argc > 7 { return None }
+        let mut i: u32 = 0
+        while i < op.argc {
+            let word = tape_read_u32(self.tape, self.pos) catch { return None }
+            op.args[i as i64] = word
+            self.pos = self.pos + 4
+            i = i + 1
+        }
+        return Some(op)
+    }
+}
+
+// Retained scene paint recording uses the same RenderTape package as the wire format.
+
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64 = 1099511628211
+
+pub struct PaintRect {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub color_rgba: u32 = 0,
+    pub corner_radius: f32 = 0.0,
+}
+
+pub struct PaintClip {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub corner_radius: f32 = 0.0,
+}
+
+pub struct PaintTextRun {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub color_rgba: u32 = 0,
+    pub font_size: f32 = 14.0,
+    pub text: String = "",
+}
+
+pub struct PaintBorder {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub color_rgba: u32 = 0,
+    pub stroke_width: f32 = 1.0,
+    pub corner_radius: f32 = 0.0,
+}
+
+pub struct PaintLayer {
+    pub opacity: f32 = 1.0,
+    pub translate_x: f32 = 0.0,
+    pub translate_y: f32 = 0.0,
+    pub scale_x: f32 = 1.0,
+    pub scale_y: f32 = 1.0,
+}
+
+pub enum RenderOp {
+    PushClip(PaintClip),
+    PopClip,
+    FillRect(PaintRect),
+    StrokeRect(PaintBorder),
+    DrawTextRun(PaintTextRun),
+    PushOpacity(PaintLayer),
+    PopOpacity,
+    PushTransform(PaintLayer),
+    PopTransform,
+}
+
+pub enum RenderTapeError {
+    ClipStackUnderflow,
+    UnclosedClipStack,
+    OpacityStackUnderflow,
+    UnclosedOpacityStack,
+    TransformStackUnderflow,
+    UnclosedTransformStack,
+    NonFiniteGeometry,
+    AlreadyFinalized,
+    ScratchAllocationFailed,
+}
+
+fn tape_finite_f32(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { return 0 }
+    return builtin.bitcast[u32](value)
+}
+
+fn fnv_u8(h: u64, b: u8) -> u64 {
+    return (h ^ builtin.to[u64](b)).wrapping_mul(FNV1A_PRIME)
+}
+
+fn fnv_u32(h: u64, v: u32) -> u64 {
+    let mut acc = fnv_u8(h, builtin.truncate[u8](v & 255))
+    acc = fnv_u8(acc, builtin.truncate[u8]((v >> 8) & 255))
+    acc = fnv_u8(acc, builtin.truncate[u8]((v >> 16) & 255))
+    return fnv_u8(acc, builtin.truncate[u8]((v >> 24) & 255))
+}
+
+fn fnv_f32(h: u64, v: f32) -> u64 {
+    return fnv_u32(h, canonical_f32_bits(v))
+}
+
+fn fnv_string(h: u64, s: String) -> u64 {
+    let n = byte_len(s)
+    let mut acc = fnv_u32(h, builtin.lossy_to[u32](n))
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(s, i))
+        acc = fnv_u8(acc, b)
+        i += 1
+    }
+    return acc
+}
+
+fn write_u32_le(mut scratch: FrameScratch, offset: i64, v: u32) -> bool {
+    if !scratch.write_byte(offset, builtin.truncate[u8](v & 255)) { return false }
+    if !scratch.write_byte(offset + 1, builtin.truncate[u8]((v >> 8) & 255)) { return false }
+    if !scratch.write_byte(offset + 2, builtin.truncate[u8]((v >> 16) & 255)) { return false }
+    return scratch.write_byte(offset + 3, builtin.truncate[u8]((v >> 24) & 255))
+}
+
+fn write_f32_le(mut scratch: FrameScratch, offset: i64, v: f32) -> bool {
+    return write_u32_le(mut scratch, offset, canonical_f32_bits(v))
+}
+
+fn op_encoded_bytes(op: RenderOp) -> i64 {
+    return match op {
+        .PushClip(_) => 24,
+        .PopClip => 4,
+        .FillRect(_) => 28,
+        .StrokeRect(_) => 32,
+        .DrawTextRun(r) => 24 + byte_len(r.text),
+        .PushOpacity(_) => 8,
+        .PopOpacity => 4,
+        .PushTransform(_) => 20,
+        .PopTransform => 4,
+    }
+}
+
+fn hash_display_op(h: u64, op: RenderOp) -> u64 {
+    return match op {
+        .PushClip(c) => {
+            let mut acc = fnv_u8(h, 1)
+            acc = fnv_f32(acc, c.x)
+            acc = fnv_f32(acc, c.y)
+            acc = fnv_f32(acc, c.width)
+            acc = fnv_f32(acc, c.height)
+            fnv_f32(acc, c.corner_radius)
+        },
+        .PopClip => fnv_u8(h, 2),
+        .FillRect(r) => {
+            let mut acc = fnv_u8(h, 3)
+            acc = fnv_f32(acc, r.x)
+            acc = fnv_f32(acc, r.y)
+            acc = fnv_f32(acc, r.width)
+            acc = fnv_f32(acc, r.height)
+            acc = fnv_u32(acc, r.color_rgba)
+            fnv_f32(acc, r.corner_radius)
+        },
+        .StrokeRect(b) => {
+            let mut acc = fnv_u8(h, 4)
+            acc = fnv_f32(acc, b.x)
+            acc = fnv_f32(acc, b.y)
+            acc = fnv_f32(acc, b.width)
+            acc = fnv_f32(acc, b.height)
+            acc = fnv_u32(acc, b.color_rgba)
+            acc = fnv_f32(acc, b.stroke_width)
+            fnv_f32(acc, b.corner_radius)
+        },
+        .DrawTextRun(t) => {
+            let mut acc = fnv_u8(h, 5)
+            acc = fnv_f32(acc, t.x)
+            acc = fnv_f32(acc, t.y)
+            acc = fnv_u32(acc, t.color_rgba)
+            acc = fnv_f32(acc, t.font_size)
+            fnv_string(acc, t.text)
+        },
+        .PushOpacity(l) => {
+            let acc = fnv_u8(h, 6)
+            fnv_f32(acc, l.opacity)
+        },
+        .PopOpacity => fnv_u8(h, 7),
+        .PushTransform(l) => {
+            let mut acc = fnv_u8(h, 8)
+            acc = fnv_f32(acc, l.translate_x)
+            acc = fnv_f32(acc, l.translate_y)
+            acc = fnv_f32(acc, l.scale_x)
+            fnv_f32(acc, l.scale_y)
+        },
+        .PopTransform => fnv_u8(h, 9),
+    }
+}
+
+pub struct RenderTape {
+    ops: Vec[RenderOp],
+    clip_depth: i32 = 0,
+    opacity_depth: i32 = 0,
+    transform_depth: i32 = 0,
+    finalized: bool = false,
+    cached_digest: u64 = 0,
+    recorded_scratch_bytes: i64 = 0,
+}
+
+impl RenderTape {
+    pub fn new() -> RenderTape {
+        return RenderTape { ops: Vec[RenderOp].new() }
+    }
+
+    pub fn with_capacity(cap: i64) -> RenderTape {
+        let mut c = cap
+        if c < 0 { c = 0 }
+        return RenderTape { ops: Vec[RenderOp].with_capacity(c) }
+    }
+
+    pub fn clear(mut self) {
+        self.ops.clear()
+        self.clip_depth = 0
+        self.opacity_depth = 0
+        self.transform_depth = 0
+        self.finalized = false
+        self.cached_digest = 0
+        self.recorded_scratch_bytes = 0
+    }
+
+    pub fn push_clip(mut self, clip: PaintClip) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(clip.x) || !tape_finite_f32(clip.y) ||
+            !tape_finite_f32(clip.width) || !tape_finite_f32(clip.height) ||
+            !tape_finite_f32(clip.corner_radius) || clip.width < 0.0 || clip.height < 0.0 || clip.corner_radius < 0.0 {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.PushClip(clip))
+        self.clip_depth += 1
+        return Ok(void)
+    }
+
+    pub fn pop_clip(mut self) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if self.clip_depth <= 0 { return Err(RenderTapeError.ClipStackUnderflow) }
+        self.ops.push(RenderOp.PopClip)
+        self.clip_depth -= 1
+        return Ok(void)
+    }
+
+    pub fn fill_rect(mut self, rect: PaintRect) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(rect.x) || !tape_finite_f32(rect.y) ||
+            !tape_finite_f32(rect.width) || !tape_finite_f32(rect.height) ||
+            !tape_finite_f32(rect.corner_radius) || rect.width < 0.0 || rect.height < 0.0 || rect.corner_radius < 0.0 {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.FillRect(rect))
+        return Ok(void)
+    }
+
+    pub fn stroke_rect(mut self, border: PaintBorder) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(border.x) || !tape_finite_f32(border.y) ||
+            !tape_finite_f32(border.width) || !tape_finite_f32(border.height) ||
+            !tape_finite_f32(border.stroke_width) || !tape_finite_f32(border.corner_radius) ||
+            border.width < 0.0 || border.height < 0.0 || border.stroke_width < 0.0 || border.corner_radius < 0.0 {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.StrokeRect(border))
+        return Ok(void)
+    }
+
+    pub fn draw_text_run(mut self, run: PaintTextRun) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(run.x) || !tape_finite_f32(run.y) || !tape_finite_f32(run.font_size) || run.font_size < 0.0 {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.DrawTextRun(run))
+        return Ok(void)
+    }
+
+    pub fn push_opacity(mut self, opacity: f32) -> Result[void, RenderTapeError] {
+        return self.push_opacity_layer(PaintLayer { opacity: opacity })
+    }
+
+    pub fn push_opacity_layer(mut self, layer: PaintLayer) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(layer.opacity) || layer.opacity < 0.0 || layer.opacity > 1.0 {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.PushOpacity(layer))
+        self.opacity_depth += 1
+        return Ok(void)
+    }
+
+    pub fn pop_opacity(mut self) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if self.opacity_depth <= 0 { return Err(RenderTapeError.OpacityStackUnderflow) }
+        self.ops.push(RenderOp.PopOpacity)
+        self.opacity_depth -= 1
+        return Ok(void)
+    }
+
+    pub fn push_transform(mut self, tx: f32, ty: f32, sx: f32, sy: f32) -> Result[void, RenderTapeError] {
+        return self.push_transform_layer(PaintLayer {
+            translate_x: tx,
+            translate_y: ty,
+            scale_x: sx,
+            scale_y: sy,
+        })
+    }
+
+    pub fn push_transform_layer(mut self, layer: PaintLayer) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if !tape_finite_f32(layer.translate_x) || !tape_finite_f32(layer.translate_y) ||
+            !tape_finite_f32(layer.scale_x) || !tape_finite_f32(layer.scale_y) {
+            return Err(RenderTapeError.NonFiniteGeometry)
+        }
+        self.ops.push(RenderOp.PushTransform(layer))
+        self.transform_depth += 1
+        return Ok(void)
+    }
+
+    pub fn pop_transform(mut self) -> Result[void, RenderTapeError] {
+        if self.finalized { return Err(RenderTapeError.AlreadyFinalized) }
+        if self.transform_depth <= 0 { return Err(RenderTapeError.TransformStackUnderflow) }
+        self.ops.push(RenderOp.PopTransform)
+        self.transform_depth -= 1
+        return Ok(void)
+    }
+
+    pub fn push_op(mut self, op: RenderOp) -> Result[void, RenderTapeError] {
+        return match op {
+            .PushClip(c) => self.push_clip(c),
+            .PopClip => self.pop_clip(),
+            .FillRect(r) => self.fill_rect(r),
+            .StrokeRect(b) => self.stroke_rect(b),
+            .DrawTextRun(t) => self.draw_text_run(t),
+            .PushOpacity(l) => self.push_opacity_layer(l),
+            .PopOpacity => self.pop_opacity(),
+            .PushTransform(l) => self.push_transform_layer(l),
+            .PopTransform => self.pop_transform(),
+        }
+    }
+
+    // Rolls back a single immediately-preceding push op if no draw commands were emitted inside.
+    pub fn rollback_empty_push(mut self, saved_len: i64) -> bool {
+        if self.finalized || self.ops.len() != saved_len + 1 { return false }
+        let popped = self.ops.pop() ?? { return false }
+        match popped {
+            .PushClip(_) => { self.clip_depth -= 1 },
+            .PushOpacity(_) => { self.opacity_depth -= 1 },
+            .PushTransform(_) => { self.transform_depth -= 1 },
+            _ => {
+                self.ops.push(popped)
+                return false
+            },
+        }
+        return true
+    }
+
+    pub fn digest(self) -> u64 {
+        let mut h: u64 = FNV1A_OFFSET_BASIS
+        let n = self.ops.len()
+        h = fnv_u32(h, builtin.lossy_to[u32](n))
+        let mut i: i64 = 0
+        while i < n {
+            let op = self.ops.index_get(i)
+            h = hash_display_op(h, op)
+            i += 1
+        }
+        return h
+    }
+
+    fn validate_balanced(self) -> Result[void, RenderTapeError] {
+        if self.clip_depth != 0 { return Err(RenderTapeError.UnclosedClipStack) }
+        if self.opacity_depth != 0 { return Err(RenderTapeError.UnclosedOpacityStack) }
+        if self.transform_depth != 0 { return Err(RenderTapeError.UnclosedTransformStack) }
+        return Ok(void)
+    }
+
+    // Serializes the flat command stream into FrameScratch for backend submission.
+    pub fn record_into_scratch(mut self, mut scratch: FrameScratch) -> Result[i64, RenderTapeError] {
+        let n = self.ops.len()
+        let mut total_bytes: i64 = 8
+        let mut i: i64 = 0
+        while i < n {
+            total_bytes += op_encoded_bytes(self.ops.index_get(i))
+            i += 1
+        }
+        let base = scratch.alloc_bytes(total_bytes, 8) ?? {
+            return Err(RenderTapeError.ScratchAllocationFailed)
+        }
+        if !write_u32_le(mut scratch, base, 0x52545032) {
+            return Err(RenderTapeError.ScratchAllocationFailed)
+        }
+        if !write_u32_le(mut scratch, base + 4, builtin.lossy_to[u32](n)) {
+            return Err(RenderTapeError.ScratchAllocationFailed)
+        }
+        let mut cur: i64 = base + 8
+        i = 0
+        while i < n {
+            let op = self.ops.index_get(i)
+            match op {
+                .PushClip(c) => {
+                    let _ = write_u32_le(mut scratch, cur, 1)
+                    let _ = write_f32_le(mut scratch, cur + 4, c.x)
+                    let _ = write_f32_le(mut scratch, cur + 8, c.y)
+                    let _ = write_f32_le(mut scratch, cur + 12, c.width)
+                    let _ = write_f32_le(mut scratch, cur + 16, c.height)
+                    let _ = write_f32_le(mut scratch, cur + 20, c.corner_radius)
+                    cur += 24
+                },
+                .PopClip => {
+                    let _ = write_u32_le(mut scratch, cur, 2)
+                    cur += 4
+                },
+                .FillRect(r) => {
+                    let _ = write_u32_le(mut scratch, cur, 3)
+                    let _ = write_f32_le(mut scratch, cur + 4, r.x)
+                    let _ = write_f32_le(mut scratch, cur + 8, r.y)
+                    let _ = write_f32_le(mut scratch, cur + 12, r.width)
+                    let _ = write_f32_le(mut scratch, cur + 16, r.height)
+                    let _ = write_u32_le(mut scratch, cur + 20, r.color_rgba)
+                    let _ = write_f32_le(mut scratch, cur + 24, r.corner_radius)
+                    cur += 28
+                },
+                .StrokeRect(b) => {
+                    let _ = write_u32_le(mut scratch, cur, 4)
+                    let _ = write_f32_le(mut scratch, cur + 4, b.x)
+                    let _ = write_f32_le(mut scratch, cur + 8, b.y)
+                    let _ = write_f32_le(mut scratch, cur + 12, b.width)
+                    let _ = write_f32_le(mut scratch, cur + 16, b.height)
+                    let _ = write_u32_le(mut scratch, cur + 20, b.color_rgba)
+                    let _ = write_f32_le(mut scratch, cur + 24, b.stroke_width)
+                    let _ = write_f32_le(mut scratch, cur + 28, b.corner_radius)
+                    cur += 32
+                },
+                .DrawTextRun(t) => {
+                    let tlen = byte_len(t.text)
+                    let _ = write_u32_le(mut scratch, cur, 5)
+                    let _ = write_f32_le(mut scratch, cur + 4, t.x)
+                    let _ = write_f32_le(mut scratch, cur + 8, t.y)
+                    let _ = write_u32_le(mut scratch, cur + 12, t.color_rgba)
+                    let _ = write_f32_le(mut scratch, cur + 16, t.font_size)
+                    let _ = write_u32_le(mut scratch, cur + 20, builtin.lossy_to[u32](tlen))
+                    let mut j: i64 = 0
+                    while j < tlen {
+                        let _ = scratch.write_byte(cur + 24 + j, builtin.truncate[u8](byte_at(t.text, j)))
+                        j += 1
+                    }
+                    cur += 24 + tlen
+                },
+                .PushOpacity(l) => {
+                    let _ = write_u32_le(mut scratch, cur, 6)
+                    let _ = write_f32_le(mut scratch, cur + 4, l.opacity)
+                    cur += 8
+                },
+                .PopOpacity => {
+                    let _ = write_u32_le(mut scratch, cur, 7)
+                    cur += 4
+                },
+                .PushTransform(l) => {
+                    let _ = write_u32_le(mut scratch, cur, 8)
+                    let _ = write_f32_le(mut scratch, cur + 4, l.translate_x)
+                    let _ = write_f32_le(mut scratch, cur + 8, l.translate_y)
+                    let _ = write_f32_le(mut scratch, cur + 12, l.scale_x)
+                    let _ = write_f32_le(mut scratch, cur + 16, l.scale_y)
+                    cur += 20
+                },
+                .PopTransform => {
+                    let _ = write_u32_le(mut scratch, cur, 9)
+                    cur += 4
+                },
+            }
+            i += 1
+        }
+        self.recorded_scratch_bytes = total_bytes
+        return Ok(total_bytes)
+    }
+
+    pub fn finalize(mut self) -> Result[u64, RenderTapeError] {
+        if self.finalized { return Ok(self.cached_digest) }
+        self.validate_balanced()?
+        let d = self.digest()
+        self.cached_digest = d
+        self.finalized = true
+        return Ok(d)
+    }
+
+    pub fn finalize_with_scratch(mut self, mut scratch: FrameScratch) -> Result[u64, RenderTapeError] {
+        if self.finalized { return Ok(self.cached_digest) }
+        self.validate_balanced()?
+        let _ = self.record_into_scratch(mut scratch)?
+        let d = self.digest()
+        self.cached_digest = d
+        self.finalized = true
+        return Ok(d)
+    }
+
+    pub fn op_count(self) -> i64 { return self.ops.len() }
+
+    pub fn get_op(self, idx: i64) -> Option[RenderOp] {
+        if idx < 0 || idx >= self.ops.len() { return None }
+        return Some(self.ops.index_get(idx))
+    }
+
+    pub fn is_finalized(self) -> bool { return self.finalized }
+    pub fn clip_depth(self) -> i32 { return self.clip_depth }
+    pub fn opacity_depth(self) -> i32 { return self.opacity_depth }
+    pub fn transform_depth(self) -> i32 { return self.transform_depth }
+    pub fn scratch_bytes(self) -> i64 { return self.recorded_scratch_bytes }
 }

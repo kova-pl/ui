@@ -70,7 +70,6 @@ if(APPLE)
             list(APPEND dependencies kova_ui)
         endif()
         add_custom_target(inspect-public-api
-            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/test_inspect_public_api.py"
             COMMAND ${command} DEPENDS ${dependencies} VERBATIM)
         if(BUILD_TESTING)
             add_test(NAME inspect-public-api COMMAND ${command})
@@ -255,9 +254,7 @@ if(KOVA_UI_ENABLE_WEBP)
     pkg_check_modules(KOVA_WEBP REQUIRED IMPORTED_TARGET libwebp)
 endif()
 
-# Pure-Kova C11 ABI objects linked into kova_ui (host ABI exports + SceneCore + TextLayout + Pure-Kova UAX #9/#14/#29).
-kova_import_object(KOVA_HOST_ABI_OBJ "kova_host_abi_exports.o")
-
+# Pure-Kova objects linked into kova_ui (SceneCore + TextLayout + Pure-Kova UAX #9/#14/#29).
 kova_import_object(KOVA_SCENE_CORE_OBJ "kova_scene_core.o")
 
 kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
@@ -267,13 +264,13 @@ kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
 kova_import_object(KOVA_DESKTOP_HOST_OBJ "kova_desktop_host.o")
 
 add_library(kova_ui STATIC
-    "${KOVA_HOST_ABI_OBJ}"
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
     "${KOVA_UNICODE_UAX_OBJ}"
     "${KOVA_DESKTOP_HOST_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
+    src/pal/native_host_contract.cpp
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)

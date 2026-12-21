@@ -35,7 +35,7 @@ q
 ## 复验
 
 ```sh
-python3 scripts/verify_ui_inbox.py "$(command -v kova)"
+python3 tests/pure_kova/test_app_scopes.kova "$(command -v kova)"
 ```
 
 脚本逐行比较两种优化等级下的实际输出，并在内存检查下复跑组合场景。加入 `--app-only` 可只跑应用。默认还会验证错误诊断、独立消费者和 UI 生命周期。独立消费者的事前预测与发现见[验收记录](m116-consumer.md)。

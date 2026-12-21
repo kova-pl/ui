@@ -88,13 +88,13 @@ with the MCP client installed.
 
 ```sh
 python3 -m pip install mcp==1.26.0
-python3 scripts/test_agent_sdk.py
-python3 tools/ui_dev_session/test_agent_contract.py
-python3 tools/ui_dev_session/test_agent_loop_e2e.py kova-out/bin/kova_ui_dev_host
+python3 tests/pure_kova/test_kov1517_causal_mcp.kova
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_kov1517_causal_mcp.kova
+KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_cdp_dev_host.kova
 ```
 
 The SDK test creates a two-button case with an expected semantic snapshot,
-edits a real source file and checks rollback. See [the case builder](scripts/test_agent_sdk.py)
+edits a real source file and checks rollback. See [the case builder](tests/pure_kova/test_kov1517_causal_mcp.kova)
 for the exact input to `kova-ui verify --component view.jsonl --cases cases.json`.
 Use the digest of the exact ViewHIR bytes. Each case starts independently.
 The report separates simulator results from supplied rectangles, focus order
@@ -130,7 +130,7 @@ fails on `SlotMap.insert_reserved` / float bitcast). Keep the compiler and SDK o
 ```sh
 export PATH="$KOVA_SDK_DIR/bin:$PATH"
 kova build --release
-python3 scripts/run_sdk_ctests.py --test-dir build
+ctest --test-dir build -C Debug --output-on-failure --no-tests=error
 ```
 
 [`mod.kova`](mod.kova) declares the CLI, simulator, dev host, system PAL
