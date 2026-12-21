@@ -1,0 +1,308 @@
+//! Regression tests for PR-03: reset IME post-commit deduplication state across
+//! real focus changes, prevent unfocused route_key calls from polluting last_seq,
+//! and guard u64::MAX sequence arithmetic against overflow.
+package main
+
+import x.ui.{
+    CompositionEvent, CompositionPhase, HID_KEY_A, HostInputPlatform,
+    InputDispatchOutcome, KeyAction, KeyEvent, PointerButton, PointerEvent,
+    PointerKind,
+}
+import x.ui.hybrid_input.{InputReject, UnifiedInputSession}
+
+const U64_MAX: u64 = 18446744073709551615
+const U64_MAX_MINUS_1: u64 = 18446744073709551614
+
+fn assert_key_reject(res: Result[InputDispatchOutcome, InputReject], expected: InputReject) -> void {
+    match res {
+        Err(err) => { assert(err == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+fn assert_void_reject(res: Result[void, InputReject], expected: InputReject) -> void {
+    match res {
+        Err(err) => { assert(err == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+fn make_key_event(seq: u64, focus_gen: u64, text: String, ts_ms: u64) -> KeyEvent {
+    return KeyEvent {
+        key: 97,
+        code: HID_KEY_A,
+        mods: 0,
+        repeat: false,
+        timestamp_ms: ts_ms,
+        action: KeyAction.Down,
+        text: text,
+        seq: seq,
+        focus_generation: focus_gen,
+    }
+}
+
+fn verify_cross_focus_same_text_and_same_focus_dedup() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+
+    // Focus Target A (drawn input) and commit IME text "你好" at seq=10
+    let r_a = session.switch_focus(101, false, None, 10)
+    let gen_a = r_a.new_focus_generation
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "你好", cursor_utf8_offset: 0,
+        seq: 10, focus_generation: gen_a,
+    }, None).is_ok())
+    assert(session.last_seq == 10)
+    assert(session.last_ime_commit_seq == 10 && session.last_ime_commit_text == "你好")
+    assert(session.committed_drawn == "你好")
+
+    // No-op switch_focus (same target & native flag) must preserve IME dedup state
+    let r_noop = session.switch_focus(101, false, None, 11)
+    assert(r_noop.new_focus_generation == gen_a)
+    assert(session.last_ime_commit_seq == 10 && session.last_ime_commit_text == "你好")
+
+    // Immediate duplicate character callback on same focus is still rejected
+    assert_void_reject(
+        session.route_character_text(11, gen_a, "你好"),
+        InputReject.DuplicatePostCommitText,
+    )
+    assert(session.last_seq == 11 && session.committed_drawn == "你好")
+
+    // Commit again at seq=12, then switch focus to Target B (native input)
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "你好", cursor_utf8_offset: 0,
+        seq: 12, focus_generation: gen_a,
+    }, None).is_ok())
+    assert(session.last_ime_commit_seq == 12 && session.last_ime_commit_text == "你好")
+
+    let r_b = session.switch_focus(202, true, None, 20)
+    let gen_b = r_b.new_focus_generation
+    assert(gen_b == gen_a + 1)
+    assert(session.last_ime_commit_seq == 0 && session.last_ime_commit_text == "")
+
+    // Consecutive seq=13 with identical text "你好" on Target B must NOT be deduped
+    assert(session.route_character_text(13, gen_b, "你好").is_ok())
+    assert(session.last_seq == 13 && session.committed_native == "你好")
+
+    // Stale focus generation from Target A is still rejected without advancing last_seq
+    assert_void_reject(
+        session.route_character_text(14, gen_a, "stale"),
+        InputReject.StaleFocusGeneration,
+    )
+    assert(session.last_seq == 13)
+
+    // Commit "世界" on Target B at seq=14, then verify route_key post-commit dedup
+    // within same focus vs acceptance across focus switch
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "世界", cursor_utf8_offset: 0,
+        seq: 14, focus_generation: gen_b,
+    }, None).is_ok())
+    assert(session.committed_native == "你好世界")
+
+    // Immediate route_key with matching text on same target is suppressed
+    let dup_key = session.route_key(make_key_event(15, gen_b, "世界", 21), false)
+    assert(dup_key.is_ok())
+    assert(session.last_seq == 15 && session.committed_native == "你好世界")
+
+    // Commit "世界" at seq=16, then switch focus to Target C (drawn)
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "世界", cursor_utf8_offset: 0,
+        seq: 16, focus_generation: gen_b,
+    }, None).is_ok())
+    let r_c = session.switch_focus(303, false, None, 30)
+    let gen_c = r_c.new_focus_generation
+    assert(session.last_ime_commit_seq == 0 && session.last_ime_commit_text == "")
+
+    // Consecutive seq=17 route_key with identical text "世界" on Target C must commit
+    assert(session.route_key(make_key_event(17, gen_c, "世界", 31), false).is_ok())
+    assert(session.last_seq == 17 && session.committed_drawn == "你好你好世界")
+
+    // Blur resets IME dedup state as well
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "回", cursor_utf8_offset: 0,
+        seq: 18, focus_generation: gen_c,
+    }, None).is_ok())
+    let _ = session.blur(None, 40)
+    assert(session.last_ime_commit_seq == 0 && session.last_ime_commit_text == "")
+    let r_c2 = session.switch_focus(303, false, None, 41)
+    assert(session.route_character_text(19, r_c2.new_focus_generation, "回").is_ok())
+    assert(session.last_seq == 19)
+
+    // Changing only is_native_input on the same target ID is a real focus change
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "切", cursor_utf8_offset: 0,
+        seq: 20, focus_generation: r_c2.new_focus_generation,
+    }, None).is_ok())
+    let r_c_native = session.switch_focus(303, true, None, 42)
+    assert(session.last_ime_commit_seq == 0 && session.last_ime_commit_text == "")
+    assert(session.route_character_text(21, r_c_native.new_focus_generation, "切").is_ok())
+    assert(session.last_seq == 21)
+}
+
+fn verify_unfocused_high_sequence_no_pollution() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Gtk4 }
+    let init_gen = session.focus_generation
+    assert(session.focused_target == 0 && session.last_seq == 0)
+
+    // Unfocused high-sequence key event must be rejected without advancing last_seq
+    assert_key_reject(
+        session.route_key(make_key_event(50000, init_gen, "x", 10), false),
+        InputReject.NoFocusedTarget,
+    )
+    assert(session.last_seq == 0 && session.held_code == 0 && session.committed_drawn == "")
+
+    // Unfocused unnumbered key event (seq=0) must also NOT advance last_seq
+    assert_key_reject(
+        session.route_key(make_key_event(0, init_gen, "y", 11), false),
+        InputReject.NoFocusedTarget,
+    )
+    assert(session.last_seq == 0)
+
+    // Unfocused composition and character text with high seq must not pollute last_seq
+    assert_void_reject(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "z", cursor_utf8_offset: 0,
+        seq: 60000, focus_generation: init_gen,
+    }, None), InputReject.NoFocusedTarget)
+    assert(session.last_seq == 0)
+    assert_void_reject(
+        session.route_character_text(70000, init_gen, "w"),
+        InputReject.NoFocusedTarget,
+    )
+    assert(session.last_seq == 0)
+
+    // Focusing a target afterwards accepts normal low sequence numbers
+    let r_a = session.switch_focus(101, false, None, 20)
+    let gen_a = r_a.new_focus_generation
+    assert(session.route_key(make_key_event(1, gen_a, "a", 21), false).is_ok())
+    assert(session.last_seq == 1 && session.committed_drawn == "a")
+
+    // Duplicate sequence still rejected
+    assert_key_reject(
+        session.route_key(make_key_event(1, gen_a, "a", 22), false),
+        InputReject.DuplicateSequence,
+    )
+
+    // Blur, then try another high-seq unfocused key event; last_seq must stay 1
+    let r_blur = session.blur(None, 30)
+    let gen_blur = r_blur.new_focus_generation
+    assert_key_reject(
+        session.route_key(make_key_event(99999, gen_blur, "q", 31), false),
+        InputReject.NoFocusedTarget,
+    )
+    assert(session.last_seq == 1)
+
+    // Stale focus generation still takes precedence when unfocused
+    assert_key_reject(
+        session.route_key(make_key_event(2, gen_a, "q", 32), false),
+        InputReject.StaleFocusGeneration,
+    )
+    assert(session.last_seq == 1)
+
+    // Re-focus accepts seq=2 cleanly
+    let r_b = session.switch_focus(202, false, None, 40)
+    assert(session.route_key(make_key_event(2, r_b.new_focus_generation, "b", 41), false).is_ok())
+    assert(session.last_seq == 2 && session.committed_drawn == "ab")
+}
+
+fn verify_u64_max_sequence_boundaries() -> void {
+    // 1. Commit at U64_MAX - 1 followed by U64_MAX duplicate character text (no overflow)
+    let mut s1 = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+    let g1 = s1.switch_focus(10, false, None, 1).new_focus_generation
+    assert(s1.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "界", cursor_utf8_offset: 0,
+        seq: U64_MAX_MINUS_1, focus_generation: g1,
+    }, None).is_ok())
+    assert(s1.last_seq == U64_MAX_MINUS_1 && s1.last_ime_commit_seq == U64_MAX_MINUS_1)
+    assert_void_reject(
+        s1.route_character_text(U64_MAX, g1, "界"),
+        InputReject.DuplicatePostCommitText,
+    )
+    assert(s1.last_seq == U64_MAX && s1.committed_drawn == "界")
+
+    // 2. Commit at U64_MAX - 1 followed by U64_MAX duplicate key text (no overflow)
+    let mut s2 = UnifiedInputSession { platform: HostInputPlatform.AppKit }
+    let g2 = s2.switch_focus(20, false, None, 1).new_focus_generation
+    assert(s2.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "键", cursor_utf8_offset: 0,
+        seq: U64_MAX_MINUS_1, focus_generation: g2,
+    }, None).is_ok())
+    assert(s2.route_key(make_key_event(U64_MAX, g2, "键", 2), false).is_ok())
+    assert(s2.last_seq == U64_MAX && s2.committed_drawn == "键")
+
+    // 3. Commit at exact U64_MAX: numbered duplicate rejected, unnumbered events saturate safely
+    let mut s3 = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+    let g3 = s3.switch_focus(30, false, None, 1).new_focus_generation
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "终", cursor_utf8_offset: 0,
+        seq: U64_MAX, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_seq == U64_MAX && s3.last_ime_commit_seq == U64_MAX)
+
+    // Numbered events at U64_MAX are rejected as DuplicateSequence
+    assert_void_reject(
+        s3.route_character_text(U64_MAX, g3, "终"),
+        InputReject.DuplicateSequence,
+    )
+    assert_key_reject(
+        s3.route_key(make_key_event(U64_MAX, g3, "终", 2), false),
+        InputReject.DuplicateSequence,
+    )
+
+    // Unnumbered (seq=0) duplicate character text at U64_MAX saturates and is deduped without overflow
+    assert_void_reject(
+        s3.route_character_text(0, g3, "终"),
+        InputReject.DuplicatePostCommitText,
+    )
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终")
+
+    // Unnumbered (seq=0) different text succeeds and saturates at U64_MAX
+    assert(s3.route_character_text(0, g3, "新").is_ok())
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新")
+
+    // Unnumbered (seq=0) route_key with matching text is suppressed without overflow
+    assert(s3.route_key(make_key_event(0, g3, "终", 3), false).is_ok())
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新")
+
+    // Unnumbered (seq=0) route_key with distinct text appends without overflow
+    assert(s3.route_key(make_key_event(0, g3, "!", 4), false).is_ok())
+    assert(s3.last_seq == U64_MAX && s3.committed_drawn == "终新!")
+
+    // Unnumbered (seq=0) route_composition and route_pointer_capture saturate at U64_MAX without overflow
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "pre", cursor_utf8_offset: 3,
+        seq: 0, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_seq == U64_MAX && s3.composing && s3.preedit_text == "pre")
+    assert(s3.route_composition(CompositionEvent {
+        phase: CompositionPhase.Cancel, text: "", cursor_utf8_offset: 0,
+        seq: 0, focus_generation: g3,
+    }, None).is_ok())
+    assert(s3.last_seq == U64_MAX && !s3.composing)
+
+    let cap = s3.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Down, x: 5.0, y: 6.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 5, seq: 0, focus_generation: g3,
+    }, 30) catch { assert(false); return }
+    assert(cap == 30 && s3.last_seq == U64_MAX && s3.captured_target == 30)
+
+    // Focus switch at U64_MAX clears IME dedup state so unnumbered identical text on new target succeeds
+    let g4 = s3.switch_focus(40, true, None, 6).new_focus_generation
+    assert(s3.last_ime_commit_seq == 0 && s3.last_ime_commit_text == "")
+    assert(s3.route_character_text(0, g4, "终").is_ok())
+    assert(s3.last_seq == U64_MAX && s3.committed_native == "终")
+}
+
+fn run_all() -> void {
+    verify_cross_focus_same_text_and_same_focus_dedup()
+    verify_unfocused_high_sequence_no_pollution()
+    verify_u64_max_sequence_boundaries()
+    println("test_hybrid_input_focus_switch: PASS")
+}
+
+fn main() -> void {
+    run_all()
+}
+
+@test("hybrid input resets IME dedup on focus switch, blocks unfocused seq pollution, and avoids u64 overflow")
+fn test_hybrid_input_focus_switch_suite() -> void {
+    run_all()
+}
