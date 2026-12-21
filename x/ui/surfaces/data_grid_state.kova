@@ -2,6 +2,7 @@ package x.ui.surfaces.types
 
 import std.collections.{HashMap, Vec}
 import std.fmt.{Buf}
+import x.ui.math_util.{is_finite_f32, is_finite_f64}
 
 // ============================================================================
 // KOV-1718: Native/Headless Data-Dense Component Slice (DBX-13 Unblock)
@@ -187,7 +188,8 @@ impl DataWindowStore {
     }
 
     fn find_slot_by_row_index(self, row_index: i64) -> i64 {
-        let slot = self.row_index_to_slot.get(row_index) ?? { return -1 }
+        let slot_ref = self.row_index_to_slot.get(row_index) ?? { return -1 }
+        let slot = slot_ref[0]
         if slot < 0 || slot >= self.rows.len() {
             return -1
         }
@@ -487,16 +489,31 @@ pub struct DataGridState {
     pub snapshot_gen: u64 = 1,
     next_intent_seq: u64 = 0,
     pub stale_validations_rejected: u64 = 0,
+    scroll_y_f64: f64 = 0.0,
+    synced_scroll_y_f32: f32 = 0.0,
+    has_precise_scroll_y: bool = false,
 }
 
 impl DataGridState {
     pub fn create(move columns: Vec[DataGridColumnSpec], viewport: GridViewport2D) -> Result[DataGridState, DataDenseError] {
-        if columns.len() <= 0 || viewport.row_height_px <= 0.0 || viewport.viewport_w <= 0.0 || viewport.viewport_h <= 0.0 {
+        if columns.len() <= 0 ||
+            !grid_is_finite_positive_f32(viewport.row_height_px) ||
+            !grid_is_finite_positive_f32(viewport.viewport_w) ||
+            !grid_is_finite_positive_f32(viewport.viewport_h) {
             return Err(DataDenseError.InvalidConfig)
         }
+        let mut vp = viewport
+        vp.scroll_x = grid_sanitize_non_neg_f32(vp.scroll_x)
+        vp.scroll_y = grid_sanitize_non_neg_f32(vp.scroll_y)
+        vp.overscan_rows = grid_sanitize_overscan(vp.overscan_rows)
+        vp.overscan_cols = grid_sanitize_overscan(vp.overscan_cols)
+        let init_scroll_y = builtin.lossy_to[f64](vp.scroll_y)
         return Ok(DataGridState {
             columns: move columns,
-            viewport: viewport,
+            viewport: vp,
+            scroll_y_f64: init_scroll_y,
+            synced_scroll_y_f32: vp.scroll_y,
+            has_precise_scroll_y: true,
         })
     }
 
@@ -516,26 +533,102 @@ impl DataGridState {
         }
     }
 
-    pub fn scroll_to(mut self, x: f32, y: f32, total_rows_known: i64) -> void {
-        let zero: f32 = 0.0
-        let max_y_raw = builtin.lossy_to[f32](total_rows_known) * self.viewport.row_height_px - self.viewport.viewport_h
-        let max_y = if max_y_raw < zero { zero } else { max_y_raw }
-        let clamped_y = if y != y || y < zero { zero } else if y > max_y { max_y } else { y }
-        let clamped_x = if x != x || x < zero { zero } else { x }
+    fn max_scroll_y_f64(self, total_rows_known: i64) -> f64 {
+        if total_rows_known <= 0 ||
+            !grid_is_finite_positive_f32(self.viewport.row_height_px) ||
+            !grid_is_finite_positive_f32(self.viewport.viewport_h) {
+            return 0.0
+        }
+        let total_h = builtin.lossy_to[f64](total_rows_known) * builtin.lossy_to[f64](self.viewport.row_height_px)
+        let vp_h = builtin.lossy_to[f64](self.viewport.viewport_h)
+        if !is_finite_f64(total_h) {
+            return 0.0
+        }
+        let max_y = total_h - vp_h
+        if !is_finite_f64(max_y) || max_y < 0.0 {
+            return 0.0
+        }
+        return max_y
+    }
+
+    /// Returns the high-precision (`f64`) vertical scroll offset, falling back to `viewport.scroll_y`
+    /// if callers mutated `viewport.scroll_y` directly outside `scroll_to` / `scroll_to_f64`.
+    pub fn scroll_y_precise(self) -> f64 {
+        if self.has_precise_scroll_y &&
+            is_finite_f32(self.viewport.scroll_y) &&
+            is_finite_f32(self.synced_scroll_y_f32) &&
+            self.viewport.scroll_y == self.synced_scroll_y_f32 &&
+            is_finite_f64(self.scroll_y_f64) &&
+            self.scroll_y_f64 >= 0.0 {
+            return self.scroll_y_f64
+        }
+        if !is_finite_f32(self.viewport.scroll_y) || self.viewport.scroll_y <= 0.0 {
+            return 0.0
+        }
+        return builtin.lossy_to[f64](self.viewport.scroll_y)
+    }
+
+    fn clamped_scroll_y_f64(self, total_rows_known: i64) -> f64 {
+        let max_y = self.max_scroll_y_f64(total_rows_known)
+        let raw = self.scroll_y_precise()
+        if !is_finite_f64(raw) || raw <= 0.0 {
+            return 0.0
+        }
+        if raw > max_y {
+            return max_y
+        }
+        return raw
+    }
+
+    /// Computes a row's local viewport Y coordinate in `f64` to avoid `f32` total-height precision loss.
+    pub fn row_local_y_f32(self, row_index: i64, total_rows_known: i64) -> f32 {
+        if !grid_is_finite_positive_f32(self.viewport.row_height_px) {
+            return 0.0
+        }
+        let scroll_y = self.clamped_scroll_y_f64(total_rows_known)
+        let row_h = builtin.lossy_to[f64](self.viewport.row_height_px)
+        let y = builtin.lossy_to[f64](row_index) * row_h - scroll_y
+        if !is_finite_f64(y) {
+            return 0.0
+        }
+        let out = builtin.lossy_to[f32](y)
+        return if is_finite_f32(out) { out } else { 0.0 }
+    }
+
+    /// Scrolls using full `f64` vertical precision, guarding NaN, +/-Inf, and negative offsets.
+    pub fn scroll_to_f64(mut self, x: f32, y: f64, total_rows_known: i64) -> void {
+        let max_y = self.max_scroll_y_f64(total_rows_known)
+        let clamped_y = if !is_finite_f64(y) || y < 0.0 {
+            0.0
+        } else if y > max_y {
+            max_y
+        } else {
+            y
+        }
+        let clamped_x = grid_sanitize_non_neg_f32(x)
+        let clamped_y_f32_raw = builtin.lossy_to[f32](clamped_y)
+        let clamped_y_f32 = grid_sanitize_non_neg_f32(clamped_y_f32_raw)
         self.viewport.scroll_x = clamped_x
-        self.viewport.scroll_y = clamped_y
+        self.viewport.scroll_y = clamped_y_f32
+        self.scroll_y_f64 = clamped_y
+        self.synced_scroll_y_f32 = clamped_y_f32
+        self.has_precise_scroll_y = true
+    }
+
+    pub fn scroll_to(mut self, x: f32, y: f32, total_rows_known: i64) -> void {
+        let y_f64 = if !is_finite_f32(y) || y < 0.0 { 0.0 } else { builtin.lossy_to[f64](y) }
+        self.scroll_to_f64(x, y_f64, total_rows_known)
     }
 
     /// Clamps `active_cell`, `selection`, and `viewport.scroll_y` to `[0, total_rows_known)`.
     pub fn clamp_to_row_count(mut self, total_rows_known: i64) -> void {
         let max_c = if self.columns.len() > 0 { self.columns.len() - 1 } else { 0 }
         if self.editing {
-            if total_rows_known <= 0
-                || self.edit_row_index < 0
-                || self.edit_row_index >= total_rows_known
-                || self.edit_col_index < 0
-                || self.edit_col_index >= self.columns.len()
-            {
+            if total_rows_known <= 0 ||
+                self.edit_row_index < 0 ||
+                self.edit_row_index >= total_rows_known ||
+                self.edit_col_index < 0 ||
+                self.edit_col_index >= self.columns.len() {
                 self.cancel_edit()
             }
         }
@@ -560,7 +653,7 @@ impl DataGridState {
             anchor: CellCoord { row: sar, col: sac },
             focus: CellCoord { row: sfr, col: sfc },
         }
-        self.scroll_to(self.viewport.scroll_x, self.viewport.scroll_y, total_rows_known)
+        self.scroll_to_f64(self.viewport.scroll_x, self.scroll_y_precise(), total_rows_known)
     }
 
     /// Computes the 2D virtualized window: visible + overscan rows, plus left-pinned,
@@ -578,28 +671,31 @@ impl DataGridState {
         let mut ci: i64 = 0
         while ci < col_count {
             let c = self.columns.index_get(ci)
+            let cw = grid_sanitize_non_neg_f32(c.width_px)
             match c.pin {
                 .Left => {
                     let index = ci
                     left_cols.push(index)
-                    left_w += c.width_px
+                    left_w += cw
                 },
                 .Right => {
                     let index = ci
                     right_cols.push(index)
-                    right_w += c.width_px
+                    right_w += cw
                 },
                 .None => {
-                    scroll_total_w += c.width_px
+                    scroll_total_w += cw
                 },
             }
             ci += 1
         }
 
-        let center_vp_w_raw = self.viewport.viewport_w - left_w - right_w
-        let center_vp_w = if center_vp_w_raw > 0.0 { center_vp_w_raw } else { 0.0 }
-        let vis_x0 = self.viewport.scroll_x
-        let vis_x1 = vis_x0 + center_vp_w
+        let safe_vp_w = if grid_is_finite_positive_f32(self.viewport.viewport_w) { self.viewport.viewport_w } else { 0.0 }
+        let center_vp_w_raw = safe_vp_w - left_w - right_w
+        let center_vp_w = if is_finite_f32(center_vp_w_raw) && center_vp_w_raw > 0.0 { center_vp_w_raw } else { 0.0 }
+        let vis_x0 = grid_sanitize_non_neg_f32(self.viewport.scroll_x)
+        let vis_x1_raw = vis_x0 + center_vp_w
+        let vis_x1 = if is_finite_f32(vis_x1_raw) && vis_x1_raw >= vis_x0 { vis_x1_raw } else { vis_x0 }
 
         let mut scroll_indices = Vec[i64].new()
         let mut scroll_starts = Vec[f32].new()
@@ -614,7 +710,7 @@ impl DataGridState {
                 scroll_indices.push(index)
                 let start_x = x_cursor
                 scroll_starts.push(start_x)
-                x_cursor += c.width_px
+                x_cursor += grid_sanitize_non_neg_f32(c.width_px)
                 let end_x = x_cursor
                 scroll_ends.push(end_x)
             }
@@ -634,9 +730,10 @@ impl DataGridState {
             }
             si += 1
         }
+        let overscan_c = grid_sanitize_overscan(self.viewport.overscan_cols)
         if first_vis < last_vis {
-            let c_begin = if first_vis - self.viewport.overscan_cols < 0 { 0 } else { first_vis - self.viewport.overscan_cols }
-            let c_end = if last_vis + self.viewport.overscan_cols > sn { sn } else { last_vis + self.viewport.overscan_cols }
+            let c_begin = grid_saturating_sub_non_neg(first_vis, overscan_c)
+            let c_end = grid_saturating_add_clamped(last_vis, overscan_c, sn)
             let mut k = c_begin
             while k < c_end {
                 scroll_cols.push(scroll_indices.index_get(k))
@@ -648,14 +745,27 @@ impl DataGridState {
         let mut vis_r1: i64 = 0
         let mut ren_r0: i64 = 0
         let mut ren_r1: i64 = 0
-        if total_rows_known > 0 {
-            vis_r0 = grid_floor(self.viewport.scroll_y / self.viewport.row_height_px)
+        if total_rows_known > 0 &&
+            grid_is_finite_positive_f32(self.viewport.row_height_px) &&
+            grid_is_finite_positive_f32(self.viewport.viewport_h) {
+            let scroll_y = self.clamped_scroll_y_f64(total_rows_known)
+            let row_h = builtin.lossy_to[f64](self.viewport.row_height_px)
+            let vp_h = builtin.lossy_to[f64](self.viewport.viewport_h)
+            vis_r0 = grid_floor(scroll_y / row_h)
             if vis_r0 > total_rows_known { vis_r0 = total_rows_known }
-            vis_r1 = grid_ceil((self.viewport.scroll_y + self.viewport.viewport_h) / self.viewport.row_height_px)
+            vis_r1 = grid_ceil((scroll_y + vp_h) / row_h)
             if vis_r1 > total_rows_known { vis_r1 = total_rows_known }
-            if vis_r1 < vis_r0 { vis_r1 = vis_r0 }
-            ren_r0 = if vis_r0 - self.viewport.overscan_rows < 0 { 0 } else { vis_r0 - self.viewport.overscan_rows }
-            ren_r1 = if vis_r1 + self.viewport.overscan_rows > total_rows_known { total_rows_known } else { vis_r1 + self.viewport.overscan_rows }
+            if vis_r1 <= vis_r0 {
+                if vis_r0 >= total_rows_known {
+                    vis_r0 = total_rows_known - 1
+                    vis_r1 = total_rows_known
+                } else {
+                    vis_r1 = vis_r0 + 1
+                }
+            }
+            let overscan_r = grid_sanitize_overscan(self.viewport.overscan_rows)
+            ren_r0 = grid_saturating_sub_non_neg(vis_r0, overscan_r)
+            ren_r1 = grid_saturating_add_clamped(vis_r1, overscan_r, total_rows_known)
         }
 
         return GridWindow2D {
@@ -789,11 +899,10 @@ impl DataGridState {
             self.cancel_edit()
             return Err(DataDenseError.StaleGeneration)
         }
-        if self.active_cell.col < 0
-            || self.active_cell.col >= self.columns.len()
-            || self.active_cell.row < 0
-            || (store.total_rows.is_some() && self.active_cell.row >= store.effective_row_count())
-        {
+        if self.active_cell.col < 0 ||
+            self.active_cell.col >= self.columns.len() ||
+            self.active_cell.row < 0 ||
+            (store.total_rows.is_some() && self.active_cell.row >= store.effective_row_count()) {
             self.cancel_edit()
             return Err(DataDenseError.OutOfBounds)
         }
@@ -914,7 +1023,11 @@ impl DataGridState {
 
         let max_r = total_rows_known - 1
         let max_c = self.columns.len() - 1
-        let page_rows_raw = grid_floor(self.viewport.viewport_h / self.viewport.row_height_px)
+        let page_rows_raw = if grid_is_finite_positive_f32(self.viewport.viewport_h) && grid_is_finite_positive_f32(self.viewport.row_height_px) {
+            grid_floor(builtin.lossy_to[f64](self.viewport.viewport_h) / builtin.lossy_to[f64](self.viewport.row_height_px))
+        } else {
+            1
+        }
         let page_rows = if page_rows_raw > 1 { page_rows_raw } else { 1 }
         let mut nr = self.active_cell.row
         let mut nc = self.active_cell.col
@@ -948,14 +1061,58 @@ impl DataGridState {
     }
 }
 
-fn grid_floor(value: f32) -> i64 {
-    if value <= 0.0 { return 0 }
+const GRID_MAX_SAFE_ROW_I64: i64 = 9007199254740991
+const GRID_MAX_SAFE_ROW_F64: f64 = 9007199254740991.0
+
+fn grid_is_finite_positive_f32(v: f32) -> bool {
+    return is_finite_f32(v) && v > 0.0
+}
+
+fn grid_sanitize_non_neg_f32(v: f32) -> f32 {
+    if !is_finite_f32(v) || v < 0.0 {
+        return 0.0
+    }
+    return v
+}
+
+fn grid_sanitize_overscan(overscan: i64) -> i64 {
+    return if overscan < 0 { 0 } else { overscan }
+}
+
+fn grid_saturating_sub_non_neg(value: i64, delta: i64) -> i64 {
+    if delta <= 0 {
+        return if value < 0 { 0 } else { value }
+    }
+    if value <= delta {
+        return 0
+    }
+    return value - delta
+}
+
+fn grid_saturating_add_clamped(value: i64, delta: i64, max_bound: i64) -> i64 {
+    if max_bound <= 0 {
+        return 0
+    }
+    let clamped = if value < 0 { 0 } else if value > max_bound { max_bound } else { value }
+    if delta <= 0 {
+        return clamped
+    }
+    if max_bound - clamped <= delta {
+        return max_bound
+    }
+    return clamped + delta
+}
+
+fn grid_floor(value: f64) -> i64 {
+    if !is_finite_f64(value) || value <= 0.0 { return 0 }
+    if value >= GRID_MAX_SAFE_ROW_F64 { return GRID_MAX_SAFE_ROW_I64 }
     return builtin.lossy_to[i64](value)
 }
 
-fn grid_ceil(value: f32) -> i64 {
-    if value <= 0.0 { return 0 }
+fn grid_ceil(value: f64) -> i64 {
+    if !is_finite_f64(value) || value <= 0.0 { return 0 }
+    if value >= GRID_MAX_SAFE_ROW_F64 { return GRID_MAX_SAFE_ROW_I64 }
     let base = builtin.lossy_to[i64](value)
-    if builtin.lossy_to[f32](base) < value { return base + 1 }
+    if builtin.lossy_to[f64](base) < value { return base + 1 }
     return base
 }
