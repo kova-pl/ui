@@ -61,6 +61,7 @@ export const PAL_IMAGE_META_BYTES = 12
 export const DETERMINISTIC_SUBSET_MAX_BYTES = 32767
 
 const UTF8_ENC = new TextEncoder()
+const UTF8_DEC_FATAL = new TextDecoder('utf-8', { fatal: true })
 const FNV_OFFSET = 14695981039346656037n
 const FNV_PRIME = 1099511628211n
 const U64_MASK = 0xffffffffffffffffn
@@ -381,6 +382,10 @@ export function createDualGlyphAtlas(options = {}) {
   }
 
   function resetPlaneGeometry(plane) {
+    if (plane.lru.size > 0) {
+      plane.evictions += plane.lru.size
+      plane.lru.clear()
+    }
     plane.cursorX = plane.gutterPx
     plane.cursorY = plane.gutterPx
     plane.shelfHeight = 0
@@ -414,10 +419,13 @@ export function createDualGlyphAtlas(options = {}) {
 
     const existing = plane.lru.get(key)
     if (existing) {
+      if (existing.atlasPage === plane.pageGeneration) {
+        plane.lru.delete(key)
+        plane.lru.set(key, existing)
+        plane.hits += 1
+        return { ...existing, cacheHit: true }
+      }
       plane.lru.delete(key)
-      plane.lru.set(key, existing)
-      plane.hits += 1
-      return { ...existing, cacheHit: true }
     }
 
     const metrics = measureTextWithHost(surface, cluster, fontCss, sizePx)
@@ -440,13 +448,19 @@ export function createDualGlyphAtlas(options = {}) {
       plane.shelfHeight = 0
     }
     if (plane.cursorY + paddedH > plane.height) {
-      // Atlas page full: evict oldest entries & recycle shelf page
-      const targetEvict = Math.max(1, Math.ceil(plane.lru.size / 2))
-      for (let i = 0; i < targetEvict; i++) evictOldest(plane)
+      // Atlas page full: retire all stale LRU entries & recycle shelf page
       resetPlaneGeometry(plane)
     }
 
-    // On-demand rasterization onto scratch OffscreenCanvas / hidden <canvas>
+    // Ensure scratch canvas covers glyph dimensions before fillText / GPU copy
+    const canvas = surface.canvas
+    if (canvas) {
+      if (!(canvas.width >= glyphW)) canvas.width = glyphW
+      if (!(canvas.height >= glyphH)) canvas.height = glyphH
+    }
+
+    // On-demand rasterization onto scratch OffscreenCanvas / hidden <canvas>;
+    // always re-apply 2D context state after potential canvas resize.
     const ctx = surface.ctx
     ctx.clearRect(0, 0, glyphW, glyphH)
     ctx.font = fontCss
@@ -854,11 +868,28 @@ export function createFontInstanceRegistry(options = {}) {
   const env = options.env ?? globalThis
   const atlas = options.atlas ?? createDualGlyphAtlas({ env })
   const surface = options.surface ?? createHostCanvasSurface(env)
+  const maxParagraphCacheEntries =
+    Number.isInteger(options.maxParagraphCacheEntries) && options.maxParagraphCacheEntries > 0
+      ? options.maxParagraphCacheEntries
+      : 256
+  const maxStreamTickets =
+    Number.isInteger(options.maxStreamTickets) && options.maxStreamTickets > 0
+      ? options.maxStreamTickets
+      : 256
   const instances = new Map()
   const streamTickets = new Map()
   let nextInstanceId = 1
   let nextFontTicket = 1
   let totalDownloadedFontBytes = 0
+
+  function pruneStreamTickets(limit = maxStreamTickets, keepTicket = null) {
+    if (streamTickets.size <= limit) return
+    for (const [k, rec] of streamTickets.entries()) {
+      if (streamTickets.size <= limit) break
+      if (k === keepTicket || rec.state === FontLoadState.Pending) continue
+      streamTickets.delete(k)
+    }
+  }
 
   function createInstance(spec = {}) {
     const id = nextInstanceId++
@@ -897,6 +928,10 @@ export function createFontInstanceRegistry(options = {}) {
       strut,
       cacheKey,
       instanceGeneration: 1,
+      maxParagraphCacheEntries:
+        Number.isInteger(spec.maxParagraphCacheEntries) && spec.maxParagraphCacheEntries > 0
+          ? spec.maxParagraphCacheEntries
+          : maxParagraphCacheEntries,
       paragraphCache: new Map(),
       cacheHits: 0,
       cacheMisses: 0,
@@ -963,6 +998,8 @@ export function createFontInstanceRegistry(options = {}) {
     const cacheKey = `${inst.cacheKey}|${inst.instanceGeneration}|${maxW}|${boxSig}|${text}`
     const hit = inst.paragraphCache.get(cacheKey)
     if (hit) {
+      inst.paragraphCache.delete(cacheKey)
+      inst.paragraphCache.set(cacheKey, hit)
       inst.cacheHits += 1
       return { ...hit, cacheHit: true }
     }
@@ -979,6 +1016,11 @@ export function createFontInstanceRegistry(options = {}) {
       complexPolicy: opts.complexPolicy ?? ComplexScriptPolicy.HostNativeDylibFallback,
       onComplexSpan: opts.onComplexSpan,
     })
+    while (inst.paragraphCache.size >= inst.maxParagraphCacheEntries) {
+      const oldestKey = inst.paragraphCache.keys().next().value
+      if (oldestKey === undefined) break
+      inst.paragraphCache.delete(oldestKey)
+    }
     inst.paragraphCache.set(cacheKey, shaped)
     return { ...shaped, cacheHit: false }
   }
@@ -1001,6 +1043,7 @@ export function createFontInstanceRegistry(options = {}) {
       downloadedBytes: 0,
       promise: null,
     }
+    pruneStreamTickets(maxStreamTickets - 1)
     streamTickets.set(ticket, rec)
     const targetInst = targetInstanceId !== null ? instances.get(targetInstanceId) : null
     if (targetInst) {
@@ -1015,6 +1058,7 @@ export function createFontInstanceRegistry(options = {}) {
       rec.state = FontLoadState.Failed
       rec.errorCode = WEB_PAL_ERR_UNSUPPORTED
       if (targetInst) targetInst.loadState = FontLoadState.Failed
+      pruneStreamTickets(maxStreamTickets, ticket)
       return rec
     }
 
@@ -1028,6 +1072,7 @@ export function createFontInstanceRegistry(options = {}) {
           rec.state = FontLoadState.Failed
           rec.errorCode = WEB_PAL_ERR_EXCEEDS_LIMIT
           if (targetInst) targetInst.loadState = FontLoadState.Failed
+          pruneStreamTickets(maxStreamTickets, ticket)
           return rec
         }
         rec.downloadedBytes = bytes
@@ -1042,12 +1087,14 @@ export function createFontInstanceRegistry(options = {}) {
             policyGeneration: targetInst.spec.policyGeneration + 1,
           })
         }
+        pruneStreamTickets(maxStreamTickets, ticket)
         return rec
       })
       .catch(() => {
         rec.state = FontLoadState.Failed
         rec.errorCode = WEB_PAL_ERR_INVALID_ARG
         if (targetInst) targetInst.loadState = FontLoadState.Failed
+        pruneStreamTickets(maxStreamTickets, ticket)
         return rec
       })
     return rec
@@ -1072,6 +1119,9 @@ export function createFontInstanceRegistry(options = {}) {
     streamSubsetFont,
     pollStreamTicket,
     getDownloadedFontBytes,
+    get streamTicketCount() {
+      return streamTickets.size
+    },
     atlas,
     surface,
   }
@@ -1087,6 +1137,7 @@ export function createWebImageBridge(memBridge, options = {}) {
   const createGpuTexture = options.createGpuTexture ?? null
   const tickets = new Map()
   const handles = new Map()
+  const ticketByImageId = new Map()
   let nextTicketId = 1
   let nextImageId = 1
   let generationCounter = 1
@@ -1178,6 +1229,7 @@ export function createWebImageBridge(memBridge, options = {}) {
           state: ImageDecodeState.Ready,
         }
         handles.set(imageId, handle)
+        ticketByImageId.set(imageId, ticket)
         rec.imageId = imageId
         rec.generation = generation
         rec.width = w
@@ -1220,8 +1272,12 @@ export function createWebImageBridge(memBridge, options = {}) {
     h.bitmap?.close?.()
     h.gpuTexture?.destroy?.()
     handles.delete(imageId)
-    for (const rec of tickets.values()) {
-      if (rec.imageId === imageId) rec.state = ImageDecodeState.Destroyed
+    const ticket = ticketByImageId.get(imageId)
+    if (ticket !== undefined) {
+      const rec = tickets.get(ticket)
+      if (rec) rec.state = ImageDecodeState.Destroyed
+      tickets.delete(ticket)
+      ticketByImageId.delete(imageId)
     }
     return WEB_PAL_OK
   }
@@ -1246,6 +1302,9 @@ export function createWebImageBridge(memBridge, options = {}) {
     },
     get activeHandleCount() {
       return handles.size
+    },
+    get activeTicketCount() {
+      return tickets.size
     },
   }
 }
@@ -1312,21 +1371,41 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       outAdvancesPtr,
       outAdvancesCount,
     ) {
-      if (clusterCount < 0 || outAdvancesCount < clusterCount) return WEB_PAL_ERR_OUT_OF_BOUNDS
-      const textRes = mem.readUtf8(utf8Ptr, utf8Len)
-      if (!textRes.ok) return textRes.code
+      if (
+        !Number.isInteger(clusterCount) ||
+        clusterCount < 0 ||
+        !Number.isInteger(outAdvancesCount) ||
+        outAdvancesCount < clusterCount
+      ) {
+        return WEB_PAL_ERR_OUT_OF_BOUNDS
+      }
+      const rawRes = mem.readBytesCopy(utf8Ptr, utf8Len)
+      if (!rawRes.ok) return rawRes.code
+      const fullBytes = rawRes.bytes
+      try {
+        UTF8_DEC_FATAL.decode(fullBytes)
+      } catch {
+        return WEB_PAL_ERR_INVALID_ARG
+      }
       const endsRes = mem.readU32ArrayCopy(clusterEndsPtr, clusterCount)
       if (!endsRes.ok) return endsRes.code
-      const css = resolveCssForKey(fontCacheKey, 14)
-      const fullBytes = UTF8_ENC.encode(textRes.text)
-      const dec = new TextDecoder('utf-8')
-      const advances = new Float32Array(clusterCount)
+      const ends = endsRes.values
+      const clusters = new Array(clusterCount)
       let prevEnd = 0
       for (let i = 0; i < clusterCount; i++) {
-        const end = Math.min(fullBytes.length, endsRes.values[i] >>> 0)
-        const clusterStr = dec.decode(fullBytes.subarray(prevEnd, end))
-        advances[i] = measureTextWithHost(surface, clusterStr, css, 14).width
+        const end = ends[i] >>> 0
+        if (end <= prevEnd || end > fullBytes.length) return WEB_PAL_ERR_INVALID_ARG
+        try {
+          clusters[i] = UTF8_DEC_FATAL.decode(fullBytes.subarray(prevEnd, end))
+        } catch {
+          return WEB_PAL_ERR_INVALID_ARG
+        }
         prevEnd = end
+      }
+      const css = resolveCssForKey(fontCacheKey, 14)
+      const advances = new Float32Array(clusterCount)
+      for (let i = 0; i < clusterCount; i++) {
+        advances[i] = measureTextWithHost(surface, clusters[i], css, 14).width
       }
       const wr = mem.writeF32Array(outAdvancesPtr, outAdvancesCount, advances)
       return wr.ok ? clusterCount : wr.code
@@ -1458,6 +1537,10 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
     outShapedPtr,
     outBuffers = {},
   ) {
+    if (!Number.isInteger(spanCount) || spanCount < 0 || !Number.isInteger(boxCount) || boxCount < 0) {
+      return false
+    }
+    const bufs = outBuffers && typeof outBuffers === 'object' ? outBuffers : {}
     const tRes = mem.readUtf8(utf8Ptr, utf8Len)
     if (!tRes.ok) return false
 
@@ -1502,18 +1585,52 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       sizePx,
       fontCss,
       surface,
-      strut: outBuffers.strut,
+      strut: bufs.strut,
       complexPolicy: ComplexScriptPolicy.HostNativeDylibFallback,
     })
 
-    const linesPtr = outBuffers.linesPtr ?? 0
-    const cellsPtr = outBuffers.cellsPtr ?? 0
-    const boxesOutPtr = outBuffers.boxesPtr ?? 0
+    const linesPtr = bufs.linesPtr ?? 0
+    const cellsPtr = bufs.cellsPtr ?? 0
+    const boxesOutPtr = bufs.boxesPtr ?? 0
+    const linesCap = bufs.linesCap
+    const cellsCap = bufs.cellsCap
+    const boxesCap = bufs.boxesCap
 
-    if (linesPtr && shaped.lines.length > 0) {
-      const lSlice = mem.validateSlice(linesPtr, shaped.lines.length * PAL_LINE_METRICS_BYTES)
+    if (
+      (linesCap !== undefined && (!Number.isInteger(linesCap) || linesCap < 0 || shaped.lines.length > linesCap)) ||
+      (cellsCap !== undefined && (!Number.isInteger(cellsCap) || cellsCap < 0 || shaped.cells.length > cellsCap)) ||
+      (boxesCap !== undefined && (!Number.isInteger(boxesCap) || boxesCap < 0 || shaped.boxRects.length > boxesCap))
+    ) {
+      return false
+    }
+
+    const linesNeedCount = linesCap !== undefined ? linesCap : shaped.lines.length
+    const cellsNeedCount = cellsCap !== undefined ? cellsCap : shaped.cells.length
+    const boxesNeedCount = boxesCap !== undefined ? boxesCap : shaped.boxRects.length
+
+    let lSlice = null
+    if (linesPtr && linesNeedCount > 0) {
+      lSlice = mem.validateSlice(linesPtr, linesNeedCount * PAL_LINE_METRICS_BYTES)
       if (!lSlice.ok) return false
-      const lv = new DataView(lSlice.buffer, lSlice.offset, lSlice.length)
+    }
+
+    let cSlice = null
+    if (cellsPtr && cellsNeedCount > 0) {
+      cSlice = mem.validateSlice(cellsPtr, cellsNeedCount * PAL_CLUSTER_CELL_BYTES)
+      if (!cSlice.ok) return false
+    }
+
+    let rSlice = null
+    if (boxesOutPtr && boxesNeedCount > 0) {
+      rSlice = mem.validateSlice(boxesOutPtr, boxesNeedCount * PAL_RECT_BYTES)
+      if (!rSlice.ok) return false
+    }
+
+    const outSlice = mem.validateSlice(outShapedPtr, 40)
+    if (!outSlice.ok) return false
+
+    if (lSlice && shaped.lines.length > 0) {
+      const lv = new DataView(lSlice.buffer, lSlice.offset, shaped.lines.length * PAL_LINE_METRICS_BYTES)
       for (let i = 0; i < shaped.lines.length; i++) {
         const off = i * PAL_LINE_METRICS_BYTES
         const ln = shaped.lines[i]
@@ -1526,10 +1643,8 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       }
     }
 
-    if (cellsPtr && shaped.cells.length > 0) {
-      const cSlice = mem.validateSlice(cellsPtr, shaped.cells.length * PAL_CLUSTER_CELL_BYTES)
-      if (!cSlice.ok) return false
-      const cv = new DataView(cSlice.buffer, cSlice.offset, cSlice.length)
+    if (cSlice && shaped.cells.length > 0) {
+      const cv = new DataView(cSlice.buffer, cSlice.offset, shaped.cells.length * PAL_CLUSTER_CELL_BYTES)
       for (let i = 0; i < shaped.cells.length; i++) {
         const off = i * PAL_CLUSTER_CELL_BYTES
         const c = shaped.cells[i]
@@ -1543,10 +1658,8 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       }
     }
 
-    if (boxesOutPtr && shaped.boxRects.length > 0) {
-      const rSlice = mem.validateSlice(boxesOutPtr, shaped.boxRects.length * PAL_RECT_BYTES)
-      if (!rSlice.ok) return false
-      const rv = new DataView(rSlice.buffer, rSlice.offset, rSlice.length)
+    if (rSlice && shaped.boxRects.length > 0) {
+      const rv = new DataView(rSlice.buffer, rSlice.offset, shaped.boxRects.length * PAL_RECT_BYTES)
       for (let i = 0; i < shaped.boxRects.length; i++) {
         const off = i * PAL_RECT_BYTES
         const r = shaped.boxRects[i]
@@ -1557,8 +1670,6 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       }
     }
 
-    const outSlice = mem.validateSlice(outShapedPtr, 40)
-    if (!outSlice.ok) return false
     const ov = new DataView(outSlice.buffer, outSlice.offset, 40)
     ov.setFloat32(0, shaped.boundsW, true)
     ov.setFloat32(4, shaped.boundsH, true)

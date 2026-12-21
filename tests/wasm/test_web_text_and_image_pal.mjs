@@ -24,6 +24,8 @@ import {
 import {
   FONT_GRID_METRICS_BYTES,
   WEB_PAL_ERR_EXCEEDS_LIMIT,
+  WEB_PAL_ERR_INVALID_ARG,
+  WEB_PAL_ERR_OUT_OF_BOUNDS,
   WEB_PAL_ERR_STALE_HANDLE,
   WEB_PAL_OK,
   WEB_PAL_PENDING,
@@ -599,4 +601,424 @@ test('memory.grow safety across 8 consecutive grows + kova_pal_shape_paragraph /
     const codeOnly = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
     assert.equal(forbidden.test(codeOnly), false, `forbidden C decoder reference found in ${rel}`)
   }
+})
+
+test('kova_pal_shape_paragraph bounds output capacities, rejects negative counts, and validates all slices before writing', () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const pal = createWebTextAndImagePal(() => memory, { env })
+
+  const utf8Ptr = 64
+  const spansPtr = 128
+  const boxesPtr = 256
+  const linesPtr = 512
+  const cellsPtr = 1024
+  const boxesOutPtr = 2048
+  const outShapedPtr = 3072
+
+  const txt = pal.mem.writeUtf8(utf8Ptr, 64, 'A汉🚀')
+  const sv = new DataView(memory.buffer, spansPtr, 24)
+  sv.setUint32(0, 0, true)
+  sv.setUint32(4, txt.written, true)
+  sv.setUint32(8, 0, true)
+  sv.setFloat32(12, 15, true)
+  sv.setUint32(16, 400, true)
+  sv.setUint32(20, 0, true)
+
+  const bv = new DataView(memory.buffer, boxesPtr, PAL_INLINE_BOX_SPEC_BYTES)
+  bv.setUint32(0, 1, true)
+  bv.setFloat32(4, 20, true)
+  bv.setFloat32(8, 12, true)
+  bv.setFloat32(12, 3, true)
+
+  // Negative spanCount or boxCount fails immediately
+  assert.equal(
+    pal.kova_pal_shape_paragraph(utf8Ptr, txt.written, spansPtr, -1, boxesPtr, 1, 300, 0, outShapedPtr, {
+      linesPtr,
+      linesCap: 4,
+      cellsPtr,
+      cellsCap: 8,
+      boxesPtr: boxesOutPtr,
+      boxesCap: 2,
+    }),
+    false,
+  )
+  assert.equal(
+    pal.kova_pal_shape_paragraph(utf8Ptr, txt.written, spansPtr, 1, boxesPtr, -1, 300, 0, outShapedPtr, {
+      linesPtr,
+      linesCap: 4,
+      cellsPtr,
+      cellsCap: 8,
+      boxesPtr: boxesOutPtr,
+      boxesCap: 2,
+    }),
+    false,
+  )
+
+  // Fill output regions with sentinel bytes to verify zero partial writes on validation failure
+  const u8 = new Uint8Array(memory.buffer)
+  const fillSentinels = () => {
+    u8.fill(0xa5, linesPtr, linesPtr + PAL_LINE_METRICS_BYTES * 2)
+    u8.fill(0xb6, cellsPtr, cellsPtr + PAL_CLUSTER_CELL_BYTES * 4)
+    u8.fill(0xc7, boxesOutPtr, boxesOutPtr + PAL_RECT_BYTES * 2)
+    u8.fill(0xd8, outShapedPtr, outShapedPtr + 40)
+  }
+  const assertSentinelsIntact = () => {
+    assert.equal(u8[linesPtr], 0xa5)
+    assert.equal(u8[cellsPtr], 0xb6)
+    assert.equal(u8[boxesOutPtr], 0xc7)
+    assert.equal(u8[outShapedPtr], 0xd8)
+  }
+
+  // Insufficient linesCap / cellsCap / boxesCap or non-integer cap fails without partial writes
+  for (const badBufs of [
+    { linesPtr, linesCap: 0, cellsPtr, cellsCap: 8, boxesPtr: boxesOutPtr, boxesCap: 2 },
+    { linesPtr, linesCap: 2, cellsPtr, cellsCap: 3, boxesPtr: boxesOutPtr, boxesCap: 2 },
+    { linesPtr, linesCap: 2, cellsPtr, cellsCap: 8, boxesPtr: boxesOutPtr, boxesCap: 0 },
+    { linesPtr, linesCap: 1.5, cellsPtr, cellsCap: 8, boxesPtr: boxesOutPtr, boxesCap: 2 },
+    { linesPtr, linesCap: -1, cellsPtr, cellsCap: 8, boxesPtr: boxesOutPtr, boxesCap: 2 },
+  ]) {
+    fillSentinels()
+    assert.equal(
+      pal.kova_pal_shape_paragraph(utf8Ptr, txt.written, spansPtr, 1, boxesPtr, 1, 300, 0, outShapedPtr, badBufs),
+      false,
+    )
+    assertSentinelsIntact()
+  }
+
+  // Out-of-bounds outShapedPtr fails BEFORE writing lines/cells/boxes
+  fillSentinels()
+  assert.equal(
+    pal.kova_pal_shape_paragraph(
+      utf8Ptr,
+      txt.written,
+      spansPtr,
+      1,
+      boxesPtr,
+      1,
+      300,
+      0,
+      memory.buffer.byteLength - 16,
+      { linesPtr, linesCap: 2, cellsPtr, cellsCap: 8, boxesPtr: boxesOutPtr, boxesCap: 2 },
+    ),
+    false,
+  )
+  assertSentinelsIntact()
+
+  // Out-of-bounds boxesOutPtr fails BEFORE writing lines or cells
+  fillSentinels()
+  assert.equal(
+    pal.kova_pal_shape_paragraph(utf8Ptr, txt.written, spansPtr, 1, boxesPtr, 1, 300, 0, outShapedPtr, {
+      linesPtr,
+      linesCap: 2,
+      cellsPtr,
+      cellsCap: 8,
+      boxesPtr: memory.buffer.byteLength - 4,
+      boxesCap: 1,
+    }),
+    false,
+  )
+  assertSentinelsIntact()
+
+  // Exact sufficient capacities succeed with unchanged layout
+  assert.equal(
+    pal.kova_pal_shape_paragraph(utf8Ptr, txt.written, spansPtr, 1, boxesPtr, 1, 300, 0, outShapedPtr, {
+      linesPtr,
+      linesCap: 1,
+      cellsPtr,
+      cellsCap: 4,
+      boxesPtr: boxesOutPtr,
+      boxesCap: 1,
+    }),
+    true,
+  )
+  const ov = new DataView(memory.buffer, outShapedPtr, 40)
+  assert.equal(ov.getUint32(8, true), 1)
+  assert.equal(ov.getUint32(12, true), 4)
+  assert.equal(ov.getUint32(16, true), 1)
+})
+
+test('Glyph atlas page recycle clears all stale LRU entries and prevents stale page hits', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  // Small 40x40 atlas page so a handful of glyphs force a page recycle
+  const atlas = createDualGlyphAtlas({ env, width: 40, height: 40, gutterPx: 1, maxEntriesPerFormat: 64 })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  const page1Glyphs = []
+  let recycledGlyph = null
+  for (let i = 0; i < 20; i++) {
+    const ch = String.fromCharCode(65 + i)
+    const packed = atlas.rasterizeAndPack(fk, ch, '16px system-ui', 16, 1)
+    if (packed.atlasPage === 1) {
+      page1Glyphs.push(ch)
+    } else {
+      recycledGlyph = { ch, packed }
+      break
+    }
+  }
+  assert.ok(page1Glyphs.length >= 2, 'expected at least 2 glyphs packed on page 1 before recycle')
+  assert.ok(recycledGlyph !== null, 'expected atlas page recycle to occur')
+  assert.equal(recycledGlyph.packed.atlasPage, 2)
+  assert.equal(atlas.stats().r8.pageGeneration, 2)
+  assert.equal(atlas.stats().r8.entries, 1)
+  assert.equal(atlas.stats().r8.evictions, page1Glyphs.length)
+
+  // Even the most recently added page-1 glyph must NOT return as a cache hit on page 2
+  const lastPage1Glyph = page1Glyphs[page1Glyphs.length - 1]
+  const recheck = atlas.rasterizeAndPack(fk, lastPage1Glyph, '16px system-ui', 16, 1)
+  assert.equal(recheck.cacheHit, false)
+  assert.equal(recheck.atlasPage, 2)
+})
+
+test('Oversized glyph grows scratch canvas before fillText & GPU copy and restores 2D context state', () => {
+  let fillSnapshot = null
+  let gpuCopySnapshot = null
+
+  class ResettingMockOffscreenCanvas {
+    constructor(w, h) {
+      this._w = w
+      this._h = h
+      this._ctx = {
+        font: '10px sans-serif',
+        textBaseline: 'top',
+        fillStyle: '#000000',
+        clearRect() {},
+        measureText(str) {
+          const m = /(\d+(?:\.\d+)?)px/.exec(this.font)
+          const px = m ? Number(m[1]) : 14
+          return {
+            width: Math.max(1, String(str).length) * px * 1.1,
+            actualBoundingBoxAscent: px * 0.85,
+            actualBoundingBoxDescent: px * 0.25,
+          }
+        },
+        fillText: () => {
+          fillSnapshot = {
+            canvasW: this._w,
+            canvasH: this._h,
+            font: this._ctx.font,
+            textBaseline: this._ctx.textBaseline,
+            fillStyle: this._ctx.fillStyle,
+          }
+        },
+      }
+    }
+    get width() {
+      return this._w
+    }
+    set width(v) {
+      this._w = v
+      // Mirror real Canvas2D behavior: resizing resets 2D context state
+      this._ctx.font = '10px sans-serif'
+      this._ctx.textBaseline = 'top'
+      this._ctx.fillStyle = '#000000'
+    }
+    get height() {
+      return this._h
+    }
+    set height(v) {
+      this._h = v
+      this._ctx.font = '10px sans-serif'
+      this._ctx.textBaseline = 'top'
+      this._ctx.fillStyle = '#000000'
+    }
+    getContext(kind) {
+      return kind === '2d' ? this._ctx : null
+    }
+  }
+
+  const surface = createHostCanvasSurface({ OffscreenCanvas: ResettingMockOffscreenCanvas }, 32, 32)
+  const gpuQueue = {
+    copyExternalImageToTexture(src, _dst, size) {
+      gpuCopySnapshot = {
+        sourceW: src.source.width,
+        sourceH: src.source.height,
+        copyW: size.width,
+        copyH: size.height,
+      }
+    },
+  }
+  const atlas = createDualGlyphAtlas({
+    width: 512,
+    height: 512,
+    surface,
+    gpuQueue,
+    gpuTextures: { [GlyphAtlasFormat.R8]: { id: 'r8-tex' }, [GlyphAtlasFormat.Rgba8]: { id: 'rgba8-tex' } },
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'Inter', sizePx: 140 })
+  const packed = atlas.rasterizeAndPack(fk, 'W', '140px Inter', 140, 1.5)
+
+  assert.ok(packed.w > 128 && packed.h > 128)
+  assert.ok(fillSnapshot !== null)
+  assert.ok(fillSnapshot.canvasW >= packed.w && fillSnapshot.canvasH >= packed.h)
+  assert.equal(fillSnapshot.font, '140px Inter')
+  assert.equal(fillSnapshot.textBaseline, 'alphabetic')
+  assert.equal(fillSnapshot.fillStyle, '#ffffff')
+
+  assert.ok(gpuCopySnapshot !== null)
+  assert.ok(gpuCopySnapshot.sourceW >= gpuCopySnapshot.copyW)
+  assert.ok(gpuCopySnapshot.sourceH >= gpuCopySnapshot.copyH)
+})
+
+test('FontInstanceRegistry bounds paragraphCache (LRU) and streamTickets while preserving pending tickets', async () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const registry = createFontInstanceRegistry({
+    env,
+    maxParagraphCacheEntries: 2,
+    maxStreamTickets: 2,
+  })
+  const inst = registry.createInstance({ primaryFamily: 'Inter', sizePt: 14 })
+
+  // paragraphCache LRU cap = 2
+  assert.equal(registry.shapeForInstance(inst.id, 'p1').cacheHit, false)
+  assert.equal(registry.shapeForInstance(inst.id, 'p2').cacheHit, false)
+  assert.equal(inst.paragraphCache.size, 2)
+  // Promote p1 to MRU so p2 is evicted next
+  assert.equal(registry.shapeForInstance(inst.id, 'p1').cacheHit, true)
+  assert.equal(registry.shapeForInstance(inst.id, 'p3').cacheHit, false)
+  assert.equal(inst.paragraphCache.size, 2)
+  assert.equal(registry.shapeForInstance(inst.id, 'p1').cacheHit, true)
+  assert.equal(registry.shapeForInstance(inst.id, 'p2').cacheHit, false)
+  assert.equal(inst.paragraphCache.size, 2)
+
+  // streamTickets cap = 2, but pending tickets are never evicted
+  const t1 = registry.streamSubsetFont('Font1', '/fonts/f1.woff2', 0, null)
+  const t2 = registry.streamSubsetFont('Font2', '/fonts/f2.woff2', 0, null)
+  const t3 = registry.streamSubsetFont('Font3', '/fonts/f3.woff2', 0, null)
+  assert.equal(registry.streamTicketCount, 3)
+  assert.equal(registry.pollStreamTicket(t1.ticket), WEB_PAL_PENDING)
+  assert.equal(registry.pollStreamTicket(t2.ticket), WEB_PAL_PENDING)
+  assert.equal(registry.pollStreamTicket(t3.ticket), WEB_PAL_PENDING)
+
+  // Settle t1 -> t1 stays pollable until evicted; t2 and t3 remain pending
+  const p1 = env.pendingFontResolvers.shift()
+  p1.resolve(p1.face)
+  await t1.promise
+  assert.equal(registry.pollStreamTicket(t1.ticket), WEB_PAL_OK)
+
+  // Starting t4 evicts settled t1 while preserving pending t2 and t3
+  const t4 = registry.streamSubsetFont('Font4', '/fonts/f4.woff2', 0, null)
+  assert.equal(registry.pollStreamTicket(t1.ticket), WEB_PAL_ERR_STALE_HANDLE)
+  assert.equal(registry.pollStreamTicket(t2.ticket), WEB_PAL_PENDING)
+  assert.equal(registry.pollStreamTicket(t3.ticket), WEB_PAL_PENDING)
+  assert.equal(registry.pollStreamTicket(t4.ticket), WEB_PAL_PENDING)
+
+  // Resolve remaining pending tickets -> settled map shrinks back to cap (2)
+  while (env.pendingFontResolvers.length > 0) {
+    const item = env.pendingFontResolvers.shift()
+    item.resolve(item.face)
+  }
+  await Promise.all([t2.promise, t3.promise, t4.promise])
+  assert.equal(registry.streamTicketCount, 2)
+  assert.equal(registry.pollStreamTicket(t4.ticket), WEB_PAL_OK)
+})
+
+test('Image bridge reverse index reclaims tickets in O(1) on destroy', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const env = {
+    ...makeMockCanvasEnv({ withOffscreen: true }),
+    createImageBitmap: async () => ({ width: 64, height: 64, close() {} }),
+  }
+  const pal = createWebTextAndImagePal(() => memory, { env })
+
+  const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])
+  pal.mem.writeBytes(64, pngHeader, 32)
+  const t1 = pal.imports.web_pal_image_decode_async(64, pngHeader.length, 0)
+  const t2 = pal.imports.web_pal_image_decode_async(64, pngHeader.length, 0)
+  await Promise.all([pal.images.getTicketPromise(t1), pal.images.getTicketPromise(t2)])
+
+  assert.equal(pal.images.activeHandleCount, 2)
+  assert.equal(pal.images.activeTicketCount, 2)
+  assert.equal(pal.imports.web_pal_image_poll(t1, 256, 16), WEB_PAL_OK)
+  assert.equal(pal.imports.web_pal_image_poll(t2, 288, 16), WEB_PAL_OK)
+  const id1 = new DataView(memory.buffer, 256, 16).getUint32(8, true)
+  const id2 = new DataView(memory.buffer, 288, 16).getUint32(8, true)
+
+  assert.equal(pal.imports.web_pal_image_destroy(id1), WEB_PAL_OK)
+  assert.equal(pal.images.activeHandleCount, 1)
+  assert.equal(pal.images.activeTicketCount, 1)
+  assert.equal(pal.images.getTicketPromise(t1), null)
+  assert.equal(pal.imports.web_pal_image_poll(t1, 256, PAL_IMAGE_META_BYTES), WEB_PAL_ERR_STALE_HANDLE)
+  // Sibling ticket remains intact
+  assert.equal(pal.imports.web_pal_image_poll(t2, 288, 16), WEB_PAL_OK)
+
+  assert.equal(pal.imports.web_pal_image_destroy(id2), WEB_PAL_OK)
+  assert.equal(pal.images.activeHandleCount, 0)
+  assert.equal(pal.images.activeTicketCount, 0)
+})
+
+test('web_pal_font_measure_clusters rejects invalid UTF-8, non-monotonic, mid-codepoint, and out-of-bounds ends without writing advances', () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const pal = createWebTextAndImagePal(() => memory, { env })
+  const fk = 42n
+
+  const utf8Ptr = 64
+  const endsPtr = 128
+  const advPtr = 256
+
+  const writeSentinels = () => {
+    const dv = new DataView(memory.buffer, advPtr, 12)
+    dv.setFloat32(0, 123.5, true)
+    dv.setFloat32(4, 456.5, true)
+    dv.setFloat32(8, 789.5, true)
+  }
+  const assertSentinelsUnchanged = () => {
+    const dv = new DataView(memory.buffer, advPtr, 12)
+    assert.equal(dv.getFloat32(0, true), 123.5)
+    assert.equal(dv.getFloat32(4, true), 456.5)
+    assert.equal(dv.getFloat32(8, true), 789.5)
+  }
+  const writeEnds = (arr) => {
+    const dv = new DataView(memory.buffer, endsPtr, arr.length * 4)
+    for (let i = 0; i < arr.length; i++) dv.setUint32(i * 4, arr[i], true)
+  }
+
+  // 1. Invalid UTF-8 bytes in source text
+  const badUtf8 = new Uint8Array([0xff, 0xfe, 0x41])
+  pal.mem.writeBytes(utf8Ptr, badUtf8, 16)
+  writeEnds([1, 2, 3])
+  writeSentinels()
+  assert.equal(
+    pal.imports.web_pal_font_measure_clusters(fk, utf8Ptr, badUtf8.length, endsPtr, 3, advPtr, 3),
+    WEB_PAL_ERR_INVALID_ARG,
+  )
+  assertSentinelsUnchanged()
+
+  // Valid UTF-8 text: 'A汉🚀' (1 + 3 + 4 = 8 bytes)
+  const txt = pal.mem.writeUtf8(utf8Ptr, 32, 'A汉🚀')
+  assert.equal(txt.written, 8)
+
+  // 2. Non-monotonic (decreasing), duplicate, zero-length, mid-UTF-8-codepoint, and out-of-bounds ends
+  for (const badEnds of [
+    [4, 1, 8], // decreasing
+    [1, 1, 8], // non-increasing duplicate
+    [0, 1, 4], // zero first end
+    [1, 2, 4], // splits 3-byte '汉' mid-codepoint (fatal UTF-8 decode failure)
+    [1, 4, 9], // exceeds utf8 byte length (8)
+  ]) {
+    writeEnds(badEnds)
+    writeSentinels()
+    assert.equal(
+      pal.imports.web_pal_font_measure_clusters(fk, utf8Ptr, txt.written, endsPtr, badEnds.length, advPtr, 3),
+      WEB_PAL_ERR_INVALID_ARG,
+    )
+    assertSentinelsUnchanged()
+  }
+
+  // 3. Insufficient outAdvancesCount fails closed without writing
+  writeEnds([1, 4, 8])
+  writeSentinels()
+  assert.equal(
+    pal.imports.web_pal_font_measure_clusters(fk, utf8Ptr, txt.written, endsPtr, 3, advPtr, 2),
+    WEB_PAL_ERR_OUT_OF_BOUNDS,
+  )
+  assertSentinelsUnchanged()
+
+  // 4. Valid monotonic UTF-8 cluster ends succeed
+  writeEnds([1, 4, 8])
+  assert.equal(pal.imports.web_pal_font_measure_clusters(fk, utf8Ptr, txt.written, endsPtr, 3, advPtr, 3), 3)
+  const advs = pal.mem.readF32ArrayCopy(advPtr, 3)
+  assert.equal(advs.ok, true)
+  assert.ok(advs.values[0] > 0 && advs.values[1] > advs.values[0] && advs.values[2] > advs.values[1])
 })
