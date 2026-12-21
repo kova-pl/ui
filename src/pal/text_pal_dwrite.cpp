@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include "kova/pal/detail/dwrite_outline.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -19,11 +20,48 @@ namespace {
 inline uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline float rdf(const uint8_t* p) { return std::bit_cast<float>(rd32(p)); }
 inline void wr32(std::vector<uint8_t>& b, uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 4); }
-template <class T> T* copy_pod(const std::vector<T>& v) {
-    if (v.empty()) return nullptr;
+std::atomic<int32_t> g_test_fail_copy_pod_after{-1};
+std::atomic<bool> g_test_fail_font_create{false};
+
+template <class T> bool copy_pod(T*& dst, const std::vector<T>& v) {
+    if (v.empty()) {
+        dst = nullptr;
+        return true;
+    }
+    int32_t fail_after = g_test_fail_copy_pod_after.load(std::memory_order_relaxed);
+    if (fail_after >= 0) {
+        if (fail_after == 0) {
+            g_test_fail_copy_pod_after.store(-1, std::memory_order_relaxed);
+            return false;
+        }
+        g_test_fail_copy_pod_after.store(fail_after - 1, std::memory_order_relaxed);
+    }
     auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T)));
-    if (p) std::memcpy(p, v.data(), v.size() * sizeof(T));
-    return p;
+    if (!p) return false;
+    std::memcpy(p, v.data(), v.size() * sizeof(T));
+    dst = p;
+    return true;
+}
+
+bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh,
+                    const std::vector<kova_pal_line_metrics_c_t>& lines,
+                    const std::vector<kova_pal_cluster_cell_c_t>& cells,
+                    const std::vector<kova_ui_rect_c_t>& boxes,
+                    const std::vector<uint8_t>& outlines) {
+    if (lines.size() > UINT32_MAX || cells.size() > UINT32_MAX ||
+        boxes.size() > UINT32_MAX || outlines.size() > UINT32_MAX ||
+        !copy_pod(out->lines, lines) || !copy_pod(out->cells, cells) ||
+        !copy_pod(out->boxes, boxes) || !copy_pod(out->outline_bytes, outlines)) {
+        kova_pal_shaped_paragraph_free(out);
+        return false;
+    }
+    out->bounds_w = bw;
+    out->bounds_h = bh;
+    out->line_count = static_cast<uint32_t>(lines.size());
+    out->cell_count = static_cast<uint32_t>(cells.size());
+    out->box_count = static_cast<uint32_t>(boxes.size());
+    out->outline_byte_len = static_cast<uint32_t>(outlines.size());
+    return true;
 }
 
 using Microsoft::WRL::ComPtr;
@@ -41,6 +79,7 @@ bool decode(const uint8_t* bytes, size_t n, std::wstring& dst) {
 
 bool create_layout(const wchar_t* text, UINT32 n, const wchar_t* family, float size, float width,
                    ComPtr<IDWriteFactory>& factory, ComPtr<IDWriteTextLayout>& layout) {
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return false;
     ComPtr<IDWriteTextFormat> format;
@@ -220,7 +259,11 @@ bool shape_native(Native& p, float width, kova_pal_shaped_paragraph_c_t* out) {
         y += line.height;
     }
     Renderer renderer(p);
-    return SUCCEEDED(layout->Draw(nullptr, &renderer, 0, 0)) && p.finish(out);
+    if (FAILED(layout->Draw(nullptr, &renderer, 0, 0))) return false;
+    float bw = 0.f;
+    for (const auto& line : p.lines) bw = std::max(bw, line.width);
+    const float bh = p.lines.empty() ? 0.f : (p.lines.back().baseline + p.lines.back().descent);
+    return publish_shaped(out, bw, bh, p.lines, p.cells, p.rects, p.outlines);
 }
 } // namespace
 
@@ -232,19 +275,40 @@ void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) {
     std::memset(s, 0, sizeof(*s));
 }
 
+void kova_pal_text_test_fail_alloc_after(int32_t countdown) {
+    g_test_fail_copy_pod_after.store(countdown, std::memory_order_relaxed);
+}
+
+void kova_pal_text_test_fail_font_create(uint32_t enable) {
+    g_test_fail_font_create.store(enable != 0, std::memory_order_relaxed);
+}
+
 bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_t* spans_le, size_t span_cnt,
     const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t deterministic, kova_pal_shaped_paragraph_c_t* out) {
-    if (!out || (utf8_len && !utf8) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT_MAX || std::isnan(max_w) || max_w < 0.f) return false;
+    if (!out) return false;
     std::memset(out, 0, sizeof(*out));
+    if ((utf8_len && !utf8) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT_MAX || std::isnan(max_w) || max_w < 0.f) return false;
+    for (size_t i = 0; i < span_cnt; ++i) {
+        const float span_sz = rdf(spans_le + i * 24 + 12);
+        if (!std::isfinite(span_sz) || span_sz <= 0.f) return false;
+    }
     if (!deterministic) {
         try {
             std::wstring text;
             Native p;
-            return decode(utf8, utf8_len, text) &&
-                   p.project(utf8, utf8_len, text.data(), spans_le, span_cnt, boxes_le, box_cnt) &&
-                   shape_native(p, max_w, out);
-        } catch (...) { return false; }
+            if (!decode(utf8, utf8_len, text) ||
+                !p.project(utf8, utf8_len, text.data(), spans_le, span_cnt, boxes_le, box_cnt) ||
+                !shape_native(p, max_w, out)) {
+                kova_pal_shaped_paragraph_free(out);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            kova_pal_shaped_paragraph_free(out);
+            return false;
+        }
     }
+    if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false;
     const float sz = span_cnt > 0 ? rdf(spans_le + 12) : 14.f;
     const uint32_t tok = span_cnt > 0 ? rd32(spans_le + 8) : 0u;
     const float asc = sz * 0.9f, desc = sz * 0.3f, unit = tok == 4 ? sz * 0.6f : sz * 0.5f;
@@ -312,15 +376,13 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
             std::memcpy(outlines.data()+header+4, &sink.count, 4);
         }
     }
-    out->bounds_w = bw; out->bounds_h = y; out->line_count = uint32_t(lines.size()); out->cell_count = uint32_t(cells.size());
-    out->box_count = uint32_t(boxes.size()); out->outline_byte_len = uint32_t(outlines.size());
-    out->lines = copy_pod(lines); out->cells = copy_pod(cells); out->boxes = copy_pod(boxes); out->outline_bytes = copy_pod(outlines);
-    return true;
+    return publish_shaped(out, bw, y, lines, cells, boxes, outlines);
 }
 
 bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* family, size_t family_len,
     float font_size, uint32_t tabular_nums, float* out_w, float* out_asc, float* out_desc) {
-    if (!out_w || !out_asc || !out_desc || !std::isfinite(font_size) || font_size <= 0.f) return false;
+    if (!out_w || !out_asc || !out_desc || (utf8_len && !utf8) || (family_len && !family) ||
+        utf8_len > INT_MAX || family_len > INT_MAX || !std::isfinite(font_size) || font_size <= 0.f) return false;
     try {
         std::wstring text, name;
         if (!decode(utf8, utf8_len, text) || !decode(family, family_len, name)) return false;

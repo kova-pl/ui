@@ -3,8 +3,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
+
+extern "C" {
+void kova_pal_text_test_fail_alloc_after(int32_t countdown);
+void kova_pal_text_test_fail_font_create(uint32_t enable);
+}
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
+
+static void check_zeroed_and_free(kova_pal_shaped_paragraph_c_t& out) {
+    CHECK(out.bounds_w == 0.f && out.bounds_h == 0.f);
+    CHECK(out.line_count == 0 && out.cell_count == 0 && out.box_count == 0 && out.outline_byte_len == 0);
+    CHECK(out.lines == nullptr && out.cells == nullptr && out.boxes == nullptr && out.outline_bytes == nullptr);
+    kova_pal_shaped_paragraph_free(&out);
+}
+
+static void poison_shaped(kova_pal_shaped_paragraph_c_t& out) {
+    std::memset(&out, 0xA5, sizeof(out));
+}
+
+struct ScopedFaultReset {
+    ~ScopedFaultReset() {
+        kova_pal_text_test_fail_alloc_after(-1);
+        kova_pal_text_test_fail_font_create(0);
+    }
+};
 
 struct Span { uint32_t start, end, token; float size; uint32_t weight, flags; };
 struct Box { uint32_t offset; float width, ascent, descent; };
@@ -140,4 +165,122 @@ int main() {
     Shape wrapped("MMM", false, nullptr, 1, nullptr, b/2);
     CHECK(wrapped.line_count > 1 && wrapped.path_spans(true) == 1);
     CHECK(Shape("A\n").line_count == 2 && Shape("").line_count == 1);
+
+    // Input validation, font creation failure, and per-array OOM injection tests.
+    {
+        ScopedFaultReset fault_reset;
+        const auto* ab = reinterpret_cast<const uint8_t*>("AB");
+        const auto* fam = reinterpret_cast<const uint8_t*>("sans-serif");
+        const Span valid_span{0, 2, 0, 16.f, 400, 0};
+        const Box valid_box{1, 9.f, 12.f, 2.f};
+        const float bad_sizes[] = {
+            0.f, -1.f, -16.f,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+        };
+
+        // 1. Null pointer + non-zero length and invalid font sizes in canvas text measurement.
+        float mw = 0.f, masc = 0.f, mdesc = 0.f;
+        CHECK(!kova_pal_measure_canvas_text(nullptr, 1, fam, 10, 16.f, 0, &mw, &masc, &mdesc));
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, nullptr, 1, 16.f, 0, &mw, &masc, &mdesc));
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, fam, 10, 16.f, 0, nullptr, &masc, &mdesc));
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, fam, 10, 16.f, 0, &mw, nullptr, &mdesc));
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, fam, 10, 16.f, 0, &mw, &masc, nullptr));
+        const uint8_t bad_utf8[] = {0xff};
+        CHECK(!kova_pal_measure_canvas_text(bad_utf8, 1, nullptr, 0, 16.f, 0, &mw, &masc, &mdesc));
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, bad_utf8, 1, 16.f, 0, &mw, &masc, &mdesc));
+        for (float sz : bad_sizes) {
+            CHECK(!kova_pal_measure_canvas_text(ab, 2, fam, 10, sz, 0, &mw, &masc, &mdesc));
+        }
+        CHECK(kova_pal_measure_canvas_text(nullptr, 0, nullptr, 0, 16.f, 0, &mw, &masc, &mdesc));
+        CHECK(mw == 0.f && masc > 0.f && mdesc >= 0.f);
+
+        // 2. Null pointer + non-zero length and invalid font sizes in paragraph shaping.
+        CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 0, 500.f, 0, nullptr));
+        CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 0, 500.f, 1, nullptr));
+        for (uint32_t det : {0u, 1u}) {
+            kova_pal_shaped_paragraph_c_t out{};
+
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(nullptr, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 0, 500.f, det, &out));
+            check_zeroed_and_free(out);
+
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(ab, 2, nullptr, 1, nullptr, 0, 500.f, det, &out));
+            check_zeroed_and_free(out);
+
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 1, 500.f, det, &out));
+            check_zeroed_and_free(out);
+
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 0, -1.f, det, &out));
+            check_zeroed_and_free(out);
+
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1, nullptr, 0,
+                                            std::numeric_limits<float>::quiet_NaN(), det, &out));
+            check_zeroed_and_free(out);
+
+            for (float sz : bad_sizes) {
+                Span bad_single{0, 2, 0, sz, 400, 0};
+                poison_shaped(out);
+                CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&bad_single), 1, nullptr, 0, 500.f, det, &out));
+                check_zeroed_and_free(out);
+
+                Span bad_second[] = {{0, 1, 0, 16.f, 400, 0}, {1, 2, 0, sz, 400, 0}};
+                poison_shaped(out);
+                CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(bad_second), 2, nullptr, 0, 500.f, det, &out));
+                check_zeroed_and_free(out);
+            }
+        }
+
+        // 3. Font creation failure handling.
+        kova_pal_text_test_fail_font_create(1);
+        CHECK(!kova_pal_measure_canvas_text(ab, 2, fam, 10, 16.f, 0, &mw, &masc, &mdesc));
+        for (uint32_t det : {0u, 1u}) {
+            kova_pal_shaped_paragraph_c_t out{};
+            poison_shaped(out);
+            CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1,
+                                            reinterpret_cast<const uint8_t*>(&valid_box), 1, 500.f, det, &out));
+            check_zeroed_and_free(out);
+        }
+        kova_pal_text_test_fail_font_create(0);
+        CHECK(kova_pal_measure_canvas_text(ab, 2, fam, 10, 16.f, 0, &mw, &masc, &mdesc));
+        CHECK(mw > 0.f && masc > 0.f && mdesc >= 0.f);
+
+        // 4. Per-output-array OOM injection (lines=0, cells=1, boxes=2, outline_bytes=3).
+        for (uint32_t det : {0u, 1u}) {
+            kova_pal_shaped_paragraph_c_t baseline{};
+            CHECK(kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1,
+                                           reinterpret_cast<const uint8_t*>(&valid_box), 1, 500.f, det, &baseline));
+            CHECK(baseline.line_count > 0 && baseline.lines != nullptr);
+            CHECK(baseline.cell_count > 0 && baseline.cells != nullptr);
+            CHECK(baseline.box_count > 0 && baseline.boxes != nullptr);
+            CHECK(baseline.outline_byte_len > 0 && baseline.outline_bytes != nullptr);
+            kova_pal_shaped_paragraph_free(&baseline);
+
+            for (int32_t fail_idx = 0; fail_idx < 4; ++fail_idx) {
+                kova_pal_shaped_paragraph_c_t out{};
+                poison_shaped(out);
+                kova_pal_text_test_fail_alloc_after(fail_idx);
+                CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1,
+                                                reinterpret_cast<const uint8_t*>(&valid_box), 1, 500.f, det, &out));
+                check_zeroed_and_free(out);
+            }
+
+            kova_pal_shaped_paragraph_c_t ok{};
+            poison_shaped(ok);
+            kova_pal_text_test_fail_alloc_after(4);
+            CHECK(kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1,
+                                           reinterpret_cast<const uint8_t*>(&valid_box), 1, 500.f, det, &ok));
+            CHECK(ok.line_count > 0 && ok.lines != nullptr);
+            CHECK(ok.cell_count > 0 && ok.cells != nullptr);
+            CHECK(ok.box_count > 0 && ok.boxes != nullptr);
+            CHECK(ok.outline_byte_len > 0 && ok.outline_bytes != nullptr);
+            kova_pal_shaped_paragraph_free(&ok);
+            kova_pal_text_test_fail_alloc_after(-1);
+        }
+    }
 }
