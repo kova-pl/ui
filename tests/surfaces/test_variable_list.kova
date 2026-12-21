@@ -941,6 +941,209 @@ fn test_concurrent_interleaved_ops_and_idempotent_destroy() -> void {
     assert_msg((vlist2.sum_tree_len()) == (0), "post-race destroy sum_tree_len == 0")
 }
 
+
+fn test_remove_tall_pinned_item_resets_intra_offset_on_small_neighbor() -> void {
+    // 1. Remove a tall pinned item in the middle whose next neighbor is tiny.
+    let vlist = VariableVirtualList.create(
+        12,
+        60.0,
+        640.0,
+        200.0,
+        40.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    defer vlist.destroy()
+
+    // Items 0..3: 60px each (top of item 4 = 240.0)
+    // Item 4 (key 5): 600.0px tall; Item 5 (key 6): tiny 20.0px neighbor
+    let _ = vlist.update_item_height(4, 600.0)
+    let _ = vlist.update_item_height(5, 20.0)
+    vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset { item_key: 5, intra_offset_y: 480.0 })
+    assert_msg(abs_f(vlist.scroll_y() - 720.0) < 0.01, "initial pinned scroll_y == 240 + 480 == 720")
+
+    assert_msg(vlist.remove_by_key(5), "remove tall pinned key 5 succeeds")
+    match vlist.anchor_mode() {
+        .PinItemOffset(pkey, intra) => {
+            assert_msg((pkey) == (6), "pinned anchor switches to next neighbor key 6")
+            assert_msg(abs_f(intra) < 0.01, "pinned_intra_y reset to 0.0 when switching to small neighbor")
+        },
+        _ => assert_msg(false, "expected PinItemOffset on next neighbor after removing pinned item"),
+    }
+    let idx6 = vlist.index_of_key(6) ?? -1
+    assert_msg((idx6) == (4), "neighbor key 6 shifted to index 4")
+    assert_msg(abs_f(vlist.scroll_y() - vlist.item_top_y(idx6)) < 0.01, "scroll_y aligns to top of small neighbor without stale 480px overshoot")
+
+    // 2. Remove a tall pinned item at the tail whose previous neighbor is tiny.
+    let tail_idx = vlist.len() - 1
+    let tail_key = vlist.item_key(tail_idx) ?? 0
+    let prev_key = vlist.item_key(tail_idx - 1) ?? 0
+    let _ = vlist.update_item_height(tail_idx, 600.0)
+    let _ = vlist.update_item_height(tail_idx - 1, 18.0)
+    vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset { item_key: tail_key, intra_offset_y: 380.0 })
+    assert_msg(vlist.remove_by_key(tail_key), "remove tall pinned tail item succeeds")
+    match vlist.anchor_mode() {
+        .PinItemOffset(pkey, intra) => {
+            assert_msg((pkey) == (prev_key), "pinned anchor switches to previous neighbor when tail removed")
+            assert_msg(abs_f(intra) < 0.01, "pinned_intra_y reset to 0.0 when switching to previous neighbor")
+        },
+        _ => assert_msg(false, "expected PinItemOffset on previous neighbor after removing tail pinned item"),
+    }
+
+    // 3. Removing a non-pinned item preserves pinned_intra_y.
+    vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset { item_key: 6, intra_offset_y: 12.5 })
+    assert_msg(vlist.remove_by_key(1), "remove non-pinned key 1 succeeds")
+    match vlist.anchor_mode() {
+        .PinItemOffset(pkey, intra) => {
+            assert_msg((pkey) == (6), "non-pinned removal keeps pinned key 6")
+            assert_msg(abs_f(intra - 12.5) < 0.01, "non-pinned removal preserves pinned_intra_y")
+        },
+        _ => assert_msg(false, "expected PinItemOffset preserved after non-pinned removal"),
+    }
+
+    // 4. Removing the sole pinned item resets anchor to FreeScroll(0.0).
+    let single = VariableVirtualList.create(
+        1,
+        500.0,
+        640.0,
+        200.0,
+        40.0,
+        8,
+        ScrollAnchorMode.PinItemOffset { item_key: 1, intra_offset_y: 250.0 },
+    )
+    defer single.destroy()
+    assert_msg(single.remove_by_key(1), "remove sole pinned item succeeds")
+    match single.anchor_mode() {
+        .FreeScroll(sy) => assert_msg(abs_f(sy) < 0.01, "empty list after removing sole pinned item resets to FreeScroll(0.0)"),
+        _ => assert_msg(false, "expected FreeScroll after removing sole pinned item"),
+    }
+}
+
+fn test_resize_viewport_width_dirty_refreshes_visible_slot_bounds() -> void {
+    let vlist = VariableVirtualList.create(
+        12,
+        40.0,
+        640.0,
+        240.0,
+        40.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    defer vlist.destroy()
+
+    let scene = unsafe { kova_scene_create(1) }
+    defer unsafe { kova_scene_destroy(scene) }
+    let stats_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneApplyStatsC]())) }
+    defer unsafe { kova_pal_free(stats_ptr) }
+
+    let mut init_batch = vlist.build_initial_pool_mount_batch(1, 200) ?? { assert_msg(false, "init oom"); return }
+    let rc0 = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(init_batch.as_mut_ptr()),
+        builtin.lossy_to[usize](init_batch.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc0) == (0), "init pool apply rc == 0")
+
+    // Initial bind
+    let mut b1 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b1 oom"); return }
+    let _ = verify_mount_batch_header(b1.as_slice())
+    let rc1 = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(b1.as_mut_ptr()),
+        builtin.lossy_to[usize](b1.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc1) == (0), "b1 apply rc == 0")
+
+    // Same-size resize must NOT mark width dirty or emit OP_SET_BOUNDS.
+    vlist.resize_viewport(640.0, 240.0)
+    let mut b_same = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_same oom"); return }
+    let op_same = verify_mount_batch_header(b_same.as_slice())
+    assert_msg((op_same) == (16), "same-size resize emits 0 OP_SET_BOUNDS")
+
+    // Same-height, changed-width resize MUST emit OP_SET_BOUNDS with new width for every visible slot.
+    vlist.resize_viewport(920.0, 240.0)
+    assert_msg(abs_f(vlist.viewport_width() - 920.0) < 0.01, "viewport_width updated to 920.0")
+    assert_msg(abs_f(vlist.viewport_height() - 240.0) < 0.01, "viewport_height remains 240.0")
+
+    let vr = vlist.visible_range()
+    let visible_count = vr.end_index - vr.first_index
+    assert_msg(visible_count > 0, "visible_count > 0")
+
+    let mut b_wide = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_wide oom"); return }
+    let op_wide = verify_mount_batch_header(b_wide.as_slice())
+    assert_msg((op_wide) == (16 + builtin.lossy_to[u32](visible_count)), "width resize emits OP_SET_BOUNDS for all visible slots")
+
+    let mut bounds_seen: i64 = 0
+    let mut k: i64 = 0
+    while k < builtin.to[i64](op_wide) {
+        let off = 16 + k * 44
+        let code = b_wide.as_slice()[off]
+        assert_msg(code == 3 || code == 5, "width resize batch only emits SET_COMPOSITE or SET_BOUNDS")
+        if code == 5 {
+            let w = decode_f32_le(b_wide.as_slice(), off + 16)
+            let h = decode_f32_le(b_wide.as_slice(), off + 20)
+            assert_msg(abs_f(w - 920.0) < 0.01, "visible slot OP_SET_BOUNDS width == 920.0")
+            assert_msg(abs_f(h - 40.0) < 0.01, "visible slot OP_SET_BOUNDS height == 40.0")
+            bounds_seen = bounds_seen + 1
+        }
+        k = k + 1
+    }
+    assert_msg((bounds_seen) == (visible_count), "exact visible_count OP_SET_BOUNDS emitted after width change")
+
+    let rc_wide = unsafe { kova_scene_apply_mount_batch(
+        scene,
+        builtin.addr(b_wide.as_mut_ptr()),
+        builtin.lossy_to[usize](b_wide.len()),
+        stats_ptr,
+    ) }
+    assert_msg((rc_wide) == (0), "b_wide apply rc == 0")
+    let st_wide = unsafe { ptr_load[SceneApplyStatsC](builtin.lossy_to[i64](stats_ptr), 0) }
+    assert_msg((st_wide.dirty_tree) == (0), "width resize keeps dirty_tree == 0")
+    assert_msg((st_wide.creates) == (0), "width resize keeps creates == 0")
+    assert_msg((st_wide.removes) == (0), "width resize keeps removes == 0")
+    assert_msg((st_wide.moves) == (0), "width resize keeps moves == 0")
+    assert_msg((st_wide.bounds_ops) == (builtin.lossy_to[u32](visible_count)), "SceneCore applied bounds_ops for all visible slots")
+
+    // Next steady-state update clears width dirty and emits 0 OP_SET_BOUNDS.
+    let mut b_after = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_after oom"); return }
+    let op_after = verify_mount_batch_header(b_after.as_slice())
+    assert_msg((op_after) == (16), "width dirty cleared after successful mount batch")
+
+    // Height-only resize (same width 920.0, shorter viewport 200.0) emits 0 OP_SET_BOUNDS for already-bound slots.
+    vlist.resize_viewport(920.0, 200.0)
+    let mut b_honly = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_honly oom"); return }
+    let op_honly = verify_mount_batch_header(b_honly.as_slice())
+    assert_msg((op_honly) == (16), "height-only shrink resize with unchanged width emits 0 OP_SET_BOUNDS")
+
+    // Scroll down so slot 0 (node 200) is hidden, resize width to 760.0, commit batch,
+    // then scroll back up so slot 0 re-enters without rebinding and still gets width 760.0.
+    vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll { scroll_y: 200.0 })
+    let mut b_scrolled = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_scrolled oom"); return }
+    let _ = verify_mount_batch_header(b_scrolled.as_slice())
+
+    vlist.resize_viewport(760.0, 200.0)
+    let mut b_w2 = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_w2 oom"); return }
+    let _ = verify_mount_batch_header(b_w2.as_slice())
+
+    vlist.set_anchor_mode(ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    let mut b_back = vlist.build_scroll_update_mount_batch() ?? { assert_msg(false, "b_back oom"); return }
+    let op_back = verify_mount_batch_header(b_back.as_slice())
+    let mut found_slot0_w760 = false
+    k = 0
+    while k < builtin.to[i64](op_back) {
+        let off = 16 + k * 44
+        if b_back.as_slice()[off] == 5 && decode_u32_le(b_back.as_slice(), off + 4) == 200 {
+            let w = decode_f32_le(b_back.as_slice(), off + 16)
+            assert_msg(abs_f(w - 760.0) < 0.01, "re-entering slot 0 gets updated width 760.0")
+            found_slot0_w760 = true
+        }
+        k = k + 1
+    }
+    assert_msg(found_slot0_w760, "previously hidden slot receives OP_SET_BOUNDS with new width when scrolling back into view")
+}
+
 fn main() -> void {
     test_sum_tree_100k()
     test_bidirectional_anchoring_and_wheel_detach()
@@ -952,4 +1155,6 @@ fn main() -> void {
     test_free_scroll_preserves_anchor_mode_on_wheel()
     test_same_slot_height_update_emits_set_bounds_and_exact_op_count()
     test_concurrent_interleaved_ops_and_idempotent_destroy()
+    test_remove_tall_pinned_item_resets_intra_offset_on_small_neighbor()
+    test_resize_viewport_width_dirty_refreshes_visible_slot_bounds()
 }
