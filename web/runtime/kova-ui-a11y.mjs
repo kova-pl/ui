@@ -571,6 +571,7 @@ export function createAccessibilityOverlay(state, options = {}) {
     scopedEntries.clear()
     byStableKey.clear()
     let previous = null
+    let reportedFocusedEntry = null
     for (const [surface, fragments] of projected) {
       const surfaceId = getSurfaceId(surface)
       const old = elements.get(surface) ?? new Map(), next = new Map()
@@ -615,9 +616,8 @@ export function createAccessibilityOverlay(state, options = {}) {
         }
         bucket.push(record)
         snapshot.push(entry)
-        if (entry.focused && entry.focusable && !entry.disabled && focusedScopedKey === null) {
-          focusedScopedKey = scopedKey
-          focusedDomSynced = false
+        if (entry.focused && entry.focusable && !entry.disabled && reportedFocusedEntry === null) {
+          reportedFocusedEntry = record
         }
       }
       for (const node of old.values()) {
@@ -625,6 +625,25 @@ export function createAccessibilityOverlay(state, options = {}) {
         metrics.domRemovals++
       }
       elements.set(surface, next)
+    }
+    if (reportedFocusedEntry !== null) {
+      const nextKey = reportedFocusedEntry.fragment.scoped_key
+      const changed = focusedScopedKey !== nextKey
+      if (changed || !focusedDomSynced || document.activeElement !== reportedFocusedEntry.node) {
+        focusedScopedKey = nextKey
+        focusedDomSynced = true
+        if (document.activeElement !== reportedFocusedEntry.node) {
+          programmaticFocusNode = reportedFocusedEntry.node
+          try {
+            focusElement(reportedFocusedEntry.node, document)
+          } finally {
+            programmaticFocusNode = null
+          }
+        }
+        if (changed) {
+          options.onFocusChange?.(reportedFocusedEntry.fragment)
+        }
+      }
     }
     if (focusedScopedKey !== null) {
       const focusedEntry = scopedEntries.get(focusedScopedKey)
