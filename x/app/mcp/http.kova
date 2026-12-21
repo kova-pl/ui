@@ -12,17 +12,15 @@ package x.app.mcp.http
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.fmt.{fmt_i64}
 import std.http.{
-    HttpBodyWriter, HttpClientConn, HttpErr, HttpKeepAliveConn, HttpMethod,
-    HttpRequest, HttpResponse, HttpServer, HttpStatus, ServerShutdown,
-    SseEvent, header_value,
+    HttpBodyReader, HttpBodyWriter, HttpClientConn, HttpErr, HttpKeepAliveConn,
+    HttpMethod, HttpRequest, HttpResponse, HttpServer, HttpStatus,
+    ServerShutdown, SseEvent, header_value,
 }
-import std.io.{Reactor, Reader, Writer, eprintln}
-import std.net.{tcp_connect_loopback}
-import std.sync.{Completion, Mutex}
+import std.io.{Reactor, Reader, eprintln}
+import std.sync.{Completion, Mutex, SyncErr}
 import std.task.{TaskMgr, monotonic_now_ns}
-import std.text.{byte_len, contains, strip_prefix, to_lower, trim_ascii}
+import std.text.{contains, strip_prefix, to_lower, trim_ascii}
 import std.time.{Deadline, Duration}
 import x.app.mcp.protocol.{
     ProtocolReply, TransportMeta, error_to_http_status, format_rpc_error,
@@ -30,8 +28,8 @@ import x.app.mcp.protocol.{
 }
 import x.app.mcp.registry.{AppMcpHost}
 import x.app.mcp.types.{
-    CallContext, CancelFlag, EffectKind, MCP_PROTOCOL_2026_07_28, McpError,
-    Principal, ToolOutput, ToolSpec, TrustOrigin,
+    CallBudget, CallContext, CancelFlag, EffectKind, MCP_PROTOCOL_2026_07_28,
+    McpError, Principal, ToolOutput, ToolSpec, TrustOrigin,
 }
 
 /// Trusted HTTP authentication callback. Extracts and validates bearer credentials,
@@ -124,7 +122,7 @@ fn write_sse_comment(mut writer: HttpBodyWriter, comment: String) -> Result[void
 }
 
 fn write_sse_event(mut writer: HttpBodyWriter, event_name: String, payload: String) -> Result[void, HttpErr] {
-    let formatted = SseEvent.named(event_name, payload).format() catch err { return Err(err) }
+    let formatted = SseEvent.named(event_name, payload).format()
     return writer.write_chunk(formatted.as_bytes())
 }
 
@@ -217,9 +215,45 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
         approval_token: approval_hdr,
     }
 
-    // 5. Parse JSON-RPC envelope & validate header vs body transport metadata before SSE/dispatch.
+    // 5. Parse JSON-RPC envelope & validate header vs body transport metadata before SSE/dispatch
+    //    (including notifications, which use `"null"` as the JSON-RPC error id).
     let parsed = parse_rpc_request(body_text) catch err {
         return Err(make_error_eval(json_error_response(err), err, principal.subject))
+    }
+
+    let err_id = if parsed.has_id { parsed.id_raw } else { "null" }
+    let meta_raw = json_field_raw(parsed.params_raw, "_meta") ?? "{}"
+    let body_version = json_field_string(meta_raw, "protocolVersion") ?? ""
+    let tool_name = if parsed.method == "tools/call" {
+        json_field_string(parsed.params_raw, "name") ?? ""
+    } else { "" }
+
+    if body_version != "" {
+        if body_version != MCP_PROTOCOL_2026_07_28 {
+            let err = McpError.meta_mismatch("unsupported body protocolVersion: " + body_version)
+            return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
+        }
+        if proto_hdr != "" && proto_hdr != body_version {
+            let err = McpError.meta_mismatch("MCP-Protocol-Version header does not match body protocolVersion")
+            return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
+        }
+    }
+    if method_hdr != "" && method_hdr != parsed.method {
+        let err = McpError.meta_mismatch("Mcp-Method header (" + method_hdr + ") does not match body method (" + parsed.method + ")")
+        return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
+    }
+    if parsed.method == "tools/call" {
+        if name_hdr != "" && name_hdr != tool_name {
+            let err = McpError.meta_mismatch("Mcp-Name header (" + name_hdr + ") does not match params.name (" + tool_name + ")")
+            return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
+        }
+        if tool_name == "" {
+            let err = McpError.invalid_params("tools/call requires params.name")
+            return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
+        }
+    } else if name_hdr != "" {
+        let err = McpError.meta_mismatch("Mcp-Name header is only valid for tools/call")
+        return Err(make_error_eval(json_error_response_with_id(err_id, err), err, principal.subject))
     }
 
     if !parsed.has_id {
@@ -230,40 +264,6 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
             wants_sse: false,
             is_notification: true,
         })
-    }
-
-    let meta_raw = json_field_raw(parsed.params_raw, "_meta") ?? "{}"
-    let body_version = json_field_string(meta_raw, "protocolVersion") ?? ""
-    let tool_name = if parsed.method == "tools/call" {
-        json_field_string(parsed.params_raw, "name") ?? ""
-    } else { "" }
-
-    if body_version != "" {
-        if body_version != MCP_PROTOCOL_2026_07_28 {
-            let err = McpError.meta_mismatch("unsupported body protocolVersion: " + body_version)
-            return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
-        }
-        if proto_hdr != "" && proto_hdr != body_version {
-            let err = McpError.meta_mismatch("MCP-Protocol-Version header does not match body protocolVersion")
-            return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
-        }
-    }
-    if method_hdr != "" && method_hdr != parsed.method {
-        let err = McpError.meta_mismatch("Mcp-Method header (" + method_hdr + ") does not match body method (" + parsed.method + ")")
-        return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
-    }
-    if parsed.method == "tools/call" {
-        if name_hdr != "" && name_hdr != tool_name {
-            let err = McpError.meta_mismatch("Mcp-Name header (" + name_hdr + ") does not match params.name (" + tool_name + ")")
-            return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
-        }
-        if tool_name == "" {
-            let err = McpError.invalid_params("tools/call requires params.name")
-            return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
-        }
-    } else if name_hdr != "" {
-        let err = McpError.meta_mismatch("Mcp-Name header is only valid for tools/call")
-        return Err(make_error_eval(json_error_response_with_id(parsed.id_raw, err), err, principal.subject))
     }
 
     if parsed.method == "initialize" {
@@ -290,14 +290,11 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
 @io
 pub fn dispatch_validated_http_request[S](mut host: AppMcpHost[S], move validated: ValidatedHttpRequest,
                                           cancel: CancelFlag) -> HttpEvalResult {
-    let ValidatedHttpRequest {
-        principal: p,
-        body_text: body_text,
-        transport_meta: tmeta,
-        wants_sse: use_sse_stream,
-        is_notification: is_notification,
-    } = move validated
-    let mut principal = move p
+    let mut principal = validated.principal.snapshot()
+    let body_text = validated.body_text
+    let tmeta = validated.transport_meta
+    let use_sse_stream = validated.wants_sse
+    let is_notification = validated.is_notification
     let principal_subject = principal.subject
 
     if is_notification {
@@ -379,14 +376,9 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
         return
     }
 
-    let ValidatedHttpRequest {
-        principal: p,
-        body_text: body_text,
-        transport_meta: tmeta,
-        wants_sse: _,
-        is_notification: _,
-    } = move validated
-    let mut principal = move p
+    let mut principal = validated.principal.snapshot()
+    let body_text = validated.body_text
+    let tmeta = validated.transport_meta
     let principal_subject = principal.subject
 
     // 3. Open SSE response stream BEFORE business dispatch, sending MCP-Protocol-Version.
@@ -435,7 +427,8 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
             let next_deadline = Deadline.at_ns(monotonic_now_ns() + probe_interval_ns)
             match probe_stop.wait_deadline(next_deadline) {
                 Ok(_) => { break },
-                Err(_) => {},
+                Err(SyncErr.Timeout) => {},
+                Err(_) => { break },
             }
             if let Err(_) = write_sse_comment(mut pw, "progress") {
                 probe_flag.set(true)
@@ -443,8 +436,40 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
                 eprintln("[app-mcp-http] SSE client closed during execution; propagated cancellation")
                 break
             }
+            // Allow peer TCP stack to reply with RST on a half-closed (FIN) socket,
+            // then send a lightweight follow-up comment so disconnect is observed within
+            // a single probe cycle instead of waiting for a second full interval.
+            let confirm_deadline = Deadline.at_ns(monotonic_now_ns() + 1000000)
+            match probe_stop.wait_deadline(confirm_deadline) {
+                Ok(_) => { break },
+                Err(SyncErr.Timeout) => {},
+                Err(_) => { break },
+            }
+            if let Err(_) = write_sse_comment(mut pw, "ping") {
+                probe_flag.set(true)
+                probe_cancel.cancel("http_sse_closed")
+                eprintln("[app-mcp-http] SSE client closed during execution; propagated cancellation")
+                break
+            }
         }
     }).is_ok()
+    let mut probe_joined = false
+    defer {
+        if !probe_joined {
+            stop_probe.complete()
+            if probe_spawned {
+                let _ = probe_mgr.join(Deadline.none())
+            }
+        }
+    }
+    if !probe_spawned {
+        cancel.cancel("http_sse_open_failed")
+        eprintln("[app-mcp-http] failed to spawn SSE disconnect probe task; aborting stream")
+        if let Some(hook) = on_sse_disconnect {
+            hook(host.service, principal_subject, "http_sse_open_failed")
+        }
+        return
+    }
 
     // Execute business dispatch while the probe task watches for client disconnect.
     let reply = handle_modern_request[S](mut host, mut principal, body_text, cancel, Some(tmeta))
@@ -454,6 +479,7 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
     if probe_spawned {
         let _ = probe_mgr.join(Deadline.none())
     }
+    probe_joined = true
 
     if probe_disconnected.get() {
         if let Some(hook) = on_sse_disconnect {
@@ -569,7 +595,7 @@ fn test_disconnect_hook(svc: TestHttpService, _subject: String, reason: String) 
 }
 
 @io
-fn test_fast_tool(svc: TestHttpService, mut _ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
+fn test_fast_tool(svc: TestHttpService, _ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
     let cur = svc.state.get()
     svc.state.set(TestHttpServiceState {
         invocations: cur.invocations + 1,
@@ -580,11 +606,11 @@ fn test_fast_tool(svc: TestHttpService, mut _ctx: CallContext, _args_json: Strin
         disconnect_hooks: cur.disconnect_hooks,
         disconnect_reason: cur.disconnect_reason,
     })
-    return Ok(ToolOutput.ok("{\"status\":\"fast_ok\"}", "fast_ok"))
+    return Ok(ToolOutput.ok("application/json", "{\"status\":\"fast_ok\"}", "fast_ok", 1))
 }
 
 @io
-fn test_slow_cancellable_tool(svc: TestHttpService, mut ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
+fn test_slow_cancellable_tool(svc: TestHttpService, ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
     let cur0 = svc.state.get()
     svc.state.set(TestHttpServiceState {
         invocations: cur0.invocations + 1,
@@ -615,7 +641,7 @@ fn test_slow_cancellable_tool(svc: TestHttpService, mut ctx: CallContext, _args_
             })
             return Err(McpError.cancelled("tool observed disconnect cancellation"))
         }
-        let _ = timer.sleep(Duration.from_ms(5))
+        timer.sleep(Duration.from_ms(5)) catch {}
         step += 1
     }
 
@@ -629,11 +655,11 @@ fn test_slow_cancellable_tool(svc: TestHttpService, mut ctx: CallContext, _args_
         disconnect_hooks: cur_done.disconnect_hooks,
         disconnect_reason: cur_done.disconnect_reason,
     })
-    return Ok(ToolOutput.ok("{\"status\":\"slow_completed\"}", "slow_completed"))
+    return Ok(ToolOutput.ok("application/json", "{\"status\":\"slow_completed\"}", "slow_completed", 1))
 }
 
 @io
-fn test_slow_gated_tool(svc: TestHttpService, mut ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
+fn test_slow_gated_tool(svc: TestHttpService, ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
     let cur0 = svc.state.get()
     svc.state.set(TestHttpServiceState {
         invocations: cur0.invocations + 1,
@@ -645,27 +671,51 @@ fn test_slow_gated_tool(svc: TestHttpService, mut ctx: CallContext, _args_json: 
         disconnect_reason: cur0.disconnect_reason,
     })
     svc.tool_entered.complete()
-    let _ = svc.allow_finish.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000))
+    svc.allow_finish.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000)) catch {}
     if ctx.is_cancelled() {
         return Err(McpError.cancelled("cancelled"))
     }
-    return Ok(ToolOutput.ok("{\"status\":\"sse_completed\"}", "sse_completed"))
+    return Ok(ToolOutput.ok("application/json", "{\"status\":\"sse_completed\"}", "sse_completed", 1))
 }
 
 @io
 fn build_http_test_host(svc: TestHttpService) -> AppMcpHost[TestHttpService] {
-    let mut host = AppMcpHost[TestHttpService].create("http-test-host", "1.0.0", svc)
-    let mut fast_spec = ToolSpec.create("work", "fast", "Fast test tool", EffectKind.Read, "work:read")
-    fast_spec.input_schema_json = "{\"type\":\"object\"}"
-    host.register_tool(fast_spec, test_fast_tool)
+    let mut host = AppMcpHost[TestHttpService].create("http-test-host", "1.0.0", svc, CallBudget.defaults())
+    let fast_spec = ToolSpec {
+        namespace: "work",
+        name: "fast",
+        description: "Fast test tool",
+        effect: EffectKind.Read,
+        required_scope: "work:read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }
+    host.register_allowed_tool(fast_spec, test_fast_tool)
 
-    let mut slow_spec = ToolSpec.create("work", "slow", "Long-running cancellable tool", EffectKind.Read, "work:read")
-    slow_spec.input_schema_json = "{\"type\":\"object\"}"
-    host.register_tool(slow_spec, test_slow_cancellable_tool)
+    let slow_spec = ToolSpec {
+        namespace: "work",
+        name: "slow",
+        description: "Long-running cancellable tool",
+        effect: EffectKind.Read,
+        required_scope: "work:read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }
+    host.register_allowed_tool(slow_spec, test_slow_cancellable_tool)
 
-    let mut gated_spec = ToolSpec.create("work", "gated", "Gated SSE completion tool", EffectKind.Read, "work:read")
-    gated_spec.input_schema_json = "{\"type\":\"object\"}"
-    host.register_tool(gated_spec, test_slow_gated_tool)
+    let gated_spec = ToolSpec {
+        namespace: "work",
+        name: "gated",
+        description: "Gated SSE completion tool",
+        effect: EffectKind.Read,
+        required_scope: "work:read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }
+    host.register_allowed_tool(gated_spec, test_slow_gated_tool)
 
     return move host
 }
@@ -695,14 +745,14 @@ fn make_test_http_request(method: String, path: String, headers: String, body_st
 }
 
 @io
-fn test_read_http_chunk(mut client: HttpKeepAliveConn, max_bytes: i64) -> String {
+fn test_read_body_chunk(mut body: HttpBodyReader, max_bytes: i64) -> String {
     let mut raw = Vec[u8].with_capacity(max_bytes)
     let mut i: i64 = 0
     while i < max_bytes {
         raw.push(0)
         i += 1
     }
-    let n = client.read(raw.as_mut_slice()) catch { return "" }
+    let n = body.read(raw.as_mut_slice()) catch { return "" }
     let count = builtin.lossy_to[i64](n)
     if count <= 0 { return "" }
     let mut out = Bytes.with_capacity(count)
@@ -754,6 +804,93 @@ fn test_prevalidation_runs_before_dispatch() -> void {
             assert_eq(err_eval.error_kind, "methodNotFound")
         },
     }
+    assert_eq(svc.state.get().invocations, 0)
+
+    // Notification with mismatched Mcp-Method must still be rejected with 400 metaMismatch.
+    let bad_notif_req = make_test_http_request(
+        "POST",
+        "/mcp",
+        "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}")
+    match prevalidate_http_request[TestHttpService](mut host, mut cfg, test_auth_verifier, move bad_notif_req) {
+        Ok(_) => assert_msg(false, "expected notification Mcp-Method mismatch to fail pre-validation"),
+        Err(err_eval) => {
+            assert_eq(err_eval.response.status, 400)
+            assert_eq(err_eval.error_kind, "metaMismatch")
+        },
+    }
+
+    // Valid notification with consistent metadata passes pre-validation as notification.
+    let ok_notif_req = make_test_http_request(
+        "POST",
+        "/mcp",
+        "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: notifications/cancelled\r\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}")
+    match prevalidate_http_request[TestHttpService](mut host, mut cfg, test_auth_verifier, move ok_notif_req) {
+        Ok(validated) => {
+            assert(validated.is_notification)
+            assert(!validated.wants_sse)
+        },
+        Err(_) => assert_msg(false, "expected valid notification to pass pre-validation"),
+    }
+    assert_eq(svc.state.get().invocations, 0)
+}
+
+@test("handle_http_conn returns JSON 400 when pre-validation fails on SSE request")
+@io
+fn test_handle_http_conn_prevalidation_rejects_sse_as_json() -> void {
+    let svc = TestHttpService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(1, 2)
+    defer mgr.destroy()
+
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let ready_sig = srv_ready
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        defer server.close()
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut srv_host = build_http_test_host(srv_svc)
+        let mut srv_cfg = build_http_test_config()
+        let mut conn = server.accept_conn() catch { return }
+        handle_http_conn[TestHttpService](mut srv_host, mut srv_cfg, test_auth_verifier, mut conn, None)
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    let client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "failed to connect loopback HTTP client")
+        return
+    }
+    defer client.close()
+
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"work.fast\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
+    let headers = "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.other\r\n"
+    let resp = client.request_with_headers(HttpMethod.Post, "/mcp", headers, "application/json", body) catch {
+        assert_msg(false, "pre-validation error HTTP request failed")
+        return
+    }
+    assert_eq(resp.status, 400)
+    assert(contains(to_lower(resp.content_type), "application/json"))
+    assert(!contains(to_lower(resp.content_type), "text/event-stream"))
+    assert_eq(header_value(resp.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
+    let resp_body = resp.body_text() catch { "" }
+    assert(contains(resp_body, "metaMismatch"))
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
     assert_eq(svc.state.get().invocations, 0)
 }
 
@@ -848,39 +985,42 @@ fn test_sse_headers_sent_before_dispatch_completes() -> void {
     let port = port_slot.get()
     assert(port > 0)
 
-    let raw_stream = tcp_connect_loopback(port) catch {
-        assert_msg(false, "failed to connect loopback TCP stream")
+    let client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "failed to connect loopback HTTP client")
         return
     }
-    let mut client = HttpKeepAliveConn.from_stream(raw_stream)
     defer client.close()
 
     let body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"work.gated\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
-    let req_wire = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.gated\r\nContent-Type: application/json\r\nContent-Length: " + fmt_i64(byte_len(body)) + "\r\n\r\n" + body
-    let _ = client.write(req_wire.as_bytes()) catch {
-        assert_msg(false, "failed to write SSE HTTP request")
+    let headers = "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.gated\r\n"
+    let req_bytes = Bytes.from_str(body) catch {
+        assert_msg(false, "oom")
         return
     }
 
-    // Read the SSE response headers BEFORE allowing the gated tool to finish.
-    // This proves the SSE stream was opened BEFORE business tool completion.
-    let head_text = test_read_http_chunk(mut client, 2048)
-    assert(contains(head_text, "200 OK"))
-    assert(contains(to_lower(head_text), "text/event-stream"))
-    assert(contains(head_text, "MCP-Protocol-Version: 2026-07-28"))
+    // Receive the complete SSE response headers BEFORE allowing the gated tool to finish.
+    // `request_stream` parses the full HTTP head safely across TCP framing boundaries.
+    let incoming = client.request_stream(HttpMethod.Post, "/mcp", headers, "application/json", move req_bytes) catch {
+        assert_msg(false, "failed to open SSE response stream")
+        return
+    }
+    assert_eq(incoming.status, 200)
+    assert(contains(to_lower(incoming.content_type), "text/event-stream"))
+    assert_eq(header_value(incoming.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
 
     // Now allow the tool to complete and read the streamed SSE payload.
     svc.allow_finish.complete()
-    let mut tail = ""
+    let mut body_reader = incoming.body
+    let mut payload = ""
     let mut reads: i64 = 0
-    while reads < 16 && !contains(tail, "sse_completed") {
-        let part = test_read_http_chunk(mut client, 2048)
+    while reads < 32 && !contains(payload, "sse_completed") {
+        let part = test_read_body_chunk(mut body_reader, 2048)
         if part == "" { break }
-        tail = tail + part
+        payload = payload + part
         reads += 1
     }
-    assert(contains(head_text + tail, "event: message"))
-    assert(contains(head_text + tail, "sse_completed"))
+    assert(contains(payload, "event: message"))
+    assert(contains(payload, "sse_completed"))
 
     assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
     assert_eq(svc.state.get().disconnect_hooks, 0)
@@ -921,23 +1061,28 @@ fn test_sse_disconnect_propagates_cancellation_during_execution() -> void {
     let port = port_slot.get()
     assert(port > 0)
 
-    let raw_stream = tcp_connect_loopback(port) catch {
-        assert_msg(false, "failed to connect loopback TCP stream")
+    let client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "failed to connect loopback HTTP client")
         return
     }
-    let mut client = HttpKeepAliveConn.from_stream(raw_stream)
 
     let body = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"work.slow\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
-    let req_wire = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.slow\r\nContent-Type: application/json\r\nContent-Length: " + fmt_i64(byte_len(body)) + "\r\n\r\n" + body
-    let _ = client.write(req_wire.as_bytes()) catch {
+    let headers = "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.slow\r\n"
+    let req_bytes = Bytes.from_str(body) catch {
         client.close()
-        assert_msg(false, "failed to write SSE HTTP request")
+        assert_msg(false, "oom")
         return
     }
 
-    // Verify SSE headers arrive immediately while the long-running tool is still running.
-    let head_text = test_read_http_chunk(mut client, 2048)
-    assert(contains(head_text, "MCP-Protocol-Version: 2026-07-28"))
+    // Verify full SSE headers arrive immediately while the long-running tool is still running.
+    let incoming = client.request_stream(HttpMethod.Post, "/mcp", headers, "application/json", move req_bytes) catch {
+        client.close()
+        assert_msg(false, "failed to open SSE stream for slow tool")
+        return
+    }
+    assert_eq(incoming.status, 200)
+    assert(contains(to_lower(incoming.content_type), "text/event-stream"))
+    assert_eq(header_value(incoming.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
 
     // Wait until the long-running tool has entered execution, then abruptly disconnect the client.
     assert(svc.tool_entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
