@@ -488,3 +488,209 @@ test('default web-drawn bundle packs kova-ui-shader.mjs as a core dependency wit
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+const BOOT_VARIANTS = [
+  ['source (kova-ui-boot.src.mjs)', bootSrc],
+  ['minified (kova-ui-boot.mjs)', bootMin],
+];
+
+for (const [label, bootMod] of BOOT_VARIANTS) {
+  test(`[${label}] instantiateWasmStreaming re-fetches consumed response without clone and falls back to ArrayBuffer`, async () => {
+    const wasmUrl = 'https://cdn.example.test/app.wasm';
+    const expectedBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).buffer;
+    const mockInstance = { exports: { ok: 1 } };
+    const mockModule = { tag: 'mock-wasm-module' };
+    const warnings = [];
+
+    let fetchCalls = 0;
+    let origArrayBufferCalls = 0;
+    let fallbackArrayBufferCalls = 0;
+    let instantiateCalls = 0;
+    let instantiateArg = null;
+
+    const firstRes = {
+      ok: true,
+      status: 200,
+      bodyUsed: false,
+      headers: { 'content-type': 'application/wasm' },
+      async arrayBuffer() {
+        origArrayBufferCalls += 1;
+        throw new Error('consumed response body must not be read again');
+      },
+    };
+    assert.equal('clone' in firstRes, false);
+
+    const secondRes = {
+      ok: true,
+      status: 200,
+      bodyUsed: false,
+      headers: { 'content-type': 'application/wasm' },
+      async arrayBuffer() {
+        fallbackArrayBufferCalls += 1;
+        return expectedBytes;
+      },
+    };
+
+    const res = await bootMod.instantiateWasmStreaming(wasmUrl, {}, {
+      fetch: async (url, init) => {
+        fetchCalls += 1;
+        assert.equal(url, wasmUrl);
+        assert.equal(init.credentials, 'same-origin');
+        return fetchCalls === 1 ? firstRes : secondRes;
+      },
+      WebAssembly: {
+        async instantiateStreaming(respPromise) {
+          const r = await respPromise;
+          r.bodyUsed = true;
+          throw new Error('stream decoder aborted');
+        },
+        async instantiate(bytes) {
+          instantiateCalls += 1;
+          instantiateArg = bytes;
+          return { instance: mockInstance, module: mockModule };
+        },
+      },
+      warn: (msg) => warnings.push(msg),
+    });
+
+    assert.equal(fetchCalls, 2);
+    assert.equal(origArrayBufferCalls, 0);
+    assert.equal(fallbackArrayBufferCalls, 1);
+    assert.equal(instantiateCalls, 1);
+    assert.strictEqual(instantiateArg, expectedBytes);
+    assert.strictEqual(res.instance, mockInstance);
+    assert.strictEqual(res.module, mockModule);
+    assert.equal(res.usedStreaming, false);
+    assert.equal(res.fallbackReason, 'instantiateStreaming_failed:stream decoder aborted');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /WebAssembly\.instantiateStreaming failed/);
+  });
+
+  test(`[${label}] instantiateWasmStreaming rejects 404/502/missing fallback responses before arrayBuffer or WebAssembly.instantiate`, async () => {
+    const wasmUrl = 'https://cdn.example.test/app.wasm';
+    const failureCases = [
+      { name: 'HTTP 404', fallback: { ok: false, status: 404 }, expectedStatus: '404' },
+      { name: 'HTTP 502', fallback: { ok: false, status: 502 }, expectedStatus: '502' },
+      { name: 'missing response', fallback: null, expectedStatus: 'unknown' },
+    ];
+
+    for (const tc of failureCases) {
+      let fetchCalls = 0;
+      let origArrayBufferCalls = 0;
+      let fallbackArrayBufferCalls = 0;
+      let instantiateCalls = 0;
+      const warnings = [];
+
+      const firstRes = {
+        ok: true,
+        status: 200,
+        bodyUsed: false,
+        headers: { 'content-type': 'application/wasm' },
+        async arrayBuffer() {
+          origArrayBufferCalls += 1;
+          throw new Error('consumed response body must not be read again');
+        },
+      };
+
+      const secondRes = tc.fallback
+        ? {
+            ...tc.fallback,
+            async arrayBuffer() {
+              fallbackArrayBufferCalls += 1;
+              return new ArrayBuffer(8);
+            },
+          }
+        : null;
+
+      await assert.rejects(
+        () =>
+          bootMod.instantiateWasmStreaming(wasmUrl, {}, {
+            fetch: async () => {
+              fetchCalls += 1;
+              return fetchCalls === 1 ? firstRes : secondRes;
+            },
+            WebAssembly: {
+              async instantiateStreaming(respPromise) {
+                const r = await respPromise;
+                r.bodyUsed = true;
+                throw new Error('streaming failed');
+              },
+              async instantiate() {
+                instantiateCalls += 1;
+                return { instance: {}, module: {} };
+              },
+            },
+            warn: (msg) => warnings.push(msg),
+          }),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.ok(
+            err.message.includes(wasmUrl),
+            `Expected error for ${tc.name} to include URL, got: ${err.message}`
+          );
+          assert.ok(
+            err.message.includes(`HTTP ${tc.expectedStatus}`),
+            `Expected error for ${tc.name} to include HTTP ${tc.expectedStatus}, got: ${err.message}`
+          );
+          return true;
+        }
+      );
+
+      assert.equal(fetchCalls, 2, `${tc.name}: expected re-fetch after consumed response`);
+      assert.equal(origArrayBufferCalls, 0, `${tc.name}: consumed response body must not be read`);
+      assert.equal(fallbackArrayBufferCalls, 0, `${tc.name}: error response body must not be read`);
+      assert.equal(instantiateCalls, 0, `${tc.name}: error response must not enter WebAssembly.instantiate`);
+      assert.equal(warnings.length, 1);
+    }
+  });
+
+  test(`[${label}] instantiateWasmStreaming reuses unconsumed response without extra fetch on normal ArrayBuffer fallback`, async () => {
+    const wasmUrl = 'https://cdn.example.test/unconsumed.wasm';
+    const expectedBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).buffer;
+    const mockInstance = { exports: { ok: 2 } };
+    const mockModule = { tag: 'unconsumed-module' };
+    const warnings = [];
+
+    let fetchCalls = 0;
+    let origArrayBufferCalls = 0;
+    let instantiateCalls = 0;
+
+    const firstRes = {
+      ok: true,
+      status: 200,
+      bodyUsed: false,
+      headers: { 'content-type': 'application/wasm' },
+      async arrayBuffer() {
+        origArrayBufferCalls += 1;
+        return expectedBytes;
+      },
+    };
+
+    const res = await bootMod.instantiateWasmStreaming(wasmUrl, {}, {
+      fetch: async () => {
+        fetchCalls += 1;
+        return firstRes;
+      },
+      WebAssembly: {
+        async instantiateStreaming() {
+          throw new Error('streaming rejected before reading body');
+        },
+        async instantiate(bytes) {
+          instantiateCalls += 1;
+          assert.strictEqual(bytes, expectedBytes);
+          return { instance: mockInstance, module: mockModule };
+        },
+      },
+      warn: (msg) => warnings.push(msg),
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(origArrayBufferCalls, 1);
+    assert.equal(instantiateCalls, 1);
+    assert.strictEqual(res.instance, mockInstance);
+    assert.strictEqual(res.module, mockModule);
+    assert.equal(res.usedStreaming, false);
+    assert.equal(res.fallbackReason, 'instantiateStreaming_failed:streaming rejected before reading body');
+    assert.equal(warnings.length, 1);
+  });
+}
