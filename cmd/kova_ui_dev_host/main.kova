@@ -6,6 +6,7 @@ package cmd.kova_ui_dev_host
 import std.collections.{Vec}
 import std.process.{current_args, current_dir}
 import std.text.{byte_len}
+
 import x.dev.cdp_handlers.{CdpHandlerSuite, install_all_cdp_handlers}
 import x.dev.cdp_router.{CdpOutboundEvent, CdpRouter, cdp_router_new}
 import x.dev.dev_session.{
@@ -17,10 +18,10 @@ import x.dev.ws_http.{
     append_ws_close_code_frame, append_ws_text_frame, build_http_json_response,
     compute_websocket_accept_key, decode_websocket_frame_raw, extract_query_param, fmt_f64_fixed,
     i64_to_str, json_quote, rawbuf_append_ptr, rawbuf_append_str, rawbuf_consume_front, rawbuf_free,
-    rawbuf_new, str_starts_with, try_parse_http_from_rawbuf, u64_to_str,
+    rawbuf_new, rawbuf_u8_at, str_starts_with, try_parse_http_from_rawbuf, u64_to_str,
 }
 import x.pal.sys.{
-    slice_bytes_exact,
+    StringBuffer, sb_destroy, sb_finish_binary, sb_new, sb_str, slice_bytes_exact,
     fs_realpath, fs_remove_all, fs_write_atomic_text, kova_pal_calloc, kova_pal_fast_exit,
     kova_pal_free, kova_pal_install_shutdown_signals, kova_pal_net_accept_nb, kova_pal_net_close,
     kova_pal_net_listen_loopback, kova_pal_net_poll, kova_pal_net_recv_nb, kova_pal_net_send_nb,
@@ -30,6 +31,14 @@ import x.pal.sys.{
 
 const CONN_MODE_HTTP: i32 = 0
 const CONN_MODE_WS: i32 = 1
+pub const WS_MAX_MESSAGE_BYTES: usize = 16777216
+pub const WS_MAX_CLIENT_FRAME_HEADER_BYTES: usize = 14
+const WS_CLOSE_PROTOCOL_ERROR_HI: u8 = 0x03
+const WS_CLOSE_PROTOCOL_ERROR_LO: u8 = 0xEA
+const WS_CLOSE_UNSUPPORTED_DATA_HI: u8 = 0x03
+const WS_CLOSE_UNSUPPORTED_DATA_LO: u8 = 0xEB
+const WS_CLOSE_MESSAGE_TOO_BIG_HI: u8 = 0x03
+const WS_CLOSE_MESSAGE_TOO_BIG_LO: u8 = 0xF1
 
 struct ClientConnection {
     fd: i32,
@@ -38,7 +47,8 @@ struct ClientConnection {
     rx_buf: RawBuf,
     tx_buf: RawBuf,
     tx_offset: usize,
-    frag_buf: String,
+    frag_buf: Option[StringBuffer],
+    frag_len: usize,
     in_frag: bool,
     close_after_tx: bool,
     should_close: bool,
@@ -52,14 +62,30 @@ fn make_client_conn(fd: i32) -> ClientConnection {
         rx_buf: rawbuf_new(4096),
         tx_buf: rawbuf_new(4096),
         tx_offset: 0,
-        frag_buf: "",
+        frag_buf: None,
+        frag_len: 0,
         in_frag: false,
         close_after_tx: false,
         should_close: false,
     }
 }
 
+fn reset_client_frag(c_in: ClientConnection) -> ClientConnection {
+    let mut c = c_in
+    match c.frag_buf {
+        Some(sb) => {
+            sb_destroy(sb)
+        },
+        None => {},
+    }
+    c.frag_buf = None
+    c.frag_len = 0
+    c.in_frag = false
+    return c
+}
+
 fn free_client_conn_buffers(c: ClientConnection) -> void {
+    let _ = reset_client_frag(c)
     rawbuf_free(c.rx_buf)
     rawbuf_free(c.tx_buf)
 }
@@ -99,7 +125,11 @@ fn flush_client_tx(c_in: ClientConnection, wb_box: usize) -> (ClientConnection, 
     return (c, true)
 }
 
-fn enqueue_conn_str(c_in: ClientConnection, data: String, wb_box: usize) -> (ClientConnection, bool) {
+fn enqueue_conn_str(
+    c_in: ClientConnection,
+    data: String,
+    wb_box: usize,
+) -> (ClientConnection, bool) {
     let mut c = c_in
     if c.fd < 0 || c.should_close {
         return (c, false)
@@ -178,6 +208,13 @@ fn send_ws_close_code_at(
     if c.fd < 0 || c.should_close {
         return false
     }
+    c.rx_buf.len = 0
+    let pending = c.tx_buf.len.wrapping_sub(c.tx_offset)
+    if pending.wrapping_add(clen).wrapping_add(2) > 67108864 {
+        c.should_close = true
+        let _ = conns.set(idx, c)
+        return false
+    }
     c.close_after_tx = true
     c.tx_buf = append_ws_close_code_frame(c.tx_buf, b0, b1, clen)
     let (c2, ok) = flush_client_tx(c, wb_box)
@@ -215,6 +252,7 @@ fn drain_ws_frames_at(
     router: CdpRouter,
     suite: CdpHandlerSuite,
     wb_box: usize,
+    max_ws_msg_bytes: usize,
 ) -> void {
     while true {
         let c = conns.index_get(idx)
@@ -226,8 +264,26 @@ fn drain_ws_frames_at(
             break
         }
         if frame.status == WsFrameStatus.ProtocolError {
-            // 1002 Protocol Error (0x03EA)
-            let _ = send_ws_close_code_at(mut conns, idx, 0x03, 0xEA, 2, wb_box)
+            let mut close_hi: u8 = WS_CLOSE_PROTOCOL_ERROR_HI
+            let mut close_lo: u8 = WS_CLOSE_PROTOCOL_ERROR_LO
+            if frame.error_reason == "frame_payload_too_large" && c.rx_buf.len >= 3 {
+                let op = rawbuf_u8_at(c.rx_buf, 0) & 0x0F
+                let msb_zero = (rawbuf_u8_at(c.rx_buf, 2) & 0x80) == 0
+                if !msb_zero || (c.in_frag && op != 0x0) || (!c.in_frag && op == 0x0) {
+                    close_hi = WS_CLOSE_PROTOCOL_ERROR_HI
+                    close_lo = WS_CLOSE_PROTOCOL_ERROR_LO
+                } else if !c.in_frag && op == 0x2 {
+                    close_hi = WS_CLOSE_UNSUPPORTED_DATA_HI
+                    close_lo = WS_CLOSE_UNSUPPORTED_DATA_LO
+                } else if msb_zero && ((!c.in_frag && op == 0x1) || (c.in_frag && op == 0x0)) {
+                    close_hi = WS_CLOSE_MESSAGE_TOO_BIG_HI
+                    close_lo = WS_CLOSE_MESSAGE_TOO_BIG_LO
+                }
+            }
+            let mut c_err = conns.index_get(idx)
+            c_err = reset_client_frag(c_err)
+            let _ = conns.set(idx, c_err)
+            let _ = send_ws_close_code_at(mut conns, idx, close_hi, close_lo, 2, wb_box)
             break
         }
 
@@ -236,7 +292,16 @@ fn drain_ws_frames_at(
         let _ = conns.set(idx, c_after_consume)
 
         if frame.opcode == 0x8 {
-            let _ = send_ws_close_code_at(mut conns, idx, frame.close_reply_b0, frame.close_reply_b1, frame.close_reply_len, wb_box,
+            let mut c_cls = conns.index_get(idx)
+            c_cls = reset_client_frag(c_cls)
+            let _ = conns.set(idx, c_cls)
+            let _ = send_ws_close_code_at(
+                mut conns,
+                idx,
+                frame.close_reply_b0,
+                frame.close_reply_b1,
+                frame.close_reply_len,
+                wb_box,
             )
             break
         } else if frame.opcode == 0x9 {
@@ -246,13 +311,43 @@ fn drain_ws_frames_at(
         } else if frame.opcode == 0xA {
             // Pong: ignore
         } else if frame.opcode == 0x1 {
+            let mut cf = conns.index_get(idx)
+            if cf.in_frag {
+                cf = reset_client_frag(cf)
+                let _ = conns.set(idx, cf)
+                // 1002 Protocol Error (0x03EA): new text frame while fragmented message is in progress
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_PROTOCOL_ERROR_HI,
+                    WS_CLOSE_PROTOCOL_ERROR_LO,
+                    2,
+                    wb_box,
+                )
+                break
+            }
+            let plen = builtin.lossy_to[usize](byte_len(frame.payload_text))
+            if plen > max_ws_msg_bytes {
+                // 1009 Message Too Big (0x03F1)
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_MESSAGE_TOO_BIG_HI,
+                    WS_CLOSE_MESSAGE_TOO_BIG_LO,
+                    2,
+                    wb_box,
+                )
+                break
+            }
             if !frame.fin {
-                let mut cf = conns.index_get(idx)
+                let sb = sb_new()
+                sb_str(sb, frame.payload_text)
                 cf.in_frag = true
-                cf.frag_buf = frame.payload_text
+                cf.frag_buf = Some(sb)
+                cf.frag_len = plen
                 let _ = conns.set(idx, cf)
             } else {
-                let cid = conns.index_get(idx).ws_client_id
+                let cid = cf.ws_client_id
                 let batch = router.handle_message(cid, frame.payload_text)
                 deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
                 if byte_len(batch.reply) > 0 {
@@ -260,33 +355,821 @@ fn drain_ws_frames_at(
                         break
                     }
                 }
-                { let pumped = suite.pump_all_active_streams(); deliver_ws_events(mut conns, pumped.as_slice(), wb_box) }
+                { let pumped = suite.pump_all_active_streams(); deliver_ws_events(
+                    mut conns,
+                    pumped.as_slice(),
+                    wb_box,
+                ) }
             }
-        } else if frame.opcode == 0x0 && conns.index_get(idx).in_frag {
+        } else if frame.opcode == 0x0 {
             let mut cf = conns.index_get(idx)
-            cf.frag_buf = cf.frag_buf + frame.payload_text
-            if frame.fin {
-                let full_msg = cf.frag_buf
-                cf.in_frag = false
-                cf.frag_buf = ""
-                let cid = cf.ws_client_id
+            if !cf.in_frag {
+                // 1002 Protocol Error (0x03EA): unexpected continuation frame
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_PROTOCOL_ERROR_HI,
+                    WS_CLOSE_PROTOCOL_ERROR_LO,
+                    2,
+                    wb_box,
+                )
+                break
+            }
+            let plen = builtin.lossy_to[usize](byte_len(frame.payload_text))
+            if plen > max_ws_msg_bytes || cf.frag_len > max_ws_msg_bytes.wrapping_sub(plen) {
+                cf = reset_client_frag(cf)
                 let _ = conns.set(idx, cf)
+                // 1009 Message Too Big (0x03F1)
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_MESSAGE_TOO_BIG_HI,
+                    WS_CLOSE_MESSAGE_TOO_BIG_LO,
+                    2,
+                    wb_box,
+                )
+                break
+            }
+            match cf.frag_buf {
+                Some(sb) => {
+                    sb_str(sb, frame.payload_text)
+                    cf.frag_len = cf.frag_len.wrapping_add(plen)
+                    if frame.fin {
+                        let full_msg = sb_finish_binary(sb)
+                        cf.in_frag = false
+                        cf.frag_buf = None
+                        cf.frag_len = 0
+                        let cid = cf.ws_client_id
+                        let _ = conns.set(idx, cf)
 
-                let batch = router.handle_message(cid, full_msg)
-                deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
-                if byte_len(batch.reply) > 0 {
-                    if !send_ws_text_at(mut conns, idx, 0x1, batch.reply, wb_box) {
-                        break
+                        let batch = router.handle_message(cid, full_msg)
+                        deliver_ws_events(mut conns, (batch.events).as_slice(), wb_box)
+                        if byte_len(batch.reply) > 0 {
+                            if !send_ws_text_at(mut conns, idx, 0x1, batch.reply, wb_box) {
+                                break
+                            }
+                        }
+                        { let pumped = suite.pump_all_active_streams(); deliver_ws_events(
+                            mut conns,
+                            pumped.as_slice(),
+                            wb_box,
+                        ) }
+                    } else {
+                        let _ = conns.set(idx, cf)
                     }
-                }
-                { let pumped = suite.pump_all_active_streams(); deliver_ws_events(mut conns, pumped.as_slice(), wb_box) }
-            } else {
-                let _ = conns.set(idx, cf)
+                },
+                None => {
+                    cf.in_frag = false
+                    cf.frag_len = 0
+                    let _ = conns.set(idx, cf)
+                    let _ = send_ws_close_code_at(
+                        mut conns,
+                        idx,
+                        WS_CLOSE_PROTOCOL_ERROR_HI,
+                        WS_CLOSE_PROTOCOL_ERROR_LO,
+                        2,
+                        wb_box,
+                    )
+                    break
+                },
             }
         } else {
-            // 1003 Unsupported Data (0x03EB)
-            let _ = send_ws_close_code_at(mut conns, idx, 0x03, 0xEB, 2, wb_box)
+            let mut cf = conns.index_get(idx)
+            if cf.in_frag {
+                cf = reset_client_frag(cf)
+                let _ = conns.set(idx, cf)
+                // 1002 Protocol Error (0x03EA): new data frame while fragmented message is in progress
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_PROTOCOL_ERROR_HI,
+                    WS_CLOSE_PROTOCOL_ERROR_LO,
+                    2,
+                    wb_box,
+                )
+            } else {
+                // 1003 Unsupported Data (0x03EB)
+                let _ = send_ws_close_code_at(
+                    mut conns,
+                    idx,
+                    WS_CLOSE_UNSUPPORTED_DATA_HI,
+                    WS_CLOSE_UNSUPPORTED_DATA_LO,
+                    2,
+                    wb_box,
+                )
+            }
             break
+        }
+    }
+
+    let mut c_tail = conns.index_get(idx)
+    let ws_rx_cap = max_ws_msg_bytes.wrapping_add(WS_MAX_CLIENT_FRAME_HEADER_BYTES)
+    if !c_tail.should_close && !c_tail.close_after_tx && c_tail.rx_buf.len > ws_rx_cap {
+        c_tail = reset_client_frag(c_tail)
+        c_tail.rx_buf.len = 0
+        let _ = conns.set(idx, c_tail)
+        // 1009 Message Too Big (0x03F1)
+        let _ = send_ws_close_code_at(
+            mut conns, idx, WS_CLOSE_MESSAGE_TOO_BIG_HI, WS_CLOSE_MESSAGE_TOO_BIG_LO, 2, wb_box,
+        )
+    }
+}
+
+pub struct DevHostServer {
+    listen_fd: i32,
+    port: u16,
+    config: DevHostLaunchConfig,
+    manifest_path_initial: String,
+    session: DevSession,
+    router: CdpRouter,
+    suite: CdpHandlerSuite,
+    conns: Vec[ClientConnection],
+    recv_scratch: usize,
+    wb_box: usize,
+    max_ws_msg_bytes: usize,
+    shutdown_done: bool,
+}
+
+fn dev_host_server_start_with_backend(
+    config_in: DevHostLaunchConfig,
+    backend_kind: HostBackendKind,
+    max_ws_msg_bytes: usize,
+) -> Result[DevHostServer, String] {
+    let mut config = config_in
+    if config.pid == 0 {
+        let pid = unsafe { kova_pal_proc_pid() }
+        config.pid = pid
+        if config.start_time_ns == 0 {
+            config.start_time_ns = unsafe { kova_pal_proc_start_time_ns(pid) }
+        }
+    }
+    if byte_len(config.worktree_id) == 0 {
+        config.worktree_id = "wt_0000000000000000"
+    }
+    if byte_len(config.worktree_root) == 0 {
+        config.worktree_root = match current_dir() {
+            Ok(d) => d,
+            Err(_) => fs_realpath("."),
+        }
+    }
+    if byte_len(config.application_run_id) == 0 {
+        config.application_run_id = "run_proc_" + i64_to_str(config.pid) + "_0001"
+    }
+    if byte_len(config.run_token) == 0 {
+        config.run_token = "tok_devhost_" + i64_to_str(config.pid) + "_000001"
+    }
+    if byte_len(config.profile_dir) == 0 {
+        config.profile_dir = "/tmp/" + config.application_run_id
+    }
+
+    let port_box = unsafe { kova_pal_calloc(1, 8) }
+    if port_box == 0 {
+        return Err("failed to allocate port_box")
+    }
+    let listen_fd = unsafe { kova_pal_net_listen_loopback(0, port_box) }
+    if listen_fd < 0 {
+        unsafe { kova_pal_free(port_box) }
+        return Err("failed to bind loopback listener")
+    }
+    let bound_port = unsafe { ptr_load[u16](builtin.lossy_to[i64](port_box), 0) }
+    unsafe { kova_pal_free(port_box) }
+
+    config.endpoint_host = "127.0.0.1"
+    config.endpoint_port = bound_port
+    config.endpoint_bind_verified = true
+
+    let session = dev_session_new(
+        config.worktree_id,
+        config.worktree_root,
+        config.app_name,
+        backend_kind,
+    )
+    match session.launch(config) {
+        Ok(_) => {},
+        Err(e) => {
+            unsafe { kova_pal_net_close(listen_fd) }
+            return Err(e)
+        },
+    }
+
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+
+    let manifest_path_initial = config.manifest_path
+    if byte_len(manifest_path_initial) > 0 {
+        let mtxt = session.manifest_json() + "\n"
+        if !fs_write_atomic_text(manifest_path_initial, mtxt) {
+            let _ = router.shutdown_session()
+            suite.shutdown()
+            unsafe { kova_pal_net_close(listen_fd) }
+            return Err("failed to write dev host manifest")
+        }
+    }
+
+    let recv_scratch = unsafe { kova_pal_calloc(65536, 1) }
+    let wb_box = unsafe { kova_pal_calloc(1, 8) }
+    if recv_scratch == 0 || wb_box == 0 {
+        let _ = router.shutdown_session()
+        suite.shutdown()
+        unsafe {
+            if recv_scratch != 0 { kova_pal_free(recv_scratch) }
+            if wb_box != 0 { kova_pal_free(wb_box) }
+            kova_pal_net_close(listen_fd)
+        }
+        if byte_len(manifest_path_initial) > 0 {
+            let _ = fs_remove_all(manifest_path_initial)
+        }
+        return Err("failed to allocate server scratch buffers")
+    }
+
+    return Ok(DevHostServer {
+        listen_fd: listen_fd,
+        port: bound_port,
+        config: config,
+        manifest_path_initial: manifest_path_initial,
+        session: session,
+        router: router,
+        suite: suite,
+        conns: Vec[ClientConnection].new(),
+        recv_scratch: recv_scratch,
+        wb_box: wb_box,
+        max_ws_msg_bytes: max_ws_msg_bytes,
+        shutdown_done: false,
+    })
+}
+
+pub fn dev_host_server_start(
+    config: DevHostLaunchConfig,
+    max_ws_msg_bytes: usize,
+) -> Result[DevHostServer, String] {
+    return dev_host_server_start_with_backend(config, HostBackendKind.Headless, max_ws_msg_bytes)
+}
+
+impl DevHostServer {
+    pub fn bound_port(self) -> u16 {
+        return self.port
+    }
+
+    pub fn active_connection_count(self) -> i64 {
+        return self.conns.len()
+    }
+
+    pub fn poll_once(mut self, timeout_ms: i32) -> void {
+        if self.shutdown_done || self.listen_fd < 0 {
+            return
+        }
+
+        let nfds = builtin.lossy_to[usize](1 + self.conns.len())
+        let fds_buf = unsafe { kova_pal_calloc(nfds, 4) }
+        let ev_buf = unsafe { kova_pal_calloc(nfds, 2) }
+        let rev_buf = unsafe { kova_pal_calloc(nfds, 2) }
+        if fds_buf == 0 || ev_buf == 0 || rev_buf == 0 {
+            unsafe {
+                if fds_buf != 0 { kova_pal_free(fds_buf) }
+                if ev_buf != 0 { kova_pal_free(ev_buf) }
+                if rev_buf != 0 { kova_pal_free(rev_buf) }
+            }
+            return
+        }
+
+        unsafe {
+            ptr_store[i32](builtin.lossy_to[i64](fds_buf), 0, self.listen_fd)
+            ptr_store[u16](builtin.lossy_to[i64](ev_buf), 0, POLL_IN)
+            ptr_store[u16](builtin.lossy_to[i64](rev_buf), 0, 0)
+        }
+
+        let mut ci: i64 = 0
+        while ci < self.conns.len() {
+            let c = self.conns.index_get(ci)
+            let slot = builtin.lossy_to[usize](ci + 1)
+            let mut ev: u16 = if c.close_after_tx { builtin.lossy_to[u16](0) } else { POLL_IN }
+            if c.tx_offset < c.tx_buf.len {
+                ev = ev | POLL_OUT
+            }
+            unsafe {
+                ptr_store[i32](
+                    builtin.lossy_to[i64](fds_buf.wrapping_add(slot.wrapping_mul(4))),
+                    0,
+                    c.fd,
+                )
+                ptr_store[u16](
+                    builtin.lossy_to[i64](ev_buf.wrapping_add(slot.wrapping_mul(2))),
+                    0,
+                    ev,
+                )
+                ptr_store[u16](
+                    builtin.lossy_to[i64](rev_buf.wrapping_add(slot.wrapping_mul(2))),
+                    0,
+                    0,
+                )
+            }
+            ci = ci + 1
+        }
+
+        let prc = unsafe { kova_pal_net_poll(
+            fds_buf,
+            ev_buf,
+            rev_buf,
+            builtin.lossy_to[u32](nfds),
+            timeout_ms,
+        ) }
+        if prc <= 0 {
+            unsafe {
+                kova_pal_free(fds_buf)
+                kova_pal_free(ev_buf)
+                kova_pal_free(rev_buf)
+            }
+            return
+        }
+
+        // 1. Existing client sockets
+        let existing_n = self.conns.len()
+        let mut idx: i64 = 0
+        while idx < existing_n {
+            let slot = builtin.lossy_to[usize](idx + 1)
+            let rev = unsafe { ptr_load[u16](
+                builtin.lossy_to[i64](rev_buf.wrapping_add(slot.wrapping_mul(2))),
+                0,
+            ) }
+            if rev != 0 {
+                if (rev & (POLL_ERR | POLL_NVAL)) != 0 {
+                    let mut c = self.conns.index_get(idx)
+                    c.should_close = true
+                    let _ = self.conns.set(idx, c)
+                } else {
+                    if (rev & POLL_OUT) != 0 {
+                        let c0 = self.conns.index_get(idx)
+                        let (c1, fok) = flush_client_tx(c0, self.wb_box)
+                        let mut c_out = c1
+                        if !fok { c_out.should_close = true }
+                        let _ = self.conns.set(idx, c_out)
+                    }
+
+                    let c_check = self.conns.index_get(idx)
+                    if !c_check.should_close && !c_check.close_after_tx && (rev & (POLL_IN | POLL_HUP)) != 0 {
+                        unsafe { ptr_store[i32](builtin.lossy_to[i64](self.wb_box), 0, 0) }
+                        let rn = unsafe { kova_pal_net_recv_nb(
+                            c_check.fd,
+                            self.recv_scratch,
+                            65536,
+                            self.wb_box,
+                        ) }
+                        let mut c_rx = self.conns.index_get(idx)
+                        let mut rx_too_big = false
+                        let ws_rx_cap = self.max_ws_msg_bytes.wrapping_add(WS_MAX_CLIENT_FRAME_HEADER_BYTES)
+                        if rn > 0 {
+                            let rn_u = builtin.lossy_to[usize](rn)
+                            if c_rx.mode == CONN_MODE_WS {
+                                if c_rx.rx_buf.len > ws_rx_cap {
+                                    c_rx = reset_client_frag(c_rx)
+                                    c_rx.rx_buf.len = 0
+                                    rx_too_big = true
+                                } else {
+                                    c_rx.rx_buf = rawbuf_append_ptr(
+                                        c_rx.rx_buf,
+                                        self.recv_scratch,
+                                        rn_u,
+                                    )
+                                }
+                            } else {
+                                if rn_u > WS_MAX_MESSAGE_BYTES || c_rx.rx_buf.len > WS_MAX_MESSAGE_BYTES.wrapping_sub(rn_u) {
+                                    c_rx = reset_client_frag(c_rx)
+                                    c_rx.rx_buf.len = 0
+                                    c_rx.should_close = true
+                                } else {
+                                    c_rx.rx_buf = rawbuf_append_ptr(
+                                        c_rx.rx_buf,
+                                        self.recv_scratch,
+                                        rn_u,
+                                    )
+                                }
+                            }
+                        } else if rn == 0 {
+                            c_rx.should_close = true
+                        } else {
+                            let wb = unsafe { ptr_load[i32](builtin.lossy_to[i64](self.wb_box), 0) }
+                            if wb == 0 {
+                                c_rx.should_close = true
+                            }
+                        }
+                        let _ = self.conns.set(idx, c_rx)
+                        if rx_too_big {
+                            // 1009 Message Too Big (0x03F1)
+                            let _ = send_ws_close_code_at(
+                                mut self.conns,
+                                idx,
+                                WS_CLOSE_MESSAGE_TOO_BIG_HI,
+                                WS_CLOSE_MESSAGE_TOO_BIG_LO,
+                                2,
+                                self.wb_box,
+                            )
+                        }
+                    }
+
+                    let c_now = self.conns.index_get(idx)
+                    if !c_now.should_close && !c_now.close_after_tx {
+                        if c_now.mode == CONN_MODE_HTTP {
+                            let parsed = try_parse_http_from_rawbuf(c_now.rx_buf)
+                            if parsed.header_too_large {
+                                let mut c_err = self.conns.index_get(idx)
+                                c_err.should_close = true
+                                let _ = self.conns.set(idx, c_err)
+                            } else if parsed.found {
+                                let mut c_hdr = self.conns.index_get(idx)
+                                c_hdr.rx_buf = rawbuf_consume_front(
+                                    c_hdr.rx_buf,
+                                    parsed.consumed_bytes,
+                                )
+                                let _ = self.conns.set(idx, c_hdr)
+
+                                let method = parsed.method
+                                let path = parsed.path
+                                let query = parsed.query
+
+                                if method == "GET" && parsed.upgrade_lower == "websocket" {
+                                    if byte_len(parsed.ws_key) == 0 {
+                                        send_http_json_at(mut self.conns, idx, 400, "Bad Request",
+                                            "{\"error\":\"MISSING_WEBSOCKET_KEY\"}", self.wb_box,
+                                        )
+                                    } else {
+                                        let browser_pfx = "/devtools/browser/"
+                                        let page_pfx = "/devtools/page/"
+                                        let mut ws_cid: u64 = 0
+                                        let mut ws_err = ""
+                                        let mut known_ep = true
+
+                                        if str_starts_with(path, browser_pfx) {
+                                            let req_run = slice_bytes_exact(
+                                                path,
+                                                byte_len(browser_pfx),
+                                                byte_len(path),
+                                            )
+                                            let (
+                                                cid,
+                                                cerr,
+                                            ) = self.router.connect_browser_client(req_run)
+                                            ws_cid = cid
+                                            ws_err = cerr
+                                        } else if str_starts_with(path, page_pfx) {
+                                            let tid = slice_bytes_exact(
+                                                path,
+                                                byte_len(page_pfx),
+                                                byte_len(path),
+                                            )
+                                            let mut role = extract_query_param(query, "role")
+                                            if byte_len(role) == 0 { role = "controller" }
+                                            let (
+                                                cid,
+                                                _,
+                                                cerr,
+                                            ) = self.router.connect_page_client(tid, role)
+                                            ws_cid = cid
+                                            ws_err = cerr
+                                        } else {
+                                            known_ep = false
+                                        }
+
+                                        if !known_ep {
+                                            send_http_json_at(mut self.conns, idx, 404, "Not Found",
+                                                "{\"error\":\"UNKNOWN_WS_ENDPOINT\"}", self.wb_box,
+                                            )
+                                        } else if ws_cid == 0 {
+                                            send_http_json_at(mut self.conns, idx, 409, "Conflict",
+                                                "{\"error\":" + json_quote(ws_err) + "}",
+                                                self.wb_box,
+                                            )
+                                        } else {
+                                            let accept_key = compute_websocket_accept_key(parsed.ws_key)
+                                            let handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                                            "Upgrade: websocket\r\n" +
+                                            "Connection: Upgrade\r\n" +
+                                            "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n"
+                                            let c_up0 = self.conns.index_get(idx)
+                                            let (
+                                                c_up1,
+                                                h_ok,
+                                            ) = enqueue_conn_str(c_up0, handshake, self.wb_box)
+                                            let mut c_up = c_up1
+                                            if !h_ok {
+                                                let _ = self.router.disconnect_client(ws_cid)
+                                                c_up.should_close = true
+                                                let _ = self.conns.set(idx, c_up)
+                                            } else {
+                                                c_up.mode = CONN_MODE_WS
+                                                c_up.ws_client_id = ws_cid
+                                                let _ = self.conns.set(idx, c_up)
+                                                drain_ws_frames_at(
+                                                    mut self.conns,
+                                                    idx,
+                                                    self.router,
+                                                    self.suite,
+                                                    self.wb_box,
+                                                    self.max_ws_msg_bytes,
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Plain HTTP endpoints
+                                    if path == "/json/version" {
+                                        send_http_json_at(
+                                            mut self.conns,
+                                            idx,
+                                            200,
+                                            "OK",
+                                            self.router.http_json_version(),
+                                            self.wb_box,
+                                        )
+                                    } else if path == "/json/list" || path == "/json" {
+                                        send_http_json_at(
+                                            mut self.conns,
+                                            idx,
+                                            200,
+                                            "OK",
+                                            self.router.http_json_list(),
+                                            self.wb_box,
+                                        )
+                                    } else if path == "/json/protocol" {
+                                        send_http_json_at(
+                                            mut self.conns,
+                                            idx,
+                                            200,
+                                            "OK",
+                                            self.router.http_json_protocol(),
+                                            self.wb_box,
+                                        )
+                                    } else if path == "/health" {
+                                        if !self.session.has_active_process() {
+                                            send_http_json_at(mut self.conns,
+                                                idx,
+                                                503,
+                                                "Service Unavailable",
+                                                "{\"state\":\"exited\"}", self.wb_box,
+                                            )
+                                        } else {
+                                            let acfg = self.session.active_config()
+                                            let body = "{\"application_run_id\":" + json_quote(acfg.application_run_id) +
+                                            ",\"worktree_id\":" + json_quote(acfg.worktree_id) +
+                                            ",\"worktree_root\":" + json_quote(acfg.worktree_root) +
+                                            ",\"pid\":" + i64_to_str(acfg.pid) +
+                                            ",\"start_time_ns\":" + i64_to_str(acfg.start_time_ns) +
+                                            ",\"run_token\":" + json_quote(acfg.run_token) +
+                                            ",\"state\":" + json_quote(lifecycle_state_name(self.session.process_state())) +
+                                            ",\"live_windows\":" + i64_to_str(builtin.lossy_to[i64](self.session.live_window_count())) + "}"
+                                            send_http_json_at(
+                                                mut self.conns,
+                                                idx,
+                                                200,
+                                                "OK",
+                                                body,
+                                                self.wb_box,
+                                            )
+                                        }
+                                    } else if path == "/capabilities" {
+                                        let body = if self.session.has_active_process() {
+                                            self.session.capabilities().to_json()
+                                        } else {
+                                            "{}"
+                                        }
+                                        send_http_json_at(
+                                            mut self.conns,
+                                            idx,
+                                            200,
+                                            "OK",
+                                            body,
+                                            self.wb_box,
+                                        )
+                                    } else if path == "/snapshot" {
+                                        let mut tid = extract_query_param(query, "target_id")
+                                        if self.session.has_active_process() && byte_len(tid) == 0 {
+                                            let wins = self.session.live_windows()
+                                            if wins.len() > 0 {
+                                                tid = wins.index_get(0).target_id
+                                            }
+                                        }
+                                        let snap = if self.session.has_active_process() {
+                                            self.session.app_snapshot(tid)
+                                        } else {
+                                            empty_app_snapshot()
+                                        }
+                                        let body = "{\"target_id\":" + json_quote(tid) +
+                                        ",\"loaded_resource_label\":" + json_quote(snap.loaded_resource_label) +
+                                        ",\"button_clicks\":" + u64_to_str(snap.button_clicks) +
+                                        ",\"input_text\":" + json_quote(snap.input_text) +
+                                        ",\"scroll_y\":" + fmt_f64_fixed(snap.scroll_y, 6) +
+                                        ",\"popup_open\":" + (if snap.popup_open { "true" } else { "false" }) + "}"
+                                        send_http_json_at(
+                                            mut self.conns,
+                                            idx,
+                                            200,
+                                            "OK",
+                                            body,
+                                            self.wb_box,
+                                        )
+                                    } else if path == "/dispatch" && method == "POST" {
+                                        let env = HostMessageEnvelope {
+                                            application_run_id: extract_query_param(
+                                                query,
+                                                "run_id",
+                                            ),
+                                            target_id: extract_query_param(query, "target_id"),
+                                            cdp_session_id: extract_query_param(
+                                                query,
+                                                "session_id",
+                                            ),
+                                            process_generation: 0,
+                                            method: extract_query_param(query, "action"),
+                                            payload: extract_query_param(query, "payload"),
+                                        }
+                                        let res = self.session.dispatch(env)
+                                        let body = "{\"ok\":" + (if res.ok { "true" } else { "false" }) +
+                                        ",\"cdp_error_code\":" + i64_to_str(res.cdp_error_code as i64) +
+                                        ",\"error_code\":" + json_quote(res.error_code) +
+                                        ",\"message\":" + json_quote(res.message) +
+                                        ",\"state_revision\":" + u64_to_str(res.state_revision) +
+                                        ",\"frame_id\":" + u64_to_str(res.frame_id) + "}"
+                                        send_http_json_at(mut self.conns, idx,
+                                            if res.ok { 200 } else { 409 },
+                                            if res.ok { "OK" } else { "Conflict" },
+                                            body, self.wb_box,
+                                        )
+                                    } else if path == "/restart" && method == "POST" {
+                                        let base_cfg = if self.session.has_active_process() {
+                                            self.session.active_config()
+                                        } else {
+                                            self.config
+                                        }
+                                        let mut next_cfg = base_cfg
+                                        let new_run_id = extract_query_param(query, "run_id")
+                                        if byte_len(new_run_id) > 0 {
+                                            next_cfg.application_run_id = new_run_id
+                                        } else {
+                                            next_cfg.application_run_id = base_cfg.application_run_id + "_r" + u64_to_str(self.session.restart_count() + 1)
+                                        }
+                                        let new_rev = extract_query_param(query, "source_revision")
+                                        if byte_len(new_rev) > 0 {
+                                            next_cfg.source_revision = new_rev
+                                        }
+
+                                        let candidate = extract_query_param(query, "candidate")
+                                        let mut digest = ""
+                                        if candidate != "" {
+                                            digest = self.suite.reload_candidate(
+                                                candidate,
+                                                next_cfg.source_revision,
+                                            ) catch { "" }
+                                            next_cfg.build_identity = candidate
+                                        }
+                                        if candidate != "" && digest == "" {
+                                            send_http_json_at(mut self.conns, idx, 409, "Conflict",
+                                                "{\"ok\":false,\"error\":\"candidate not verified\"}",
+                                                self.wb_box,
+                                            )
+                                        } else {
+                                            let (
+                                                rok,
+                                                revents,
+                                                rerr,
+                                            ) = self.router.restart_process(next_cfg)
+                                            deliver_ws_events(
+                                                mut self.conns,
+                                                (revents).as_slice(),
+                                                self.wb_box,
+                                            )
+                                            if rok {
+                                                self.config = self.session.active_config()
+                                                if byte_len(self.config.manifest_path) > 0 {
+                                                    let _ = fs_write_atomic_text(
+                                                        self.config.manifest_path,
+                                                        self.session.manifest_json() + "\n",
+                                                    )
+                                                }
+                                                send_http_json_at(mut self.conns, idx, 200, "OK",
+                                                    "{\"ok\":true,\"application_run_id\":" + json_quote(self.config.application_run_id) + ",\"artifact_sha256\":" + json_quote(digest) + "}",
+                                                    self.wb_box,
+                                                )
+                                            } else {
+                                                send_http_json_at(mut self.conns,
+                                                    idx,
+                                                    500,
+                                                    "Internal Server Error",
+                                                    "{\"ok\":false,\"error\":" + json_quote(rerr) + "}",
+                                                    self.wb_box,
+                                                )
+                                            }
+                                        }
+                                    } else if path == "/shutdown" && method == "POST" {
+                                        send_http_json_at(mut self.conns, idx, 200, "OK",
+                                            "{\"ok\":true,\"state\":\"stopping\"}", self.wb_box,
+                                        )
+                                        unsafe { kova_pal_request_shutdown() }
+                                    } else {
+                                        send_http_json_at(mut self.conns, idx, 404, "Not Found",
+                                            "{\"error\":\"NOT_FOUND\"}", self.wb_box,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            drain_ws_frames_at(
+                                mut self.conns,
+                                idx,
+                                self.router,
+                                self.suite,
+                                self.wb_box,
+                                self.max_ws_msg_bytes,
+                            )
+                        }
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+
+        // 2. Clean up closed client sockets and notify CdpRouter
+        let mut k: i64 = 0
+        while k < self.conns.len() {
+            let c = self.conns.index_get(k)
+            if !c.should_close {
+                k = k + 1
+            } else {
+                let cfd = c.fd
+                let ws_cid: u64 = if c.mode == CONN_MODE_WS { c.ws_client_id } else { builtin.lossy_to[u64](0) }
+                free_client_conn_buffers(c)
+                let _ = self.conns.remove(k)
+                if cfd >= 0 {
+                    unsafe { kova_pal_net_close(cfd) }
+                }
+                if ws_cid != 0 {
+                    let detach_evs = self.router.disconnect_client(ws_cid)
+                    deliver_ws_events(mut self.conns, (detach_evs).as_slice(), self.wb_box)
+                }
+            }
+        }
+
+        // 3. Accept incoming connections on listen_fd
+        let listen_rev = unsafe { ptr_load[u16](builtin.lossy_to[i64](rev_buf), 0) }
+        unsafe {
+            kova_pal_free(fds_buf)
+            kova_pal_free(ev_buf)
+            kova_pal_free(rev_buf)
+        }
+
+        if (listen_rev & POLL_IN) != 0 && !self.shutdown_done {
+            while true {
+                let client_fd = unsafe { kova_pal_net_accept_nb(self.listen_fd) }
+                if client_fd < 0 {
+                    break
+                }
+                self.conns.push(make_client_conn(client_fd))
+            }
+        }
+    }
+
+    pub fn shutdown(mut self) -> void {
+        if self.shutdown_done {
+            return
+        }
+        self.shutdown_done = true
+
+        let shutdown_events = self.router.shutdown_session()
+        deliver_ws_events(mut self.conns, (shutdown_events).as_slice(), self.wb_box)
+        self.suite.shutdown()
+
+        let mut ci_end: i64 = 0
+        while ci_end < self.conns.len() {
+            let c = self.conns.index_get(ci_end)
+            if c.mode == CONN_MODE_WS && !c.should_close {
+                let _ = send_ws_text_at(mut self.conns, ci_end, 0x8, "", self.wb_box)
+            }
+            let c_final = self.conns.index_get(ci_end)
+            if c_final.fd >= 0 {
+                unsafe { kova_pal_net_close(c_final.fd) }
+            }
+            free_client_conn_buffers(c_final)
+            ci_end = ci_end + 1
+        }
+        while self.conns.len() > 0 {
+            let _ = self.conns.remove(self.conns.len() - 1)
+        }
+
+        unsafe {
+            if self.listen_fd >= 0 {
+                kova_pal_net_close(self.listen_fd)
+            }
+            if self.recv_scratch != 0 {
+                kova_pal_free(self.recv_scratch)
+            }
+            if self.wb_box != 0 {
+                kova_pal_free(self.wb_box)
+            }
+        }
+        self.listen_fd = -1
+        self.recv_scratch = 0
+        self.wb_box = 0
+
+        if byte_len(self.manifest_path_initial) > 0 {
+            let _ = fs_remove_all(self.manifest_path_initial)
         }
     }
 }
@@ -348,456 +1231,33 @@ fn main() -> i32 {
         }
     }
 
-    if byte_len(config.worktree_id) == 0 {
-        config.worktree_id = "wt_0000000000000000"
-    }
-    if byte_len(config.worktree_root) == 0 {
-        config.worktree_root = match current_dir() {
-            Ok(d) => d,
-            Err(_) => fs_realpath("."),
-        }
-    }
-    if byte_len(config.application_run_id) == 0 {
-        config.application_run_id = "run_proc_" + i64_to_str(config.pid) + "_0001"
-    }
-    if byte_len(config.run_token) == 0 {
-        config.run_token = "tok_devhost_" + i64_to_str(config.pid) + "_000001"
-    }
-    if byte_len(config.profile_dir) == 0 {
-        config.profile_dir = "/tmp/" + config.application_run_id
-    }
-
-    let port_box = unsafe { kova_pal_calloc(1, 8) }
-    let listen_fd = unsafe { kova_pal_net_listen_loopback(0, port_box) }
-    if listen_fd < 0 {
-        unsafe { kova_pal_free(port_box) }
-        return 1
-    }
-    let bound_port = unsafe { ptr_load[u16](builtin.lossy_to[i64](port_box), 0) }
-    unsafe { kova_pal_free(port_box) }
-
-    config.endpoint_host = "127.0.0.1"
-    config.endpoint_port = bound_port
-    config.endpoint_bind_verified = true
-
-    unsafe { kova_pal_install_shutdown_signals(listen_fd) }
-
     let backend_kind = if backend_choice == "headless" {
         HostBackendKind.Headless
     } else {
         HostBackendKind.Gtk4
     }
 
-    let session = dev_session_new(
-        config.worktree_id,
-        config.worktree_root,
-        config.app_name,
+    let mut server = match dev_host_server_start_with_backend(
+        config,
         backend_kind,
-    )
-    match session.launch(config) {
-        Ok(_) => {},
+        WS_MAX_MESSAGE_BYTES,
+    ) {
+        Ok(s) => s,
         Err(_) => {
-            unsafe { kova_pal_net_close(listen_fd) }
             return 1
         },
     }
 
-    let router = cdp_router_new(session)
-    let suite = install_all_cdp_handlers(session, router)
-
-    let manifest_path_initial = config.manifest_path
-    if byte_len(manifest_path_initial) > 0 {
-        let mtxt = session.manifest_json() + "\n"
-        if !fs_write_atomic_text(manifest_path_initial, mtxt) {
-            let _ = router.shutdown_session()
-            suite.shutdown()
-            unsafe { kova_pal_net_close(listen_fd) }
-            return 1
-        }
-    }
+    unsafe { kova_pal_install_shutdown_signals(server.listen_fd) }
 
     if crash_after_ready {
         unsafe { kova_pal_fast_exit(139) }
     }
 
-    let mut conns = Vec[ClientConnection].new()
-    let recv_scratch = unsafe { kova_pal_calloc(65536, 1) }
-    let wb_box = unsafe { kova_pal_calloc(1, 8) }
-    if recv_scratch == 0 || wb_box == 0 {
-        let _ = router.shutdown_session()
-        suite.shutdown()
-        unsafe {
-            if recv_scratch != 0 { kova_pal_free(recv_scratch) }
-            if wb_box != 0 { kova_pal_free(wb_box) }
-            kova_pal_net_close(listen_fd)
-        }
-        if byte_len(manifest_path_initial) > 0 {
-            let _ = fs_remove_all(manifest_path_initial)
-        }
-        return 1
+    while ! (unsafe { kova_pal_shutdown_requested() }) {
+        server.poll_once(100)
     }
 
-    while !(unsafe { kova_pal_shutdown_requested() }) {
-        let nfds = builtin.lossy_to[usize](1 + conns.len())
-        let fds_buf = unsafe { kova_pal_calloc(nfds, 4) }
-        let ev_buf = unsafe { kova_pal_calloc(nfds, 2) }
-        let rev_buf = unsafe { kova_pal_calloc(nfds, 2) }
-
-        unsafe {
-            ptr_store[i32](builtin.lossy_to[i64](fds_buf), 0, listen_fd)
-            ptr_store[u16](builtin.lossy_to[i64](ev_buf), 0, POLL_IN)
-            ptr_store[u16](builtin.lossy_to[i64](rev_buf), 0, 0)
-        }
-
-        let mut ci: i64 = 0
-        while ci < conns.len() {
-            let c = conns.index_get(ci)
-            let slot = builtin.lossy_to[usize](ci + 1)
-            let mut ev: u16 = if c.close_after_tx { builtin.lossy_to[u16](0) } else { POLL_IN }
-            if c.tx_offset < c.tx_buf.len {
-                ev = ev | POLL_OUT
-            }
-            unsafe {
-                ptr_store[i32](builtin.lossy_to[i64](fds_buf.wrapping_add(slot.wrapping_mul(4))), 0, c.fd)
-                ptr_store[u16](builtin.lossy_to[i64](ev_buf.wrapping_add(slot.wrapping_mul(2))), 0, ev)
-                ptr_store[u16](builtin.lossy_to[i64](rev_buf.wrapping_add(slot.wrapping_mul(2))), 0, 0)
-            }
-            ci = ci + 1
-        }
-
-        let prc = unsafe { kova_pal_net_poll(fds_buf, ev_buf, rev_buf, builtin.lossy_to[u32](nfds), 100) }
-        if prc <= 0 {
-            unsafe {
-                kova_pal_free(fds_buf)
-                kova_pal_free(ev_buf)
-                kova_pal_free(rev_buf)
-            }
-            if prc < 0 && (unsafe { kova_pal_shutdown_requested() }) {
-                break
-            }
-            continue
-        }
-
-        // 1. Existing client sockets
-        let existing_n = conns.len()
-        let mut idx: i64 = 0
-        while idx < existing_n {
-            let slot = builtin.lossy_to[usize](idx + 1)
-            let rev = unsafe { ptr_load[u16](builtin.lossy_to[i64](rev_buf.wrapping_add(slot.wrapping_mul(2))), 0) }
-            if rev != 0 {
-                if (rev & (POLL_ERR | POLL_NVAL)) != 0 {
-                    let mut c = conns.index_get(idx)
-                    c.should_close = true
-                    let _ = conns.set(idx, c)
-                } else {
-                    if (rev & POLL_OUT) != 0 {
-                        let c0 = conns.index_get(idx)
-                        let (c1, fok) = flush_client_tx(c0, wb_box)
-                        let mut c_out = c1
-                        if !fok { c_out.should_close = true }
-                        let _ = conns.set(idx, c_out)
-                    }
-
-                    let c_check = conns.index_get(idx)
-                    if !c_check.should_close && !c_check.close_after_tx && (rev & (POLL_IN | POLL_HUP)) != 0 {
-                        unsafe { ptr_store[i32](builtin.lossy_to[i64](wb_box), 0, 0) }
-                        let rn = unsafe { kova_pal_net_recv_nb(c_check.fd, recv_scratch, 65536, wb_box) }
-                        let mut c_rx = conns.index_get(idx)
-                        if rn > 0 {
-                            c_rx.rx_buf = rawbuf_append_ptr(c_rx.rx_buf, recv_scratch, builtin.lossy_to[usize](rn))
-                        } else if rn == 0 {
-                            c_rx.should_close = true
-                        } else {
-                            let wb = unsafe { ptr_load[i32](builtin.lossy_to[i64](wb_box), 0) }
-                            if wb == 0 {
-                                c_rx.should_close = true
-                            }
-                        }
-                        let _ = conns.set(idx, c_rx)
-                    }
-
-                    let c_now = conns.index_get(idx)
-                    if !c_now.should_close && !c_now.close_after_tx {
-                        if c_now.mode == CONN_MODE_HTTP {
-                            let parsed = try_parse_http_from_rawbuf(c_now.rx_buf)
-                            if parsed.header_too_large {
-                                let mut c_err = conns.index_get(idx)
-                                c_err.should_close = true
-                                let _ = conns.set(idx, c_err)
-                            } else if parsed.found {
-                                let mut c_hdr = conns.index_get(idx)
-                                c_hdr.rx_buf = rawbuf_consume_front(c_hdr.rx_buf, parsed.consumed_bytes)
-                                let _ = conns.set(idx, c_hdr)
-
-                                let method = parsed.method
-                                let path = parsed.path
-                                let query = parsed.query
-
-                                if method == "GET" && parsed.upgrade_lower == "websocket" {
-                                    if byte_len(parsed.ws_key) == 0 {
-                                        send_http_json_at(mut conns, idx, 400, "Bad Request",
-                                            "{\"error\":\"MISSING_WEBSOCKET_KEY\"}", wb_box,
-                                        )
-                                    } else {
-                                        let browser_pfx = "/devtools/browser/"
-                                        let page_pfx = "/devtools/page/"
-                                        let mut ws_cid: u64 = 0
-                                        let mut ws_err = ""
-                                        let mut known_ep = true
-
-                                        if str_starts_with(path, browser_pfx) {
-                                            let req_run = slice_bytes_exact(path, byte_len(browser_pfx), byte_len(path))
-                                            let (cid, cerr) = router.connect_browser_client(req_run)
-                                            ws_cid = cid
-                                            ws_err = cerr
-                                        } else if str_starts_with(path, page_pfx) {
-                                            let tid = slice_bytes_exact(path, byte_len(page_pfx), byte_len(path))
-                                            let mut role = extract_query_param(query, "role")
-                                            if byte_len(role) == 0 { role = "controller" }
-                                            let (cid, _, cerr) = router.connect_page_client(tid, role)
-                                            ws_cid = cid
-                                            ws_err = cerr
-                                        } else {
-                                            known_ep = false
-                                        }
-
-                                        if !known_ep {
-                                            send_http_json_at(mut conns, idx, 404, "Not Found",
-                                                "{\"error\":\"UNKNOWN_WS_ENDPOINT\"}", wb_box,
-                                            )
-                                        } else if ws_cid == 0 {
-                                            send_http_json_at(mut conns, idx, 409, "Conflict",
-                                                "{\"error\":" + json_quote(ws_err) + "}", wb_box,
-                                            )
-                                        } else {
-                                            let accept_key = compute_websocket_accept_key(parsed.ws_key)
-                                            let handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
-                                                            "Upgrade: websocket\r\n" +
-                                                            "Connection: Upgrade\r\n" +
-                                                            "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n"
-                                            let c_up0 = conns.index_get(idx)
-                                            let (c_up1, h_ok) = enqueue_conn_str(c_up0, handshake, wb_box)
-                                            let mut c_up = c_up1
-                                            if !h_ok {
-                                                let _ = router.disconnect_client(ws_cid)
-                                                c_up.should_close = true
-                                                let _ = conns.set(idx, c_up)
-                                            } else {
-                                                c_up.mode = CONN_MODE_WS
-                                                c_up.ws_client_id = ws_cid
-                                                let _ = conns.set(idx, c_up)
-                                                drain_ws_frames_at(mut conns, idx, router, suite, wb_box)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Plain HTTP endpoints
-                                    if path == "/json/version" {
-                                        send_http_json_at(mut conns, idx, 200, "OK", router.http_json_version(), wb_box)
-                                    } else if path == "/json/list" || path == "/json" {
-                                        send_http_json_at(mut conns, idx, 200, "OK", router.http_json_list(), wb_box)
-                                    } else if path == "/json/protocol" {
-                                        send_http_json_at(mut conns, idx, 200, "OK", router.http_json_protocol(), wb_box)
-                                    } else if path == "/health" {
-                                        if !session.has_active_process() {
-                                            send_http_json_at(mut conns, idx, 503, "Service Unavailable",
-                                                "{\"state\":\"exited\"}", wb_box,
-                                            )
-                                        } else {
-                                            let acfg = session.active_config()
-                                            let body = "{\"application_run_id\":" + json_quote(acfg.application_run_id) +
-                                                       ",\"worktree_id\":" + json_quote(acfg.worktree_id) +
-                                                       ",\"worktree_root\":" + json_quote(acfg.worktree_root) +
-                                                       ",\"pid\":" + i64_to_str(acfg.pid) +
-                                                       ",\"start_time_ns\":" + i64_to_str(acfg.start_time_ns) +
-                                                       ",\"run_token\":" + json_quote(acfg.run_token) +
-                                                       ",\"state\":" + json_quote(lifecycle_state_name(session.process_state())) +
-                                                       ",\"live_windows\":" + i64_to_str(builtin.lossy_to[i64](session.live_window_count())) + "}"
-                                            send_http_json_at(mut conns, idx, 200, "OK", body, wb_box)
-                                        }
-                                    } else if path == "/capabilities" {
-                                        let body = if session.has_active_process() {
-                                            session.capabilities().to_json()
-                                        } else {
-                                            "{}"
-                                        }
-                                        send_http_json_at(mut conns, idx, 200, "OK", body, wb_box)
-                                    } else if path == "/snapshot" {
-                                        let mut tid = extract_query_param(query, "target_id")
-                                        if session.has_active_process() && byte_len(tid) == 0 {
-                                            let wins = session.live_windows()
-                                            if wins.len() > 0 {
-                                                tid = wins.index_get(0).target_id
-                                            }
-                                        }
-                                        let snap = if session.has_active_process() {
-                                            session.app_snapshot(tid)
-                                        } else {
-                                            empty_app_snapshot()
-                                        }
-                                        let body = "{\"target_id\":" + json_quote(tid) +
-                                                   ",\"loaded_resource_label\":" + json_quote(snap.loaded_resource_label) +
-                                                   ",\"button_clicks\":" + u64_to_str(snap.button_clicks) +
-                                                   ",\"input_text\":" + json_quote(snap.input_text) +
-                                                   ",\"scroll_y\":" + fmt_f64_fixed(snap.scroll_y, 6) +
-                                                   ",\"popup_open\":" + (if snap.popup_open { "true" } else { "false" }) + "}"
-                                        send_http_json_at(mut conns, idx, 200, "OK", body, wb_box)
-                                    } else if path == "/dispatch" && method == "POST" {
-                                        let env = HostMessageEnvelope {
-                                            application_run_id: extract_query_param(query, "run_id"),
-                                            target_id: extract_query_param(query, "target_id"),
-                                            cdp_session_id: extract_query_param(query, "session_id"),
-                                            process_generation: 0,
-                                            method: extract_query_param(query, "action"),
-                                            payload: extract_query_param(query, "payload"),
-                                        }
-                                        let res = session.dispatch(env)
-                                        let body = "{\"ok\":" + (if res.ok { "true" } else { "false" }) +
-                                                   ",\"cdp_error_code\":" + i64_to_str(res.cdp_error_code as i64) +
-                                                   ",\"error_code\":" + json_quote(res.error_code) +
-                                                   ",\"message\":" + json_quote(res.message) +
-                                                   ",\"state_revision\":" + u64_to_str(res.state_revision) +
-                                                   ",\"frame_id\":" + u64_to_str(res.frame_id) + "}"
-                                        send_http_json_at(mut conns, idx,
-                                            if res.ok { 200 } else { 409 },
-                                            if res.ok { "OK" } else { "Conflict" },
-                                            body, wb_box,
-                                        )
-                                    } else if path == "/restart" && method == "POST" {
-                                        let base_cfg = if session.has_active_process() {
-                                            session.active_config()
-                                        } else {
-                                            config
-                                        }
-                                        let mut next_cfg = base_cfg
-                                        let new_run_id = extract_query_param(query, "run_id")
-                                        if byte_len(new_run_id) > 0 {
-                                            next_cfg.application_run_id = new_run_id
-                                        } else {
-                                            next_cfg.application_run_id = base_cfg.application_run_id + "_r" + u64_to_str(session.restart_count() + 1)
-                                        }
-                                        let new_rev = extract_query_param(query, "source_revision")
-                                        if byte_len(new_rev) > 0 {
-                                            next_cfg.source_revision = new_rev
-                                        }
-
-                                        let candidate = extract_query_param(query, "candidate")
-                                        let mut digest = ""
-                                        if candidate != "" {
-                                            digest = suite.reload_candidate(candidate, next_cfg.source_revision) catch { "" }
-                                            next_cfg.build_identity = candidate
-                                        }
-                                        if candidate != "" && digest == "" {
-                                            send_http_json_at(mut conns, idx, 409, "Conflict",
-                                                "{\"ok\":false,\"error\":\"candidate not verified\"}", wb_box)
-                                        } else {
-                                            let (rok, revents, rerr) = router.restart_process(next_cfg)
-                                            deliver_ws_events(mut conns, (revents).as_slice(), wb_box)
-                                            if rok {
-                                                config = session.active_config()
-                                                if byte_len(config.manifest_path) > 0 {
-                                                    let _ = fs_write_atomic_text(
-                                                        config.manifest_path, session.manifest_json() + "\n",
-                                                    )
-                                                }
-                                                send_http_json_at(mut conns, idx, 200, "OK",
-                                                    "{\"ok\":true,\"application_run_id\":" + json_quote(config.application_run_id) + ",\"artifact_sha256\":" + json_quote(digest) + "}",
-                                                    wb_box,
-                                                )
-                                            } else {
-                                                send_http_json_at(mut conns, idx, 500, "Internal Server Error",
-                                                    "{\"ok\":false,\"error\":" + json_quote(rerr) + "}",
-                                                    wb_box,
-                                                )
-                                            }
-                                        }
-                                    } else if path == "/shutdown" && method == "POST" {
-                                        send_http_json_at(mut conns, idx, 200, "OK",
-                                            "{\"ok\":true,\"state\":\"stopping\"}", wb_box,
-                                        )
-                                        unsafe { kova_pal_request_shutdown() }
-                                    } else {
-                                        send_http_json_at(mut conns, idx, 404, "Not Found",
-                                            "{\"error\":\"NOT_FOUND\"}", wb_box,
-                                        )
-                                    }
-                                }
-                            }
-                        } else {
-                            drain_ws_frames_at(mut conns, idx, router, suite, wb_box)
-                        }
-                    }
-                }
-            }
-            idx = idx + 1
-        }
-
-        // 2. Clean up closed client sockets and notify CdpRouter
-        let mut k: i64 = 0
-        while k < conns.len() {
-            let c = conns.index_get(k)
-            if !c.should_close {
-                k = k + 1
-            } else {
-                let cfd = c.fd
-                let ws_cid: u64 = if c.mode == CONN_MODE_WS { c.ws_client_id } else { builtin.lossy_to[u64](0) }
-                free_client_conn_buffers(c)
-                let _ = conns.remove(k)
-                if cfd >= 0 {
-                    unsafe { kova_pal_net_close(cfd) }
-                }
-                if ws_cid != 0 {
-                    let detach_evs = router.disconnect_client(ws_cid)
-                    deliver_ws_events(mut conns, (detach_evs).as_slice(), wb_box)
-                }
-            }
-        }
-
-        // 3. Accept incoming connections on listen_fd
-        let listen_rev = unsafe { ptr_load[u16](builtin.lossy_to[i64](rev_buf), 0) }
-        unsafe {
-            kova_pal_free(fds_buf)
-            kova_pal_free(ev_buf)
-            kova_pal_free(rev_buf)
-        }
-
-        if (listen_rev & POLL_IN) != 0 && !(unsafe { kova_pal_shutdown_requested() }) {
-            while true {
-                let client_fd = unsafe { kova_pal_net_accept_nb(listen_fd) }
-                if client_fd < 0 {
-                    break
-                }
-                conns.push(make_client_conn(client_fd))
-            }
-        }
-    }
-
-    let shutdown_events = router.shutdown_session()
-    deliver_ws_events(mut conns, (shutdown_events).as_slice(), wb_box)
-    suite.shutdown()
-
-    let mut ci_end: i64 = 0
-    while ci_end < conns.len() {
-        let c = conns.index_get(ci_end)
-        if c.mode == CONN_MODE_WS && !c.should_close {
-            let _ = send_ws_text_at(mut conns, ci_end, 0x8, "", wb_box)
-        }
-        let c_final = conns.index_get(ci_end)
-        if c_final.fd >= 0 {
-            unsafe { kova_pal_net_close(c_final.fd) }
-        }
-        free_client_conn_buffers(c_final)
-        ci_end = ci_end + 1
-    }
-
-    unsafe {
-        kova_pal_net_close(listen_fd)
-        kova_pal_free(recv_scratch)
-        kova_pal_free(wb_box)
-    }
-
-    if byte_len(manifest_path_initial) > 0 {
-        let _ = fs_remove_all(manifest_path_initial)
-    }
+    server.shutdown()
     return 0
 }

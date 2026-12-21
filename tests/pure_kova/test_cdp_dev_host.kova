@@ -3,7 +3,10 @@
 
 package tests.pure_kova.test_cdp_dev_host
 
+import cmd.kova_ui_dev_host.{DevHostServer, WS_MAX_MESSAGE_BYTES, dev_host_server_start}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.net.{TcpStream}
 import std.process.{exit}
 import std.text.{byte_at, byte_len}
 import x.dev.cdp_handlers.{
@@ -26,13 +29,15 @@ import x.dev.fast_refresh.{
     native_ui_lifecycle_adapter_new,
 }
 import x.dev.ws_http.{
-    WsFrameStatus, append_ws_masked_frame, base64_encode_ptr, compute_websocket_accept_key,
-    decode_websocket_frame_raw, extract_query_param, i64_to_str, jdoc_parse, json_quote, rawbuf_append_str,
-    rawbuf_free, rawbuf_new, sha256_hex_ptr, sha256_hex_str, split_lines_keep_empty, str_contains,
-    try_parse_http_from_rawbuf, url_decode,
+    DecodedWsFrame, RawBuf, WsFrameStatus, append_ws_masked_frame, base64_encode_ptr, compute_websocket_accept_key,
+    decode_websocket_frame_raw, extract_query_param, i64_to_str, jdoc_parse, json_quote, rawbuf_append_ptr,
+    rawbuf_append_str, rawbuf_consume_front, rawbuf_free, rawbuf_new, rawbuf_push_u8, rawbuf_u8_at,
+    sha256_hex_ptr, sha256_hex_str, split_lines_keep_empty, str_contains, try_parse_http_from_rawbuf,
+    url_decode,
 }
 import x.pal.sys.{
-    alloc_cstr, fs_remove_all, kova_pal_calloc, kova_pal_free, sb_byte, sb_finish, sb_new, sb_str, slice_bytes_exact,
+    StringBuffer, alloc_cstr, fs_remove_all, kova_pal_calloc, kova_pal_free, sb_byte, sb_destroy,
+    sb_finish, sb_finish_binary, sb_new, sb_str, slice_bytes_exact,
 }
 
 import x.tooling.lowerer_emit.{publish_view_hir}
@@ -712,6 +717,544 @@ fn tcdh_test_cdp_suite_lifecycle_and_buffers() -> void {
     unsafe { kova_pal_free(ext_rgba) }
 }
 
+fn tcdh_append_ws_frame(
+    tx: RawBuf,
+    fin: bool,
+    opcode: u8,
+    payload: String,
+    masked: bool,
+    mask_key: u32,
+) -> RawBuf {
+    let fin_bit: u8 = if fin { 0x80 } else { 0x00 }
+    let mut out = rawbuf_push_u8(tx, fin_bit | (opcode & 0x0F))
+    let plen = builtin.lossy_to[usize](byte_len(payload))
+    let mask_bit: u8 = if masked { 0x80 } else { 0x00 }
+    if plen <= 125 {
+        out = rawbuf_push_u8(out, mask_bit | builtin.lossy_to[u8](plen))
+    } else if plen <= 65535 {
+        out = rawbuf_push_u8(out, mask_bit | 126)
+        out = rawbuf_push_u8(out, builtin.lossy_to[u8]((plen >> 8) & 0xFF))
+        out = rawbuf_push_u8(out, builtin.lossy_to[u8](plen & 0xFF))
+    } else {
+        out = rawbuf_push_u8(out, mask_bit | 127)
+        let len64 = plen as u64
+        let mut s: i32 = 56
+        while s >= 0 {
+            out = rawbuf_push_u8(out, builtin.lossy_to[u8]((len64 >> builtin.lossy_to[u64](s)) & 0xFF))
+            s = s - 8
+        }
+    }
+    let m0 = builtin.lossy_to[u8]((mask_key >> 24) & 0xFF)
+    let m1 = builtin.lossy_to[u8]((mask_key >> 16) & 0xFF)
+    let m2 = builtin.lossy_to[u8]((mask_key >> 8) & 0xFF)
+    let m3 = builtin.lossy_to[u8](mask_key & 0xFF)
+    if masked {
+        out = rawbuf_push_u8(out, m0)
+        out = rawbuf_push_u8(out, m1)
+        out = rawbuf_push_u8(out, m2)
+        out = rawbuf_push_u8(out, m3)
+    }
+    let mut i: usize = 0
+    while i < plen {
+        let raw_b = builtin.lossy_to[u8](byte_at(payload, builtin.lossy_to[i64](i)))
+        if masked {
+            let mb = match i & 3 {
+                0 => m0,
+                1 => m1,
+                2 => m2,
+                _ => m3,
+            }
+            out = rawbuf_push_u8(out, raw_b ^ mb)
+        } else {
+            out = rawbuf_push_u8(out, raw_b)
+        }
+        i = i.wrapping_add(1)
+    }
+    return out
+}
+
+fn tcdh_append_ws_64bit_header(tx: RawBuf, opcode: u8, declared_len: u64, mask_key: u32) -> RawBuf {
+    let mut out = rawbuf_push_u8(tx, 0x80 | (opcode & 0x0F))
+    out = rawbuf_push_u8(out, 0x80 | 127)
+    let mut s: i32 = 56
+    while s >= 0 {
+        out = rawbuf_push_u8(out, builtin.lossy_to[u8]((declared_len >> builtin.lossy_to[u64](s)) & 0xFF))
+        s = s - 8
+    }
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 24) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 16) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 8) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8](mask_key & 0xFF))
+    return out
+}
+
+fn tcdh_append_ws_incomplete_16bit_frame(
+    tx: RawBuf,
+    opcode: u8,
+    declared_len: usize,
+    partial_bytes: usize,
+    mask_key: u32,
+) -> RawBuf {
+    let mut out = rawbuf_push_u8(tx, 0x80 | (opcode & 0x0F))
+    out = rawbuf_push_u8(out, 0x80 | 126)
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((declared_len >> 8) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8](declared_len & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 24) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 16) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8]((mask_key >> 8) & 0xFF))
+    out = rawbuf_push_u8(out, builtin.lossy_to[u8](mask_key & 0xFF))
+    let mut i: usize = 0
+    while i < partial_bytes {
+        out = rawbuf_push_u8(out, 0x41)
+        i = i.wrapping_add(1)
+    }
+    return out
+}
+
+fn tcdh_start_test_dev_host(
+    root: String,
+    run_id: String,
+    max_ws_msg_bytes: usize,
+) -> Result[DevHostServer, String] {
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_ws_frag_01"
+    cfg.worktree_root = root
+    cfg.app_name = "WsFragApp"
+    cfg.application_run_id = run_id
+    cfg.pid = 6262
+    cfg.start_time_ns = 3000000000
+    cfg.run_token = "tok_ws_frag_01"
+    cfg.profile_dir = root + "/.profile/" + run_id
+    return dev_host_server_start(cfg, max_ws_msg_bytes)
+}
+
+fn tcdh_find_crlfcrlf(rx: RawBuf) -> i64 {
+    let n = builtin.lossy_to[i64](rx.len)
+    let mut i: i64 = 0
+    while i + 3 < n {
+        if rawbuf_u8_at(rx, builtin.lossy_to[usize](i)) == 13 &&
+           rawbuf_u8_at(rx, builtin.lossy_to[usize](i + 1)) == 10 &&
+           rawbuf_u8_at(rx, builtin.lossy_to[usize](i + 2)) == 13 &&
+           rawbuf_u8_at(rx, builtin.lossy_to[usize](i + 3)) == 10 {
+            return i + 4
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tcdh_rawbuf_prefix_to_str(rx: RawBuf, count: i64) -> String {
+    let sb = sb_new()
+    let mut i: i64 = 0
+    while i < count {
+        sb_byte(sb, rawbuf_u8_at(rx, builtin.lossy_to[usize](i)))
+        i = i + 1
+    }
+    return sb_finish_binary(sb)
+}
+
+fn tcdh_tcp_write_rawbuf(mut stream: TcpStream, buf: RawBuf) -> void {
+    let total = builtin.lossy_to[i64](buf.len)
+    if total <= 0 {
+        return
+    }
+    let mut out = Bytes.with_capacity(total)
+    defer out.drop()
+    let mut i: usize = 0
+    while i < buf.len {
+        let _ = out.push_byte(rawbuf_u8_at(buf, i))
+        i = i.wrapping_add(1)
+    }
+    let mut sent: i64 = 0
+    while sent < total {
+        let sl = out.as_slice()
+        match stream.write(sl[sent..total]) {
+            Ok(n) => {
+                tcdh_assert(n > 0, "tcp write returned 0 bytes")
+                sent = sent + builtin.lossy_to[i64](n)
+            },
+            Err(_) => {
+                tcdh_assert(false, "tcp write failed")
+                return
+            },
+        }
+    }
+}
+
+fn tcdh_tcp_read_chunk(mut stream: TcpStream, rx_in: RawBuf) -> (RawBuf, usize) {
+    let mut rx = rx_in
+    let mut tmp = Bytes.new()
+    defer tmp.drop()
+    let _ = tmp.resize(4096)
+    match stream.read(tmp.as_mut_slice()) {
+        Ok(n) => {
+            let mut i: i64 = 0
+            let ni = builtin.lossy_to[i64](n)
+            while i < ni {
+                rx = rawbuf_push_u8(rx, tmp.at(i) ?? 0)
+                i = i + 1
+            }
+            return (rx, n)
+        },
+        Err(_) => {
+            tcdh_assert(false, "tcp read failed")
+            return (rx, 0)
+        },
+    }
+}
+
+fn tcdh_ws_connect_browser(
+    mut server: DevHostServer,
+    run_id: String,
+) -> Result[(TcpStream, RawBuf), String] {
+    let mut stream = match TcpStream.connect("127.0.0.1", server.bound_port()) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err("TcpStream.connect to DevHostServer failed")
+        },
+    }
+    server.poll_once(10)
+
+    let req = "GET /devtools/browser/" + run_id + " HTTP/1.1\r\n" +
+              "Host: 127.0.0.1\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Connection: Upgrade\r\n" +
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+              "Sec-WebSocket-Version: 13\r\n\r\n"
+    let mut req_buf = rawbuf_new(256)
+    req_buf = rawbuf_append_str(req_buf, req)
+    tcdh_tcp_write_rawbuf(mut stream, req_buf)
+    rawbuf_free(req_buf)
+
+    let mut rx = rawbuf_new(512)
+    let mut hdr_end: i64 = -1
+    let mut tries: i64 = 0
+    while hdr_end < 0 && tries < 20 {
+        server.poll_once(10)
+        let (rx2, n) = tcdh_tcp_read_chunk(mut stream, rx)
+        rx = rx2
+        tcdh_assert(n > 0, "unexpected EOF during HTTP 101 WebSocket upgrade")
+        hdr_end = tcdh_find_crlfcrlf(rx)
+        tries = tries + 1
+    }
+    tcdh_assert(hdr_end > 0, "HTTP 101 upgrade response header complete")
+    let hdr_text = tcdh_rawbuf_prefix_to_str(rx, hdr_end)
+    tcdh_assert(
+        str_contains(hdr_text, "HTTP/1.1 101 Switching Protocols") &&
+        str_contains(hdr_text, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "DevHostServer returned valid HTTP 101 WebSocket handshake",
+    )
+    rx = rawbuf_consume_front(rx, builtin.lossy_to[usize](hdr_end))
+    return Ok((stream, rx))
+}
+
+fn tcdh_ws_read_frame(
+    mut server: DevHostServer,
+    mut stream: TcpStream,
+    rx_in: RawBuf,
+) -> (RawBuf, DecodedWsFrame) {
+    let mut rx = rx_in
+    let mut tries: i64 = 0
+    while tries < 30 {
+        let frame = decode_websocket_frame_raw(rx, false)
+        if frame.status == WsFrameStatus.Ok {
+            rx = rawbuf_consume_front(rx, frame.consumed_bytes)
+            return (rx, frame)
+        }
+        tcdh_assert(frame.status == WsFrameStatus.Incomplete, "server emitted valid wire WebSocket frame")
+        server.poll_once(10)
+        let (rx2, n) = tcdh_tcp_read_chunk(mut stream, rx)
+        rx = rx2
+        tcdh_assert(n > 0, "unexpected EOF waiting for server WebSocket frame")
+        tries = tries + 1
+    }
+    tcdh_assert(false, "timed out waiting for server WebSocket frame")
+    return (rx, decode_websocket_frame_raw(rx, false))
+}
+
+fn tcdh_ws_send_and_expect_close(
+    mut server: DevHostServer,
+    run_id: String,
+    wire: RawBuf,
+    expected_code: u16,
+    label: String,
+) -> void {
+    let (mut stream, mut rx) = match tcdh_ws_connect_browser(mut server, run_id) {
+        Ok(p) => p,
+        Err(e) => {
+            tcdh_assert(false, label + ": " + e)
+            return
+        },
+    }
+    tcdh_tcp_write_rawbuf(mut stream, wire)
+    server.poll_once(10)
+    let (rx2, frame) = tcdh_ws_read_frame(mut server, mut stream, rx)
+    rx = rx2
+    tcdh_assert(frame.opcode == 0x8 && frame.close_reply_len == 2, label + ": expected 0x88 Close frame")
+    let code: u16 = ((frame.close_reply_b0 as u16) << 8) | (frame.close_reply_b1 as u16)
+    tcdh_assert(code == expected_code, label + ": close status code mismatch")
+    rawbuf_free(rx)
+    stream.close()
+    server.poll_once(5)
+    server.poll_once(5)
+}
+
+fn tcdh_test_ws_fragmentation_and_limits() -> void {
+    let root = make_scratch_dir("")
+    defer { let _ = fs_remove_all(root) }
+
+    // Part A: Small message limit (64 bytes) against real loopback DevHostServer
+    let run_small = "run_ws_frag_small_0001"
+    let mut srv_small = match tcdh_start_test_dev_host(root, run_small, 64) {
+        Ok(s) => s,
+        Err(e) => {
+            tcdh_assert(false, "dev_host_server_start (small) failed: " + e)
+            return
+        },
+    }
+    defer srv_small.shutdown()
+
+    // 1. Two consecutive unfinalized text start frames -> 1002 Protocol Error, no CDP dispatch
+    let mut f1 = rawbuf_new(128)
+    f1 = tcdh_append_ws_frame(f1, false, 0x1, "{\"id\":1,", true, 0x11223344)
+    f1 = tcdh_append_ws_frame(f1, false, 0x1, "\"method\":\"Browser.getVersion\"}", true, 0x55667788)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f1, 1002,
+        "two unfinalized text frames trigger 1002")
+    rawbuf_free(f1)
+
+    // 2. Finalized text frame while already in_frag -> 1002 Protocol Error
+    let mut f2 = rawbuf_new(128)
+    f2 = tcdh_append_ws_frame(f2, false, 0x1, "{\"id\":2,", true, 0x10203040)
+    f2 = tcdh_append_ws_frame(f2, true, 0x1, "{\"id\":3,\"method\":\"Browser.getVersion\"}", true, 0x50607080)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f2, 1002,
+        "text frame during active fragmentation triggers 1002")
+    rawbuf_free(f2)
+
+    // 3. Unexpected continuation frame (opcode 0x0) when !in_frag -> 1002 (not 1003)
+    let mut f3 = rawbuf_new(64)
+    f3 = tcdh_append_ws_frame(f3, true, 0x0, "orphan", true, 0xAABBCCDD)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f3, 1002,
+        "unexpected continuation frame without in_frag triggers 1002")
+    rawbuf_free(f3)
+
+    // 4. Binary frame (opcode 0x2): 1003 when !in_frag, 1002 when in_frag
+    let mut f4a = rawbuf_new(64)
+    f4a = tcdh_append_ws_frame(f4a, true, 0x2, "bin", true, 0x01020304)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f4a, 1003,
+        "binary frame outside fragmentation triggers 1003")
+    rawbuf_free(f4a)
+
+    let mut f4b = rawbuf_new(64)
+    f4b = tcdh_append_ws_frame(f4b, false, 0x1, "part1", true, 0x01020304)
+    f4b = tcdh_append_ws_frame(f4b, true, 0x2, "bin", true, 0x05060708)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f4b, 1002,
+        "binary frame during fragmentation triggers 1002")
+    rawbuf_free(f4b)
+
+    // 5. Cumulative fragmented message exceeding unified max byte limit (40 + 30 > 64) -> 1009
+    let (mut s5, mut rx5) = match tcdh_ws_connect_browser(mut srv_small, run_small) {
+        Ok(p) => p,
+        Err(e) => {
+            tcdh_assert(false, "ws connect (test 5): " + e)
+            return
+        },
+    }
+    let mut f5a = rawbuf_new(64)
+    f5a = tcdh_append_ws_frame(f5a, false, 0x1, "0123456789012345678901234567890123456789", true, 0x13579BDF)
+    tcdh_tcp_write_rawbuf(mut s5, f5a)
+    rawbuf_free(f5a)
+    srv_small.poll_once(10)
+    let mut f5b = rawbuf_new(64)
+    f5b = tcdh_append_ws_frame(f5b, true, 0x0, "abcdefghijklmnopqrstuvwxyz0123", true, 0x2468ACE0)
+    tcdh_tcp_write_rawbuf(mut s5, f5b)
+    rawbuf_free(f5b)
+    srv_small.poll_once(10)
+    let (rx5_out, fr5) = tcdh_ws_read_frame(mut srv_small, mut s5, rx5)
+    rx5 = rx5_out
+    tcdh_assert(fr5.opcode == 0x8 && fr5.close_reply_len == 2, "cumulative oversized frag returns Close frame")
+    let code5: u16 = ((fr5.close_reply_b0 as u16) << 8) | (fr5.close_reply_b1 as u16)
+    tcdh_assert(code5 == 1009, "cumulative fragmented payload exceeding cap triggers 1009")
+    rawbuf_free(rx5)
+    s5.close()
+    srv_small.poll_once(5)
+
+    // 6. Full-cap single frame (exact 64-byte payload + 6-byte header = 70 wire bytes)
+    //    pipelined with a Ping frame in the same TCP write must succeed without false 1009
+    let full_cap_payload = "{\"id\":64,\"method\":\"Browser.getVersion\",\"params\":{}}             "
+    tcdh_assert(byte_len(full_cap_payload) == 64, "full-cap payload is exactly 64 bytes")
+    let (mut s6, mut rx6) = match tcdh_ws_connect_browser(mut srv_small, run_small) {
+        Ok(p) => p,
+        Err(e) => {
+            tcdh_assert(false, "ws connect (test 6): " + e)
+            return
+        },
+    }
+    let mut f6 = rawbuf_new(128)
+    f6 = tcdh_append_ws_frame(f6, true, 0x1, full_cap_payload, true, 0x12344321)
+    f6 = tcdh_append_ws_frame(f6, true, 0x9, "ok", true, 0x56788765)
+    tcdh_tcp_write_rawbuf(mut s6, f6)
+    rawbuf_free(f6)
+    srv_small.poll_once(10)
+    let (rx6a, fr6a) = tcdh_ws_read_frame(mut srv_small, mut s6, rx6)
+    rx6 = rx6a
+    tcdh_assert(
+        fr6a.opcode == 0x1 && str_contains(fr6a.payload_text, "\"id\":64") &&
+        str_contains(fr6a.payload_text, "KovaUI/0.4.5-dev"),
+        "full-cap single text frame succeeds and produces CDP response",
+    )
+    let (rx6b, fr6b) = tcdh_ws_read_frame(mut srv_small, mut s6, rx6)
+    rx6 = rx6b
+    tcdh_assert(fr6b.opcode == 0xA && fr6b.payload_text == "ok",
+        "pipelined Ping after full-cap single frame receives Pong")
+    rawbuf_free(rx6)
+    s6.close()
+    srv_small.poll_once(5)
+
+    // 7a. Complete single frame 1 byte over cap (65 bytes, wire len 71 <= 64 + 14) -> 1009
+    let mut f7a = rawbuf_new(128)
+    f7a = tcdh_append_ws_frame(f7a, true, 0x1, full_cap_payload + " ", true, 0x99887766)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f7a, 1009,
+        "single text frame 1 byte over cap triggers 1009")
+    rawbuf_free(f7a)
+
+    // 7b. Incomplete oversized frame exceeding cap + header headroom (8 + 72 = 80 > 78) -> 1009
+    let mut f7b = rawbuf_new(128)
+    f7b = tcdh_append_ws_incomplete_16bit_frame(f7b, 0x1, 200, 72, 0x44332211)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f7b, 1009,
+        "incomplete oversized frame in rx_buf triggers 1009")
+    rawbuf_free(f7b)
+
+    // 8. RFC 6455 mask & control-frame invariants remain enforced by real server
+    let mut f8a = rawbuf_new(64)
+    f8a = tcdh_append_ws_frame(f8a, true, 0x1, "{\"id\":8}", false, 0)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f8a, 1002,
+        "unmasked client text frame rejected with 1002")
+    rawbuf_free(f8a)
+
+    let mut f8b = rawbuf_new(64)
+    f8b = tcdh_append_ws_frame(f8b, false, 0x9, "ping", true, 0x12345678)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f8b, 1002,
+        "fragmented ping control frame rejected with 1002")
+    rawbuf_free(f8b)
+
+    let mut f8c = rawbuf_new(256)
+    let big_ping = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345"
+    f8c = tcdh_append_ws_frame(f8c, true, 0x9, big_ping, true, 0x87654321)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f8c, 1002,
+        "control frame > 125 bytes rejected with 1002")
+    rawbuf_free(f8c)
+
+    // 9. Valid fragmented text message with interleaved Ping & Pong -> Pong + exactly one CDP response
+    let (mut s9, mut rx9) = match tcdh_ws_connect_browser(mut srv_small, run_small) {
+        Ok(p) => p,
+        Err(e) => {
+            tcdh_assert(false, "ws connect (test 9): " + e)
+            return
+        },
+    }
+    let mut f9 = rawbuf_new(256)
+    f9 = tcdh_append_ws_frame(f9, false, 0x1, "{\"id\":77,", true, 0x11111111)
+    f9 = tcdh_append_ws_frame(f9, true, 0x9, "hb", true, 0x22222222)
+    f9 = tcdh_append_ws_frame(f9, true, 0xA, "ack", true, 0x33333333)
+    f9 = tcdh_append_ws_frame(f9, false, 0x0, "\"method\":\"Browser.getVersion\",", true, 0x44444444)
+    f9 = tcdh_append_ws_frame(f9, true, 0x0, "\"params\":{}}", true, 0x55555555)
+    tcdh_tcp_write_rawbuf(mut s9, f9)
+    rawbuf_free(f9)
+    srv_small.poll_once(10)
+
+    let (rx9a, fr9a) = tcdh_ws_read_frame(mut srv_small, mut s9, rx9)
+    rx9 = rx9a
+    tcdh_assert(fr9a.opcode == 0xA && fr9a.payload_text == "hb",
+        "interleaved Ping handled during text fragmentation")
+    let (rx9b, fr9b) = tcdh_ws_read_frame(mut srv_small, mut s9, rx9)
+    rx9 = rx9b
+    tcdh_assert(
+        fr9b.opcode == 0x1 && str_contains(fr9b.payload_text, "\"id\":77") &&
+        str_contains(fr9b.payload_text, "KovaUI/0.4.5-dev"),
+        "valid fragmented text message yields expected CDP response",
+    )
+    // Send follow-up Ping to confirm no second duplicate CDP response was emitted
+    let mut f9_check = rawbuf_new(32)
+    f9_check = tcdh_append_ws_frame(f9_check, true, 0x9, "after", true, 0x66667777)
+    tcdh_tcp_write_rawbuf(mut s9, f9_check)
+    rawbuf_free(f9_check)
+    srv_small.poll_once(10)
+    let (rx9c, fr9c) = tcdh_ws_read_frame(mut srv_small, mut s9, rx9)
+    rx9 = rx9c
+    tcdh_assert(fr9c.opcode == 0xA && fr9c.payload_text == "after",
+        "valid fragmented text message produces exactly one CDP response")
+    rawbuf_free(rx9)
+    s9.close()
+    srv_small.poll_once(5)
+
+    // 10. Interleaved Close control frame mid-fragmentation cleanly echoes 1000 and closes
+    let mut f10 = rawbuf_new(128)
+    f10 = tcdh_append_ws_frame(f10, false, 0x1, "{\"id\":88,", true, 0x66666666)
+    let close_sb = sb_new()
+    sb_byte(close_sb, 0x03)
+    sb_byte(close_sb, 0xE8)
+    let close_payload = sb_finish_binary(close_sb)
+    f10 = tcdh_append_ws_frame(f10, true, 0x8, close_payload, true, 0x77777777)
+    tcdh_ws_send_and_expect_close(mut srv_small, run_small, f10, 1000,
+        "close control frame mid-fragmentation echoes 1000")
+    rawbuf_free(f10)
+
+    // Part B: Default 16 MiB server verifying 64-bit oversized header classification (1002 vs 1003 vs 1009)
+    let run_full = "run_ws_frag_full_0001"
+    let mut srv_full = match tcdh_start_test_dev_host(root, run_full, WS_MAX_MESSAGE_BYTES) {
+        Ok(s) => s,
+        Err(e) => {
+            tcdh_assert(false, "dev_host_server_start (full) failed: " + e)
+            return
+        },
+    }
+    defer srv_full.shutdown()
+
+    // 11a. !in_frag, text (0x1), 64-bit len > 16 MiB (MSB=0) -> 1009
+    let mut f11a = rawbuf_new(32)
+    f11a = tcdh_append_ws_64bit_header(f11a, 0x1, 16777217, 0x11112222)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11a, 1009,
+        "64-bit text frame payload > 16 MiB triggers 1009")
+    rawbuf_free(f11a)
+
+    // 11b. !in_frag, text (0x1), 64-bit len with MSB=1 -> 1002
+    let mut f11b = rawbuf_new(32)
+    f11b = tcdh_append_ws_64bit_header(f11b, 0x1, (1 as u64 << 63) | 1, 0x33334444)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11b, 1002,
+        "64-bit frame length with MSB=1 triggers 1002")
+    rawbuf_free(f11b)
+
+    // 11c. in_frag, second text (0x1) with 64-bit len > 16 MiB -> 1002 (NOT 1009)
+    let mut f11c = rawbuf_new(64)
+    f11c = tcdh_append_ws_frame(f11c, false, 0x1, "part1", true, 0x11110000)
+    f11c = tcdh_append_ws_64bit_header(f11c, 0x1, 16777217, 0x22220000)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11c, 1002,
+        "64-bit text frame during active fragmentation triggers 1002")
+    rawbuf_free(f11c)
+
+    // 11d. !in_frag, orphan continuation (0x0) with 64-bit len > 16 MiB -> 1002 (NOT 1009)
+    let mut f11d = rawbuf_new(32)
+    f11d = tcdh_append_ws_64bit_header(f11d, 0x0, 16777217, 0x55556666)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11d, 1002,
+        "64-bit orphan continuation frame triggers 1002")
+    rawbuf_free(f11d)
+
+    // 11e. !in_frag, binary (0x2) with 64-bit len > 16 MiB -> 1003 (NOT 1009)
+    let mut f11e = rawbuf_new(32)
+    f11e = tcdh_append_ws_64bit_header(f11e, 0x2, 16777217, 0x77778888)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11e, 1003,
+        "64-bit binary frame outside fragmentation triggers 1003")
+    rawbuf_free(f11e)
+
+    // 11f. in_frag, continuation (0x0) with 64-bit len > 16 MiB -> 1009
+    let mut f11f = rawbuf_new(64)
+    f11f = tcdh_append_ws_frame(f11f, false, 0x1, "part1", true, 0x99990000)
+    f11f = tcdh_append_ws_64bit_header(f11f, 0x0, 16777217, 0xAAAA0000)
+    tcdh_ws_send_and_expect_close(mut srv_full, run_full, f11f, 1009,
+        "64-bit continuation frame during fragmentation triggers 1009")
+    rawbuf_free(f11f)
+}
+
 fn tcdh_run_all() -> void {
     tcdh_test_string_buffer()
     tcdh_test_byte_slicing()
@@ -719,6 +1262,7 @@ fn tcdh_run_all() -> void {
     tcdh_test_fast_refresh_and_lifecycle_adapter()
     tcdh_test_router_and_all_cdp_handlers()
     tcdh_test_cdp_suite_lifecycle_and_buffers()
+    tcdh_test_ws_fragmentation_and_limits()
     println("[PASS] test_cdp_dev_host.kova: all Pure-Kova CDP & Dev-Host checks passed")
 }
 
