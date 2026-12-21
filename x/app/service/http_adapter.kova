@@ -5,6 +5,7 @@ package x.app.service.http_adapter
 
 import std.collections.{Vec}
 import std.bytes.{Bytes}
+import std.crypto.{ct_eq}
 import std.fmt.{fmt_i64}
 import std.http.{HttpClientConn, HttpMethod, HttpStatus, HttpResponse, header_value}
 import std.json.{JsonBuilder, JsonCursor}
@@ -164,7 +165,7 @@ pub fn extract_call_context(
         let Some(tok) = tok_opt else {
             return Err(encode_protocol_error_response(401, "Unauthorized", "expected Bearer token", expected_major))
         }
-        if tok != auth.expected_token {
+        if !ct_eq(tok, auth.expected_token) {
             return Err(encode_protocol_error_response(401, "Unauthorized", "invalid Bearer token", expected_major))
         }
     }
@@ -276,6 +277,11 @@ pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i6
             DeliveryError.response_lost(resp.status, "empty HTTP response body")
         ))
     }
+    if resp.status < 100 || resp.status > 599 {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.malformed_response(resp.status, "invalid HTTP status code")
+        ))
+    }
     let body = resp.body_text() catch {
         return Err(HttpEnvelopeErr.Delivery(
             DeliveryError.malformed_response(resp.status, "could not decode HTTP response body as text")
@@ -290,8 +296,12 @@ pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i6
     let mut has_ok = false
     let mut ok_val = false
     let mut kind = ""
+    let mut has_code = false
     let mut code = ""
+    let mut has_message = false
     let mut message = ""
+    let mut has_retryable = false
+    let mut retryable_val = false
     let mut data_raw = ""
     let mut resp_major: i64 = expected_major
     let mut has_major = false
@@ -329,12 +339,21 @@ pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i6
                     DeliveryError.malformed_response(resp.status, "invalid 'code' field")
                 ))
             }
+            has_code = true
         } else if key == "message" {
             message = cursor.read_string() catch {
                 return Err(HttpEnvelopeErr.Delivery(
                     DeliveryError.malformed_response(resp.status, "invalid 'message' field")
                 ))
             }
+            has_message = true
+        } else if key == "retryable" {
+            retryable_val = cursor.read_bool() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'retryable' field")
+                ))
+            }
+            has_retryable = true
         } else if key == "data" {
             data_raw = cursor.read_raw_value() catch {
                 return Err(HttpEnvelopeErr.Delivery(
@@ -366,6 +385,11 @@ pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i6
         ))
     }
     if ok_val {
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "non-2xx HTTP status for ok response")
+            ))
+        }
         if byte_len(data_raw) == 0 {
             return Err(HttpEnvelopeErr.Delivery(
                 DeliveryError.malformed_response(resp.status, "missing 'data' field in ok response")
@@ -374,7 +398,29 @@ pub fn decode_http_response_envelope(move resp: HttpResponse, expected_major: i6
         return Ok(data_raw)
     }
     if kind == "business" {
-        return Err(HttpEnvelopeErr.Biz(ServiceError.from_code(code, message)))
+        if !has_code || byte_len(code) == 0 {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "missing 'code' field in business error response")
+            ))
+        }
+        if !has_message {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "missing 'message' field in business error response")
+            ))
+        }
+        if !has_retryable {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "missing 'retryable' field in business error response")
+            ))
+        }
+        let base = ServiceError.from_code(code, message)
+        let biz_err = ServiceError {
+            kind: base.kind,
+            code: code,
+            message: message,
+            retryable: retryable_val,
+        }
+        return Err(HttpEnvelopeErr.Biz(biz_err))
     }
     if resp.status == 401 {
         return Err(HttpEnvelopeErr.Biz(ServiceError.permission_denied(message)))
@@ -420,4 +466,188 @@ pub fn send_loopback_http(
     }
     conn.close()
     return Ok(resp)
+}
+
+fn test_make_http_response(status: i64, body: String) -> HttpResponse {
+    let bytes = Bytes.from_str(body) catch {
+        assert_msg(false, "cannot allocate test HTTP response body")
+        return HttpResponse.binary(HttpStatus.custom(500), "application/json", Bytes.new())
+    }
+    return HttpResponse.binary(HttpStatus.custom(builtin.lossy_to[u16](status)), "application/json", move bytes)
+}
+
+@test("bearer token auth handles matching, different-length, and different-prefix tokens")
+fn test_bearer_token_constant_time_auth() -> void {
+    let ctx = CallContext.create("alice", "v1", "trace-1", "req-1", "", 1000, 10, 1)
+    let mut principals = Vec[String].new()
+    principals.push("alice")
+    let mut policy = HttpAuthPolicy.bearer_with_principals("secret-token-1234", move principals)
+
+    // Exact match succeeds
+    let ok_headers = build_http_request_headers(ctx, "secret-token-1234")
+    match extract_call_context(ok_headers, 2, 1, mut policy, 1024) {
+        .Ok(parsed) => { assert_msg(parsed.principal == "alice", "matching bearer token succeeds") },
+        .Err(_) => { assert_msg(false, "expected exact bearer token match to succeed") },
+    }
+
+    // Shorter prefix rejected with 401
+    let short_headers = build_http_request_headers(ctx, "secret-token")
+    match extract_call_context(short_headers, 2, 1, mut policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "shorter prefix token must return 401") },
+    }
+
+    // Longer token with matching prefix rejected with 401
+    let long_headers = build_http_request_headers(ctx, "secret-token-1234-extra")
+    match extract_call_context(long_headers, 2, 1, mut policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "longer token with matching prefix must return 401") },
+    }
+
+    // Same length, different prefix rejected with 401
+    let diff_prefix_headers = build_http_request_headers(ctx, "Xecret-token-1234")
+    match extract_call_context(diff_prefix_headers, 2, 1, mut policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "different-prefix same-length token must return 401") },
+    }
+
+    // Same length, different suffix rejected with 401
+    let diff_suffix_headers = build_http_request_headers(ctx, "secret-token-1235")
+    match extract_call_context(diff_suffix_headers, 2, 1, mut policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "different-suffix same-length token must return 401") },
+    }
+
+    // Empty Bearer token rejected with 401
+    let empty_tok_headers = HEADER_PROTOCOL_MAJOR + ": 1\r\n" + HEADER_AUTHORIZATION + ": Bearer \r\n" + HEADER_PRINCIPAL + ": alice\r\n"
+    match extract_call_context(empty_tok_headers, 2, 1, mut policy, 1024) {
+        .Err(resp) => { assert_eq(resp.status, 401) },
+        .Ok(_) => { assert_msg(false, "empty bearer token must return 401") },
+    }
+}
+
+@test("decode_http_response_envelope enforces 2xx for ok=true and rejects invalid status")
+fn test_decode_ok_envelope_status_bounds() -> void {
+    // 200 + ok=true -> Ok
+    let ok_200 = test_make_http_response(200, "{\"ok\":true,\"protocol_major\":1,\"data\":{\"v\":42}}")
+    match decode_http_response_envelope(move ok_200, 1) {
+        .Ok(data) => { assert_msg(data == "{\"v\":42}", "200 ok=true decodes data") },
+        .Err(_) => { assert_msg(false, "expected 200 ok=true to succeed") },
+    }
+
+    // 201 + ok=true -> Ok
+    let ok_201 = test_make_http_response(201, "{\"ok\":true,\"protocol_major\":1,\"data\":{\"created\":true}}")
+    match decode_http_response_envelope(move ok_201, 1) {
+        .Ok(data) => { assert_msg(data == "{\"created\":true}", "201 ok=true decodes data") },
+        .Err(_) => { assert_msg(false, "expected 201 ok=true to succeed") },
+    }
+
+    // 500 + ok=true -> DeliveryError (MalformedResponse), never Ok
+    let err_500_ok = test_make_http_response(500, "{\"ok\":true,\"protocol_major\":1,\"data\":{\"v\":42}}")
+    match decode_http_response_envelope(move err_500_ok, 1) {
+        .Err(.Delivery(d)) => {
+            assert_msg(d.code == "MalformedResponse", "500 ok=true must be MalformedResponse")
+            assert_eq(d.status_code, 500)
+        },
+        _ => { assert_msg(false, "expected DeliveryError for 500 + ok=true") },
+    }
+
+    // 199 + ok=true and 300 + ok=true -> DeliveryError (MalformedResponse)
+    let err_199_ok = test_make_http_response(199, "{\"ok\":true,\"protocol_major\":1,\"data\":{}}")
+    match decode_http_response_envelope(move err_199_ok, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "199 ok=true rejected") },
+        _ => { assert_msg(false, "expected DeliveryError for 199 + ok=true") },
+    }
+    let err_300_ok = test_make_http_response(300, "{\"ok\":true,\"protocol_major\":1,\"data\":{}}")
+    match decode_http_response_envelope(move err_300_ok, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "300 ok=true rejected") },
+        _ => { assert_msg(false, "expected DeliveryError for 300 + ok=true") },
+    }
+
+    // Illegal HTTP status (0 and 600) -> DeliveryError
+    let err_status_0 = test_make_http_response(0, "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"Internal\",\"message\":\"boom\",\"retryable\":false}")
+    match decode_http_response_envelope(move err_status_0, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "status 0 rejected as delivery error") },
+        _ => { assert_msg(false, "expected DeliveryError for status 0") },
+    }
+    let err_status_600 = test_make_http_response(600, "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"Internal\",\"message\":\"boom\",\"retryable\":false}")
+    match decode_http_response_envelope(move err_status_600, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "status 600 rejected as delivery error") },
+        _ => { assert_msg(false, "expected DeliveryError for status 600") },
+    }
+}
+
+@test("decode_http_response_envelope preserves business retryable and rejects malformed fields")
+fn test_decode_business_retryable_and_malformed() -> void {
+    // Business error with retryable=true overrides default false for BudgetExceeded
+    let biz_retry_true = test_make_http_response(
+        429,
+        "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"BudgetExceeded\",\"message\":\"try later\",\"retryable\":true}"
+    )
+    match decode_http_response_envelope(move biz_retry_true, 1) {
+        .Err(.Biz(e)) => {
+            assert_msg(e.code == "BudgetExceeded", "code preserved")
+            assert_msg(e.message == "try later", "message preserved")
+            assert_msg(e.retryable, "retryable=true preserved from envelope")
+        },
+        _ => { assert_msg(false, "expected Biz error with retryable=true") },
+    }
+
+    // Business error with retryable=false overrides default true for Internal
+    let biz_retry_false = test_make_http_response(
+        500,
+        "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"Internal\",\"message\":\"fatal bug\",\"retryable\":false}"
+    )
+    match decode_http_response_envelope(move biz_retry_false, 1) {
+        .Err(.Biz(e)) => {
+            assert_msg(e.code == "Internal", "code preserved")
+            assert_msg(e.message == "fatal bug", "message preserved")
+            assert_msg(!e.retryable, "retryable=false preserved from envelope")
+        },
+        _ => { assert_msg(false, "expected Biz error with retryable=false") },
+    }
+
+    // Missing retryable field -> DeliveryError (MalformedResponse)
+    let missing_retryable = test_make_http_response(
+        400,
+        "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"InvalidArgument\",\"message\":\"bad input\"}"
+    )
+    match decode_http_response_envelope(move missing_retryable, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "missing retryable -> MalformedResponse") },
+        _ => { assert_msg(false, "expected DeliveryError when retryable is missing") },
+    }
+
+    // Wrong type for retryable field -> DeliveryError (MalformedResponse)
+    let bad_type_retryable = test_make_http_response(
+        400,
+        "{\"ok\":false,\"kind\":\"business\",\"protocol_major\":1,\"code\":\"InvalidArgument\",\"message\":\"bad input\",\"retryable\":\"true\"}"
+    )
+    match decode_http_response_envelope(move bad_type_retryable, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "MalformedResponse", "non-bool retryable -> MalformedResponse") },
+        _ => { assert_msg(false, "expected DeliveryError when retryable is non-bool") },
+    }
+
+    // Protocol mismatch still maps to DeliveryError (ProtocolMismatch)
+    let proto_mismatch = encode_protocol_error_response(426, "ProtocolMismatch", "version mismatch", 2)
+    match decode_http_response_envelope(move proto_mismatch, 1) {
+        .Err(.Delivery(d)) => { assert_msg(d.code == "ProtocolMismatch", "426 stays ProtocolMismatch") },
+        _ => { assert_msg(false, "expected ProtocolMismatch DeliveryError") },
+    }
+
+    // Existing HTTP status mappings for protocol errors preserved (401, 413, 404)
+    let proto_401 = encode_protocol_error_response(401, "Unauthorized", "denied", 1)
+    match decode_http_response_envelope(move proto_401, 1) {
+        .Err(.Biz(e)) => { assert_msg(e.code == "PermissionDenied", "401 -> PermissionDenied") },
+        _ => { assert_msg(false, "expected PermissionDenied for 401") },
+    }
+    let proto_413 = encode_protocol_error_response(413, "PayloadTooLarge", "too big", 1)
+    match decode_http_response_envelope(move proto_413, 1) {
+        .Err(.Biz(e)) => { assert_msg(e.code == "InvalidArgument", "413 -> InvalidArgument") },
+        _ => { assert_msg(false, "expected InvalidArgument for 413") },
+    }
+    let proto_404 = encode_protocol_error_response(404, "NotFound", "missing", 1)
+    match decode_http_response_envelope(move proto_404, 1) {
+        .Err(.Biz(e)) => { assert_msg(e.code == "NotFound", "404 -> NotFound") },
+        _ => { assert_msg(false, "expected NotFound for 404") },
+    }
 }
