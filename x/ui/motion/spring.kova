@@ -484,6 +484,8 @@ struct SpringValueState {
     policy: ReducedMotion = ReducedMotion.Animate,
     last_tick_ms: u64 = 0,
     timer: Option[TimerHandle] = None,
+    timer_gen: u64 = 0,
+    drive_gen: u64 = 0,
 }
 
 @pure
@@ -549,6 +551,7 @@ impl SpringValue {
     @no_suspend
     pub fn is_at_rest(self) -> bool { return self.load_st().at_rest }
 
+    @no_suspend
     pub fn set_reduced_motion(self, policy: ReducedMotion) -> void {
         let mut st = self.load_st()
         st.policy = policy
@@ -557,6 +560,7 @@ impl SpringValue {
             st.value = st.target
             st.velocity = 0.0
             st.at_rest = true
+            st.drive_gen += 1
         }
         self.store_st(st)
     }
@@ -580,6 +584,7 @@ impl SpringValue {
         self.store_st(st)
     }
 
+    @no_suspend
     pub fn snap_to(self, exact: f64) -> void {
         if spring_is_nan(exact) || spring_is_inf(exact) { return }
         let mut st = self.load_st()
@@ -588,6 +593,7 @@ impl SpringValue {
         st.target = clean
         st.velocity = 0.0
         st.at_rest = true
+        st.drive_gen += 1
         self.store_st(st)
     }
 
@@ -622,11 +628,13 @@ impl SpringValue {
     @no_suspend
     pub fn cancel_drive[C: UiClock](self, clock: C) -> void {
         let mut st = self.load_st()
+        st.drive_gen += 1
         if let Some(handle) = st.timer {
             clock.cancel(handle)
             st.timer = None
-            self.store_st(st)
+            st.timer_gen = 0
         }
+        self.store_st(st)
     }
 
     @no_suspend
@@ -634,21 +642,34 @@ impl SpringValue {
         self,
         clock: C,
         frame_ms: u64,
+        drive_gen: u64,
         on_sample:
         @no_suspend
         fn(f64) -> void,
     ) -> void {
         let mut st = self.load_st()
+        if st.drive_gen != drive_gen || st.at_rest {
+            if let Some(_) = st.timer {
+                if st.timer_gen == drive_gen {
+                    st.timer = None
+                    st.timer_gen = 0
+                    self.store_st(st)
+                }
+            }
+            return
+        }
         st.timer = None
+        st.timer_gen = 0
         let now = clock.now_ms()
         let elapsed = if now > st.last_tick_ms { now - st.last_tick_ms } else { frame_ms }
         st.last_tick_ms = now
         st = spring_advance_state(st, elapsed)
         if !st.at_rest && spring_is_finite(st.value) && spring_is_finite(st.velocity) {
             st.timer = Some(clock.schedule(frame_ms, || {
-                self.tick_scheduled(clock, frame_ms, on_sample)
+                self.tick_scheduled(clock, frame_ms, drive_gen, on_sample)
             },
             ))
+            st.timer_gen = drive_gen
         } else {
             st.at_rest = true
         }
@@ -670,6 +691,8 @@ impl SpringValue {
         let step_ms = if frame_interval_ms > 0 { frame_interval_ms } else { 16 }
         self.cancel_drive(clock)
         let mut st = self.load_st()
+        st.drive_gen += 1
+        let drive_gen = st.drive_gen
         st.target = spring_sanitize_finite(st.target, 0.0)
         if !spring_is_finite(st.value) || !spring_is_finite(st.velocity) {
             st.value = st.target
@@ -691,9 +714,10 @@ impl SpringValue {
         }
         st.last_tick_ms = clock.now_ms()
         st.timer = Some(clock.schedule(step_ms, || {
-            self.tick_scheduled(clock, step_ms, on_sample)
+            self.tick_scheduled(clock, step_ms, drive_gen, on_sample)
         },
         ))
+        st.timer_gen = drive_gen
         self.store_st(st)
     }
 
@@ -726,6 +750,18 @@ fn clamp_unit(value: f64) -> f64 {
 struct CompositeDriveState {
     last_tick_ms: u64 = 0,
     timer: Option[TimerHandle] = None,
+    timer_gen: u64 = 0,
+    drive_gen: u64 = 0,
+}
+
+@no_suspend
+fn composite_load_drive_st(drive_slot: i64) -> CompositeDriveState {
+    return unsafe { ptr_load[CompositeDriveState](drive_slot, 0) }
+}
+
+@no_suspend
+fn composite_store_drive_st(drive_slot: i64, st: CompositeDriveState) -> void {
+    unsafe { ptr_store[CompositeDriveState](drive_slot, 0, st) }
 }
 
 pub struct CompositeMotion {
@@ -778,12 +814,18 @@ impl CompositeMotion {
         self.opacity.is_at_rest()
     }
 
+    @no_suspend
     pub fn set_reduced_motion(self, policy: ReducedMotion) -> void {
         self.translate_x.set_reduced_motion(policy)
         self.translate_y.set_reduced_motion(policy)
         self.scale_x.set_reduced_motion(policy)
         self.scale_y.set_reduced_motion(policy)
         self.opacity.set_reduced_motion(policy)
+        if let.SnapImmediate = policy {
+            let mut st = composite_load_drive_st(self.drive_slot)
+            st.drive_gen += 1
+            composite_store_drive_st(self.drive_slot, st)
+        }
     }
 
     pub fn retarget(self, next: CompositePose) -> void {
@@ -794,12 +836,16 @@ impl CompositeMotion {
         self.opacity.set_target(clamp_unit(next.opacity))
     }
 
+    @no_suspend
     pub fn snap_to(self, exact: CompositePose) -> void {
         self.translate_x.snap_to(exact.translate_x)
         self.translate_y.snap_to(exact.translate_y)
         self.scale_x.snap_to(exact.scale_x)
         self.scale_y.snap_to(exact.scale_y)
         self.opacity.snap_to(clamp_unit(exact.opacity))
+        let mut st = composite_load_drive_st(self.drive_slot)
+        st.drive_gen += 1
+        composite_store_drive_st(self.drive_slot, st)
     }
 
     @no_suspend
@@ -814,12 +860,14 @@ impl CompositeMotion {
 
     @no_suspend
     pub fn cancel_drive[C: UiClock](self, clock: C) -> void {
-        let mut st = unsafe { ptr_load[CompositeDriveState](self.drive_slot, 0) }
+        let mut st = composite_load_drive_st(self.drive_slot)
+        st.drive_gen += 1
         if let Some(handle) = st.timer {
             clock.cancel(handle)
             st.timer = None
-            unsafe { ptr_store[CompositeDriveState](self.drive_slot, 0, st) }
+            st.timer_gen = 0
         }
+        composite_store_drive_st(self.drive_slot, st)
     }
 
     @no_suspend
@@ -827,23 +875,36 @@ impl CompositeMotion {
         self,
         clock: C,
         frame_ms: u64,
+        drive_gen: u64,
         on_pose:
         @no_suspend
         fn(CompositePose) -> void,
     ) -> void {
-        let mut st = unsafe { ptr_load[CompositeDriveState](self.drive_slot, 0) }
+        let mut st = composite_load_drive_st(self.drive_slot)
+        if st.drive_gen != drive_gen || self.is_at_rest() {
+            if let Some(_) = st.timer {
+                if st.timer_gen == drive_gen {
+                    st.timer = None
+                    st.timer_gen = 0
+                    composite_store_drive_st(self.drive_slot, st)
+                }
+            }
+            return
+        }
         st.timer = None
+        st.timer_gen = 0
         let now = clock.now_ms()
         let elapsed = if now > st.last_tick_ms { now - st.last_tick_ms } else { frame_ms }
         st.last_tick_ms = now
         let current = self.step_ms(elapsed)
         if !self.is_at_rest() {
             st.timer = Some(clock.schedule(frame_ms, || {
-                self.tick_scheduled(clock, frame_ms, on_pose)
+                self.tick_scheduled(clock, frame_ms, drive_gen, on_pose)
             },
             ))
+            st.timer_gen = drive_gen
         }
-        unsafe { ptr_store[CompositeDriveState](self.drive_slot, 0, st) }
+        composite_store_drive_st(self.drive_slot, st)
         on_pose(current)
     }
 
@@ -859,17 +920,21 @@ impl CompositeMotion {
     ) -> void {
         let step = if frame_interval_ms > 0 { frame_interval_ms } else { 16 }
         self.cancel_drive(clock)
+        let mut st = composite_load_drive_st(self.drive_slot)
+        st.drive_gen += 1
+        let drive_gen = st.drive_gen
         if self.is_at_rest() {
+            composite_store_drive_st(self.drive_slot, st)
             on_pose(self.pose())
             return
         }
-        let mut st = unsafe { ptr_load[CompositeDriveState](self.drive_slot, 0) }
         st.last_tick_ms = clock.now_ms()
         st.timer = Some(clock.schedule(step, || {
-            self.tick_scheduled(clock, step, on_pose)
+            self.tick_scheduled(clock, step, drive_gen, on_pose)
         },
         ))
-        unsafe { ptr_store[CompositeDriveState](self.drive_slot, 0, st) }
+        st.timer_gen = drive_gen
+        composite_store_drive_st(self.drive_slot, st)
     }
 
     pub fn destroy[C: UiClock](self, clock: C) -> void {
