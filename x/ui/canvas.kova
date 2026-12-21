@@ -407,24 +407,36 @@ impl CanvasStateRaw {
     fn emit_paragraph_outlines(mut self, owner: usize, ob_ptr: usize, ob_len: usize,
                                span_cnt: i64, wx: u64, wy: u64,
                                colors: []CanvasColor) -> Result[void, CanvasError] {
+        let _ = span_cnt
+        if ob_len == 0 {
+            self.tape_dirty = true
+            return Ok({})
+        }
+        if ob_ptr == 0 {
+            return Err(CanvasError.Backend)
+        }
+        // Pass 1: validate every span header, verb tag, and float payload within ob_len
+        // so truncated or unknown verbs never write forged or partial spans to self.tape.
+        let mut scan: usize = 0
+        while scan < ob_len {
+            if ob_len.wrapping_sub(scan) < 8 {
+                return Err(CanvasError.Backend)
+            }
+            let elem_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(scan.wrapping_add(4))), 0) }
+            scan = scan.wrapping_add(8)
+            scan = scan_paragraph_outline_span(ob_ptr, ob_len, scan, elem_cnt)?
+        }
+        // Pass 2: emit each validated span into self.tape.
         let mut cur: usize = 0
-        while cur.wrapping_add(8) <= ob_len {
+        while cur < ob_len {
+            if ob_len.wrapping_sub(cur) < 8 {
+                return Err(CanvasError.Backend)
+            }
             let sp_idx = builtin.to[i64](unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) })
             let elem_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur.wrapping_add(4))), 0) }
             cur = cur.wrapping_add(8)
             let block_start = cur
-            if span_cnt == 1 {
-                cur = ob_len
-            } else {
-                let mut ei: u32 = 0
-                while ei < elem_cnt && cur < ob_len {
-                    let vb = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) }
-                    cur = cur.wrapping_add(1)
-                    let nf: usize = if vb == 0 || vb == 1 { 8 } else if vb == 2 { 24 } else { 0 }
-                    cur = cur.wrapping_add(nf)
-                    ei = ei + 1
-                }
-            }
+            cur = scan_paragraph_outline_span(ob_ptr, ob_len, cur, elem_cnt)?
             let blen = cur.wrapping_sub(block_start)
             let c = if sp_idx >= 0 && sp_idx < colors.len() { colors[sp_idx] }
                     else { CanvasColor.rgba(0.0, 0.0, 0.0, 1.0) }
@@ -448,6 +460,16 @@ impl CanvasStateRaw {
         }
         self.tape_dirty = true
         return Ok({})
+    }
+
+    @io
+    fn copy_tape_bytes(self) -> Result[Bytes, CanvasError] {
+        let s = self.tape.as_slice()
+        let mut out = Bytes.try_with_capacity(s.len()) catch { return Err(CanvasError.OutOfMemory) }
+        if s.len() > 0 {
+            out.append_bytes(s) catch { return Err(CanvasError.OutOfMemory) }
+        }
+        return Ok(move out)
     }
 
     @io
@@ -590,6 +612,33 @@ fn cv_set_sample(owner: usize, pool_handle: PoolHandle[AnimSlot], value: f32) ->
     return unsafe { (*p).update_anim(pool_handle, value) }
 }
 
+fn scan_paragraph_outline_span(ob_ptr: usize, ob_len: usize, start: usize, elem_cnt: u32) -> Result[usize, CanvasError] {
+    let mut cur = start
+    let mut ei: u32 = 0
+    while ei < elem_cnt {
+        if cur >= ob_len {
+            return Err(CanvasError.Backend)
+        }
+        let vb = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) }
+        cur = cur.wrapping_add(1)
+        let nf: usize = if vb == 0 || vb == 1 {
+            8
+        } else if vb == 2 {
+            24
+        } else if vb == 3 {
+            0
+        } else {
+            return Err(CanvasError.Backend)
+        }
+        if ob_len.wrapping_sub(cur) < nf {
+            return Err(CanvasError.Backend)
+        }
+        cur = cur.wrapping_add(nf)
+        ei = ei + 1
+    }
+    return Ok(cur)
+}
+
 fn cv_rule_flag(rule: FillRule) -> u32 {
     let z: u32 = 0
     let o: u32 = 1
@@ -661,6 +710,12 @@ impl Canvas {
         let p = cv_state_ptr(self.handle)
         unsafe { (*p).apply_recording(rec) }?
         return self.repaint()
+    }
+
+    @io
+    pub fn tape_bytes_copy(self) -> Result[Bytes, CanvasError] {
+        let p = cv_state_ptr(self.handle)
+        return unsafe { (*p).copy_tape_bytes() }
     }
 
     @io
@@ -958,6 +1013,32 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         return unsafe {
             (*p).emit_paragraph_outlines(self.handle, ob_ptr, ob_len, span_cnt, self.word(x), self.word(y), colors)
+        }
+    }
+
+    @io
+    pub fn draw_paragraph_outline_bytes(self, outline: []u8, span_cnt: i64,
+                                        x: CanvasValue, y: CanvasValue,
+                                        colors: []CanvasColor) -> Result[void, CanvasError] {
+        if outline.len() == 0 { return Ok({}) }
+        let n = outline.len()
+        let mut buf = PinnedBuffer[u8].try_zeroed(n, 0) catch { return Err(CanvasError.OutOfMemory) }
+        let mut i: i64 = 0
+        while i < n {
+            buf.set(i, outline[i]) catch { return Err(CanvasError.Backend) }
+            i = i + 1
+        }
+        let p = cv_state_ptr(self.handle)
+        return unsafe {
+            (*p).emit_paragraph_outlines(
+                self.handle,
+                buf.ptr_addr(),
+                builtin.lossy_to[usize](n),
+                span_cnt,
+                self.word(x),
+                self.word(y),
+                colors,
+            )
         }
     }
 

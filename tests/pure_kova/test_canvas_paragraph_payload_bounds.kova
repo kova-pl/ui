@@ -1,0 +1,351 @@
+//! Regression & bounds-safety test suite for `CanvasStateRaw.emit_paragraph_outlines` (`PR-02`).
+//! Verifies:
+//! 1. Truncated cubic verb (`vb == 2`) with only 5 bytes remaining returns `Err(CanvasError.Backend)`
+//!    without writing forged or partial spans to `self.tape` (for both single-span and multi-span).
+//! 2. Truncated move (`vb == 0`), line (`vb == 1`), missing verb for `elem_cnt`, and truncated
+//!    8-byte span headers return `Err(CanvasError.Backend)` without mutating `self.tape`.
+//! 3. Unknown verb tags (`vb == 4`, `vb == 255`) return `Err(CanvasError.Backend)` without
+//!    mutating `self.tape`.
+//! 4. Multi-span rejection is atomic: a valid span 0 followed by a truncated or unknown-verb
+//!    span 1 returns `Err(CanvasError.Backend)` and leaves `self.tape` completely unchanged.
+//! 5. Valid multi-span outlines using move (`0`), line (`1`), cubic (`2`), and close (`3`) verbs
+//!    emit exact `OP_DRAW_PARAGRAPH_SPAN` payloads, preserve span boundaries for the next span
+//!    and subsequent tape commands, and pass analytical damage & hit-testing.
+
+package main
+
+import std.bytes.{Bytes}
+import x.infra.render.damage.{compute_initial_tape_damage_slice}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_RECT,
+    TapeRect,
+    encode_literal_word,
+    tape_push_u32,
+    tape_read_u32_slice,
+}
+import x.ui.canvas.{
+    Canvas,
+    CanvasColor,
+    CanvasError,
+    CanvasValue,
+    FillRule,
+}
+
+@io
+fn push_u32_le(mut buf: Bytes, v: u32) -> void {
+    assert_msg(tape_push_u32(mut buf, v).is_ok(), "push u32")
+}
+
+@io
+fn push_f32_le(mut buf: Bytes, v: f32) -> void {
+    push_u32_le(mut buf, builtin.bitcast[u32](v))
+}
+
+@io
+fn push_span_header(mut buf: Bytes, sp_idx: u32, elem_cnt: u32) -> void {
+    push_u32_le(mut buf, sp_idx)
+    push_u32_le(mut buf, elem_cnt)
+}
+
+@io
+fn push_move(mut buf: Bytes, x: f32, y: f32) -> void {
+    buf.push_byte(0) catch { assert_msg(false, "push move verb"); return }
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+}
+
+@io
+fn push_line(mut buf: Bytes, x: f32, y: f32) -> void {
+    buf.push_byte(1) catch { assert_msg(false, "push line verb"); return }
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+}
+
+@io
+fn push_cubic(mut buf: Bytes, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) -> void {
+    buf.push_byte(2) catch { assert_msg(false, "push cubic verb"); return }
+    push_f32_le(mut buf, c1x)
+    push_f32_le(mut buf, c1y)
+    push_f32_le(mut buf, c2x)
+    push_f32_le(mut buf, c2y)
+    push_f32_le(mut buf, x)
+    push_f32_le(mut buf, y)
+}
+
+@io
+fn push_close(mut buf: Bytes) -> void {
+    buf.push_byte(3) catch { assert_msg(false, "push close verb"); return }
+}
+
+fn assert_slice_eq(actual: []u8, expected: []u8, label: String) -> void {
+    assert_msg(actual.len() == expected.len(), label + ": length mismatch")
+    let mut i: i64 = 0
+    while i < expected.len() {
+        assert_msg(actual[i] == expected[i], label + ": byte mismatch")
+        i = i + 1
+    }
+}
+
+fn read_u32_checked(s: []u8, pos: i64, label: String) -> u32 {
+    let v = tape_read_u32_slice(s, pos) catch {
+        assert_msg(false, label)
+        return 0
+    }
+    return v
+}
+
+@io
+fn assert_backend_err_and_tape_unchanged(
+    outline: []u8,
+    span_cnt: i64,
+    with_prefix: bool,
+    label: String,
+) -> void {
+    let cv = Canvas.create(64, 64) catch { assert_msg(false, label + ": create canvas"); return }
+    defer cv.destroy()
+    let ctx = cv.context()
+    if with_prefix {
+        ctx.begin_path()
+        ctx.rect(
+            CanvasValue.literal(1.0),
+            CanvasValue.literal(2.0),
+            CanvasValue.literal(10.0),
+            CanvasValue.literal(12.0),
+        )
+    }
+    let before = cv.tape_bytes_copy() catch { assert_msg(false, label + ": tape before"); return }
+    let colors: [2]CanvasColor = [
+        CanvasColor.rgba(1.0, 0.0, 0.0, 1.0),
+        CanvasColor.rgba(0.0, 0.0, 1.0, 1.0),
+    ]
+    match ctx.draw_paragraph_outline_bytes(
+        outline,
+        span_cnt,
+        CanvasValue.literal(4.0),
+        CanvasValue.literal(6.0),
+        colors[0..2],
+    ) {
+        Err(CanvasError.Backend) => {},
+        _ => assert_msg(false, label + ": expected Err(CanvasError.Backend)"),
+    }
+    let after = cv.tape_bytes_copy() catch { assert_msg(false, label + ": tape after"); return }
+    assert_slice_eq(after.as_slice(), before.as_slice(), label + ": tape mutated on error")
+}
+
+// Truncated cubic verb (`vb == 2`) with only 5 bytes remaining must fail with Backend
+// and leave the tape completely untouched for both multi-span and single-span calls.
+@io
+fn test_cubic_verb_only_five_bytes_remaining_rejected() -> void {
+    let mut outline = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc cubic5"); return }
+    push_span_header(mut outline, 0, 1)
+    outline.push_byte(2) catch { assert_msg(false, "push vb=2"); return }
+    let tail: [5]u8 = [0x11, 0x22, 0x33, 0x44, 0x55]
+    outline.append_bytes(tail[0..5]) catch { assert_msg(false, "append 5B tail"); return }
+
+    assert_backend_err_and_tape_unchanged(outline.as_slice(), 2, false, "vb==2 5B multi-span empty")
+    assert_backend_err_and_tape_unchanged(outline.as_slice(), 2, true, "vb==2 5B multi-span prefix")
+    assert_backend_err_and_tape_unchanged(outline.as_slice(), 1, false, "vb==2 5B single-span empty")
+}
+
+// Truncated move (`vb == 0`) and line (`vb == 1`) payloads (7 bytes remaining), missing verbs
+// for declared `elem_cnt`, and truncated 8-byte span headers must all return Backend.
+@io
+fn test_truncated_move_line_elem_cnt_and_header_rejected() -> void {
+    // vb == 0 with only 7 bytes remaining
+    let mut move_trunc = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc move7"); return }
+    push_span_header(mut move_trunc, 0, 1)
+    move_trunc.push_byte(0) catch { assert_msg(false, "push vb=0"); return }
+    let seven: [7]u8 = [1, 2, 3, 4, 5, 6, 7]
+    move_trunc.append_bytes(seven[0..7]) catch { assert_msg(false, "append 7B"); return }
+    assert_backend_err_and_tape_unchanged(move_trunc.as_slice(), 2, false, "vb==0 7B trunc")
+
+    // vb == 1 with only 7 bytes remaining
+    let mut line_trunc = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc line7"); return }
+    push_span_header(mut line_trunc, 0, 1)
+    line_trunc.push_byte(1) catch { assert_msg(false, "push vb=1"); return }
+    line_trunc.append_bytes(seven[0..7]) catch { assert_msg(false, "append 7B line"); return }
+    assert_backend_err_and_tape_unchanged(line_trunc.as_slice(), 2, false, "vb==1 7B trunc")
+
+    // elem_cnt == 2 but only 1 close verb present
+    let mut short_cnt = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc short_cnt"); return }
+    push_span_header(mut short_cnt, 0, 2)
+    push_close(mut short_cnt)
+    assert_backend_err_and_tape_unchanged(short_cnt.as_slice(), 2, false, "elem_cnt exceeds bytes")
+
+    // Truncated 8-byte header (5 bytes total)
+    let hdr_trunc: [5]u8 = [0, 0, 0, 0, 1]
+    assert_backend_err_and_tape_unchanged(hdr_trunc[0..5], 2, false, "truncated 5B header")
+}
+
+// Unknown verb tags (`vb == 4`, `vb == 255`) must be rejected immediately with Backend
+// without emitting any forged span to `self.tape`.
+@io
+fn test_unknown_verb_rejected() -> void {
+    // Unknown vb == 4 as first verb
+    let mut unk4 = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc unk4"); return }
+    push_span_header(mut unk4, 0, 1)
+    unk4.push_byte(4) catch { assert_msg(false, "push vb=4"); return }
+    push_f32_le(mut unk4, 1.0)
+    push_f32_le(mut unk4, 2.0)
+    assert_backend_err_and_tape_unchanged(unk4.as_slice(), 2, false, "unknown vb==4 multi-span")
+    assert_backend_err_and_tape_unchanged(unk4.as_slice(), 1, false, "unknown vb==4 single-span")
+
+    // Valid move followed by unknown vb == 255
+    let mut unk255 = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc unk255"); return }
+    push_span_header(mut unk255, 0, 2)
+    push_move(mut unk255, 2.0, 3.0)
+    unk255.push_byte(255) catch { assert_msg(false, "push vb=255"); return }
+    assert_backend_err_and_tape_unchanged(unk255.as_slice(), 2, true, "unknown vb==255 after move")
+}
+
+// Multi-span failure after a valid first span must NOT leak span 0 into `self.tape`.
+@io
+fn test_second_span_truncated_or_unknown_is_atomic() -> void {
+    // Span 0 valid (move + close), Span 1 has vb == 2 with only 5 bytes remaining.
+    let mut buf_trunc = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc atomic trunc"); return }
+    push_span_header(mut buf_trunc, 0, 2)
+    push_move(mut buf_trunc, 1.0, 1.0)
+    push_close(mut buf_trunc)
+    push_span_header(mut buf_trunc, 1, 1)
+    buf_trunc.push_byte(2) catch { assert_msg(false, "push span1 vb=2"); return }
+    let five: [5]u8 = [0xaa, 0xbb, 0xcc, 0xdd, 0xee]
+    buf_trunc.append_bytes(five[0..5]) catch { assert_msg(false, "append span1 5B"); return }
+    assert_backend_err_and_tape_unchanged(buf_trunc.as_slice(), 2, true, "span0 valid + span1 vb==2 5B")
+
+    // Span 0 valid (move + close), Span 1 has unknown verb 7.
+    let mut buf_unk = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc atomic unk"); return }
+    push_span_header(mut buf_unk, 0, 2)
+    push_move(mut buf_unk, 1.0, 1.0)
+    push_close(mut buf_unk)
+    push_span_header(mut buf_unk, 1, 1)
+    buf_unk.push_byte(7) catch { assert_msg(false, "push span1 vb=7"); return }
+    assert_backend_err_and_tape_unchanged(buf_unk.as_slice(), 2, false, "span0 valid + span1 vb==7")
+
+    // Span 0 valid (move + close), followed by 4-byte truncated next-span header.
+    let mut buf_hdr = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc atomic hdr"); return }
+    push_span_header(mut buf_hdr, 0, 2)
+    push_move(mut buf_hdr, 1.0, 1.0)
+    push_close(mut buf_hdr)
+    push_u32_le(mut buf_hdr, 1)
+    assert_backend_err_and_tape_unchanged(buf_hdr.as_slice(), 2, false, "span0 valid + 4B trailing hdr")
+}
+
+// Valid multi-span outline with move (0), line (1), cubic (2), and close (3) verbs must
+// preserve exact verb encodings, advance cleanly to the next span payload, and keep
+// subsequent canvas commands intact for both analytical damage and hit-testing.
+@io
+fn test_valid_multi_span_and_next_payload_preserved() -> void {
+    // Build expected raw verb payloads for span 0 and span 1.
+    let mut span0_verbs = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc s0"); return }
+    push_move(mut span0_verbs, 2.0, 4.0)                          // 1 + 8 = 9B
+    push_line(mut span0_verbs, 12.0, 4.0)                         // 1 + 8 = 9B
+    push_cubic(mut span0_verbs, 14.0, 6.0, 14.0, 10.0, 12.0, 12.0) // 1 + 24 = 25B
+    push_close(mut span0_verbs)                                   // 1 + 0 = 1B
+    assert_eq(span0_verbs.len(), 44)
+
+    let mut span1_verbs = Bytes.try_with_capacity(32) catch { assert_msg(false, "alloc s1"); return }
+    push_move(mut span1_verbs, 20.0, 4.0)                         // 9B
+    push_line(mut span1_verbs, 28.0, 12.0)                        // 9B
+    push_close(mut span1_verbs)                                   // 1B
+    assert_eq(span1_verbs.len(), 19)
+
+    let mut outline = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc outline"); return }
+    push_span_header(mut outline, 0, 4)
+    outline.append_bytes(span0_verbs.as_slice()) catch { assert_msg(false, "append s0"); return }
+    push_span_header(mut outline, 1, 3)
+    outline.append_bytes(span1_verbs.as_slice()) catch { assert_msg(false, "append s1"); return }
+
+    let cv = Canvas.create(64, 64) catch { assert_msg(false, "create valid cv"); return }
+    defer cv.destroy()
+    let ctx = cv.context()
+    let colors: [2]CanvasColor = [
+        CanvasColor.rgba(0.25, 0.5, 0.75, 1.0),
+        CanvasColor.rgba(0.9, 0.1, 0.2, 0.8),
+    ]
+    let res = ctx.draw_paragraph_outline_bytes(
+        outline.as_slice(),
+        2,
+        CanvasValue.literal(3.0),
+        CanvasValue.literal(5.0),
+        colors[0..2],
+    )
+    assert_msg(res.is_ok(), "valid multi-span outline must succeed")
+
+    // Append a subsequent path command right after the paragraph spans.
+    ctx.begin_path()
+    ctx.rect(
+        CanvasValue.literal(40.0),
+        CanvasValue.literal(40.0),
+        CanvasValue.literal(10.0),
+        CanvasValue.literal(10.0),
+    )
+
+    let tape = cv.tape_bytes_copy() catch { assert_msg(false, "copy valid tape"); return }
+    let s = tape.as_slice()
+
+    // Verify Span 0 instruction header + 6 args + blen + verb payload.
+    let mut pos: i64 = 0
+    let hdr0 = read_u32_checked(s, pos, "span0 hdr")
+    assert_eq(hdr0 & 0xff, OP_DRAW_PARAGRAPH_SPAN)
+    assert_eq((hdr0 >> 8) & 0xff, 6)
+    pos = pos + 4
+    assert_eq(read_u32_checked(s, pos, "span0 wx"), builtin.lossy_to[u32](encode_literal_word(3.0) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 4, "span0 wy"), builtin.lossy_to[u32](encode_literal_word(5.0) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 8, "span0 r"), builtin.lossy_to[u32](encode_literal_word(0.25) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 12, "span0 g"), builtin.lossy_to[u32](encode_literal_word(0.5) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 16, "span0 b"), builtin.lossy_to[u32](encode_literal_word(0.75) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 20, "span0 a"), builtin.lossy_to[u32](encode_literal_word(1.0) & 0xffffffff))
+    pos = pos + 24
+    let blen0 = builtin.to[i64](read_u32_checked(s, pos, "span0 blen"))
+    assert_eq(blen0, 44)
+    pos = pos + 4
+    assert_slice_eq(s[pos..pos + blen0], span0_verbs.as_slice(), "span0 verb payload")
+    pos = pos + blen0
+
+    // Verify Span 1 starts cleanly at exact boundary after Span 0.
+    let hdr1 = read_u32_checked(s, pos, "span1 hdr")
+    assert_eq(hdr1 & 0xff, OP_DRAW_PARAGRAPH_SPAN)
+    assert_eq((hdr1 >> 8) & 0xff, 6)
+    pos = pos + 4
+    assert_eq(read_u32_checked(s, pos, "span1 wx"), builtin.lossy_to[u32](encode_literal_word(3.0) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 4, "span1 wy"), builtin.lossy_to[u32](encode_literal_word(5.0) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 8, "span1 r"), builtin.lossy_to[u32](encode_literal_word(0.9) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 12, "span1 g"), builtin.lossy_to[u32](encode_literal_word(0.1) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 16, "span1 b"), builtin.lossy_to[u32](encode_literal_word(0.2) & 0xffffffff))
+    assert_eq(read_u32_checked(s, pos + 20, "span1 a"), builtin.lossy_to[u32](encode_literal_word(0.8) & 0xffffffff))
+    pos = pos + 24
+    let blen1 = builtin.to[i64](read_u32_checked(s, pos, "span1 blen"))
+    assert_eq(blen1, 19)
+    pos = pos + 4
+    assert_slice_eq(s[pos..pos + blen1], span1_verbs.as_slice(), "span1 verb payload")
+    pos = pos + blen1
+
+    // Verify subsequent commands follow Span 1 cleanly.
+    let hdr_bp = read_u32_checked(s, pos, "begin_path hdr")
+    assert_eq(hdr_bp & 0xff, OP_BEGIN_PATH)
+    pos = pos + 4
+    let hdr_rect = read_u32_checked(s, pos, "rect hdr")
+    assert_eq(hdr_rect & 0xff, OP_RECT)
+
+    // Verify analytical damage and hit-testing accept the emitted tape cleanly.
+    let empty_slots: [0]f32 = []
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }
+    let dmg = compute_initial_tape_damage_slice(s, empty_slots[0..0], vp) catch {
+        assert_msg(false, "compute_initial_tape_damage_slice failed on valid multi-span tape")
+        return
+    }
+    assert_msg(dmg.len() >= 1, "expected non-empty damage for valid multi-span outline")
+    assert_msg(ctx.is_point_in_path(45.0, 45.0, FillRule.NonZero), "trailing rect hit-test inside")
+    assert_msg(!ctx.is_point_in_path(5.0, 5.0, FillRule.NonZero), "trailing rect hit-test outside")
+}
+
+@io
+fn main() -> void {
+    test_cubic_verb_only_five_bytes_remaining_rejected()
+    test_truncated_move_line_elem_cnt_and_header_rejected()
+    test_unknown_verb_rejected()
+    test_second_span_truncated_or_unknown_is_atomic()
+    test_valid_multi_span_and_next_payload_preserved()
+}
