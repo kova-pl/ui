@@ -47,6 +47,11 @@ virtual HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS*) = 0; virtual HRESULT STD
 #endif
 #endif
 namespace kova::ui_host { namespace { struct Win32ThreadState { uint32_t interactive_count = 0; bool quit_posted = false; bool quit_pending = false; }; thread_local Win32ThreadState g_win32_thread_state; constexpr uint32_t kWin32WakeMsg = 0x804Bu; constexpr int kWin32PumpQuit = -2; using kova::ui::kNoNode; using kova::view_backend::BOUNDARY_REPAINT_LAYER; void require(bool cond, const char* msg) { if (!cond) throw std::invalid_argument(msg); } WinBackdrop checked_backdrop(uint32_t v) {
+require(v <= static_cast<uint32_t>(WinBackdrop::MicaAlt), "unknown WinBackdrop value"); return static_cast<WinBackdrop>(v); } struct Utf8Scalar { uint32_t value; size_t bytes; }; Utf8Scalar decode_scalar(std::string_view in) noexcept {
+const auto lead = static_cast<uint8_t>(in.front()); if (lead < 0x80) return {lead, 1}; if (lead < 0xc2 || lead > 0xf4) return {0xfffd, 1};
+const size_t len = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4; uint32_t sc = lead & (0x7fu >> len); size_t used = 1; for (size_t i = 1; i < len; ++i) { if (i >= in.size()) return {0xfffd, used};
+const auto b = static_cast<uint8_t>(in[i]); if ((b & 0xc0) != 0x80) return {0xfffd, used}; sc = (sc << 6) | (b & 0x3f); ++used; } constexpr uint32_t kMin[] = {0, 0x80, 0x800, 0x10000};
+if (sc < kMin[len - 1] || sc > 0x10ffff || (sc >= 0xd800 && sc <= 0xdfff)) return {0xfffd, len}; return {sc, len}; }
 #ifdef _WIN32
 void discard_host_quit() noexcept {
 if (!g_win32_thread_state.quit_pending) return;
@@ -55,11 +60,6 @@ while (PeekMessageW(&m, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
 g_win32_thread_state.quit_pending = false;
 }
 #endif
-require(v <= static_cast<uint32_t>(WinBackdrop::MicaAlt), "unknown WinBackdrop value"); return static_cast<WinBackdrop>(v); } struct Utf8Scalar { uint32_t value; size_t bytes; }; Utf8Scalar decode_scalar(std::string_view in) noexcept {
-const auto lead = static_cast<uint8_t>(in.front()); if (lead < 0x80) return {lead, 1}; if (lead < 0xc2 || lead > 0xf4) return {0xfffd, 1};
-const size_t len = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4; uint32_t sc = lead & (0x7fu >> len); size_t used = 1; for (size_t i = 1; i < len; ++i) { if (i >= in.size()) return {0xfffd, used};
-const auto b = static_cast<uint8_t>(in[i]); if ((b & 0xc0) != 0x80) return {0xfffd, used}; sc = (sc << 6) | (b & 0x3f); ++used; } constexpr uint32_t kMin[] = {0, 0x80, 0x800, 0x10000};
-if (sc < kMin[len - 1] || sc > 0x10ffff || (sc >= 0xd800 && sc <= 0xdfff)) return {0xfffd, len}; return {sc, len}; }
 #ifdef _WIN32
 using Microsoft::WRL::ComPtr; template <class T> void release_com(T*& p) noexcept { if (p) p->Release(); p = nullptr; } UINT window_dpi(HWND win) noexcept { using Fn = UINT(WINAPI*)(HWND); const HMODULE u32 = GetModuleHandleW(L"user32.dll");
 const auto fn = u32 ? reinterpret_cast<Fn>(GetProcAddress(u32, "GetDpiForWindow")) : nullptr; UINT d = fn ? fn(win) : 0; if (!d) { if (const HDC dc = GetDC(win)) { d = UINT(GetDeviceCaps(dc, LOGPIXELSX)); ReleaseDC(win, dc); } }
