@@ -1,4 +1,5 @@
 #include "kova/pal/detail/render_tape.hpp"
+#include "kova/ffi/kova_app_infra_abi.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -8,7 +9,22 @@ using namespace kova::pal::tape;
 #if !defined(_WIN32)
 extern "C" void kova_pal_render_tape_set_test_fail_stage(int stage);
 #endif
+
+static int test_triangle_with_unrepresentable_coordinates() {
+    auto* device = kova_gpu_device_create_for_host(reinterpret_cast<kova_ui_host_t*>(1));
+    if (!device) return 1;
+    kova_gpu_texture_handle_c_t texture{};
+    const bool created = kova_gpu_texture_create(device, 8, 8, &texture);
+    const kova_ui_rgba_c_t color{255, 0, 0, 255};
+    const bool rendered = created && kova_gpu_render_triangle(
+        device, texture, {1e30f, 0.0f, color}, {1e30f, 1.0f, color}, {0.0f, 0.0f, color});
+    if (created) kova_gpu_texture_release(device, texture);
+    kova_gpu_device_destroy(device);
+    return !created || !rendered ? 2 : 0;
+}
+
 int main() {
+    if (const int result = test_triangle_with_unrepresentable_coordinates()) return result;
     const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
     uint32_t bitmap[]{28 | 4 << 8,0,0,f(8),f(8),1,1,0xff0000ff};
     Reader reader{reinterpret_cast<const uint8_t*>(bitmap),sizeof(bitmap)};

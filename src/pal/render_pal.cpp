@@ -830,10 +830,15 @@ if (!std::isfinite(v0.x) || !std::isfinite(v0.y) || !std::isfinite(v1.x) || !std
 if (rec->ring_active) materialize_texture_ring(rec);
 const auto edge = [](float ax, float ay, float bx, float by, float px, float py) -> float {
 return (px - ax) * (by - ay) - (py - ay) * (bx - ax); }; const float area = edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
-if (!std::isfinite(area) || std::fabs(area) < 1e-4f) return false; const int min_x = std::max(0, static_cast<int>(std::floor(std::min({v0.x, v1.x, v2.x}))));
-const int max_x = std::min(static_cast<int>(rec->width) - 1, static_cast<int>(std::ceil(std::max({v0.x, v1.x, v2.x}))));
-const int min_y = std::max(0, static_cast<int>(std::floor(std::min({v0.y, v1.y, v2.y}))));
-const int max_y = std::min(static_cast<int>(rec->height) - 1, static_cast<int>(std::ceil(std::max({v0.y, v1.y, v2.y}))));
+if (!std::isfinite(area) || std::fabs(area) < 1e-4f) return false;
+const float min_x_coord = std::max(0.0f, std::min({v0.x, v1.x, v2.x}));
+const float max_x_coord = std::min(static_cast<float>(rec->width - 1), std::max({v0.x, v1.x, v2.x}));
+const float min_y_coord = std::max(0.0f, std::min({v0.y, v1.y, v2.y}));
+const float max_y_coord = std::min(static_cast<float>(rec->height - 1), std::max({v0.y, v1.y, v2.y}));
+const int min_x = static_cast<int>(std::floor(min_x_coord));
+const int max_x = static_cast<int>(std::ceil(max_x_coord));
+const int min_y = static_cast<int>(std::floor(min_y_coord));
+const int max_y = static_cast<int>(std::ceil(max_y_coord));
 constexpr float kSubOffsets[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}}; for (int y = min_y; y <= max_y; ++y) {
 for (int x = min_x; x <= max_x; ++x) { float ar = 0.0f, ag = 0.0f, ab = 0.0f, aa = 0.0f; int hits = 0; for (const auto& off : kSubOffsets) {
 const float px = static_cast<float>(x) + off[0], py = static_cast<float>(y) + off[1];
