@@ -195,7 +195,8 @@ export function decodeRtp2Tape(bytes) {
 
 function makeOpacityLayer(ctx, env) {
   const w = ctx.canvas?.width | 0, h = ctx.canvas?.height | 0
-  if (w <= 0 || h <= 0 || typeof ctx.drawImage !== "function") return null
+  if (w <= 0 || h <= 0 || typeof ctx.drawImage !== "function" ||
+      typeof ctx.setTransform !== "function" || typeof ctx.save !== "function" || typeof ctx.restore !== "function") return null
   let c = null
   try { c = new (env?.OffscreenCanvas ?? globalThis.OffscreenCanvas)(w, h) } catch {}
   if (!c) try {
@@ -203,108 +204,134 @@ function makeOpacityLayer(ctx, env) {
     c.width = w; c.height = h
   } catch {}
   const g = c?.getContext?.("2d")
-  return g && {canvas: c, ctx: g}
+  return g && typeof g.setTransform === "function" && typeof g.save === "function" && typeof g.restore === "function"
+    ? {canvas: c, ctx: g}
+    : null
 }
 
 export function executeRtp2Tape(ctx, bytes, env = globalThis) {
   if (!ctx || typeof ctx !== "object") throw new TypeError("kova: canvas 2d context required")
   const frame = decodeRtp2Tape(bytes)
-  let cur = ctx
+  const canSync = typeof ctx.setTransform === "function" && typeof ctx.save === "function" && typeof ctx.restore === "function"
   const t0 = ctx.getTransform?.()
   let m = t0 ? [t0.a, t0.b, t0.c, t0.d, t0.e, t0.f] : [1, 0, 0, 1, 0, 0]
-  const cs = [], ts = [], ls = []
-  const rr = (x, y, w, h, r) => (r > 0 && cur.roundRect ? (cur.beginPath(), cur.roundRect(x, y, w, h, r), true) : false)
-  const setM = (c, v) => c.setTransform && (c.setTransform(v[0], v[1], v[2], v[3], v[4], v[5]), true)
-  for (const op of frame.ops) {
-    switch (op.opcode) {
-      case 1:
-        cur.save()
-        if (!rr(op.x, op.y, op.width, op.height, op.cornerRadius)) { cur.beginPath(); cur.rect(op.x, op.y, op.width, op.height) }
-        cur.clip()
-        cs.push(cur)
-        break
-      case 2: {
-        const c = cs.pop()
-        c.restore()
-        setM(c, m)
-        break
-      }
-      case 3:
-        cur.fillStyle = rgbaCss(op.colorRgba)
-        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) cur.fill()
-        else cur.fillRect(op.x, op.y, op.width, op.height)
-        break
-      case 4:
-        cur.strokeStyle = rgbaCss(op.colorRgba)
-        cur.lineWidth = op.strokeWidth
-        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) cur.stroke()
-        else cur.strokeRect(op.x, op.y, op.width, op.height)
-        break
-      case 5:
-        cur.fillStyle = rgbaCss(op.colorRgba)
-        cur.font = `${op.fontSize}px sans-serif`
-        cur.fillText(op.text, op.x, op.y)
-        break
-      case 6: {
-        const off = makeOpacityLayer(cur, env)
-        if (off) {
-          if (!setM(off.ctx, m)) {
-            if (m[4] || m[5]) off.ctx.translate?.(m[4], m[5])
-            if (m[0] !== 1 || m[3] !== 1) off.ctx.scale?.(m[0], m[3])
+  const baseAlpha = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1
+  let fallbackAlpha = 1
+  let cur = ctx
+  const clipStack = [], tStack = [], ls = []
+
+  const pathRect = (c, x, y, w, h, r) => {
+    c.beginPath()
+    if (r > 0 && c.roundRect) c.roundRect(x, y, w, h, r)
+    else c.rect(x, y, w, h)
+  }
+  const rr = (c, x, y, w, h, r) => (r > 0 && c.roundRect ? (c.beginPath(), c.roundRect(x, y, w, h, r), true) : false)
+  const syncCtx = (c) => {
+    c.restore()
+    c.save()
+    for (const cl of clipStack) {
+      c.setTransform(cl.m[0], cl.m[1], cl.m[2], cl.m[3], cl.m[4], cl.m[5])
+      pathRect(c, cl.x, cl.y, cl.width, cl.height, cl.cornerRadius)
+      c.clip()
+    }
+    c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
+    c.globalAlpha = c === ctx ? baseAlpha * fallbackAlpha : 1
+  }
+
+  if (canSync) ctx.save()
+  try {
+    for (const op of frame.ops) {
+      switch (op.opcode) {
+        case 1:
+          clipStack.push({m: m.slice(), x: op.x, y: op.y, width: op.width, height: op.height, cornerRadius: op.cornerRadius})
+          if (!canSync) cur.save()
+          pathRect(cur, op.x, op.y, op.width, op.height, op.cornerRadius)
+          cur.clip()
+          break
+        case 2:
+          clipStack.pop()
+          if (canSync) syncCtx(cur)
+          else cur.restore()
+          break
+        case 3:
+          cur.fillStyle = rgbaCss(op.colorRgba)
+          if (rr(cur, op.x, op.y, op.width, op.height, op.cornerRadius)) cur.fill()
+          else cur.fillRect(op.x, op.y, op.width, op.height)
+          break
+        case 4:
+          cur.strokeStyle = rgbaCss(op.colorRgba)
+          cur.lineWidth = op.strokeWidth
+          if (rr(cur, op.x, op.y, op.width, op.height, op.cornerRadius)) cur.stroke()
+          else cur.strokeRect(op.x, op.y, op.width, op.height)
+          break
+        case 5:
+          cur.fillStyle = rgbaCss(op.colorRgba)
+          cur.font = `${op.fontSize}px sans-serif`
+          cur.fillText(op.text, op.x, op.y)
+          break
+        case 6: {
+          const off = canSync ? makeOpacityLayer(cur, env) : null
+          if (off) {
+            off.ctx.save()
+            ls.push({p: cur, v: off.canvas, o: op.opacity})
+            cur = off.ctx
+            syncCtx(cur)
+          } else {
+            const state = {
+              globalAlpha: Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1,
+              fallbackAlpha,
+              fillStyle: cur.fillStyle,
+              strokeStyle: cur.strokeStyle,
+              lineWidth: cur.lineWidth,
+              font: cur.font,
+            }
+            fallbackAlpha *= op.opacity
+            cur.globalAlpha = state.globalAlpha * op.opacity
+            ls.push({p: null, state})
           }
-          off.ctx.globalAlpha = 1
-          ls.push({p: cur, v: off.canvas, o: op.opacity})
-          cur = off.ctx
-        } else {
-          const state = {
-            globalAlpha: Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1,
-            fillStyle: cur.fillStyle,
-            strokeStyle: cur.strokeStyle,
-            lineWidth: cur.lineWidth,
-            font: cur.font,
+          break
+        }
+        case 7: {
+          const l = ls.pop()
+          if (l.p) {
+            cur = l.p
+            syncCtx(cur)
+            cur.save()
+            cur.setTransform(1, 0, 0, 1, 0, 0)
+            cur.globalAlpha = (cur === ctx ? baseAlpha * fallbackAlpha : 1) * l.o
+            cur.drawImage(l.v, 0, 0)
+            cur.restore()
+          } else {
+            fallbackAlpha = l.state.fallbackAlpha
+            cur.globalAlpha = l.state.globalAlpha
+            cur.fillStyle = l.state.fillStyle
+            cur.strokeStyle = l.state.strokeStyle
+            cur.lineWidth = l.state.lineWidth
+            cur.font = l.state.font
           }
-          cur.globalAlpha = state.globalAlpha * op.opacity
-          ls.push({p: null, state})
+          break
         }
-        break
-      }
-      case 7: {
-        const l = ls.pop()
-        if (l.p) {
-          cur = l.p
-          cur.save()
-          cur.setTransform?.(1, 0, 0, 1, 0, 0)
-          cur.globalAlpha = (Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1) * l.o
-          cur.drawImage(l.v, 0, 0)
-          cur.restore()
-          setM(cur, m)
-        } else {
-          cur.globalAlpha = l.state.globalAlpha
-          cur.fillStyle = l.state.fillStyle
-          cur.strokeStyle = l.state.strokeStyle
-          cur.lineWidth = l.state.lineWidth
-          cur.font = l.state.font
-        }
-        break
-      }
-      case 8: {
-        ts.push([cur, m])
-        m = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
-             m[4] + m[0] * op.translateX + m[2] * op.translateY, m[5] + m[1] * op.translateX + m[3] * op.translateY]
-        if (!setM(cur, m)) {
-          cur.save()
-          cur.translate(op.translateX, op.translateY)
-          if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
-        }
-        break
-      }
-      case 9: {
-        const t = ts.pop()
-        m = t[1]
-        if (!setM(cur, m)) t[0].restore()
-        break
+        case 8:
+          tStack.push(m)
+          m = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
+               m[4] + m[0] * op.translateX + m[2] * op.translateY, m[5] + m[1] * op.translateX + m[3] * op.translateY]
+          if (canSync) {
+            cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
+          } else {
+            cur.save()
+            cur.translate(op.translateX, op.translateY)
+            if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
+          }
+          break
+        case 9:
+          m = tStack.pop()
+          if (canSync) cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
+          else cur.restore()
+          break
       }
     }
+  } finally {
+    if (canSync) ctx.restore()
   }
   return frame
 }
