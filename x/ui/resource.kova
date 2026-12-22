@@ -3,17 +3,19 @@
 //! button closures, host auto-pump & clean shutdown, Owner unmount cancellation, and
 //! non-`Copy` / `@unique` exclusive result handoff via the UI-thread Manager (`ControllerStore`).
 //!
-//! Pure safe Kova: zero raw pointers, zero `unsafe`, zero UI compiler backdoors.
+//! Deferred cells are host- or graph-arena owned and are accessed only on the
+//! UI thread through copyable handles.
 package x.ui.resource
 
 import std.collections.{Vec}
-import std.mem.{UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import std.sync.{Channel}
 import std.task.{TaskScope, monotonic_now_ns}
 import x.ui.binding.{UiScope, EventCtx, Signal, State}
 import x.app.scope.{ControllerId}
 import x.ui.latest.{Latest}
 import x.app.scope.{DeferredLauncher, VisitOutcome}
+import x.ui.{SignalId, StateRuntime}
 
 pub const RESOURCE_STATUS_IDLE: i64 = 0
 pub const RESOURCE_STATUS_LOADING: i64 = 1
@@ -23,6 +25,149 @@ pub const RESOURCE_STATUS_FAILED: i64 = 3
 const DEFERRED_ACTION_NONE: i64 = 0
 const DEFERRED_ACTION_CANCEL: i64 = 1
 const DEFERRED_ACTION_RESET: i64 = 2
+
+struct ResourcePending[T, E] {
+    launcher: Option[DeferredLauncher[ResourceState[T, E]]],
+    arg_cleanup: Option[@no_suspend fn() -> void],
+}
+
+struct DeferredArgCell[J] {
+    ptr: *mut Option[J],
+}
+
+impl[J] DeferredArgCell[J] {
+    fn new(arena: ArenaMgr) -> DeferredArgCell[J] {
+        let slot = ArenaRef[Option[J]].new(arena) ?? {
+            assert(false)
+            return DeferredArgCell[J] {
+                ptr: unsafe { ptr.from_addr[*mut Option[J]](0) },
+            }
+        }
+        let cell = DeferredArgCell[J] {
+            ptr: unsafe { ptr.from_addr[*mut Option[J]](slot.address()) },
+        }
+        unsafe { *cell.ptr = None }
+        return cell
+    }
+
+    @no_suspend
+    fn take(self) -> Option[J] {
+        let empty: Option[J] = None
+        return unsafe { (*self.ptr).replace(move empty) }
+    }
+
+    @no_suspend
+    fn set(self, move value: J) -> Option[J] {
+        let previous = self.take()
+        unsafe { *self.ptr = Some(move value) }
+        return previous
+    }
+
+    @no_suspend
+    fn clear(self) -> void {
+        let previous = self.take()
+        if let Some(move value) = move previous {}
+    }
+}
+
+struct ResourceTriggerSlot[J, T, E] {
+    arg: DeferredArgCell[J],
+    launcher: DeferredLauncher[ResourceState[T, E]],
+    clear_arg: @no_suspend fn() -> void,
+}
+
+struct ResourceTriggerCell[J, T, E] {
+    ptr: *mut ResourceTriggerSlot[J, T, E],
+}
+
+impl[J, T, E] ResourceTriggerCell[J, T, E] {
+    fn new(
+        arena: ArenaMgr,
+        arg: DeferredArgCell[J],
+        launcher: DeferredLauncher[ResourceState[T, E]],
+        clear_arg: @no_suspend fn() -> void,
+    ) -> ResourceTriggerCell[J, T, E] {
+        let slot = ArenaRef[ResourceTriggerSlot[J, T, E]].new(arena) ?? {
+            assert(false)
+            return ResourceTriggerCell[J, T, E] {
+                ptr: unsafe { ptr.from_addr[*mut ResourceTriggerSlot[J, T, E]](0) },
+            }
+        }
+        let cell = ResourceTriggerCell[J, T, E] {
+            ptr: unsafe { ptr.from_addr[*mut ResourceTriggerSlot[J, T, E]](slot.address()) },
+        }
+        unsafe { *cell.ptr = ResourceTriggerSlot[J, T, E] {
+            arg: arg, launcher: launcher, clear_arg: clear_arg,
+        } }
+        return cell
+    }
+
+    @no_suspend
+    fn clear_arg(self) -> void {
+        let clear = unsafe { (*self.ptr).clear_arg }
+        clear()
+    }
+
+    @no_suspend
+    fn set_arg(self, move value: J) -> Option[J] {
+        return unsafe { (*self.ptr).arg.set(move value) }
+    }
+
+    @no_suspend
+    fn launcher(self) -> DeferredLauncher[ResourceState[T, E]] {
+        return unsafe { (*self.ptr).launcher }
+    }
+
+    @no_suspend
+    fn cleanup(self) -> @no_suspend fn() -> void {
+        return unsafe { (*self.ptr).clear_arg }
+    }
+}
+
+// The pending submission lives in the host arena. Resource and trigger copies
+// carry only this shared cell handle, so a copied value cannot fork the
+// launcher, argument, or cleanup callback.
+struct ResourceDeferredCell[T, E] {
+    ptr: *mut ResourcePending[T, E],
+}
+
+impl[T, E] ResourceDeferredCell[T, E] {
+    fn new(arena: ArenaMgr) -> ResourceDeferredCell[T, E] {
+        let slot = ArenaRef[ResourcePending[T, E]].new(arena) ?? {
+            assert(false)
+            return ResourceDeferredCell[T, E] {
+                ptr: unsafe { ptr.from_addr[*mut ResourcePending[T, E]](0) },
+            }
+        }
+        let cell = ResourceDeferredCell[T, E] {
+            ptr: unsafe { ptr.from_addr[*mut ResourcePending[T, E]](slot.address()) },
+        }
+        unsafe { *cell.ptr = ResourcePending[T, E] { launcher: None, arg_cleanup: None } }
+        return cell
+    }
+
+    @no_suspend
+    fn get(self) -> ResourcePending[T, E] {
+        return unsafe { *self.ptr }
+    }
+
+    @no_suspend
+    fn set(self, move pending: ResourcePending[T, E]) -> void {
+        unsafe { *self.ptr = move pending }
+    }
+
+    @no_suspend
+    fn clear_arg(self) -> void {
+        let mut pending = self.get()
+        if let Some(cleanup) = pending.arg_cleanup {
+            pending.arg_cleanup = None
+            self.set(move pending)
+            cleanup()
+            return
+        }
+        self.set(move pending)
+    }
+}
 
 /// Copyable status projection of a `Resource[T, E]`. Safe to branch on directly
 /// in UI render code without borrowing `ResourceHost` or copying `T`/`E`.
@@ -90,6 +235,7 @@ impl[T, E] ResourceState[T, E] {
     @pure
     @no_alloc
     @no_suspend
+    @io
     pub fn status(self) -> ResourceStatus {
         return match self {
             .Idle => ResourceStatus.Idle,
@@ -130,16 +276,11 @@ pub struct Resource[T, E] {
     status_state: State[i64],
     loading_state: State[bool],
     version_state: State[i64],
-    status_cell: UnsafeCell[ResourceStatus],
-    version_cell: UnsafeCell[i64],
-    pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]],
-    pending_arg_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]],
-    pending_action: UnsafeCell[i64],
-    has_deferred: UnsafeCell[bool],
-    needs_fence: UnsafeCell[bool],
-    host_closing: UnsafeCell[bool],
-    host_queued: UnsafeCell[i64],
-    host_unfenced: UnsafeCell[i64],
+    pending_action_state: State[i64],
+    has_deferred_state: State[bool],
+    needs_fence_state: State[bool],
+    host_open_state: State[bool],
+    deferred: ResourceDeferredCell[T, E],
 }
 
 /// Copyable UI-thread job trigger bound to a concrete `ResourceJob[Output = T, Error = E]`.
@@ -148,9 +289,7 @@ pub struct Resource[T, E] {
 @thread_bound
 pub struct ResourceTrigger[J, T, E] {
     pub resource: Resource[T, E],
-    arg: UnsafeCell[Option[J]],
-    launcher: DeferredLauncher[ResourceState[T, E]],
-    clear_arg: @no_suspend fn() -> void,
+    deferred: ResourceTriggerCell[J, T, E],
 }
 
 /// Copyable UI-thread handle pairing a `Resource[T, E]` with a pre-bound
@@ -159,9 +298,7 @@ pub struct ResourceTrigger[J, T, E] {
 @thread_bound
 pub struct BoundResource[I, T, E] {
     pub resource: Resource[T, E],
-    arg: UnsafeCell[Option[I]],
-    launcher: DeferredLauncher[ResourceState[T, E]],
-    clear_arg: @no_suspend fn() -> void,
+    deferred: ResourceTriggerCell[I, T, E],
 }
 
 impl[T, E] Resource[T, E] {
@@ -169,32 +306,78 @@ impl[T, E] Resource[T, E] {
     pub fn id(self) -> ControllerId { return self.id }
 
     @no_suspend
-    pub fn status(self) -> ResourceStatus { return self.status_cell.get() }
+    pub fn status(self) -> ResourceStatus {
+        return ResourceStatus.from_code(self.scope.peek(self.status_state.signal()) ?? RESOURCE_STATUS_IDLE)
+    }
 
     @no_suspend
-    pub fn version(self) -> i64 { return self.version_cell.get() }
+    @io
+    pub fn version(self) -> i64 { return self.scope.read(self.version_state.signal()) ?? 0 }
 
     @no_suspend
-    pub fn is_idle(self) -> bool { return self.status_cell.get().is_idle() }
+    @io
+    pub fn is_idle(self) -> bool { return self.status().is_idle() }
 
     @no_suspend
-    pub fn is_loading(self) -> bool { return self.status_cell.get().is_loading() }
+    @io
+    pub fn is_loading(self) -> bool { return self.status().is_loading() }
 
     @no_suspend
-    pub fn is_ready(self) -> bool { return self.status_cell.get().is_ready() }
+    @io
+    pub fn is_ready(self) -> bool { return self.status().is_ready() }
 
     @no_suspend
-    pub fn is_failed(self) -> bool { return self.status_cell.get().is_failed() }
+    @io
+    pub fn is_failed(self) -> bool { return self.status().is_failed() }
 
     @no_suspend
     @io
     pub fn is_open(self) -> bool {
-        return !self.host_closing.get() && self.scope.is_open()
+        return self.scope.is_open() && (self.scope.read(self.host_open_state.signal()) ?? false)
     }
 
     @no_suspend
     pub fn has_pending_submit(self) -> bool {
-        return self.pending_launcher.get().is_some()
+        return self.deferred.get().launcher.is_some()
+    }
+
+    @no_suspend
+    @io
+    fn pending_action(self) -> i64 {
+        return self.scope.read(self.pending_action_state.signal()) ?? DEFERRED_ACTION_NONE
+    }
+
+    @no_suspend
+    @io
+    fn has_deferred(self) -> bool {
+        return self.scope.read(self.has_deferred_state.signal()) ?? false
+    }
+
+    @no_suspend
+    @io
+    fn needs_fence(self) -> bool {
+        return self.scope.read(self.needs_fence_state.signal()) ?? false
+    }
+
+    @io
+    fn set_pending_action(self, value: i64) -> void {
+        let _ = self.scope.dispatch(|ctx: EventCtx| {
+            let _ = ctx.set(self.pending_action_state, value)
+        })
+    }
+
+    @io
+    fn set_has_deferred(self, value: bool) -> void {
+        let _ = self.scope.dispatch(|ctx: EventCtx| {
+            let _ = ctx.set(self.has_deferred_state, value)
+        })
+    }
+
+    @io
+    fn set_needs_fence(self, value: bool) -> void {
+        let _ = self.scope.dispatch(|ctx: EventCtx| {
+            let _ = ctx.set(self.needs_fence_state, value)
+        })
     }
 
     @no_suspend
@@ -207,22 +390,18 @@ impl[T, E] Resource[T, E] {
     pub fn version_signal(self) -> Signal[i64] { return self.version_state.signal() }
 
     @no_suspend
-    fn clear_pending_arg(self) -> void {
-        if let Some(cleanup) = self.pending_arg_cleanup.get() {
-            self.pending_arg_cleanup.set(None)
-            cleanup()
-        }
+    fn clear_pending_arg(mut self) -> void {
+        self.deferred.clear_arg()
     }
 
     @no_suspend
+    @io
     fn mark_deferred(self) -> void {
-        if !self.has_deferred.get() {
-            self.has_deferred.set(true)
-            self.host_queued.set(self.host_queued.get() + 1)
+        if !self.has_deferred() {
+            self.set_has_deferred(true)
         }
-        if !self.needs_fence.get() {
-            self.needs_fence.set(true)
-            self.host_unfenced.set(self.host_unfenced.get() + 1)
+        if !self.needs_fence() {
+            self.set_needs_fence(true)
         }
     }
 }
@@ -250,23 +429,17 @@ impl[T: Send, E: Send] Resource[T, E] {
     /// Multiple triggers of different job types may target the same `Resource[T, E]`.
     @io
     pub fn trigger[J: ResourceJob[Output = T, Error = E] + Send](self) -> ResourceTrigger[J, T, E] {
-        let arg = UnsafeCell[Option[J]].new(None)
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.get()
-            arg.set(None)
-            if let Some(move old_job) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.get()
-            arg.set(None)
-            let Some(move job) = move prev else { return false }
+            let Some(move job) = arg.take() else { return false }
             return Resource[T, E].spawn_job(tasks, replies, move job)
         }
         return ResourceTrigger[J, T, E] {
             resource: self,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 
@@ -277,23 +450,17 @@ impl[T: Send, E: Send] Resource[T, E] {
         self,
         launch: fn(TaskScope, Channel[ResourceState[T, E]], J) -> bool,
     ) -> ResourceTrigger[J, T, E] {
-        let arg = UnsafeCell[Option[J]].new(None)
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.get()
-            arg.set(None)
-            if let Some(move old_job) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.get()
-            arg.set(None)
-            let Some(move job) = move prev else { return false }
+            let Some(move job) = arg.take() else { return false }
             return launch(tasks, replies, move job)
         }
         return ResourceTrigger[J, T, E] {
             resource: self,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 }
@@ -324,23 +491,17 @@ impl[I: Send, T: Send, E: Send] BoundResource[I, T, E] {
         resource: Resource[T, E],
         loader: L,
     ) -> BoundResource[I, T, E] {
-        let arg = UnsafeCell[Option[I]].new(None)
+        let arg = DeferredArgCell[I].new(resource.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.get()
-            arg.set(None)
-            if let Some(move old_input) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.get()
-            arg.set(None)
-            let Some(move input) = move prev else { return false }
+            let Some(move input) = arg.take() else { return false }
             return BoundResource[I, T, E].spawn_loader(tasks, replies, loader, move input)
         }
         return BoundResource[I, T, E] {
             resource: resource,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[I, T, E].new(resource.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 
@@ -376,16 +537,17 @@ impl EventCtx {
     /// before the next host `frame()` coalesce latest-wins on the UI thread.
     @no_suspend
     @io
-    pub fn run_latest[J, T, E](self, trigger: ResourceTrigger[J, T, E], move job: J) -> bool {
-        if trigger.resource.host_closing.get() { return false }
+    pub fn run_latest[J, T, E](self, mut trigger: ResourceTrigger[J, T, E], move job: J) -> bool {
+        if !trigger.resource.is_open() { return false }
         if self.get(trigger.resource.version_state).is_none() { return false }
         trigger.resource.clear_pending_arg()
-        let prev = trigger.arg.get()
-        trigger.arg.set(Some(move job))
+        let prev = trigger.deferred.set_arg(move job)
         if let Some(move old_job) = move prev {}
-        trigger.resource.pending_action.set(DEFERRED_ACTION_NONE)
-        trigger.resource.pending_launcher.set(Some(trigger.launcher))
-        trigger.resource.pending_arg_cleanup.set(Some(trigger.clear_arg))
+        trigger.resource.set_pending_action(DEFERRED_ACTION_NONE)
+        let mut pending = trigger.resource.deferred.get()
+        pending.launcher = Some(trigger.deferred.launcher())
+        pending.arg_cleanup = Some(trigger.deferred.cleanup())
+        trigger.resource.deferred.set(move pending)
         trigger.resource.mark_deferred()
         return true
     }
@@ -394,16 +556,17 @@ impl EventCtx {
     /// `BoundResource[I, T, E]` from an `@no_suspend` button closure.
     @no_suspend
     @io
-    pub fn run_latest_input[I, T, E](self, bound: BoundResource[I, T, E], move input: I) -> bool {
-        if bound.resource.host_closing.get() { return false }
+    pub fn run_latest_input[I, T, E](self, mut bound: BoundResource[I, T, E], move input: I) -> bool {
+        if !bound.resource.is_open() { return false }
         if self.get(bound.resource.version_state).is_none() { return false }
         bound.resource.clear_pending_arg()
-        let prev = bound.arg.get()
-        bound.arg.set(Some(move input))
+        let prev = bound.deferred.set_arg(move input)
         if let Some(move old_input) = move prev {}
-        bound.resource.pending_action.set(DEFERRED_ACTION_NONE)
-        bound.resource.pending_launcher.set(Some(bound.launcher))
-        bound.resource.pending_arg_cleanup.set(Some(bound.clear_arg))
+        bound.resource.set_pending_action(DEFERRED_ACTION_NONE)
+        let mut pending = bound.resource.deferred.get()
+        pending.launcher = Some(bound.deferred.launcher())
+        pending.arg_cleanup = Some(bound.deferred.cleanup())
+        bound.resource.deferred.set(move pending)
         bound.resource.mark_deferred()
         return true
     }
@@ -412,12 +575,14 @@ impl EventCtx {
     /// an `@no_suspend` event closure without borrowing `ResourceHost`.
     @no_suspend
     @io
-    pub fn cancel_resource[T, E](self, resource: Resource[T, E]) -> bool {
-        if resource.host_closing.get() { return false }
+    pub fn cancel_resource[T, E](self, mut resource: Resource[T, E]) -> bool {
+        if !resource.is_open() { return false }
         if self.get(resource.version_state).is_none() { return false }
         resource.clear_pending_arg()
-        resource.pending_launcher.set(None)
-        resource.pending_action.set(DEFERRED_ACTION_CANCEL)
+        let mut pending = resource.deferred.get()
+        pending.launcher = None
+        resource.deferred.set(move pending)
+        resource.set_pending_action(DEFERRED_ACTION_CANCEL)
         resource.mark_deferred()
         return true
     }
@@ -426,12 +591,14 @@ impl EventCtx {
     /// `@no_suspend` event closure without borrowing `ResourceHost`.
     @no_suspend
     @io
-    pub fn reset_resource[T, E](self, resource: Resource[T, E]) -> bool {
-        if resource.host_closing.get() { return false }
+    pub fn reset_resource[T, E](self, mut resource: Resource[T, E]) -> bool {
+        if !resource.is_open() { return false }
         if self.get(resource.version_state).is_none() { return false }
         resource.clear_pending_arg()
-        resource.pending_launcher.set(None)
-        resource.pending_action.set(DEFERRED_ACTION_RESET)
+        let mut pending = resource.deferred.get()
+        pending.launcher = None
+        resource.deferred.set(move pending)
+        resource.set_pending_action(DEFERRED_ACTION_RESET)
         resource.mark_deferred()
         return true
     }
@@ -445,13 +612,12 @@ impl EventCtx {
 pub struct ResourceHost[T, E] {
     jobs: Latest[ResourceState[T, E]],
     slots: Vec[Option[Resource[T, E]]],
+    deferred_arena: ArenaMgr,
+    deferred: Vec[Option[ResourceDeferredCell[T, E]]],
     scan_cursor: i64,
     fence_cursor: i64,
     drain_cursor: i64,
     closing: bool,
-    closing_flag: UnsafeCell[bool],
-    queued_count: UnsafeCell[i64],
-    unfenced_count: UnsafeCell[i64],
 }
 
 impl[T: Send, E: Send] ResourceHost[T, E] {
@@ -460,13 +626,12 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         return ResourceHost[T, E] {
             jobs: Latest[ResourceState[T, E]].new(workers, capacity),
             slots: Vec[Option[Resource[T, E]]].new(),
+            deferred_arena: ArenaMgr.new(ByteSize.b(65536)),
+            deferred: Vec[Option[ResourceDeferredCell[T, E]]].new(),
             scan_cursor: 0,
             fence_cursor: 0,
             drain_cursor: 0,
             closing: false,
-            closing_flag: UnsafeCell[bool].new(false),
-            queued_count: UnsafeCell[i64].new(0),
-            unfenced_count: UnsafeCell[i64].new(0),
         }
     }
 
@@ -477,6 +642,10 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         let status_state = scope.state(RESOURCE_STATUS_IDLE)
         let loading_state = scope.state(false)
         let version_state = scope.state(0)
+        let pending_action_state = scope.state(DEFERRED_ACTION_NONE)
+        let has_deferred_state = scope.state(false)
+        let needs_fence_state = scope.state(false)
+        let host_open_state = scope.state(true)
         let id = self.jobs.mount(ResourceState[T, E].Idle)
         let target = Resource[T, E] {
             scope: scope,
@@ -484,19 +653,16 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             status_state: status_state,
             loading_state: loading_state,
             version_state: version_state,
-            status_cell: UnsafeCell[ResourceStatus].new(ResourceStatus.Idle),
-            version_cell: UnsafeCell[i64].new(0),
-            pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
-            pending_arg_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]].new(None),
-            pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
-            has_deferred: UnsafeCell[bool].new(false),
-            needs_fence: UnsafeCell[bool].new(false),
-            host_closing: self.closing_flag,
-            host_queued: self.queued_count,
-            host_unfenced: self.unfenced_count,
+            pending_action_state: pending_action_state,
+            has_deferred_state: has_deferred_state,
+            needs_fence_state: needs_fence_state,
+            host_open_state: host_open_state,
+            deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
+        while self.deferred.len() <= index { self.deferred.push(None) }
+        assert(self.deferred.set(index, Some(target.deferred)))
         assert(self.slots.set(index, Some(target)))
         return target
     }
@@ -508,6 +674,10 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         let status_state = scope.state(RESOURCE_STATUS_READY)
         let loading_state = scope.state(false)
         let version_state = scope.state(1)
+        let pending_action_state = scope.state(DEFERRED_ACTION_NONE)
+        let has_deferred_state = scope.state(false)
+        let needs_fence_state = scope.state(false)
+        let host_open_state = scope.state(true)
         let id = self.jobs.mount(ResourceState[T, E].Ready(move initial))
         let target = Resource[T, E] {
             scope: scope,
@@ -515,19 +685,16 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             status_state: status_state,
             loading_state: loading_state,
             version_state: version_state,
-            status_cell: UnsafeCell[ResourceStatus].new(ResourceStatus.Ready),
-            version_cell: UnsafeCell[i64].new(1),
-            pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
-            pending_arg_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]].new(None),
-            pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
-            has_deferred: UnsafeCell[bool].new(false),
-            needs_fence: UnsafeCell[bool].new(false),
-            host_closing: self.closing_flag,
-            host_queued: self.queued_count,
-            host_unfenced: self.unfenced_count,
+            pending_action_state: pending_action_state,
+            has_deferred_state: has_deferred_state,
+            needs_fence_state: needs_fence_state,
+            host_open_state: host_open_state,
+            deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
+        while self.deferred.len() <= index { self.deferred.push(None) }
+        assert(self.deferred.set(index, Some(target.deferred)))
         assert(self.slots.set(index, Some(target)))
         return target
     }
@@ -536,6 +703,41 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     fn target(self, index: i64) -> Option[Resource[T, E]] {
         if index < 0 || index >= self.slots.len() { return None }
         return self.slots.as_slice()[index]
+    }
+
+    @no_suspend
+    fn deferred_for(self, target: Resource[T, E]) -> Option[ResourceDeferredCell[T, E]] {
+        let index = builtin.lossy_to[i64](target.id.index())
+        let Some(slot) = self.target(index) else { return None }
+        if !slot.id.equals(target.id) { return None }
+        if index < 0 || index >= self.deferred.len() { return None }
+        return self.deferred.as_slice()[index]
+    }
+
+    @io
+    fn count_queued(self) -> i64 {
+        let mut count: i64 = 0
+        let mut index: i64 = 0
+        while index < self.slots.len() {
+            if let Some(target) = self.slots.as_slice()[index] {
+                if target.has_deferred() { count += 1 }
+            }
+            index += 1
+        }
+        return count
+    }
+
+    @io
+    fn count_unfenced(self) -> i64 {
+        let mut count: i64 = 0
+        let mut index: i64 = 0
+        while index < self.slots.len() {
+            if let Some(target) = self.slots.as_slice()[index] {
+                if target.needs_fence() { count += 1 }
+            }
+            index += 1
+        }
+        return count
     }
 
     @io
@@ -548,32 +750,31 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     }
 
     @no_suspend
+    @io
     fn clear_fence(self, target: Resource[T, E]) -> void {
-        if target.needs_fence.get() {
-            target.needs_fence.set(false)
-            let u = self.unfenced_count.get()
-            if u > 0 { self.unfenced_count.set(u - 1) }
+        if target.needs_fence() {
+            target.set_needs_fence(false)
         }
     }
 
     @no_suspend
-    fn clear_deferred(self, target: Resource[T, E]) -> void {
-        target.clear_pending_arg()
-        target.pending_launcher.set(None)
-        target.pending_action.set(DEFERRED_ACTION_NONE)
+    @io
+    fn clear_deferred(self, mut target: Resource[T, E]) -> void {
+        let Some(cell) = self.deferred_for(target) else { return }
+        cell.clear_arg()
+        let mut pending = cell.get()
+        pending.launcher = None
+        cell.set(move pending)
+        target.set_pending_action(DEFERRED_ACTION_NONE)
         self.clear_fence(target)
-        if target.has_deferred.get() {
-            target.has_deferred.set(false)
-            let q = self.queued_count.get()
-            if q > 0 { self.queued_count.set(q - 1) }
+        if target.has_deferred() {
+            target.set_has_deferred(false)
         }
     }
 
     @io
     fn sync_signals(mut self, index: i64, target: Resource[T, E], status: ResourceStatus) -> bool {
-        target.status_cell.set(status)
-        let next_ver = target.version_cell.get() + 1
-        target.version_cell.set(next_ver)
+        let next_ver = (target.scope.read(target.version_state.signal()) ?? 0) + 1
         let code = status.to_code()
         let loading = status.is_loading()
         if target.scope.dispatch(|ctx: EventCtx| {
@@ -596,11 +797,11 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         if let Some(target) = self.target(index) {
             if target.id.equals(id) {
                 self.clear_deferred(target)
-                target.status_cell.set(ResourceStatus.Idle)
             }
         }
         let _ = self.jobs.unmount(id)
         let _ = self.slots.set(index, None)
+        let _ = self.deferred.set(index, None)
     }
 
     /// Direct UI-thread submission supporting arbitrary `J` (including `@unique`
@@ -651,7 +852,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         if !self.is_live_handle(target) { return false }
         self.clear_deferred(target)
         if !self.jobs.cancel(target.id) { return false }
-        if target.status_cell.get().is_loading() {
+        if target.is_loading() {
             let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Idle).is_ok()
             let index = builtin.lossy_to[i64](target.id.index())
             let _ = self.sync_signals(index, target, ResourceStatus.Idle)
@@ -737,7 +938,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @io
     pub fn take_ready(mut self, target: Resource[T, E]) -> Option[T] {
         if !self.is_live_handle(target) { return None }
-        if !target.status_cell.get().is_ready() { return None }
+        if !target.is_ready() { return None }
         let prev = self.jobs.replace(target.id, ResourceState[T, E].Idle) catch { return None }
         match move prev {
             .Ready(move value) => {
@@ -757,7 +958,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @io
     pub fn take_error(mut self, target: Resource[T, E]) -> Option[E] {
         if !self.is_live_handle(target) { return None }
-        if !target.status_cell.get().is_failed() { return None }
+        if !target.is_failed() { return None }
         let prev = self.jobs.replace(target.id, ResourceState[T, E].Idle) catch { return None }
         match move prev {
             .Failed(move err) => {
@@ -777,21 +978,21 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @io
     fn fence_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
-        if count == 0 || budget <= 0 || self.unfenced_count.get() <= 0 { return 0 }
+        if count == 0 || budget <= 0 || self.count_unfenced() <= 0 { return 0 }
         let mut scanned: i64 = 0
         let mut processed: i64 = 0
-        while scanned < count && processed < budget && self.unfenced_count.get() > 0 {
+        while scanned < count && processed < budget && self.count_unfenced() > 0 {
             let index = self.fence_cursor
             self.fence_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
-            let Some(target) = self.target(index) else { continue }
-            if !target.needs_fence.get() { continue }
+            let Some(mut target) = self.target(index) else { continue }
+            if !target.needs_fence() { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 processed += 1
                 continue
             }
-            let action = target.pending_action.get()
+            let action = target.pending_action()
             if action == DEFERRED_ACTION_CANCEL {
                 let _ = self.cancel(target)
                 processed += 1
@@ -802,7 +1003,8 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 processed += 1
                 continue
             }
-            if target.pending_launcher.get().is_none() {
+            let Some(cell) = self.deferred_for(target) else { continue }
+            if cell.get().launcher.is_none() {
                 self.clear_deferred(target)
                 continue
             }
@@ -819,10 +1021,10 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @io
     fn launch_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
-        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        if count == 0 || budget <= 0 || self.count_queued() <= 0 { return 0 }
         let mut scanned: i64 = 0
         let mut processed: i64 = 0
-        while scanned < count && processed < budget && self.queued_count.get() > 0 {
+        while scanned < count && processed < budget && self.count_queued() > 0 {
             // Preserve deferred launchers when the worker pool is saturated so
             // subsequent frames launch automatically without dropping clicks.
             if self.jobs.pending() >= self.jobs.capacity() {
@@ -831,36 +1033,39 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             let index = self.drain_cursor
             self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
-            let Some(target) = self.target(index) else { continue }
-            if !target.has_deferred.get() || target.needs_fence.get() { continue }
+            let Some(mut target) = self.target(index) else { continue }
+            if !target.has_deferred() || target.needs_fence() { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 processed += 1
                 continue
             }
-            if target.pending_action.get() != DEFERRED_ACTION_NONE {
+            if target.pending_action() != DEFERRED_ACTION_NONE {
                 continue
             }
-            let Some(launcher) = target.pending_launcher.get() else {
+            let Some(cell) = self.deferred_for(target) else { continue }
+            let Some(launcher) = cell.get().launcher else {
                 self.clear_deferred(target)
                 continue
             }
-            let cleanup = target.pending_arg_cleanup.get()
-            target.pending_arg_cleanup.set(None)
+            let mut pending = cell.get()
+            let cleanup = pending.arg_cleanup
+            pending.arg_cleanup = None
+            cell.set(move pending)
             self.clear_deferred(target)
             if self.jobs.run_latest_launcher(target.id, launcher) {
-                if !target.has_deferred.get() {
+                if !target.has_deferred() {
                     if let Some(clear_arg) = cleanup { clear_arg() }
                 }
                 let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Loading).is_ok()
                 let _ = self.sync_signals(index, target, ResourceStatus.Loading)
             } else {
-                if !target.has_deferred.get() {
+                if !target.has_deferred() {
                     if let Some(clear_arg) = cleanup { clear_arg() }
                 }
                 if self.jobs.pending_for(target.id) == 0 &&
-                    target.status_cell.get().is_loading() &&
-                    !target.has_deferred.get()
+                    target.is_loading() &&
+                    !target.has_deferred()
                 {
                     let _replaced = self.jobs.replace(target.id, ResourceState[T, E].Idle).is_ok()
                     let _ = self.sync_signals(index, target, ResourceStatus.Idle)
@@ -893,14 +1098,14 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             }
         }
         let _ = self.fence_deferred(budget)
-        if self.unfenced_count.get() > 0 {
+        if self.count_unfenced() > 0 {
             return 0
         }
         let launched = self.launch_deferred(budget)
         let limit = self.jobs.pending()
         let mut visited: i64 = 0
         let mut applied: i64 = 0
-        while visited < limit && visited < budget && self.unfenced_count.get() == 0 {
+        while visited < limit && visited < budget && self.count_unfenced() == 0 {
             visited += 1
             match self.jobs.visit_outcome() {
                 .Idle => { break },
@@ -927,8 +1132,8 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                             if !target.scope.is_open() {
                                 self.retire(index, id)
                             } else if self.jobs.pending_for(id) == 0 &&
-                                target.status_cell.get().is_loading() &&
-                                !target.has_deferred.get()
+                                target.is_loading() &&
+                                !target.has_deferred()
                             {
                                 // Latest job ended without publishing (e.g., returned None).
                                 let _replaced = self.jobs.replace(id, ResourceState[T, E].Idle).is_ok()
@@ -939,17 +1144,17 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 },
             }
         }
-        if self.queued_count.get() > 0 && self.unfenced_count.get() == 0 && launched < budget {
+        if self.count_queued() > 0 && self.count_unfenced() == 0 && launched < budget {
             let _ = self.launch_deferred(budget - launched)
         }
         return applied
     }
 
     pub fn pending(self) -> i64 { return self.jobs.pending() }
-    pub fn queued(self) -> i64 { return self.queued_count.get() }
+    pub fn queued(self) -> i64 { return self.count_queued() }
     pub fn discarded(self) -> i64 { return self.jobs.discarded() }
     pub fn has_pending_work(self) -> bool {
-        return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
+        return self.jobs.pending() > 0 || self.count_queued() > 0 || self.count_unfenced() > 0
     }
 
     /// Host auto-pump helper: runs up to `max_frames` non-blocking frames while
@@ -987,14 +1192,14 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     pub fn shutdown(mut self, timeout_ns: i64) -> bool {
         if !self.closing {
             self.closing = true
-            self.closing_flag.set(true)
             for index in 0..self.slots.len() {
                 if let Some(target) = self.target(index) {
+                    let _ = target.scope.dispatch(|ctx: EventCtx| {
+                        let _ = ctx.set(target.host_open_state, false)
+                    })
                     self.retire(index, target.id)
                 }
             }
-            self.queued_count.set(0)
-            self.unfenced_count.set(0)
         }
         return self.jobs.settle(timeout_ns)
     }
@@ -1004,5 +1209,480 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         let ResourceHost { jobs: move jobs, slots: move slots, .. } = move self
         slots.drop()
         jobs.destroy()
+    }
+}
+
+
+// Generation-tracked resource coordinator from state v2.
+pub struct ResourceId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+pub enum ResourceError {
+    NotFound,
+    Disposed,
+    DuplicateKey,
+    SignalError,
+}
+
+pub enum TrackedResourceState {
+    Idle,
+    Loading(u64),
+    Ready(u64, bool),
+    Failed(i32, String),
+}
+
+pub enum CompletionResult {
+    Applied(u64),
+    IgnoredStale(u64),
+}
+
+pub struct ReadyData {
+    pub data_rev: u64,
+    pub stale: bool,
+    pub payload: String,
+}
+
+pub struct ResourceStats {
+    pub active_resources: u64 = 0,
+    pub loads_started: u64 = 0,
+    pub revalidations: u64 = 0,
+    pub completions_ok: u64 = 0,
+    pub completions_err: u64 = 0,
+    pub stale_completions_dropped: u64 = 0,
+    pub invalidations: u64 = 0,
+    pub cancellations: u64 = 0,
+}
+
+struct ResourceSlot {
+    alive: bool = false,
+    generation: u32 = 1,
+    key: String = "",
+    state: TrackedResourceState = TrackedResourceState.Idle,
+    active_request_gen: u64 = 0,
+    in_flight: bool = false,
+    has_ready_data: bool = false,
+    last_ready_rev: u64 = 0,
+    last_ready_payload: String = "",
+    last_err_code: i32 = 0,
+    last_err_msg: String = "",
+    transition_rev: u64 = 1,
+    signal_id: SignalId,
+}
+
+pub struct ResourceTracker {
+    slots: Vec[ResourceSlot],
+    counters: ResourceStats,
+}
+
+impl ResourceTracker {
+    pub fn new() -> ResourceTracker {
+        return ResourceTracker {
+            slots: Vec[ResourceSlot].new(),
+            counters: ResourceStats {},
+        }
+    }
+
+    pub fn stats(self) -> ResourceStats {
+        return self.counters
+    }
+
+    pub fn create_resource(
+        mut self,
+        mut rt: StateRuntime,
+        key: String,
+    ) -> Result[ResourceId, ResourceError] {
+        if key != "" {
+            if let Some(_) = self.find_resource(key) {
+                return Err(ResourceError.DuplicateKey)
+            }
+        }
+
+        let sig = rt.create_signal_u64(1)
+        let mut slot_idx: i64 = -1
+        let mut slot_gen: u32 = 1
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let existing = self.slots.index_get(i)
+            if !existing.alive {
+                slot_idx = i
+                slot_gen = existing.generation
+                break
+            }
+            i += 1
+        }
+
+        let slot = ResourceSlot {
+            alive: true,
+            generation: slot_gen,
+            key: key,
+            state: TrackedResourceState.Idle,
+            active_request_gen: 0,
+            in_flight: false,
+            has_ready_data: false,
+            last_ready_rev: 0,
+            last_ready_payload: "",
+            last_err_code: 0,
+            last_err_msg: "",
+            transition_rev: 1,
+            signal_id: sig,
+        }
+        if slot_idx >= 0 {
+            let _ = self.slots.set(slot_idx, slot)
+        } else {
+            slot_idx = self.slots.len()
+            self.slots.push(slot)
+        }
+        self.counters.active_resources += 1
+        return Ok(ResourceId {
+            index: builtin.lossy_to[u32](slot_idx),
+            generation: slot_gen,
+        })
+    }
+
+    pub fn find_resource(self, key: String) -> Option[ResourceId] {
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let slot = self.slots.index_get(i)
+            if slot.alive && slot.key == key {
+                return Some(ResourceId {
+                    index: builtin.lossy_to[u32](i),
+                    generation: slot.generation,
+                })
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn resource_signal(self, id: ResourceId) -> Result[SignalId, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).signal_id)
+    }
+
+    pub fn state(self, id: ResourceId) -> Result[TrackedResourceState, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).state)
+    }
+
+    pub fn active_request_gen(self, id: ResourceId) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        return Ok(self.slots.index_get(idx).active_request_gen)
+    }
+
+    pub fn is_loading(self, id: ResourceId) -> bool {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        return match self.slots.index_get(idx).state {
+            .Loading(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_stale(self, id: ResourceId) -> bool {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        let slot = self.slots.index_get(idx)
+        return match slot.state {
+            .Ready(_, stale) => stale,
+            .Loading(_) => slot.has_ready_data,
+            _ => false,
+        }
+    }
+
+    /// Returns readable ready data when the resource is `Ready`, or while
+    /// `Loading` during stale-while-revalidate (`reload()`).
+    pub fn ready_data(self, id: ResourceId) -> Option[ReadyData] {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return None },
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.has_ready_data {
+            return None
+        }
+        return match slot.state {
+            .Ready(rev, stale) => Some(ReadyData {
+                data_rev: rev,
+                stale: stale,
+                payload: slot.last_ready_payload,
+            }),
+            .Loading(_) => Some(ReadyData {
+                data_rev: slot.last_ready_rev,
+                stale: true,
+                payload: slot.last_ready_payload,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the last committed ready data even if the most recent load
+    /// failed, allowing callers to render degraded fallback UI if desired.
+    pub fn last_known_data(self, id: ResourceId) -> Option[ReadyData] {
+        let idx = match self.resolve_index(id) {
+            Ok(v) => v,
+            Err(_) => { return None },
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.has_ready_data {
+            return None
+        }
+        let stale = match slot.state {
+            .Ready(_, s) => s,
+            _ => true,
+        }
+        return Some(ReadyData {
+            data_rev: slot.last_ready_rev,
+            stale: stale,
+            payload: slot.last_ready_payload,
+        })
+    }
+
+    /// Begins a new load request, advancing `active_request_gen` (cancelling
+    /// any earlier in-flight generation) and transitioning to `Loading(gen)`.
+    pub fn begin_load(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let req_gen = slot.active_request_gen + 1
+        slot.active_request_gen = req_gen
+        slot.in_flight = true
+        slot.state = TrackedResourceState.Loading(req_gen)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.loads_started += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(req_gen)
+    }
+
+    /// Starts a stale-while-revalidate reload. Keeps any previously committed
+    /// `Ready` revision and payload readable via `ready_data()` while `state()`
+    /// transitions to `Loading(next_gen)`.
+    pub fn reload(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[u64, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let req_gen = slot.active_request_gen + 1
+        slot.active_request_gen = req_gen
+        slot.in_flight = true
+        slot.state = TrackedResourceState.Loading(req_gen)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.loads_started += 1
+        self.counters.revalidations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(req_gen)
+    }
+
+    /// Completes an in-flight request with `payload`. If `request_gen` does not
+    /// match the active in-flight generation, the response is dropped as stale
+    /// with zero state mutation or signal notification.
+    pub fn complete_ok(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+        request_gen: u64,
+        payload: String,
+    ) -> Result[CompletionResult, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight || request_gen != slot.active_request_gen {
+            self.counters.stale_completions_dropped += 1
+            return Ok(CompletionResult.IgnoredStale(slot.active_request_gen))
+        }
+
+        slot.in_flight = false
+        slot.last_ready_rev += 1
+        slot.last_ready_payload = payload
+        slot.has_ready_data = true
+        slot.state = TrackedResourceState.Ready(slot.last_ready_rev, false)
+        slot.transition_rev += 1
+        let data_rev = slot.last_ready_rev
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.completions_ok += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(CompletionResult.Applied(data_rev))
+    }
+
+    /// Completes an in-flight request with an error. Stale generations are
+    /// dropped safely without overwriting newer state.
+    pub fn complete_err(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+        request_gen: u64,
+        err_code: i32,
+        err_msg: String,
+    ) -> Result[CompletionResult, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight || request_gen != slot.active_request_gen {
+            self.counters.stale_completions_dropped += 1
+            return Ok(CompletionResult.IgnoredStale(slot.active_request_gen))
+        }
+
+        slot.in_flight = false
+        slot.last_err_code = err_code
+        slot.last_err_msg = err_msg
+        slot.state = TrackedResourceState.Failed(err_code, err_msg)
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.completions_err += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(CompletionResult.Applied(request_gen))
+    }
+
+    /// Marks the resource stale, invalidates any in-flight generation, and
+    /// bumps its reactive signal so observers can schedule a refresh.
+    pub fn invalidate(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if slot.in_flight {
+            slot.active_request_gen += 1
+            slot.in_flight = false
+        }
+        if slot.has_ready_data {
+            slot.state = TrackedResourceState.Ready(slot.last_ready_rev, true)
+        } else {
+            slot.state = TrackedResourceState.Idle
+        }
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.invalidations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    /// Cancels an active in-flight load if one exists. Returns `Ok(true)` if an
+    /// in-flight request was cancelled, `Ok(false)` otherwise.
+    pub fn cancel(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[bool, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        if !slot.in_flight {
+            return Ok(false)
+        }
+        slot.active_request_gen += 1
+        slot.in_flight = false
+        if slot.has_ready_data {
+            slot.state = TrackedResourceState.Ready(slot.last_ready_rev, true)
+        } else {
+            slot.state = TrackedResourceState.Idle
+        }
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+        self.counters.cancellations += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(true)
+    }
+
+    /// Resets the resource back to `Idle`, clearing cached ready data and
+    /// superseding any in-flight request generation.
+    pub fn reset(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        slot.active_request_gen += 1
+        slot.in_flight = false
+        slot.has_ready_data = false
+        slot.last_ready_payload = ""
+        slot.state = TrackedResourceState.Idle
+        slot.transition_rev += 1
+        let sig = slot.signal_id
+        let next_rev = slot.transition_rev
+        let _ = self.slots.set(idx, slot)
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    pub fn dispose_resource(
+        mut self,
+        mut rt: StateRuntime,
+        id: ResourceId,
+    ) -> Result[void, ResourceError] {
+        let idx = self.resolve_index(id)?
+        let mut slot = self.slots.index_get(idx)
+        let sig = slot.signal_id
+        slot.alive = false
+        slot.generation += 1
+        slot.in_flight = false
+        slot.has_ready_data = false
+        slot.last_ready_payload = ""
+        slot.key = ""
+        slot.state = TrackedResourceState.Idle
+        let _ = self.slots.set(idx, slot)
+        if self.counters.active_resources > 0 {
+            self.counters.active_resources -= 1
+        }
+        if let Err(_) = rt.dispose_signal(sig) {
+            return Err(ResourceError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    fn resolve_index(self, id: ResourceId) -> Result[i64, ResourceError] {
+        let idx = builtin.to[i64](id.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(ResourceError.NotFound)
+        }
+        let slot = self.slots.index_get(idx)
+        if !slot.alive || slot.generation != id.generation {
+            return Err(ResourceError.Disposed)
+        }
+        return Ok(idx)
     }
 }

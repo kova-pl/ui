@@ -11,12 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ("kova-ui", "kova_ui_sim", "kova_ui_dev_host", "kova-studio")
 EXPORTS = (
     "x/infra/compositor/scene_core.kova",
-    "x/ui/text_layout.kova",
+    "x/ui/paragraph_shaper.kova",
     "x/infra/text/unicode_exports.kova",
-    "x/pal/desktop_host_win32.kova",
 )
 WORKSPACE_PACKAGES = (
     ("packages/ui-pal", "ui_pal"),
+    ("packages/app-sdk", "app_sdk"),
     ("packages/ui-core", "ui_core"),
     ("packages/ui-kit", "ui_kit"),
     ("packages/ui-dev", "ui_dev"),
@@ -30,6 +30,7 @@ def write(root, name, content):
 
 
 def copy_workspace_packages(dst_root: Path):
+    shutil.copytree(ROOT / "x", dst_root / "x")
     for rel_dir, _pkg_name in WORKSPACE_PACKAGES:
         src_pkg = ROOT / rel_dir
         dst_pkg = dst_root / rel_dir
@@ -115,7 +116,7 @@ add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch n
 
     # 3. Verify workspace DAG rejects cyclic dependency edges.
     verify_cycle_rejection(compiler)
-    print("Kova 4-package workspace DAG, tools, exported objects and native build ordering passed")
+    print("Kova 5-package workspace DAG, tools, exported objects and native build ordering passed")
 
 
 if __name__ == "__main__":

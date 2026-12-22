@@ -4,147 +4,52 @@
 
 > **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.surfaces`), streaming Agent views (`x.ui.agent_views`), and thin C11 native platform host runtime for the Kova programming language.
-[UI dogfooding and acceptance guide (U1–U8)](docs/ui-dogfooding.md)
+Pure-Kova user-interface framework, 0-unsafe layout engine, WebGPU SDF rendering runtime, and thin C11 native platform host for the Kova programming language.
 
+## Pure-Kova 5-Package Architecture
 
-## Architecture Highlights
+Kova UI is built around five Pure-Kova core packages (with domain extensions in `x/ui/*` and `x/infra/*`):
 
-- **100% Pure-Kova Core & Tooling (`x/**`, `cmd/**`)**: Declarative `@view`/`@state` reactive graph, dual-tier text layout cache with Pure-Kova Unicode UAX #9/#14/#29 segmentation (zero ICU), unified 2D `RenderTape` & `MonoGrid` scroll-blit surfaces, `SceneCore` + `VirtualAxSubtree` 64-bit CDP loop, and Pure-Kova `kova-ui` / `kova_ui_sim` / `kova_ui_dev_host` CLIs (zero `yyjson`).
-- **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline`, `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
-- **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, and Android JNI.
+| Package | Path | Responsibility |
+| :--- | :--- | :--- |
+| `x.ui` | `x/ui/*.kova` | Declarative `@view`/`@state`, `UiNode`, `Rx`, `ReactiveGraph`, `Style`, `Controller` |
+| `x.ui.store` | `x/ui/store/*.kova` | Typed `Store`/`Lens`, `StoreVec`, and **0-unsafe** CSS Grid & Flex layout solver (`GridWorkspace`) |
+| `x.ui.motion` | `x/ui/motion/spring.kova` | Closed-form analytical damped spring physics & `DIRTY_COMPOSITE` scheduler |
+| `x.ui.gpu_view` | `x/ui/gpu_view.kova` | Host-mounted native & WebGPU SDF declarative surface (`GpuView`) & `DisplayList` lowering |
+| `x.ui.behaviors` | `x/ui/behaviors/*.kova` | Headless behavior state machines (`combobox`, `disclosure`, `focus`, `form`, `listbox`, `popup`, `slider`, `splitter`, `text_input`, `toast`) |
 
-See [Scope-bound hybrid components](docs/application-and-hybrid.md) for typed services, bounded work, native input overlays and executable examples.
+Additional Pure-Kova packages include `x.ui.tui` (terminal `CellBuffer` and headless TUI runner), `x.ui.workbench` (`VirtualDataTable`, `DockArea`, `CodeEditor`, `DiffView`), and `x.ui.vocab` (deterministic component and agent vocabulary).
 
-See [Desktop SDK v1](docs/desktop-sdk.md) for the installed consumer, capability model and native link package.
+## Key Capabilities
 
-## Agent quick start
+- **`@state` Stores & `HotSerializable` Reload**: Annotating a state struct with `@state` generates `<Name>Store` projections and FNV-1a layout fingerprints (`HotSerializable`) for safe live reloads that preserve the active session on compile errors.
+- **0-Unsafe CSS Grid & Fine-Grained Lenses**: `GridWorkspace` solves CSS Grid tracks and placements in Pure Kova without `unsafe` blocks, paired with per-leaf `Lens` signals and `store_batch` updates.
+- **WebGPU SDF & Native Thin Hosts**: Signed-distance-field rendering via `kova-ui-shader.mjs` (WebGPU/WebGL2 WGSL) and a thin C11 Host ABI across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4, and Android JNI.
+- **`kova-studio` Single-Page HTML Storybook**: Zero-bundler Pure-Kova component preview and theme/layout inspector exported as a self-contained single-page HTML Storybook.
+- **Agent-Ready CLI & Headless Sim**: Pure-Kova `kova-ui` CLI (`check`, `dev`, `sim`, `verify`, `build`, `package`, `vocab`, `evidence`) with deterministic ViewHIR tracing and semantic `snapshot`/`query`/`act`/`commands` inspection.
 
-For application code, start with [typed signals and events](docs/binding.md),
-[view constructors](docs/view.md) and [refresh jobs](docs/latest.md).
-The [desktop example](docs/business-desktop.md) exercises all three on macOS.
+## Quick Start
 
-The compiler still prints `0.5.0`. The development label below identifies the
-source revision, not a published SDK. The macOS arm64 hash is for the Release
-stage-3 executable after `scripts/verify_bootstrap.sh`. Install the SDK from
-that checkout and copy `build/kova-stage3` to its `bin/kova` to reproduce it.
-
-Use the locked `kova 0.5.1-dev-u18` (`stage1 self-hosted`, commit `31a509e26ae7907953bf3cd682dd403cb19461b5`,
-binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`, UI baseline
-`3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`)
-compiler and SDK. Older `0.4.5` archives (`653c414a...`) are incompatible and fail on `SlotMap.insert_reserved` and
-float bitcasts. From the checkout root, build the tools, write a small component and inspect its first simulated frame.
-
-```sh
-kova build --release -Dnative=false
-export PATH="$PWD/kova-out/bin:$PATH"
-kova-ui vocab --recipes
-mkdir -p kova-out/tutorial
-cd kova-out/tutorial
-cat > main.kova <<'KOVA'
-package main
-import x.ui
-
-@x.ui.view
-pub fn hello() -> UiNode {
-    return Text(TextProps { text: Rx[String].const("Welcome") })
-}
-fn main() -> i64 { return 0 }
-KOVA
-cd ../..
-kova-ui check kova-out/tutorial/main.kova --emit-view-hir=kova-out/tutorial/view.jsonl
-kova-ui lint kova-out/tutorial/main.kova
-kova-ui sim --trace kova-out/tutorial/view.jsonl
-```
-
-Choose a host based on what you want to measure.
-
-| Entry point | What it observes |
-| --- | --- |
-| `kova-ui dev` | Web preview |
-| `kova-ui sim --trace` | Simulated mount operations |
-| `kova-ui mcp --source kova-out/tutorial/main.kova --out kova-out/tutorial/web` | A persistent stdio session with source compilation, KVW1 readback and ViewHIR semantics |
-| `kova_ui_dev_host` | Native CDP subset with DOM, focus, input, frame barriers and screenshot capture |
-
-Configure your MCP client to launch the command above from this checkout.
-Use `ui.snapshot` and `ui.commands` to inspect controls. Static text alone
-can produce an empty control list. Edit Welcome to Updated, save and call
-`dev.refresh`. Compare the artifact SHA-256 with the emitted file. A semantic
-diff covers controls, so a text-only edit can change the artifact without
-changing any controls. A compile failure preserves the live session. A
-successful refresh starts a new simulated session.
-
-For a component with controls, call `ui.query` with
-`{"request":"{\"text\":\"Save\"}"}`. Select a unique ref and an advertised
-action. Pass a JSON-encoded steps array in the request string, for example
-`{"request":"{\"steps\":[{\"ref\":\"c1\",\"action\":\"click\"}]}"}`
-to `ui.act`. Check the receipt and use `observe` with an `after` cursor.
-`dev.replay` uses a fresh mount. Pass a changed node's string ID as
-`entity_id` to `dev.diagnose` for a source span where available.
-File precision alone cannot identify a triggering signal.
-
-Run the executable examples from the checkout root in a Python environment
-with the MCP client installed.
-
-```sh
-python3 -m pip install mcp==1.26.0
-python3 tests/pure_kova/test_kov1517_causal_mcp.kova
-KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_kov1517_causal_mcp.kova
-KOVA_STD_DIR="$KOVA_STD_DIR" "$KOVA_BIN" test tests/pure_kova/test_cdp_dev_host.kova
-```
-
-The SDK test creates a two-button case with an expected semantic snapshot,
-edits a real source file and checks rollback. See [the case builder](tests/pure_kova/test_kov1517_causal_mcp.kova)
-for the exact input to `kova-ui verify --component view.jsonl --cases cases.json`.
-Use the digest of the exact ViewHIR bytes. Each case starts independently.
-The report separates simulator results from supplied rectangles, focus order
-and counters. `cases_passed` alone cannot certify native rendering.
-The native test starts and stops its own host, fills a textbox, clicks a
-button, scrolls and checks the resulting state. Refresh stale handles from
-the latest DOM. Resolve ambiguous names by backend ID. The CDP subset has
-`full_browser_compatible = false` and does not execute JavaScript.
-
-### Repair exercise for a real consumer
-
-In [jihuayu/terminal](https://github.com/jihuayu/terminal), use
-[`cmd/kova_terminal/config.kova`](https://github.com/jihuayu/terminal/blob/main/cmd/kova_terminal/config.kova)
-as the baseline for a theme contrast regression. In a disposable checkout,
-lower one built-in theme's foreground contrast and reproduce a failure with
-`kova run cmd/kova_terminal/config.kova`. Repair the palette, rerun the
-contrast check for every built-in theme and confirm the default stays
-`Kova Dark`. Capture the selected theme before and after a cold start.
-This is a proposed consumer exercise. Record results only after running it.
-
-The historical KOV-622 simulated efficiency figures are withdrawn from
-acceptance criteria. Workbench fixtures and simulator timings describe
-their own workloads. Report device frame times, heap allocations and
-edit latency only from instrumented runs with the workload and build ID.
-
-## Desktop Build & Verification
-
-Run the desktop build from the repository root with the locked Kova SDK
-(`kova 0.5.1-dev-u18` @ `31a509e26ae7907953bf3cd682dd403cb19461b5`, binary SHA-256
-`79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`; older `0.4.5` archive `653c414a...`
-fails on `SlotMap.insert_reserved` / float bitcast). Keep the compiler and SDK on the same version.
+Consume the Kova SDK via `KOVA_SDK_DIR` and build the Pure-Kova tools and UI targets:
 
 ```sh
 export PATH="$KOVA_SDK_DIR/bin:$PATH"
-kova build --release
-ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+kova build --release -Dnative=false
+export PATH="$PWD/kova-out/bin:$PATH"
+
+kova-ui check examples/hello.kova --emit-view-hir=kova-out/view.jsonl
+kova-ui sim --trace kova-out/view.jsonl
+kova-ui dev examples/hello.kova
 ```
 
-[`mod.kova`](mod.kova) declares the CLI, simulator, dev host, system PAL
-and C ABI object exports. The default desktop graph installs these under
-`kova-out/bin` and `kova-out/obj` before invoking CMake for native libraries,
-platform hosts and CTest adapters in `build/`. Run `kova build --release`
-after changing Kova sources. Use `kova build --release -Dnative=false`
-to skip the CMake stage. A host C compiler is still required for the tools.
+For full native desktop builds (including the thin C11 host adapters):
 
-Run `scripts/test.sh` for the build, dependency budgets, SDK tests and
-simulator verification. Apple mobile and Android packaging keep their
-platform-specific entry points.
+```sh
+kova build --release
+ctest --test-dir build --output-on-failure --no-tests=error
+```
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for package layering and native PAL boundaries.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for package layering and native PAL boundaries, and read the UI chapter in [`kova-pl/docs`](https://github.com/kova-pl/docs).
 
 ## Governance & Licensing
 
