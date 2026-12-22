@@ -69,6 +69,7 @@ const HEADER_NODE_OFFSET: u64 = 10
 const RESIZE_HANDLE_OFFSET: u64 = 2000
 const CELL_NODE_OFFSET: u64 = 4000
 const MAX_COLUMNS_PER_GRID: i64 = 1000
+const MAX_VLIST_MATERIALIZED_ROWS: i64 = 1000000
 
 /// Tri-state column sort direction (`None -> Asc -> Desc -> None`).
 pub enum SortDirection {
@@ -266,6 +267,7 @@ pub struct KitDataGridV2 {
     mounted_panes: bool = false,
     mounted_dynamic_ids: Vec[u64],
     next_edit_seq: u64 = 0,
+    edit_cancelled_out_of_bounds: bool = false,
 }
 
 impl KitDataGridV2 {
@@ -320,6 +322,7 @@ impl KitDataGridV2 {
             mounted_panes: false,
             mounted_dynamic_ids: Vec[u64].new(),
             next_edit_seq: 0,
+            edit_cancelled_out_of_bounds: false,
         })
     }
 
@@ -377,10 +380,6 @@ impl KitDataGridV2 {
         if self.has_view_projection {
             return self.view_row_map.len()
         }
-        let vl_len = self.vlist.len()
-        if vl_len > self.total_logical_rows {
-            return vl_len
-        }
         return self.total_logical_rows
     }
 
@@ -391,7 +390,7 @@ impl KitDataGridV2 {
             }
             return -1
         }
-        if visual_row < 0 {
+        if visual_row < 0 || visual_row >= self.total_logical_rows {
             return -1
         }
         return visual_row
@@ -401,9 +400,32 @@ impl KitDataGridV2 {
     // 1. 2D Virtual Scrolling (100,000+ rows) + VariableVirtualList Sync
     // =========================================================================
 
+    @io
     pub fn set_total_logical_rows(mut self, total_rows: i64) -> void {
-        if total_rows >= 0 {
-            self.total_logical_rows = total_rows
+        if total_rows < 0 {
+            return
+        }
+        self.total_logical_rows = total_rows
+        if total_rows <= MAX_VLIST_MATERIALIZED_ROWS {
+            self.vlist.resize_len(total_rows, self.grid.viewport.row_height_px)
+        } else if self.vlist.len() > 0 {
+            self.vlist.resize_len(0, self.grid.viewport.row_height_px)
+        }
+        let effective_total = self.effective_row_count()
+        let was_editing = self.grid.editing
+        self.grid.clamp_to_row_count(effective_total)
+        if was_editing && !self.grid.editing {
+            self.edit_cancelled_out_of_bounds = true
+        }
+        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == effective_total {
+            self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(self.grid.scroll_y_precise()))
+            let synced_y = self.vlist.scroll_y_f64()
+            if is_finite_f64(synced_y) {
+                self.grid.scroll_to_f64(self.grid.viewport.scroll_x, synced_y, effective_total)
+            }
+        }
+        if self.cell_drag.active {
+            self.cell_drag.anchor = self.grid.selection.anchor
         }
     }
 
@@ -516,7 +538,8 @@ impl KitDataGridV2 {
         if col_index < 0 || col_index >= self.resize_bounds.len() {
             return Err(DataDenseError.OutOfBounds)
         }
-        if min_width_px <= 0.0 || max_width_px < min_width_px {
+        if !is_finite_f32(min_width_px) || !is_finite_f32(max_width_px) ||
+            min_width_px <= 0.0 || max_width_px < min_width_px {
             return Err(DataDenseError.InvalidConfig)
         }
         let _ = self.resize_bounds.set(col_index, ColumnResizeBounds {
@@ -924,6 +947,7 @@ impl KitDataGridV2 {
         if self.grid.editing {
             self.grid.cancel_edit()
         }
+        self.edit_cancelled_out_of_bounds = false
         self.view_row_map = self.compute_view_row_indices(mut store, candidate_rows)
         self.has_view_projection = true
         self.clamp_state_to_projection()
@@ -937,6 +961,7 @@ impl KitDataGridV2 {
         if self.grid.editing {
             self.grid.cancel_edit()
         }
+        self.edit_cancelled_out_of_bounds = false
         self.view_row_map.clear()
         self.has_view_projection = false
         self.clamp_state_to_projection()
@@ -972,6 +997,7 @@ impl KitDataGridV2 {
             return Err(DataDenseError.OutOfBounds)
         }
         let cur = store.read_cell_direct(src_row, col_idx) ?? ""
+        self.edit_cancelled_out_of_bounds = false
         self.grid.editing = true
         self.grid.edit_original = cur
         self.grid.edit_draft = cur
@@ -1015,8 +1041,13 @@ impl KitDataGridV2 {
     /// Commits the active inline edit and emits a generation-fenced `EditIntent`.
     pub fn commit_edit(mut self, mut store: DataWindowStore) -> Result[EditIntent, DataDenseError] {
         if !self.grid.editing {
+            if self.edit_cancelled_out_of_bounds {
+                self.edit_cancelled_out_of_bounds = false
+                return Err(DataDenseError.OutOfBounds)
+            }
             return Err(DataDenseError.InvalidConfig)
         }
+        self.edit_cancelled_out_of_bounds = false
         let is_composing = match self.grid.ime_phase { .Composing => true, _ => false }
         if is_composing {
             return Err(DataDenseError.ImeComposing)
@@ -1098,6 +1129,7 @@ impl KitDataGridV2 {
 
     /// Handles `Escape` key: cancels IME preedit if composing, otherwise reverts and exits edit mode.
     pub fn press_escape(mut self) -> bool {
+        self.edit_cancelled_out_of_bounds = false
         if !self.grid.editing {
             return false
         }
@@ -1115,14 +1147,17 @@ impl KitDataGridV2 {
     // =========================================================================
 
     pub fn select_cell(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.select_cell(row, col, self.effective_row_count())
     }
 
     pub fn extend_selection_to(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.extend_selection_to(row, col, self.effective_row_count())
     }
 
     pub fn handle_key(mut self, key: GridNavKey, shift: bool) -> Result[bool, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.handle_key(key, shift, self.effective_row_count())
     }
 
