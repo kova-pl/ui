@@ -668,18 +668,21 @@ export function bindDropTarget(element, onDrop, onError = () => {}, {globalTarge
         } catch (error) { if (enabled) onError(error); }
     };
     const listeners = {dragenter: hover, dragover: hover, dragleave: leave, dragend: cancel, drop};
-    const globalListeners = {dragend: cancel, blur: cancel};
+    const globalListeners = [
+        ["dragend", cancel, {capture: true}],
+        ["blur", cancel, false],
+    ];
     const host = globalTarget ?? element.ownerDocument?.defaultView ?? globalThis.window ?? null;
     for (const [name, listener] of Object.entries(listeners)) element.addEventListener(name, listener);
     if (host && typeof host.addEventListener === "function") {
-        for (const [name, listener] of Object.entries(globalListeners)) host.addEventListener(name, listener);
+        for (const [name, listener, options] of globalListeners) host.addEventListener(name, listener, options);
     }
     return () => {
         if (!enabled) return;
         enabled = false;
         for (const [name, listener] of Object.entries(listeners)) element.removeEventListener(name, listener);
         if (host && typeof host.removeEventListener === "function") {
-            for (const [name, listener] of Object.entries(globalListeners)) host.removeEventListener(name, listener);
+            for (const [name, listener, options] of globalListeners) host.removeEventListener(name, listener, options);
         }
         clearHover();
     };
