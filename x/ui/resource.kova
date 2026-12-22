@@ -3,12 +3,12 @@
 //! button closures, host auto-pump & clean shutdown, Owner unmount cancellation, and
 //! non-`Copy` / `@unique` exclusive result handoff via the UI-thread Manager (`ControllerStore`).
 //!
-//! Deferred cells are host- or graph-arena owned and are accessed only on the
+//! Deferred cells are host-arena owned and are accessed only on the
 //! UI thread through copyable handles.
 package x.ui.resource
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.sync.{Channel}
 import std.task.{TaskScope, monotonic_now_ns}
 import x.ui.binding.{UiScope, EventCtx, Signal, State}
@@ -280,6 +280,7 @@ pub struct Resource[T, E] {
     has_deferred_state: State[bool],
     needs_fence_state: State[bool],
     host_open_state: State[bool],
+    deferred_arena: ArenaMgr,
     deferred: ResourceDeferredCell[T, E],
 }
 
@@ -312,7 +313,7 @@ impl[T, E] Resource[T, E] {
 
     @no_suspend
     @io
-    pub fn version(self) -> i64 { return self.scope.read(self.version_state.signal()) ?? 0 }
+    pub fn version(self) -> i64 { return self.scope.peek(self.version_state.signal()) ?? 0 }
 
     @no_suspend
     @io
@@ -333,7 +334,7 @@ impl[T, E] Resource[T, E] {
     @no_suspend
     @io
     pub fn is_open(self) -> bool {
-        return self.scope.is_open() && (self.scope.read(self.host_open_state.signal()) ?? false)
+        return self.scope.is_open() && (self.scope.peek(self.host_open_state.signal()) ?? false)
     }
 
     @no_suspend
@@ -346,19 +347,19 @@ impl[T, E] Resource[T, E] {
     @no_suspend
     @io
     fn pending_action(self) -> i64 {
-        return self.scope.read(self.pending_action_state.signal()) ?? DEFERRED_ACTION_NONE
+        return self.scope.peek(self.pending_action_state.signal()) ?? DEFERRED_ACTION_NONE
     }
 
     @no_suspend
     @io
     fn has_deferred(self) -> bool {
-        return self.scope.read(self.has_deferred_state.signal()) ?? false
+        return self.scope.peek(self.has_deferred_state.signal()) ?? false
     }
 
     @no_suspend
     @io
     fn needs_fence(self) -> bool {
-        return self.scope.read(self.needs_fence_state.signal()) ?? false
+        return self.scope.peek(self.needs_fence_state.signal()) ?? false
     }
 
     @io
@@ -431,17 +432,20 @@ impl[T: Send, E: Send] Resource[T, E] {
     /// Multiple triggers of different job types may target the same `Resource[T, E]`.
     @io
     pub fn trigger[J: ResourceJob[Output = T, Error = E] + Send](self) -> ResourceTrigger[J, T, E] {
-        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
-        let clear_arg: @no_suspend fn() -> void = || {
-            arg.clear()
-        }
-        let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let Some(move job) = arg.take() else { return false }
-            return Resource[T, E].spawn_job(tasks, replies, move job)
-        }
-        return ResourceTrigger[J, T, E] {
-            resource: self,
-            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
+        assert_msg(self.is_open(), "resource trigger requires a live host and scope")
+        return with (mem: self.deferred_arena) {
+            let arg = DeferredArgCell[J].new(self.deferred_arena)
+            let clear_arg: @no_suspend fn() -> void = || {
+                arg.clear()
+            }
+            let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
+                let Some(move job) = arg.take() else { return false }
+                return Resource[T, E].spawn_job(tasks, replies, move job)
+            }
+            ResourceTrigger[J, T, E] {
+                resource: self,
+                deferred: ResourceTriggerCell[J, T, E].new(self.deferred_arena, arg, launcher, clear_arg),
+            }
         }
     }
 
@@ -452,17 +456,20 @@ impl[T: Send, E: Send] Resource[T, E] {
         self,
         launch: fn(TaskScope, Channel[ResourceState[T, E]], J) -> bool,
     ) -> ResourceTrigger[J, T, E] {
-        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
-        let clear_arg: @no_suspend fn() -> void = || {
-            arg.clear()
-        }
-        let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let Some(move job) = arg.take() else { return false }
-            return launch(tasks, replies, move job)
-        }
-        return ResourceTrigger[J, T, E] {
-            resource: self,
-            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
+        assert_msg(self.is_open(), "resource trigger requires a live host and scope")
+        return with (mem: self.deferred_arena) {
+            let arg = DeferredArgCell[J].new(self.deferred_arena)
+            let clear_arg: @no_suspend fn() -> void = || {
+                arg.clear()
+            }
+            let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
+                let Some(move job) = arg.take() else { return false }
+                return launch(tasks, replies, move job)
+            }
+            ResourceTrigger[J, T, E] {
+                resource: self,
+                deferred: ResourceTriggerCell[J, T, E].new(self.deferred_arena, arg, launcher, clear_arg),
+            }
         }
     }
 }
@@ -493,17 +500,20 @@ impl[I: Send, T: Send, E: Send] BoundResource[I, T, E] {
         resource: Resource[T, E],
         loader: L,
     ) -> BoundResource[I, T, E] {
-        let arg = DeferredArgCell[I].new(resource.scope.graph_arena())
-        let clear_arg: @no_suspend fn() -> void = || {
-            arg.clear()
-        }
-        let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let Some(move input) = arg.take() else { return false }
-            return BoundResource[I, T, E].spawn_loader(tasks, replies, loader, move input)
-        }
-        return BoundResource[I, T, E] {
-            resource: resource,
-            deferred: ResourceTriggerCell[I, T, E].new(resource.scope.graph_arena(), arg, launcher, clear_arg),
+        assert_msg(resource.is_open(), "resource trigger requires a live host and scope")
+        return with (mem: resource.deferred_arena) {
+            let arg = DeferredArgCell[I].new(resource.deferred_arena)
+            let clear_arg: @no_suspend fn() -> void = || {
+                arg.clear()
+            }
+            let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
+                let Some(move input) = arg.take() else { return false }
+                return BoundResource[I, T, E].spawn_loader(tasks, replies, loader, move input)
+            }
+            BoundResource[I, T, E] {
+                resource: resource,
+                deferred: ResourceTriggerCell[I, T, E].new(resource.deferred_arena, arg, launcher, clear_arg),
+            }
         }
     }
 
@@ -628,7 +638,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         return ResourceHost[T, E] {
             jobs: Latest[ResourceState[T, E]].new(workers, capacity),
             slots: Vec[Option[Resource[T, E]]].new(),
-            deferred_arena: ArenaMgr.new(ByteSize.b(65536)),
+            deferred_arena: ArenaMgr.unbounded(),
             deferred: Vec[Option[ResourceDeferredCell[T, E]]].new(),
             scan_cursor: 0,
             fence_cursor: 0,
@@ -659,6 +669,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             has_deferred_state: has_deferred_state,
             needs_fence_state: needs_fence_state,
             host_open_state: host_open_state,
+            deferred_arena: self.deferred_arena,
             deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
@@ -691,6 +702,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             has_deferred_state: has_deferred_state,
             needs_fence_state: needs_fence_state,
             host_open_state: host_open_state,
+            deferred_arena: self.deferred_arena,
             deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
@@ -776,7 +788,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
 
     @io
     fn sync_signals(mut self, index: i64, target: Resource[T, E], status: ResourceStatus) -> bool {
-        let next_ver = (target.scope.read(target.version_state.signal()) ?? 0) + 1
+        let next_ver = (target.scope.peek(target.version_state.signal()) ?? 0) + 1
         let code = status.to_code()
         let loading = status.is_loading()
         if target.scope.dispatch(|ctx: EventCtx| {
@@ -1196,9 +1208,15 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             self.closing = true
             for index in 0..self.slots.len() {
                 if let Some(target) = self.target(index) {
-                    let _ = target.scope.dispatch(|ctx: EventCtx| {
-                        let _ = ctx.set(target.host_open_state, false)
-                    })
+                    if target.scope.is_open() {
+                        let closed = target.scope.dispatch(|ctx: EventCtx| {
+                            let _ = ctx.set(target.host_open_state, false)
+                            let _ = ctx.set(target.pending_action_state, DEFERRED_ACTION_NONE)
+                            let _ = ctx.set(target.has_deferred_state, false)
+                            let _ = ctx.set(target.needs_fence_state, false)
+                        })
+                        assert_msg(closed && !target.is_open(), "run resource host teardown outside reactive computation")
+                    }
                     self.retire(index, target.id)
                 }
             }
@@ -1218,9 +1236,15 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         let mut jobs_owned = move jobs
         for index in 0..slots.len() {
             if let Some(target) = slots.as_slice()[index] {
-                let _ = target.scope.dispatch(|ctx: EventCtx| {
-                    let _ = ctx.set(target.host_open_state, false)
-                })
+                if target.scope.is_open() {
+                    let closed = target.scope.dispatch(|ctx: EventCtx| {
+                        let _ = ctx.set(target.host_open_state, false)
+                        let _ = ctx.set(target.pending_action_state, DEFERRED_ACTION_NONE)
+                        let _ = ctx.set(target.has_deferred_state, false)
+                        let _ = ctx.set(target.needs_fence_state, false)
+                    })
+                    assert_msg(closed && !target.is_open(), "run resource host teardown outside reactive computation")
+                }
                 let _ = jobs_owned.unmount(target.id)
             }
         }
@@ -1231,6 +1255,9 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 pending.launcher = None
                 cell.set(move pending)
             }
+        }
+        if jobs_owned.pending() > 0 {
+            let _ = jobs_owned.pump(jobs_owned.pending())
         }
         slots.drop()
         deferred.drop()
