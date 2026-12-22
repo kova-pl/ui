@@ -357,6 +357,25 @@ impl TaffyTreeHandle {
         KOVA_TAFFY_OK
     }
 
+    fn remove_node(&mut self, node_id: u64) -> i32 {
+        let Some(&node) = self.id_to_node.get(&node_id) else {
+            return KOVA_TAFFY_ERR_NOT_FOUND;
+        };
+        self.detach_old_children(node_id, node);
+        if self.tree.remove(node).is_err() {
+            return KOVA_TAFFY_ERR_TAFFY;
+        }
+        self.id_to_node.remove(&node_id);
+        self.node_to_id.remove(&node);
+        self.parent_of.remove(&node_id);
+        self.meta.remove(&node_id);
+        KOVA_TAFFY_OK
+    }
+
+    fn node_count(&self) -> usize {
+        self.tree.total_node_count()
+    }
+
     fn compute_layout(
         &mut self,
         root_id: u64,
@@ -841,6 +860,23 @@ pub extern "C" fn kova_taffy_mark_dirty(h: *mut TaffyTreeHandle, node_id: u64) -
 }
 
 #[no_mangle]
+pub extern "C" fn kova_taffy_remove_node(h: *mut TaffyTreeHandle, node_id: u64) -> i32 {
+    if h.is_null() {
+        return KOVA_TAFFY_ERR_NULL;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { (*h).remove_node(node_id) }))
+        .unwrap_or(KOVA_TAFFY_ERR_PANIC)
+}
+
+#[no_mangle]
+pub extern "C" fn kova_taffy_node_count(h: *mut TaffyTreeHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { (*h).node_count() })).unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "C" fn kova_taffy_compute_layout(
     h: *mut TaffyTreeHandle,
     root_id: u64,
@@ -1226,6 +1262,122 @@ mod tests {
         assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b2), KOVA_TAFFY_OK);
         assert_eq!(b2.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE);
         assert_eq!(b2.z_index, -4);
+
+        kova_taffy_free(h);
+    }
+
+    #[test]
+    fn remove_node_cleans_all_maps_and_allows_clean_reinsertion() {
+        assert_eq!(kova_taffy_remove_node(std::ptr::null_mut(), 1), KOVA_TAFFY_ERR_NULL);
+        assert_eq!(kova_taffy_node_count(std::ptr::null_mut()), 0);
+
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+        assert_eq!(kova_taffy_node_count(h), 0);
+        assert_eq!(kova_taffy_remove_node(h, 42), KOVA_TAFFY_ERR_NOT_FOUND);
+
+        let leaf = LayoutStyleC { display: 1, width: pts(60.0), height: pts(30.0), ..Default::default() };
+        let container = LayoutStyleC { display: 2, width: pts(200.0), height: pts(100.0), ..Default::default() };
+        assert_eq!(kova_taffy_new_leaf(h, 3, &leaf), KOVA_TAFFY_OK);
+        let c2 = [3u64];
+        assert_eq!(kova_taffy_new_with_children(h, 2, &container, c2.as_ptr(), c2.len()), KOVA_TAFFY_OK);
+        let c1 = [2u64];
+        assert_eq!(kova_taffy_new_with_children(h, 1, &container, c1.as_ptr(), c1.len()), KOVA_TAFFY_OK);
+
+        assert_eq!(
+            kova_taffy_set_node_meta(h, 2, KOVA_TAFFY_BOX_FLAG_CLIPS_CHILDREN | 4, 77),
+            KOVA_TAFFY_OK
+        );
+        assert_eq!(kova_taffy_set_grid_rows(h, 2, 3), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_node_meta(h, 3, KOVA_TAFFY_BOX_FLAG_VISIBLE, 15), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_compute_layout(h, 1, 200.0, 100.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_node_count(h), 3);
+
+        // Removing parent 2 while child 3 still exists detaches 3's parent_of entry and cleans 2's maps.
+        assert_eq!(kova_taffy_remove_node(h, 2), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_node_count(h), 2);
+        assert_eq!(kova_taffy_remove_node(h, 2), KOVA_TAFFY_ERR_NOT_FOUND);
+        assert_eq!(kova_taffy_mark_dirty(h, 2), KOVA_TAFFY_ERR_NOT_FOUND);
+        let mut b = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b), KOVA_TAFFY_ERR_NOT_FOUND);
+        assert_eq!(kova_taffy_compute_layout(h, 2, 200.0, 100.0, None, std::ptr::null_mut()), KOVA_TAFFY_ERR_NOT_FOUND);
+
+        unsafe {
+            let handle = &*h;
+            assert!(!handle.id_to_node.contains_key(&2));
+            assert_eq!(handle.id_to_node.len(), 2);
+            assert_eq!(handle.node_to_id.len(), 2);
+            assert!(!handle.parent_of.contains_key(&2));
+            assert!(!handle.parent_of.contains_key(&3));
+            assert!(!handle.meta.contains_key(&2));
+        }
+
+        // Remove remaining child 3.
+        assert_eq!(kova_taffy_remove_node(h, 3), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_node_count(h), 1);
+        assert_eq!(kova_taffy_get_layout_box(h, 3, &mut b), KOVA_TAFFY_ERR_NOT_FOUND);
+
+        unsafe {
+            let handle = &*h;
+            assert_eq!(handle.id_to_node.len(), 1);
+            assert_eq!(handle.node_to_id.len(), 1);
+            assert!(handle.parent_of.is_empty());
+            assert_eq!(handle.meta.len(), 1);
+        }
+
+        // Re-inserting node 2 must start with fresh default metadata (no stale flags/z_index).
+        assert_eq!(kova_taffy_new_leaf(h, 2, &leaf), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_set_children(h, 1, c1.as_ptr(), c1.len()), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_compute_layout(h, 1, 200.0, 100.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_get_layout_box(h, 2, &mut b), KOVA_TAFFY_OK);
+        assert_eq!(b.flags, KOVA_TAFFY_BOX_FLAG_VISIBLE);
+        assert_eq!(b.z_index, 0);
+
+        // Removing root and remaining node leaves the handle completely empty.
+        assert_eq!(kova_taffy_remove_node(h, 2), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_remove_node(h, 1), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_node_count(h), 0);
+        assert_eq!(kova_taffy_collect_snapshot(h, 1, std::ptr::null_mut(), 0), 0);
+        unsafe {
+            let handle = &*h;
+            assert!(handle.id_to_node.is_empty());
+            assert!(handle.node_to_id.is_empty());
+            assert!(handle.parent_of.is_empty());
+            assert!(handle.meta.is_empty());
+        }
+
+        kova_taffy_free(h);
+    }
+
+    #[test]
+    fn remove_node_dynamic_list_churn_keeps_node_count_bounded() {
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+
+        let root = LayoutStyleC { display: 2, flex_dir: 1, width: pts(300.0), height: pts(400.0), ..Default::default() };
+        let item = LayoutStyleC { display: 1, width: pts(280.0), height: pts(24.0), ..Default::default() };
+        assert_eq!(kova_taffy_new_leaf(h, 1, &root), KOVA_TAFFY_OK);
+        assert_eq!(kova_taffy_node_count(h), 1);
+
+        for round in 0u64..10 {
+            let base = 100 + round * 10;
+            let mut kids = Vec::new();
+            for i in 0u64..5 {
+                let id = base + i;
+                assert_eq!(kova_taffy_new_leaf(h, id, &item), KOVA_TAFFY_OK);
+                kids.push(id);
+            }
+            assert_eq!(kova_taffy_set_children(h, 1, kids.as_ptr(), kids.len()), KOVA_TAFFY_OK);
+            assert_eq!(kova_taffy_node_count(h), 6);
+            assert_eq!(kova_taffy_compute_layout(h, 1, 300.0, 400.0, None, std::ptr::null_mut()), KOVA_TAFFY_OK);
+
+            // Empty children list + remove all dynamic items.
+            assert_eq!(kova_taffy_set_children(h, 1, std::ptr::null(), 0), KOVA_TAFFY_OK);
+            for id in kids {
+                assert_eq!(kova_taffy_remove_node(h, id), KOVA_TAFFY_OK);
+            }
+            assert_eq!(kova_taffy_node_count(h), 1);
+        }
 
         kova_taffy_free(h);
     }
