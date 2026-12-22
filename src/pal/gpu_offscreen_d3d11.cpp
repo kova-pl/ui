@@ -26,9 +26,14 @@ void unpack_rgba(uint32_t packed, float out[4]) {
     out[3] = static_cast<float>(packed & 0xffu) / 255.0f;
 }
 
-bool create_warp_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
+bool create_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1,
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+        D3D11_SDK_VERSION, &device, nullptr, &context);
+    if (SUCCEEDED(hr) && device && context) return true;
+    device.Reset();
+    context.Reset();
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1,
         D3D11_SDK_VERSION, &device, nullptr, &context);
     return SUCCEEDED(hr) && device && context;
 }
@@ -68,7 +73,7 @@ float4 main(PSIn input) : SV_TARGET { return input.color; }
 extern "C" bool kova_pal_gpu_offscreen_probe(void) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    return create_warp_device(device, context);
+    return create_device(device, context);
 }
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
@@ -78,7 +83,7 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
     if (clip_count != 0 || !clear_clips) return false;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    if (!create_warp_device(device, context)) return false;
+    if (!create_device(device, context)) return false;
 
     std::vector<KovaGpuTapeRect> rects;
     if (!kova_gpu_decode_tape(tape_bytes, tape_len, rects)) return false;
