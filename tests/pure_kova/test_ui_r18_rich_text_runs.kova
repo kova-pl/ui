@@ -1,0 +1,514 @@
+//! Regression tests for PR-03 (`fix(rich-text): draw all shaped inline runs`):
+//! - Verifies `RichInputSurface` AtomicChip labels, `RichInputSurface` GhostText,
+//!   and `RichDocumentSurface` inline embed labels draw ALL shaped runs returned
+//!   by `shape_line` in order with `advance_px` x-progression.
+//! - Covers Latin mixed with Arabic, Hebrew, and Emoji scripts (individually and combined).
+//! - Verifies chip, GhostText, and inline embed colors and anchor coordinates.
+//! - Verifies ASCII single-run byte-for-byte parity with `draw_shaped_run`.
+//! - Verifies main paragraph `para.draw` layout and rendering remain unchanged.
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.infra.render.tape.{OP_DRAW_TEXT, TapeReader}
+import x.ui.effects.{io}
+import x.ui.paint.{Painter}
+import x.ui.paragraph_shaper.{
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    PureParagraphCache,
+    PureParagraphCacheTier,
+    PureTextBackend,
+}
+import x.ui.surfaces.rich_doc_model.{RichDocBlock}
+import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.rich_input_surface.{RichInputSurface}
+import x.ui.surfaces.types.{SurfaceRect, SurfaceThemeTokens, ViewportWindowY}
+import x.ui.text_shaper.{ShapedRun, destroy_shaped_runs}
+
+fn bytes_contains_subslice(haystack: []u8, needle: []u8) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let limit = hlen - nlen
+    let mut i: i64 = 0
+    while i <= limit {
+        let mut j: i64 = 0
+        let mut matched = true
+        while j < nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn count_draw_text_ops(tape: Bytes) -> i64 {
+    let mut reader = TapeReader.new(move tape)
+    let mut count: i64 = 0
+    while let Some(op) = reader.next() {
+        if op.opcode == OP_DRAW_TEXT {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+fn run_cluster_stats(runs: []ShapedRun) -> (i64, i64, i64) {
+    let rcount = runs.len()
+    let first_c = if rcount > 0 { runs[0].clusters.len() } else { 0 }
+    let mut total_c: i64 = 0
+    let mut i: i64 = 0
+    while i < rcount {
+        total_c = total_c + runs[i].clusters.len()
+        i = i + 1
+    }
+    return (rcount, first_c, total_c)
+}
+
+@io
+fn record_runs_reference(
+    cache: PureParagraphCache,
+    text: String,
+    x: f32,
+    y: f32,
+    rgba8: u32,
+) -> Bytes {
+    let runs = cache.shaper().shape_line(text)
+    let mut painter = Painter.create(640.0, 320.0) catch {
+        assert_msg(false, "reference Painter.create failed")
+        return Bytes.new()
+    }
+    painter.draw_shaped_runs(move runs, x, y, rgba8)
+    let rec = painter.finish() catch {
+        assert_msg(false, "reference Painter.finish failed")
+        return Bytes.new()
+    }
+    let out = rec.clone_tape_bytes() catch {
+        rec.destroy()
+        assert_msg(false, "reference clone_tape_bytes failed")
+        return Bytes.new()
+    }
+    rec.destroy()
+    return move out
+}
+
+@io
+fn verify_chip_label(ref_cache: PureParagraphCache, chip_label: String, require_multi_run: bool) -> void {
+    let theme = SurfaceThemeTokens {}
+    let world = SurfaceRect { x: 20.0, y: 100.0, w: 460.0, h: 40.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+
+    let probe_runs = ref_cache.shaper().shape_line(chip_label)
+    let (rcount, first_c, total_c) = run_cluster_stats(probe_runs.as_slice())
+    destroy_shaped_runs(move probe_runs)
+    if require_multi_run {
+        assert_msg(rcount >= 2, "mixed-script chip label must produce >= 2 shaped runs")
+        assert_msg(total_c > first_c, "multi-run chip label must have clusters beyond run 0")
+    }
+
+    let inp = RichInputSurface.create(460.0, 40.0, 120.0, 14.0, PureTextBackend.Deterministic)
+    let _ = inp.insert_atomic_chip(64, chip_label, "payload", 180.0)
+    let Ok((move rec, _snap)) = inp.record_input(world, vp, theme) else {
+        assert_msg(false, "RichInputSurface.record_input failed for chip")
+        inp.destroy()
+        return
+    }
+    let tape = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for chip")
+        rec.destroy()
+        inp.destroy()
+        return
+    }
+    let tape_copy = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes copy failed for chip")
+        rec.destroy()
+        inp.destroy()
+        return
+    }
+    rec.destroy()
+
+    let drawn_ops = count_draw_text_ops(move tape_copy)
+    assert_msg(drawn_ops == total_c, "chip tape must contain OP_DRAW_TEXT for every cluster in all runs")
+
+    // Default padding_px = 8.0, scroll_y = 0.0, empty text => br = (0, 0),
+    // chip anchor = (cx + 4.0, cy + 1.0) = (12.0, 9.0), default AtomicChip.fg_rgba = 0xdbeafeff.
+    let ref_chip_tape = record_runs_reference(ref_cache, chip_label, 12.0, 9.0, 0xdbeafeff)
+    assert_msg(
+        bytes_contains_subslice(tape.as_slice(), ref_chip_tape.as_slice()),
+        "chip paint tape must match draw_shaped_runs(runs, cx+4, cy+1, fg_rgba) in order and advance_px",
+    )
+    inp.destroy()
+}
+
+@io
+fn test_rich_input_chip_mixed_scripts_all_runs() -> void {
+    let theme = SurfaceThemeTokens {}
+    let world = SurfaceRect { x: 20.0, y: 100.0, w: 460.0, h: 40.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    let ref_cache = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+
+    // Latin + Arabic, Latin + Hebrew, Latin + Emoji, and all four scripts combined.
+    verify_chip_label(ref_cache, "Hi مرحبا", true)
+    verify_chip_label(ref_cache, "Hi שלום", true)
+    verify_chip_label(ref_cache, "Hi 🚀", false)
+    let combined = "Hi مرحبا שלום 🚀"
+    verify_chip_label(ref_cache, combined, true)
+
+    // Non-empty base text + mixed chip => base paragraph text + all chip runs coexist.
+    let probe_runs = ref_cache.shaper().shape_line(combined)
+    let (_, _, total_c) = run_cluster_stats(probe_runs.as_slice())
+    destroy_shaped_runs(move probe_runs)
+
+    let inp2 = RichInputSurface.create(460.0, 40.0, 120.0, 14.0, PureTextBackend.Deterministic)
+    inp2.insert_text("Tag ")
+    let _ = inp2.insert_atomic_chip(64, combined, "payload_mixed_2", 180.0)
+    let Ok((move rec2, _snap2)) = inp2.record_input(world, vp, theme) else {
+        assert_msg(false, "RichInputSurface.record_input failed for prefixed chip")
+        inp2.destroy()
+        ref_cache.destroy()
+        return
+    }
+    let tape2 = rec2.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for prefixed chip")
+        rec2.destroy()
+        inp2.destroy()
+        ref_cache.destroy()
+        return
+    }
+    rec2.destroy()
+
+    let base_runs = ref_cache.shaper().shape_line("Tag ")
+    let (_, _, base_c) = run_cluster_stats(base_runs.as_slice())
+    destroy_shaped_runs(move base_runs)
+    assert_msg(
+        count_draw_text_ops(move tape2) == base_c + total_c,
+        "prefixed chip tape must include base paragraph + all chip runs",
+    )
+
+    inp2.destroy()
+    ref_cache.destroy()
+}
+
+@io
+fn verify_ghost_text(ref_cache: PureParagraphCache, ghost: String, require_multi_run: bool) -> void {
+    let theme = SurfaceThemeTokens {}
+    let world = SurfaceRect { x: 20.0, y: 100.0, w: 460.0, h: 40.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+
+    let probe_runs = ref_cache.shaper().shape_line(ghost)
+    let (rcount, first_c, total_c) = run_cluster_stats(probe_runs.as_slice())
+    destroy_shaped_runs(move probe_runs)
+    if require_multi_run {
+        assert_msg(rcount >= 2, "mixed-script GhostText must produce >= 2 shaped runs")
+        assert_msg(total_c > first_c, "multi-run GhostText must have clusters beyond run 0")
+    }
+
+    let inp = RichInputSurface.create(460.0, 40.0, 120.0, 14.0, PureTextBackend.Deterministic)
+    inp.set_ghost_text(ghost)
+    let Ok((move rec, snap)) = inp.record_input(world, vp, theme) else {
+        assert_msg(false, "RichInputSurface.record_input failed for GhostText")
+        inp.destroy()
+        return
+    }
+    let tape = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for GhostText")
+        rec.destroy()
+        inp.destroy()
+        return
+    }
+    let tape_copy = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes copy failed for GhostText")
+        rec.destroy()
+        inp.destroy()
+        return
+    }
+    rec.destroy()
+
+    assert_msg(
+        count_draw_text_ops(move tape_copy) == total_c,
+        "GhostText tape must contain OP_DRAW_TEXT for every cluster in all runs",
+    )
+
+    let ghost_x = 8.0 + snap.ime_geometry.caret_rect.x + 2.0
+    let ghost_y = 8.0 - snap.internal_scroll_y + snap.ime_geometry.caret_rect.y
+    let ref_ghost_tape = record_runs_reference(ref_cache, ghost, ghost_x, ghost_y, theme.muted_rgba)
+    assert_msg(
+        bytes_contains_subslice(tape.as_slice(), ref_ghost_tape.as_slice()),
+        "GhostText paint tape must match draw_shaped_runs at caret anchor with theme.muted_rgba",
+    )
+    inp.destroy()
+}
+
+@io
+fn test_rich_input_ghost_text_mixed_scripts_all_runs() -> void {
+    let theme = SurfaceThemeTokens {}
+    let world = SurfaceRect { x: 20.0, y: 100.0, w: 460.0, h: 40.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    let ref_cache = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+
+    // Latin + Arabic, Latin + Hebrew, Latin + Emoji, and all four scripts combined.
+    verify_ghost_text(ref_cache, "Next سلام", true)
+    verify_ghost_text(ref_cache, "Next שבת", true)
+    verify_ghost_text(ref_cache, "Next ✨", false)
+    let combined = "Next سلام שבת ✨"
+    verify_ghost_text(ref_cache, combined, true)
+
+    // Non-empty base text + mixed GhostText at shifted caret anchor.
+    let probe_runs = ref_cache.shaper().shape_line(combined)
+    let (_, _, total_c) = run_cluster_stats(probe_runs.as_slice())
+    destroy_shaped_runs(move probe_runs)
+
+    let inp2 = RichInputSurface.create(460.0, 40.0, 120.0, 14.0, PureTextBackend.Deterministic)
+    inp2.insert_text("Cmd ")
+    inp2.set_ghost_text(combined)
+    let Ok((move rec2, snap2)) = inp2.record_input(world, vp, theme) else {
+        assert_msg(false, "RichInputSurface.record_input failed for prefixed GhostText")
+        inp2.destroy()
+        ref_cache.destroy()
+        return
+    }
+    let tape2 = rec2.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for prefixed GhostText")
+        rec2.destroy()
+        inp2.destroy()
+        ref_cache.destroy()
+        return
+    }
+    let tape2_copy = rec2.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes copy failed for prefixed GhostText")
+        rec2.destroy()
+        inp2.destroy()
+        ref_cache.destroy()
+        return
+    }
+    rec2.destroy()
+
+    let base_runs = ref_cache.shaper().shape_line("Cmd ")
+    let (_, _, base_c) = run_cluster_stats(base_runs.as_slice())
+    destroy_shaped_runs(move base_runs)
+    assert_msg(
+        count_draw_text_ops(move tape2_copy) == base_c + total_c,
+        "prefixed GhostText tape must include base paragraph + all GhostText runs",
+    )
+
+    let ghost_x2 = 8.0 + snap2.ime_geometry.caret_rect.x + 2.0
+    let ghost_y2 = 8.0 - snap2.internal_scroll_y + snap2.ime_geometry.caret_rect.y
+    let ref_ghost_tape2 = record_runs_reference(ref_cache, combined, ghost_x2, ghost_y2, theme.muted_rgba)
+    assert_msg(
+        bytes_contains_subslice(tape2.as_slice(), ref_ghost_tape2.as_slice()),
+        "prefixed GhostText paint tape must match draw_shaped_runs at shifted caret anchor",
+    )
+
+    inp2.destroy()
+    ref_cache.destroy()
+}
+
+@io
+fn verify_embed_label(embed_label: String, require_multi_run: bool) -> void {
+    let theme = SurfaceThemeTokens {}
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 280.0, overscan_px: 40.0 }
+    let body_text = "Doc "
+
+    let doc = RichDocumentSurface.create(520.0, 280, PureTextBackend.Deterministic)
+    let probe_runs = doc.cache().shaper().shape_line(embed_label)
+    let (rcount, first_c, total_c) = run_cluster_stats(probe_runs.as_slice())
+    destroy_shaped_runs(move probe_runs)
+    if require_multi_run {
+        assert_msg(rcount >= 2, "mixed-script embed label must produce >= 2 shaped runs")
+        assert_msg(total_c > first_c, "multi-run embed label must have clusters beyond run 0")
+    }
+
+    let mut blk = RichDocBlock.paragraph(1, body_text, theme.body_font_px, true, 1)
+    blk = blk.add_citation_pill(1, builtin.lossy_to[u32](byte_len(body_text)), embed_label, "https://kova.dev/r18")
+    let em = blk.embeds.index_get(0)
+
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(move blk)
+
+    let Ok((move rec, move out)) = doc.record_window_slice(blocks.as_slice(), win, theme) else {
+        assert_msg(false, "RichDocumentSurface.record_window_slice failed for mixed embed")
+        doc.destroy()
+        return
+    }
+    assert_msg(out.drawn_block_count == 1, "expected 1 drawn block")
+    let tape = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for rich doc")
+        out.destroy()
+        rec.destroy()
+        doc.destroy()
+        return
+    }
+    let tape_copy = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes copy failed for rich doc")
+        out.destroy()
+        rec.destroy()
+        doc.destroy()
+        return
+    }
+    out.destroy()
+    rec.destroy()
+
+    let body_runs = doc.cache().shaper().shape_line(body_text)
+    let (_, _, body_c) = run_cluster_stats(body_runs.as_slice())
+    destroy_shaped_runs(move body_runs)
+    assert_msg(
+        count_draw_text_ops(move tape_copy) == body_c + total_c,
+        "rich doc tape must contain paragraph + all inline embed runs",
+    )
+
+    let mut sp_vec = Vec[ParaTextSpan].new()
+    sp_vec.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(body_text)) },
+        font_size: theme.body_font_px,
+    })
+    let mut bx_vec = Vec[ParaInlineBoxSpec].new()
+    bx_vec.push(ParaInlineBoxSpec {
+        byte_offset: em.byte_offset,
+        width: em.width,
+        ascent: em.ascent,
+        descent: em.descent,
+    })
+    let strut = ParaStrutMetrics {
+        min_ascent: theme.body_font_px * 0.85,
+        min_descent: theme.body_font_px * 0.25,
+        enabled: true,
+    }
+    let para = doc.cache().shape_tiered(
+        PureParagraphCacheTier.TransientStream(99, 0),
+        body_text,
+        move sp_vec,
+        move bx_vec,
+        520.0 - 32.0,
+        strut,
+    ) catch {
+        assert_msg(false, "reference paragraph shape failed")
+        doc.destroy()
+        return
+    }
+    let br = para.inline_box_rect(0)
+    // RichDocumentSurface defaults: padding_x = 16.0, RDS_TOP_INSET_Y = 8.0, window.top_y = 0.0
+    let bx = 16.0 + br.x
+    let by = 8.0 + br.y
+    let ref_embed_tape = record_runs_reference(doc.cache(), embed_label, bx + 4.0, by + 1.0, em.fg_rgba)
+    assert_msg(
+        bytes_contains_subslice(tape.as_slice(), ref_embed_tape.as_slice()),
+        "inline embed paint tape must match draw_shaped_runs(runs, bx+4, by+1, em.fg_rgba)",
+    )
+
+    doc.destroy()
+}
+
+@io
+fn test_rich_doc_inline_embed_mixed_scripts_all_runs() -> void {
+    verify_embed_label("Ref عربي", true)
+    verify_embed_label("Ref עברי", true)
+    verify_embed_label("Ref 🔥", false)
+    verify_embed_label("Ref عربي עברי 🔥", true)
+}
+
+@io
+fn test_ascii_single_run_parity_and_paragraph_layout_invariance() -> void {
+    let theme = SurfaceThemeTokens {}
+    let ref_cache = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+    let ascii_label = "ASCII_tag_42"
+
+    // 1. ASCII single-run parity: draw_shaped_runs must be byte-for-byte identical to draw_shaped_run.
+    let mut single_runs = ref_cache.shaper().shape_line(ascii_label)
+    assert_msg(single_runs.len() == 1, "ASCII label must shape to exactly 1 run")
+    let mut p_single = Painter.create(320.0, 120.0) catch { assert(false); return }
+    if let Some(move r0) = single_runs.swap_remove(0) {
+        p_single.draw_shaped_run(move r0, 12.0, 9.0, 0xdbeafeff)
+    }
+    destroy_shaped_runs(move single_runs)
+    let rec_single = p_single.finish() catch { assert(false); return }
+    let bytes_single = rec_single.clone_tape_bytes() catch { assert(false); rec_single.destroy(); return }
+    rec_single.destroy()
+
+    let bytes_multi = record_runs_reference(ref_cache, ascii_label, 12.0, 9.0, 0xdbeafeff)
+    assert_msg(bytes_multi.eq(bytes_single.as_slice()), "ASCII single-run draw_shaped_runs must match draw_shaped_run byte-for-byte")
+
+    // Verify ASCII single-run chip, GhostText, and inline embed labels end-to-end.
+    verify_chip_label(ref_cache, ascii_label, false)
+    verify_ghost_text(ref_cache, ascii_label, false)
+    verify_embed_label(ascii_label, false)
+
+    // 2. Main paragraph `para.draw` layout and output remain unchanged on RichDocumentSurface.
+    let doc = RichDocumentSurface.create(520.0, 280, PureTextBackend.Deterministic)
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 280.0, overscan_px: 40.0 }
+    let para_text = "Main paragraph layout invariance check"
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(RichDocBlock.paragraph(1, para_text, theme.body_font_px, true, 1))
+    let Ok((move rec_doc, move out_doc)) = doc.record_window_slice(blocks.as_slice(), win, theme) else {
+        assert_msg(false, "RichDocumentSurface.record_window_slice failed for paragraph invariance")
+        doc.destroy()
+        ref_cache.destroy()
+        return
+    }
+    let doc_tape = rec_doc.clone_tape_bytes() catch {
+        assert_msg(false, "clone_tape_bytes failed for paragraph invariance")
+        out_doc.destroy()
+        rec_doc.destroy()
+        doc.destroy()
+        ref_cache.destroy()
+        return
+    }
+    assert_msg(out_doc.drawn_block_count == 1 && out_doc.total_height_px > 18.0, "paragraph metrics must remain valid")
+    out_doc.destroy()
+    rec_doc.destroy()
+
+    let mut sp_vec = Vec[ParaTextSpan].new()
+    sp_vec.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(para_text)) },
+        font_size: theme.body_font_px,
+    })
+    let strut = ParaStrutMetrics {
+        min_ascent: theme.body_font_px * 0.85,
+        min_descent: theme.body_font_px * 0.25,
+        enabled: true,
+    }
+    let para = ref_cache.shape_tiered(
+        PureParagraphCacheTier.TransientStream(1, 0),
+        para_text,
+        move sp_vec,
+        Vec[ParaInlineBoxSpec].new(),
+        520.0 - 32.0,
+        strut,
+    ) catch {
+        assert_msg(false, "reference paragraph shape failed")
+        doc.destroy()
+        ref_cache.destroy()
+        return
+    }
+    let mut p_para = Painter.create(520.0, 280.0) catch { assert(false); return }
+    para.draw(mut p_para, 16.0, 8.0, theme.fg_rgba)
+    let rec_para = p_para.finish() catch { assert(false); return }
+    let bytes_para = rec_para.clone_tape_bytes() catch { assert(false); rec_para.destroy(); return }
+    rec_para.destroy()
+    assert_msg(
+        bytes_contains_subslice(doc_tape.as_slice(), bytes_para.as_slice()),
+        "RichDocumentSurface main paragraph para.draw bytes must remain unchanged",
+    )
+
+    doc.destroy()
+    ref_cache.destroy()
+}
+
+@io
+fn main() -> void {
+    test_rich_input_chip_mixed_scripts_all_runs()
+    test_rich_input_ghost_text_mixed_scripts_all_runs()
+    test_rich_doc_inline_embed_mixed_scripts_all_runs()
+    test_ascii_single_run_parity_and_paragraph_layout_invariance()
+    println("test_ui_r18_rich_text_runs PASS")
+}
