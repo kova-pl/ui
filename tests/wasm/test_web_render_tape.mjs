@@ -2525,16 +2525,18 @@ test('dual surfaces share one manager recovery transaction on DeviceLost (single
   const mgr2 = createWebSurfaceManager({ env: mockGpuManual.env, prewarm: true, autoRecover: false })
   const a1 = await mgr2.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
   const a2 = await mgr2.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
+  const epochBeforeLoss = mgr2.gpuEpoch
   mockGpuManual.stats.activeDevice.destroy()
   await flushMicrotasks()
   const epochAfterLoss = mgr2.gpuEpoch
+  assert.equal(epochAfterLoss, epochBeforeLoss + 1, 'device loss under autoRecover:false bumps epoch once')
   const [r1, r2] = await Promise.all([
     mgr2.recoverSurfaceAsync(a1.handle),
     mgr2.recoverSurfaceAsync(a2.handle),
   ])
   assert.equal(r1.ok, true)
   assert.equal(r2.ok, true)
-  assert.equal(mgr2.gpuEpoch, epochAfterLoss + 1, 'concurrent manual recovery of two surfaces bumps epoch once')
+  assert.equal(mgr2.gpuEpoch, epochBeforeLoss + 1, 'loss + concurrent manual recovery of two surfaces bumps epoch only once total')
   assert.equal(mockGpuManual.stats.devicesCreated, 2, 'concurrent manual recovery creates only one replacement GPUDevice')
   assert.equal(a1.surface.gpu.device, a2.surface.gpu.device)
   mgr2.dispose()
@@ -3422,4 +3424,475 @@ test('synchronous device.destroy() followed by presentFrame() shares single reco
   assert.equal(s1.surface.gpu.device, s2.surface.gpu.device)
   assert.notEqual(s1.surface.gpu.device, dev1)
   mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 39 (P0-1): Persistent getCurrentTexture() failure terminates recovery cleanly without infinite microtask storm
+// ---------------------------------------------------------------------------
+
+test('persistent non-device.lost getCurrentTexture failure stops after single recovery attempt without microtask storm or GPU leaks', async () => {
+  resetSharedGpuDevice()
+  const trackedByDevice = new Map()
+  const mockGpu = createMockWebGpuEnv()
+  const origReqAdapter = mockGpu.env.navigator.gpu.requestAdapter
+  mockGpu.env.navigator.gpu.requestAdapter = async () => {
+    const adapter = await origReqAdapter()
+    const origReqDev = adapter.requestDevice
+    return {
+      ...adapter,
+      async requestDevice() {
+        const dev = await origReqDev()
+        const live = { buffers: new Set(), textures: new Set() }
+        trackedByDevice.set(dev, live)
+        const origCB = dev.createBuffer.bind(dev)
+        dev.createBuffer = (desc) => {
+          const b = origCB(desc); live.buffers.add(b)
+          const od = b.destroy.bind(b); b.destroy = () => { live.buffers.delete(b); od() }
+          return b
+        }
+        const origCT = dev.createTexture.bind(dev)
+        dev.createTexture = (desc) => {
+          const t = origCT(desc); live.textures.add(t)
+          const od = t.destroy.bind(t); t.destroy = () => { live.textures.delete(t); od() }
+          return t
+        }
+        return dev
+      },
+    }
+  }
+
+  let failPersistently = false
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext(kind) {
+      if (kind !== 'webgpu') return null
+      if (!this._ctx) {
+        this._ctx = {
+          configure(cfg) { this._cfg = cfg },
+          unconfigure() { this._cfg = null },
+          getCurrentTexture() {
+            if (failPersistently) throw new Error('persistent swapchain failure')
+            return { createView: () => ({ swapchain: true }) }
+          },
+        }
+      }
+      return this._ctx
+    },
+  }
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, autoRecover: true })
+  const created = await mgr.createSurfaceAsync({ canvas, logicalW: 160, logicalH: 90, dpr: 1 })
+  const s = created.surface
+  const dev1 = s.gpu.device
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_FILL_COLOR, [1, 0, 0, 1])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [0, 0, 40, 40])
+  tb.emit(OP_FILL, [0], 0)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+  mgr.submitDecodedTape(created.handle, 1n, ops)
+  assert.equal(mgr.presentFrame(created.handle, 1n).status, FramePresentStatus.Presented)
+
+  // Enable persistent failure: must NOT loop infinitely creating devices!
+  failPersistently = true
+  const dropped = mgr.presentFrame(created.handle, 2n)
+  assert.equal(dropped.status, FramePresentStatus.Dropped)
+  assert.equal(dropped.code, -6)
+
+  await flushMicrotasks(30)
+  assert.equal(mockGpu.stats.devicesCreated, 2, 'must not spawn unbounded GPUDevice rebuild loop on persistent swapchain failure')
+  assert.equal(s.phase, SurfaceSlotPhase.DeviceLost, 'surface must remain in DeviceLost when replay fails and 2D is unavailable')
+  assert.equal(s.stats.recoveries, 0, 'failed recovery replay must not increment recoveries count')
+  assert.equal(trackedByDevice.get(dev1).buffers.size, 0, 'dev1 buffers must be freed')
+  assert.equal(trackedByDevice.get(dev1).textures.size, 0, 'dev1 textures must be freed')
+  for (const [, live] of trackedByDevice) {
+    assert.equal(live.buffers.size, 0, 'all buffers on failed replacement device must be freed')
+    assert.equal(live.textures.size, 0, 'all textures on failed replacement device must be freed')
+  }
+
+  // Manual recovery while failure persists returns { ok: false, code: -6 } cleanly
+  const manualFail = await mgr.recoverSurfaceAsync(s.handle)
+  assert.equal(manualFail.ok, false)
+  assert.equal(manualFail.code, -6)
+  assert.equal(s.phase, SurfaceSlotPhase.DeviceLost)
+
+  // Once swapchain recovers, a subsequent manual recovery succeeds cleanly
+  failPersistently = false
+  const manualOk = await mgr.recoverSurfaceAsync(s.handle)
+  assert.equal(manualOk.ok, true)
+  assert.equal(s.phase, SurfaceSlotPhase.Active)
+  assert.equal(s.stats.recoveries, 1)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 40 (P0-2): Secondary device loss mid-recovery & manual recovery racing sibling present failure
+// ---------------------------------------------------------------------------
+
+test('mid-recovery replacement device loss and manual recovery racing sibling present failure never strand surfaces in DeviceLost', async () => {
+  // Part A: s1 has a custom shader layer (slow async rebuild, s1.gpu === null), s2 has none.
+  // Replacement device dev2 is lost while s1 is still awaiting shader pipeline -> BOTH must recover to dev3.
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: true })
+
+  const p1 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  const p2 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const [c1, c2] = await Promise.all([p1, p2])
+  assert.equal(c1.ok, true)
+  assert.equal(c2.ok, true)
+  const dev1 = c1.surface.gpu.device
+
+  const pLayer = mgr.attachCustomShaderLayer(c1.handle, {
+    source: '@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.5); }',
+  })
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  assert.equal((await pLayer).ok, true)
+
+  // Lose dev1 -> starts tx1 for both s1 and s2
+  dev1.destroy()
+  await flushMicrotasks(2)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.DeviceLost)
+
+  // Resolve dev2 and main SDF pipeline -> s2 binds dev2 immediately, while s1 awaits custom shader pipeline (s1.gpu === null)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(4)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.Active)
+  const dev2 = c2.surface.gpu.device
+  assert.notEqual(dev2, dev1)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c1.surface.gpu, null)
+
+  // Lose dev2 BEFORE s1's shader pipeline resolves!
+  dev2.destroy()
+  await flushMicrotasks(2)
+  // Resolve stale shader pipeline from dev2
+  if (ctrl.pendingPipelines.length) ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(2)
+
+  // Now resolve dev3, SDF pipeline, and s1's custom shader pipeline on dev3
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(2)
+  if (ctrl.pendingPipelines.length) ctrl.pendingPipelines.shift().resolve()
+  await flushMicrotasks(6)
+
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.Active, 's1 must not be stranded in DeviceLost after mid-recovery dev2 loss')
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.Active, 's2 must also recover onto dev3')
+  assert.equal(c1.surface.gpu.device, c2.surface.gpu.device)
+  assert.notEqual(c1.surface.gpu.device, dev2)
+  mgr.dispose()
+
+  // Part B: Manual recovery on s1 races with sibling s2 throwing in presentFrame on dev1
+  resetSharedGpuDevice()
+  const ctrl2 = createControllableWebGpuEnv()
+  const mgr2 = createWebSurfaceManager({ env: ctrl2.env, prewarm: false, autoRecover: true })
+  let failS2 = false
+  const s2Canvas = {
+    width: 0, height: 0,
+    getContext(kind) {
+      if (kind !== 'webgpu') return null
+      if (!this._ctx) {
+        this._ctx = {
+          configure(cfg) { this._cfg = cfg },
+          unconfigure() { this._cfg = null },
+          getCurrentTexture() {
+            if (failS2) { failS2 = false; throw new Error('s2 swapchain error on dev1') }
+            return { createView: () => ({ swapchain: true }) }
+          },
+        }
+      }
+      return this._ctx
+    },
+  }
+  const q1 = mgr2.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 80, dpr: 1 })
+  const q2 = mgr2.createSurfaceAsync({ canvas: s2Canvas, logicalW: 100, logicalH: 80, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl2.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl2.pendingPipelines.shift().resolve()
+  const [b1, b2] = await Promise.all([q1, q2])
+  const origDev = b1.surface.gpu.device
+  const epoch0 = mgr2.gpuEpoch
+
+  // s1 starts manual recovery (dev1 added to handledLostDevices, tx1 created, epoch -> epoch0 + 1)
+  const pManual = mgr2.recoverSurfaceAsync(b1.handle)
+  assert.equal(mgr2.gpuEpoch, epoch0 + 1)
+
+  // Immediately, s2 (still on dev1) throws in presentFrame -> must join tx1 without bumping epoch or aborting s1!
+  failS2 = true
+  const drop2 = mgr2.presentFrame(b2.handle, 1n)
+  assert.equal(drop2.status, FramePresentStatus.Dropped)
+  assert.equal(mgr2.gpuEpoch, epoch0 + 1, 'sibling presentFrame failure on already-retiring dev1 must not bump epoch again')
+
+  await flushMicrotasks(2)
+  ctrl2.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl2.pendingPipelines.shift().resolve()
+  const res1 = await pManual
+  await flushMicrotasks(6)
+
+  assert.equal(res1.ok, true, 's1 manual recovery must not be aborted by sibling failure on retiring dev1')
+  assert.equal(b1.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(b2.surface.phase, SurfaceSlotPhase.Active, 'sibling s2 must join active recovery tx and return to Active')
+  assert.equal(b1.surface.gpu.device, b2.surface.gpu.device)
+  assert.notEqual(b1.surface.gpu.device, origDev)
+  mgr2.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 41 (P1-2 & P1-3): Nested linear mask under non-zero damage offset, save/restore mask isolation,
+// and WebGPU mask uniform payload + disjoint overlapping damage normalization
+// ---------------------------------------------------------------------------
+
+test('Canvas2D nested linear masks align under non-zero damage offset with saveDepth isolation; WebGPU validates mask uniforms and disjoint overlapping damages', async () => {
+  // 1. Canvas2D nested linear mask with non-zero damage rect { x: 60, y: 0, w: 40, h: 40 }
+  // Also test OP_RESTORE inside mask cannot pop outer OP_SAVE state.
+  const tb = new TapeBuilder()
+  tb.emit(OP_SAVE)
+  tb.emit(OP_TRANSLATE, [10, 0])
+  // Outer mask: alpha=0.5 everywhere across [0..100]
+  tb.emit(OP_PUSH_LINEAR_MASK, [0, 0, 100, 0])
+  tb.emit(OP_COLOR_STOP, [0.0, 1, 1, 1, 0.5])
+  tb.emit(OP_COLOR_STOP, [1.0, 1, 1, 1, 0.5])
+  // Inner mask: alpha=0.5 everywhere -> combined alpha = 0.25 (~64)
+  tb.emit(OP_PUSH_LINEAR_MASK, [0, 0, 100, 0])
+  tb.emit(OP_COLOR_STOP, [0.0, 1, 1, 1, 0.5])
+  tb.emit(OP_COLOR_STOP, [1.0, 1, 1, 1, 0.5])
+  // Attempt unbalanced OP_RESTORE inside inner mask (must NOT pop outer OP_SAVE translate(10,0))
+  tb.emit(OP_RESTORE)
+  tb.emit(OP_FILL_COLOR, [1, 0, 0, 1])
+  tb.emit(OP_BEGIN_PATH)
+  // Rect at local [50..90] -> with translate(10,0) becomes world [60..100], matching damage {x:60,y:0,w:40,h:40}
+  tb.emit(OP_RECT, [50, 0, 40, 40])
+  tb.emit(OP_FILL, [0], 0)
+  tb.emit(OP_POP_MASK)
+  tb.emit(OP_POP_MASK)
+  tb.emit(OP_RESTORE)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+
+  const softEnv = {
+    OffscreenCanvas: class { constructor(w, h) { return createRichSoftwareCanvas2d(w, h) } },
+  }
+  const c2dCanvas = createRichSoftwareCanvas2d(100, 40)
+  replayTapeCanvas2d(c2dCanvas.getContext('2d'), ops, 100, 40, 1, [{ x: 60, y: 0, w: 40, h: 40 }], softEnv)
+
+  const pxAt = (x, y) => {
+    const i = (y * 100 + x) * 4
+    return [c2dCanvas.pixels[i], c2dCanvas.pixels[i + 1], c2dCanvas.pixels[i + 2], c2dCanvas.pixels[i + 3]]
+  }
+  // Inside damage [60..100): must be red at ~0.25 alpha (64), NOT shifted off-canvas to zero!
+  const inside = pxAt(75, 20)
+  assert.ok(Math.abs(inside[0] - 64) <= 3, `expected nested mask red ~64 at x=75, got ${inside}`)
+  assert.ok(Math.abs(inside[3] - 64) <= 3, `expected nested mask alpha ~64 at x=75, got ${inside}`)
+  // Outside damage [0..60): untouched transparent
+  assert.deepEqual(pxAt(20, 20), [0, 0, 0, 0])
+
+  // 2. WebGPU mask uniform payload + overlapping damage rects normalized to strictly disjoint scissors
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const writtenBuffers = []
+  const recordedScissorsByPass = []
+  const origReqAdapter = mockGpu.env.navigator.gpu.requestAdapter
+  mockGpu.env.navigator.gpu.requestAdapter = async () => {
+    const adapter = await origReqAdapter()
+    const origReqDev = adapter.requestDevice
+    return {
+      ...adapter,
+      async requestDevice() {
+        const dev = await origReqDev()
+        const origWrite = dev.queue.writeBuffer.bind(dev.queue)
+        dev.queue.writeBuffer = (buf, off, data) => {
+          writtenBuffers.push({ size: data.byteLength, data: new Float32Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) })
+          return origWrite(buf, off, data)
+        }
+        const origEnc = dev.createCommandEncoder.bind(dev)
+        dev.createCommandEncoder = () => {
+          const enc = origEnc()
+          const origPass = enc.beginRenderPass.bind(enc)
+          enc.beginRenderPass = (desc) => {
+            const p = origPass(desc)
+            const passScissors = []
+            recordedScissorsByPass.push(passScissors)
+            const origSc = p.setScissorRect?.bind(p)
+            p.setScissorRect = (x, y, w, h) => {
+              passScissors.push({ x, y, w, h })
+              origSc?.(x, y, w, h)
+            }
+            return p
+          }
+          return enc
+        }
+        return dev
+      },
+    }
+  }
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 40, dpr: 1 })
+  // First present full frame to clear needsFullRepaint
+  const maskTb = new TapeBuilder()
+  maskTb.emit(OP_PUSH_LINEAR_MASK, [10, 0, 90, 0])
+  maskTb.emit(OP_COLOR_STOP, [0.0, 1, 1, 1, 1.0])
+  maskTb.emit(OP_COLOR_STOP, [0.5, 1, 1, 1, 0.5])
+  maskTb.emit(OP_COLOR_STOP, [1.0, 1, 1, 1, 0.0])
+  maskTb.emit(OP_FILL_COLOR, [1, 0, 0, 1])
+  maskTb.emit(OP_BEGIN_PATH)
+  maskTb.emit(OP_RECT, [0, 0, 100, 40])
+  maskTb.emit(OP_FILL, [0], 0)
+  maskTb.emit(OP_POP_MASK)
+  const maskOps = decodeRenderTape(maskTb.toUint8Array()).ops
+
+  mgr.submitDecodedTape(created.handle, 1n, maskOps)
+  assert.equal(mgr.presentFrame(created.handle, 1n).status, FramePresentStatus.Presented)
+
+  // Verify maskBuf uniform payload (268 floats = 1072 bytes)
+  const maskUniform = writtenBuffers.find(w => w.size === 268 * 4)
+  assert.ok(maskUniform, 'WebGPU mask pass must upload 268-float uniform buffer')
+  assert.equal(maskUniform.data[0], 100)
+  assert.equal(maskUniform.data[1], 40)
+  assert.equal(maskUniform.data[4], 10)
+  assert.equal(maskUniform.data[5], 0)
+  assert.equal(maskUniform.data[6], 90)
+  assert.equal(maskUniform.data[7], 0)
+  assert.ok(Math.abs(maskUniform.data[12 + 0] - 1.0) < 1e-4, 'LUT t=0 must be 1.0')
+  assert.ok(Math.abs(maskUniform.data[12 + 128] - 0.5) < 0.01, 'LUT t=0.5 must be ~0.5')
+  assert.ok(Math.abs(maskUniform.data[12 + 255] - 0.0) < 1e-4, 'LUT t=1.0 must be 0.0')
+
+  // Now submit overlapping partial damage rects -> composite pass scissors on root must be strictly pairwise disjoint!
+  recordedScissorsByPass.length = 0
+  mgr.submitDecodedTape(created.handle, 2n, maskOps, [
+    { x: 0, y: 0, w: 60, h: 30 },
+    { x: 40, y: 10, w: 60, h: 30 },
+  ])
+  assert.equal(mgr.presentFrame(created.handle, 2n).status, FramePresentStatus.Presented)
+  // Last render pass is the root composite pass (popMask -> root)
+  const rootCompositeScissors = recordedScissorsByPass[recordedScissorsByPass.length - 1]
+  assert.ok(rootCompositeScissors.length >= 1)
+  let totalArea = 0
+  for (let i = 0; i < rootCompositeScissors.length; i++) {
+    const a = rootCompositeScissors[i]
+    totalArea += a.w * a.h
+    for (let j = i + 1; j < rootCompositeScissors.length; j++) {
+      const b = rootCompositeScissors[j]
+      const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+      assert.equal(overlap, false, `root composite scissors must be pairwise disjoint, got ${JSON.stringify(a)} vs ${JSON.stringify(b)}`)
+    }
+  }
+  // Exact union area of [0..60]x[0..30] (1800) U [40..100]x[10..40] (1800) minus overlap [40..60]x[10..30] (400) = 3200
+  assert.equal(totalArea, 3200, 'disjoint scissor union area must exactly equal union of overlapping damage rects')
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 42 (P1-4): executeRtp2Tape independent clip/opacity/transform stacks + no-setTransform double-transform guard
+// ---------------------------------------------------------------------------
+
+test('executeRtp2Tape balances root ctx stack across interleaved PushTransform/PushClip/PushOpacity and avoids double-transform without setTransform', () => {
+  const buildTape = (fn) => {
+    const parts = []
+    let opCount = 0
+    const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b) }
+    const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); parts.push(b) }
+    fn({
+      pushClip: (x, y, w, h, r = 0) => { u32(1); f32(x); f32(y); f32(w); f32(h); f32(r); opCount++ },
+      popClip: () => { u32(2); opCount++ },
+      fillRect: (x, y, w, h, rgba) => { u32(3); f32(x); f32(y); f32(w); f32(h); u32(rgba); f32(0); opCount++ },
+      pushOpacity: (a) => { u32(6); f32(a); opCount++ },
+      popOpacity: () => { u32(7); opCount++ },
+      pushTransform: (tx, ty, sx, sy) => { u32(8); f32(tx); f32(ty); f32(sx); f32(sy); opCount++ },
+      popTransform: () => { u32(9); opCount++ },
+    })
+    const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
+    const tape = new Uint8Array(8 + bodyLen)
+    const dv = new DataView(tape.buffer)
+    dv.setUint32(0, 0x52545032, true)
+    dv.setUint32(4, opCount, true)
+    let off = 8
+    for (const p of parts) { tape.set(p, off); off += p.byteLength }
+    return tape
+  }
+
+  // Case A: PushTransform(20,0) -> PushOpacity(0.5) -> PopTransform -> FillRect(0,0,10,10, red) -> PopOpacity
+  // PopTransform inside PushOpacity must undo the (20,0) offset so red renders at x=0..10 (NOT x=20..30),
+  // and root ctx save/restore depth must return to 0!
+  const tapeA = buildTape(t => {
+    t.pushTransform(20, 0, 1, 1)
+    t.pushOpacity(0.5)
+    t.popTransform()
+    t.fillRect(0, 0, 10, 10, 0xFF0000FF)
+    t.popOpacity()
+  })
+  const env = { OffscreenCanvas: class { constructor(w, h) { return createRichSoftwareCanvas2d(w, h) } } }
+  const cA = createRichSoftwareCanvas2d(60, 20)
+  const ctxA = cA.getContext('2d')
+  let saveDepthA = 0
+  const origSaveA = ctxA.save.bind(ctxA)
+  const origRestoreA = ctxA.restore.bind(ctxA)
+  ctxA.save = () => { saveDepthA++; origSaveA() }
+  ctxA.restore = () => { saveDepthA--; origRestoreA() }
+
+  executeRtp2Tape(ctxA, tapeA, env)
+  assert.equal(saveDepthA, 0, 'root ctx save/restore depth must be balanced after interleaved PushTransform/PushOpacity')
+  const pxA = (x, y) => { const i = (y * 60 + x) * 4; return [cA.pixels[i], cA.pixels[i + 1], cA.pixels[i + 2], cA.pixels[i + 3]] }
+  assert.ok(Math.abs(pxA(5, 5)[0] - 128) <= 1 && Math.abs(pxA(5, 5)[3] - 128) <= 1, `red must appear at x=5 after PopTransform, got ${pxA(5, 5)}`)
+  assert.deepEqual(pxA(25, 5), [0, 0, 0, 0], `nothing should appear at old transform x=25, got ${pxA(25, 5)}`)
+
+  // Case B: PushOpacity(0.5) -> PushClip(10,0,10,10) -> FillRect(0,0,30,10, blue) -> PopOpacity -> FillRect(0,0,30,10, green) -> PopClip
+  // Clip pushed inside PushOpacity must remain active on root ctx after PopOpacity until PopClip, and stack depth == 0!
+  const tapeB = buildTape(t => {
+    t.pushOpacity(0.5)
+    t.pushClip(10, 0, 10, 10)
+    t.fillRect(0, 0, 30, 10, 0x0000FFFF)
+    t.popOpacity()
+    t.fillRect(0, 0, 30, 10, 0x00FF00FF)
+    t.popClip()
+  })
+  const cB = createRichSoftwareCanvas2d(60, 20)
+  const ctxB = cB.getContext('2d')
+  let saveDepthB = 0
+  const origSaveB = ctxB.save.bind(ctxB)
+  const origRestoreB = ctxB.restore.bind(ctxB)
+  ctxB.save = () => { saveDepthB++; origSaveB() }
+  ctxB.restore = () => { saveDepthB--; origRestoreB() }
+
+  executeRtp2Tape(ctxB, tapeB, env)
+  assert.equal(saveDepthB, 0, 'root ctx save/restore depth must be balanced after interleaved PushOpacity/PushClip')
+  const pxB = (x, y) => { const i = (y * 60 + x) * 4; return [cB.pixels[i], cB.pixels[i + 1], cB.pixels[i + 2], cB.pixels[i + 3]] }
+  assert.deepEqual(pxB(5, 5), [0, 0, 0, 0], 'outside clip x=5 must stay transparent')
+  assert.deepEqual(pxB(15, 5), [0, 255, 0, 255], 'inside clip x=15 must receive opaque green over blue')
+  assert.deepEqual(pxB(25, 5), [0, 0, 0, 0], 'outside clip x=25 must stay transparent')
+
+  // Case C: Context without setTransform must NOT double-transform PushTransform + PushOpacity
+  const tapeC = buildTape(t => {
+    t.pushTransform(15, 0, 1, 1)
+    t.pushOpacity(0.5)
+    t.fillRect(0, 0, 10, 10, 0xFF0000FF)
+    t.popOpacity()
+    t.popTransform()
+  })
+  const cC = createRichSoftwareCanvas2d(60, 20)
+  const realC = cC.getContext('2d')
+  const noSetTransformCtx = new Proxy(realC, {
+    get(target, prop, receiver) {
+      if (prop === 'setTransform') return undefined
+      const v = Reflect.get(target, prop, receiver)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  executeRtp2Tape(noSetTransformCtx, tapeC, env)
+  const pxC = (x, y) => { const i = (y * 60 + x) * 4; return [cC.pixels[i], cC.pixels[i + 1], cC.pixels[i + 2], cC.pixels[i + 3]] }
+  assert.ok(Math.abs(pxC(20, 5)[0] - 128) <= 1, `rect must be at single-transformed x=15..25, got ${pxC(20, 5)}`)
+  assert.deepEqual(pxC(35, 5), [0, 0, 0, 0], `must not double-transform to x=30..40, got ${pxC(35, 5)}`)
 })

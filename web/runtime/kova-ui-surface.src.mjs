@@ -1194,18 +1194,64 @@ function createOffscreen2dCanvas(w, h, env = globalThis) {
   return c && c2d ? { canvas: c, ctx: c2d } : null
 }
 
+function normalizeDisjointDamageRects(rects, maxW, maxH) {
+  const clamped = []
+  for (const d of rects) {
+    const x = Math.max(0, Math.min(maxW, Math.floor(d.x)))
+    const y = Math.max(0, Math.min(maxH, Math.floor(d.y)))
+    const w = Math.max(0, Math.min(maxW - x, Math.ceil(d.w)))
+    const h = Math.max(0, Math.min(maxH - y, Math.ceil(d.h)))
+    if (w > 0 && h > 0) clamped.push({ x, y, w, h })
+  }
+  if (clamped.length <= 1) return clamped
+  let hasOverlap = false
+  for (let i = 0; i < clamped.length && !hasOverlap; i++) {
+    const a = clamped[i]
+    for (let j = i + 1; j < clamped.length; j++) {
+      const b = clamped[j]
+      if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) {
+        hasOverlap = true
+        break
+      }
+    }
+  }
+  if (!hasOverlap) return clamped
+  const ys = Array.from(new Set(clamped.flatMap(r => [r.y, r.y + r.h]))).sort((a, b) => a - b)
+  const out = []
+  for (let i = 0; i < ys.length - 1; i++) {
+    const y0 = ys[i], y1 = ys[i + 1]
+    if (y1 <= y0) continue
+    const xs = []
+    for (const r of clamped) {
+      if (r.y <= y0 && r.y + r.h >= y1) xs.push([r.x, r.x + r.w])
+    }
+    if (!xs.length) continue
+    xs.sort((p, q) => p[0] - q[0] || p[1] - q[1])
+    let cx0 = xs[0][0], cx1 = xs[0][1]
+    const pushBand = (x0, x1) => {
+      const w = x1 - x0, h = y1 - y0
+      const prev = out.length ? out[out.length - 1] : null
+      if (prev && prev.x === x0 && prev.w === w && prev.y + prev.h === y0) prev.h += h
+      else out.push({ x: x0, y: y0, w, h })
+    }
+    for (let k = 1; k < xs.length; k++) {
+      if (xs[k][0] <= cx1) cx1 = Math.max(cx1, xs[k][1])
+      else { pushBand(cx0, cx1); cx0 = xs[k][0]; cx1 = xs[k][1] }
+    }
+    pushBand(cx0, cx1)
+  }
+  return out
+}
+
 export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects = null, env = globalThis) {
-  const damages = damageRects && damageRects.length
+  const rawDamages = damageRects && damageRects.length
     ? damageRects
     : [{ x: 0, y: 0, w: widthPx, h: heightPx }]
+  const damages = normalizeDisjointDamageRects(rawDamages, widthPx, heightPx)
 
   let drawOps = 0
   for (const d of damages) {
-    const dx = Math.max(0, Math.floor(d.x))
-    const dy = Math.max(0, Math.floor(d.y))
-    const dw = Math.max(0, Math.min(widthPx - dx, Math.ceil(d.w)))
-    const dh = Math.max(0, Math.min(heightPx - dy, Math.ceil(d.h)))
-    if (dw <= 0 || dh <= 0) continue
+    const dx = d.x, dy = d.y, dw = d.w, dh = d.h
 
     ctx.save()
     ctx.beginPath()
@@ -1263,6 +1309,10 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
     const popMaskLayer = () => {
       const entry = maskStack.pop()
       if (!entry) return
+      while (stateStack.length > entry.saveDepth) {
+        activeCtx.restore()
+        stateStack.pop()
+      }
       if (entry.offCtx && entry.parentCtx) {
         const oc = entry.offCtx
         oc.save()
@@ -1293,12 +1343,14 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
         oc.restore()
 
         const pc = entry.parentCtx
+        const destX = entry.parentIsRoot ? dx : 0
+        const destY = entry.parentIsRoot ? dy : 0
         withNoShadow(pc, () => {
           if (typeof pc.setTransform === 'function') {
             pc.setTransform(1, 0, 0, 1, 0, 0)
-            pc.drawImage(entry.offCanvas, dx, dy, dw, dh)
+            pc.drawImage(entry.offCanvas, destX, destY, dw, dh)
           } else {
-            pc.drawImage(entry.offCanvas, dx / dpr, dy / dpr, dw / dpr, dh / dpr)
+            pc.drawImage(entry.offCanvas, destX / dpr, destY / dpr, dw / dpr, dh / dpr)
           }
         })
         activeCtx = pc
@@ -1320,10 +1372,14 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
           activeCtx.save()
           stateStack.push(clone2dState(st))
           break
-        case OP_RESTORE:
-          activeCtx.restore()
-          if (stateStack.length) st = stateStack.pop()
+        case OP_RESTORE: {
+          const minDepth = maskStack.length ? maskStack[maskStack.length - 1].saveDepth : 0
+          if (stateStack.length > minDepth) {
+            activeCtx.restore()
+            st = stateStack.pop()
+          }
           break
+        }
         case OP_TRANSLATE:
           st.m = mulAffine(st.m, [1, 0, 0, 1, a[0], a[1]])
           activeCtx.translate(a[0], a[1])
@@ -1441,15 +1497,19 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
             oc.transform(st.m[0], st.m[1], st.m[2], st.m[3], st.m[4], st.m[5])
             syncPaintToCtx(oc, st)
             maskStack.push({
-              parentCtx: activeCtx, offCanvas: off.canvas, offCtx: oc,
-              savedState: clone2dState(st), prevGradTarget: lastGradTarget, mask,
+              parentCtx: activeCtx, parentIsRoot: activeCtx === ctx,
+              offCanvas: off.canvas, offCtx: oc,
+              savedState: clone2dState(st), saveDepth: stateStack.length,
+              prevGradTarget: lastGradTarget, mask,
             })
             activeCtx = oc
           } else {
             activeCtx.save()
             maskStack.push({
-              parentCtx: null, offCanvas: null, offCtx: null,
-              savedState: clone2dState(st), prevGradTarget: lastGradTarget, mask,
+              parentCtx: null, parentIsRoot: activeCtx === ctx,
+              offCanvas: null, offCtx: null,
+              savedState: clone2dState(st), saveDepth: stateStack.length,
+              prevGradTarget: lastGradTarget, mask,
             })
           }
           lastGradTarget = 3
@@ -1461,6 +1521,10 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
       }
     }
     while (maskStack.length) popMaskLayer()
+    while (stateStack.length) {
+      activeCtx.restore()
+      stateStack.pop()
+    }
     ctx.restore()
   }
   return { drawOps, damageCount: damages.length }
@@ -1483,6 +1547,7 @@ export function createWebSurfaceManager(options = {}) {
   let sharedGpuReady = null
   let resolvedGpuPipe = null
   let gpuEpoch = 0
+  let unrecoveredLossEpoch = -1
   let lastDevice = null
   let activeRecoveryTx = null
   let resizingSurface = null
@@ -1534,8 +1599,10 @@ export function createWebSurfaceManager(options = {}) {
     return sharedGpuReady
   }
 
-  function startManagerRecoveryTransaction(failedDevice = null) {
-    gpuEpoch++
+  function startManagerRecoveryTransaction(failedDevice = null, reuseCurrentEpoch = false) {
+    if (!reuseCurrentEpoch) gpuEpoch++
+    unrecoveredLossEpoch = -1
+    if (failedDevice) handledLostDevices.add(failedDevice)
     resetSharedGpuDevice(failedDevice ?? lastDevice)
     sharedGpuReady = resolvedGpuPipe = null
     if (!failedDevice || lastDevice === failedDevice) lastDevice = null
@@ -1557,18 +1624,29 @@ export function createWebSurfaceManager(options = {}) {
   function handleGpuDeviceFailure(lostDev, triggerSurface = null) {
     if (disposed) return
     if (lostDev && handledLostDevices.has(lostDev)) {
-      if (triggerSurface && triggerSurface.phase !== Phase.Destroyed && triggerSurface.gpu?.device === lostDev) {
-        releaseSurfaceGpu(triggerSurface)
-        triggerSurface.phase = Phase.DeviceLost
-        triggerSurface.needsFullRepaint = true
+      const stale = Array.from(surfaces.values()).filter(
+        s => s.phase !== Phase.Destroyed && s.gpu?.device === lostDev
+      )
+      const auto = options.autoRecover !== false
+      const joinTx = auto && activeRecoveryTx && activeRecoveryTx.e === gpuEpoch ? activeRecoveryTx : null
+      for (const s of stale) {
+        if (auto) {
+          beginSurfaceRecovery(s.handle, joinTx)?.promise.catch(() => {})
+        } else {
+          releaseSurfaceGpu(s)
+          s.phase = Phase.DeviceLost
+          s.needsFullRepaint = true
+        }
       }
       return
     }
+    const txAffected = !!activeRecoveryTx && (!lostDev || activeRecoveryTx.d === lostDev || !activeRecoveryTx.d)
     const affected = Array.from(surfaces.values()).filter(
       s => s.phase !== Phase.Destroyed && (
         (triggerSurface && s === triggerSurface) ||
         (!lostDev && !triggerSurface) ||
-        (!!lostDev && s.gpu?.device === lostDev)
+        (!!lostDev && s.gpu?.device === lostDev) ||
+        (txAffected && activeRecoveryTx.g.has(s.slotId))
       )
     )
     const matchesManager = !lostDev ||
@@ -1588,6 +1666,7 @@ export function createWebSurfaceManager(options = {}) {
       : null
     if (!sharedTx) {
       gpuEpoch++
+      unrecoveredLossEpoch = gpuEpoch
       resetSharedGpuDevice(lostDev ?? lastDevice)
       sharedGpuReady = resolvedGpuPipe = activeRecoveryTx = null
       if (!lostDev || lastDevice === lostDev) lastDevice = null
@@ -1873,15 +1952,29 @@ export function createWebSurfaceManager(options = {}) {
 
     applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
     s.phase = Phase.Active
-    s.stats.recoveries++
 
     // Replay last retained tape with full damage within 1 frame (zero black screen)
     let recoveryReceipt = null
     if (s.lastOps) {
       s.pendingOps = s.lastOps
       s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
-      recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch))
+      recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
+      if (recoveryReceipt.code === WEB_PAL_ERR_DEVICE_LOST) {
+        if (bindCanvas2dToSurface(s)) {
+          applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
+          s.phase = Phase.Active
+          s.pendingOps = s.lastOps
+          s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
+          recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
+        }
+        if (recoveryReceipt.status !== Present.Presented) {
+          s.phase = Phase.DeviceLost
+          s.needsFullRepaint = true
+          return recErr(WEB_PAL_ERR_DEVICE_LOST)
+        }
+      }
     }
+    s.stats.recoveries++
     return { ok: true, code: WEB_PAL_OK, handle: s.handle, phase: s.phase, receipt: recoveryReceipt }
   }
 
@@ -1889,6 +1982,7 @@ export function createWebSurfaceManager(options = {}) {
     if (disposed) return null
     const s = lookupSurface(handle)
     if (!s) return null
+    const prevDev = s.gpu?.device ?? null
     s.phase = Phase.DeviceLost
     releaseSurfaceGpu(s)
     s.generation++
@@ -1904,8 +1998,10 @@ export function createWebSurfaceManager(options = {}) {
       } else if (activeRecoveryTx && activeRecoveryTx.e === gpuEpoch && !activeRecoveryTx.g.has(s.slotId)) {
         tx = activeRecoveryTx
       } else {
-        tx = startManagerRecoveryTransaction(lastDevice)
+        const reuseEpoch = !activeRecoveryTx && unrecoveredLossEpoch === gpuEpoch
+        tx = startManagerRecoveryTransaction(prevDev ?? lastDevice, reuseEpoch)
       }
+      if (prevDev) handledLostDevices.add(prevDev)
       tx.g.add(s.slotId)
     }
     const promise = completeSurfaceRecoveryAsync(s, targetGen, tx)
@@ -2063,7 +2159,7 @@ export function createWebSurfaceManager(options = {}) {
     gpu.bindGroup = makeBindGroup(gpu.device, gpu.bindGroupLayout, gpu.globalsBuffer, gpu.instanceBuffer, gpu.atlas.view, gpu.sampler)
   }
 
-  function presentFrame(handle, frameId = 0n, explicitInstances = null, fallbackFullInstances = null) {
+  function presentFrame(handle, frameId = 0n, explicitInstances = null, fallbackFullInstances = null, isRecoveryReplay = false) {
     const drop = (code, generation = 0, backend, extra) => ({
       frameId, generation, status: Present.Dropped, code, backend,
       drawCalls: 0, submissions: 0, skippedStatic: false, ...extra,
@@ -2139,14 +2235,7 @@ export function createWebSurfaceManager(options = {}) {
         gpu.device.queue.writeBuffer(gpu.globalsBuffer, 0, globals)
 
         const effectiveDamage = canRetainBacking ? damageRects : [fullViewportRect]
-        const validDamages = []
-        for (const d of effectiveDamage) {
-          const sx = Math.max(0, Math.min(s.pixelWidth, Math.floor(d.x)))
-          const sy = Math.max(0, Math.min(s.pixelHeight, Math.floor(d.y)))
-          const sw = Math.max(0, Math.min(s.pixelWidth - sx, Math.ceil(d.w)))
-          const sh = Math.max(0, Math.min(s.pixelHeight - sy, Math.ceil(d.h)))
-          if (sw > 0 && sh > 0) validDamages.push({ x: sx, y: sy, w: sw, h: sh })
-        }
+        const validDamages = normalizeDisjointDamageRects(effectiveDamage, s.pixelWidth, s.pixelHeight)
         const targetView = canRetainBacking ? gpu.backingView : currentTexture.createView()
         const loadOp = canRetainBacking ? (s.needsFullRepaint ? 'clear' : 'load') : 'clear'
         const needDamageClear = canRetainBacking && !s.needsFullRepaint
@@ -2325,8 +2414,14 @@ export function createWebSurfaceManager(options = {}) {
           instanceCount: instances.length, skippedStatic: false,
         }
       } catch {
-        const failedDevice = s.gpu?.device ?? null
-        handleGpuDeviceFailure(failedDevice, s)
+        if (isRecoveryReplay) {
+          releaseSurfaceGpu(s)
+          s.phase = Phase.DeviceLost
+          s.needsFullRepaint = true
+        } else {
+          const failedDevice = s.gpu?.device ?? null
+          handleGpuDeviceFailure(failedDevice, s)
+        }
         return drop(WEB_PAL_ERR_DEVICE_LOST, s.generation, s.backend)
       } finally {
         for (const r of tempResources) safeDestroy(r)
