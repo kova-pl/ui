@@ -8,7 +8,14 @@ package x.ui.workbench.editor_state
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.ui.effects.{io}
-import x.ui.{segment_graphemes}
+import x.infra.text.unicode_grapheme.{
+    GCB_OTHER,
+    GCB_PREPEND,
+    Uax29State,
+    classify_gcb,
+    decode_utf8_at_str,
+    step_uax29,
+}
 
 @pure
 @no_alloc
@@ -170,63 +177,145 @@ pub fn utf16_to_utf8_checked(text: String, utf16_offset: u32) -> Option[i64] {
     return None
 }
 
-/// Snaps `offset` backward to a UAX #29 extended grapheme cluster boundary so carets and
-/// selection endpoints never split ZWJ emoji, Hangul jamo, or combining mark clusters.
-@io
-pub fn clamp_grapheme_boundary(text: String, offset: i64) -> i64 {
-    let n = str_byte_len(text)
-    if offset <= 0 { return 0 }
-    if offset >= n { return n }
-    let clusters = segment_graphemes(text)
-    let mut acc: i64 = 0
-    let mut i: i64 = 0
-    while i < clusters.len() {
-        let clen = str_byte_len(clusters.index_get(i))
-        if acc + clen > offset {
-            return acc
+/// Finds a guaranteed UAX #29 state-resetting start offset strictly before `offset` (when `offset > 0`)
+/// so grapheme boundary queries stay localized to the current line or a bounded local window.
+@no_suspend
+fn find_grapheme_window_start(text: String, offset: i64) -> i64 {
+    let cur = clamp_utf8_char_boundary(text, offset)
+    if cur <= 0 { return 0 }
+    let mut scan = previous_scalar_boundary(text, cur)
+    while scan > 0 {
+        if str_byte_at(text, scan - 1) == 10 {
+            return scan
         }
-        acc = acc + clen
-        if acc == offset { return acc }
-        i = i + 1
-    }
-    return n
-}
-
-@io
-pub fn prev_grapheme_boundary(text: String, offset: i64) -> i64 {
-    let clamped = clamp_grapheme_boundary(text, offset)
-    if clamped <= 0 { return 0 }
-    let clusters = segment_graphemes(text)
-    let mut acc: i64 = 0
-    let mut i: i64 = 0
-    while i < clusters.len() {
-        let clen = str_byte_len(clusters.index_get(i))
-        if acc + clen >= clamped {
-            return acc
+        let (cur_cp, _) = decode_utf8_at_str(text, scan)
+        if classify_gcb(cur_cp) == GCB_OTHER {
+            let prev = previous_scalar_boundary(text, scan)
+            let (prev_cp, _) = decode_utf8_at_str(text, prev)
+            if classify_gcb(prev_cp) != GCB_PREPEND {
+                return scan
+            }
+            scan = prev
+        } else {
+            scan = previous_scalar_boundary(text, scan)
         }
-        acc = acc + clen
-        i = i + 1
     }
     return 0
 }
 
-@io
-pub fn next_grapheme_boundary(text: String, offset: i64) -> i64 {
+@no_suspend
+fn clamp_grapheme_boundary_local(text: String, offset: i64) -> i64 {
     let n = str_byte_len(text)
-    let clamped = clamp_grapheme_boundary(text, offset)
-    if clamped >= n { return n }
-    let clusters = segment_graphemes(text)
-    let mut acc: i64 = 0
-    let mut i: i64 = 0
-    while i < clusters.len() {
-        let clen = str_byte_len(clusters.index_get(i))
-        if acc == clamped {
-            return acc + clen
+    if offset <= 0 { return 0 }
+    if offset >= n { return n }
+    if str_byte_at(text, offset - 1) == 10 { return offset }
+    let b = str_byte_at(text, offset)
+    if b == 10 {
+        if str_byte_at(text, offset - 1) == 13 { return offset - 1 }
+        return offset
+    }
+    if b == 13 { return offset }
+
+    let win_start = find_grapheme_window_start(text, offset)
+    let mut i = win_start
+    let mut cluster_start = win_start
+    let mut st = Uax29State {}
+    while i < n {
+        let (cp, adv) = decode_utf8_at_str(text, i)
+        if adv <= 0 { break }
+        let (brk, next_st) = step_uax29(st, classify_gcb(cp))
+        if brk && i > win_start {
+            if i > offset {
+                return cluster_start
+            }
+            cluster_start = i
+            if i == offset {
+                return i
+            }
+        } else if i >= offset {
+            return cluster_start
         }
-        acc = acc + clen
-        i = i + 1
+        st = next_st
+        i = i + adv
+    }
+    return cluster_start
+}
+
+@no_suspend
+fn prev_grapheme_boundary_aligned(text: String, clamped: i64) -> i64 {
+    if clamped <= 0 { return 0 }
+    let n = str_byte_len(text)
+    let end = if clamped > n { n } else { clamped }
+    if end <= 0 { return 0 }
+    if str_byte_at(text, end - 1) == 10 {
+        if end >= 2 && str_byte_at(text, end - 2) == 13 {
+            return end - 2
+        }
+        return end - 1
+    }
+    let win_start = find_grapheme_window_start(text, end)
+    let mut i = win_start
+    let mut cluster_start = win_start
+    let mut st = Uax29State {}
+    while i < end {
+        let (cp, adv) = decode_utf8_at_str(text, i)
+        if adv <= 0 { break }
+        let (brk, next_st) = step_uax29(st, classify_gcb(cp))
+        if brk && i > win_start {
+            cluster_start = i
+        }
+        st = next_st
+        i = i + adv
+    }
+    return cluster_start
+}
+
+@no_suspend
+fn next_grapheme_boundary_aligned(text: String, clamped: i64) -> i64 {
+    let n = str_byte_len(text)
+    if n <= 0 { return 0 }
+    let start = if clamped < 0 { 0 } else { clamped }
+    if start >= n { return n }
+    let b0 = str_byte_at(text, start)
+    if b0 == 10 { return start + 1 }
+    if b0 == 13 {
+        if start + 1 < n && str_byte_at(text, start + 1) == 10 {
+            return start + 2
+        }
+        return start + 1
+    }
+    let mut i = start
+    let mut st = Uax29State {}
+    while i < n {
+        let (cp, adv) = decode_utf8_at_str(text, i)
+        if adv <= 0 { break }
+        let (brk, next_st) = step_uax29(st, classify_gcb(cp))
+        if brk && i > start {
+            return i
+        }
+        st = next_st
+        i = i + adv
     }
     return n
+}
+
+/// Snaps `offset` backward to a UAX #29 extended grapheme cluster boundary so carets and
+/// selection endpoints never split ZWJ emoji, Hangul jamo, or combining mark clusters.
+@io
+pub fn clamp_grapheme_boundary(text: String, offset: i64) -> i64 {
+    return clamp_grapheme_boundary_local(text, offset)
+}
+
+@io
+pub fn prev_grapheme_boundary(text: String, offset: i64) -> i64 {
+    let clamped = clamp_grapheme_boundary_local(text, offset)
+    return prev_grapheme_boundary_aligned(text, clamped)
+}
+
+@io
+pub fn next_grapheme_boundary(text: String, offset: i64) -> i64 {
+    let clamped = clamp_grapheme_boundary_local(text, offset)
+    return next_grapheme_boundary_aligned(text, clamped)
 }
 
 /// Script classification for double-click word selection (`jihuayu/text` `FallbackWordCharKind`).
@@ -976,6 +1065,7 @@ impl TextEditSession {
             selection: EditorSelectionState.collapsed(0),
             read_only: read_only,
             single_line: single_line,
+            preferred_column_cols: -1,
         }
     }
 
@@ -1016,8 +1106,12 @@ impl TextEditSession {
     pub fn move_caret(mut self, cmd: CaretMoveCommand, extend_selection: bool) -> TextEditSession {
         self.pending_ime_commit_range = None
         let n = str_byte_len(self.text)
-        let cur = clamp_grapheme_boundary(self.text, self.selection.cursor)
-        let anch = clamp_grapheme_boundary(self.text, self.selection.anchor)
+        let cur = clamp_grapheme_boundary_local(self.text, self.selection.cursor)
+        let anch = if self.selection.anchor == self.selection.cursor {
+            cur
+        } else {
+            clamp_grapheme_boundary_local(self.text, self.selection.anchor)
+        }
         let has_sel = anch != cur
         let r = if anch <= cur {
             EditorByteRange { begin: anch, end: cur }
@@ -1045,11 +1139,11 @@ impl TextEditSession {
         let target: i64 = match cmd {
             .Left => {
                 self.preferred_column_cols = -1
-                prev_grapheme_boundary(self.text, cur)
+                prev_grapheme_boundary_aligned(self.text, cur)
             },
             .Right => {
                 self.preferred_column_cols = -1
-                next_grapheme_boundary(self.text, cur)
+                next_grapheme_boundary_aligned(self.text, cur)
             },
             .WordLeft => {
                 self.preferred_column_cols = -1
@@ -1088,7 +1182,7 @@ impl TextEditSession {
                 } else {
                     let prev_end = cur_line.begin - 1
                     let prev_line = line_range_at(self.text, prev_end, false)
-                    clamp_grapheme_boundary(self.text, byte_at_display_col(self.text, prev_line.begin, prev_line.end, goal))
+                    clamp_grapheme_boundary_local(self.text, byte_at_display_col(self.text, prev_line.begin, prev_line.end, goal))
                 }
             },
             .Down => {
@@ -1104,7 +1198,7 @@ impl TextEditSession {
                 } else {
                     let next_start = cur_line.end + 1
                     let next_line = line_range_at(self.text, next_start, false)
-                    clamp_grapheme_boundary(self.text, byte_at_display_col(self.text, next_line.begin, next_line.end, goal))
+                    clamp_grapheme_boundary_local(self.text, byte_at_display_col(self.text, next_line.begin, next_line.end, goal))
                 }
             },
         }

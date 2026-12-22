@@ -1,0 +1,455 @@
+//! Regression & parity tests for localized UAX #29 grapheme scans in editor caret movement.
+//! Covers:
+//! - ASCII, CJK, ZWJ emoji, skin-tone modifiers, Regional Indicator flag pairs, combining marks,
+//!   Hangul jamo, CRLF/LF, empty text, document start/end bounds
+//! - Exhaustive byte-by-byte equivalence against full-string `segment_uax29_clusters_str`
+//! - Forward/backward selection collapse vs Shift extension
+//! - ArrowUp / ArrowDown sticky preferred column preservation
+//! - Large multi-line document navigation correctness & latency
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.text.unicode_grapheme.{segment_uax29_clusters_str}
+import x.ui.effects.{io}
+import x.ui.workbench.editor_state.{
+    CaretMoveCommand,
+    EditorSelectionState,
+    TextEditSession,
+    clamp_grapheme_boundary,
+    next_grapheme_boundary,
+    prev_grapheme_boundary,
+}
+
+@io
+fn oracle_clamp(text: String, offset: i64) -> i64 {
+    let n = text.len()
+    if offset <= 0 { return 0 }
+    if offset >= n { return n }
+    let clusters = segment_uax29_clusters_str(text)
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = clusters.index_get(i).len()
+        if acc + clen > offset {
+            return acc
+        }
+        acc = acc + clen
+        if acc == offset { return acc }
+        i = i + 1
+    }
+    return n
+}
+
+@io
+fn oracle_prev(text: String, offset: i64) -> i64 {
+    let clamped = oracle_clamp(text, offset)
+    if clamped <= 0 { return 0 }
+    let clusters = segment_uax29_clusters_str(text)
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = clusters.index_get(i).len()
+        if acc + clen >= clamped {
+            return acc
+        }
+        acc = acc + clen
+        i = i + 1
+    }
+    return 0
+}
+
+@io
+fn oracle_next(text: String, offset: i64) -> i64 {
+    let n = text.len()
+    let clamped = oracle_clamp(text, offset)
+    if clamped >= n { return n }
+    let clusters = segment_uax29_clusters_str(text)
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = clusters.index_get(i).len()
+        if acc == clamped {
+            return acc + clen
+        }
+        acc = acc + clen
+        i = i + 1
+    }
+    return n
+}
+
+@io
+fn assert_matches_oracle_every_byte(text: String) -> void {
+    let n = text.len()
+    let mut off: i64 = -2
+    while off <= n + 2 {
+        assert_eq(clamp_grapheme_boundary(text, off), oracle_clamp(text, off))
+        assert_eq(prev_grapheme_boundary(text, off), oracle_prev(text, off))
+        assert_eq(next_grapheme_boundary(text, off), oracle_next(text, off))
+        off = off + 1
+    }
+}
+
+@test("empty text and document boundaries")
+@io
+fn test_empty_and_bounds_navigation() -> void {
+    assert_matches_oracle_every_byte("")
+    assert_eq(clamp_grapheme_boundary("", -5), 0)
+    assert_eq(clamp_grapheme_boundary("", 0), 0)
+    assert_eq(clamp_grapheme_boundary("", 10), 0)
+    assert_eq(prev_grapheme_boundary("", 0), 0)
+    assert_eq(next_grapheme_boundary("", 0), 0)
+
+    let mut empty = TextEditSession.create("", false, false)
+    empty = empty.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(empty.selection.cursor, 0)
+    assert_eq(empty.selection.anchor, 0)
+    empty = empty.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(empty.selection.cursor, 0)
+    assert_eq(empty.selection.anchor, 0)
+    empty = empty.move_caret(CaretMoveCommand.Up, false)
+    assert_eq(empty.selection.cursor, 0)
+    empty = empty.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(empty.selection.cursor, 0)
+
+    // Single ASCII char and document start/end clamping
+    let mut ed = TextEditSession.create("a", false, false)
+    ed = ed.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(ed.selection.cursor, 0)
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, 1)
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, 1)
+    ed = ed.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(ed.selection.cursor, 0)
+}
+
+@test("ascii cjk crlf left right and selection collapse")
+@io
+fn test_ascii_cjk_crlf_and_selection_collapse() -> void {
+    let sample = "ab世界\r\ncd\nef"
+    assert_matches_oracle_every_byte(sample)
+
+    // Walk Right across every cluster from 0 -> end, then walk Left back to 0.
+    let mut ed = TextEditSession.create(sample, false, false)
+    let mut expected_stops = Vec[i64].new()
+    expected_stops.push(0)
+    expected_stops.push(1)  // 'a'
+    expected_stops.push(2)  // 'b'
+    expected_stops.push(5)  // '世' (3B)
+    expected_stops.push(8)  // '界' (3B)
+    expected_stops.push(10) // "\r\n" (2B single cluster)
+    expected_stops.push(11) // 'c'
+    expected_stops.push(12) // 'd'
+    expected_stops.push(13) // '\n'
+    expected_stops.push(14) // 'e'
+    expected_stops.push(15) // 'f'
+
+    let mut i: i64 = 1
+    while i < expected_stops.len() {
+        ed = ed.move_caret(CaretMoveCommand.Right, false)
+        assert_eq(ed.selection.cursor, expected_stops.index_get(i))
+        assert_eq(ed.selection.anchor, expected_stops.index_get(i))
+        i = i + 1
+    }
+    // Extra Right at EOF stays at EOF
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, 15)
+
+    // Walk Left back to 0
+    let mut j: i64 = expected_stops.len() - 2
+    while j >= 0 {
+        ed = ed.move_caret(CaretMoveCommand.Left, false)
+        assert_eq(ed.selection.cursor, expected_stops.index_get(j))
+        assert_eq(ed.selection.anchor, expected_stops.index_get(j))
+        j = j - 1
+    }
+    ed = ed.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(ed.selection.cursor, 0)
+
+    // Selection collapse: forward [2..8) and backward [8..2)
+    let mut fwd = TextEditSession.create(sample, false, false)
+    fwd.selection = EditorSelectionState { anchor: 2, cursor: 8 }
+    let mut fwd_l = fwd
+    fwd_l = fwd_l.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(fwd_l.selection.is_collapsed() && fwd_l.selection.cursor == 2, "forward Left collapses to begin")
+    let mut fwd_r = fwd
+    fwd_r = fwd_r.move_caret(CaretMoveCommand.Right, false)
+    assert_msg(fwd_r.selection.is_collapsed() && fwd_r.selection.cursor == 8, "forward Right collapses to end")
+
+    let mut bwd = TextEditSession.create(sample, false, false)
+    bwd.selection = EditorSelectionState { anchor: 8, cursor: 2 }
+    let mut bwd_l = bwd
+    bwd_l = bwd_l.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(bwd_l.selection.is_collapsed() && bwd_l.selection.cursor == 2, "backward Left collapses to begin")
+    let mut bwd_r = bwd
+    bwd_r = bwd_r.move_caret(CaretMoveCommand.Right, false)
+    assert_msg(bwd_r.selection.is_collapsed() && bwd_r.selection.cursor == 8, "backward Right collapses to end")
+
+    // Shift+Right extends from anchor without collapsing
+    let mut ext = bwd
+    ext = ext.move_caret(CaretMoveCommand.Right, true)
+    assert_eq(ext.selection.anchor, 8)
+    assert_eq(ext.selection.cursor, 5) // '世' is 3 bytes: 2 -> 5
+    ext = ext.move_caret(CaretMoveCommand.Left, true)
+    assert_eq(ext.selection.anchor, 8)
+    assert_eq(ext.selection.cursor, 2)
+}
+
+@test("zwj emoji combining marks hangul jamo and regional indicators")
+@io
+fn test_complex_grapheme_clusters() -> void {
+    // ZWJ family emoji + skin-tone emoji + combining marks + Hangul jamo (L+V+T) + RI flag pairs + CJK
+    let zwj = "a👨‍👩‍👧‍👦b👍🏽c"
+    assert_matches_oracle_every_byte(zwj)
+
+    // 'x' (1B) + "e" + U+0301 (3B) + "a" + U+0301 + U+0327 (5B) + 'y' (1B) = 10B
+    let combining = "xéá̧y"
+    assert_eq(combining.len(), 10)
+    assert_matches_oracle_every_byte(combining)
+
+    // 'k' (1B) + U+1100 U+1161 U+11A8 (9B) + '한' (3B) + 'z' (1B) = 14B
+    let hangul = "k각한z"
+    assert_eq(hangul.len(), 14)
+    assert_matches_oracle_every_byte(hangul)
+
+    let flags = "p🇺🇸🇯🇵🇰🇷q"
+    assert_matches_oracle_every_byte(flags)
+
+    // Verify TextEditSession Left/Right never splits ZWJ emoji cluster
+    let mut ed = TextEditSession.create(zwj, false, false)
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, 1) // after 'a'
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    let after_family = ed.selection.cursor
+    assert_eq(after_family, oracle_next(zwj, 1))
+    assert_msg(after_family > 10, "ZWJ family emoji moved as a single grapheme cluster")
+    ed = ed.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(ed.selection.cursor, 1)
+
+    // Mid-cluster unaligned cursor & anchor snap cleanly before stepping
+    let mut mid = TextEditSession.create(zwj, false, false)
+    mid.selection = EditorSelectionState { anchor: 6, cursor: 6 }
+    mid = mid.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(mid.selection.cursor, after_family)
+
+    // Combining marks move atomically
+    let mut comb = TextEditSession.create(combining, false, false)
+    comb = comb.move_caret(CaretMoveCommand.Right, false) // after 'x' -> 1
+    assert_eq(comb.selection.cursor, 1)
+    comb = comb.move_caret(CaretMoveCommand.Right, false) // after "e" + U+0301 -> 4
+    assert_eq(comb.selection.cursor, 4)
+    comb = comb.move_caret(CaretMoveCommand.Right, false) // after "a" + U+0301 + U+0327 -> 9
+    assert_eq(comb.selection.cursor, 9)
+    comb = comb.move_caret(CaretMoveCommand.Right, false) // after 'y' -> 10
+    assert_eq(comb.selection.cursor, 10)
+    comb = comb.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(comb.selection.cursor, 9)
+    comb = comb.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(comb.selection.cursor, 4)
+    comb = comb.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(comb.selection.cursor, 1)
+
+    // Hangul L+V+T jamo moves atomically as 9-byte cluster
+    let mut hj = TextEditSession.create(hangul, false, false)
+    hj = hj.move_caret(CaretMoveCommand.Right, false) // after 'k' -> 1
+    assert_eq(hj.selection.cursor, 1)
+    hj = hj.move_caret(CaretMoveCommand.Right, false) // after L+V+T -> 10
+    assert_eq(hj.selection.cursor, 10)
+    hj = hj.move_caret(CaretMoveCommand.Right, false) // after "한" -> 13
+    assert_eq(hj.selection.cursor, 13)
+    hj = hj.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(hj.selection.cursor, 10)
+    hj = hj.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(hj.selection.cursor, 1)
+
+    // Regional Indicator pairs: 3 flags = 3 clusters between 'p' and 'q'
+    let mut fl = TextEditSession.create(flags, false, false)
+    fl = fl.move_caret(CaretMoveCommand.Right, false) // 1
+    assert_eq(fl.selection.cursor, 1)
+    fl = fl.move_caret(CaretMoveCommand.Right, false) // 9 (after 🇺🇸)
+    assert_eq(fl.selection.cursor, 9)
+    fl = fl.move_caret(CaretMoveCommand.Right, false) // 17 (after 🇯🇵)
+    assert_eq(fl.selection.cursor, 17)
+    fl = fl.move_caret(CaretMoveCommand.Right, false) // 25 (after 🇰🇷)
+    assert_eq(fl.selection.cursor, 25)
+    fl = fl.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(fl.selection.cursor, 17)
+    fl = fl.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(fl.selection.cursor, 9)
+}
+
+@test("arrow up and down sticky column goal preserved")
+@io
+fn test_vertical_arrow_column_goal() -> void {
+    let doc = "0123456789\nab\n世界abcdef\n0123456789"
+    let mut ed = TextEditSession.create(doc, false, false)
+    ed.selection = EditorSelectionState.collapsed(6) // col 6 on line 0
+
+    // Line 0 (col 6) -> Line 1 ("ab", clamps to end at byte 13, keeps goal=6)
+    ed = ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(ed.selection.cursor, 13)
+    assert_eq(ed.preferred_column_cols, 6)
+
+    // Line 1 -> Line 2 ("世界abcdef": '世'=2cols, '界'=2cols, 'a'=1col, 'b'=1col -> col 6 is byte 14+3+3+2 = 22)
+    ed = ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(ed.selection.cursor, 22)
+    assert_eq(ed.preferred_column_cols, 6)
+
+    // Line 2 -> Line 3 ("0123456789": col 6 is byte 27+6 = 33)
+    ed = ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(ed.selection.cursor, 33)
+    assert_eq(ed.preferred_column_cols, 6)
+
+    // ArrowUp back through Line 2 -> Line 1 -> Line 0 restores col 6
+    ed = ed.move_caret(CaretMoveCommand.Up, false)
+    assert_eq(ed.selection.cursor, 22)
+    ed = ed.move_caret(CaretMoveCommand.Up, false)
+    assert_eq(ed.selection.cursor, 13)
+    ed = ed.move_caret(CaretMoveCommand.Up, false)
+    assert_eq(ed.selection.cursor, 6)
+    assert_eq(ed.preferred_column_cols, 6)
+
+    // Horizontal move resets preferred_column_cols
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, 7)
+    assert_eq(ed.preferred_column_cols, -1)
+}
+
+@test("large multiline document navigation stays exact and localized")
+@io
+fn test_large_multiline_navigation() -> void {
+    let line_unit = "fn handle_key(x: i64) -> String { return \"hello 世界 é 👨‍👩‍👧‍👦 🇺🇸\" }\n"
+    let unit_len = line_unit.len()
+    let line_count: i64 = 400
+    let mut buf = Bytes.try_with_capacity(unit_len * line_count + 16) catch {
+        assert_msg(false, "capacity alloc")
+        return
+    }
+    let mut k: i64 = 0
+    while k < line_count {
+        let mut b: i64 = 0
+        while b < unit_len {
+            buf.push_byte(line_unit[b]) catch { return }
+            b = b + 1
+        }
+        k = k + 1
+    }
+    let big_doc = buf.to_str() catch {
+        assert_msg(false, "to_str")
+        return
+    }
+    let total_len = big_doc.len()
+    assert_eq(total_len, unit_len * line_count)
+
+    // Jump to middle line (line 200) and step Right across the entire line, then Left back
+    let line_200_start = unit_len * 200
+    let line_201_start = unit_len * 201
+    let mut ed = TextEditSession.create(big_doc, false, false)
+    ed.selection = EditorSelectionState.collapsed(line_200_start)
+
+    // Count clusters in a single line_unit using oracle
+    let unit_clusters = segment_uax29_clusters_str(line_unit)
+    let mut expected_off = line_200_start
+    let mut idx: i64 = 0
+    while idx < unit_clusters.len() {
+        ed = ed.move_caret(CaretMoveCommand.Right, false)
+        expected_off = expected_off + unit_clusters.index_get(idx).len()
+        assert_eq(ed.selection.cursor, expected_off)
+        idx = idx + 1
+    }
+    assert_eq(ed.selection.cursor, line_201_start)
+
+    // Step Left back across line 200 to line_200_start
+    let mut ridx: i64 = unit_clusters.len() - 1
+    while ridx >= 0 {
+        ed = ed.move_caret(CaretMoveCommand.Left, false)
+        expected_off = expected_off - unit_clusters.index_get(ridx).len()
+        assert_eq(ed.selection.cursor, expected_off)
+        ridx = ridx - 1
+    }
+    assert_eq(ed.selection.cursor, line_200_start)
+
+    // Step across the line boundary into line 199 and back
+    ed = ed.move_caret(CaretMoveCommand.Left, false)
+    assert_eq(ed.selection.cursor, line_200_start - 1)
+    ed = ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(ed.selection.cursor, line_200_start)
+
+    // Shift-extend 20 clusters forward near the end of the document, then collapse Left & Right
+    let near_end = unit_len * 398
+    ed.selection = EditorSelectionState.collapsed(near_end)
+    let mut s: i64 = 0
+    while s < 20 {
+        ed = ed.move_caret(CaretMoveCommand.Right, true)
+        s = s + 1
+    }
+    assert_eq(ed.selection.anchor, near_end)
+    assert_msg(ed.selection.cursor > near_end, "shift-right extended selection")
+    let extended_end = ed.selection.cursor
+    let mut collapsed_r = ed
+    collapsed_r = collapsed_r.move_caret(CaretMoveCommand.Right, false)
+    assert_msg(collapsed_r.selection.is_collapsed() && collapsed_r.selection.cursor == extended_end, "collapse right at end")
+    let mut collapsed_l = ed
+    collapsed_l = collapsed_l.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(collapsed_l.selection.is_collapsed() && collapsed_l.selection.cursor == near_end, "collapse left at begin")
+
+    // ArrowDown and ArrowUp on large document preserve column
+    ed.selection = EditorSelectionState.collapsed(line_200_start + 5)
+    ed = ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(ed.selection.cursor, line_201_start + 5)
+    ed = ed.move_caret(CaretMoveCommand.Up, false)
+    assert_eq(ed.selection.cursor, line_200_start + 5)
+}
+
+@test("combining mark runs keep caret scans local")
+@io
+fn test_combining_mark_run_local_navigation() -> void {
+    let pair = "á"
+    let repetitions: i64 = 4096
+    let pair_len = pair.len()
+    let mut buf = Bytes.try_with_capacity(pair_len * repetitions) catch {
+        assert_msg(false, "capacity alloc")
+        return
+    }
+    let mut build_i: i64 = 0
+    while build_i < repetitions {
+        let mut byte_i: i64 = 0
+        while byte_i < pair_len {
+            buf.push_byte(pair[byte_i]) catch { return }
+            byte_i = byte_i + 1
+        }
+        build_i = build_i + 1
+    }
+    let text = buf.to_str() catch {
+        assert_msg(false, "to_str")
+        return
+    }
+
+    let mut ed = TextEditSession.create(text, false, false)
+    let mut i: i64 = 0
+    while i < repetitions {
+        ed = ed.move_caret(CaretMoveCommand.Right, false)
+        assert_eq(ed.selection.cursor, (i + 1) * pair_len)
+        i = i + 1
+    }
+    assert_eq(ed.selection.cursor, text.len())
+
+    let mut j: i64 = repetitions
+    while j > 0 {
+        ed = ed.move_caret(CaretMoveCommand.Left, false)
+        assert_eq(ed.selection.cursor, (j - 1) * pair_len)
+        j = j - 1
+    }
+    assert_eq(ed.selection.cursor, 0)
+}
+
+@io
+fn main() -> void {
+    test_empty_and_bounds_navigation()
+    test_ascii_cjk_crlf_and_selection_collapse()
+    test_complex_grapheme_clusters()
+    test_vertical_arrow_column_goal()
+    test_large_multiline_navigation()
+    test_combining_mark_run_local_navigation()
+    println("test_ui_r18_editor_navigation: PASS")
+}
