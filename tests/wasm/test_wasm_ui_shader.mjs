@@ -7,6 +7,11 @@ const firstSource = `@fragment fn shade(uv: vec2f) -> vec4f {
 const secondSource = `@fragment fn shade(uv: vec2f) -> vec4f {
     return vec4f(uv, 1.0, 0.0);
 }`
+const uniformSource = `struct Uniforms { tint: vec4f }
+@fragment fn shade(uv: vec2f) -> vec4f {
+    return uniforms.tint;
+}`
+const validUniformHex = "0000803f00000000000000000000803f"
 
 const settle = async () => {
   for (let at = 0; at < 8; at++) await Promise.resolve()
@@ -14,12 +19,12 @@ const settle = async () => {
 }
 
 class Canvas {
-  constructor(source) {
+  constructor(source, {uniforms = "", isStatic = true, contextFactory = null} = {}) {
     this.attributes = new Map([
       ["data-kova-wgsl", source],
-      ["data-kova-uniforms", ""],
-      ["data-kova-shader-static", ""],
+      ["data-kova-uniforms", uniforms],
     ])
+    if (isStatic) this.attributes.set("data-kova-shader-static", "")
     this.dataset = {}
     this.syncDataset()
     this.isConnected = true
@@ -27,6 +32,7 @@ class Canvas {
     this.style = {}
     this.width = 0
     this.height = 0
+    this.contextFactory = contextFactory
   }
 
   syncDataset() {
@@ -36,6 +42,11 @@ class Canvas {
 
   setAttribute(name, value) {
     this.attributes.set(String(name), String(value))
+    this.syncDataset()
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(String(name))
     this.syncDataset()
   }
 
@@ -57,7 +68,7 @@ class Canvas {
 
   getContext(kind) {
     assert.equal(kind, "webgpu")
-    return gpu.context
+    return this.contextFactory ? this.contextFactory() : gpu.context
   }
 }
 
@@ -145,6 +156,10 @@ class FakeMutationObserver {
       `${name} must be observed for in-place shader updates`)
     this.callback([{type: "attributes", attributeName: name, target}])
   }
+
+  removeNodes(nodes) {
+    this.callback([{type: "childList", removedNodes: nodes, addedNodes: []}])
+  }
 }
 
 class FakeIntersectionObserver {
@@ -208,6 +223,287 @@ async function renderFrames() {
   assert.fail("shader rendering did not settle")
 }
 
+async function withIsolatedShaderEnv(canvases, requestDeviceImpl, run) {
+  const saved = {
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    window: Object.getOwnPropertyDescriptor(globalThis, "window"),
+    MutationObserver: Object.getOwnPropertyDescriptor(globalThis, "MutationObserver"),
+    IntersectionObserver: Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver"),
+    ResizeObserver: Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver"),
+    requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"),
+    getComputedStyle: Object.getOwnPropertyDescriptor(globalThis, "getComputedStyle"),
+    GPUShaderStage: Object.getOwnPropertyDescriptor(globalThis, "GPUShaderStage"),
+    GPUBufferUsage: Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage"),
+    consoleError: console.error,
+  }
+
+  const localFrames = []
+  const localErrors = []
+  let localMO = null
+  let localIO = null
+  let localRO = null
+
+  const localDoc = {
+    hidden: false,
+    querySelectorAll(selector) {
+      return selector === "canvas[data-kova-wgsl]" ? canvases : []
+    },
+    addEventListener() {},
+  }
+
+  class LocalMO {
+    constructor(cb) {
+      this.callback = cb
+      localMO = this
+    }
+    observe(target, options) {
+      assert.equal(target, localDoc)
+      this.options = options
+    }
+    attribute(target, name) {
+      this.callback([{type: "attributes", attributeName: name, target}])
+    }
+    removeNodes(nodes) {
+      this.callback([{type: "childList", removedNodes: nodes, addedNodes: []}])
+    }
+    addNodes(nodes) {
+      this.callback([{type: "childList", removedNodes: [], addedNodes: nodes}])
+    }
+  }
+
+  class LocalIO {
+    constructor(cb) {
+      this.callback = cb
+      localIO = this
+    }
+    observe() {}
+    unobserve() {}
+  }
+
+  class LocalRO {
+    constructor(cb) {
+      this.callback = cb
+      localRO = this
+    }
+    observe() {}
+    unobserve() {}
+  }
+
+  const stepFrame = async (time = 16) => {
+    const batch = localFrames.splice(0)
+    for (const cb of batch) cb(time)
+    await settle()
+    return batch.length
+  }
+
+  const showAll = (targets, width = 100, height = 100) => {
+    localIO.callback(targets.map(target => ({
+      target,
+      isIntersecting: true,
+      intersectionRect: {width, height},
+    })))
+    localRO.callback(targets.map(target => ({
+      target,
+      contentRect: {width, height},
+    })))
+  }
+
+  try {
+    console.error = (...args) => localErrors.push(args)
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        gpu: {
+          requestAdapter: async () => ({requestDevice: requestDeviceImpl}),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+    })
+    Object.defineProperty(globalThis, "document", {configurable: true, value: localDoc})
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {devicePixelRatio: 1, addEventListener() {}},
+    })
+    Object.defineProperty(globalThis, "MutationObserver", {configurable: true, value: LocalMO})
+    Object.defineProperty(globalThis, "IntersectionObserver", {configurable: true, value: LocalIO})
+    Object.defineProperty(globalThis, "ResizeObserver", {configurable: true, value: LocalRO})
+    Object.defineProperty(globalThis, "GPUShaderStage", {configurable: true, value: {FRAGMENT: 1}})
+    Object.defineProperty(globalThis, "GPUBufferUsage", {configurable: true, value: {UNIFORM: 1, COPY_DST: 2}})
+    Object.defineProperty(globalThis, "getComputedStyle", {
+      configurable: true,
+      value: () => ({borderTopLeftRadius: "0px"}),
+    })
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      configurable: true,
+      value: cb => {
+        localFrames.push(cb)
+        return localFrames.length
+      },
+    })
+
+    await run({
+      get mo() { return localMO },
+      get io() { return localIO },
+      get ro() { return localRO },
+      frames: localFrames,
+      errors: localErrors,
+      stepFrame,
+      showAll,
+    })
+  } finally {
+    console.error = saved.consoleError
+    for (const key of [
+      "navigator", "document", "window", "MutationObserver", "IntersectionObserver",
+      "ResizeObserver", "requestAnimationFrame", "getComputedStyle", "GPUShaderStage", "GPUBufferUsage",
+    ]) {
+      if (saved[key]) Object.defineProperty(globalThis, key, saved[key])
+      else delete globalThis[key]
+    }
+  }
+}
+
+function makeMockDevice(id, {onSubmit = () => {}, onCreateBuffer = null} = {}) {
+  let resolveLost
+  const lost = new Promise(resolve => { resolveLost = resolve })
+  let bufferIndex = 0
+  const dev = {
+    id,
+    lost,
+    resolveLost,
+    limits: {maxTextureDimension2D: 4096},
+    createShaderModule({code}) {
+      return {code}
+    },
+    createBindGroupLayout({entries}) {
+      return {entries}
+    },
+    createPipelineLayout({bindGroupLayouts}) {
+      return {bindGroupLayouts}
+    },
+    createRenderPipelineAsync() {
+      return Promise.resolve({deviceId: id})
+    },
+    createBuffer({size}) {
+      const idx = bufferIndex++
+      if (onCreateBuffer) return onCreateBuffer(idx, size)
+      return {size, destroy() {}}
+    },
+    createBindGroup() {
+      return {}
+    },
+    queue: {
+      writeBuffer() {},
+      submit(commands) {
+        onSubmit(commands)
+      },
+    },
+    createCommandEncoder() {
+      const encoder = {
+        tag: null,
+        beginRenderPass({colorAttachments}) {
+          encoder.tag = colorAttachments[0]?.view?.tag ?? null
+          return pass
+        },
+        finish() {
+          return {deviceId: id, tag: encoder.tag}
+        },
+      }
+      return encoder
+    },
+  }
+  return dev
+}
+
+function makeContext() {
+  return {
+    configure() {},
+    unconfigure() {},
+    getCurrentTexture() {
+      return {createView: () => ({})}
+    },
+  }
+}
+
+test("static shader retries after a preparation pipeline failure", async () => {
+  const layerCanvas = new Canvas(firstSource, {contextFactory: makeContext})
+  const dev = makeMockDevice(1)
+  let pipelineAttempts = 0
+  dev.createRenderPipelineAsync = () => {
+    pipelineAttempts++
+    if (pipelineAttempts === 1) return Promise.reject(new Error("transient pipeline failure"))
+    return Promise.resolve({deviceId: 1})
+  }
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=static-prepare-failure")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(pipelineAttempts, 2)
+      assert.equal(errors.length, 1)
+    },
+  )
+})
+
+test("static shader retries after GPU device acquisition returns null", async () => {
+  const layerCanvas = new Canvas(firstSource, {contextFactory: makeContext})
+  const dev = makeMockDevice(1)
+  let deviceAttempts = 0
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => {
+      deviceAttempts++
+      return deviceAttempts === 1 ? null : dev
+    },
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=null-device-retry")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(deviceAttempts, 2)
+      assert.equal(errors.length, 0)
+    },
+  )
+})
+
+test("static shader retries after WebGPU context acquisition returns null", async () => {
+  let contextAttempts = 0
+  const layerCanvas = new Canvas(firstSource, {
+    contextFactory: () => {
+      contextAttempts++
+      return contextAttempts === 1 ? null : makeContext()
+    },
+  })
+  const dev = makeMockDevice(1)
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=null-context-retry")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(contextAttempts, 2)
+      assert.equal(errors.length, 0)
+    },
+  )
+})
+
 test("in-place data-kova-wgsl updates rebuild the WebGPU pipeline", async () => {
   await import("../../web/runtime/kova-ui-shader.mjs")
 
@@ -235,4 +531,348 @@ test("in-place data-kova-wgsl updates rebuild the WebGPU pipeline", async () => 
   assert.ok(counters.destroyed > 0)
   assert.ok(shaderSources[1].includes(secondSource))
   assert.deepEqual(errors, [])
+})
+
+test("notifyDeviceLost isolates unconfigure and buffer.destroy throws, invokes all listeners, keeps release idempotent, and prevents retired device reactivation", async () => {
+  const stats = {
+    brokenUnconfigureCalls: 0,
+    brokenBuffer0Destroys: 0,
+    brokenBuffer1Destroys: 0,
+    healthyUnconfigureCalls: 0,
+    healthyBufferDestroys: 0,
+    submitsByDevice: new Map(),
+  }
+
+  const brokenContext = {
+    configure() {},
+    unconfigure() {
+      stats.brokenUnconfigureCalls++
+      throw new Error("broken canvas unconfigure failed")
+    },
+    getCurrentTexture() {
+      return {createView: () => ({tag: "broken"})}
+    },
+  }
+  const healthyContext = {
+    configure() {},
+    unconfigure() {
+      stats.healthyUnconfigureCalls++
+    },
+    getCurrentTexture() {
+      return {createView: () => ({tag: "healthy"})}
+    },
+  }
+
+  const brokenCanvas = new Canvas(uniformSource, {
+    uniforms: validUniformHex,
+    isStatic: true,
+    contextFactory: () => brokenContext,
+  })
+  const healthyCanvas = new Canvas(firstSource, {
+    isStatic: true,
+    contextFactory: () => healthyContext,
+  })
+
+  const recordSubmit = cmds => {
+    for (const cmd of cmds) {
+      const key = `${cmd.deviceId}:${cmd.tag}`
+      stats.submitsByDevice.set(key, (stats.submitsByDevice.get(key) ?? 0) + 1)
+    }
+  }
+
+  const dev1 = makeMockDevice(1, {
+    onSubmit: recordSubmit,
+    onCreateBuffer(idx, size) {
+      if (idx === 0) {
+        return {
+          size,
+          destroy() {
+            stats.brokenBuffer0Destroys++
+            throw new Error("buffer0 already destroyed")
+          },
+        }
+      }
+      if (idx === 1) {
+        return {
+          size,
+          destroy() {
+            stats.brokenBuffer1Destroys++
+          },
+        }
+      }
+      return {
+        size,
+        destroy() {
+          stats.healthyBufferDestroys++
+        },
+      }
+    },
+  })
+  const dev2 = makeMockDevice(2, {onSubmit: recordSubmit})
+
+  let requestCount = 0
+  await withIsolatedShaderEnv(
+    [brokenCanvas, healthyCanvas],
+    async () => {
+      requestCount++
+      if (requestCount === 1) return dev1
+      if (requestCount === 2) return dev1 // stale retired device must be rejected!
+      return dev2
+    },
+    async (env) => {
+      const {stepFrame, showAll} = env
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=device-lost-isolation")
+
+      const listenerCalls = []
+      mod.onSharedGpuDeviceLost(() => {
+        listenerCalls.push("listener-1")
+        throw new Error("listener 1 exploded")
+      })
+      mod.onSharedGpuDeviceLost((info, lostDev) => {
+        listenerCalls.push(`listener-2:${info.reason}:${lostDev === dev1}`)
+      })
+
+      showAll([brokenCanvas, healthyCanvas])
+      await stepFrame(16)
+      await stepFrame(32)
+
+      assert.equal(stats.submitsByDevice.get("1:broken"), 1)
+      assert.equal(stats.submitsByDevice.get("1:healthy"), 1)
+
+      // Trigger device loss: brokenCanvas throws in unconfigure AND buffer[0].destroy.
+      dev1.resolveLost({reason: "destroyed", message: "simulated GPU loss"})
+      await settle()
+
+      assert.equal(stats.brokenUnconfigureCalls, 1)
+      assert.equal(stats.brokenBuffer0Destroys, 1)
+      assert.equal(stats.brokenBuffer1Destroys, 1, "remaining buffers must still be destroyed")
+      assert.equal(stats.healthyUnconfigureCalls, 1, "sibling layer must still be released")
+      assert.equal(stats.healthyBufferDestroys, 1, "sibling layer buffers must still be destroyed")
+      assert.deepEqual(listenerCalls, ["listener-1", "listener-2:destroyed:true"],
+        "all device lost listeners must be invoked despite layer/listener errors")
+
+      // Retired dev1 must never become active device again (requestCount === 2 returns dev1 -> rejected as null).
+      const rejectedOld = await mod.getSharedGpuDevice(globalThis)
+      assert.equal(rejectedOld, null, "retired device must never become active device again")
+
+      // Repeated unmount / releaseGpu must be idempotent and never re-invoke destroyed objects.
+      brokenCanvas.isConnected = false
+      env.mo.removeNodes([brokenCanvas])
+      mod.resetSharedGpuDevice()
+      assert.equal(stats.brokenUnconfigureCalls, 1)
+      assert.equal(stats.brokenBuffer0Destroys, 1)
+      assert.equal(stats.brokenBuffer1Destroys, 1)
+
+      // Fresh dev2 recovers healthyCanvas cleanly.
+      await stepFrame(48)
+      await stepFrame(64)
+      assert.equal(stats.submitsByDevice.get("2:healthy"), 1)
+
+      // createCustomShaderLayer.destroy() must also be idempotent and safe when buffer.destroy throws.
+      let customDestroyCalls = 0
+      const customDev = makeMockDevice(3, {
+        onCreateBuffer(idx, size) {
+          return {
+            size,
+            destroy() {
+              customDestroyCalls++
+              if (idx === 0) throw new Error("custom buffer destroy failed")
+            },
+          }
+        },
+      })
+      const customLayer = await mod.createCustomShaderLayer(
+        customDev, "bgra8unorm", uniformSource, validUniformHex, globalThis,
+      )
+      customLayer.destroy()
+      customLayer.destroy()
+      assert.equal(customDestroyCalls, 2, "custom layer destroy must release all buffers once and be idempotent")
+    },
+  )
+})
+
+test("render isolates getCurrentTexture errors, preserves sibling dynamic layers, and retries failed dynamic layer with a bounded policy", async () => {
+  const submits = {flaky: 0, healthy: 0, permanentlyBroken: 0}
+  let flakyTextureCalls = 0
+  let brokenTextureCalls = 0
+  let flakyUnconfigures = 0
+  let brokenUnconfigures = 0
+
+  const flakyDynamic = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { flakyUnconfigures++ },
+      getCurrentTexture() {
+        flakyTextureCalls++
+        if (flakyTextureCalls === 1) throw new Error("transient getCurrentTexture failure")
+        return {createView: () => ({tag: "flaky"})}
+      },
+    }),
+  })
+  const permanentlyBrokenDynamic = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { brokenUnconfigures++ },
+      getCurrentTexture() {
+        brokenTextureCalls++
+        throw new Error("permanent getCurrentTexture failure")
+      },
+    }),
+  })
+  const healthyDynamic = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() {},
+      getCurrentTexture() {
+        return {createView: () => ({tag: "healthy"})}
+      },
+    }),
+  })
+
+  const dev = makeMockDevice(1, {
+    onSubmit(cmds) {
+      for (const cmd of cmds) {
+        if (cmd.tag in submits) submits[cmd.tag]++
+      }
+    },
+  })
+
+  await withIsolatedShaderEnv(
+    [flakyDynamic, permanentlyBrokenDynamic, healthyDynamic],
+    async () => dev,
+    async ({frames: localFrames, stepFrame, showAll}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=render-isolation-retry")
+      showAll([flakyDynamic, permanentlyBrokenDynamic, healthyDynamic])
+
+      // Frame 1: prepare all three layers.
+      await stepFrame(16)
+      assert.equal(submits.healthy, 0)
+
+      // Frame 2: flakyDynamic throws once, permanentlyBrokenDynamic throws, healthyDynamic MUST still submit.
+      await stepFrame(32)
+      assert.equal(submits.healthy, 1, "healthy sibling dynamic layer must submit in same rAF batch")
+      assert.equal(submits.flaky, 0)
+      assert.equal(flakyUnconfigures, 1, "failed layer must release its GPU state")
+      assert.equal(brokenUnconfigures, 1)
+
+      // Frame 3: flakyDynamic re-prepares via retry wake; healthyDynamic continues animating.
+      await stepFrame(48)
+      assert.equal(submits.healthy, 2)
+
+      // Frame 4: flakyDynamic recovers and submits; healthyDynamic submits frame 3.
+      await stepFrame(64)
+      assert.equal(submits.flaky, 1, "transiently failed dynamic layer must recover via retry")
+      assert.equal(submits.healthy, 3)
+
+      // Run additional frames: flakyDynamic & healthyDynamic keep waking, while permanentlyBrokenDynamic
+      // exhausts its bounded retry limit (1 initial + 3 retries = 4 attempts) and stops spinning.
+      for (let i = 0; i < 10; i++) {
+        await stepFrame(80 + i * 16)
+      }
+
+      assert.ok(submits.flaky >= 10, "recovered dynamic layer must keep its wake loop alive")
+      assert.ok(submits.healthy >= 12, "healthy dynamic layer must never lose wake")
+      assert.equal(submits.permanentlyBroken, 0)
+      assert.equal(brokenTextureCalls, 4, "permanently failing dynamic layer must stop after bounded retries")
+      assert.equal(brokenUnconfigures, 4)
+      assert.ok(localFrames.length >= 1, "healthy dynamic layers must remain scheduled")
+    },
+  )
+})
+
+test("invalid uniforms are isolated before render and never terminate rAF batch with multiple dynamic layers", async () => {
+  const submits = {badInitial: 0, mutatedInvalid: 0, dynA: 0, dynB: 0}
+  let createdModules = 0
+
+  const badInitial = new Canvas(uniformSource, {
+    uniforms: "not-valid-hex!",
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() {},
+      getCurrentTexture: () => ({createView: () => ({tag: "badInitial"})}),
+    }),
+  })
+  const mutatedInvalid = new Canvas(uniformSource, {
+    uniforms: validUniformHex,
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() {},
+      getCurrentTexture: () => ({createView: () => ({tag: "mutatedInvalid"})}),
+    }),
+  })
+  const dynA = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() {},
+      getCurrentTexture: () => ({createView: () => ({tag: "dynA"})}),
+    }),
+  })
+  const dynB = new Canvas(secondSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() {},
+      getCurrentTexture: () => ({createView: () => ({tag: "dynB"})}),
+    }),
+  })
+
+  const dev = makeMockDevice(1, {
+    onSubmit(cmds) {
+      for (const cmd of cmds) {
+        if (cmd.tag in submits) submits[cmd.tag]++
+      }
+    },
+  })
+  const origCreateShaderModule = dev.createShaderModule.bind(dev)
+  dev.createShaderModule = arg => {
+    createdModules++
+    return origCreateShaderModule(arg)
+  }
+
+  await withIsolatedShaderEnv(
+    [badInitial, mutatedInvalid, dynA, dynB],
+    async () => dev,
+    async (env) => {
+      const {stepFrame, showAll} = env
+      await import("../../web/runtime/kova-ui-shader.mjs?case=invalid-uniforms-isolation")
+      showAll([badInitial, mutatedInvalid, dynA, dynB])
+
+      // Frame 1 (prepare) + Frame 2 (render): badInitial must be isolated before render/prepare.
+      await stepFrame(16)
+      await stepFrame(32)
+      assert.equal(createdModules, 3, "invalid-uniform canvas must not compile shader pipeline")
+      assert.equal(submits.badInitial, 0)
+      assert.equal(submits.mutatedInvalid, 1)
+      assert.equal(submits.dynA, 1)
+      assert.equal(submits.dynB, 1)
+
+      // Mutate mutatedInvalid to same-length invalid hex, then also mutate data-kova-wgsl.
+      // Invalid uniform must be isolated before render and must not break dynA or dynB.
+      mutatedInvalid.setAttribute("data-kova-uniforms", "g".repeat(32))
+      env.mo.attribute(mutatedInvalid, "data-kova-uniforms")
+      mutatedInvalid.setAttribute("data-kova-wgsl", uniformSource + "\n// bump")
+      env.mo.attribute(mutatedInvalid, "data-kova-wgsl")
+
+      await stepFrame(48)
+      await stepFrame(64)
+      assert.equal(submits.dynA, 3, "dynA must keep rendering across invalid uniform mutations")
+      assert.equal(submits.dynB, 3, "dynB must keep rendering across invalid uniform mutations")
+      assert.ok(submits.mutatedInvalid >= 2, "mutatedInvalid keeps rendering with last valid uniform")
+
+      // Fixing badInitial's uniforms later allows it to prepare and render cleanly.
+      badInitial.setAttribute("data-kova-uniforms", validUniformHex)
+      env.mo.attribute(badInitial, "data-kova-uniforms")
+      await stepFrame(80)
+      await stepFrame(96)
+      assert.equal(submits.badInitial, 1, "layer must recover once valid uniforms are supplied")
+      assert.equal(submits.dynA, 5)
+      assert.equal(submits.dynB, 5)
+    },
+  )
 })
