@@ -135,6 +135,10 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
     context->VSSetConstantBuffers(0, 1, viewport_buffer.GetAddressOf());
     context->IASetInputLayout(input_layout.Get());
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D11_VIEWPORT viewport_state{
+        0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f,
+    };
+    context->RSSetViewports(1, &viewport_state);
     if (!vertices.empty()) {
         const UINT stride_bytes = sizeof(D3dVertex), offset = 0;
         context->IASetVertexBuffers(0, 1, vertex_buffer.GetAddressOf(), &stride_bytes, &offset);
