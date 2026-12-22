@@ -20,6 +20,10 @@ endif()
 kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_color_emoji.cpp kova_ui)
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
+add_executable(kova_desktop_shell_mixed_dpi_tests
+    test_ui_desktop_shell_mixed_dpi.cpp
+    "${PROJECT_SOURCE_DIR}/src/ui_host/win32/desktop_shell_win32.cpp")
+add_test(NAME kova_desktop_shell_mixed_dpi_tests COMMAND kova_desktop_shell_mixed_dpi_tests)
 if(KOVA_UI_ENABLE_GTK4)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_gtk4)
 endif()
