@@ -4,6 +4,8 @@
 //! - diagnostics and logs go strictly to stderr (`std.io.eprintln`)
 //! - trusted `Principal` is established from startup bootstrap credentials
 //! - input frames are strictly bounded by actual input bytes read (including CR/LF)
+//! - preserves `.TooLong`, `.IoError`, and `.Eof` distinctly without folding errors into clean EOF
+//! - reuses a single resettable scratch arena per stdio loop and parses each JSON-RPC frame once
 //! - handles `notifications/cancelled` with bounded count and cumulative byte storage
 //!   without inferring business rollback.
 package x.app.mcp.stdio
@@ -11,12 +13,20 @@ package x.app.mcp.stdio
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{BufReader, Stdin, stdin, eprintln}
-import std.mem.{ArenaMgr, ByteSize}
+import std.json.{JsonBuilder}
+import std.mem.{ByteSize, QuotaArenaMgr}
 import std.text.{copy_string, byte_at, byte_len, trim_ascii}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
-import x.app.mcp.protocol.{ProtocolReply, handle_modern_request, json_field_raw, json_field_string, parse_rpc_request}
+import x.app.mcp.protocol.{
+    ParsedRpcRequest, ProtocolReply, error_to_http_status, format_modern_tool_output,
+    format_rpc_error, format_rpc_result, format_tools_list_json, json_field_i64,
+    json_field_raw, json_field_string, parse_rpc_request,
+}
 import x.app.mcp.registry.{AppMcpHost}
-import x.app.mcp.types.{CancelFlag, Principal}
+import x.app.mcp.types.{
+    CallContext, CancelFlag, MCP_PROTOCOL_2026_07_28, McpError, Principal,
+    ProtocolProfile, ToolOutput, compute_deadline_ns, mcp_monotonic_now_ns,
+}
 
 /// Maximum raw input bytes accepted for a single stdio line frame (including CR/LF).
 pub const MAX_STDIO_LINE_BYTES: i64 = 4194304
@@ -26,6 +36,14 @@ pub const MAX_PENDING_CANCELS: i64 = 1024
 
 /// Maximum cumulative bytes across all retained `request_id` and `reason` strings.
 pub const MAX_PENDING_CANCEL_BYTES: i64 = 262144
+
+/// Byte budget for the reusable per-session JSON parse scratch arena (64 MiB).
+pub const STDIO_SCRATCH_ARENA_BYTES: i64 = 67108864
+
+/// Process exit codes returned by `serve_stdio_modern` and `serve_stdio_legacy`.
+pub const STDIO_EXIT_OK: i32 = 0
+pub const STDIO_EXIT_FRAME_TOO_LONG: i32 = 1
+pub const STDIO_EXIT_IO_ERROR: i32 = 2
 
 pub enum StdioLineReadStatus {
     Ok,
@@ -39,6 +57,63 @@ pub struct StdioLineReadResult {
     pub line: String,
     pub bytes_read: i64,
     pub next_offset: i64,
+}
+
+pub enum StdioLoopAction {
+    Continue,
+    ExitOk,
+    ExitFrameTooLong,
+    ExitIoError,
+}
+
+pub struct StdioStepOutcome {
+    pub action: StdioLoopAction,
+    pub reply: Option[ProtocolReply],
+    pub parse_count: i64,
+}
+
+/// Single reusable resettable scratch arena for stdio JSON-RPC request parsing.
+/// Lifetime of `scratch` covers parsing, cancel interception, and request dispatch;
+/// `reset()` is invoked only after all retained/returned strings are copied or built
+/// in the caller's allocator.
+pub struct StdioScratchArena {
+    mgr: QuotaArenaMgr,
+}
+
+impl StdioScratchArena {
+    pub fn create() -> StdioScratchArena {
+        return StdioScratchArena.with_limit(STDIO_SCRATCH_ARENA_BYTES)
+    }
+
+    pub fn with_limit(limit_bytes: i64) -> StdioScratchArena {
+        let clamped = if limit_bytes < 0 { 0 } else { limit_bytes }
+        return StdioScratchArena {
+            mgr: QuotaArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](clamped))),
+        }
+    }
+
+    pub fn parse_rpc(self, line: String) -> Result[ParsedRpcRequest, McpError] {
+        let mgr = self.mgr
+        with (mem: mgr) {
+            return parse_rpc_request(line)
+        }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return self.mgr.used_bytes()
+    }
+
+    pub fn limit_bytes(self) -> i64 {
+        return self.mgr.limit_bytes()
+    }
+
+    pub fn reset(self) -> void {
+        unsafe { self.mgr.reset() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.mgr.destroy()
+    }
 }
 
 enum FeedByteResult {
@@ -134,7 +209,7 @@ impl StdioLineDecoder {
 }
 
 /// Deterministic in-memory stdio line reader sharing the exact same framing
-/// and byte-limit state machine as live `read_stdin_line`.
+/// and byte-limit state machine as live `read_stdin_line_with_limit`.
 pub fn read_stdio_line_from_str(input: String, start_offset: i64, max_line_bytes: i64) -> StdioLineReadResult {
     let total = byte_len(input)
     let mut pos = if start_offset < 0 { 0 } else { start_offset }
@@ -175,9 +250,59 @@ pub fn read_stdio_line_from_str(input: String, start_offset: i64, max_line_bytes
     return dec.finish_eof(pos)
 }
 
+/// Drain the remainder of an oversized frame in an in-memory stream up through
+/// its terminating LF (or EOF). If the byte that triggered `.TooLong` was
+/// already LF, returns `start_offset` immediately without consuming the next frame.
+pub fn drain_stdio_line_from_str(input: String, start_offset: i64) -> i64 {
+    let total = byte_len(input)
+    let mut pos = if start_offset < 0 { 0 } else { start_offset }
+    if pos > total { return total }
+    if pos > 0 && byte_at(input, pos - 1) == 10 {
+        return pos
+    }
+    while pos < total {
+        let b = byte_at(input, pos)
+        pos += 1
+        if b == 10 {
+            return pos
+        }
+    }
+    return total
+}
+
+/// Build the JSON-RPC `-32600` (`invalidRequest`) reply emitted when a stdio frame
+/// exceeds `MAX_STDIO_LINE_BYTES`.
+pub fn stdio_frame_too_long_reply() -> ProtocolReply {
+    let err = McpError.invalid_request("stdio frame exceeds maximum length")
+    return ProtocolReply {
+        has_response: true,
+        http_status: error_to_http_status(err),
+        json_body: format_rpc_error("null", err),
+        is_protocol_error: true,
+        error_kind: err.kind,
+    }
+}
+
 @io
 pub fn write_protocol_line(json_line: String) -> void {
     println(json_line)
+}
+
+/// Drain remaining bytes of an oversized live stdin frame through the terminating LF
+/// (or EOF). Returns `false` if an I/O error occurs while draining.
+@io
+fn drain_stdin_to_newline(mut input: BufReader[Stdin]) -> bool {
+    while true {
+        let Some(c) = input.read_byte() catch {
+            return false
+        } else {
+            return true
+        }
+        if c == 10 {
+            return true
+        }
+    }
+    return true
 }
 
 @io
@@ -198,7 +323,16 @@ fn read_stdin_line_with_limit(mut input: BufReader[Stdin], max_line_bytes: i64) 
             .Continue => {},
             .Complete => { return dec.finish_line(0) },
             .TooLong => {
-                eprintln("[app-mcp-stdio] line exceeds maximum length")
+                if c != 10 {
+                    if !drain_stdin_to_newline(mut input) {
+                        return StdioLineReadResult {
+                            status: StdioLineReadStatus.IoError,
+                            line: "",
+                            bytes_read: dec.bytes_read,
+                            next_offset: 0,
+                        }
+                    }
+                }
                 return StdioLineReadResult {
                     status: StdioLineReadStatus.TooLong,
                     line: "",
@@ -221,17 +355,6 @@ fn read_stdin_line_with_limit(mut input: BufReader[Stdin], max_line_bytes: i64) 
         line: "",
         bytes_read: dec.bytes_read,
         next_offset: 0,
-    }
-}
-
-@io
-fn read_stdin_line(mut input: BufReader[Stdin]) -> Option[String] {
-    let res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
-    return match res.status {
-        .Ok => Some(res.line),
-        .Eof => None,
-        .TooLong => None,
-        .IoError => None,
     }
 }
 
@@ -367,43 +490,374 @@ impl StdioCancelTracker {
     }
 }
 
-// JSON cursors allocate scratch storage on each parse. Keep that storage
-// frame-local and copy only retained notification data into the caller's arena.
+fn format_legacy_tool_output_stdio(out: ToolOutput) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_bool("isError", out.is_error)
+    b.begin_field_array("content")
+    b.begin_object()
+    b.field_str("type", "text")
+    b.field_str("text", if out.text != "" { out.text } else { out.structured_json })
+    b.end_object()
+    b.end_array()
+    if out.structured_json != "" {
+        b.field_raw("structuredContent", out.structured_json)
+    }
+    b.end_object()
+    return b.finish()
+}
+
+/// Apply `notifications/cancelled` tracking or consume a pending cancellation
+/// directly from an already-parsed `ParsedRpcRequest`, avoiding a second JSON parse.
+/// Retained strings (`requestId` and `reason`) are copied into the caller's allocator
+/// before `scratch` is reset.
 @io
-fn intercept_cancel(mut tracker: StdioCancelTracker, line: String, mode_tag: String, cancel: CancelFlag) -> bool {
-    let scratch = ArenaMgr.new(ByteSize.b(67108864))
-    defer scratch.destroy()
-    let mut target = ""
-    let mut message = ""
-    let mut notification = false
-    with (mem: scratch) {
-        if let Ok(req) = parse_rpc_request(line) {
-            notification = req.method == "notifications/cancelled"
-            if notification {
-                target = json_field_raw(req.params_raw, "requestId") ?? ""
-                message = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
-            } else if req.has_id {
-                target = req.id_raw
-            }
+fn apply_parsed_cancel(mut tracker: StdioCancelTracker, scratch: StdioScratchArena,
+                       req: ParsedRpcRequest, mode_tag: String, cancel: CancelFlag) -> bool {
+    if req.method == "notifications/cancelled" {
+        let mut target = ""
+        let mut message = ""
+        with (mem: scratch.mgr) {
+            target = json_field_raw(req.params_raw, "requestId") ?? ""
+            message = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
+        }
+        if target == "" { return true }
+        let target_id = copy_string(target)
+        let reason = copy_string(message)
+        if tracker.try_record_cancel(target_id, reason) {
+            eprintln("[app-mcp-stdio] " + mode_tag + " cancelled requestId=" + target_id + " reason=" + reason)
+        } else {
+            eprintln("[app-mcp-stdio] " + mode_tag + " dropped cancel requestId=" + target_id + " (exceeds cancel storage budget)")
+        }
+        return true
+    }
+    if req.has_id && req.id_raw != "" {
+        if let Some(reason) = tracker.consume_cancel(req.id_raw) {
+            cancel.cancel(reason)
         }
     }
-    if !notification {
-        if target != "" {
-            if let Some(reason) = tracker.consume_cancel(target) {
-                cancel.cancel(reason)
+    return false
+}
+
+/// Dispatch an already-parsed MCP `2026-07-28` request against `AppMcpHost[S]`.
+/// Must be called while the scratch arena backing `req` is still live; all returned
+/// `ProtocolReply` strings and retained `CallContext` fields are allocated in the
+/// caller's memory context so `scratch.reset()` is safe immediately after return.
+@io
+pub fn dispatch_modern_parsed_request[S](mut host: AppMcpHost[S], mut principal: Principal,
+                                         req: ParsedRpcRequest, cancel: CancelFlag) -> ProtocolReply {
+    // Notifications have no id and produce no JSON-RPC response.
+    if !req.has_id {
+        return ProtocolReply {
+            has_response: false,
+            http_status: 202,
+            json_body: "",
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    let meta_raw = json_field_raw(req.params_raw, "_meta") ?? "{}"
+    let body_version = json_field_string(meta_raw, "protocolVersion") ?? ""
+    let client_timeout_ms = json_field_i64(meta_raw, "timeoutMs")
+    let meta_approval = json_field_string(meta_raw, "approvalToken") ?? ""
+    let tool_name = if req.method == "tools/call" {
+        json_field_string(req.params_raw, "name") ?? ""
+    } else { "" }
+
+    if body_version != "" && body_version != MCP_PROTOCOL_2026_07_28 {
+        let err = McpError.meta_mismatch("unsupported body protocolVersion: " + body_version)
+        return ProtocolReply {
+            has_response: true,
+            http_status: error_to_http_status(err),
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    if req.method == "server/discover" {
+        let namespaces = host.list_namespaces_for(mut principal)
+
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.field_str("protocolVersion", MCP_PROTOCOL_2026_07_28)
+        b.field_bool("stateless", true)
+        b.begin_field_object("serverInfo")
+        b.field_str("name", host.server_name)
+        b.field_str("version", host.server_version)
+        b.end_object()
+        b.begin_field_object("capabilities")
+        b.begin_field_object("tools")
+        b.field_bool("listChanged", false)
+        b.field_bool("structuredContent", true)
+        b.end_object()
+        b.field_bool("cancellation", true)
+        b.begin_field_array("transports")
+        b.elem_str("stdio")
+        b.elem_str("streamable-http")
+        b.end_array()
+        b.end_object()
+        b.begin_field_array("namespaces")
+        let mut i: i64 = 0
+        while i < namespaces.len() {
+            b.elem_str(namespaces.index_get(i))
+            i += 1
+        }
+        b.end_array()
+        b.end_object()
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, b.finish()),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "ping" {
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, "{}"),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "tools/list" {
+        let specs = host.list_tools_for(mut principal)
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, format_tools_list_json(move specs, MCP_PROTOCOL_2026_07_28)),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "tools/call" {
+        if tool_name == "" {
+            let err = McpError.invalid_params("tools/call requires params.name")
+            return ProtocolReply {
+                has_response: true,
+                http_status: error_to_http_status(err),
+                json_body: format_rpc_error(req.id_raw, err),
+                is_protocol_error: true,
+                error_kind: err.kind,
             }
         }
-        return false
+        let args_raw = json_field_raw(req.params_raw, "arguments") ?? "{}"
+        let now_ns = mcp_monotonic_now_ns()
+        let deadline_ns = compute_deadline_ns(now_ns, host.default_budget, client_timeout_ms)
+        let owned_req_id = copy_string(req.id_raw)
+        let mut ctx = CallContext {
+            request_id: owned_req_id,
+            principal: principal.snapshot(),
+            profile: ProtocolProfile.Modern2026_07_28,
+            started_ns: now_ns,
+            deadline_ns: deadline_ns,
+            budget: host.default_budget,
+            cancel: cancel,
+            approval_token: meta_approval,
+        }
+        match host.invoke_tool(mut ctx, tool_name, args_raw) {
+            Ok(out) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: 200,
+                    json_body: format_rpc_result(owned_req_id, format_modern_tool_output(out)),
+                    is_protocol_error: false,
+                    error_kind: "",
+                }
+            },
+            Err(err) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: error_to_http_status(err),
+                    json_body: format_rpc_error(owned_req_id, err),
+                    is_protocol_error: true,
+                    error_kind: err.kind,
+                }
+            },
+        }
     }
-    if target == "" { return true }
-    let target_id = copy_string(target)
-    let reason = copy_string(message)
-    if tracker.try_record_cancel(target_id, reason) {
-        eprintln("[app-mcp-stdio] " + mode_tag + " cancelled requestId=" + target_id + " reason=" + reason)
-    } else {
-        eprintln("[app-mcp-stdio] " + mode_tag + " dropped cancel requestId=" + target_id + " (exceeds cancel storage budget)")
+
+    if req.method == "initialize" {
+        let err = McpError.method_not_found(
+            "MCP 2026-07-28 is stateless and does not use initialize; use LegacyMcpAdapter for 2025-06-18")
+        return ProtocolReply {
+            has_response: true,
+            http_status: 400,
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
     }
-    return true
+
+    let err = McpError.method_not_found("unknown method: " + req.method)
+    return ProtocolReply {
+        has_response: true,
+        http_status: 404,
+        json_body: format_rpc_error(req.id_raw, err),
+        is_protocol_error: true,
+        error_kind: err.kind,
+    }
+}
+
+/// Dispatch an already-parsed legacy MCP `2025-06-18` request against `LegacyMcpAdapter[S]`.
+/// Avoids re-parsing for all requests except the one-time `initialize` handshake
+/// (whose private session flag lives inside `LegacyMcpAdapter`).
+@io
+pub fn dispatch_legacy_parsed_request[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
+                                         req: ParsedRpcRequest, raw_line: String,
+                                         cancel: CancelFlag) -> ProtocolReply {
+    if req.method == "notifications/initialized" || !req.has_id {
+        return ProtocolReply {
+            has_response: false,
+            http_status: 202,
+            json_body: "",
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "initialize" {
+        return adapter.handle_request(mut principal, raw_line, cancel)
+    }
+
+    if req.method == "ping" {
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, "{}"),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if !adapter.is_initialized() {
+        let err = McpError.not_initialized("legacy 2025-06-18 adapter requires initialize before " + req.method)
+        return ProtocolReply {
+            has_response: true,
+            http_status: 400,
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    if req.method == "tools/list" {
+        let specs = adapter.host.list_tools_for(mut principal)
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, format_tools_list_json(move specs, "")),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "tools/call" {
+        let tool_name = json_field_string(req.params_raw, "name") ?? ""
+        if tool_name == "" {
+            let err = McpError.invalid_params("tools/call requires params.name")
+            return ProtocolReply {
+                has_response: true,
+                http_status: error_to_http_status(err),
+                json_body: format_rpc_error(req.id_raw, err),
+                is_protocol_error: true,
+                error_kind: err.kind,
+            }
+        }
+        let args_raw = json_field_raw(req.params_raw, "arguments") ?? "{}"
+        let meta_raw = json_field_raw(req.params_raw, "_meta") ?? "{}"
+        let client_timeout_ms = json_field_i64(meta_raw, "timeoutMs")
+        let approval_tok = json_field_string(meta_raw, "approvalToken") ?? ""
+        let now_ns = mcp_monotonic_now_ns()
+        let deadline_ns = compute_deadline_ns(now_ns, adapter.host.default_budget, client_timeout_ms)
+        let owned_req_id = copy_string(req.id_raw)
+        let mut ctx = CallContext {
+            request_id: owned_req_id,
+            principal: principal.snapshot(),
+            profile: ProtocolProfile.Legacy2025_06_18,
+            started_ns: now_ns,
+            deadline_ns: deadline_ns,
+            budget: adapter.host.default_budget,
+            cancel: cancel,
+            approval_token: approval_tok,
+        }
+        match adapter.host.invoke_tool(mut ctx, tool_name, args_raw) {
+            Ok(out) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: 200,
+                    json_body: format_rpc_result(owned_req_id, format_legacy_tool_output_stdio(out)),
+                    is_protocol_error: false,
+                    error_kind: "",
+                }
+            },
+            Err(err) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: error_to_http_status(err),
+                    json_body: format_rpc_error(owned_req_id, err),
+                    is_protocol_error: true,
+                    error_kind: err.kind,
+                }
+            },
+        }
+    }
+
+    let err = McpError.method_not_found("unknown legacy method: " + req.method)
+    return ProtocolReply {
+        has_response: true,
+        http_status: 404,
+        json_body: format_rpc_error(req.id_raw, err),
+        is_protocol_error: true,
+        error_kind: err.kind,
+    }
+}
+
+fn format_parse_error_reply(err: McpError) -> ProtocolReply {
+    return ProtocolReply {
+        has_response: true,
+        http_status: error_to_http_status(err),
+        json_body: format_rpc_error("null", err),
+        is_protocol_error: true,
+        error_kind: copy_string(err.kind),
+    }
+}
+
+/// Process a single line of stdio input in modern `2026-07-28` mode using a
+/// caller-owned reusable `StdioScratchArena`. Parses the JSON-RPC frame once
+/// and resets `scratch` after dispatch completes.
+@io
+pub fn process_stdio_line_modern_with_scratch[S](mut host: AppMcpHost[S], mut principal: Principal,
+                                                  mut tracker: StdioCancelTracker,
+                                                  scratch: StdioScratchArena,
+                                                  raw_line: String) -> Option[ProtocolReply] {
+    if byte_len(raw_line) > MAX_STDIO_LINE_BYTES {
+        eprintln("[app-mcp-stdio] line exceeds maximum length")
+        return Some(stdio_frame_too_long_reply())
+    }
+    let line = trim_ascii(raw_line)
+    if line == "" { return None }
+
+    defer scratch.reset()
+    let parsed = scratch.parse_rpc(line)
+    let req = parsed catch err {
+        return Some(format_parse_error_reply(err))
+    }
+
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    if apply_parsed_cancel(mut tracker, scratch, req, "modern", cancel) { return None }
+    let reply = dispatch_modern_parsed_request[S](mut host, mut principal, req, cancel)
+    if !reply.has_response { return None }
+    return Some(reply)
 }
 
 /// Process a single line of stdio input in modern `2026-07-28` mode.
@@ -411,18 +865,36 @@ fn intercept_cancel(mut tracker: StdioCancelTracker, line: String, mode_tag: Str
 @io
 pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Principal,
                                      mut tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
+    return process_stdio_line_modern_with_scratch[S](mut host, mut principal, mut tracker, scratch, raw_line)
+}
+
+/// Process a single line of stdio input in isolated legacy `2025-06-18` mode using a
+/// caller-owned reusable `StdioScratchArena`. Parses the JSON-RPC frame once
+/// and resets `scratch` after dispatch completes.
+@io
+pub fn process_stdio_line_legacy_with_scratch[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
+                                                 mut tracker: StdioCancelTracker,
+                                                 scratch: StdioScratchArena,
+                                                 raw_line: String) -> Option[ProtocolReply] {
     if byte_len(raw_line) > MAX_STDIO_LINE_BYTES {
         eprintln("[app-mcp-stdio] line exceeds maximum length")
-        return None
+        return Some(stdio_frame_too_long_reply())
     }
-    let line = trim_ascii(raw_line)
-    if line == "" { return None }
+    let trimmed = trim_ascii(raw_line)
+    if trimmed == "" { return None }
 
-    // Intercept `notifications/cancelled` per MCP cancellation spec.
+    defer scratch.reset()
+    let parsed = scratch.parse_rpc(trimmed)
+    let req = parsed catch err {
+        return Some(format_parse_error_reply(err))
+    }
+
     let cancel = CancelFlag.create()
     defer cancel.destroy()
-    if intercept_cancel(mut tracker, line, "modern", cancel) { return None }
-    let reply = handle_modern_request[S](mut host, mut principal, line, cancel, None)
+    if apply_parsed_cancel(mut tracker, scratch, req, "legacy", cancel) { return None }
+    let reply = dispatch_legacy_parsed_request[S](mut adapter, mut principal, req, trimmed, cancel)
     if !reply.has_response { return None }
     return Some(reply)
 }
@@ -432,19 +904,127 @@ pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Prin
 @io
 pub fn process_stdio_line_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
                                     mut tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
-    if byte_len(raw_line) > MAX_STDIO_LINE_BYTES {
-        eprintln("[app-mcp-stdio] line exceeds maximum length")
-        return None
-    }
-    let trimmed = trim_ascii(raw_line)
-    if trimmed == "" { return None }
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
+    return process_stdio_line_legacy_with_scratch[S](mut adapter, mut principal, mut tracker, scratch, raw_line)
+}
 
-    let cancel = CancelFlag.create()
-    defer cancel.destroy()
-    if intercept_cancel(mut tracker, trimmed, "legacy", cancel) { return None }
-    let reply = adapter.handle_request(mut principal, trimmed, cancel)
-    if !reply.has_response { return None }
-    return Some(reply)
+/// Handle a single `StdioLineReadResult` in modern `2026-07-28` mode without folding
+/// `.TooLong`, `.IoError`, and `.Eof` together.
+@io
+pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: Principal,
+                                        mut tracker: StdioCancelTracker, scratch: StdioScratchArena,
+                                        read_res: StdioLineReadResult,
+                                        had_frame_error: bool) -> StdioStepOutcome {
+    match read_res.status {
+        .Ok => {
+            if byte_len(read_res.line) > MAX_STDIO_LINE_BYTES {
+                eprintln("[app-mcp-stdio] modern frame exceeds maximum length; returning -32600")
+                return StdioStepOutcome {
+                    action: StdioLoopAction.Continue,
+                    reply: Some(stdio_frame_too_long_reply()),
+                    parse_count: 0,
+                }
+            }
+            let trimmed = trim_ascii(read_res.line)
+            if trimmed == "" {
+                return StdioStepOutcome {
+                    action: StdioLoopAction.Continue,
+                    reply: None,
+                    parse_count: 0,
+                }
+            }
+            let reply = process_stdio_line_modern_with_scratch[S](
+                mut host, mut principal, mut tracker, scratch, trimmed)
+            return StdioStepOutcome {
+                action: StdioLoopAction.Continue,
+                reply: reply,
+                parse_count: 1,
+            }
+        },
+        .TooLong => {
+            eprintln("[app-mcp-stdio] modern frame exceeds maximum length; drained to newline and returning -32600")
+            return StdioStepOutcome {
+                action: StdioLoopAction.Continue,
+                reply: Some(stdio_frame_too_long_reply()),
+                parse_count: 0,
+            }
+        },
+        .IoError => {
+            eprintln("[app-mcp-stdio] modern stdin read I/O error")
+            return StdioStepOutcome {
+                action: StdioLoopAction.ExitIoError,
+                reply: None,
+                parse_count: 0,
+            }
+        },
+        .Eof => {
+            return StdioStepOutcome {
+                action: if had_frame_error { StdioLoopAction.ExitFrameTooLong } else { StdioLoopAction.ExitOk },
+                reply: None,
+                parse_count: 0,
+            }
+        },
+    }
+}
+
+/// Handle a single `StdioLineReadResult` in legacy `2025-06-18` mode without folding
+/// `.TooLong`, `.IoError`, and `.Eof` together.
+@io
+pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
+                                        mut tracker: StdioCancelTracker, scratch: StdioScratchArena,
+                                        read_res: StdioLineReadResult,
+                                        had_frame_error: bool) -> StdioStepOutcome {
+    match read_res.status {
+        .Ok => {
+            if byte_len(read_res.line) > MAX_STDIO_LINE_BYTES {
+                eprintln("[app-mcp-stdio] legacy frame exceeds maximum length; returning -32600")
+                return StdioStepOutcome {
+                    action: StdioLoopAction.Continue,
+                    reply: Some(stdio_frame_too_long_reply()),
+                    parse_count: 0,
+                }
+            }
+            let trimmed = trim_ascii(read_res.line)
+            if trimmed == "" {
+                return StdioStepOutcome {
+                    action: StdioLoopAction.Continue,
+                    reply: None,
+                    parse_count: 0,
+                }
+            }
+            let reply = process_stdio_line_legacy_with_scratch[S](
+                mut adapter, mut principal, mut tracker, scratch, trimmed)
+            return StdioStepOutcome {
+                action: StdioLoopAction.Continue,
+                reply: reply,
+                parse_count: 1,
+            }
+        },
+        .TooLong => {
+            eprintln("[app-mcp-stdio] legacy frame exceeds maximum length; drained to newline and returning -32600")
+            return StdioStepOutcome {
+                action: StdioLoopAction.Continue,
+                reply: Some(stdio_frame_too_long_reply()),
+                parse_count: 0,
+            }
+        },
+        .IoError => {
+            eprintln("[app-mcp-stdio] legacy stdin read I/O error")
+            return StdioStepOutcome {
+                action: StdioLoopAction.ExitIoError,
+                reply: None,
+                parse_count: 0,
+            }
+        },
+        .Eof => {
+            return StdioStepOutcome {
+                action: if had_frame_error { StdioLoopAction.ExitFrameTooLong } else { StdioLoopAction.ExitOk },
+                reply: None,
+                parse_count: 0,
+            }
+        },
+    }
 }
 
 /// Run the live stdio server loop for MCP `2026-07-28`.
@@ -453,14 +1033,29 @@ pub fn process_stdio_line_legacy[S](mut adapter: LegacyMcpAdapter[S], mut princi
 pub fn serve_stdio_modern[S](mut host: AppMcpHost[S], mut principal: Principal) -> i32 {
     eprintln("[app-mcp-stdio] serving modern 2026-07-28 host=" + host.server_name + " subject=" + principal.subject)
     let mut tracker = StdioCancelTracker.create()
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
     let mut input = BufReader[Stdin].new(stdin(), 4096)
+    let mut had_frame_error = false
     while true {
-        let Some(line) = read_stdin_line(mut input) else { break }
-        if let Some(reply) = process_stdio_line_modern[S](mut host, mut principal, mut tracker, line) {
+        let read_res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
+        match read_res.status {
+            .TooLong => { had_frame_error = true },
+            _ => {},
+        }
+        let step = step_stdio_read_result_modern[S](
+            mut host, mut principal, mut tracker, scratch, read_res, had_frame_error)
+        if let Some(reply) = step.reply {
             write_protocol_line(reply.json_body)
         }
+        match step.action {
+            .Continue => {},
+            .ExitOk => { return STDIO_EXIT_OK },
+            .ExitFrameTooLong => { return STDIO_EXIT_FRAME_TOO_LONG },
+            .ExitIoError => { return STDIO_EXIT_IO_ERROR },
+        }
     }
-    return 0
+    return if had_frame_error { STDIO_EXIT_FRAME_TOO_LONG } else { STDIO_EXIT_OK }
 }
 
 /// Run the live stdio server loop for the isolated legacy `2025-06-18` adapter.
@@ -468,12 +1063,27 @@ pub fn serve_stdio_modern[S](mut host: AppMcpHost[S], mut principal: Principal) 
 pub fn serve_stdio_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal) -> i32 {
     eprintln("[app-mcp-stdio] serving legacy 2025-06-18 adapter=" + adapter.host.server_name + " subject=" + principal.subject)
     let mut tracker = StdioCancelTracker.create()
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
     let mut input = BufReader[Stdin].new(stdin(), 4096)
+    let mut had_frame_error = false
     while true {
-        let Some(line) = read_stdin_line(mut input) else { break }
-        if let Some(reply) = process_stdio_line_legacy[S](mut adapter, mut principal, mut tracker, line) {
+        let read_res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
+        match read_res.status {
+            .TooLong => { had_frame_error = true },
+            _ => {},
+        }
+        let step = step_stdio_read_result_legacy[S](
+            mut adapter, mut principal, mut tracker, scratch, read_res, had_frame_error)
+        if let Some(reply) = step.reply {
             write_protocol_line(reply.json_body)
         }
+        match step.action {
+            .Continue => {},
+            .ExitOk => { return STDIO_EXIT_OK },
+            .ExitFrameTooLong => { return STDIO_EXIT_FRAME_TOO_LONG },
+            .ExitIoError => { return STDIO_EXIT_IO_ERROR },
+        }
     }
-    return 0
+    return if had_frame_error { STDIO_EXIT_FRAME_TOO_LONG } else { STDIO_EXIT_OK }
 }
