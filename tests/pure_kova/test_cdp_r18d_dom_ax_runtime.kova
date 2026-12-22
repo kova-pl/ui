@@ -1,0 +1,495 @@
+//! Regression tests for PR-03 (ui-r18-d):
+//! - Runtime.getProperties redaction via should_redact_node
+//! - KovaDev.getNodeProvenance redaction (hiding relative_file, line, column, frozen_source_snippet)
+//! - KovaDev.queryVirtualRows clamping & saturating arithmetic invariants
+
+package tests.pure_kova.test_cdp_r18d_dom_ax_runtime
+
+import std.collections.{HashMap, Vec}
+import std.text.{byte_len}
+import x.dev.cdp_handlers.{
+    compute_virtual_row_range, format_node_provenance_json, format_runtime_properties_json,
+    install_all_cdp_handlers,
+}
+import x.dev.cdp_router.{CdpRouter, cdp_router_new}
+import x.dev.dev_session.{
+    DevHostLaunchConfig, DevSceneNodeSnapshot, DevSourceProvenance, HostBackendKind,
+    default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{i64_to_str, jdoc_parse, json_quote, str_contains}
+import x.pal.sys.{fs_mkdir_p, fs_remove_all, fs_write_text}
+
+fn send_rpc(
+    router: CdpRouter,
+    cid: u64,
+    id: i64,
+    session_id: String,
+    method: String,
+    params_json: String,
+) -> String {
+    let sid_part = if byte_len(session_id) > 0 {
+        ",\"sessionId\":" + json_quote(session_id)
+    } else {
+        ""
+    }
+    let msg = "{\"id\":" + i64_to_str(id) + sid_part +
+              ",\"method\":" + json_quote(method) + ",\"params\":" + params_json + "}"
+    return router.handle_message(cid, msg).reply
+}
+
+fn make_synthetic_node(
+    bid: i64,
+    primitive: String,
+    role: String,
+    name: String,
+    value: String,
+    template_id: String,
+    instance_id: String,
+    rel_file: String,
+    line: u32,
+    col: u32,
+    snippet: String,
+) -> DevSceneNodeSnapshot {
+    return DevSceneNodeSnapshot {
+        slot_id: builtin.lossy_to[u32](1),
+        node_generation: builtin.lossy_to[u32](1),
+        backend_node_id: bid,
+        parent_backend_node_id: 0,
+        child_backend_node_ids: Vec[i64].new(),
+        primitive: primitive,
+        role: role,
+        name: name,
+        value: value,
+        template_id: template_id,
+        instance_id: instance_id,
+        native_peer_id: "peer_" + i64_to_str(bid),
+        enabled: true,
+        focused: false,
+        clips_children: false,
+        local_x: 0.0,
+        local_y: 0.0,
+        width: 200.0,
+        height: 32.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        provenance: DevSourceProvenance {
+            resolved: true,
+            relative_file: rel_file,
+            line: line,
+            column: col,
+            build_source_revision: "rev_syn_01",
+            build_identity: "bld_syn_01",
+            frozen_snippet: snippet,
+        },
+    }
+}
+
+@test("unified redaction rules for Runtime.getProperties and KovaDev.getNodeProvenance")
+fn test_unified_redaction_rules_runtime_and_provenance() {
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_syn_r18d"
+    cfg.worktree_root = "/tmp/wt_syn_r18d"
+    cfg.source_revision = "rev_syn_01"
+    cfg.build_identity = "bld_syn_01"
+
+    let mut nodes = Vec[DevSceneNodeSnapshot].new()
+    // 0: role == "password"
+    nodes.push(make_synthetic_node(
+        101, "INPUT", "password", "LoginField", "RAW_VALUE_LEAK_1",
+        "tpl_login", "inst_login_0", "app/auth.kova", 12, 5, "let pw = \"SNIPPET_PW_ROLE\"",
+    ))
+    // 1: primitive == "password_input"
+    nodes.push(make_synthetic_node(
+        102, "password_input", "textbox", "PinEntry", "RAW_VALUE_LEAK_2",
+        "tpl_pin", "inst_pin_0", "app/pin.kova", 18, 7, "let pin = \"SNIPPET_PW_PRIM\"",
+    ))
+    // 2: sensitive keyword in name ("password")
+    nodes.push(make_synthetic_node(
+        103, "INPUT", "textbox", "MasterPasswordInput", "RAW_VALUE_LEAK_3",
+        "tpl_field", "inst_field_0", "app/kw_name.kova", 22, 9, "let k = \"SNIPPET_KW_NAME\"",
+    ))
+    // 3: sensitive keyword in instance_id ("api_token")
+    nodes.push(make_synthetic_node(
+        104, "INPUT", "textbox", "CredentialBox", "RAW_VALUE_LEAK_4",
+        "tpl_cred", "inst_api_token_0", "app/kw_inst.kova", 26, 3, "let t = \"SNIPPET_KW_INST\"",
+    ))
+    // 4: sensitive keyword in template_id ("secret")
+    nodes.push(make_synthetic_node(
+        105, "INPUT", "textbox", "VaultBox", "RAW_VALUE_LEAK_5",
+        "tpl_secret_vault", "inst_vault_0", "app/kw_tpl.kova", 30, 4, "let v = \"SNIPPET_KW_TPL\"",
+    ))
+    // 5: explicitly protected by instance_id
+    nodes.push(make_synthetic_node(
+        106, "INPUT", "textbox", "CustomProtectedInst", "RAW_VALUE_LEAK_6",
+        "tpl_custom", "inst_explicit_prot", "app/exp_inst.kova", 34, 6, "let ei = \"SNIPPET_EXP_INST\"",
+    ))
+    // 6: explicitly protected by backend_node_id
+    nodes.push(make_synthetic_node(
+        107, "INPUT", "textbox", "CustomProtectedBid", "RAW_VALUE_LEAK_7",
+        "tpl_custom_2", "inst_normal_7", "app/exp_bid.kova", 38, 8, "let eb = \"SNIPPET_EXP_BID\"",
+    ))
+    // 7: ordinary non-sensitive node
+    nodes.push(make_synthetic_node(
+        108, "INPUT", "textbox", "DisplayName", "alice_public_value",
+        "tpl_profile", "inst_profile_name", "app/profile.kova", 42, 11, "let dn = \"SNIPPET_PUBLIC_OK\"",
+    ))
+
+    let mut prot_inst = HashMap[String, bool].new()
+    let _ = prot_inst.insert("inst_explicit_prot", true)
+    let mut prot_bids = HashMap[i64, bool].new()
+    let _ = prot_bids.insert(107, true)
+
+    let mut idx: i64 = 0
+    while idx < 7 {
+        let rt_json = format_runtime_properties_json(nodes.as_slice(), idx, mut prot_inst, mut prot_bids)
+        assert(str_contains(rt_json, "\"name\":\"value\",\"value\":{\"type\":\"string\",\"value\":\"[REDACTED]\"}"))
+        assert(!str_contains(rt_json, "RAW_VALUE_LEAK_"))
+
+        let prov_json = format_node_provenance_json(nodes.as_slice(), idx, cfg, mut prot_inst, mut prot_bids)
+        assert(str_contains(prov_json, "\"redacted\":true"))
+        assert(str_contains(prov_json, "\"status\":\"redacted\""))
+        assert(str_contains(prov_json, "\"file\":null"))
+        assert(str_contains(prov_json, "\"line\":null"))
+        assert(str_contains(prov_json, "\"column\":null"))
+        assert(str_contains(prov_json, "\"frozen_source_snippet\":null"))
+        assert(!str_contains(prov_json, ".kova"))
+        assert(!str_contains(prov_json, "SNIPPET_"))
+        idx = idx + 1
+    }
+
+    // Ordinary node stays compatible and unredacted
+    let pub_rt = format_runtime_properties_json(nodes.as_slice(), 7, mut prot_inst, mut prot_bids)
+    assert(str_contains(pub_rt, "\"name\":\"value\",\"value\":{\"type\":\"string\",\"value\":\"alice_public_value\"}"))
+    assert(!str_contains(pub_rt, "[REDACTED]"))
+    assert(!str_contains(pub_rt, "\"name\":\"redacted\""))
+
+    let pub_prov = format_node_provenance_json(nodes.as_slice(), 7, cfg, mut prot_inst, mut prot_bids)
+    assert(str_contains(pub_prov, "\"status\":\"resolved\""))
+    assert(str_contains(pub_prov, "app/profile.kova"))
+    assert(str_contains(pub_prov, "\"line\":42"))
+    assert(str_contains(pub_prov, "\"column\":11"))
+    assert(str_contains(pub_prov, "SNIPPET_PUBLIC_OK"))
+    assert(!str_contains(pub_prov, "\"redacted\":true"))
+}
+
+@test("CDP RPC DOM.resolveNode, Runtime.getProperties, and KovaDev.getNodeProvenance redaction")
+fn test_cdp_rpc_resolve_runtime_and_provenance_redaction() {
+    let root = "/tmp/kova_cdp_r18d_test_prov"
+    let _ = fs_remove_all(root)
+    let _ = fs_mkdir_p(root)
+    defer { let _ = fs_remove_all(root) }
+
+    // Create a real source file so DevSession freezes non-empty provenance snippets for lines 10..37
+    let _ = fs_mkdir_p(root + "/app")
+    let mut lines_src = ""
+    let mut ln: i64 = 1
+    while ln <= 40 {
+        if ln == 19 {
+            lines_src = lines_src + "let btn_lbl = \"SNIPPET_PUBLIC_BTN_LINE_19\"\n"
+        } else if ln == 23 {
+            lines_src = lines_src + "let secret_input = PasswordInput(\"SNIPPET_SECRET_INPUT_LINE_23\")\n"
+        } else {
+            lines_src = lines_src + "// line " + i64_to_str(ln) + "\n"
+        }
+        ln = ln + 1
+    }
+    assert(fs_write_text(root + "/app/dev_view.kova", lines_src, false))
+
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_r18d"
+    cfg.worktree_root = root
+    cfg.app_name = "CdpR18dApp"
+    cfg.application_run_id = "run_cdp_r18d_01"
+    cfg.source_revision = "rev_r18d_01"
+    cfg.build_identity = "bld_r18d_01"
+
+    let session = dev_session_new(cfg.worktree_id, cfg.worktree_root, cfg.app_name, HostBackendKind.Gtk4)
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+    let target_id = session.live_windows().index_get(0).target_id
+    let (cid, sid, err) = router.connect_page_client(target_id, "controller")
+    assert(err == "" && cid > 0 && byte_len(sid) > 0)
+
+    // Locate DevTextInput and IncrementLabel backendNodeIds
+    let nodes = session.inspect_scene_nodes(target_id)
+    let mut input_bid: i64 = 0
+    let mut label_bid: i64 = 0
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        if nodes.as_slice()[i].instance_id == "inst_input_primary" {
+            input_bid = nodes.as_slice()[i].backend_node_id
+        }
+        if nodes.as_slice()[i].instance_id == "inst_btn_label_0" {
+            label_bid = nodes.as_slice()[i].backend_node_id
+        }
+        i = i + 1
+    }
+    assert(input_bid > 0 && label_bid > 0)
+
+    // Put a secret value into DevTextInput
+    let set_rep = send_rpc(
+        router, cid, 1, sid, "KovaDev.dispatch",
+        "{\"action\":\"input.set_text\",\"payload\":\"top_secret_pass_9876\"}",
+    )
+    assert(!str_contains(set_rep, "\"error\""))
+
+    // 1. Before protection: resolveNode -> Runtime.getProperties and getNodeProvenance expose raw value & provenance
+    let res_unprot = send_rpc(
+        router, cid, 2, sid, "DOM.resolveNode",
+        "{\"backendNodeId\":" + i64_to_str(input_bid) + "}",
+    )
+    let res_unprot_doc = match jdoc_parse(res_unprot) {
+        Ok(move d) => d,
+        Err(_) => { assert(false); return },
+    }
+    let oid_unprot = res_unprot_doc.str_val(
+        res_unprot_doc.at(res_unprot_doc.at(res_unprot_doc.at(res_unprot_doc.root, "result"), "object"), "objectId"),
+    )
+    assert(byte_len(oid_unprot) > 0)
+
+    let props_unprot = send_rpc(
+        router, cid, 3, sid, "Runtime.getProperties",
+        "{\"objectId\":" + json_quote(oid_unprot) + "}",
+    )
+    assert(str_contains(props_unprot, "top_secret_pass_9876"))
+    assert(!str_contains(props_unprot, "[REDACTED]"))
+
+    let prov_unprot = send_rpc(
+        router, cid, 4, sid, "KovaDev.getNodeProvenance",
+        "{\"backendNodeId\":" + i64_to_str(input_bid) + "}",
+    )
+    assert(str_contains(prov_unprot, "\"status\":\"resolved\""))
+    assert(str_contains(prov_unprot, "app/dev_view.kova"))
+    assert(str_contains(prov_unprot, "\"line\":23"))
+    assert(str_contains(prov_unprot, "\"column\":9"))
+    assert(str_contains(prov_unprot, "SNIPPET_SECRET_INPUT_LINE_23"))
+
+    // 2. Mark input as protected via protectedInstanceIds
+    let cfg_rep = send_rpc(
+        router, cid, 5, sid, "KovaDev.configureRenderDiagnostics",
+        "{\"enabled\":true,\"protectedInstanceIds\":[\"inst_input_primary\"]}",
+    )
+    assert(!str_contains(cfg_rep, "\"error\""))
+
+    // DOM.resolveNode + Runtime.getProperties must redact value
+    let res_prot = send_rpc(
+        router, cid, 6, sid, "DOM.resolveNode",
+        "{\"backendNodeId\":" + i64_to_str(input_bid) + "}",
+    )
+    let res_prot_doc = match jdoc_parse(res_prot) {
+        Ok(move d) => d,
+        Err(_) => { assert(false); return },
+    }
+    let oid_prot = res_prot_doc.str_val(
+        res_prot_doc.at(res_prot_doc.at(res_prot_doc.at(res_prot_doc.root, "result"), "object"), "objectId"),
+    )
+    assert(byte_len(oid_prot) > 0)
+
+    let props_prot = send_rpc(
+        router, cid, 7, sid, "Runtime.getProperties",
+        "{\"objectId\":" + json_quote(oid_prot) + "}",
+    )
+    assert(str_contains(props_prot, "\"name\":\"value\",\"value\":{\"type\":\"string\",\"value\":\"[REDACTED]\"}"))
+    assert(!str_contains(props_prot, "top_secret_pass_9876"))
+
+    // Even an already-resolved objectId from before protection must now redact
+    let props_old_oid = send_rpc(
+        router, cid, 8, sid, "Runtime.getProperties",
+        "{\"objectId\":" + json_quote(oid_unprot) + "}",
+    )
+    assert(str_contains(props_old_oid, "[REDACTED]"))
+    assert(!str_contains(props_old_oid, "top_secret_pass_9876"))
+
+    // KovaDev.getNodeProvenance must hide file path, line/column, and frozen_source_snippet
+    let prov_prot = send_rpc(
+        router, cid, 9, sid, "KovaDev.getNodeProvenance",
+        "{\"backendNodeId\":" + i64_to_str(input_bid) + "}",
+    )
+    assert(str_contains(prov_prot, "\"redacted\":true"))
+    assert(str_contains(prov_prot, "\"status\":\"redacted\""))
+    assert(str_contains(prov_prot, "\"file\":null"))
+    assert(str_contains(prov_prot, "\"line\":null"))
+    assert(str_contains(prov_prot, "\"column\":null"))
+    assert(str_contains(prov_prot, "\"frozen_source_snippet\":null"))
+    assert(!str_contains(prov_prot, "app/dev_view.kova"))
+    assert(!str_contains(prov_prot, "SNIPPET_SECRET_INPUT_LINE_23"))
+
+    // 3. Switch to protectedBackendNodeIds and verify identical redaction
+    let cfg_bid = send_rpc(
+        router, cid, 10, sid, "KovaDev.configureRenderDiagnostics",
+        "{\"protectedInstanceIds\":[],\"protectedBackendNodeIds\":[" + i64_to_str(input_bid) + "]}",
+    )
+    assert(!str_contains(cfg_bid, "\"error\""))
+
+    let props_bid = send_rpc(
+        router, cid, 11, sid, "Runtime.getProperties",
+        "{\"objectId\":" + json_quote(oid_prot) + "}",
+    )
+    assert(str_contains(props_bid, "[REDACTED]"))
+    assert(!str_contains(props_bid, "top_secret_pass_9876"))
+
+    let prov_bid = send_rpc(
+        router, cid, 12, sid, "KovaDev.getNodeProvenance",
+        "{\"backendNodeId\":" + i64_to_str(input_bid) + "}",
+    )
+    assert(str_contains(prov_bid, "\"status\":\"redacted\""))
+    assert(!str_contains(prov_bid, "app/dev_view.kova"))
+    assert(!str_contains(prov_bid, "SNIPPET_SECRET_INPUT_LINE_23"))
+
+    // 4. Ordinary unprotected sibling node remains completely unaffected
+    let res_lbl = send_rpc(
+        router, cid, 13, sid, "DOM.resolveNode",
+        "{\"backendNodeId\":" + i64_to_str(label_bid) + "}",
+    )
+    let res_lbl_doc = match jdoc_parse(res_lbl) {
+        Ok(move d) => d,
+        Err(_) => { assert(false); return },
+    }
+    let oid_lbl = res_lbl_doc.str_val(
+        res_lbl_doc.at(res_lbl_doc.at(res_lbl_doc.at(res_lbl_doc.root, "result"), "object"), "objectId"),
+    )
+    let props_lbl = send_rpc(
+        router, cid, 14, sid, "Runtime.getProperties",
+        "{\"objectId\":" + json_quote(oid_lbl) + "}",
+    )
+    assert(str_contains(props_lbl, "Clicks: 0"))
+    assert(!str_contains(props_lbl, "[REDACTED]"))
+
+    let prov_lbl = send_rpc(
+        router, cid, 15, sid, "KovaDev.getNodeProvenance",
+        "{\"backendNodeId\":" + i64_to_str(label_bid) + "}",
+    )
+    assert(str_contains(prov_lbl, "\"status\":\"resolved\""))
+    assert(str_contains(prov_lbl, "app/dev_view.kova"))
+    assert(str_contains(prov_lbl, "\"line\":19"))
+    assert(str_contains(prov_lbl, "SNIPPET_PUBLIC_BTN_LINE_19"))
+
+    let _ = router.disconnect_client(cid)
+    let _ = router.shutdown_session()
+    suite.shutdown()
+}
+
+@test("KovaDev.queryVirtualRows clamping and saturating arithmetic invariants")
+fn test_virtual_row_range_clamping_and_saturation() {
+    // 1. Direct helper boundary checks
+    let (s0, e0, m0, t0) = compute_virtual_row_range(0.0, 120.0, 20.0, 0, 2)
+    assert(s0 == 0 && e0 == 0 && m0 == 0 && t0 == 0)
+
+    // scrollY far past end of list -> startRow == endRow == totalRows, materializedCount == 0
+    let (s1, e1, m1, t1) = compute_virtual_row_range(5000.0, 100.0, 20.0, 10, 2)
+    assert(s1 == 10 && e1 == 10 && m1 == 0 && t1 == 10)
+
+    // Extreme scrollY (exceeds u32::MAX) -> clamped cleanly
+    let (s2, e2, m2, t2) = compute_virtual_row_range(100000000000000000000.0, 100.0, 20.0, 25, 2)
+    assert(s2 == 25 && e2 == 25 && m2 == 0 && t2 == 25)
+
+    // Huge overscan = 2^31 (overscan * 2 would overflow u32 to 0 without saturation)
+    let (s3, e3, m3, t3) = compute_virtual_row_range(0.0, 120.0, 20.0, 15, 2147483648)
+    assert(s3 == 0 && e3 == 15 && m3 == 15 && t3 == 15)
+
+    // Huge overscan > u32::MAX (9000000000) -> clamped to u32::MAX, no wrap
+    let (s4, e4, m4, t4) = compute_virtual_row_range(100.0, 120.0, 20.0, 12, 9000000000)
+    assert(s4 == 0 && e4 == 12 && m4 == 12 && t4 == 12)
+
+    // Huge totalRows (> u32::MAX) + huge scrollY + small overscan -> saturated at u32::MAX without wrap
+    let (s5, e5, m5, t5) = compute_virtual_row_range(100000000000000000000.0, 120.0, 20.0, 9000000000, 2)
+    assert(t5 == 4294967295)
+    assert(s5 == 4294967293 && e5 == 4294967295 && m5 == 2)
+    assert(s5 <= e5 && e5 <= t5 && m5 == e5 - s5)
+
+    // Huge totalRows (u32::MAX) + huge scrollY + overscan 0 -> startRow == endRow == totalRows == u32::MAX
+    let (s6, e6, m6, t6) = compute_virtual_row_range(100000000000000000000.0, 120.0, 20.0, 4294967295, 0)
+    assert(s6 == 4294967295 && e6 == 4294967295 && m6 == 0 && t6 == 4294967295)
+
+    // Negative inputs clamped safely
+    let (s7, e7, m7, t7) = compute_virtual_row_range(-500.0, -10.0, -5.0, -100, -50)
+    assert(s7 == 0 && e7 == 0 && m7 == 0 && t7 == 0)
+
+    // 2. End-to-end CDP RPC KovaDev.queryVirtualRows tests
+    let root = "/tmp/kova_cdp_r18d_test_vrows"
+    let _ = fs_remove_all(root)
+    let _ = fs_mkdir_p(root)
+    defer { let _ = fs_remove_all(root) }
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_r18d_vrows"
+    cfg.worktree_root = root
+    cfg.app_name = "CdpR18dVrowsApp"
+    cfg.application_run_id = "run_cdp_r18d_vrows"
+    cfg.source_revision = "rev_r18d_vrows"
+    cfg.build_identity = "bld_r18d_vrows"
+
+    let session = dev_session_new(cfg.worktree_id, cfg.worktree_root, cfg.app_name, HostBackendKind.Gtk4)
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+    let target_id = session.live_windows().index_get(0).target_id
+    let (cid, sid, err) = router.connect_page_client(target_id, "observer")
+    assert(err == "" && cid > 0 && byte_len(sid) > 0)
+
+    // scrollY past end of list
+    let rep_past = send_rpc(
+        router, cid, 20, sid, "KovaDev.queryVirtualRows",
+        "{\"scrollY\":5000,\"viewportHeight\":100,\"rowHeight\":20,\"totalRows\":10,\"overscan\":2}",
+    )
+    assert(str_contains(rep_past, "\"startRow\":10"))
+    assert(str_contains(rep_past, "\"endRow\":10"))
+    assert(str_contains(rep_past, "\"materializedCount\":0"))
+    assert(str_contains(rep_past, "\"totalRows\":10"))
+    assert(str_contains(rep_past, "\"rows\":[]"))
+
+    // Huge overscan (2^31) must not wrap around
+    let rep_overscan = send_rpc(
+        router, cid, 21, sid, "KovaDev.queryVirtualRows",
+        "{\"scrollY\":0,\"viewportHeight\":100,\"rowHeight\":20,\"totalRows\":6,\"overscan\":2147483648}",
+    )
+    assert(str_contains(rep_overscan, "\"startRow\":0"))
+    assert(str_contains(rep_overscan, "\"endRow\":6"))
+    assert(str_contains(rep_overscan, "\"materializedCount\":6"))
+    assert(str_contains(rep_overscan, "\"totalRows\":6"))
+
+    // Overscan > u32::MAX (9000000000) must not wrap around
+    let rep_overscan_big = send_rpc(
+        router, cid, 22, sid, "KovaDev.queryVirtualRows",
+        "{\"scrollY\":40,\"viewportHeight\":100,\"rowHeight\":20,\"totalRows\":5,\"overscan\":9000000000}",
+    )
+    assert(str_contains(rep_overscan_big, "\"startRow\":0"))
+    assert(str_contains(rep_overscan_big, "\"endRow\":5"))
+    assert(str_contains(rep_overscan_big, "\"materializedCount\":5"))
+
+    // echoProtected existing behavior preserved (true vs false)
+    let rep_echo_true = send_rpc(
+        router, cid, 23, sid, "KovaDev.queryVirtualRows",
+        "{\"scrollY\":0,\"viewportHeight\":40,\"rowHeight\":20,\"totalRows\":3,\"overscan\":0,\"echoProtected\":true,\"rowPrefix\":\"row_\"}",
+    )
+    assert(str_contains(rep_echo_true, "\"redacted\":true"))
+    assert(str_contains(rep_echo_true, "\"text\":\"[REDACTED]\""))
+    assert(!str_contains(rep_echo_true, "\"text\":\"row_0\""))
+
+    let rep_echo_false = send_rpc(
+        router, cid, 24, sid, "KovaDev.queryVirtualRows",
+        "{\"scrollY\":0,\"viewportHeight\":40,\"rowHeight\":20,\"totalRows\":3,\"overscan\":0,\"echoProtected\":false,\"rowPrefix\":\"row_\"}",
+    )
+    assert(str_contains(rep_echo_false, "\"redacted\":false"))
+    assert(str_contains(rep_echo_false, "\"text\":\"row_0\""))
+    assert(!str_contains(rep_echo_false, "[REDACTED]"))
+
+    let _ = router.disconnect_client(cid)
+    let _ = router.shutdown_session()
+    suite.shutdown()
+}
+
+@io
+fn main() {
+    test_unified_redaction_rules_runtime_and_provenance()
+    test_cdp_rpc_resolve_runtime_and_provenance_redaction()
+    test_virtual_row_range_clamping_and_saturation()
+    println("[PASS] test_cdp_r18d_dom_ax_runtime")
+}
