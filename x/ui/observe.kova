@@ -5,7 +5,7 @@ package x.ui
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.json.{JsonBuilder}
-import std.sync.{Mutex}
+import std.sync.{Mutex, Semaphore}
 import x.ui.effects.{io}
 import controller
 import ui
@@ -34,6 +34,14 @@ pub struct ObservedChange {
     pub reason: ChangeReason,
     pub redacted: bool = false,
 }
+
+/// Maximum number of distinct per-signal telemetry records retained per observation window.
+/// Additional distinct signals are aggregated into a single stable overflow record so totals
+/// remain exact while per-window memory stays bounded.
+pub const MAX_SIGNAL_TELEMETRY_RECORDS: i64 = 4096
+pub const OVERFLOW_SIGNAL_IDX: u32 = 4294967295
+pub const OVERFLOW_SIGNAL_GENERATION: u32 = 4294967295
+pub const OVERFLOW_SIGNAL_NAME: String = "__overflow__"
 
 /// Per-signal / per-update reactive telemetry counters and dirty-tier breakdown.
 pub struct ReactiveTelemetryCounters {
@@ -259,6 +267,20 @@ impl ReactiveTelemetrySnapshot {
         return None
     }
 
+    pub fn overflow_record(self) -> Option[SignalTelemetryRecord] {
+        let mut i: i64 = self.signals.len() - 1
+        while i >= 0 {
+            let rec = self.signals.index_get(i)
+            if rec.signal_idx == OVERFLOW_SIGNAL_IDX &&
+                rec.signal_generation == OVERFLOW_SIGNAL_GENERATION &&
+                rec.signal_name == OVERFLOW_SIGNAL_NAME {
+                return Some(rec)
+            }
+            i = i - 1
+        }
+        return None
+    }
+
     pub fn to_json(self) -> String {
         let mut b = JsonBuilder.new()
         defer b.close()
@@ -349,6 +371,7 @@ struct TelemetryState {
     signals: Vec[SignalTelemetryRecord],
     identity_index: HashMap[u64, i64],
     named_index: HashMap[String, i64],
+    overflow_pos: Option[i64] = None,
 }
 
 impl TelemetryState {
@@ -357,15 +380,26 @@ impl TelemetryState {
             signals: Vec[SignalTelemetryRecord].new(),
             identity_index: HashMap[u64, i64].new(),
             named_index: HashMap[String, i64].new(),
+            overflow_pos: None,
         }
+    }
+
+    fn destroy(self) -> void {
+        self.signals.destroy()
+        self.identity_index.destroy()
+        self.named_index.destroy()
     }
 
     fn reset_window(mut self) -> void {
         self.epoch = self.epoch + 1
         self.totals = ReactiveTelemetryCounters.zero()
+        self.signals.destroy()
+        self.identity_index.destroy()
+        self.named_index.destroy()
         self.signals = Vec[SignalTelemetryRecord].new()
-        self.identity_index.clear()
-        self.named_index.clear()
+        self.identity_index = HashMap[u64, i64].new()
+        self.named_index = HashMap[String, i64].new()
+        self.overflow_pos = None
     }
 
     fn clone_signals(self) -> Vec[SignalTelemetryRecord] {
@@ -387,6 +421,42 @@ impl TelemetryState {
     fn lookup_named(self, signal_name: String) -> Option[i64] {
         let entry = self.named_index.get(signal_name) ?? { return None }
         return Some(entry[0])
+    }
+
+    fn record_overflow_delta(
+        mut self,
+        change_id: u64,
+        version: u64,
+        dirty_tier: u8,
+        delta: ReactiveTelemetryCounters,
+    ) -> void {
+        if let Some(pos) = self.overflow_pos {
+            let cur = self.signals.index_get(pos)
+            let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
+            let next_ver = if version > cur.version { version } else { cur.version }
+            let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
+            let _ = self.signals.set(pos, SignalTelemetryRecord {
+                signal_idx: cur.signal_idx,
+                signal_generation: cur.signal_generation,
+                signal_name: cur.signal_name,
+                last_change_id: next_cid,
+                version: next_ver,
+                max_dirty_tier: next_tier,
+                counters: cur.counters.add(delta),
+            })
+            return
+        }
+        let pos = self.signals.len()
+        self.signals.push(SignalTelemetryRecord {
+            signal_idx: OVERFLOW_SIGNAL_IDX,
+            signal_generation: OVERFLOW_SIGNAL_GENERATION,
+            signal_name: OVERFLOW_SIGNAL_NAME,
+            last_change_id: change_id,
+            version: version,
+            max_dirty_tier: dirty_tier,
+            counters: delta,
+        })
+        self.overflow_pos = Some(pos)
     }
 
     fn record_delta(
@@ -421,6 +491,10 @@ impl TelemetryState {
                 max_dirty_tier: next_tier,
                 counters: cur.counters.add(delta),
             })
+            return
+        }
+        if self.signals.len() >= MAX_SIGNAL_TELEMETRY_RECORDS {
+            self.record_overflow_delta(change_id, version, dirty_tier, delta)
             return
         }
         let pos = self.signals.len()
@@ -463,9 +537,10 @@ pub struct ReactiveObsSample {
     pub over_budget: bool,
 }
 
-/// Safe, mutex-guarded per-signal and per-update reactive telemetry collector.
+/// Safe, serialized per-signal and per-update reactive telemetry collector.
 /// Zero raw pointers and zero `unsafe`.
 pub struct ReactiveTelemetryCollector {
+    gate: Semaphore,
     inner: Mutex[Option[TelemetryState]],
 }
 
@@ -474,21 +549,35 @@ impl ReactiveTelemetryCollector {
     pub fn create() -> ReactiveTelemetryCollector {
         let st = TelemetryState.create()
         return ReactiveTelemetryCollector {
+            gate: Semaphore.new(1),
             inner: Mutex[Option[TelemetryState]].new(Some(move st)),
         }
     }
 
     @io
     pub fn destroy(move self) -> void {
+        self.gate.acquire()
+        if let Some(move st) = self.inner.replace(None) {
+            st.destroy()
+        }
         self.inner.destroy()
+        self.gate.release()
+        self.gate.destroy()
     }
 
-    fn take(self) -> Option[TelemetryState] {
-        return self.inner.replace(None)
+    fn acquire_state(self) -> TelemetryState {
+        self.gate.acquire()
+        let Some(move state) = self.inner.replace(None) else {
+            self.gate.release()
+            assert_msg(false, "ReactiveTelemetryCollector state missing under serialization gate")
+            return TelemetryState.create()
+        }
+        return move state
     }
 
-    fn restore(self, move st: TelemetryState) -> void {
+    fn release_state(self, move st: TelemetryState) -> void {
         self.inner.set(Some(move st))
+        self.gate.release()
     }
 
     @io
@@ -501,9 +590,8 @@ impl ReactiveTelemetryCollector {
         signal_name: String,
         heap_allocs: u64,
     ) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         let delta = ReactiveTelemetryCounters.for_dirty_tier(slot.dirty_tier, heap_allocs)
         st.record_delta(
             signal_idx,
@@ -526,9 +614,8 @@ impl ReactiveTelemetryCollector {
         dirty_tier: u8,
         delta: ReactiveTelemetryCounters,
     ) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         st.record_delta(signal.idx, signal.generation, signal_name, change_id, version, dirty_tier, delta)
     }
 
@@ -545,9 +632,8 @@ impl ReactiveTelemetryCollector {
         unobserved_writes: u64,
         heap_allocs: u64,
     ) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         let delta = ReactiveTelemetryCounters {
             affected_bindings: notifications,
             heap_allocations: heap_allocs,
@@ -572,9 +658,8 @@ impl ReactiveTelemetryCollector {
         heap_allocs: u64,
         dirty_tier: u8,
     ) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         let delta = ReactiveTelemetryCounters {
             affected_bindings: affected_bindings,
             rebuilt_components: rebuilt_components,
@@ -591,18 +676,16 @@ impl ReactiveTelemetryCollector {
 
     @io
     pub fn record_flush(self) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         st.epoch = st.epoch + 1
         st.totals.flush_count = st.totals.flush_count + 1
     }
 
     @io
     pub fn sync_graph_counts(self, write: WriteCtx) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         st.active_bindings = write.active_bindings()
         st.active_nodes = write.active_nodes()
         st.active_edges = write.active_edges()
@@ -611,17 +694,15 @@ impl ReactiveTelemetryCollector {
 
     @io
     pub fn snapshot(self) -> ReactiveTelemetrySnapshot {
-        let Some(move state) = self.take() else { return ReactiveTelemetrySnapshot.empty() }
-        let st = move state
-        defer self.restore(move st)
+        let st = self.acquire_state()
+        defer self.release_state(move st)
         return st.make_snapshot()
     }
 
     @io
     pub fn snapshot_totals(self) -> ReactiveTelemetryCounters {
-        let Some(move state) = self.take() else { return ReactiveTelemetryCounters.zero() }
-        let st = move state
-        defer self.restore(move st)
+        let st = self.acquire_state()
+        defer self.release_state(move st)
         return st.totals
     }
 
@@ -644,9 +725,8 @@ impl ReactiveTelemetryCollector {
 
     @io
     pub fn snapshot_and_reset(self) -> ReactiveTelemetrySnapshot {
-        let Some(move state) = self.take() else { return ReactiveTelemetrySnapshot.empty() }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         let snap = st.make_snapshot()
         st.reset_window()
         return snap
@@ -654,17 +734,15 @@ impl ReactiveTelemetryCollector {
 
     @io
     pub fn reset(self) -> void {
-        let Some(move state) = self.take() else { return }
-        let mut st = move state
-        defer self.restore(move st)
+        let mut st = self.acquire_state()
+        defer self.release_state(move st)
         st.reset_window()
     }
 
     @io
     pub fn signal_record(self, signal: SignalHandle) -> Option[SignalTelemetryRecord] {
-        let Some(move state) = self.take() else { return None }
-        let st = move state
-        defer self.restore(move st)
+        let st = self.acquire_state()
+        defer self.release_state(move st)
         if signal.idx != 0 || signal.generation != 0 {
             let pos = st.lookup_identity(signal.idx, signal.generation) ?? { return None }
             return Some(st.signals.index_get(pos))

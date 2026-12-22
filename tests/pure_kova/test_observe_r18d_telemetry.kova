@@ -1,0 +1,465 @@
+//! Pure-Kova verification suite for PR-02 (R18-D):
+//! Serialized `ReactiveTelemetryCollector` concurrency safety, bounded per-window
+//! signal records (MAX_SIGNAL_TELEMETRY_RECORDS = 4096) with overflow aggregation,
+//! atomic `snapshot_and_reset()` window semantics, and clean `reset()` release.
+
+package tests.pure_kova.test_observe_r18d_telemetry
+
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_u64}
+import std.mem.{ArenaMgr}
+import std.sync.{Mutex}
+import std.task.{TaskMgr}
+import std.text.{contains}
+import x.ui.{
+    BindingSlot, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE, SignalHandle,
+}
+import x.ui.observe.{
+    MAX_SIGNAL_TELEMETRY_RECORDS, OVERFLOW_SIGNAL_GENERATION, OVERFLOW_SIGNAL_IDX,
+    OVERFLOW_SIGNAL_NAME, ReactiveTelemetryCollector, ReactiveTelemetryCounters,
+}
+
+@io
+fn test_concurrent_recording_and_snapshots_no_loss_no_empty() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        // Seed the window with 1 record so no concurrent snapshot may ever observe a spurious empty snapshot.
+        let seed_sig = SignalHandle { idx: 9999, generation: 1 }
+        collector.record_signal_update(
+            seed_sig,
+            "seed",
+            1,
+            1,
+            DIRTY_COMPOSITE,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 1),
+        )
+
+        let tasks = TaskMgr.isolated(4, 0)
+        defer tasks.destroy()
+
+        let iters_per_writer: u64 = 200
+        let reader_iters: i64 = 200
+        let reader_checks = Mutex[i64].new(0)
+        defer reader_checks.destroy()
+
+        // Writer 1: record_binding_fire (DIRTY_PAINT, heap_allocs = 2)
+        let c1 = collector
+        assert(tasks.spawn(move || {
+            let mut i: u64 = 0
+            while i < iters_per_writer {
+                let slot = BindingSlot {
+                    node_id: builtin.lossy_to[u32](1),
+                    target_ui_node: builtin.lossy_to[u32](10),
+                    prop_id: builtin.lossy_to[u32](1),
+                    dirty_tier: DIRTY_PAINT,
+                    last_seen_version: i + builtin.lossy_to[u64](1),
+                }
+                let sig_idx = builtin.lossy_to[u32]((i % builtin.lossy_to[u64](8)) + builtin.lossy_to[u64](1))
+                c1.record_binding_fire(slot, i + builtin.lossy_to[u64](10), sig_idx, 1, "w1_binding", 2)
+                i = i + builtin.lossy_to[u64](1)
+            }
+        }).is_ok())
+
+        // Writer 2: record_signal_update (DIRTY_LAYOUT, heap_allocs = 3)
+        let c2 = collector
+        assert(tasks.spawn(move || {
+            let mut i: u64 = 0
+            while i < iters_per_writer {
+                let sig = SignalHandle {
+                    idx: builtin.lossy_to[u32]((i % builtin.lossy_to[u64](8)) + builtin.lossy_to[u64](101)),
+                    generation: 2,
+                }
+                let delta = ReactiveTelemetryCounters.for_dirty_tier(DIRTY_LAYOUT, 3)
+                c2.record_signal_update(sig, "w2_signal", i + builtin.lossy_to[u64](1000), i + builtin.lossy_to[u64](1), DIRTY_LAYOUT, delta)
+                i = i + builtin.lossy_to[u64](1)
+            }
+        }).is_ok())
+
+        // Writer 3: record_model_delta (notifications = 1, dedup = 1, unobserved = 2, lazy_allocs = 1, heap = 1)
+        let c3 = collector
+        assert(tasks.spawn(move || {
+            let mut i: u64 = 0
+            while i < iters_per_writer {
+                let sig = SignalHandle {
+                    idx: builtin.lossy_to[u32]((i % builtin.lossy_to[u64](8)) + builtin.lossy_to[u64](201)),
+                    generation: 3,
+                }
+                c3.record_model_delta(sig, "w3_model", i + builtin.lossy_to[u64](2000), 1, 0, 1, 1, 2, 1)
+                i = i + builtin.lossy_to[u64](1)
+            }
+        }).is_ok())
+
+        // Writer 4: record_collection_update (DIRTY_TREE, affected = 1, rebuilt = 1, layout = 1, repaint = 1, heap = 4) + flush
+        let c4 = collector
+        assert(tasks.spawn(move || {
+            let mut i: u64 = 0
+            while i < iters_per_writer {
+                let sig = SignalHandle {
+                    idx: builtin.lossy_to[u32]((i % builtin.lossy_to[u64](8)) + builtin.lossy_to[u64](301)),
+                    generation: 4,
+                }
+                c4.record_collection_update(sig, "w4_collection", i + builtin.lossy_to[u64](3000), 1, 1, 1, 1, 4, DIRTY_TREE)
+                if (i % builtin.lossy_to[u64](20)) == builtin.lossy_to[u64](0) {
+                    c4.record_flush()
+                }
+                i = i + builtin.lossy_to[u64](1)
+            }
+        }).is_ok())
+
+        // Concurrent Readers: snapshot() & snapshot_totals() must never return a spurious empty snapshot
+        // and observed totals must be monotonically non-decreasing.
+        let cr1 = collector
+        let rc1 = reader_checks
+        assert(tasks.spawn(move || {
+            let mut prev_affected: u64 = 0
+            let mut r: i64 = 0
+            while r < reader_iters {
+                let snap = cr1.snapshot()
+                assert_msg(snap.signals.len() >= 1, "concurrent snapshot must never return spurious empty signals")
+                assert_msg(snap.totals.affected_bindings >= builtin.lossy_to[u64](1), "concurrent snapshot must include seed record")
+                assert_msg(snap.totals.affected_bindings >= prev_affected, "concurrent totals must be monotonically non-decreasing")
+                prev_affected = snap.totals.affected_bindings
+                snap.destroy()
+                r = r + 1
+            }
+            let _ = rc1.update(|v: i64| v + 1)
+        }).is_ok())
+
+        let cr2 = collector
+        let rc2 = reader_checks
+        assert(tasks.spawn(move || {
+            let mut prev_affected: u64 = 0
+            let mut r: i64 = 0
+            while r < reader_iters {
+                let totals = cr2.snapshot_totals()
+                assert_msg(totals.affected_bindings >= builtin.lossy_to[u64](1), "concurrent snapshot_totals must include seed record")
+                assert_msg(totals.affected_bindings >= prev_affected, "concurrent snapshot_totals must be monotonically non-decreasing")
+                prev_affected = totals.affected_bindings
+                r = r + 1
+            }
+            let _ = rc2.update(|v: i64| v + 1)
+        }).is_ok())
+
+        assert_eq(tasks.join(), 0)
+        assert_eq(reader_checks.get(), 2)
+
+        let final_snap = collector.snapshot()
+        defer final_snap.destroy()
+
+        // 1 seed + 4 writers * 200 = 801 total affected_bindings
+        let expected_affected = builtin.lossy_to[u64](1) + builtin.lossy_to[u64](4) * iters_per_writer
+        assert_eq(final_snap.totals.affected_bindings, expected_affected)
+        assert_eq(final_snap.totals.composite_updates, builtin.lossy_to[u64](1))
+        assert_eq(final_snap.totals.paint_updates, iters_per_writer)
+        assert_eq(final_snap.totals.layout_updates, iters_per_writer)
+        assert_eq(final_snap.totals.tree_updates, iters_per_writer)
+        assert_eq(final_snap.totals.dedup_skips, iters_per_writer)
+        assert_eq(final_snap.totals.unobserved_writes, iters_per_writer * builtin.lossy_to[u64](2))
+        assert_eq(final_snap.totals.lazy_signal_allocations, iters_per_writer)
+        assert_eq(final_snap.totals.flush_count, builtin.lossy_to[u64](10))
+        // Heap allocs: 1 (seed) + 200*(2 + 3 + 1 + 4) = 2001
+        assert_eq(final_snap.totals.heap_allocations, builtin.lossy_to[u64](1) + iters_per_writer * builtin.lossy_to[u64](10))
+        // 1 seed + 4 * 8 distinct signals = 33
+        assert_eq(final_snap.signals.len(), 33)
+
+        let mut sum_bindings: u64 = 0
+        let mut i: i64 = 0
+        while i < final_snap.signals.len() {
+            sum_bindings = sum_bindings + final_snap.signals.index_get(i).counters.affected_bindings
+            i = i + 1
+        }
+        assert_eq(sum_bindings, expected_affected)
+    }
+}
+
+@io
+fn test_concurrent_snapshot_and_reset_atomic_windows() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        let tasks = TaskMgr.isolated(4, 0)
+        defer tasks.destroy()
+
+        let writers: u64 = 3
+        let updates_per_writer: u64 = 250
+        let drained_affected = Mutex[u64].new(0)
+        defer drained_affected.destroy()
+        let drained_heap = Mutex[u64].new(0)
+        defer drained_heap.destroy()
+
+        let mut w: u64 = 0
+        while w < writers {
+            let cw = collector
+            let wid = w
+            assert(tasks.spawn(move || {
+                let mut i: u64 = 0
+                while i < updates_per_writer {
+                    let sig = SignalHandle {
+                        idx: builtin.lossy_to[u32]((wid * builtin.lossy_to[u64](32)) + (i % builtin.lossy_to[u64](16)) + builtin.lossy_to[u64](1)),
+                        generation: builtin.lossy_to[u32](wid + builtin.lossy_to[u64](1)),
+                    }
+                    cw.record_signal_update(
+                        sig,
+                        "win_sig",
+                        i + builtin.lossy_to[u64](1),
+                        i + builtin.lossy_to[u64](1),
+                        DIRTY_PAINT,
+                        ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 2),
+                    )
+                    i = i + builtin.lossy_to[u64](1)
+                }
+            }).is_ok())
+            w = w + builtin.lossy_to[u64](1)
+        }
+
+        // Concurrent window drainer calling snapshot_and_reset()
+        let cd = collector
+        let da = drained_affected
+        let dh = drained_heap
+        assert(tasks.spawn(move || {
+            let mut k: i64 = 0
+            while k < 150 {
+                let snap = cd.snapshot_and_reset()
+                let a = snap.totals.affected_bindings
+                let h = snap.totals.heap_allocations
+                snap.destroy()
+                if a > builtin.lossy_to[u64](0) {
+                    let _ = da.update(|v: u64| v + a)
+                    let _ = dh.update(|v: u64| v + h)
+                }
+                k = k + 1
+            }
+        }).is_ok())
+
+        assert_eq(tasks.join(), 0)
+
+        // Drain any remaining updates after all writers complete.
+        let tail = collector.snapshot_and_reset()
+        let total_affected = drained_affected.get() + tail.totals.affected_bindings
+        let total_heap = drained_heap.get() + tail.totals.heap_allocations
+        tail.destroy()
+
+        let expected = writers * updates_per_writer
+        assert_eq(total_affected, expected)
+        assert_eq(total_heap, expected * builtin.lossy_to[u64](2))
+
+        // Collector must now be completely empty after the final atomic snapshot_and_reset().
+        let after = collector.snapshot()
+        assert_eq(after.signals.len(), 0)
+        assert_eq(after.totals.affected_bindings, builtin.lossy_to[u64](0))
+        assert_msg(after.epoch >= builtin.lossy_to[u64](151), "epoch must advance on every reset")
+        after.destroy()
+    }
+}
+
+@io
+fn test_bounded_signals_overflow_aggregation_and_reset() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(33554432))
+    defer arena.destroy()
+    with (mem: arena) {
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        let cap_u64 = builtin.lossy_to[u64](MAX_SIGNAL_TELEMETRY_RECORDS)
+        assert_eq(MAX_SIGNAL_TELEMETRY_RECORDS, 4096)
+
+        // 1. Fill exactly MAX_SIGNAL_TELEMETRY_RECORDS (4096) distinct non-zero signals.
+        let mut i: u64 = 0
+        while i < cap_u64 {
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32](i + builtin.lossy_to[u64](1)),
+                generation: 1,
+            }
+            collector.record_signal_update(
+                sig,
+                "sig_" + fmt_u64(i),
+                i + builtin.lossy_to[u64](1),
+                builtin.lossy_to[u64](1),
+                DIRTY_COMPOSITE,
+                ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 1),
+            )
+            i = i + builtin.lossy_to[u64](1)
+        }
+
+        let snap_at_cap = collector.snapshot()
+        assert_eq(snap_at_cap.signals.len(), MAX_SIGNAL_TELEMETRY_RECORDS)
+        assert(snap_at_cap.overflow_record().is_none())
+        assert_eq(snap_at_cap.totals.affected_bindings, cap_u64)
+        snap_at_cap.destroy()
+
+        // 2. Exceed the cap with 500 distinct non-zero signals + 100 distinct (0, 0) named signals.
+        let extra_nz: u64 = 500
+        let mut j: u64 = 0
+        while j < extra_nz {
+            let sig = SignalHandle {
+                idx: builtin.lossy_to[u32](cap_u64 + j + builtin.lossy_to[u64](1)),
+                generation: 2,
+            }
+            let tier = if (j % builtin.lossy_to[u64](2)) == builtin.lossy_to[u64](0) {
+                DIRTY_PAINT
+            } else {
+                DIRTY_LAYOUT
+            }
+            collector.record_signal_update(
+                sig,
+                "overflow_nz_" + fmt_u64(j),
+                builtin.lossy_to[u64](10000) + j,
+                builtin.lossy_to[u64](50) + j,
+                tier,
+                ReactiveTelemetryCounters.for_dirty_tier(tier, 2),
+            )
+            j = j + builtin.lossy_to[u64](1)
+        }
+
+        let extra_anon: u64 = 100
+        let zero_sig = SignalHandle { idx: 0, generation: 0 }
+        let mut k: u64 = 0
+        while k < extra_anon {
+            collector.record_signal_update(
+                zero_sig,
+                "overflow_anon_" + fmt_u64(k),
+                builtin.lossy_to[u64](20000) + k,
+                builtin.lossy_to[u64](700) + k,
+                DIRTY_TREE,
+                ReactiveTelemetryCounters.for_dirty_tier(DIRTY_TREE, 3),
+            )
+            k = k + builtin.lossy_to[u64](1)
+        }
+
+        // 3. Updating an already-tracked signal after overflow still hits its own record, not overflow.
+        let existing_sig = SignalHandle { idx: 42, generation: 1 }
+        collector.record_signal_update(
+            existing_sig,
+            "ignored_rename",
+            builtin.lossy_to[u64](99999),
+            builtin.lossy_to[u64](99),
+            DIRTY_PAINT,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 5),
+        )
+
+        let snap_over = collector.snapshot()
+        // Bounded at MAX_SIGNAL_TELEMETRY_RECORDS + 1 (4096 tracked + 1 stable overflow record).
+        assert_eq(snap_over.signals.len(), MAX_SIGNAL_TELEMETRY_RECORDS + 1)
+
+        // Totals must retain every single update without loss.
+        let expected_total_bindings = cap_u64 + extra_nz + extra_anon + builtin.lossy_to[u64](1)
+        assert_eq(snap_over.totals.affected_bindings, expected_total_bindings)
+        assert_eq(snap_over.totals.composite_updates, cap_u64)
+        assert_eq(snap_over.totals.paint_updates, builtin.lossy_to[u64](250) + builtin.lossy_to[u64](1))
+        assert_eq(snap_over.totals.layout_updates, builtin.lossy_to[u64](250))
+        assert_eq(snap_over.totals.tree_updates, extra_anon)
+        // Heap: 4096*1 + 500*2 + 100*3 + 5 = 5401
+        assert_eq(snap_over.totals.heap_allocations, cap_u64 + extra_nz * builtin.lossy_to[u64](2) + extra_anon * builtin.lossy_to[u64](3) + builtin.lossy_to[u64](5))
+
+        // Verify the existing signal kept its identity and accumulated the post-overflow update.
+        let Some(rec42) = snap_over.find_signal(42, 1) else { assert(false); return }
+        assert_eq(rec42.signal_name, "sig_41")
+        assert_eq(rec42.counters.affected_bindings, builtin.lossy_to[u64](2))
+        assert_eq(rec42.counters.paint_updates, builtin.lossy_to[u64](1))
+        assert_eq(rec42.counters.heap_allocations, builtin.lossy_to[u64](6))
+        assert_eq(rec42.last_change_id, builtin.lossy_to[u64](99999))
+        assert_eq(rec42.version, builtin.lossy_to[u64](99))
+
+        // Verify overflow record is observable via both overflow_record() and find_signal_by_name().
+        let Some(ov) = snap_over.overflow_record() else { assert(false); return }
+        let Some(ov_by_name) = snap_over.find_signal_by_name(OVERFLOW_SIGNAL_NAME) else { assert(false); return }
+        assert_eq(ov.signal_idx, OVERFLOW_SIGNAL_IDX)
+        assert_eq(ov.signal_generation, OVERFLOW_SIGNAL_GENERATION)
+        assert_eq(ov.signal_name, OVERFLOW_SIGNAL_NAME)
+        assert_eq(ov_by_name.counters.affected_bindings, extra_nz + extra_anon)
+        assert_eq(ov.counters.affected_bindings, extra_nz + extra_anon)
+        assert_eq(ov.counters.paint_updates, builtin.lossy_to[u64](250))
+        assert_eq(ov.counters.layout_updates, builtin.lossy_to[u64](250))
+        assert_eq(ov.counters.tree_updates, extra_anon)
+        assert_eq(ov.counters.heap_allocations, extra_nz * builtin.lossy_to[u64](2) + extra_anon * builtin.lossy_to[u64](3))
+        assert_eq(ov.max_dirty_tier, DIRTY_TREE)
+        assert_eq(ov.last_change_id, builtin.lossy_to[u64](20099))
+        assert_eq(ov.version, builtin.lossy_to[u64](799))
+
+        // Sum of per-signal counters + overflow counter must equal totals.
+        let mut sum_affected: u64 = 0
+        let mut idx: i64 = 0
+        while idx < snap_over.signals.len() {
+            sum_affected = sum_affected + snap_over.signals.index_get(idx).counters.affected_bindings
+            idx = idx + 1
+        }
+        assert_eq(sum_affected, snap_over.totals.affected_bindings)
+
+        // (0, 0) lookup must not mistakenly match the overflow record.
+        assert(collector.signal_record(zero_sig).is_none())
+
+        // Overflow record must be serialized in JSON output.
+        let json_str = ov.to_json()
+        assert_msg(contains(json_str, OVERFLOW_SIGNAL_NAME), "overflow record JSON must expose __overflow__")
+        snap_over.destroy()
+
+        // 4. reset() must release old window records, indices, and overflow state completely.
+        collector.reset()
+        let empty_after = collector.snapshot()
+        assert_eq(empty_after.epoch, builtin.lossy_to[u64](1))
+        assert_eq(empty_after.signals.len(), 0)
+        assert(empty_after.overflow_record().is_none())
+        assert_eq(empty_after.totals.affected_bindings, builtin.lossy_to[u64](0))
+        assert(collector.signal_record(existing_sig).is_none())
+        empty_after.destroy()
+
+        // 5. Recording in the new window must not mix in old window counts or overflow state.
+        let formerly_overflowed = SignalHandle {
+            idx: builtin.lossy_to[u32](cap_u64 + builtin.lossy_to[u64](5)),
+            generation: 2,
+        }
+        collector.record_signal_update(
+            formerly_overflowed,
+            "fresh_window_sig",
+            1,
+            1,
+            DIRTY_COMPOSITE,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_COMPOSITE, 7),
+        )
+        collector.record_signal_update(
+            existing_sig,
+            "reused_id_fresh",
+            2,
+            2,
+            DIRTY_PAINT,
+            ReactiveTelemetryCounters.for_dirty_tier(DIRTY_PAINT, 4),
+        )
+
+        let fresh_snap = collector.snapshot()
+        assert_eq(fresh_snap.epoch, builtin.lossy_to[u64](1))
+        assert_eq(fresh_snap.signals.len(), 2)
+        assert(fresh_snap.overflow_record().is_none())
+        assert_eq(fresh_snap.totals.affected_bindings, builtin.lossy_to[u64](2))
+        assert_eq(fresh_snap.totals.heap_allocations, builtin.lossy_to[u64](11))
+        let Some(fresh_ov_sig) = fresh_snap.find_signal(formerly_overflowed.idx, formerly_overflowed.generation) else {
+            assert(false)
+            return
+        }
+        assert_eq(fresh_ov_sig.signal_name, "fresh_window_sig")
+        assert_eq(fresh_ov_sig.counters.affected_bindings, builtin.lossy_to[u64](1))
+        assert_eq(fresh_ov_sig.counters.heap_allocations, builtin.lossy_to[u64](7))
+        let Some(fresh_reused) = fresh_snap.find_signal(existing_sig.idx, existing_sig.generation) else {
+            assert(false)
+            return
+        }
+        assert_eq(fresh_reused.signal_name, "reused_id_fresh")
+        assert_eq(fresh_reused.counters.affected_bindings, builtin.lossy_to[u64](1))
+        assert_eq(fresh_reused.counters.heap_allocations, builtin.lossy_to[u64](4))
+        fresh_snap.destroy()
+    }
+}
+
+@io
+fn main() -> void {
+    test_concurrent_recording_and_snapshots_no_loss_no_empty()
+    test_concurrent_snapshot_and_reset_atomic_windows()
+    test_bounded_signals_overflow_aggregation_and_reset()
+    println("PASS: test_observe_r18d_telemetry (serialized concurrency, atomic windows, bounded 4096+overflow, clean reset)")
+}
