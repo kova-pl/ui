@@ -15,6 +15,8 @@ import x.ui.{
     ModelId,
     Rx,
     SignalHandle,
+    SignalId,
+    StateRuntime,
     WriteCtx,
 }
 import x.ui.binding.{Bindable, EventCtx, Subscription, UiScope}
@@ -728,4 +730,747 @@ impl[T] Drop for ModelHost[T] {
         let ModelHost { scope: _, manager: move manager } = move self
         let _ = move manager
     }
+}
+
+
+// Transactional state store and lossless hot-reload codec from state v2.
+pub struct ModelHandle {
+    pub index: u32,
+    pub generation: u32,
+}
+
+pub struct SnapshotEntry {
+    pub type_tag: String,
+    pub model_key: String,
+    pub schema_version: u32,
+    pub revision: u64,
+    pub payload: String,
+}
+
+pub struct HotSnapshot {
+    pub format_version: u32 = 1,
+    pub entries: Vec[SnapshotEntry],
+}
+
+pub struct HotRestoreReport {
+    pub restored_existing: u64 = 0,
+    pub created_new: u64 = 0,
+    pub skipped_schema_mismatch: u64 = 0,
+}
+
+pub struct ModelStoreStats {
+    pub active_models: u64 = 0,
+    pub total_commits: u64 = 0,
+    pub skipped_noop_commits: u64 = 0,
+    pub undo_count: u64 = 0,
+    pub redo_count: u64 = 0,
+    pub evicted_history_entries: u64 = 0,
+    pub snapshot_exports: u64 = 0,
+    pub snapshot_restores: u64 = 0,
+}
+
+struct ModelSlot {
+    alive: bool = false,
+    generation: u32 = 1,
+    type_tag: String = "",
+    model_key: String = "",
+    schema_version: u32 = 1,
+    revision: u64 = 1,
+    payload: String = "",
+    last_label: String = "",
+    signal_id: SignalId,
+    max_undo_steps: i64 = 64,
+    min_seq: u64 = 0,
+    cursor_seq: u64 = 0,
+    max_seq: u64 = 0,
+}
+
+struct HistoryRecord {
+    alive: bool = false,
+    model_idx: u32 = 0,
+    model_gen: u32 = 0,
+    seq: u64 = 0,
+    revision: u64 = 0,
+    payload: String = "",
+    label: String = "",
+}
+
+pub struct ModelStore {
+    models: Vec[ModelSlot],
+    history: Vec[HistoryRecord],
+    default_max_undo_steps: i64 = 64,
+    counters: ModelStoreStats,
+}
+
+impl ModelStore {
+    pub fn new() -> ModelStore {
+        return ModelStore {
+            models: Vec[ModelSlot].new(),
+            history: Vec[HistoryRecord].new(),
+            default_max_undo_steps: 64,
+            counters: ModelStoreStats {},
+        }
+    }
+
+    pub fn with_default_history_cap(cap: i64) -> Result[ModelStore, ModelError] {
+        if cap < 0 {
+            return Err(ModelError.InvalidCapacity)
+        }
+        return Ok(ModelStore {
+            models: Vec[ModelSlot].new(),
+            history: Vec[HistoryRecord].new(),
+            default_max_undo_steps: cap,
+            counters: ModelStoreStats {},
+        })
+    }
+
+    pub fn stats(self) -> ModelStoreStats {
+        return self.counters
+    }
+
+    pub fn create_model(
+        mut self,
+        mut rt: StateRuntime,
+        type_tag: String,
+        model_key: String,
+        schema_version: u32,
+        initial_payload: String,
+    ) -> Result[ModelHandle, ModelError] {
+        return self.create_model_with_capacity(
+            mut rt,
+            type_tag,
+            model_key,
+            schema_version,
+            initial_payload,
+            self.default_max_undo_steps,
+        )
+    }
+
+    pub fn create_model_with_capacity(
+        mut self,
+        mut rt: StateRuntime,
+        type_tag: String,
+        model_key: String,
+        schema_version: u32,
+        initial_payload: String,
+        max_undo_steps: i64,
+    ) -> Result[ModelHandle, ModelError] {
+        if max_undo_steps < 0 {
+            return Err(ModelError.InvalidCapacity)
+        }
+        if let Some(_) = self.find_model(type_tag, model_key) {
+            return Err(ModelError.DuplicateKey)
+        }
+
+        let sig = rt.create_signal_u64(1)
+        let mut slot_idx: i64 = -1
+        let mut slot_gen: u32 = 1
+        let mut i: i64 = 0
+        while i < self.models.len() {
+            let existing = self.models.index_get(i)
+            if !existing.alive {
+                slot_idx = i
+                slot_gen = existing.generation
+                break
+            }
+            i += 1
+        }
+
+        let slot = ModelSlot {
+            alive: true,
+            generation: slot_gen,
+            type_tag: type_tag,
+            model_key: model_key,
+            schema_version: schema_version,
+            revision: 1,
+            payload: initial_payload,
+            last_label: "init",
+            signal_id: sig,
+            max_undo_steps: max_undo_steps,
+            min_seq: 0,
+            cursor_seq: 0,
+            max_seq: 0,
+        }
+        if slot_idx >= 0 {
+            let _ = self.models.set(slot_idx, slot)
+        } else {
+            slot_idx = self.models.len()
+            self.models.push(slot)
+        }
+
+        let handle = ModelHandle { index: builtin.lossy_to[u32](slot_idx), generation: slot_gen }
+        self.push_history_record(handle.index, handle.generation, 0, 1, initial_payload, "init")
+        self.counters.active_models += 1
+        return Ok(handle)
+    }
+
+    pub fn find_model(self, type_tag: String, model_key: String) -> Option[ModelHandle] {
+        let mut i: i64 = 0
+        while i < self.models.len() {
+            let slot = self.models.index_get(i)
+            if slot.alive && slot.type_tag == type_tag && slot.model_key == model_key {
+                return Some(ModelHandle {
+                    index: builtin.lossy_to[u32](i),
+                    generation: slot.generation,
+                })
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn get_payload(self, handle: ModelHandle) -> Result[String, ModelError] {
+        let idx = self.resolve_index(handle)?
+        return Ok(self.models.index_get(idx).payload)
+    }
+
+    pub fn get_revision(self, handle: ModelHandle) -> Result[u64, ModelError] {
+        let idx = self.resolve_index(handle)?
+        return Ok(self.models.index_get(idx).revision)
+    }
+
+    pub fn get_label(self, handle: ModelHandle) -> Result[String, ModelError] {
+        let idx = self.resolve_index(handle)?
+        return Ok(self.models.index_get(idx).last_label)
+    }
+
+    pub fn model_signal(self, handle: ModelHandle) -> Result[SignalId, ModelError] {
+        let idx = self.resolve_index(handle)?
+        return Ok(self.models.index_get(idx).signal_id)
+    }
+
+    pub fn can_undo(self, handle: ModelHandle) -> bool {
+        let idx = match self.resolve_index(handle) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        let slot = self.models.index_get(idx)
+        return slot.cursor_seq > slot.min_seq
+    }
+
+    pub fn can_redo(self, handle: ModelHandle) -> bool {
+        let idx = match self.resolve_index(handle) {
+            Ok(v) => v,
+            Err(_) => { return false },
+        }
+        let slot = self.models.index_get(idx)
+        return slot.cursor_seq < slot.max_seq
+    }
+
+    pub fn undo_depth(self, handle: ModelHandle) -> i64 {
+        let idx = match self.resolve_index(handle) {
+            Ok(v) => v,
+            Err(_) => { return 0 },
+        }
+        let slot = self.models.index_get(idx)
+        return builtin.lossy_to[i64](slot.cursor_seq - slot.min_seq)
+    }
+
+    pub fn redo_depth(self, handle: ModelHandle) -> i64 {
+        let idx = match self.resolve_index(handle) {
+            Ok(v) => v,
+            Err(_) => { return 0 },
+        }
+        let slot = self.models.index_get(idx)
+        return builtin.lossy_to[i64](slot.max_seq - slot.cursor_seq)
+    }
+
+    /// Commits a transactional payload mutation, bumps the model's deterministic
+    /// revision, appends to its bounded undo ring, and notifies its backing
+    /// `StateRuntime` signal. Identical payloads are suppressed as no-ops.
+    pub fn commit_revision(
+        mut self,
+        mut rt: StateRuntime,
+        handle: ModelHandle,
+        next_payload: String,
+        label: String,
+    ) -> Result[u64, ModelError] {
+        let idx = self.resolve_index(handle)?
+        let mut slot = self.models.index_get(idx)
+        if slot.payload == next_payload {
+            self.counters.skipped_noop_commits += 1
+            return Ok(slot.revision)
+        }
+
+        // Discard any invalidated redo branch beyond the current cursor.
+        if slot.cursor_seq < slot.max_seq {
+            self.discard_history_after(handle.index, handle.generation, slot.cursor_seq)
+        }
+
+        let next_rev = slot.revision + 1
+        let next_seq = slot.cursor_seq + 1
+        slot.revision = next_rev
+        slot.payload = next_payload
+        slot.last_label = label
+        slot.cursor_seq = next_seq
+        slot.max_seq = next_seq
+
+        self.push_history_record(handle.index, handle.generation, next_seq, next_rev, next_payload, label)
+
+        let cap_u64 = builtin.lossy_to[u64](slot.max_undo_steps)
+        while slot.max_seq - slot.min_seq > cap_u64 {
+            self.discard_history_at(handle.index, handle.generation, slot.min_seq)
+            slot.min_seq += 1
+            self.counters.evicted_history_entries += 1
+        }
+
+        let sig = slot.signal_id
+        let _ = self.models.set(idx, slot)
+        self.counters.total_commits += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ModelError.SignalError)
+        }
+        return Ok(next_rev)
+    }
+
+    pub fn undo(mut self, mut rt: StateRuntime, handle: ModelHandle) -> Result[u64, ModelError] {
+        let idx = self.resolve_index(handle)?
+        let mut slot = self.models.index_get(idx)
+        if slot.cursor_seq <= slot.min_seq {
+            return Err(ModelError.NothingToUndo)
+        }
+
+        let target_seq = slot.cursor_seq - 1
+        let rec = match self.find_history_record(handle.index, handle.generation, target_seq) {
+            Some(r) => r,
+            None => { return Err(ModelError.NothingToUndo) },
+        }
+
+        let next_rev = slot.revision + 1
+        slot.cursor_seq = target_seq
+        slot.revision = next_rev
+        slot.payload = rec.payload
+        slot.last_label = rec.label
+        let sig = slot.signal_id
+        let _ = self.models.set(idx, slot)
+        self.counters.undo_count += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ModelError.SignalError)
+        }
+        return Ok(next_rev)
+    }
+
+    pub fn redo(mut self, mut rt: StateRuntime, handle: ModelHandle) -> Result[u64, ModelError] {
+        let idx = self.resolve_index(handle)?
+        let mut slot = self.models.index_get(idx)
+        if slot.cursor_seq >= slot.max_seq {
+            return Err(ModelError.NothingToRedo)
+        }
+
+        let target_seq = slot.cursor_seq + 1
+        let rec = match self.find_history_record(handle.index, handle.generation, target_seq) {
+            Some(r) => r,
+            None => { return Err(ModelError.NothingToRedo) },
+        }
+
+        let next_rev = slot.revision + 1
+        slot.cursor_seq = target_seq
+        slot.revision = next_rev
+        slot.payload = rec.payload
+        slot.last_label = rec.label
+        let sig = slot.signal_id
+        let _ = self.models.set(idx, slot)
+        self.counters.redo_count += 1
+
+        if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+            return Err(ModelError.SignalError)
+        }
+        return Ok(next_rev)
+    }
+
+    pub fn dispose_model(mut self, mut rt: StateRuntime, handle: ModelHandle) -> Result[void, ModelError] {
+        let idx = self.resolve_index(handle)?
+        let mut slot = self.models.index_get(idx)
+        let sig = slot.signal_id
+        slot.alive = false
+        slot.generation += 1
+        slot.payload = ""
+        slot.type_tag = ""
+        slot.model_key = ""
+        let _ = self.models.set(idx, slot)
+        self.discard_all_history_for(handle.index, handle.generation)
+        if self.counters.active_models > 0 {
+            self.counters.active_models -= 1
+        }
+        if let Err(_) = rt.dispose_signal(sig) {
+            return Err(ModelError.SignalError)
+        }
+        return Ok(void)
+    }
+
+    /// Exports all live models into a deterministic hot-reload snapshot keyed
+    /// by `(type_tag, model_key)`.
+    pub fn export_hot_snapshot(mut self) -> HotSnapshot {
+        let mut entries = Vec[SnapshotEntry].new()
+        let mut i: i64 = 0
+        while i < self.models.len() {
+            let slot = self.models.index_get(i)
+            if slot.alive {
+                entries.push(SnapshotEntry {
+                    type_tag: slot.type_tag,
+                    model_key: slot.model_key,
+                    schema_version: slot.schema_version,
+                    revision: slot.revision,
+                    payload: slot.payload,
+                })
+            }
+            i += 1
+        }
+        self.counters.snapshot_exports += 1
+        return HotSnapshot { format_version: 1, entries: move entries }
+    }
+
+    /// Restores a hot-reload snapshot into this `ModelStore`. Existing models
+    /// with matching `(type_tag, model_key)` and `schema_version` are updated in
+    /// place and their backing `StateRuntime` signals are bumped; unmatched
+    /// entries are created so post-reload lookups find them immediately.
+    pub fn restore_hot_snapshot(
+        mut self,
+        mut rt: StateRuntime,
+        move snap: HotSnapshot,
+    ) -> Result[HotRestoreReport, ModelError] {
+        if snap.format_version != 1 {
+            return Err(ModelError.InvalidSnapshot)
+        }
+
+        let mut report = HotRestoreReport {}
+        let mut i: i64 = 0
+        while i < snap.entries.len() {
+            let entry = snap.entries.index_get(i)
+            if let Some(handle) = self.find_model(entry.type_tag, entry.model_key) {
+                let idx = self.resolve_index(handle)?
+                let mut slot = self.models.index_get(idx)
+                if slot.schema_version != entry.schema_version {
+                    report.skipped_schema_mismatch += 1
+                } else {
+                    let base_rev = if slot.revision > entry.revision { slot.revision } else { entry.revision }
+                    let next_rev = base_rev + 1
+                    slot.revision = next_rev
+                    slot.payload = entry.payload
+                    slot.last_label = "hot_restore"
+                    let sig = slot.signal_id
+
+                    self.discard_all_history_for(handle.index, handle.generation)
+                    slot.min_seq = 0
+                    slot.cursor_seq = 0
+                    slot.max_seq = 0
+                    let _ = self.models.set(idx, slot)
+                    self.push_history_record(handle.index, handle.generation, 0, next_rev, entry.payload, "hot_restore")
+
+                    if let Err(_) = rt.set_signal_u64(sig, next_rev) {
+                        return Err(ModelError.SignalError)
+                    }
+                    report.restored_existing += 1
+                }
+            } else {
+                let handle = self.create_model(
+                    mut rt,
+                    entry.type_tag,
+                    entry.model_key,
+                    entry.schema_version,
+                    entry.payload,
+                )?
+                let idx = self.resolve_index(handle)?
+                let mut slot = self.models.index_get(idx)
+                let restored_rev = if entry.revision > 1 { entry.revision } else { 1 }
+                slot.revision = restored_rev
+                slot.last_label = "hot_restore"
+                let sig = slot.signal_id
+                let _ = self.models.set(idx, slot)
+                if restored_rev > 1 {
+                    if let Err(_) = rt.set_signal_u64(sig, restored_rev) {
+                        return Err(ModelError.SignalError)
+                    }
+                }
+                report.created_new += 1
+            }
+            i += 1
+        }
+
+        self.counters.snapshot_restores += 1
+        return Ok(report)
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    fn resolve_index(self, handle: ModelHandle) -> Result[i64, ModelError] {
+        let idx = builtin.to[i64](handle.index)
+        if idx < 0 || idx >= self.models.len() {
+            return Err(ModelError.NotFound)
+        }
+        let slot = self.models.index_get(idx)
+        if !slot.alive || slot.generation != handle.generation {
+            return Err(ModelError.Disposed)
+        }
+        return Ok(idx)
+    }
+
+    fn push_history_record(
+        mut self,
+        model_idx: u32,
+        model_gen: u32,
+        seq: u64,
+        revision: u64,
+        payload: String,
+        label: String,
+    ) {
+        let rec = HistoryRecord {
+            alive: true,
+            model_idx: model_idx,
+            model_gen: model_gen,
+            seq: seq,
+            revision: revision,
+            payload: payload,
+            label: label,
+        }
+        let mut i: i64 = 0
+        while i < self.history.len() {
+            if !self.history.index_get(i).alive {
+                let _ = self.history.set(i, rec)
+                return
+            }
+            i += 1
+        }
+        self.history.push(rec)
+    }
+
+    fn find_history_record(self, model_idx: u32, model_gen: u32, seq: u64) -> Option[HistoryRecord] {
+        let mut i: i64 = 0
+        while i < self.history.len() {
+            let r = self.history.index_get(i)
+            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq == seq {
+                return Some(r)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn discard_history_after(mut self, model_idx: u32, model_gen: u32, cursor_seq: u64) {
+        let mut i: i64 = 0
+        while i < self.history.len() {
+            let mut r = self.history.index_get(i)
+            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq > cursor_seq {
+                r.alive = false
+                r.payload = ""
+                let _ = self.history.set(i, r)
+            }
+            i += 1
+        }
+    }
+
+    fn discard_history_at(mut self, model_idx: u32, model_gen: u32, seq: u64) {
+        let mut i: i64 = 0
+        while i < self.history.len() {
+            let mut r = self.history.index_get(i)
+            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq == seq {
+                r.alive = false
+                r.payload = ""
+                let _ = self.history.set(i, r)
+                return
+            }
+            i += 1
+        }
+    }
+
+    fn discard_all_history_for(mut self, model_idx: u32, model_gen: u32) {
+        let mut i: i64 = 0
+        while i < self.history.len() {
+            let mut r = self.history.index_get(i)
+            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen {
+                r.alive = false
+                r.payload = ""
+                let _ = self.history.set(i, r)
+            }
+            i += 1
+        }
+    }
+}
+
+// =============================================================================
+// Lossless Length-Prefixed Hot-Reload Snapshot Wire Codec
+// Format:
+//   KOVA_HOT_SNAP_V1\n
+//   <entry_count>\n
+//   <schema_ver> <revision> <type_len>:<type_bytes><key_len>:<key_bytes><payload_len>:<payload_bytes>\n
+// =============================================================================
+
+fn push_str_bytes(mut buf: Bytes, s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        buf.push_byte(builtin.lossy_to[u8](byte_at(s, i))) catch { return }
+        i += 1
+    }
+}
+
+fn push_len_prefixed(mut buf: Bytes, s: String) -> void {
+    let n = byte_len(s)
+    push_str_bytes(mut buf, fmt_u64(builtin.lossy_to[u64](n)))
+    buf.push_byte(58) catch { return } // ':'
+    push_str_bytes(mut buf, s)
+}
+
+impl HotSnapshot {
+    pub fn encode(self) -> String {
+        return encode_hot_snapshot(self.entries.as_slice())
+    }
+}
+
+pub fn encode_hot_snapshot(entries: []SnapshotEntry) -> String {
+    let mut buf = Bytes.new()
+    push_str_bytes(mut buf, "KOVA_HOT_SNAP_V1\n")
+    push_str_bytes(mut buf, fmt_u64(builtin.lossy_to[u64](entries.len())))
+    buf.push_byte(10) catch { return "" }
+
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        push_str_bytes(mut buf, fmt_u64(builtin.to[u64](e.schema_version)))
+        buf.push_byte(32) catch { return "" } // ' '
+        push_str_bytes(mut buf, fmt_u64(e.revision))
+        buf.push_byte(32) catch { return "" } // ' '
+        push_len_prefixed(mut buf, e.type_tag)
+        push_len_prefixed(mut buf, e.model_key)
+        push_len_prefixed(mut buf, e.payload)
+        buf.push_byte(10) catch { return "" } // '\n'
+        i += 1
+    }
+    return buf.to_str() catch { return "" }
+}
+
+struct ParseU64Result {
+    ok: bool,
+    value: u64,
+    next_pos: i64,
+}
+
+struct ParseStrResult {
+    ok: bool,
+    value: String,
+    next_pos: i64,
+}
+
+fn parse_u64_until(raw: String, start: i64, delim: u8) -> ParseU64Result {
+    let n = byte_len(raw)
+    let mut i = start
+    let mut acc: u64 = 0
+    let mut digits: i64 = 0
+    while i < n {
+        let b = builtin.lossy_to[u8](byte_at(raw, i))
+        if b == delim {
+            if digits == 0 {
+                return ParseU64Result { ok: false, value: 0, next_pos: i }
+            }
+            return ParseU64Result { ok: true, value: acc, next_pos: i + 1 }
+        }
+        if b < 48 || b > 57 {
+            return ParseU64Result { ok: false, value: 0, next_pos: i }
+        }
+        let digit = builtin.to[u64](b - 48)
+        if acc > (18446744073709551615 - digit) / 10 {
+            return ParseU64Result { ok: false, value: 0, next_pos: i }
+        }
+        acc = acc * 10 + digit
+        digits += 1
+        i += 1
+    }
+    return ParseU64Result { ok: false, value: 0, next_pos: i }
+}
+
+fn slice_utf8(raw: String, start: i64, len: i64) -> Option[String] {
+    let n = byte_len(raw)
+    if start < 0 || len < 0 || start + len > n {
+        return None
+    }
+    let mut buf = Bytes.new()
+    let mut i: i64 = 0
+    while i < len {
+        buf.push_byte(builtin.lossy_to[u8](byte_at(raw, start + i))) catch { return None }
+        i += 1
+    }
+    let out = buf.to_str() catch { return None }
+    return Some(out)
+}
+
+fn parse_len_prefixed(raw: String, start: i64) -> ParseStrResult {
+    let len_res = parse_u64_until(raw, start, 58) // ':'
+    if !len_res.ok {
+        return ParseStrResult { ok: false, value: "", next_pos: start }
+    }
+    let remaining = byte_len(raw) - len_res.next_pos
+    if remaining < 0 || len_res.value > builtin.lossy_to[u64](remaining) {
+        return ParseStrResult { ok: false, value: "", next_pos: start }
+    }
+    let slen = builtin.lossy_to[i64](len_res.value)
+    let s = match slice_utf8(raw, len_res.next_pos, slen) {
+        Some(v) => v,
+        None => { return ParseStrResult { ok: false, value: "", next_pos: start } },
+    }
+    return ParseStrResult { ok: true, value: s, next_pos: len_res.next_pos + slen }
+}
+
+pub fn decode_hot_snapshot(raw: String) -> Result[HotSnapshot, ModelError] {
+    let header = "KOVA_HOT_SNAP_V1\n"
+    let hlen = byte_len(header)
+    if byte_len(raw) < hlen {
+        return Err(ModelError.InvalidSnapshot)
+    }
+    let prefix = match slice_utf8(raw, 0, hlen) {
+        Some(v) => v,
+        None => { return Err(ModelError.InvalidSnapshot) },
+    }
+    if prefix != header {
+        return Err(ModelError.InvalidSnapshot)
+    }
+
+    let count_res = parse_u64_until(raw, hlen, 10)
+    if !count_res.ok {
+        return Err(ModelError.InvalidSnapshot)
+    }
+
+    let mut pos = count_res.next_pos
+    let rem_bytes = byte_len(raw) - pos
+    if rem_bytes < 0 || count_res.value > builtin.lossy_to[u64](rem_bytes) {
+        return Err(ModelError.InvalidSnapshot)
+    }
+    let count = builtin.lossy_to[i64](count_res.value)
+    let mut entries = Vec[SnapshotEntry].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        let sv = parse_u64_until(raw, pos, 32)
+        if !sv.ok || sv.value > 4294967295 {
+            return Err(ModelError.InvalidSnapshot)
+        }
+        let rv = parse_u64_until(raw, sv.next_pos, 32)
+        if !rv.ok { return Err(ModelError.InvalidSnapshot) }
+        let tt = parse_len_prefixed(raw, rv.next_pos)
+        if !tt.ok { return Err(ModelError.InvalidSnapshot) }
+        let mk = parse_len_prefixed(raw, tt.next_pos)
+        if !mk.ok { return Err(ModelError.InvalidSnapshot) }
+        let pl = parse_len_prefixed(raw, mk.next_pos)
+        if !pl.ok { return Err(ModelError.InvalidSnapshot) }
+
+        if pl.next_pos >= byte_len(raw) || builtin.lossy_to[u8](byte_at(raw, pl.next_pos)) != 10 {
+            return Err(ModelError.InvalidSnapshot)
+        }
+        pos = pl.next_pos + 1
+        entries.push(SnapshotEntry {
+            type_tag: tt.value,
+            model_key: mk.value,
+            schema_version: builtin.lossy_to[u32](sv.value),
+            revision: rv.value,
+            payload: pl.value,
+        })
+        i += 1
+    }
+
+    if pos != byte_len(raw) {
+        return Err(ModelError.InvalidSnapshot)
+    }
+    return Ok(HotSnapshot { format_version: 1, entries: move entries })
 }
