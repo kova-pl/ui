@@ -2350,6 +2350,17 @@ export function createWebSurfaceManager(options = {}) {
     })
   }
 
+  async function replayGpuOffscreenRgbaViaTicket(...args) {
+    const ticket = webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(...args)
+    if (!ticket) return false
+    let status = webPalImports.web_pal_gpu_offscreen_poll(ticket)
+    while (status === WEB_PAL_PENDING) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      status = webPalImports.web_pal_gpu_offscreen_poll(ticket)
+    }
+    return status === WEB_PAL_OK
+  }
+
   function submitDecodedTape(handle, frameId, ops, damageRects = null, scrollBlit = null) {
     const s = lookupSurface(handle)
     if (!s) return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE }
@@ -2870,10 +2881,9 @@ export function createWebSurfaceManager(options = {}) {
       return WEB_PAL_OK
     },
     web_pal_gpu_offscreen_replay_rgba: (...args) => {
-      // GPUBuffer.mapAsync is asynchronous. Callers that can await should use
-      // replayGpuOffscreenRgba directly. The ABI import reports pending while
-      // the operation is in flight and never fabricates a completed readback.
-      replayGpuOffscreenRgba(...args).catch(() => {})
+      // GPUBuffer.mapAsync is asynchronous. Keep the frame scratch in the
+      // ticket record until a yielded poll observes completion.
+      replayGpuOffscreenRgbaViaTicket(...args).catch(() => {})
       return WEB_PAL_PENDING
     },
     web_pal_gpu_offscreen_replay_rgba_ticket: (...args) => {
@@ -3010,7 +3020,7 @@ export function createWebSurfaceManager(options = {}) {
     createSurfaceAsync,
     resizeSurface: (handle, w, h, dpr) => webPalImports.web_pal_surface_resize(handle, w, h, dpr),
     submitDecodedTape,
-    replayGpuOffscreenRgba,
+    replayGpuOffscreenRgba: replayGpuOffscreenRgbaViaTicket,
     submitMonoGrid,
     presentFrame,
     recoverSurfaceAsync,

@@ -1337,6 +1337,35 @@ test('GPU offscreen tickets retain readback bytes until poll copies them to Wasm
   mgr.dispose()
 })
 
+test('GPU offscreen async replay yields between ticket polls', async () => {
+  resetSharedGpuDevice()
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const tape = new TapeBuilder()
+  tape.pushU32(0x52545032)
+  tape.pushU32(1)
+  tape.pushU32(3)
+  tape.pushF32(0)
+  tape.pushF32(0)
+  tape.pushF32(1)
+  tape.pushF32(1)
+  tape.pushU32(0xff0000ff)
+  tape.pushF32(0)
+  new Uint8Array(mem.buffer, 16, tape.toUint8Array().byteLength).set(tape.toUint8Array())
+  const mapped = new Uint8Array(256)
+  mapped.set([51, 52, 53, 54], 0)
+  const mockGpu = createMockWebGpuEnv({ readbackBytes: mapped })
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, memory: mem, prewarm: true })
+  await mgr.prewarm()
+  await flushMicrotasks()
+
+  const replayed = await mgr.replayGpuOffscreenRgba(
+    128, 1, 1, 8, 16, tape.toUint8Array().byteLength, 0, 0, 0, 0, true,
+  )
+  assert.equal(replayed, true)
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [51, 52, 53, 54, 0, 0, 0, 0])
+  mgr.dispose()
+})
+
 // ---------------------------------------------------------------------------
 // Test 13: MonoGrid dirty row damage under non-zero ringOriginYPx & ring scroll
 // ---------------------------------------------------------------------------
