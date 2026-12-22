@@ -3228,9 +3228,8 @@ test('executeRtp2Tape keeps clip active across interleaved PushClip, PushOpacity
   pushTransform(2, 0, 1, 1)
   fillRect(0, 0, 20, 20, 0xFF0000FF)
   popOpacity()
-  fillRect(0, 0, 1, 40, 0x0000FFFF)
   popTransform()
-  fillRect(0, 0, 2, 40, 0x00FF00FF)
+  fillRect(0, 0, 80, 40, 0x00FF00FF)
   popClip()
 
   const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
@@ -3277,10 +3276,10 @@ test('executeRtp2Tape fallback keeps transform and clip state across PopOpacity'
   pushClip(0, 0, 10, 10)
   pushOpacity(0.5)
   pushTransform(2, 0, 1, 1)
-  fillRect(0, 0, 20, 20, 0xFF0000FF)
   popOpacity()
+  fillRect(0, 0, 1, 40, 0x0000FFFF)
   popTransform()
-  fillRect(0, 0, 80, 40, 0x00FF00FF)
+  fillRect(0, 0, 1, 40, 0x00FF00FF)
   popClip()
 
   const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
@@ -3305,8 +3304,8 @@ test('executeRtp2Tape fallback keeps transform and clip state across PopOpacity'
     const i = (y * 80 + x) * 4
     return [mainCanvas.pixels[i], mainCanvas.pixels[i + 1], mainCanvas.pixels[i + 2], mainCanvas.pixels[i + 3]]
   }
-  assert.deepEqual(pxAt(1, 5), [0, 255, 0, 255])
-  assert.deepEqual(pxAt(3, 5), [0, 0, 255, 255])
+  assert.deepEqual(pxAt(0, 5), [0, 255, 0, 255])
+  assert.deepEqual(pxAt(2, 5), [0, 0, 255, 255])
   assert.deepEqual(pxAt(50, 5), [0, 0, 0, 0])
 })
 
