@@ -1,6 +1,9 @@
 //! KOV-1774: Taffy text measure bridge + VSync idle-sleep frame scheduler.
 package tests.pure_kova.test_ui_text_measure_and_scheduler
 
+import std.mem.scope_arena.{ScopeArena}
+import std.text.{byte_len}
+import x.ui.math_util.{FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_u64, fnv1a_64_update_str}
 import x.ui.layout.layout_contract.{LayoutDimC, MeasureRequestC}
 import x.ui.runtime.text_measure_bridge.{
     TextMeasureRegistry, TextMeasureSpec, TextWrapMode, measure, measure_text,
@@ -786,6 +789,15 @@ fn invalid_measure_widths_normalize_and_hit_cache() {
     assert(f32_is_finite(res_kw_neg.height) && res_kw_neg.height == 0.0)
     assert(registry.cache_misses() == 1 && registry.cache_hits() == 8)
 
+    // Negative zero known_width and known_height normalize to canonical +0.0 (bit pattern 0).
+    let mut kw_nzero = req(301, 50.0, 100.0)
+    kw_nzero.known_width = LayoutDimC { kind: 1, value: neg_zero }
+    kw_nzero.known_height = LayoutDimC { kind: 1, value: neg_zero }
+    let res_kw_nzero = registry.measure(kw_nzero)
+    assert(builtin.bitcast[u32](res_kw_nzero.width) == 0)
+    assert(builtin.bitcast[u32](res_kw_nzero.height) == 0)
+    assert(registry.cache_misses() == 1 && registry.cache_hits() == 9)
+
     // Non-finite spec font_px / line_height_ratio also stay cache-stable and finite.
     let mut bad_spec = spec(302, "xy")
     bad_spec.font_px = nan
@@ -796,7 +808,7 @@ fn invalid_measure_widths_normalize_and_hit_cache() {
     assert(f32_is_finite(bs1.width) && bs1.width > 0.0)
     assert(f32_is_finite(bs1.height) && bs1.height > 0.0)
     assert(bs1.width == bs2.width && bs1.height == bs2.height)
-    assert(registry.cache_misses() == 2 && registry.cache_hits() == 9)
+    assert(registry.cache_misses() == 2 && registry.cache_hits() == 10)
 }
 
 @test("unregister releases node specs and clear_all drops all specs and cache entries")
@@ -822,6 +834,7 @@ fn unregister_and_clear_all_lifecycle() {
     assert(!registry.unregister(401))
     assert(!registry.unregister(9999))
     assert(registry.spec_len() == 1)
+    assert(registry.cache_len() == 1)
     assert(match registry.spec(401) {
         None => true,
         Some(_) => false,
@@ -920,4 +933,206 @@ fn reregister_identity_and_fifo_eviction() {
     assert(cap1.cache_len() == 1 && cap1.cache_misses() == 2)
     assert(cap1.measure(req(601, 100.0, 100.0)).width == c2.width)
     assert(cap1.cache_hits() == 2)
+}
+
+fn runtime_concat(a: String, b: String) -> String {
+    return a + b
+}
+
+fn test_cache_hash_for_nowrap(text: String, norm_width: f32) -> u64 {
+    let font: f32 = 10.0
+    let ratio: f32 = 1.2
+    let mut h = FNV1A_64_OFFSET_BASIS
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](font)))
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](ratio)))
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](norm_width)))
+    h = fnv1a_64_mix_u64(h, 0)
+    h = fnv1a_64_mix_u64(h, 0)
+    h = fnv1a_64_mix_u64(h, 0)
+    h = fnv1a_64_mix_u64(h, builtin.lossy_to[u64](byte_len(text)))
+    h = fnv1a_64_update_str(h, text)
+    return h
+}
+
+@test("unregister and cross-generation register release ScopeArena dynamic text without UAF or zombie slots")
+fn scope_arena_unregister_and_reregister_release_dynamic_text() {
+    let mut registry = TextMeasureRegistry.with_cache_capacity(8)
+
+    // 1. ScopeArena.scoped(4096) + unregister before scope exit: must evict node's cache slots.
+    registry = ScopeArena.scoped[TextMeasureRegistry](4096, || {
+        let mut r = registry
+        let dyn_s = runtime_concat("hello_kova_scoped_arena_text_", "payload")
+        r.register(spec(401, dyn_s))
+        let m1 = r.measure(req(401, 100.0, 100.0))
+        let m2 = r.measure(req(401, 200.0, 100.0))
+        assert(m1.width > 0.0 && m2.width == m1.width)
+        assert(r.cache_len() == 2)
+        assert(r.unregister(401))
+        assert(r.spec_len() == 0)
+        assert(r.cache_len() == 0)
+        return r
+    })
+
+    // Arena is now destroyed/quarantined. Measuring identical static text hits the same hash bucket
+    // and must not dereference freed memory from node 401.
+    registry.register(spec(402, "hello_kova_scoped_arena_text_payload"))
+    let after_free_1 = registry.measure(req(402, 100.0, 100.0))
+    let after_free_2 = registry.measure(req(402, 100.0, 100.0))
+    assert(after_free_1.width > 0.0 && after_free_2.width == after_free_1.width)
+    assert(registry.cache_len() == 1)
+    assert(registry.cache_hits() == 1)
+
+    // 2. Cross-generation register on the same node_id:
+    //    - node 403 re-registers identical text content with static storage -> rebinds in place and keeps cache hit.
+    //    - node 404 re-registers different text content -> invalidates old dynamic cache slot immediately.
+    registry = ScopeArena.scoped[TextMeasureRegistry](4096, || {
+        let mut r = registry
+        let dyn_same = runtime_concat("kova_cross_gen_same_text_view_", "payload")
+        r.register(spec(403, dyn_same))
+        let _ = r.measure(req(403, 120.0, 100.0))
+        assert(r.cache_len() == 2)
+        r.register(spec(403, "kova_cross_gen_same_text_view_payload"))
+        assert(r.cache_len() == 2)
+
+        let dyn_old = runtime_concat("kova_cross_gen_changed_old_tx_", "payload")
+        r.register(spec(404, dyn_old))
+        let _ = r.measure(req(404, 120.0, 100.0))
+        assert(r.cache_len() == 3)
+        r.register(spec(404, "kova_cross_gen_changed_new_text_payload"))
+        assert(r.cache_len() == 2)
+        return r
+    })
+
+    let hits_before = registry.cache_hits()
+    let misses_before = registry.cache_misses()
+    let rebound = registry.measure(req(403, 120.0, 100.0))
+    assert(rebound.width > 0.0)
+    assert(registry.cache_hits() == hits_before + 1)
+    assert(registry.cache_misses() == misses_before)
+
+    let updated = registry.measure(req(404, 120.0, 100.0))
+    assert(updated.width > 0.0)
+    assert(registry.cache_misses() == misses_before + 1)
+    assert(registry.cache_len() == 3)
+
+    // 3. ScopeArena.step in-place arena reuse: freed bytes are overwritten on next step,
+    //    and no zombie bucket entry remains to cause false misses.
+    let mut step_arena = ScopeArena.named(4096, "tmb_step_reuse") catch {
+        assert(false)
+        return
+    }
+    let mut step_reg = TextMeasureRegistry.with_cache_capacity(4)
+    step_reg = step_arena.step[TextMeasureRegistry](|| {
+        let mut r = step_reg
+        let dyn_step1 = runtime_concat("step_arena_dynamic_text_value_", "alpha")
+        r.register(spec(405, dyn_step1))
+        let m = r.measure(req(405, 100.0, 100.0))
+        assert(m.width > 0.0 && r.cache_len() == 1)
+        assert(r.unregister(405))
+        assert(r.cache_len() == 0)
+        return r
+    })
+    step_reg = step_arena.step[TextMeasureRegistry](|| {
+        let mut r = step_reg
+        let _overwrite = runtime_concat("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", "YYYYY")
+        r.register(spec(406, "step_arena_dynamic_text_value_alpha"))
+        let m1 = r.measure(req(406, 100.0, 100.0))
+        let m2 = r.measure(req(406, 100.0, 100.0))
+        assert(m1.width > 0.0 && m2.width == m1.width)
+        assert(r.cache_len() == 1)
+        assert(r.cache_hits() == 1)
+        assert(r.unregister(406))
+        return r
+    })
+}
+
+@test("hash bucket collision chain supports hits, non-head/head unlinks, and steady-state FIFO eviction")
+fn bucket_collision_chain_hit_evict_and_unregister() {
+    // Capacity 4 -> bucket_count = 8, bucket_mask = 7.
+    // Find 3 distinct widths that hash to the exact same bucket (h & 7) for text "collision".
+    let text = "collision"
+    let target_bucket = test_cache_hash_for_nowrap(text, 10.0) & 7
+    let mut w_b: f32 = 0.0
+    let mut w_c: f32 = 0.0
+    let mut probe: i64 = 11
+    while probe < 500 && w_c == 0.0 {
+        let cand = builtin.lossy_to[f32](probe)
+        if (test_cache_hash_for_nowrap(text, cand) & 7) == target_bucket {
+            if w_b == 0.0 {
+                w_b = cand
+            } else {
+                w_c = cand
+            }
+        }
+        probe = probe + 1
+    }
+    assert(w_b > 0.0 && w_c > 0.0)
+    let w_a: f32 = 10.0
+
+    let mut registry = TextMeasureRegistry.with_cache_capacity(4)
+    registry.register(spec(701, text))
+    registry.register(spec(702, text))
+    registry.register(spec(703, text))
+
+    // Insert A (node 701), B (node 702), C (node 703) into the same bucket:
+    // bucket chain: C (head) -> B (mid) -> A (tail), FIFO: A -> B -> C.
+    let ma = registry.measure(req(701, w_a, 100.0))
+    let mb = registry.measure(req(702, w_b, 100.0))
+    let mc = registry.measure(req(703, w_c, 100.0))
+    assert(ma.width > 0.0 && mb.width == ma.width && mc.width == ma.width)
+    assert(registry.cache_len() == 3 && registry.cache_misses() == 3 && registry.cache_hits() == 0)
+
+    // All three positions in the collision chain (tail, mid, head) hit accurately.
+    let _ = registry.measure(req(701, w_a, 100.0))
+    let _ = registry.measure(req(702, w_b, 100.0))
+    let _ = registry.measure(req(703, w_c, 100.0))
+    assert(registry.cache_hits() == 3 && registry.cache_misses() == 3)
+
+    // Unlink middle node B via unregister -> bucket chain becomes C -> A.
+    assert(registry.unregister(702))
+    assert(registry.cache_len() == 2)
+    let _ = registry.measure(req(703, w_c, 100.0))
+    let _ = registry.measure(req(701, w_a, 100.0))
+    assert(registry.cache_hits() == 5 && registry.cache_misses() == 3)
+
+    // Re-insert B -> bucket chain becomes B (head) -> C (mid) -> A (tail), FIFO: A -> C -> B.
+    registry.register(spec(702, text))
+    let _ = registry.measure(req(702, w_b, 100.0))
+    assert(registry.cache_len() == 3 && registry.cache_misses() == 4)
+
+    // Fill 4th slot and trigger FIFO eviction of tail node A (node 701).
+    registry.register(spec(704, "other_node_d"))
+    registry.register(spec(705, "other_node_e"))
+    let _ = registry.measure(req(704, 50.0, 100.0))
+    assert(registry.cache_len() == 4 && registry.cache_misses() == 5)
+    let _ = registry.measure(req(705, 50.0, 100.0))
+    assert(registry.cache_len() == 4 && registry.cache_misses() == 6)
+
+    // B (head) and C (mid) survive in the collision bucket and still hit.
+    let _ = registry.measure(req(702, w_b, 100.0))
+    let _ = registry.measure(req(703, w_c, 100.0))
+    assert(registry.cache_hits() == 7 && registry.cache_misses() == 6)
+
+    // Unlink head node B via unregister -> promotes C to bucket head.
+    assert(registry.unregister(702))
+    assert(registry.cache_len() == 3)
+    let _ = registry.measure(req(703, w_c, 100.0))
+    assert(registry.cache_hits() == 8 && registry.cache_misses() == 6)
+
+    // Steady-state churn: 32 distinct widths on capacity 4 retain exact last 4 FIFO entries.
+    let mut steady = TextMeasureRegistry.with_cache_capacity(4)
+    steady.register(spec(710, "steady_state_text"))
+    let mut step: i64 = 1
+    while step <= 32 {
+        let _ = steady.measure(req(710, builtin.lossy_to[f32](step), 100.0))
+        step = step + 1
+    }
+    assert(steady.cache_len() == 4)
+    assert(steady.cache_misses() == 32 && steady.cache_hits() == 0)
+    // Last 4 widths (29, 30, 31, 32) all hit.
+    let _ = steady.measure(req(710, 29.0, 100.0))
+    let _ = steady.measure(req(710, 30.0, 100.0))
+    let _ = steady.measure(req(710, 31.0, 100.0))
+    let _ = steady.measure(req(710, 32.0, 100.0))
+    assert(steady.cache_hits() == 4 && steady.cache_misses() == 32)
 }
