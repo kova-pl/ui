@@ -34,6 +34,36 @@ export const SDF_INSTANCE_BYTES = SDF_INSTANCE_FLOATS * 4
 export const SDF_GRAD_STOP_FLOATS = 8
 export const SDF_MAX_GRAD_STOPS = 16
 
+/** Read an RGBA8 WebGPU texture through a mapped staging GPUBuffer. */
+export async function readbackWebGpuTextureRgba(device, texture, width, height) {
+  if (!device?.createBuffer || !texture || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return null
+  const bytesPerRow = (width * 4 + 255) & ~255
+  const size = bytesPerRow * height
+  const usage = globalThis.GPUBufferUsage ?? { COPY_DST: 8, MAP_READ: 1 }
+  const mapMode = globalThis.GPUMapMode?.READ ?? 1
+  const buffer = device.createBuffer({ size, usage: usage.COPY_DST | usage.MAP_READ })
+  try {
+    const encoder = device.createCommandEncoder?.()
+    if (!encoder?.copyTextureToBuffer || !device.queue?.submit || !buffer.mapAsync) return null
+    encoder.copyTextureToBuffer(
+      { texture },
+      { buffer, bytesPerRow, rowsPerImage: height },
+      { width, height, depthOrArrayLayers: 1 },
+    )
+    device.queue.submit([encoder.finish()])
+    await buffer.mapAsync(mapMode)
+    const mapped = new Uint8Array(buffer.getMappedRange())
+    const rgba = new Uint8Array(width * height * 4)
+    for (let y = 0; y < height; y++) {
+      rgba.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4)
+    }
+    buffer.unmap?.()
+    return rgba
+  } finally {
+    buffer.destroy?.()
+  }
+}
+
 // Single <200-line WGSL SDF Uber-Shader covering 95% UI primitives:
 // kind 0: rounded rect + stroke + linear/radial gradient
 // kind 1: analytical Gaussian rounded-rect shadow

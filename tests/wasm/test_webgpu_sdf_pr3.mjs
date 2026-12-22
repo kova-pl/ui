@@ -11,6 +11,7 @@ import {
   createZeroCopyVectorAtlas,
   packGradientStopsToFloat32,
   packInstancesToFloat32,
+  readbackWebGpuTextureRgba,
 } from '../../web/runtime/kova-ui-surface.mjs'
 
 test('PR3 SDF instances carry 144-byte four-corner radii and 3-16 gradient stops', () => {
@@ -60,4 +61,26 @@ test('PR3 vector atlas records overflow and reuses an inactive LRU slot', () => 
   assert.equal(reused.w, 6)
   assert.equal(atlas.evictionCount, 1)
   assert.equal(atlas.overflowedThisFrame, false)
+})
+
+test('PR3 WebGPU readback strips the 256-byte row alignment', async () => {
+  const mapped = new Uint8Array(512)
+  mapped.set([1, 2, 3, 4], 0)
+  mapped.set([5, 6, 7, 8], 256)
+  const buffer = {
+    mapAsync: async () => {},
+    getMappedRange: () => mapped,
+    unmap() {},
+    destroy() {},
+  }
+  const device = {
+    createBuffer: () => buffer,
+    createCommandEncoder: () => ({
+      copyTextureToBuffer() {},
+      finish: () => ({}),
+    }),
+    queue: { submit() {} },
+  }
+  const rgba = await readbackWebGpuTextureRgba(device, {}, 1, 2)
+  assert.deepEqual([...rgba], [1, 2, 3, 4, 5, 6, 7, 8])
 })
