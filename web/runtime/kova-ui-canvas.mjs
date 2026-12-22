@@ -196,35 +196,39 @@ export function decodeRtp2Tape(bytes) {
 function makeOpacityLayer(ctx, env) {
   const w = ctx.canvas?.width | 0, h = ctx.canvas?.height | 0
   if (w <= 0 || h <= 0 || typeof ctx.drawImage !== "function") return null
-  const OC = env?.OffscreenCanvas ?? globalThis.OffscreenCanvas
   let c = null
-  if (typeof OC === "function") try { c = new OC(w, h) } catch {}
-  if (!c) {
-    const doc = ctx.canvas?.ownerDocument ?? env?.document ?? globalThis.document
-    if (typeof doc?.createElement === "function") try { c = doc.createElement("canvas"); c.width = w; c.height = h } catch { c = null }
-  }
+  try { c = new (env?.OffscreenCanvas ?? globalThis.OffscreenCanvas)(w, h) } catch {}
+  if (!c) try {
+    c = (ctx.canvas?.ownerDocument ?? env?.document ?? globalThis.document).createElement("canvas")
+    c.width = w; c.height = h
+  } catch {}
   const g = c?.getContext?.("2d")
-  return g ? {canvas: c, ctx: g} : null
+  return g && {canvas: c, ctx: g}
 }
 
 export function executeRtp2Tape(ctx, bytes, env = globalThis) {
   if (!ctx || typeof ctx !== "object") throw new TypeError("kova: canvas 2d context required")
   const frame = decodeRtp2Tape(bytes)
   let cur = ctx
-  const t0 = typeof ctx.getTransform === "function" ? ctx.getTransform() : null
+  const t0 = ctx.getTransform?.()
   let m = t0 ? [t0.a, t0.b, t0.c, t0.d, t0.e, t0.f] : [1, 0, 0, 1, 0, 0]
-  const tStack = [], layers = []
-  const rr = (x, y, w, h, r) => (r > 0 && typeof cur.roundRect === "function" ? (cur.beginPath(), cur.roundRect(x, y, w, h, r), true) : false)
+  const cs = [], ts = [], ls = []
+  const rr = (x, y, w, h, r) => (r > 0 && cur.roundRect ? (cur.beginPath(), cur.roundRect(x, y, w, h, r), true) : false)
+  const setM = (c, v) => c.setTransform && (c.setTransform(v[0], v[1], v[2], v[3], v[4], v[5]), true)
   for (const op of frame.ops) {
     switch (op.opcode) {
       case 1:
         cur.save()
         if (!rr(op.x, op.y, op.width, op.height, op.cornerRadius)) { cur.beginPath(); cur.rect(op.x, op.y, op.width, op.height) }
         cur.clip()
+        cs.push(cur)
         break
-      case 2:
-        cur.restore()
+      case 2: {
+        const c = cs.pop()
+        c.restore()
+        setM(c, m)
         break
+      }
       case 3:
         cur.fillStyle = rgbaCss(op.colorRgba)
         if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) cur.fill()
@@ -244,47 +248,52 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
       case 6: {
         const off = makeOpacityLayer(cur, env)
         if (off) {
-          if (typeof off.ctx.setTransform === "function") off.ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
-          else {
+          if (!setM(off.ctx, m)) {
             if (m[4] || m[5]) off.ctx.translate?.(m[4], m[5])
             if (m[0] !== 1 || m[3] !== 1) off.ctx.scale?.(m[0], m[3])
           }
           off.ctx.globalAlpha = 1
-          layers.push({parent: cur, canvas: off.canvas, opacity: op.opacity})
+          ls.push({p: cur, v: off.canvas, o: op.opacity})
           cur = off.ctx
         } else {
           cur.save()
           cur.globalAlpha = (Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1) * op.opacity
-          layers.push({parent: null})
+          ls.push({p: null})
         }
         break
       }
       case 7: {
-        const layer = layers.pop()
-        if (layer?.parent) {
-          cur = layer.parent
+        const l = ls.pop()
+        if (l.p) {
+          cur = l.p
           cur.save()
           cur.setTransform?.(1, 0, 0, 1, 0, 0)
-          cur.globalAlpha = (Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1) * layer.opacity
-          cur.drawImage(layer.canvas, 0, 0)
+          cur.globalAlpha = (Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1) * l.o
+          cur.drawImage(l.v, 0, 0)
           cur.restore()
+          setM(cur, m)
         } else {
           cur.restore()
         }
         break
       }
-      case 8:
-        cur.save()
-        tStack.push(m.slice())
-        cur.translate(op.translateX, op.translateY)
-        if ((op.scaleX !== 1 || op.scaleY !== 1) && typeof cur.scale === "function") cur.scale(op.scaleX, op.scaleY)
+      case 8: {
+        ts.push([cur, m])
         m = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
              m[4] + m[0] * op.translateX + m[2] * op.translateY, m[5] + m[1] * op.translateX + m[3] * op.translateY]
+        if (!setM(cur, m)) {
+          cur.save()
+          cur.translate(op.translateX, op.translateY)
+          if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
+        }
         break
-      case 9:
-        cur.restore()
-        if (tStack.length) m = tStack.pop()
+      }
+      case 9: {
+        const t = ts.pop()
+        m = t[1]
+        if (!setM(cur, m)) t[0].restore()
         break
+      }
     }
   }
   return frame
