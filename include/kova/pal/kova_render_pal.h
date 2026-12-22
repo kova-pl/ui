@@ -40,7 +40,7 @@ const kova_mono_glyph_inst_c_t* glyphs; uint32_t glyph_count, atlas_width_px, at
 typedef struct { uint32_t abi_version; bool supports_ring_scroll_blit, supports_gpu_instanced, supports_rgba8_color_emoji_atlas; uint32_t max_atlas_dim_px; } kova_mono_grid_pipeline_caps_c_t;
 void kova_pal_mono_grid_query_pipeline_caps(kova_mono_grid_pipeline_caps_c_t* out_caps);
 
-/* M1-A (KOV-1504): Thin OS Text Shaping PAL consumed by Pure-Kova x/ui/text_layout.kova */
+/* M1-A (KOV-1504): Thin OS Text Shaping PAL consumed by Pure-Kova x/ui/paragraph_shaper.kova */
 typedef struct { uint32_t utf16_start, utf16_end; float baseline, ascent, descent, width; } kova_pal_line_metrics_c_t;
 typedef struct { uint32_t utf16_start, utf16_end, line_index; float leading_x, trailing_x, ascent, descent; } kova_pal_cluster_cell_c_t;
 typedef struct {

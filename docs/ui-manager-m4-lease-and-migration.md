@@ -13,11 +13,11 @@
 
 > **Verification Status Separation**
 > - **Source-Ready & Static-Gate Verified (Sandbox)**: `scripts/check_decpp_budget.py --strict`, `kova check` (`--strict`, `--diff-base`, and baseline ratchet), and `python3 -m unittest tests/pure_kova/test_ui_manager_m0_contract.kova -v` all PASS.
-> - **Compile & Runtime P99 Verification (MacBook `kova 0.5.0`)**: Sandbox lacks the `kova` compiler binary; run the reproducible commands in Section 4 on a host with `kova 0.5.0` to record frame P99, peak memory, and hit-rate comparison against `x/ui/text_layout.kova`.
+> - **Compile & Runtime P99 Verification (MacBook `kova 0.5.0`)**: Sandbox lacks the `kova` compiler binary; run the reproducible commands in Section 4 on a host with `kova 0.5.0` to record frame P99, peak memory, and hit-rate comparison against `x/ui/paragraph_shaper.kova`.
 
 ---
 
-## 2. Short Borrow vs Explicit Lease Boundary (`x/ui/text_layout.kova` -> `x/ui/paragraph_cache_lease.kova`)
+## 2. Short Borrow vs Explicit Lease Boundary (`x/ui/paragraph_shaper.kova` -> `x/ui/paragraph_cache_lease.kova`)
 
 ### Three-Layer Separation
 
@@ -38,7 +38,7 @@
   - Cross-frame retained paint / background rasterization overlapping with `TransientStream` ring wraparound or `RetainedImmutable` LRU pressure.
   - **Retained Byte Cap (`max_retained_lease_bytes`)**: Only detached-but-leased paragraphs count against `retained_lease_bytes`. Recommended production cap: `4 MiB` per document viewport (configurable per cache instance).
   - **Over-Budget Behavior**: `acquire_lease` deterministically returns `Err(ParagraphLeaseError.LeaseBudgetExceeded { requested_bytes, retained_bytes, budget_bytes })` and increments `lease_budget_rejections`. Callers fall back to frame-local synchronous `with_paragraph_sync` (or flush pending frame leases) rather than allowing unbounded memory retention.
-- **Host ABI & Allocator**: `x/ui/text_layout.kova` C-ABI exports (`kova_text_layout_engine_*`) and the general allocator remain untouched.
+- **Host ABI & Allocator**: `x/ui/paragraph_shaper.kova` C-ABI exports (`kova_text_layout_engine_*`) and the general allocator remain untouched.
 
 ---
 
@@ -63,7 +63,7 @@ Enforces four redlines across `x/ui/**/*.kova`:
 | P0 | `x/ui/drawn_component.kova` | 6 | 57 | 14 | Migrated to `0/0/0` in M2 (`KOV-1763`) |
 | P0 | `x/ui/subscription_owner.kova` | 0 | 0 | 0 | Clean `0/0/0` in M3 (`KOV-1764`, PR `#279`) |
 | P0 | `x/ui/paragraph_cache_lease.kova` | 0 | 0 | 0 | Clean `0/0/0` in M4 (`KOV-1761`) |
-| P1 | `x/ui/text_layout.kova` | 45 | 60 | 0 | Follow-up: adopt `ParagraphLeaseCache` boundary |
+| P1 | `x/ui/paragraph_shaper.kova` | 45 | 60 | 0 | Follow-up: adopt `ParagraphLeaseCache` boundary |
 | P1 | `x/ui/surfaces/viewport_session.kova` | — | — | — | Follow-up: migrate `ViewportSessionManagerInner` to `EntityStore` |
 | P1 | `x/ui/workbench/notebook_engines.kova` | 40 | 89 | 6 | Follow-up: replace `ArenaMgr + *mut` stores |
 | P2 | `x/ui/canvas.kova` | 35 | 111 | 1 | Follow-up: typed `EntityStore` migration |
