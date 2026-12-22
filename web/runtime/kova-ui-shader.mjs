@@ -450,6 +450,7 @@ const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries
 }) : null
 
 function mount(canvas) {
+    if (!canvas?.isConnected) return
     const existing = layers.get(canvas)
     if (existing) return existing
     const rawUniforms = canvas.dataset.kovaUniforms ?? ''
@@ -482,19 +483,47 @@ function teardownLayer(canvas) {
     releaseGpu(layer)
 }
 
+function isShaderCanvas(node) {
+    return typeof node?.matches === 'function' ? node.matches(selector) : Boolean(node?.hasAttribute?.('data-kova-wgsl'))
+}
+
+function isWithinNode(root, target) {
+    if (!root || !target) return false
+    if (root === target) return true
+    if (typeof root.contains === 'function') return root.contains(target)
+    for (let cur = target.parentNode ?? target.parentElement; cur; cur = cur.parentNode ?? cur.parentElement) {
+        if (cur === root) return true
+    }
+    return false
+}
+
 function unmount(canvas) {
-    if (canvas.isConnected) return // Moving a native child preserves the retained frame.
+    if (canvas?.isConnected && (!layers.has(canvas) || isShaderCanvas(canvas))) return // Moving a native child preserves the retained frame.
     teardownLayer(canvas)
 }
 
 function forCanvases(node, visit) {
-    if (node.matches?.(selector)) visit(node)
-    node.querySelectorAll?.(selector).forEach(visit)
+    if (node?.matches?.(selector)) visit(node)
+    node?.querySelectorAll?.(selector).forEach(visit)
 }
 
 function forRemovedCanvases(node, visit) {
-    if (node.matches?.(selector) || layers.has(node) || compositorHooks.has(node)) visit(node)
-    node.querySelectorAll?.(selector).forEach(visit)
+    if (!node) return
+    const seen = new Set()
+    const emit = target => {
+        if (target && !seen.has(target)) {
+            seen.add(target)
+            visit(target)
+        }
+    }
+    if (node.matches?.(selector) || layers.has(node) || compositorHooks.has(node)) emit(node)
+    node.querySelectorAll?.(selector).forEach(emit)
+    for (const canvas of Array.from(layers.keys())) {
+        if (isWithinNode(node, canvas)) emit(canvas)
+    }
+    for (const canvas of Array.from(compositorHooks.keys())) {
+        if (isWithinNode(node, canvas)) emit(canvas)
+    }
 }
 
 function updateShader(canvas, layer) {
@@ -535,8 +564,7 @@ if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'un
                 record.attributeName === 'data-kova-shader-static') {
                 const layer = layers.get(record.target)
                 if (layer) {
-                    if (record.attributeName === 'data-kova-wgsl' &&
-                        !record.target.hasAttribute('data-kova-wgsl')) {
+                    if (!record.target.hasAttribute('data-kova-wgsl')) {
                         teardownLayer(record.target)
                         continue
                     }

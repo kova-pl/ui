@@ -1229,3 +1229,303 @@ test("repeated teardown across attribute removal and node removal is idempotent"
     },
   )
 })
+
+test("removing an ancestor container tears down descendant layers and hook-only canvases even without data-kova-wgsl", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let pipelineBuilds = 0
+  let submits = 0
+  let strippedHookCalls = 0
+  let hookOnlyCalls = 0
+  let normalHookCalls = 0
+
+  const makeCtx = tag => () => ({
+    configure() {},
+    unconfigure() { unconfigures++ },
+    getCurrentTexture: () => ({createView: () => ({tag})}),
+  })
+
+  const strippedCanvas = new Canvas(firstSource, {isStatic: false, contextFactory: makeCtx("stripped")})
+  const normalCanvas = new Canvas(firstSource, {isStatic: false, contextFactory: makeCtx("normal")})
+  const hookOnlyCanvas = new Canvas(firstSource, {isStatic: false, contextFactory: makeCtx("hook-only")})
+  hookOnlyCanvas.removeAttribute("data-kova-wgsl")
+
+  // Wrapper with `contains()` (standard DOM) + nested wrapper without `contains()` (parentNode/parentElement fallback).
+  const innerGroup = {
+    parentElement: null,
+    querySelectorAll(sel) {
+      return sel === "canvas[data-kova-wgsl]"
+        ? [strippedCanvas, hookOnlyCanvas].filter(c => c.matches(sel))
+        : []
+    },
+  }
+  strippedCanvas.parentElement = innerGroup
+  hookOnlyCanvas.parentElement = innerGroup
+
+  const parent = {
+    matches: () => false,
+    contains(target) {
+      return target === normalCanvas || target === innerGroup || target === strippedCanvas || target === hookOnlyCanvas
+    },
+    querySelectorAll(sel) {
+      return sel === "canvas[data-kova-wgsl]"
+        ? [strippedCanvas, normalCanvas, hookOnlyCanvas].filter(c => c.matches(sel))
+        : []
+    },
+  }
+  innerGroup.parentElement = parent
+  normalCanvas.parentElement = parent
+
+  // Also test parentNode/parentElement walk fallback when container has no `contains()` method.
+  const fallbackParent = {
+    matches: () => false,
+    querySelectorAll: () => [],
+  }
+  const fallbackHookCanvas = new Canvas(firstSource, {isStatic: false, contextFactory: makeCtx("fallback-hook")})
+  fallbackHookCanvas.removeAttribute("data-kova-wgsl")
+  const fallbackInner = {parentNode: fallbackParent}
+  fallbackHookCanvas.parentNode = fallbackInner
+  let fallbackHookCalls = 0
+
+  const dev = makeMockDevice(1, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule = dev.createShaderModule.bind(dev)
+  dev.createShaderModule = arg => {
+    moduleBuilds++
+    return origModule(arg)
+  }
+  const origPipeline = dev.createRenderPipelineAsync.bind(dev)
+  dev.createRenderPipelineAsync = (...args) => {
+    pipelineBuilds++
+    return origPipeline(...args)
+  }
+
+  await withIsolatedShaderEnv(
+    [strippedCanvas, normalCanvas],
+    async () => dev,
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=teardown-ancestor-subtree")
+      mod.registerShaderCompositorHook(strippedCanvas, () => { strippedHookCalls++ })
+      mod.registerShaderCompositorHook(normalCanvas, () => { normalHookCalls++ })
+      mod.registerShaderCompositorHook(hookOnlyCanvas, () => { hookOnlyCalls++ })
+      mod.registerShaderCompositorHook(fallbackHookCanvas, () => { fallbackHookCalls++ })
+
+      env.showAll([strippedCanvas, normalCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(moduleBuilds, 2)
+      assert.equal(pipelineBuilds, 2)
+      assert.equal(submits, 2)
+      assert.equal(strippedHookCalls, 1)
+      assert.equal(normalHookCalls, 1)
+      assert.equal(hookOnlyCalls, 0)
+      assert.equal(fallbackHookCalls, 0)
+
+      // Strip data-kova-wgsl from strippedCanvas off-tree before ancestor removal is processed.
+      strippedCanvas.removeAttribute("data-kova-wgsl")
+      strippedCanvas.isConnected = false
+      normalCanvas.isConnected = false
+      hookOnlyCanvas.isConnected = false
+      env.mo.removeNodes([parent])
+
+      fallbackHookCanvas.isConnected = false
+      env.mo.removeNodes([fallbackParent])
+
+      assert.equal(env.io.unobserved.length, 2)
+      assert.ok(env.io.unobserved.includes(strippedCanvas))
+      assert.ok(env.io.unobserved.includes(normalCanvas))
+      assert.equal(env.ro.unobserved.length, 2)
+      assert.ok(env.ro.unobserved.includes(strippedCanvas))
+      assert.ok(env.ro.unobserved.includes(normalCanvas))
+      assert.equal(unconfigures, 2)
+      assert.equal(destroyedBuffers, 2)
+
+      // Subsequent frames must not render or invoke any torn-down hooks.
+      await env.stepFrame(48)
+      assert.equal(submits, 2)
+      assert.equal(strippedHookCalls, 1)
+      assert.equal(normalHookCalls, 1)
+
+      // Re-attaching hookOnlyCanvas and fallbackHookCanvas with WGSL must NOT fire their previously leaked hooks.
+      hookOnlyCanvas.setAttribute("data-kova-wgsl", firstSource)
+      hookOnlyCanvas.isConnected = true
+      fallbackHookCanvas.setAttribute("data-kova-wgsl", firstSource)
+      fallbackHookCanvas.isConnected = true
+      env.mo.addNodes([hookOnlyCanvas, fallbackHookCanvas])
+      env.showAll([hookOnlyCanvas, fallbackHookCanvas])
+      await env.stepFrame(64)
+      await env.stepFrame(80)
+
+      assert.equal(submits, 4)
+      assert.equal(hookOnlyCalls, 0, "descendant hook-only canvas must be purged on ancestor removal")
+      assert.equal(fallbackHookCalls, 0, "parentNode-walk descendant hook-only canvas must be purged on ancestor removal")
+      assert.deepEqual(env.errors, [])
+    },
+  )
+})
+
+test("batched transient records and detached addNodes never re-mount detached canvases or log spurious uniform errors", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let pipelineBuilds = 0
+  let submits = 0
+  let hookCalls = 0
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "transient"})}),
+    }),
+  })
+  const uniformBatchCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "uniform-batch"})}),
+    }),
+  })
+  const detachedCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "detached"})}),
+    }),
+  })
+  detachedCanvas.isConnected = false
+
+  const dev = makeMockDevice(1, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule = dev.createShaderModule.bind(dev)
+  dev.createShaderModule = arg => {
+    moduleBuilds++
+    return origModule(arg)
+  }
+  const origPipeline = dev.createRenderPipelineAsync.bind(dev)
+  dev.createRenderPipelineAsync = (...args) => {
+    pipelineBuilds++
+    return origPipeline(...args)
+  }
+
+  await withIsolatedShaderEnv(
+    [layerCanvas, uniformBatchCanvas],
+    async () => dev,
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=transient-batch-detached")
+      mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas, uniformBatchCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(env.io.observed.length, 2)
+      assert.equal(env.ro.observed.length, 2)
+      assert.equal(submits, 2)
+      assert.equal(hookCalls, 1)
+
+      // 1. Batched [removeNodes([layerCanvas]), attributes(layerCanvas, 'data-kova-wgsl')] while detached.
+      layerCanvas.isConnected = false
+      layerCanvas.setAttribute("data-kova-wgsl", secondSource)
+      env.mo.callback([
+        {type: "childList", removedNodes: [layerCanvas], addedNodes: []},
+        {type: "attributes", attributeName: "data-kova-wgsl", target: layerCanvas},
+      ])
+
+      // 2. addNodes([detachedCanvas]) while detached must not mount or observe.
+      env.mo.addNodes([detachedCanvas])
+
+      // 3. Batched invalid uniform update + data-kova-wgsl removal must tear down without logging uniform error.
+      uniformBatchCanvas.setAttribute("data-kova-uniforms", "not-hex")
+      uniformBatchCanvas.removeAttribute("data-kova-wgsl")
+      env.mo.callback([
+        {type: "attributes", attributeName: "data-kova-uniforms", target: uniformBatchCanvas},
+        {type: "attributes", attributeName: "data-kova-wgsl", target: uniformBatchCanvas},
+      ])
+
+      assert.equal(env.io.observed.length, 2, "detached canvases must not be observed by IntersectionObserver")
+      assert.equal(env.ro.observed.length, 2, "detached canvases must not be observed by ResizeObserver")
+      assert.deepEqual(env.io.unobserved, [layerCanvas, uniformBatchCanvas])
+      assert.deepEqual(env.ro.unobserved, [layerCanvas, uniformBatchCanvas])
+      assert.equal(unconfigures, 2)
+      assert.equal(destroyedBuffers, 2)
+
+      await env.stepFrame(48)
+      await env.stepFrame(64)
+      assert.equal(moduleBuilds, 2)
+      assert.equal(pipelineBuilds, 2)
+      assert.equal(submits, 2)
+      assert.equal(hookCalls, 1)
+      assert.deepEqual(env.errors, [], "batched uniform mutation on removed data-kova-wgsl must not log an error")
+    },
+  )
+})
+
+test("reparenting a connected canvas whose data-kova-wgsl was stripped tears down the stale layer", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let submits = 0
+  let hookCalls = 0
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "reparent-stripped"})}),
+    }),
+  })
+
+  const dev = makeMockDevice(1, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=reparent-stripped-wgsl")
+      mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(submits, 1)
+      assert.equal(hookCalls, 1)
+
+      // Strip data-kova-wgsl off-tree without an attributes record, then re-insert (isConnected === true).
+      layerCanvas.removeAttribute("data-kova-wgsl")
+      layerCanvas.isConnected = true
+      env.mo.callback([
+        {type: "childList", removedNodes: [layerCanvas], addedNodes: [layerCanvas]},
+      ])
+
+      assert.deepEqual(env.io.unobserved, [layerCanvas])
+      assert.deepEqual(env.ro.unobserved, [layerCanvas])
+      assert.equal(unconfigures, 1)
+      assert.equal(destroyedBuffers, 1)
+
+      await env.stepFrame(48)
+      assert.equal(submits, 1, "stripped moved canvas must not keep rendering stale shader")
+      assert.equal(hookCalls, 1, "stripped moved canvas must release compositor hook")
+      assert.deepEqual(env.errors, [])
+    },
+  )
+})
