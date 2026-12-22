@@ -4,13 +4,19 @@ package x.ui.story.offscreen
 import std.collections.{Vec}
 
 import x.ui.story.codec.{RgbaCanvas}
+import x.infra.render.frame_arena.{FrameScratch}
 import x.infra.headless.capture_provenance.{
     CaptureHonestyError,
     CaptureKind as EvidenceCaptureKind,
     NativeIslandHole,
     verify_capture_evidence_kind,
 }
-import x.infra.render.tape_pal.{pal_gpu_offscreen_probe, pal_gpu_offscreen_replay_rgba}
+import x.infra.render.tape_pal.{
+    pal_gpu_offscreen_probe,
+    pal_gpu_offscreen_replay_rgba_poll,
+    pal_gpu_offscreen_replay_rgba_start,
+}
+import x.pal.web_pal.{WEB_PAL_OK, WEB_PAL_PENDING}
 
 pub enum CaptureBackend { SoftwareReference, GpuOffscreen, Auto }
 pub enum CaptureKind {
@@ -46,6 +52,17 @@ pub struct OffscreenFrame {
     pub resolved_backend: CaptureBackend,
     pub actual_kind: CaptureKind,
     pub render_us: i64,
+}
+
+// Owns the canvas and replay inputs until the host ticket reaches completion.
+pub struct OffscreenCapturePending {
+    pub config: OffscreenConfig,
+    pub canvas: RgbaCanvas,
+    pub scratch: FrameScratch,
+    pub render_us: i64,
+    pub ticket: i32,
+    pub resolved_backend: CaptureBackend,
+    pub fallback_to_software: bool,
 }
 
 pub fn capture_software_canvas(canvas: RgbaCanvas, render_us: i64) -> OffscreenFrame {
@@ -110,23 +127,29 @@ fn frame_with_provenance(
     }
 }
 
-pub fn capture_offscreen_frame(
+pub fn capture_offscreen_frame_start(
     config: OffscreenConfig,
     canvas: RgbaCanvas,
     render_us: i64,
-) -> Result[OffscreenFrame, CaptureHonestyError] {
+    mut scratch: FrameScratch,
+) -> Result[OffscreenCapturePending, CaptureHonestyError] {
     let resolved_backend = resolve_capture_backend(config.backend) catch err { return Err(err) }
     if resolved_backend == CaptureBackend.GpuOffscreen {
         if config.tape_ptr == 0 || config.tape_len == 0 {
             if config.backend == CaptureBackend.Auto {
-                return Ok(frame_with_provenance(
-                    move canvas, render_us, config.backend, CaptureBackend.SoftwareReference,
-                    CaptureKind.SoftwareFallbackFromGpu,
-                ))
+                return Ok(OffscreenCapturePending {
+                    config: move config,
+                    canvas: move canvas,
+                    scratch: move scratch,
+                    render_us: render_us,
+                    ticket: 0,
+                    resolved_backend: CaptureBackend.SoftwareReference,
+                    fallback_to_software: true,
+                })
             }
             return Err(CaptureHonestyError.GpuReplayFailed)
         }
-        let replayed = pal_gpu_offscreen_replay_rgba(
+        let ticket = pal_gpu_offscreen_replay_rgba_start(
             canvas.pixels.ptr_addr(),
             builtin.lossy_to[u32](canvas.width),
             builtin.lossy_to[u32](canvas.height),
@@ -135,22 +158,70 @@ pub fn capture_offscreen_frame(
             config.anim_slots_ptr, config.slot_count,
             config.clip_rects_ptr, config.clip_count, config.clear_clips,
         )
-        if !replayed {
+        if ticket <= 0 {
             if config.backend == CaptureBackend.Auto {
-                return Ok(frame_with_provenance(
-                    move canvas, render_us, config.backend, CaptureBackend.SoftwareReference,
-                    CaptureKind.SoftwareFallbackFromGpu,
-                ))
+                return Ok(OffscreenCapturePending {
+                    config: move config,
+                    canvas: move canvas,
+                    scratch: move scratch,
+                    render_us: render_us,
+                    ticket: 0,
+                    resolved_backend: CaptureBackend.SoftwareReference,
+                    fallback_to_software: true,
+                })
             }
             return Err(CaptureHonestyError.GpuReplayFailed)
         }
-        let actual = gpu_offscreen_capture_kind()
-        return Ok(frame_with_provenance(
-            move canvas, render_us, config.backend, resolved_backend, actual,
-        ))
+        return Ok(OffscreenCapturePending {
+            config: move config,
+            canvas: move canvas,
+            scratch: move scratch,
+            render_us: render_us,
+            ticket: ticket,
+            resolved_backend: resolved_backend,
+            fallback_to_software: false,
+        })
     }
-    return Ok(frame_with_provenance(
-        move canvas, render_us, config.backend, CaptureBackend.SoftwareReference,
-        CaptureKind.SoftwareReference,
-    ))
+    return Ok(OffscreenCapturePending {
+        config: move config,
+        canvas: move canvas,
+        scratch: move scratch,
+        render_us: render_us,
+        ticket: 0,
+        resolved_backend: CaptureBackend.SoftwareReference,
+        fallback_to_software: false,
+    })
+}
+
+pub fn capture_offscreen_frame_poll(
+    mut pending: OffscreenCapturePending,
+) -> Result[Option[OffscreenFrame], CaptureHonestyError] {
+    if pending.ticket > 0 {
+        let poll_result = pal_gpu_offscreen_replay_rgba_poll(pending.ticket)
+        if poll_result == WEB_PAL_PENDING {
+            return Ok(None)
+        }
+        if poll_result != WEB_PAL_OK {
+            if !pending.fallback_to_software && pending.config.backend != CaptureBackend.Auto {
+                return Err(CaptureHonestyError.GpuReplayFailed)
+            }
+            pending.fallback_to_software = true
+            pending.resolved_backend = CaptureBackend.SoftwareReference
+        }
+    }
+    pending.scratch.end_frame()
+    let actual = if pending.fallback_to_software {
+        CaptureKind.SoftwareFallbackFromGpu
+    } else if pending.resolved_backend == CaptureBackend.GpuOffscreen {
+        gpu_offscreen_capture_kind()
+    } else {
+        CaptureKind.SoftwareReference
+    }
+    return Ok(Some(frame_with_provenance(
+        move pending.canvas,
+        pending.render_us,
+        pending.config.backend,
+        pending.resolved_backend,
+        actual,
+    )))
 }
