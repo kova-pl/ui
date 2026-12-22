@@ -415,6 +415,95 @@ function makeMockDevice(id, {onSubmit = () => {}, onCreateBuffer = null} = {}) {
   return dev
 }
 
+function makeContext() {
+  return {
+    configure() {},
+    unconfigure() {},
+    getCurrentTexture() {
+      return {createView: () => ({})}
+    },
+  }
+}
+
+test("static shader retries after a preparation pipeline failure", async () => {
+  const layerCanvas = new Canvas(firstSource, {contextFactory: makeContext})
+  const dev = makeMockDevice(1)
+  let pipelineAttempts = 0
+  dev.createRenderPipelineAsync = () => {
+    pipelineAttempts++
+    if (pipelineAttempts === 1) return Promise.reject(new Error("transient pipeline failure"))
+    return Promise.resolve({deviceId: 1})
+  }
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=static-prepare-failure")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(pipelineAttempts, 2)
+      assert.equal(errors.length, 1)
+    },
+  )
+})
+
+test("static shader retries after GPU device acquisition returns null", async () => {
+  const layerCanvas = new Canvas(firstSource, {contextFactory: makeContext})
+  const dev = makeMockDevice(1)
+  let deviceAttempts = 0
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => {
+      deviceAttempts++
+      return deviceAttempts === 1 ? null : dev
+    },
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=null-device-retry")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(deviceAttempts, 2)
+      assert.equal(errors.length, 0)
+    },
+  )
+})
+
+test("static shader retries after WebGPU context acquisition returns null", async () => {
+  let contextAttempts = 0
+  const layerCanvas = new Canvas(firstSource, {
+    contextFactory: () => {
+      contextAttempts++
+      return contextAttempts === 1 ? null : makeContext()
+    },
+  })
+  const dev = makeMockDevice(1)
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async ({stepFrame, showAll, errors}) => {
+      await import("../../web/runtime/kova-ui-shader.mjs?case=null-context-retry")
+      showAll([layerCanvas])
+
+      await stepFrame(16)
+      await stepFrame(32)
+      await stepFrame(48)
+
+      assert.equal(contextAttempts, 2)
+      assert.equal(errors.length, 0)
+    },
+  )
+})
+
 test("in-place data-kova-wgsl updates rebuild the WebGPU pipeline", async () => {
   await import("../../web/runtime/kova-ui-shader.mjs")
 
