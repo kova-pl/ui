@@ -42,9 +42,8 @@ bool build_vertices(const std::vector<KovaGpuTapeRect>& rects, std::vector<Metal
 }
 }
 
-extern "C" bool kova_pal_gpu_offscreen_probe(void) {
-    return MTLCreateSystemDefaultDevice() != nil;
-}
+extern "C" bool kova_pal_gpu_offscreen_probe(void) { return MTLCreateSystemDefaultDevice() != nil; }
+extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) { return 3; }
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
     uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
