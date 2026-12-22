@@ -19,6 +19,7 @@ import {
   replayTapeCanvas2d, createWebSurfaceManager,
 } from '../../web/runtime/kova-ui-surface.mjs'
 import { resetSharedGpuDevice, getSharedGpuDevice, createCustomShaderLayer } from '../../web/runtime/kova-ui-shader.mjs'
+import { executeRtp2Tape } from '../../web/runtime/kova-ui-canvas.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '../..')
@@ -2733,5 +2734,531 @@ test('applyBackingSize early-returns on identical resize and ResizeObserver keep
   assert.equal(mgr.resizeSurface(created.handle, NaN, 300, 2), -2)
   assert.equal(mgr.resizeSurface(created.handle, 400, Infinity, 2), -2)
   assert.equal(mgr.resizeSurface(created.handle, 400, 300, NaN), -2)
+  mgr.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// Test 32: Non-device.lost getCurrentTexture() exception releases all GPU resources and recovers to Active
+// ---------------------------------------------------------------------------
+
+test('non-device.lost getCurrentTexture exception releases all GPU resources, recovers to Active with full repaint, and fences duplicate epoch bumps', async () => {
+  resetSharedGpuDevice()
+  const trackedByDevice = new Map()
+  const mockGpu = createMockWebGpuEnv()
+
+  // Wrap requestAdapter so every created device tracks live buffers & textures
+  const origRequestAdapter = mockGpu.env.navigator.gpu.requestAdapter
+  mockGpu.env.navigator.gpu.requestAdapter = async () => {
+    const adapter = await origRequestAdapter()
+    const origRequestDevice = adapter.requestDevice
+    return {
+      ...adapter,
+      async requestDevice() {
+        const dev = await origRequestDevice()
+        const live = { buffers: new Set(), textures: new Set() }
+        trackedByDevice.set(dev, live)
+        const origCreateBuffer = dev.createBuffer.bind(dev)
+        dev.createBuffer = (desc) => {
+          const buf = origCreateBuffer(desc)
+          live.buffers.add(buf)
+          const origDestroy = buf.destroy.bind(buf)
+          buf.destroy = () => { live.buffers.delete(buf); origDestroy() }
+          return buf
+        }
+        const origCreateTexture = dev.createTexture.bind(dev)
+        dev.createTexture = (desc) => {
+          const tex = origCreateTexture(desc)
+          live.textures.add(tex)
+          const origDestroy = tex.destroy.bind(tex)
+          tex.destroy = () => { live.textures.delete(tex); origDestroy() }
+          return tex
+        }
+        return dev
+      },
+    }
+  }
+
+  let failGetCurrentTexture = false
+  let unconfigureCount = 0
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext(kind) {
+      if (kind !== 'webgpu') return null
+      if (!this._ctx) {
+        this._ctx = {
+          configure(cfg) { this._cfg = cfg },
+          unconfigure() { unconfigureCount++; this._cfg = null },
+          getCurrentTexture() {
+            if (failGetCurrentTexture) {
+              failGetCurrentTexture = false
+              throw new Error('simulated non-device.lost swapchain getCurrentTexture failure')
+            }
+            return { createView: () => ({ swapchain: true }) }
+          },
+        }
+      }
+      return this._ctx
+    },
+  }
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, autoRecover: true })
+  const created = await mgr.createSurfaceAsync({ canvas, logicalW: 200, logicalH: 120, dpr: 1 })
+  assert.equal(created.ok, true)
+  const s = created.surface
+  const dev1 = s.gpu.device
+  const live1 = trackedByDevice.get(dev1)
+
+  // Attach a custom shader layer so we verify custom layer GPU resources are also freed
+  const shaderRes = await mgr.attachCustomShaderLayer(created.handle, {
+    source: '@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }',
+  })
+  assert.equal(shaderRes.ok, true)
+  assert.ok(live1.buffers.size >= 3, 'dev1 must hold globalsBuffer, instanceBuffer, and custom shader uniform buffer')
+  assert.ok(live1.textures.size >= 2, 'dev1 must hold atlas texture and backing texture')
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_FILL_COLOR, [0.2, 0.7, 0.4, 1.0])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [10, 10, 80, 40])
+  tb.emit(OP_FILL, [0], 0)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+  mgr.submitDecodedTape(created.handle, 1n, ops)
+  assert.equal(mgr.presentFrame(created.handle, 1n).status, FramePresentStatus.Presented)
+  assert.equal(s.needsFullRepaint, false)
+  const submitsBefore = mockGpu.stats.submits
+  const epochBefore = mgr.gpuEpoch
+
+  // Trigger non-device.lost getCurrentTexture() exception (dev1.lost never fires!)
+  failGetCurrentTexture = true
+  mgr.submitDecodedTape(created.handle, 2n, ops, [{ x: 0, y: 0, w: 20, h: 20 }])
+  const dropped = mgr.presentFrame(created.handle, 2n)
+  assert.equal(dropped.status, FramePresentStatus.Dropped)
+  assert.equal(dropped.code, -6, 'presentFrame catch must return WEB_PAL_ERR_DEVICE_LOST')
+  assert.equal(s.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(s.needsFullRepaint, true, 'present failure must force full repaint on recovery')
+  assert.equal(unconfigureCount, 1, 'old WebGPU context must be unconfigured on present failure')
+  assert.equal(live1.buffers.size, 0, 'all old-device buffers (globals, instances, custom layer) must be destroyed')
+  assert.equal(live1.textures.size, 0, 'all old-device textures (atlas, backing) must be destroyed')
+
+  // Allow automatic recovery to complete
+  await flushMicrotasks(12)
+  assert.equal(s.phase, SurfaceSlotPhase.Active, 'surface must automatically recover back to Active')
+  assert.equal(s.stats.recoveries, 1)
+  assert.equal(mgr.gpuEpoch, epochBefore + 1, 'recovery must advance gpuEpoch exactly once')
+  assert.notEqual(s.gpu.device, dev1, 'surface must be bound to a fresh GPUDevice')
+  assert.equal(s.needsFullRepaint, false, 'recovery must complete full repaint of lastOps')
+  assert.equal(mockGpu.stats.submits, submitsBefore + 1, 'recovery must replay retained frame')
+  assert.equal(s.customLayers.length, 1)
+  assert.ok(s.customLayers[0].gpuLayer, 'custom shader layer must be rebuilt on recovered device')
+
+  // Even if old dev1 later fires device.lost, epoch must NOT bump a second time
+  dev1.destroy()
+  await flushMicrotasks(6)
+  assert.equal(mgr.gpuEpoch, epochBefore + 1, 'late device.lost from already-recovered device must not bump epoch again')
+  assert.equal(s.phase, SurfaceSlotPhase.Active)
+
+  const dev2 = s.gpu.device
+  mgr.dispose()
+  assert.equal(trackedByDevice.get(dev2).buffers.size, 0, 'dispose must release all recovered-device buffers')
+  assert.equal(trackedByDevice.get(dev2).textures.size, 0, 'dispose must release all recovered-device textures')
+})
+
+// ---------------------------------------------------------------------------
+// Test 33: OP_PUSH_LINEAR_MASK + OP_COLOR_STOP + OP_POP_MASK on WebGPU SDF & Canvas2D
+// ---------------------------------------------------------------------------
+
+function createRichSoftwareCanvas2d(width, height) {
+  const pixels = new Uint8ClampedArray(width * height * 4)
+  const stack = []
+  let st = {
+    m: [1, 0, 0, 1, 0, 0],
+    clip: { x0: 0, y0: 0, x1: width, y1: height },
+    fillStyle: 'rgba(0,0,0,1)',
+    strokeStyle: 'rgba(0,0,0,1)',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    lineWidth: 1,
+    shadowColor: 'rgba(0,0,0,0)',
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+  }
+  let pathRect = null
+
+  function parseCss(css) {
+    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/.exec(String(css))
+    if (!m) return [0, 0, 0, 0]
+    return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255, m[4] !== undefined ? Number(m[4]) : 1]
+  }
+
+  function sampleFill(fillStyle, px, py) {
+    if (fillStyle && fillStyle._isLinearGrad) {
+      const { x0, y0, x1, y1, stops } = fillStyle
+      if (!stops.length) return [0, 0, 0, 0]
+      const sorted = stops.slice().sort((a, b) => a.offset - b.offset)
+      const dx = x1 - x0, dy = y1 - y0, dn = dx * dx + dy * dy
+      const t = dn <= 1e-8 ? 0 : Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / dn))
+      if (sorted.length === 1 || t <= sorted[0].offset) return sorted[0].rgba
+      const last = sorted[sorted.length - 1]
+      if (t >= last.offset) return last.rgba
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i], b = sorted[i + 1]
+        if (t >= a.offset && t <= b.offset) {
+          const f = b.offset > a.offset ? (t - a.offset) / (b.offset - a.offset) : 1
+          return [
+            a.rgba[0] + (b.rgba[0] - a.rgba[0]) * f,
+            a.rgba[1] + (b.rgba[1] - a.rgba[1]) * f,
+            a.rgba[2] + (b.rgba[2] - a.rgba[2]) * f,
+            a.rgba[3] + (b.rgba[3] - a.rgba[3]) * f,
+          ]
+        }
+      }
+      return last.rgba
+    }
+    return parseCss(fillStyle)
+  }
+
+  function mulM(p, q) {
+    return [
+      p[0] * q[0] + p[2] * q[1], p[1] * q[0] + p[3] * q[1],
+      p[0] * q[2] + p[2] * q[3], p[1] * q[2] + p[3] * q[3],
+      p[0] * q[4] + p[2] * q[5] + p[4], p[1] * q[4] + p[3] * q[5] + p[5],
+    ]
+  }
+
+  const canvas = { width, height, pixels }
+  const ctx = {
+    canvas,
+    get fillStyle() { return st.fillStyle },
+    set fillStyle(v) { st.fillStyle = v },
+    get strokeStyle() { return st.strokeStyle },
+    set strokeStyle(v) { st.strokeStyle = v },
+    get globalAlpha() { return st.globalAlpha },
+    set globalAlpha(v) { st.globalAlpha = v },
+    get globalCompositeOperation() { return st.globalCompositeOperation },
+    set globalCompositeOperation(v) { st.globalCompositeOperation = v },
+    get lineWidth() { return st.lineWidth },
+    set lineWidth(v) { st.lineWidth = v },
+    get shadowColor() { return st.shadowColor },
+    set shadowColor(v) { st.shadowColor = v },
+    get shadowBlur() { return st.shadowBlur },
+    set shadowBlur(v) { st.shadowBlur = v },
+    get shadowOffsetX() { return st.shadowOffsetX },
+    set shadowOffsetX(v) { st.shadowOffsetX = v },
+    get shadowOffsetY() { return st.shadowOffsetY },
+    set shadowOffsetY(v) { st.shadowOffsetY = v },
+    save() { stack.push({ ...st, m: st.m.slice(), clip: { ...st.clip } }) },
+    restore() { if (stack.length) st = stack.pop() },
+    setTransform(a, b, c, d, e, f) { st.m = [a, b, c, d, e, f] },
+    getTransform() { return { a: st.m[0], b: st.m[1], c: st.m[2], d: st.m[3], e: st.m[4], f: st.m[5] } },
+    translate(x, y) { st.m = mulM(st.m, [1, 0, 0, 1, x, y]) },
+    scale(x, y) { st.m = mulM(st.m, [x, 0, 0, y, 0, 0]) },
+    transform(a, b, c, d, e, f) { st.m = mulM(st.m, [a, b, c, d, e, f]) },
+    rotate() {},
+    createLinearGradient(x0, y0, x1, y1) {
+      const gx0 = st.m[0] * x0 + st.m[2] * y0 + st.m[4]
+      const gy0 = st.m[1] * x0 + st.m[3] * y0 + st.m[5]
+      const gx1 = st.m[0] * x1 + st.m[2] * y1 + st.m[4]
+      const gy1 = st.m[1] * x1 + st.m[3] * y1 + st.m[5]
+      const g = { _isLinearGrad: true, x0: gx0, y0: gy0, x1: gx1, y1: gy1, stops: [] }
+      g.addColorStop = (offset, css) => { g.stops.push({ offset, rgba: parseCss(css) }) }
+      return g
+    },
+    beginPath() { pathRect = null },
+    rect(x, y, w, h) {
+      const x0 = st.m[0] * x + st.m[2] * y + st.m[4]
+      const y0 = st.m[1] * x + st.m[3] * y + st.m[5]
+      const x1 = st.m[0] * (x + w) + st.m[2] * (y + h) + st.m[4]
+      const y1 = st.m[1] * (x + w) + st.m[3] * (y + h) + st.m[5]
+      pathRect = { x0: Math.min(x0, x1), y0: Math.min(y0, y1), x1: Math.max(x0, x1), y1: Math.max(y0, y1) }
+    },
+    roundRect(x, y, w, h) { this.rect(x, y, w, h) },
+    clip() {
+      if (!pathRect) return
+      st.clip = {
+        x0: Math.max(st.clip.x0, pathRect.x0), y0: Math.max(st.clip.y0, pathRect.y0),
+        x1: Math.min(st.clip.x1, pathRect.x1), y1: Math.min(st.clip.y1, pathRect.y1),
+      }
+    },
+    clearRect(x, y, w, h) {
+      this.rect(x, y, w, h)
+      const x0 = Math.max(0, Math.floor(Math.max(st.clip.x0, pathRect.x0)))
+      const y0 = Math.max(0, Math.floor(Math.max(st.clip.y0, pathRect.y0)))
+      const x1 = Math.min(width, Math.ceil(Math.min(st.clip.x1, pathRect.x1)))
+      const y1 = Math.min(height, Math.ceil(Math.min(st.clip.y1, pathRect.y1)))
+      for (let py = y0; py < y1; py++) {
+        for (let px = x0; px < x1; px++) {
+          const i = (py * width + px) * 4
+          pixels[i] = pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = 0
+        }
+      }
+    },
+    fill() {
+      if (!pathRect) return
+      const x0 = Math.max(0, Math.floor(Math.max(st.clip.x0, pathRect.x0)))
+      const y0 = Math.max(0, Math.floor(Math.max(st.clip.y0, pathRect.y0)))
+      const x1 = Math.min(width, Math.ceil(Math.min(st.clip.x1, pathRect.x1)))
+      const y1 = Math.min(height, Math.ceil(Math.min(st.clip.y1, pathRect.y1)))
+      const op = st.globalCompositeOperation
+      for (let py = y0; py < y1; py++) {
+        for (let px = x0; px < x1; px++) {
+          const [r, g, b, rawA] = sampleFill(st.fillStyle, px + 0.5, py + 0.5)
+          const a = rawA * st.globalAlpha
+          const i = (py * width + px) * 4
+          if (op === 'destination-in') {
+            pixels[i] = Math.round(pixels[i] * a)
+            pixels[i + 1] = Math.round(pixels[i + 1] * a)
+            pixels[i + 2] = Math.round(pixels[i + 2] * a)
+            pixels[i + 3] = Math.round(pixels[i + 3] * a)
+          } else {
+            const inv = 1 - a
+            pixels[i] = Math.round((r * a + (pixels[i] / 255) * inv) * 255)
+            pixels[i + 1] = Math.round((g * a + (pixels[i + 1] / 255) * inv) * 255)
+            pixels[i + 2] = Math.round((b * a + (pixels[i + 2] / 255) * inv) * 255)
+            pixels[i + 3] = Math.round((a + (pixels[i + 3] / 255) * inv) * 255)
+          }
+        }
+      }
+    },
+    fillRect(x, y, w, h) { this.beginPath(); this.rect(x, y, w, h); this.fill() },
+    drawImage(srcCanvas, dx = 0, dy = 0, dw = srcCanvas.width, dh = srcCanvas.height) {
+      const sp = srcCanvas.pixels
+      const sw = srcCanvas.width, sh = srcCanvas.height
+      const x0 = Math.max(0, Math.floor(Math.max(st.clip.x0, dx)))
+      const y0 = Math.max(0, Math.floor(Math.max(st.clip.y0, dy)))
+      const x1 = Math.min(width, Math.ceil(Math.min(st.clip.x1, dx + dw)))
+      const y1 = Math.min(height, Math.ceil(Math.min(st.clip.y1, dy + dh)))
+      const ga = st.globalAlpha
+      for (let py = y0; py < y1; py++) {
+        const sy = Math.min(sh - 1, Math.max(0, Math.floor(((py - dy) / dh) * sh)))
+        for (let px = x0; px < x1; px++) {
+          const sx = Math.min(sw - 1, Math.max(0, Math.floor(((px - dx) / dw) * sw)))
+          const si = (sy * sw + sx) * 4
+          const sa = (sp[si + 3] / 255) * ga
+          const sr = (sp[si] / 255) * ga
+          const sg = (sp[si + 1] / 255) * ga
+          const sb = (sp[si + 2] / 255) * ga
+          const di = (py * width + px) * 4
+          const inv = 1 - sa
+          pixels[di] = Math.round((sr + (pixels[di] / 255) * inv) * 255)
+          pixels[di + 1] = Math.round((sg + (pixels[di + 1] / 255) * inv) * 255)
+          pixels[di + 2] = Math.round((sb + (pixels[di + 2] / 255) * inv) * 255)
+          pixels[di + 3] = Math.round((sa + (pixels[di + 3] / 255) * inv) * 255)
+        }
+      }
+    },
+    stroke() {},
+    closePath() {},
+  }
+  canvas.getContext = (k) => (k === '2d' ? ctx : null)
+  return canvas
+}
+
+test('OP_PUSH_LINEAR_MASK + OP_COLOR_STOP + OP_POP_MASK composites via temporary target in WebGPU and destination-in in Canvas2D', async () => {
+  const tb = new TapeBuilder()
+  // Mask from x=0 (alpha=1) -> x=50 (alpha=0.5) -> x=100 (alpha=0)
+  tb.emit(OP_PUSH_LINEAR_MASK, [0, 0, 100, 0])
+  tb.emit(OP_COLOR_STOP, [0.0, 1, 1, 1, 1.0])
+  tb.emit(OP_COLOR_STOP, [0.5, 1, 1, 1, 0.5])
+  tb.emit(OP_COLOR_STOP, [1.0, 1, 1, 1, 0.0])
+  // Overlapping red [0..100) and blue [25..75) inside mask group
+  tb.emit(OP_FILL_COLOR, [1, 0, 0, 1])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [0, 0, 100, 40])
+  tb.emit(OP_FILL, [0], 0)
+  tb.emit(OP_FILL_COLOR, [0, 0, 1, 1])
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [25, 0, 50, 40])
+  tb.emit(OP_FILL, [0], 0)
+  tb.emit(OP_POP_MASK)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+
+  // 1. Canvas2D fallback executes real destination-in linear gradient mask
+  const softEnv = {
+    OffscreenCanvas: class { constructor(w, h) { return createRichSoftwareCanvas2d(w, h) } },
+  }
+  const c2dCanvas = createRichSoftwareCanvas2d(100, 40)
+  replayTapeCanvas2d(c2dCanvas.getContext('2d'), ops, 100, 40, 1, null, softEnv)
+
+  const pxAt = (x, y) => {
+    const i = (y * 100 + x) * 4
+    return [c2dCanvas.pixels[i], c2dCanvas.pixels[i + 1], c2dCanvas.pixels[i + 2], c2dCanvas.pixels[i + 3]]
+  }
+  // At x=0 (red, mask alpha ~1.0): full red
+  const leftPx = pxAt(0, 20)
+  assert.ok(leftPx[0] >= 250 && leftPx[3] >= 250, `expected opaque red at x=0, got ${leftPx}`)
+  // At x=50 (overlap blue over red, mask alpha ~0.5): blue only, NO red bleed, alpha ~128!
+  const midPx = pxAt(50, 20)
+  assert.equal(midPx[0], 0, 'overlapping red beneath blue must not bleed through linear mask group')
+  assert.ok(Math.abs(midPx[2] - 128) <= 3, `expected blue ~128 at x=50, got ${midPx}`)
+  assert.ok(Math.abs(midPx[3] - 128) <= 3, `expected alpha ~128 at x=50, got ${midPx}`)
+  // At x=99 (red, mask alpha ~0.0): nearly transparent
+  const rightPx = pxAt(99, 20)
+  assert.ok(rightPx[3] <= 5, `expected near-zero alpha at x=99, got ${rightPx}`)
+
+  // 2. WebGPU SDF compiles mask group commands and renders via temporary render target with 0 leaked temp resources
+  const built = buildSdfInstancesFromTape(ops, 100, 40, 1)
+  assert.equal(built.hasMaskGroups, true)
+  assert.equal(built.instances.length, 2)
+  assert.deepEqual(built.commands.map(c => c.type), ['pushMask', 'draw', 'popMask'])
+  assert.equal(built.commands[0].mask.stops.length, 3)
+
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const tempLive = { buffers: new Set(), textures: new Set() }
+  const origReqAdapter = mockGpu.env.navigator.gpu.requestAdapter
+  mockGpu.env.navigator.gpu.requestAdapter = async () => {
+    const adapter = await origReqAdapter()
+    const origReqDev = adapter.requestDevice
+    return {
+      ...adapter,
+      async requestDevice() {
+        const dev = await origReqDev()
+        const origCB = dev.createBuffer.bind(dev)
+        dev.createBuffer = (desc) => {
+          const b = origCB(desc); tempLive.buffers.add(b)
+          const od = b.destroy.bind(b); b.destroy = () => { tempLive.buffers.delete(b); od() }
+          return b
+        }
+        const origCT = dev.createTexture.bind(dev)
+        dev.createTexture = (desc) => {
+          const t = origCT(desc); tempLive.textures.add(t)
+          const od = t.destroy.bind(t); t.destroy = () => { tempLive.textures.delete(t); od() }
+          return t
+        }
+        return dev
+      },
+    }
+  }
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true })
+  const created = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 40, dpr: 1 })
+  const baseBufCount = tempLive.buffers.size
+  const baseTexCount = tempLive.textures.size
+
+  mgr.submitDecodedTape(created.handle, 1n, ops)
+  const receipt = mgr.presentFrame(created.handle, 1n)
+  assert.equal(receipt.status, FramePresentStatus.Presented)
+  // Must have created a temporary render pass for the mask target AND a composite pass back to root
+  assert.ok(mockGpu.stats.renderPasses.length >= 3, `expected root + mask target + composite passes, got ${mockGpu.stats.renderPasses.length}`)
+  // Temporary mask texture & uniform buffer must be destroyed immediately after submit
+  assert.equal(tempLive.buffers.size, baseBufCount, 'temporary mask uniform buffer must not leak after presentFrame')
+  assert.equal(tempLive.textures.size, baseTexCount, 'temporary mask render target texture must not leak after presentFrame')
+  mgr.dispose()
+  assert.equal(tempLive.buffers.size, 0)
+  assert.equal(tempLive.textures.size, 0)
+})
+
+// ---------------------------------------------------------------------------
+// Test 34: executeRtp2Tape PushOpacity(0.5) composites two overlapping rectangles as a single group
+// ---------------------------------------------------------------------------
+
+test('executeRtp2Tape PushOpacity(0.5) renders overlapping rectangles to offscreen group without double-blending', () => {
+  // Build RTP2 binary tape: PushOpacity(0.5), FillRect(red 0..50), FillRect(blue 20..70), PopOpacity
+  const parts = []
+  let opCount = 0
+  const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b) }
+  const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); parts.push(b) }
+  const fillRect = (x, y, w, h, rgba) => { u32(3); f32(x); f32(y); f32(w); f32(h); u32(rgba); f32(0); opCount++ }
+  const pushOpacity = (a) => { u32(6); f32(a); opCount++ }
+  const popOpacity = () => { u32(7); opCount++ }
+
+  pushOpacity(0.5)
+  fillRect(0, 0, 50, 40, 0xFF0000FF)
+  fillRect(20, 0, 50, 40, 0x0000FFFF)
+  popOpacity()
+
+  const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
+  const tape = new Uint8Array(8 + bodyLen)
+  const dv = new DataView(tape.buffer)
+  dv.setUint32(0, 0x52545032, true)
+  dv.setUint32(4, opCount, true)
+  let off = 8
+  for (const p of parts) { tape.set(p, off); off += p.byteLength }
+
+  const env = {
+    OffscreenCanvas: class { constructor(w, h) { return createRichSoftwareCanvas2d(w, h) } },
+  }
+  const mainCanvas = createRichSoftwareCanvas2d(80, 40)
+  executeRtp2Tape(mainCanvas.getContext('2d'), tape, env)
+
+  const pxAt = (x, y) => {
+    const i = (y * 80 + x) * 4
+    return [mainCanvas.pixels[i], mainCanvas.pixels[i + 1], mainCanvas.pixels[i + 2], mainCanvas.pixels[i + 3]]
+  }
+  // Red-only region [0..20): premultiplied (128, 0, 0, 128)
+  const redOnly = pxAt(10, 20)
+  assert.ok(Math.abs(redOnly[0] - 128) <= 1 && redOnly[2] === 0 && Math.abs(redOnly[3] - 128) <= 1, `unexpected red-only pixel: ${redOnly}`)
+
+  // Overlap region [20..50): blue completely replaces red inside offscreen group -> composited ONCE at 0.5 -> (0, 0, 128, 128)
+  // (Double-blending bug would produce red=64, blue=128, alpha=191!)
+  const overlap = pxAt(35, 20)
+  assert.equal(overlap[0], 0, `overlap region must not double-blend red beneath blue, got ${overlap}`)
+  assert.ok(Math.abs(overlap[2] - 128) <= 1, `overlap blue must be ~128, got ${overlap}`)
+  assert.ok(Math.abs(overlap[3] - 128) <= 1, `overlap alpha must be ~128 (0.5), not 191 (0.75), got ${overlap}`)
+
+  // Blue-only region [50..70): premultiplied (0, 0, 128, 128)
+  const blueOnly = pxAt(60, 20)
+  assert.ok(blueOnly[0] === 0 && Math.abs(blueOnly[2] - 128) <= 1 && Math.abs(blueOnly[3] - 128) <= 1, `unexpected blue-only pixel: ${blueOnly}`)
+})
+
+// ---------------------------------------------------------------------------
+// Test 35: Synchronous device.destroy() + presentFrame() race bumps epoch once and zeroes old GPU resources
+// ---------------------------------------------------------------------------
+
+test('synchronous device.destroy() followed by presentFrame() shares single recovery transaction and zeroes old resources', async () => {
+  resetSharedGpuDevice()
+  const trackedByDevice = new Map()
+  const mockGpu = createMockWebGpuEnv()
+  const origReqAdapter = mockGpu.env.navigator.gpu.requestAdapter
+  mockGpu.env.navigator.gpu.requestAdapter = async () => {
+    const adapter = await origReqAdapter()
+    const origReqDev = adapter.requestDevice
+    return {
+      ...adapter,
+      async requestDevice() {
+        const dev = await origReqDev()
+        const live = { buffers: new Set(), textures: new Set() }
+        trackedByDevice.set(dev, live)
+        const origCB = dev.createBuffer.bind(dev)
+        dev.createBuffer = (desc) => {
+          const b = origCB(desc); live.buffers.add(b)
+          const od = b.destroy.bind(b); b.destroy = () => { live.buffers.delete(b); od() }
+          return b
+        }
+        const origCT = dev.createTexture.bind(dev)
+        dev.createTexture = (desc) => {
+          const t = origCT(desc); live.textures.add(t)
+          const od = t.destroy.bind(t); t.destroy = () => { live.textures.delete(t); od() }
+          return t
+        }
+        return dev
+      },
+    }
+  }
+
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, autoRecover: true })
+  const s1 = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
+  const s2 = await mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 160, logicalH: 120, dpr: 1 })
+  const dev1 = s1.surface.gpu.device
+  const live1 = trackedByDevice.get(dev1)
+  const epochBefore = mgr.gpuEpoch
+
+  // Destroy device synchronously, then immediately call presentFrame BEFORE device.lost microtask fires
+  dev1.destroy()
+  const dropped = mgr.presentFrame(s1.handle, 1n)
+  assert.equal(dropped.status, FramePresentStatus.Dropped)
+  assert.equal(live1.buffers.size, 0, 'all buffers across both surfaces on lost dev1 must be freed immediately')
+  assert.equal(live1.textures.size, 0, 'all textures across both surfaces on lost dev1 must be freed immediately')
+
+  // Flush microtasks so both device.lost listener and recovery finish
+  await flushMicrotasks(12)
+  assert.equal(mgr.gpuEpoch, epochBefore + 1, 'presentFrame catch + device.lost listener must advance gpuEpoch only once')
+  assert.equal(mockGpu.stats.devicesCreated, 2, 'must rebuild shared GPUDevice only once')
+  assert.equal(s1.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(s2.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(s1.surface.gpu.device, s2.surface.gpu.device)
+  assert.notEqual(s1.surface.gpu.device, dev1)
   mgr.dispose()
 })

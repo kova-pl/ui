@@ -157,6 +157,34 @@ return vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),0.0,1.0);
 return vec4f(0.0);
 }`.trim()
 
+const MASK_COMPOSITE_WGSL = `struct MaskParams{
+viewport:vec2f,_p0:vec2f,
+p0:vec2f,p1:vec2f,
+clip:vec4f,
+lut:array<vec4f,64>,
+};
+@group(0)@binding(0)var<uniform> m:MaskParams;
+@group(0)@binding(1)var src_tex:texture_2d<f32>;
+@group(0)@binding(2)var src_smp:sampler;
+@vertex fn vs_mask(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{
+let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
+return vec4f(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0),0.0,1.0);
+}
+@fragment fn fs_mask(@builtin(position)pos:vec4f)->@location(0)vec4f{
+if(pos.x<m.clip.x||pos.y<m.clip.y||pos.x>m.clip.x+m.clip.z||pos.y>m.clip.y+m.clip.w){discard;}
+let uv=pos.xy/max(m.viewport,vec2f(1.0));
+let src=textureSample(src_tex,src_smp,uv);
+let d=m.p1-m.p0;
+let dn=max(dot(d,d),1e-6);
+let t=clamp(dot(pos.xy-m.p0,d)/dn,0.0,1.0);
+let fi=t*255.0;
+let i0=u32(floor(fi));
+let i1=min(i0+1u,255u);
+let a0=m.lut[i0>>2u][i0&3u];
+let a1=m.lut[i1>>2u][i1&3u];
+return src*mix(a0,a1,fi-f32(i0));
+}`.trim()
+
 const UTF8_DEC = new TextDecoder('utf-8', { fatal: true })
 const fin = Number.isFinite
 const isNonNegInt = v => Number.isInteger(v) && v >= 0
@@ -169,6 +197,7 @@ const getTexUsage = e => e?.GPUTextureUsage ?? globalThis.GPUTextureUsage ?? { C
 const getBufUsage = e => e?.GPUBufferUsage ?? globalThis.GPUBufferUsage ?? { UNIFORM: 64, STORAGE: 128, COPY_DST: 8 }
 const pipelineCache = new WeakMap()
 const clearPipelineCache = new WeakMap()
+const maskPipelineCache = new WeakMap()
 
 function getOrCreateDamageClearPipeline(device, format) {
   if (!device || typeof device.createRenderPipeline !== 'function') return null
@@ -190,6 +219,56 @@ function getOrCreateDamageClearPipeline(device, format) {
   }
   byFormat.set(format, pipeline)
   return pipeline
+}
+
+function getOrCreateMaskCompositePipeline(device, format, env = globalThis) {
+  if (!device || typeof device.createRenderPipeline !== 'function' || typeof device.createBindGroupLayout !== 'function') return null
+  let byFormat = maskPipelineCache.get(device)
+  if (byFormat && byFormat.has(format)) return byFormat.get(format)
+  const module = device.createShaderModule({ code: MASK_COMPOSITE_WGSL })
+  const GpuStage = env?.GPUShaderStage ?? globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2 }
+  const bindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GpuStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GpuStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GpuStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  })
+  const layout = typeof device.createPipelineLayout === 'function'
+    ? device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
+    : 'auto'
+  const blend = (() => { const b = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }; return { color: b, alpha: b } })()
+  const pipeline = device.createRenderPipeline({
+    layout,
+    vertex: { module, entryPoint: 'vs_mask' },
+    fragment: { module, entryPoint: 'fs_mask', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  })
+  const entry = { bindGroupLayout, pipeline }
+  if (!byFormat) {
+    byFormat = new Map()
+    maskPipelineCache.set(device, byFormat)
+  }
+  byFormat.set(format, entry)
+  return entry
+}
+
+function evaluateLinearMaskAlpha(stops, t) {
+  if (!stops || !stops.length) return 0
+  const ct = clamp01(t)
+  const sorted = stops.length > 1 ? stops.slice().sort((a, b) => a.offset - b.offset) : stops
+  if (sorted.length === 1 || ct <= clamp01(sorted[0].offset)) return clamp01(sorted[0].color[3])
+  const last = sorted[sorted.length - 1]
+  if (ct >= clamp01(last.offset)) return clamp01(last.color[3])
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i], b = sorted[i + 1]
+    const oa = clamp01(a.offset), ob = clamp01(b.offset)
+    if (ct >= oa && ct <= ob) {
+      const f = ob > oa ? (ct - oa) / (ob - oa) : 1
+      return clamp01(a.color[3] + (b.color[3] - a.color[3]) * f)
+    }
+  }
+  return clamp01(last.color[3])
 }
 
 function premultiplyRgba8(rgba, byteLen) {
@@ -681,12 +760,23 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
 
   let st = makeState()
   const stack = []
+  const maskStack = []
+  const commands = []
+  let runStart = 0
+  let hasMaskGroups = false
   let pathCmds = []
   let pathIsSimpleRect = null // { x, y, w, h, r }
   let pathIsComplex = false
   let lastGradTarget = 0
   let complexRasterCount = 0
   let atlasOverflow = false
+
+  const flushDrawRun = () => {
+    if (instances.length > runStart) {
+      commands.push({ type: 'draw', start: runStart, count: instances.length - runStart })
+      runStart = instances.length
+    }
+  }
 
   const pushInst = (rect, clip, color0, color1, params, uvRect, gradVec, extra) => {
     instances.push({ rect, clip, color0, color1, params, uvRect, gradVec, extra })
@@ -844,7 +934,9 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       }
       case OP_COLOR_STOP: {
         const col = op.color ? op.color.slice() : [a[1], a[2], a[3], a[4]]
-        const target = lastGradTarget === 2 ? st.strokeGrad : lastGradTarget === 1 ? st.fillGrad : null
+        const target = lastGradTarget === 3
+          ? (maskStack.length ? maskStack[maskStack.length - 1].mask : null)
+          : lastGradTarget === 2 ? st.strokeGrad : lastGradTarget === 1 ? st.fillGrad : null
         if (target) target.stops.push({ offset: a[0], color: col })
         break
       }
@@ -962,17 +1054,37 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
         pushAtlasInst(res, r.x, r.y, instW, instH)
         break
       }
-      case OP_PUSH_LINEAR_MASK:
-        stack.push(cloneState(st))
+      case OP_PUSH_LINEAR_MASK: {
+        flushDrawRun()
+        const [mx0, my0] = mapPt(st.m, a[0], a[1])
+        const [mx1, my1] = mapPt(st.m, a[2], a[3])
+        const mask = { x0: mx0 * dpr, y0: my0 * dpr, x1: mx1 * dpr, y1: my1 * dpr, clip: clipPx(), stops: [] }
+        maskStack.push({ savedState: cloneState(st), mask, prevGradTarget: lastGradTarget })
+        commands.push({ type: 'pushMask', mask })
+        hasMaskGroups = true
         lastGradTarget = 3
         break
-      case OP_POP_MASK:
-        if (stack.length) st = stack.pop()
+      }
+      case OP_POP_MASK: {
+        if (maskStack.length) {
+          flushDrawRun()
+          const entry = maskStack.pop()
+          commands.push({ type: 'popMask', mask: entry.mask })
+          st = entry.savedState
+          lastGradTarget = entry.prevGradTarget
+        }
         break
+      }
     }
   }
+  flushDrawRun()
+  while (maskStack.length) {
+    const entry = maskStack.pop()
+    commands.push({ type: 'popMask', mask: entry.mask })
+    st = entry.savedState
+  }
 
-  return { instances, complexRasterCount, atlasOverflow }
+  return { instances, commands, hasMaskGroups, complexRasterCount, atlasOverflow }
 }
 
 export function packInstancesToFloat32(instances) {
@@ -1066,6 +1178,22 @@ function mapRingRowYPx(yPx, bandY0, bandY1, ringOriginYPx) {
   return yPx
 }
 
+function createOffscreen2dCanvas(w, h, env = globalThis) {
+  let c = null
+  const Offscreen = env?.OffscreenCanvas ?? globalThis.OffscreenCanvas
+  if (typeof Offscreen === 'function') {
+    try { c = new Offscreen(w, h) } catch {}
+  }
+  if (!c) {
+    const doc = env?.document ?? globalThis.document
+    if (doc && typeof doc.createElement === 'function') {
+      try { c = doc.createElement('canvas'); c.width = w; c.height = h } catch { c = null }
+    }
+  }
+  const c2d = c?.getContext?.('2d') ?? null
+  return c && c2d ? { canvas: c, ctx: c2d } : null
+}
+
 export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects = null, env = globalThis) {
   const damages = damageRects && damageRects.length
     ? damageRects
@@ -1086,18 +1214,99 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
     ctx.clearRect(dx, dy, dw, dh)
     ctx.scale(dpr, dpr)
 
+    const clone2dState = (s) => ({
+      m: s.m.slice(),
+      fillGrad: s.fillGrad ? { ...s.fillGrad, stops: s.fillGrad.stops.slice() } : null,
+      strokeGrad: s.strokeGrad ? { ...s.strokeGrad, stops: s.strokeGrad.stops.slice() } : null,
+      fillColor: s.fillColor.slice(),
+      strokeColor: s.strokeColor.slice(),
+      strokeWidth: s.strokeWidth,
+      shadow: s.shadow ? { ...s.shadow, color: s.shadow.color.slice() } : null,
+    })
+
     const stateStack = []
-    let st = { fillGrad: null, strokeGrad: null, fillColor: [0, 0, 0, 1], strokeColor: [0, 0, 0, 1] }
+    const maskStack = []
+    let activeCtx = ctx
+    let st = {
+      m: [1, 0, 0, 1, 0, 0],
+      fillGrad: null, strokeGrad: null,
+      fillColor: [0, 0, 0, 1], strokeColor: [0, 0, 0, 1],
+      strokeWidth: 1, shadow: null,
+    }
     let pathCmds = []
     let lastGradTarget = 0
 
-    const applyGrad = (g) => {
+    const applyGrad = (targetCtx, g) => {
       if (!g) return null
       const cg = g.type === 1
-        ? ctx.createLinearGradient(g.x0, g.y0, g.x1, g.y1)
-        : ctx.createRadialGradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
-      for (const s of g.stops) cg.addColorStop(Math.max(0, Math.min(1, s.offset)), rgbaToCss(s.color))
+        ? targetCtx.createLinearGradient(g.x0, g.y0, g.x1, g.y1)
+        : targetCtx.createRadialGradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
+      for (const s of g.stops) cg.addColorStop(clamp01(s.offset), rgbaToCss(s.color))
       return cg
+    }
+
+    const syncPaintToCtx = (targetCtx, s) => {
+      targetCtx.fillStyle = rgbaToCss(s.fillColor)
+      targetCtx.strokeStyle = rgbaToCss(s.strokeColor)
+      targetCtx.lineWidth = s.strokeWidth
+      if (s.shadow) {
+        targetCtx.shadowColor = rgbaToCss(s.shadow.color)
+        targetCtx.shadowOffsetX = s.shadow.dx * dpr
+        targetCtx.shadowOffsetY = s.shadow.dy * dpr
+        targetCtx.shadowBlur = s.shadow.blur * dpr
+      } else {
+        targetCtx.shadowColor = 'rgba(0,0,0,0)'
+        targetCtx.shadowOffsetX = targetCtx.shadowOffsetY = targetCtx.shadowBlur = 0
+      }
+    }
+
+    const popMaskLayer = () => {
+      const entry = maskStack.pop()
+      if (!entry) return
+      if (entry.offCtx && entry.parentCtx) {
+        const oc = entry.offCtx
+        oc.save()
+        oc.setTransform?.(1, 0, 0, 1, 0, 0)
+        oc.shadowColor = 'rgba(0,0,0,0)'
+        oc.shadowBlur = oc.shadowOffsetX = oc.shadowOffsetY = 0
+        oc.globalCompositeOperation = 'destination-in'
+        const sortedStops = entry.mask.stops.slice().sort((p, q) => p.offset - q.offset)
+        if (sortedStops.length > 0 && typeof oc.createLinearGradient === 'function') {
+          const [mx0, my0] = mapPt(entry.mask.m, entry.mask.x0, entry.mask.y0)
+          const [mx1, my1] = mapPt(entry.mask.m, entry.mask.x1, entry.mask.y1)
+          const grad = oc.createLinearGradient(
+            mx0 * dpr - dx, my0 * dpr - dy,
+            mx1 * dpr - dx, my1 * dpr - dy
+          )
+          if (sortedStops.length === 1) {
+            const c = rgbaToCss(sortedStops[0].color)
+            grad.addColorStop(0, c)
+            grad.addColorStop(1, c)
+          } else {
+            for (const s of sortedStops) grad.addColorStop(clamp01(s.offset), rgbaToCss(s.color))
+          }
+          oc.fillStyle = grad
+        } else {
+          oc.fillStyle = 'rgba(0,0,0,0)'
+        }
+        oc.fillRect(0, 0, dw, dh)
+        oc.restore()
+
+        const pc = entry.parentCtx
+        withNoShadow(pc, () => {
+          if (typeof pc.setTransform === 'function') {
+            pc.setTransform(1, 0, 0, 1, 0, 0)
+            pc.drawImage(entry.offCanvas, dx, dy, dw, dh)
+          } else {
+            pc.drawImage(entry.offCanvas, dx / dpr, dy / dpr, dw / dpr, dh / dpr)
+          }
+        })
+        activeCtx = pc
+      } else {
+        activeCtx.restore()
+      }
+      st = entry.savedState
+      lastGradTarget = entry.prevGradTarget
     }
 
     for (const op of ops) {
@@ -1108,34 +1317,44 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
         case OP_ARC_TO: case OP_ELLIPSE_TO: case OP_RECT: case OP_ROUNDED_RECT:
         case OP_CLOSE_PATH: pathCmds.push({ op: op.opcode, a }); break
         case OP_SAVE:
-          ctx.save()
-          stateStack.push({
-            fillGrad: st.fillGrad ? { ...st.fillGrad, stops: st.fillGrad.stops.slice() } : null,
-            strokeGrad: st.strokeGrad ? { ...st.strokeGrad, stops: st.strokeGrad.stops.slice() } : null,
-            fillColor: st.fillColor.slice(),
-            strokeColor: st.strokeColor.slice(),
-          })
+          activeCtx.save()
+          stateStack.push(clone2dState(st))
           break
         case OP_RESTORE:
-          ctx.restore()
+          activeCtx.restore()
           if (stateStack.length) st = stateStack.pop()
           break
-        case OP_TRANSLATE: ctx.translate(a[0], a[1]); break
-        case OP_ROTATE: ctx.rotate(a[0]); break
-        case OP_SCALE: ctx.scale(a[0], a[1]); break
-        case OP_TRANSFORM: ctx.transform(a[0], a[1], a[2], a[3], a[4], a[5]); break
+        case OP_TRANSLATE:
+          st.m = mulAffine(st.m, [1, 0, 0, 1, a[0], a[1]])
+          activeCtx.translate(a[0], a[1])
+          break
+        case OP_ROTATE: {
+          const c = Math.cos(a[0]), s = Math.sin(a[0])
+          st.m = mulAffine(st.m, [c, s, -s, c, 0, 0])
+          activeCtx.rotate(a[0])
+          break
+        }
+        case OP_SCALE:
+          st.m = mulAffine(st.m, [a[0], 0, 0, a[1], 0, 0])
+          activeCtx.scale(a[0], a[1])
+          break
+        case OP_TRANSFORM:
+          st.m = mulAffine(st.m, [a[0], a[1], a[2], a[3], a[4], a[5]])
+          activeCtx.transform(a[0], a[1], a[2], a[3], a[4], a[5])
+          break
         case OP_FILL_COLOR:
           st.fillColor = op.color ? op.color.slice() : [a[0], a[1], a[2], a[3]]
           st.fillGrad = null
-          ctx.fillStyle = rgbaToCss(st.fillColor)
+          activeCtx.fillStyle = rgbaToCss(st.fillColor)
           break
         case OP_STROKE_COLOR:
           st.strokeColor = op.color ? op.color.slice() : [a[0], a[1], a[2], a[3]]
           st.strokeGrad = null
-          ctx.strokeStyle = rgbaToCss(st.strokeColor)
+          activeCtx.strokeStyle = rgbaToCss(st.strokeColor)
           break
         case OP_STROKE_WIDTH:
-          ctx.lineWidth = Math.max(0, a[0])
+          st.strokeWidth = Math.max(0, a[0])
+          activeCtx.lineWidth = st.strokeWidth
           break
         case OP_LINEAR_GRADIENT: {
           const g = { type: 1, x0: a[1], y0: a[2], x1: a[3], y1: a[4], stops: [] }
@@ -1151,70 +1370,97 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
         }
         case OP_COLOR_STOP: {
           const col = op.color ? op.color.slice() : [a[1], a[2], a[3], a[4]]
-          const target = lastGradTarget === 2 ? st.strokeGrad : lastGradTarget === 1 ? st.fillGrad : null
+          const target = lastGradTarget === 3
+            ? (maskStack.length ? maskStack[maskStack.length - 1].mask : null)
+            : lastGradTarget === 2 ? st.strokeGrad : lastGradTarget === 1 ? st.fillGrad : null
           if (target) target.stops.push({ offset: a[0], color: col })
           break
         }
         case OP_SHADOW: {
           const col = op.color ? op.color.slice() : [a[0], a[1], a[2], a[3]]
           const off = op.color ? 1 : 4
-          ctx.shadowColor = rgbaToCss(col)
-          ctx.shadowOffsetX = a[off] * dpr
-          ctx.shadowOffsetY = a[off + 1] * dpr
-          ctx.shadowBlur = Math.max(0, a[off + 2]) * dpr
+          const blur = Math.max(0, a[off + 2])
+          st.shadow = col[3] > 0 ? { color: col, dx: a[off], dy: a[off + 1], blur } : null
+          activeCtx.shadowColor = rgbaToCss(col)
+          activeCtx.shadowOffsetX = a[off] * dpr
+          activeCtx.shadowOffsetY = a[off + 1] * dpr
+          activeCtx.shadowBlur = blur * dpr
           break
         }
         case OP_CLIP: {
           const rule = isEvenOddOp(op) ? 'evenodd' : 'nonzero'
-          replayPathCmdsOn2d(ctx, pathCmds)
-          ctx.clip(rule)
+          replayPathCmdsOn2d(activeCtx, pathCmds)
+          activeCtx.clip(rule)
           break
         }
         case OP_FILL: {
           const rule = isEvenOddOp(op) ? 'evenodd' : 'nonzero'
-          if (st.fillGrad) ctx.fillStyle = applyGrad(st.fillGrad)
-          replayPathCmdsOn2d(ctx, pathCmds)
-          ctx.fill(rule)
+          if (st.fillGrad) activeCtx.fillStyle = applyGrad(activeCtx, st.fillGrad)
+          replayPathCmdsOn2d(activeCtx, pathCmds)
+          activeCtx.fill(rule)
           drawOps++
           break
         }
         case OP_STROKE: {
-          if (st.strokeGrad) ctx.strokeStyle = applyGrad(st.strokeGrad)
-          replayPathCmdsOn2d(ctx, pathCmds)
-          ctx.stroke()
+          if (st.strokeGrad) activeCtx.strokeStyle = applyGrad(activeCtx, st.strokeGrad)
+          replayPathCmdsOn2d(activeCtx, pathCmds)
+          activeCtx.stroke()
           drawOps++
           break
         }
         case OP_DRAW_TEXT:
           if (op.text) {
-            ctx.font = `${a[2]}px ${op.family || 'sans-serif'}`
-            ctx.fillText(op.text, a[0], a[1])
+            activeCtx.font = `${a[2]}px ${op.family || 'sans-serif'}`
+            activeCtx.fillText(op.text, a[0], a[1])
             drawOps++
           }
           break
         case OP_DRAW_PARAGRAPH_SPAN:
           if (op.outline?.length) {
-            ctx.save()
-            ctx.fillStyle = rgbaToCss([a[2], a[3], a[4], a[5]])
-            replayOutlineOn2d(ctx, op.outline, a[0], a[1])
-            ctx.fill()
-            ctx.restore()
+            activeCtx.save()
+            activeCtx.fillStyle = rgbaToCss([a[2], a[3], a[4], a[5]])
+            replayOutlineOn2d(activeCtx, op.outline, a[0], a[1])
+            activeCtx.fill()
+            activeCtx.restore()
             drawOps++
           }
           break
         case OP_DRAW_BITMAP:
-          if (op.bitmap && drawBitmapOnCanvas2d(ctx, op.bitmap, a[0], a[1], a[2], a[3], env)) {
+          if (op.bitmap && drawBitmapOnCanvas2d(activeCtx, op.bitmap, a[0], a[1], a[2], a[3], env)) {
             drawOps++
           }
           break
-        case OP_PUSH_LINEAR_MASK:
-          ctx.save(); lastGradTarget = 3
+        case OP_PUSH_LINEAR_MASK: {
+          const mask = { x0: a[0], y0: a[1], x1: a[2], y1: a[3], m: st.m.slice(), stops: [] }
+          const off = typeof activeCtx.drawImage === 'function' ? createOffscreen2dCanvas(dw, dh, env) : null
+          if (off) {
+            const oc = off.ctx
+            oc.setTransform?.(1, 0, 0, 1, 0, 0)
+            oc.translate(-dx, -dy)
+            oc.scale(dpr, dpr)
+            oc.transform(st.m[0], st.m[1], st.m[2], st.m[3], st.m[4], st.m[5])
+            syncPaintToCtx(oc, st)
+            maskStack.push({
+              parentCtx: activeCtx, offCanvas: off.canvas, offCtx: oc,
+              savedState: clone2dState(st), prevGradTarget: lastGradTarget, mask,
+            })
+            activeCtx = oc
+          } else {
+            activeCtx.save()
+            maskStack.push({
+              parentCtx: null, offCanvas: null, offCtx: null,
+              savedState: clone2dState(st), prevGradTarget: lastGradTarget, mask,
+            })
+          }
+          lastGradTarget = 3
           break
+        }
         case OP_POP_MASK:
-          ctx.restore()
+          popMaskLayer()
           break
       }
     }
+    while (maskStack.length) popMaskLayer()
     ctx.restore()
   }
   return { drawOps, damageCount: damages.length }
@@ -1306,10 +1552,24 @@ export function createWebSurfaceManager(options = {}) {
     initGpuBackend()
   }
 
-  const unsubLost = onSharedGpuDeviceLost((info, lostDev) => {
+  const handledLostDevices = new WeakSet()
+
+  function handleGpuDeviceFailure(lostDev, triggerSurface = null) {
     if (disposed) return
+    if (lostDev && handledLostDevices.has(lostDev)) {
+      if (triggerSurface && triggerSurface.phase !== Phase.Destroyed && triggerSurface.gpu?.device === lostDev) {
+        releaseSurfaceGpu(triggerSurface)
+        triggerSurface.phase = Phase.DeviceLost
+        triggerSurface.needsFullRepaint = true
+      }
+      return
+    }
     const affected = Array.from(surfaces.values()).filter(
-      s => s.phase !== Phase.Destroyed && (!lostDev || s.gpu?.device === lostDev)
+      s => s.phase !== Phase.Destroyed && (
+        (triggerSurface && s === triggerSurface) ||
+        (!lostDev && !triggerSurface) ||
+        (!!lostDev && s.gpu?.device === lostDev)
+      )
     )
     const matchesManager = !lostDev ||
       lastDevice === lostDev ||
@@ -1317,20 +1577,34 @@ export function createWebSurfaceManager(options = {}) {
       activeRecoveryTx?.d === lostDev
     if (!matchesManager && affected.length === 0) return
 
+    if (lostDev) handledLostDevices.add(lostDev)
+
     const auto = options.autoRecover !== false
-    const sharedTx = auto && affected.some(s => s.preferredBackend !== Backend.Canvas2dFallback && !s.ctx2d && !!env?.navigator?.gpu)
+    const canRecoverGpu = auto && affected.some(
+      s => s.preferredBackend !== Backend.Canvas2dFallback && !s.ctx2d && !!env?.navigator?.gpu
+    )
+    const sharedTx = canRecoverGpu
       ? startManagerRecoveryTransaction(lostDev)
       : null
     if (!sharedTx) {
       gpuEpoch++
+      resetSharedGpuDevice(lostDev ?? lastDevice)
       sharedGpuReady = resolvedGpuPipe = activeRecoveryTx = null
       if (!lostDev || lastDevice === lostDev) lastDevice = null
     }
     for (const s of affected) {
       s.phase = Phase.DeviceLost
       s.needsFullRepaint = true
-      if (auto) beginSurfaceRecovery(s.handle, sharedTx)?.promise.catch(() => {})
+      if (auto) {
+        beginSurfaceRecovery(s.handle, sharedTx)?.promise.catch(() => {})
+      } else {
+        releaseSurfaceGpu(s)
+      }
     }
+  }
+
+  const unsubLost = onSharedGpuDeviceLost((info, lostDev) => {
+    handleGpuDeviceFailure(lostDev)
   })
 
   function lookupSurface(handle) {
@@ -1824,6 +2098,7 @@ export function createWebSurfaceManager(options = {}) {
     }
 
     if (s.backend === Backend.WebGpuSdfPrimary && s.gpu) {
+      const tempResources = []
       try {
         const gpu = s.gpu
         const encoder = gpu.device.createCommandEncoder()
@@ -1840,12 +2115,16 @@ export function createWebSurfaceManager(options = {}) {
         let instances = canRetainBacking
           ? explicitInstances
           : (fallbackFullInstances ?? explicitInstances)
+        let drawCommands = null
+        let hasMaskGroups = false
         if (!instances) {
           gpu.atlas.beginFrame?.()
           const built = buildSdfInstancesFromTape(s.pendingOps ?? [], s.logicalW, s.logicalH, s.dpr, gpu.atlas)
           s.stats.complexAtlasUploads = gpu.atlas.uploadCount
           if (built.atlasOverflow) return drop(WEB_PAL_ERR_EXCEEDS_LIMIT, s.generation, s.backend, { atlasOverflow: true })
           instances = built.instances
+          drawCommands = built.commands
+          hasMaskGroups = built.hasMaskGroups
         }
         s.lastInstances = instances
         const packed = packInstancesToFloat32(instances)
@@ -1860,57 +2139,167 @@ export function createWebSurfaceManager(options = {}) {
         gpu.device.queue.writeBuffer(gpu.globalsBuffer, 0, globals)
 
         const effectiveDamage = canRetainBacking ? damageRects : [fullViewportRect]
-        const targetView = canRetainBacking ? gpu.backingView : currentTexture.createView()
-        const loadOp = canRetainBacking ? (s.needsFullRepaint ? 'clear' : 'load') : 'clear'
-        const pass = encoder.beginRenderPass({
-          colorAttachments: [{
-            view: targetView,
-            clearValue: Z4,
-            loadOp,
-            storeOp: 'store',
-          }],
-        })
-
-        let drawCalls = 0
-        const needDamageClear = canRetainBacking && !s.needsFullRepaint
-        const clearPipeline = needDamageClear
-          ? (gpu.clearPipeline ?? (gpu.clearPipeline = getOrCreateDamageClearPipeline(gpu.device, gpu.format)))
-          : null
-        if (!clearPipeline && instances.length > 0) {
-          pass.setPipeline(gpu.pipeline)
-          pass.setBindGroup(0, gpu.bindGroup)
-        }
+        const validDamages = []
         for (const d of effectiveDamage) {
           const sx = Math.max(0, Math.min(s.pixelWidth, Math.floor(d.x)))
           const sy = Math.max(0, Math.min(s.pixelHeight, Math.floor(d.y)))
           const sw = Math.max(0, Math.min(s.pixelWidth - sx, Math.ceil(d.w)))
           const sh = Math.max(0, Math.min(s.pixelHeight - sy, Math.ceil(d.h)))
-          if (sw <= 0 || sh <= 0) continue
-          if (clearPipeline) {
-            pass.setScissorRect?.(sx, sy, sw, sh)
-            pass.setPipeline(clearPipeline)
-            pass.draw(3, 1, 0, 0)
-            drawCalls++
-            if (instances.length > 0) {
-              pass.setPipeline(gpu.pipeline)
-              pass.setBindGroup(0, gpu.bindGroup)
-              pass.draw(6, instances.length, 0, 0)
-              drawCalls++
-            }
-          } else if (instances.length > 0) {
-            pass.setScissorRect?.(sx, sy, sw, sh)
-            pass.draw(6, instances.length, 0, 0)
-            drawCalls++
-          }
+          if (sw > 0 && sh > 0) validDamages.push({ x: sx, y: sy, w: sw, h: sh })
         }
+        const targetView = canRetainBacking ? gpu.backingView : currentTexture.createView()
+        const loadOp = canRetainBacking ? (s.needsFullRepaint ? 'clear' : 'load') : 'clear'
+        const needDamageClear = canRetainBacking && !s.needsFullRepaint
+        const clearPipeline = needDamageClear
+          ? (gpu.clearPipeline ?? (gpu.clearPipeline = getOrCreateDamageClearPipeline(gpu.device, gpu.format)))
+          : null
+
+        let drawCalls = 0
         const activeCustomLayers = s.customLayers.filter(layer => !!layer.gpuLayer)
         const drawCustom = (p) => {
           for (const layer of activeCustomLayers) {
             if (layer.gpuLayer.renderIntoPass(p, s.logicalW, s.logicalH, Number(frameId) * 0.016, s.dpr, layer.clipRect, s.pixelWidth, s.pixelHeight) !== false) drawCalls++
           }
         }
-        if (!canRetainBacking) drawCustom(pass)
-        pass.end()
+
+        if (!hasMaskGroups) {
+          const pass = encoder.beginRenderPass({
+            colorAttachments: [{
+              view: targetView,
+              clearValue: Z4,
+              loadOp,
+              storeOp: 'store',
+            }],
+          })
+          if (!clearPipeline && instances.length > 0) {
+            pass.setPipeline(gpu.pipeline)
+            pass.setBindGroup(0, gpu.bindGroup)
+          }
+          for (const d of validDamages) {
+            if (clearPipeline) {
+              pass.setScissorRect?.(d.x, d.y, d.w, d.h)
+              pass.setPipeline(clearPipeline)
+              pass.draw(3, 1, 0, 0)
+              drawCalls++
+              if (instances.length > 0) {
+                pass.setPipeline(gpu.pipeline)
+                pass.setBindGroup(0, gpu.bindGroup)
+                pass.draw(6, instances.length, 0, 0)
+                drawCalls++
+              }
+            } else if (instances.length > 0) {
+              pass.setScissorRect?.(d.x, d.y, d.w, d.h)
+              pass.draw(6, instances.length, 0, 0)
+              drawCalls++
+            }
+          }
+          if (!canRetainBacking) drawCustom(pass)
+          pass.end()
+        } else {
+          const TexUsage = getTexUsage(env)
+          const BufUsage = getBufUsage(env)
+          const maskPipe = gpu.maskPipeline ?? (gpu.maskPipeline = getOrCreateMaskCompositePipeline(gpu.device, gpu.format, env))
+          const targetStack = [{ view: targetView, isRoot: true }]
+          let pass = encoder.beginRenderPass({
+            colorAttachments: [{ view: targetView, clearValue: Z4, loadOp, storeOp: 'store' }],
+          })
+          if (clearPipeline) {
+            for (const d of validDamages) {
+              pass.setScissorRect?.(d.x, d.y, d.w, d.h)
+              pass.setPipeline(clearPipeline)
+              pass.draw(3, 1, 0, 0)
+              drawCalls++
+            }
+          }
+          for (const cmd of drawCommands) {
+            if (cmd.type === 'draw') {
+              if (!pass) {
+                const top = targetStack[targetStack.length - 1]
+                pass = encoder.beginRenderPass({
+                  colorAttachments: [{ view: top.view, clearValue: Z4, loadOp: 'load', storeOp: 'store' }],
+                })
+              }
+              pass.setPipeline(gpu.pipeline)
+              pass.setBindGroup(0, gpu.bindGroup)
+              if (targetStack.length === 1) {
+                for (const d of validDamages) {
+                  pass.setScissorRect?.(d.x, d.y, d.w, d.h)
+                  pass.draw(6, cmd.count, 0, cmd.start)
+                  drawCalls++
+                }
+              } else {
+                pass.setScissorRect?.(0, 0, s.pixelWidth, s.pixelHeight)
+                pass.draw(6, cmd.count, 0, cmd.start)
+                drawCalls++
+              }
+            } else if (cmd.type === 'pushMask') {
+              if (pass) { pass.end(); pass = null }
+              const maskTex = gpu.device.createTexture({
+                size: { width: Math.max(1, s.pixelWidth), height: Math.max(1, s.pixelHeight), depthOrArrayLayers: 1 },
+                format: gpu.format,
+                usage: (TexUsage.RENDER_ATTACHMENT ?? 16) | (TexUsage.TEXTURE_BINDING ?? 4),
+              })
+              tempResources.push(maskTex)
+              const maskView = maskTex.createView()
+              targetStack.push({ view: maskView, tex: maskTex, isRoot: false })
+              pass = encoder.beginRenderPass({
+                colorAttachments: [{ view: maskView, clearValue: Z4, loadOp: 'clear', storeOp: 'store' }],
+              })
+            } else if (cmd.type === 'popMask') {
+              if (pass) { pass.end(); pass = null }
+              const popped = targetStack.pop()
+              const parent = targetStack[targetStack.length - 1]
+              pass = encoder.beginRenderPass({
+                colorAttachments: [{ view: parent.view, clearValue: Z4, loadOp: 'load', storeOp: 'store' }],
+              })
+              if (maskPipe && popped) {
+                const params = new Float32Array(268)
+                params[0] = s.pixelWidth; params[1] = s.pixelHeight
+                params[4] = cmd.mask.x0; params[5] = cmd.mask.y0
+                params[6] = cmd.mask.x1; params[7] = cmd.mask.y1
+                params.set(cmd.mask.clip, 8)
+                for (let i = 0; i < 256; i++) {
+                  params[12 + i] = evaluateLinearMaskAlpha(cmd.mask.stops, i / 255)
+                }
+                const maskBuf = gpu.device.createBuffer({
+                  size: params.byteLength,
+                  usage: (BufUsage.UNIFORM ?? 64) | (BufUsage.COPY_DST ?? 8),
+                })
+                tempResources.push(maskBuf)
+                gpu.device.queue.writeBuffer(maskBuf, 0, params)
+                const maskBg = gpu.device.createBindGroup({
+                  layout: maskPipe.bindGroupLayout,
+                  entries: [
+                    { binding: 0, resource: { buffer: maskBuf } },
+                    { binding: 1, resource: popped.view },
+                    { binding: 2, resource: gpu.sampler },
+                  ],
+                })
+                pass.setPipeline(maskPipe.pipeline)
+                pass.setBindGroup(0, maskBg)
+                if (targetStack.length === 1) {
+                  for (const d of validDamages) {
+                    pass.setScissorRect?.(d.x, d.y, d.w, d.h)
+                    pass.draw(3, 1, 0, 0)
+                    drawCalls++
+                  }
+                } else {
+                  pass.setScissorRect?.(0, 0, s.pixelWidth, s.pixelHeight)
+                  pass.draw(3, 1, 0, 0)
+                  drawCalls++
+                }
+              }
+            }
+          }
+          if (!pass && !canRetainBacking && activeCustomLayers.length > 0) {
+            pass = encoder.beginRenderPass({
+              colorAttachments: [{ view: targetView, clearValue: Z4, loadOp: 'load', storeOp: 'store' }],
+            })
+          }
+          if (!canRetainBacking && pass) drawCustom(pass)
+          if (pass) pass.end()
+        }
+
         if (canRetainBacking) {
           encoder.copyTextureToTexture(
             { texture: gpu.backingTexture },
@@ -1936,9 +2325,11 @@ export function createWebSurfaceManager(options = {}) {
           instanceCount: instances.length, skippedStatic: false,
         }
       } catch {
-        s.phase = Phase.DeviceLost
-        s.needsFullRepaint = true
+        const failedDevice = s.gpu?.device ?? null
+        handleGpuDeviceFailure(failedDevice, s)
         return drop(WEB_PAL_ERR_DEVICE_LOST, s.generation, s.backend)
+      } finally {
+        for (const r of tempResources) safeDestroy(r)
       }
     }
 
