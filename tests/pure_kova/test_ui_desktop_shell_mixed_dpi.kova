@@ -1,0 +1,550 @@
+//! Pure-Kova verification suite for Win32 mixed-DPI virtual display coordinate normalization.
+//!
+//! Covers:
+//! - Uniform reference DPI normalization anchored at the primary monitor origin `(0, 0)`
+//! - Primary 1.0x + Secondary 2.0x (no overlap from per-monitor independent origin scaling)
+//! - Primary 2.0x + Secondary 1.0x (no dead-zone gap between adjacent displays)
+//! - Negative-coordinate displays (left & above primary) + out-of-order monitor enumeration
+//! - Fractional mixed-DPI boundary continuity and work-area / scale-factor fallbacks
+//! - Coordinate-space consistency across `DesktopShellBridge.effective_scale_for_point`,
+//!   `DesktopWindowManager` display resolution, and `clamp_bounds_to_displays`
+
+package tests.pure_kova.test_ui_desktop_shell_mixed_dpi
+
+import std.collections.{Vec}
+import x.ui.desktop_shell_bridge.{
+    DesktopDisplayInfo,
+    DesktopShellBridge,
+    DisplayMetricsC,
+}
+import x.ui.desktop_window_manager.{
+    DesktopWindowManager,
+    WindowBoundsStore,
+}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.platform_services.{
+    DisplayMetrics,
+    WindowBounds,
+    WindowConfig,
+    clamp_bounds_to_displays,
+}
+
+struct RawWin32Display {
+    display_id: u64,
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+    work_left: i64,
+    work_top: i64,
+    work_right: i64,
+    work_bottom: i64,
+    scale_factor: f32,
+    primary: bool,
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if is_finite_f32(scale) && scale > 0.0 {
+        return scale
+    }
+    return 1.0
+}
+
+fn f32_abs(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn f32_max(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+fn f32_min(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+/// Pure-Kova reference model mirroring `normalize_win32_displays` in
+/// `src/ui_host/win32/desktop_shell_win32.cpp`:
+/// collects all physical monitor rectangles first, selects the primary monitor's
+/// physical origin `(origin_x, origin_y)` and uniform reference DPI `base_scale`,
+/// converts both monitor and work rectangles in that single virtual coordinate space,
+/// and preserves each monitor's real `scale_factor` for content DPI.
+fn normalize_win32_displays(raw: []RawWin32Display) -> Vec[DesktopDisplayInfo] {
+    let mut out = Vec[DesktopDisplayInfo].new()
+    if raw.len() == 0 {
+        return out
+    }
+
+    let mut ref_idx: i64 = -1
+    let mut i: i64 = 0
+    while i < raw.len() {
+        let d = raw[i]
+        if d.right > d.left && d.bottom > d.top {
+            if ref_idx < 0 {
+                ref_idx = i
+            }
+            if d.primary {
+                ref_idx = i
+                break
+            }
+        }
+        i += 1
+    }
+    if ref_idx < 0 {
+        return out
+    }
+
+    let primary_ref = raw[ref_idx]
+    let origin_x = primary_ref.left
+    let origin_y = primary_ref.top
+    let base_scale: f64 = builtin.lossy_to[f64](sanitize_scale(primary_ref.scale_factor))
+
+    let mut j: i64 = 0
+    while j < raw.len() {
+        let d = raw[j]
+        if d.right > d.left && d.bottom > d.top {
+            let x0 = builtin.lossy_to[f32](builtin.lossy_to[f64](d.left - origin_x) / base_scale)
+            let y0 = builtin.lossy_to[f32](builtin.lossy_to[f64](d.top - origin_y) / base_scale)
+            let x1 = builtin.lossy_to[f32](builtin.lossy_to[f64](d.right - origin_x) / base_scale)
+            let y1 = builtin.lossy_to[f32](builtin.lossy_to[f64](d.bottom - origin_y) / base_scale)
+            let w = x1 - x0
+            let h = y1 - y0
+
+            if is_finite_f32(x0) && is_finite_f32(y0) && is_finite_f32(w) && is_finite_f32(h) &&
+               w > 0.0 && h > 0.0 {
+                let work_valid = d.work_right > d.work_left && d.work_bottom > d.work_top
+                let wl = if work_valid { d.work_left } else { d.left }
+                let wt = if work_valid { d.work_top } else { d.top }
+                let wr = if work_valid { d.work_right } else { d.right }
+                let wb = if work_valid { d.work_bottom } else { d.bottom }
+
+                let mut wx = builtin.lossy_to[f32](builtin.lossy_to[f64](wl - origin_x) / base_scale)
+                let mut wy = builtin.lossy_to[f32](builtin.lossy_to[f64](wt - origin_y) / base_scale)
+                let wx1 = builtin.lossy_to[f32](builtin.lossy_to[f64](wr - origin_x) / base_scale)
+                let wy1 = builtin.lossy_to[f32](builtin.lossy_to[f64](wb - origin_y) / base_scale)
+                let mut ww = wx1 - wx
+                let mut wh = wy1 - wy
+                if !is_finite_f32(wx) || !is_finite_f32(wy) ||
+                   !is_finite_f32(ww) || !is_finite_f32(wh) ||
+                   ww <= 0.0 || wh <= 0.0 {
+                    wx = x0
+                    wy = y0
+                    ww = w
+                    wh = h
+                }
+
+                out.push(DesktopDisplayInfo {
+                    display_id: d.display_id,
+                    x: x0,
+                    y: y0,
+                    w: w,
+                    h: h,
+                    work_x: wx,
+                    work_y: wy,
+                    work_w: ww,
+                    work_h: wh,
+                    scale_factor: sanitize_scale(d.scale_factor),
+                    primary: d.primary,
+                })
+            }
+        }
+        j += 1
+    }
+    return out
+}
+
+fn displays_overlap(a: DesktopDisplayInfo, b: DesktopDisplayInfo) -> bool {
+    let left = f32_max(a.x, b.x)
+    let top = f32_max(a.y, b.y)
+    let right = f32_min(a.x + a.w, b.x + b.w)
+    let bottom = f32_min(a.y + a.h, b.y + b.h)
+    return (right - left) > 0.0 && (bottom - top) > 0.0
+}
+
+fn assert_no_pairwise_overlap(displays: []DesktopDisplayInfo) -> void {
+    let mut i: i64 = 0
+    while i < displays.len() {
+        let mut j: i64 = i + 1
+        while j < displays.len() {
+            assert_msg(!displays_overlap(displays[i], displays[j]), "displays must not overlap")
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn assert_work_inside_monitor(d: DesktopDisplayInfo) -> void {
+    assert(d.work_x >= d.x)
+    assert(d.work_y >= d.y)
+    assert((d.work_x + d.work_w) <= (d.x + d.w))
+    assert((d.work_y + d.work_h) <= (d.y + d.h))
+}
+
+// =============================================================================
+// 1. Primary 1.0x + Secondary 2.0x (Right-Adjacent)
+// =============================================================================
+
+@test("mixed DPI primary 1.0x + secondary 2.0x produces contiguous bounds without overlap and aligns bridge + window manager")
+fn test_mixed_dpi_primary_1x_secondary_2x() -> void {
+    let mut raw = Vec[RawWin32Display].new()
+    raw.push(RawWin32Display {
+        display_id: 101,
+        left: 0, top: 0, right: 1920, bottom: 1080,
+        work_left: 0, work_top: 0, work_right: 1920, work_bottom: 1040,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    raw.push(RawWin32Display {
+        display_id: 102,
+        left: 1920, top: 0, right: 5760, bottom: 2160,
+        work_left: 1920, work_top: 0, work_right: 5760, work_bottom: 2080,
+        scale_factor: 2.0,
+        primary: false,
+    })
+
+    let normalized = normalize_win32_displays(raw.as_slice())
+    assert_eq(normalized.len(), 2)
+    assert_no_pairwise_overlap(normalized.as_slice())
+
+    let d0 = normalized.index_get(0)
+    let d1 = normalized.index_get(1)
+
+    // Primary stays anchored at (0, 0) with 1.0x content DPI
+    assert(d0.primary)
+    assert(d0.x == 0.0 && d0.y == 0.0)
+    assert(d0.w == 1920.0 && d0.h == 1080.0)
+    assert(d0.work_x == 0.0 && d0.work_y == 0.0 && d0.work_w == 1920.0 && d0.work_h == 1040.0)
+    assert(d0.scale_factor == 1.0)
+    assert_work_inside_monitor(d0)
+
+    // Secondary starts cleanly at x = 1920.0 (not 1920 / 2 = 960) and keeps 2.0x content DPI
+    assert(!d1.primary)
+    assert(d1.x == 1920.0 && d1.y == 0.0)
+    assert(d1.w == 3840.0 && d1.h == 2160.0)
+    assert(d1.work_x == 1920.0 && d1.work_y == 0.0 && d1.work_w == 3840.0 && d1.work_h == 2080.0)
+    assert(d1.scale_factor == 2.0)
+    assert_work_inside_monitor(d1)
+
+    // Contiguous logical boundary between adjacent displays
+    assert((d0.x + d0.w) == d1.x)
+
+    // Wire C struct round-trip preserves normalized geometry and real scale_factor
+    let c1: DisplayMetricsC = d1.to_c()
+    let rt1 = DesktopDisplayInfo.from_c(c1)
+    assert(rt1.x == 1920.0 && rt1.w == 3840.0 && rt1.work_x == 1920.0 && rt1.scale_factor == 2.0)
+
+    // DesktopShellBridge point lookup across the seam
+    let mut shell = DesktopShellBridge.new()
+    assert(shell.update_displays(move normalized).is_ok())
+    assert(shell.effective_scale_for_point(0.0, 0.0) == 1.0)
+    assert(shell.effective_scale_for_point(1919.5, 500.0) == 1.0)
+    assert(shell.effective_scale_for_point(1920.0, 500.0) == 2.0)
+    assert(shell.effective_scale_for_point(5759.0, 2159.0) == 2.0)
+
+    // DesktopWindowManager display resolution & bounds clamping share the same coordinate space
+    let metrics = shell.display_metrics_snapshot()
+    let mut dwm = DesktopWindowManager.new(move metrics)
+
+    let sec_bounds = WindowBounds { x: 2200.0, y: 120.0, w: 800.0, h: 600.0, maximized: false }
+    assert(WindowBoundsStore.is_bounds_on_displays(sec_bounds, dwm.displays_slice()))
+    let win_id = dwm.open_window(
+        "secondary-2x",
+        WindowConfig {
+            title: "Secondary 2x",
+            bounds: sec_bounds,
+            min_w: 320.0,
+            min_h: 240.0,
+            resizable: true,
+        },
+        false,
+    ) catch {
+        assert_msg(false, "open_window on secondary 2x display")
+        return
+    }
+    let meta = dwm.get_meta(win_id) ?? {
+        assert_msg(false, "expected meta for secondary 2x window")
+        return
+    }
+    assert(meta.scale_factor == 2.0)
+
+    // Overflowing right edge on secondary clamps inside [1920, 5760] without jumping to primary
+    let clamped = clamp_bounds_to_displays(
+        WindowBounds { x: 5400.0, y: 1800.0, w: 800.0, h: 600.0, maximized: false },
+        320.0,
+        240.0,
+        dwm.displays_slice(),
+    )
+    assert(clamped.x == 4960.0 && clamped.y == 1560.0)
+    assert(shell.effective_scale_for_point(clamped.x + 10.0, clamped.y + 10.0) == 2.0)
+}
+
+// =============================================================================
+// 2. Primary 2.0x + Secondary 1.0x (Right-Adjacent)
+// =============================================================================
+
+@test("mixed DPI primary 2.0x + secondary 1.0x produces contiguous bounds without dead-zone gap")
+fn test_mixed_dpi_primary_2x_secondary_1x() -> void {
+    let mut raw = Vec[RawWin32Display].new()
+    raw.push(RawWin32Display {
+        display_id: 201,
+        left: 0, top: 0, right: 3840, bottom: 2160,
+        work_left: 0, work_top: 0, work_right: 3840, work_bottom: 2080,
+        scale_factor: 2.0,
+        primary: true,
+    })
+    raw.push(RawWin32Display {
+        display_id: 202,
+        left: 3840, top: 0, right: 5760, bottom: 1080,
+        work_left: 3840, work_top: 0, work_right: 5760, work_bottom: 1040,
+        scale_factor: 1.0,
+        primary: false,
+    })
+
+    let normalized = normalize_win32_displays(raw.as_slice())
+    assert_eq(normalized.len(), 2)
+    assert_no_pairwise_overlap(normalized.as_slice())
+
+    let d0 = normalized.index_get(0)
+    let d1 = normalized.index_get(1)
+
+    // Primary 2.0x occupies [0, 1920) x [0, 1080) in unified logical space
+    assert(d0.primary)
+    assert(d0.x == 0.0 && d0.y == 0.0)
+    assert(d0.w == 1920.0 && d0.h == 1080.0)
+    assert(d0.work_x == 0.0 && d0.work_y == 0.0 && d0.work_w == 1920.0 && d0.work_h == 1040.0)
+    assert(d0.scale_factor == 2.0)
+    assert_work_inside_monitor(d0)
+
+    // Secondary 1.0x starts directly at x = 1920.0 (not 3840.0!) with no gap
+    assert(!d1.primary)
+    assert(d1.x == 1920.0 && d1.y == 0.0)
+    assert(d1.w == 960.0 && d1.h == 540.0)
+    assert(d1.work_x == 1920.0 && d1.work_y == 0.0 && d1.work_w == 960.0 && d1.work_h == 520.0)
+    assert(d1.scale_factor == 1.0)
+    assert_work_inside_monitor(d1)
+
+    // Contiguous logical boundary between adjacent displays
+    assert((d0.x + d0.w) == d1.x)
+
+    let mut shell = DesktopShellBridge.new()
+    assert(shell.update_displays(move normalized).is_ok())
+
+    // Seam lookup: no dead zone at x = 1920.0
+    assert(shell.effective_scale_for_point(1919.5, 500.0) == 2.0)
+    assert(shell.effective_scale_for_point(1920.0, 250.0) == 1.0)
+    assert(shell.effective_scale_for_point(2879.0, 539.0) == 1.0)
+
+    // Window manager resolves secondary monitor and clamps inside [1920, 2880] x [0, 540]
+    let metrics = shell.display_metrics_snapshot()
+    let mut dwm = DesktopWindowManager.new(move metrics)
+    let win_id = dwm.open_window(
+        "secondary-1x",
+        WindowConfig {
+            title: "Secondary 1x",
+            bounds: WindowBounds { x: 2000.0, y: 40.0, w: 400.0, h: 300.0, maximized: false },
+            min_w: 200.0,
+            min_h: 150.0,
+            resizable: true,
+        },
+        false,
+    ) catch {
+        assert_msg(false, "open_window on secondary 1x display")
+        return
+    }
+    let meta = dwm.get_meta(win_id) ?? {
+        assert_msg(false, "expected meta for secondary 1x window")
+        return
+    }
+    assert(meta.scale_factor == 1.0)
+
+    let moved = dwm.set_bounds(
+        win_id,
+        WindowBounds { x: 2700.0, y: 400.0, w: 400.0, h: 300.0, maximized: false },
+    ) catch {
+        assert_msg(false, "set_bounds on secondary 1x display")
+        return
+    }
+    assert(moved.x == 2480.0 && moved.y == 240.0)
+    assert(shell.effective_scale_for_point(moved.x + 1.0, moved.y + 1.0) == 1.0)
+}
+
+// =============================================================================
+// 3. Negative Coordinates (Left & Above Primary) + Out-of-Order Enumeration
+// =============================================================================
+
+@test("negative-coordinate secondary displays and out-of-order enumeration preserve primary origin (0, 0) and continuity")
+fn test_mixed_dpi_negative_coordinates_and_enumeration_order() -> void {
+    // Enumerate secondary displays BEFORE primary to verify two-pass collection
+    let mut raw = Vec[RawWin32Display].new()
+    raw.push(RawWin32Display {
+        display_id: 301,
+        left: -1920, top: 0, right: 0, bottom: 1080,
+        work_left: -1920, work_top: 0, work_right: 0, work_bottom: 1040,
+        scale_factor: 1.0,
+        primary: false,
+    })
+    raw.push(RawWin32Display {
+        display_id: 302,
+        left: 0, top: -1440, right: 2560, bottom: 0,
+        work_left: 0, work_top: -1440, work_right: 2560, work_bottom: -40,
+        scale_factor: 1.5,
+        primary: false,
+    })
+    raw.push(RawWin32Display {
+        display_id: 303,
+        left: 0, top: 0, right: 3840, bottom: 2160,
+        work_left: 0, work_top: 0, work_right: 3840, work_bottom: 2080,
+        scale_factor: 2.0,
+        primary: true,
+    })
+
+    let normalized = normalize_win32_displays(raw.as_slice())
+    assert_eq(normalized.len(), 3)
+    assert_no_pairwise_overlap(normalized.as_slice())
+
+    let left_d = normalized.index_get(0)
+    let top_d = normalized.index_get(1)
+    let prim_d = normalized.index_get(2)
+
+    // Primary stays at (0, 0) with base_scale = 2.0
+    assert(prim_d.primary && prim_d.x == 0.0 && prim_d.y == 0.0)
+    assert(prim_d.w == 1920.0 && prim_d.h == 1080.0 && prim_d.scale_factor == 2.0)
+
+    // Left secondary expressed in negative X and meets primary at x = 0.0
+    assert(left_d.x == -960.0 && left_d.y == 0.0 && left_d.w == 960.0 && left_d.h == 540.0)
+    assert(left_d.work_x == -960.0 && left_d.work_w == 960.0 && left_d.work_h == 520.0)
+    assert((left_d.x + left_d.w) == prim_d.x)
+    assert(left_d.scale_factor == 1.0)
+    assert_work_inside_monitor(left_d)
+
+    // Top secondary expressed in negative Y and meets primary at y = 0.0
+    assert(top_d.x == 0.0 && top_d.y == -720.0 && top_d.w == 1280.0 && top_d.h == 720.0)
+    assert(top_d.work_x == 0.0 && top_d.work_y == -720.0 && top_d.work_w == 1280.0 && top_d.work_h == 700.0)
+    assert((top_d.y + top_d.h) == prim_d.y)
+    assert(top_d.scale_factor == 1.5)
+    assert_work_inside_monitor(top_d)
+
+    let mut shell = DesktopShellBridge.new()
+    assert(shell.update_displays(move normalized).is_ok())
+
+    // effective_scale_for_point across negative and positive boundaries
+    assert(shell.effective_scale_for_point(-1.0, 100.0) == 1.0)
+    assert(shell.effective_scale_for_point(100.0, -1.0) == 1.5)
+    assert(shell.effective_scale_for_point(0.0, 0.0) == 2.0)
+
+    // Window manager resolves and clamps windows on negative-coordinate displays
+    let metrics = shell.display_metrics_snapshot()
+    let mut dwm = DesktopWindowManager.new(move metrics)
+
+    let neg_left_win = dwm.open_window(
+        "neg-left",
+        WindowConfig {
+            title: "Left Negative",
+            bounds: WindowBounds { x: -700.0, y: 60.0, w: 400.0, h: 300.0, maximized: false },
+            min_w: 200.0,
+            min_h: 150.0,
+            resizable: true,
+        },
+        false,
+    ) catch {
+        assert_msg(false, "open_window on negative-left display")
+        return
+    }
+    let left_meta = dwm.get_meta(neg_left_win) ?? {
+        assert_msg(false, "expected meta for negative-left window")
+        return
+    }
+    assert(left_meta.scale_factor == 1.0)
+
+    let neg_top_win = dwm.open_window(
+        "neg-top",
+        WindowConfig {
+            title: "Top Negative",
+            bounds: WindowBounds { x: 100.0, y: -500.0, w: 600.0, h: 400.0, maximized: false },
+            min_w: 200.0,
+            min_h: 150.0,
+            resizable: true,
+        },
+        false,
+    ) catch {
+        assert_msg(false, "open_window on negative-top display")
+        return
+    }
+    let top_meta = dwm.get_meta(neg_top_win) ?? {
+        assert_msg(false, "expected meta for negative-top window")
+        return
+    }
+    assert(top_meta.scale_factor == 1.5)
+
+    // Clamping a window overhanging the left edge of the negative monitor stays on that monitor
+    let clamped_left = clamp_bounds_to_displays(
+        WindowBounds { x: -1100.0, y: 50.0, w: 400.0, h: 300.0, maximized: false },
+        200.0,
+        150.0,
+        dwm.displays_slice(),
+    )
+    assert(clamped_left.x == -960.0 && clamped_left.y == 50.0)
+    assert(shell.effective_scale_for_point(clamped_left.x + 10.0, clamped_left.y + 10.0) == 1.0)
+}
+
+// =============================================================================
+// 4. Fractional Mixed DPI & Degenerate Work/Scale Fallbacks
+// =============================================================================
+
+@test("fractional mixed DPI maintains exact edge continuity and sanitizes degenerate work/scale inputs")
+fn test_mixed_dpi_fractional_scales_and_fallbacks() -> void {
+    let mut raw = Vec[RawWin32Display].new()
+    raw.push(RawWin32Display {
+        display_id: 401,
+        left: -1920, top: 0, right: 0, bottom: 1080,
+        work_left: -1920, work_top: 0, work_right: 0, work_bottom: 1040,
+        scale_factor: 1.5,
+        primary: false,
+    })
+    raw.push(RawWin32Display {
+        display_id: 402,
+        left: 0, top: 0, right: 3840, bottom: 2160,
+        work_left: 0, work_top: 0, work_right: 3840, work_bottom: 2080,
+        scale_factor: 1.75,
+        primary: true,
+    })
+    raw.push(RawWin32Display {
+        display_id: 403,
+        left: 3840, top: 0, right: 6400, bottom: 1440,
+        work_left: 0, work_top: 0, work_right: 0, work_bottom: 0, // degenerate work rect -> falls back to monitor rect
+        scale_factor: 1.25,
+        primary: false,
+    })
+
+    let normalized = normalize_win32_displays(raw.as_slice())
+    assert_eq(normalized.len(), 3)
+    assert_no_pairwise_overlap(normalized.as_slice())
+
+    let d_left = normalized.index_get(0)
+    let d_prim = normalized.index_get(1)
+    let d_right = normalized.index_get(2)
+
+    assert(d_prim.x == 0.0 && d_prim.y == 0.0)
+    assert((d_left.x + d_left.w) == d_prim.x)
+    assert((d_prim.x + d_prim.w) == d_right.x)
+    assert(f32_abs(d_left.scale_factor - 1.5) < 0.001)
+    assert(f32_abs(d_prim.scale_factor - 1.75) < 0.001)
+    assert(f32_abs(d_right.scale_factor - 1.25) < 0.001)
+
+    // Degenerate work rect on right monitor fell back to its normalized monitor bounds
+    assert(d_right.work_x == d_right.x && d_right.work_y == d_right.y)
+    assert(d_right.work_w == d_right.w && d_right.work_h == d_right.h)
+
+    // Invalid scale factor (0.0) falls back to 1.0
+    let mut bad_scale_raw = Vec[RawWin32Display].new()
+    bad_scale_raw.push(RawWin32Display {
+        display_id: 501,
+        left: 0, top: 0, right: 1920, bottom: 1080,
+        work_left: 0, work_top: 0, work_right: 1920, work_bottom: 1040,
+        scale_factor: 0.0,
+        primary: true,
+    })
+    let sanitized = normalize_win32_displays(bad_scale_raw.as_slice())
+    assert_eq(sanitized.len(), 1)
+    assert(sanitized.index_get(0).scale_factor == 1.0)
+    assert(sanitized.index_get(0).w == 1920.0 && sanitized.index_get(0).h == 1080.0)
+}
