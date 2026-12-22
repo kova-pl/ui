@@ -322,7 +322,13 @@ add_subdirectory(benchmarks)
 
 install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
 install(DIRECTORY web/runtime/ DESTINATION web/runtime FILES_MATCHING PATTERN "*.mjs" PATTERN "kova-ui-pal.c")
-install(DIRECTORY x/ui x/pal x/infra x/view_backend x/app DESTINATION x)
+install(DIRECTORY x/ui x/infra x/view_backend x/app DESTINATION x)
+install(FILES
+    x/pal/effects.kova
+    x/pal/host_abi.kova
+    x/pal/sys.kova
+    x/pal/web_pal.kova
+    DESTINATION x/pal)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
