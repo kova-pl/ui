@@ -5,6 +5,7 @@
 // and AppsUseLightTheme / HighContrast registry watch.
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -73,6 +74,22 @@ typedef struct kova_display_metrics_c {
     uint32_t primary;
     uint32_t _pad;
 } kova_display_metrics_c_t;
+
+#ifdef KOVA_DESKTOP_SHELL_TESTING
+typedef struct kova_raw_win32_display_c {
+    uint64_t display_id;
+    int64_t left;
+    int64_t top;
+    int64_t right;
+    int64_t bottom;
+    int64_t work_left;
+    int64_t work_top;
+    int64_t work_right;
+    int64_t work_bottom;
+    float scale_factor;
+    uint32_t primary;
+} kova_raw_win32_display_c_t;
+#endif
 
 typedef void (*kova_appearance_callback_t)(uint32_t appearance, void* user_data);
 
@@ -224,6 +241,113 @@ int32_t validate_win32_path_impl(std::string_view path) noexcept {
         }
     }
     return KOVA_SHELL_OK;
+}
+
+struct RawWin32Display {
+    uint64_t display_id = 0;
+    int64_t left = 0;
+    int64_t top = 0;
+    int64_t right = 0;
+    int64_t bottom = 0;
+    int64_t work_left = 0;
+    int64_t work_top = 0;
+    int64_t work_right = 0;
+    int64_t work_bottom = 0;
+    float scale_factor = 1.0f;
+    uint32_t primary = 0;
+};
+
+float sanitize_display_scale(float scale) noexcept {
+    return (std::isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+}
+
+// Normalizes physical Win32 virtual-screen monitor rectangles into a single unified
+// logical coordinate space anchored at the primary monitor's origin (0, 0) and
+// scaled by a single uniform reference DPI (the primary monitor's scale factor).
+// Each display retains its own real scale_factor for content DPI rendering.
+[[maybe_unused]] std::vector<kova_display_metrics_c_t> normalize_win32_displays(
+    const std::vector<RawWin32Display>& raw) {
+    std::vector<kova_display_metrics_c_t> out;
+    if (raw.empty()) {
+        return out;
+    }
+
+    size_t ref_idx = raw.size();
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i].right <= raw[i].left || raw[i].bottom <= raw[i].top) {
+            continue;
+        }
+        if (ref_idx == raw.size()) {
+            ref_idx = i;
+        }
+        if (raw[i].primary != 0) {
+            ref_idx = i;
+            break;
+        }
+    }
+    if (ref_idx == raw.size()) {
+        return out;
+    }
+
+    const RawWin32Display& ref = raw[ref_idx];
+    const int64_t origin_x = ref.left;
+    const int64_t origin_y = ref.top;
+    const double base_scale = static_cast<double>(sanitize_display_scale(ref.scale_factor));
+
+    out.reserve(raw.size());
+    for (const RawWin32Display& d : raw) {
+        if (d.right <= d.left || d.bottom <= d.top) {
+            continue;
+        }
+        const float x0 = static_cast<float>(static_cast<double>(d.left - origin_x) / base_scale);
+        const float y0 = static_cast<float>(static_cast<double>(d.top - origin_y) / base_scale);
+        const float x1 = static_cast<float>(static_cast<double>(d.right - origin_x) / base_scale);
+        const float y1 = static_cast<float>(static_cast<double>(d.bottom - origin_y) / base_scale);
+        const float w = x1 - x0;
+        const float h = y1 - y0;
+        if (!std::isfinite(x0) || !std::isfinite(y0) ||
+            !std::isfinite(w) || !std::isfinite(h) ||
+            w <= 0.0f || h <= 0.0f) {
+            continue;
+        }
+
+        const bool work_valid = (d.work_right > d.work_left) && (d.work_bottom > d.work_top);
+        const int64_t wl = work_valid ? d.work_left : d.left;
+        const int64_t wt = work_valid ? d.work_top : d.top;
+        const int64_t wr = work_valid ? d.work_right : d.right;
+        const int64_t wb = work_valid ? d.work_bottom : d.bottom;
+
+        float wx = static_cast<float>(static_cast<double>(wl - origin_x) / base_scale);
+        float wy = static_cast<float>(static_cast<double>(wt - origin_y) / base_scale);
+        const float wx1 = static_cast<float>(static_cast<double>(wr - origin_x) / base_scale);
+        const float wy1 = static_cast<float>(static_cast<double>(wb - origin_y) / base_scale);
+        float ww = wx1 - wx;
+        float wh = wy1 - wy;
+        if (!std::isfinite(wx) || !std::isfinite(wy) ||
+            !std::isfinite(ww) || !std::isfinite(wh) ||
+            ww <= 0.0f || wh <= 0.0f) {
+            wx = x0;
+            wy = y0;
+            ww = w;
+            wh = h;
+        }
+
+        out.push_back(kova_display_metrics_c_t{
+            d.display_id,
+            x0,
+            y0,
+            w,
+            h,
+            wx,
+            wy,
+            ww,
+            wh,
+            sanitize_display_scale(d.scale_factor),
+            d.primary,
+            0u,
+        });
+    }
+    return out;
 }
 
 #ifdef _WIN32
@@ -403,7 +527,7 @@ float query_monitor_scale(HMONITOR monitor) noexcept {
 }
 
 struct EnumDisplaysCtx {
-    std::vector<kova_display_metrics_c_t> list;
+    std::vector<RawWin32Display> raw;
 };
 
 BOOL CALLBACK enum_monitors_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
@@ -417,23 +541,24 @@ BOOL CALLBACK enum_monitors_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
         if (!GetMonitorInfoW(mon, &mi)) {
             return TRUE;
         }
-        const float scale = query_monitor_scale(mon);
-        const float inv = (scale > 0.0f) ? (1.0f / scale) : 1.0f;
         const RECT& r = mi.rcMonitor;
         const RECT& w = mi.rcWork;
-        ctx->list.push_back(kova_display_metrics_c_t{
+        if (r.right <= r.left || r.bottom <= r.top) {
+            return TRUE;
+        }
+        const float scale = query_monitor_scale(mon);
+        ctx->raw.push_back(RawWin32Display{
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon)),
-            static_cast<float>(r.left) * inv,
-            static_cast<float>(r.top) * inv,
-            static_cast<float>(r.right - r.left) * inv,
-            static_cast<float>(r.bottom - r.top) * inv,
-            static_cast<float>(w.left) * inv,
-            static_cast<float>(w.top) * inv,
-            static_cast<float>(w.right - w.left) * inv,
-            static_cast<float>(w.bottom - w.top) * inv,
+            static_cast<int64_t>(r.left),
+            static_cast<int64_t>(r.top),
+            static_cast<int64_t>(r.right),
+            static_cast<int64_t>(r.bottom),
+            static_cast<int64_t>(w.left),
+            static_cast<int64_t>(w.top),
+            static_cast<int64_t>(w.right),
+            static_cast<int64_t>(w.bottom),
             scale,
             static_cast<uint32_t>((mi.dwFlags & MONITORINFOF_PRIMARY) != 0 ? 1 : 0),
-            0u,
         });
         return TRUE;
     } catch (...) {
@@ -556,6 +681,49 @@ int32_t kova_desktop_shell_validate_url(const char* url_utf8, size_t url_len) {
         return KOVA_SHELL_ERR_OS_FAILURE;
     }
 }
+
+#ifdef KOVA_DESKTOP_SHELL_TESTING
+size_t kova_desktop_shell_test_normalize_displays(
+    const kova_raw_win32_display_c_t* raw_displays,
+    size_t raw_count,
+    kova_display_metrics_c_t* out_displays,
+    size_t capacity) {
+    try {
+        if (raw_displays == nullptr && raw_count != 0) {
+            return 0;
+        }
+        std::vector<RawWin32Display> raw;
+        raw.reserve(raw_count);
+        for (size_t i = 0; i < raw_count; ++i) {
+            const kova_raw_win32_display_c_t& d = raw_displays[i];
+            raw.push_back(RawWin32Display{
+                d.display_id,
+                d.left,
+                d.top,
+                d.right,
+                d.bottom,
+                d.work_left,
+                d.work_top,
+                d.work_right,
+                d.work_bottom,
+                d.scale_factor,
+                d.primary,
+            });
+        }
+        const std::vector<kova_display_metrics_c_t> normalized = normalize_win32_displays(raw);
+        const size_t total = normalized.size();
+        if (out_displays != nullptr && capacity != 0) {
+            const size_t count = std::min(total, capacity);
+            for (size_t i = 0; i < count; ++i) {
+                out_displays[i] = normalized[i];
+            }
+        }
+        return total;
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
 
 int32_t kova_desktop_shell_open_url(const char* url_utf8, size_t url_len) {
     try {
@@ -732,11 +900,12 @@ size_t kova_desktop_shell_enumerate_displays(
 #ifdef _WIN32
         EnumDisplaysCtx ctx{};
         EnumDisplayMonitors(nullptr, nullptr, &enum_monitors_proc, reinterpret_cast<LPARAM>(&ctx));
-        const size_t total = ctx.list.size();
+        const std::vector<kova_display_metrics_c_t> normalized = normalize_win32_displays(ctx.raw);
+        const size_t total = normalized.size();
         if (out_displays != nullptr && capacity > 0) {
             const size_t count = std::min(total, capacity);
             for (size_t i = 0; i < count; ++i) {
-                out_displays[i] = ctx.list[i];
+                out_displays[i] = normalized[i];
             }
         }
         return total;
