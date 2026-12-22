@@ -14,7 +14,6 @@ import {
   getSharedGpuDevice, prewarmSharedGpuDevice, resetSharedGpuDevice,
   onSharedGpuDeviceLost, getSharedGpuPreferredFormat, createCustomShaderLayer,
 } from './kova-ui-shader.mjs'
-import {decodeRtp2Tape} from './kova-ui-canvas.mjs'
 
 export const OP_BEGIN_PATH = 0, OP_MOVE_TO = 1, OP_LINE_TO = 2, OP_QUAD_TO = 3, OP_CUBIC_TO = 4
 export const OP_ARC_TO = 5, OP_ELLIPSE_TO = 6, OP_RECT = 7, OP_ROUNDED_RECT = 8, OP_CLOSE_PATH = 9
@@ -25,9 +24,67 @@ export const OP_CLIP = 23, OP_FILL = 24, OP_STROKE = 25, OP_DRAW_TEXT = 26
 export const OP_DRAW_PARAGRAPH_SPAN = 27, OP_DRAW_BITMAP = 28, OP_PUSH_LINEAR_MASK = 29, OP_POP_MASK = 30
 export const TAPE_FLAG_COLOR_TOKEN = 0x10
 
+function decodeOffscreenRtp2Tape(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  if (u8.byteLength < 8) return null
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength)
+  if (dv.getUint32(0, true) !== 0x52545032) return null
+  const count = dv.getUint32(4, true)
+  let pos = 8, clips = 0, opacities = 0, transforms = 0
+  const ops = [], need = n => pos + n <= u8.byteLength
+  const f32 = () => {
+    if (!need(4)) throw new RangeError()
+    const value = dv.getFloat32(pos, true); pos += 4
+    if (!Number.isFinite(value)) throw new RangeError()
+    return value
+  }
+  try {
+    for (let i = 0; i < count; i++) {
+      if (!need(4)) return null
+      const opcode = dv.getUint32(pos, true)
+      if (opcode === 1) {
+        const x = (pos += 4, f32()), y = f32(), width = f32(), height = f32(), cornerRadius = f32()
+        if (width < 0 || height < 0 || cornerRadius < 0) return null
+        clips++; ops.push({ type: 'PushClip', x, y, width, height, cornerRadius })
+      } else if (opcode === 2) {
+        if (clips-- <= 0) return null
+        pos += 4; ops.push({ type: 'PopClip' })
+      } else if (opcode === 3 || opcode === 4) {
+        pos += 4
+        const x = f32(), y = f32(), width = f32(), height = f32()
+        if (!need(4)) return null
+        const colorRgba = dv.getUint32(pos, true); pos += 4
+        const tail = f32(), cornerRadius = opcode === 4 ? f32() : tail
+        if (width < 0 || height < 0 || tail < 0 || cornerRadius < 0) return null
+        ops.push(opcode === 3
+          ? { type: 'FillRect', x, y, width, height, colorRgba, cornerRadius }
+          : { type: 'StrokeRect', x, y, width, height, colorRgba, strokeWidth: tail, cornerRadius })
+      } else if (opcode === 5) {
+        return null
+      } else if (opcode === 6) {
+        pos += 4; const opacity = f32()
+        if (opacity < 0 || opacity > 1) return null
+        opacities++; ops.push({ type: 'PushOpacity', opacity })
+      } else if (opcode === 7) {
+        if (opacities-- <= 0) return null
+        pos += 4; ops.push({ type: 'PopOpacity' })
+      } else if (opcode === 8) {
+        pos += 4
+        const translateX = f32(), translateY = f32(), scaleX = f32(), scaleY = f32()
+        transforms++; ops.push({ type: 'PushTransform', translateX, translateY, scaleX, scaleY })
+      } else if (opcode === 9) {
+        if (transforms-- <= 0) return null
+        pos += 4; ops.push({ type: 'PopTransform' })
+      } else return null
+    }
+  } catch { return null }
+  return pos === u8.byteLength && clips === 0 && opacities === 0 && transforms === 0 ? ops : null
+}
+
 function decodeOffscreenRtp2(bytes) {
   let frame
-  try { frame = decodeRtp2Tape(bytes) } catch { return null }
+  try { frame = decodeOffscreenRtp2Tape(bytes) } catch { return null }
+  if (!frame) return null
   const ops = []
   const emit = (opcode, args = []) => ops.push({ opcode, argc: args.length, animMask: 0, flags: 0, args: new Float32Array(args) })
   const color = (rgba, opacity) => [
@@ -38,7 +95,7 @@ function decodeOffscreenRtp2(bytes) {
   ]
   const transforms = [[0, 0, 1, 1]]
   const opacities = [1]
-  for (const op of frame.ops) {
+  for (const op of frame) {
     switch (op.type) {
       case 'PushClip':
         emit(OP_SAVE)
