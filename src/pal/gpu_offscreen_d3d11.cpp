@@ -106,8 +106,8 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
     D3D11_SUBRESOURCE_DATA vertex_data{vertices.data(), 0, 0};
     ComPtr<ID3D11Buffer> vertex_buffer;
     if (vertex_desc.ByteWidth > 0 && FAILED(device->CreateBuffer(&vertex_desc, &vertex_data, &vertex_buffer))) return false;
-    D3D11_BUFFER_DESC viewport_desc{sizeof(float) * 2, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-    const float viewport[2] = {static_cast<float>(width), static_cast<float>(height)};
+    D3D11_BUFFER_DESC viewport_desc{sizeof(float) * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const float viewport[4] = {static_cast<float>(width), static_cast<float>(height), 0.0f, 0.0f};
     D3D11_SUBRESOURCE_DATA viewport_data{viewport, 0, 0};
     ComPtr<ID3D11Buffer> viewport_buffer;
     if (FAILED(device->CreateBuffer(&viewport_desc, &viewport_data, &viewport_buffer))) return false;
