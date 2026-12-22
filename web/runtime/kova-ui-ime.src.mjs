@@ -30,7 +30,13 @@ function utf8ByteLength(text) {
 
 function utf16ToUtf8Offset(text, utf16Offset) {
     if (!text || utf16Offset <= 0) return 0
-    return utf8ByteLength(text.slice(0, Math.min(utf16Offset, text.length)))
+    let end = Math.min(utf16Offset, text.length)
+    if (end > 0 && end < text.length) {
+        const hi = text.charCodeAt(end - 1)
+        const lo = text.charCodeAt(end)
+        if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) end -= 1
+    }
+    return utf8ByteLength(text.slice(0, end))
 }
 
 function clamp(v, min, max) {
@@ -313,7 +319,10 @@ export function createWebImeProxy(canvas, options = {}) {
     let lastCommitTime = -Infinity
     let pendingPostCommitGuard = false
 
-    const nextSeq = () => ++seq
+    const nextSeq = () => {
+        seq = Math.max(seq, router.state?.lastDispatchedSeq ?? 0) + 1
+        return seq
+    }
 
     const clearTextarea = () => {
         textarea.value = ''

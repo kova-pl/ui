@@ -849,6 +849,7 @@ export function shapeParagraphHost(options) {
   let curLineStartUtf16 = 0
   let curWidth = 0
   let lastBreakIdx = -1
+  let endedWithNewline = false
 
   for (let i = 0; i < items.length; i++) {
     const it = items[i]
@@ -858,6 +859,7 @@ export function shapeParagraphHost(options) {
       curLineStartUtf16 = it.utf16End
       curWidth = 0
       lastBreakIdx = -1
+      endedWithNewline = true
       continue
     }
     if (curLine.length > 0 && curWidth + it.width > maxWidth) {
@@ -877,6 +879,7 @@ export function shapeParagraphHost(options) {
       }
     }
     curLine.push(it)
+    endedWithNewline = false
     curWidth += it.width
     const next = items[i + 1]
     if (next && next.kind !== 'newline') {
@@ -887,7 +890,7 @@ export function shapeParagraphHost(options) {
       if (canBreak) lastBreakIdx = curLine.length
     }
   }
-  if (curLine.length > 0 || rawLines.length === 0) {
+  if (curLine.length > 0 || rawLines.length === 0 || endedWithNewline) {
     rawLines.push({ items: curLine, utf16Start: curLineStartUtf16 })
   }
 
@@ -1009,7 +1012,18 @@ export function shapeParagraphHost(options) {
         return { rect: { x: c.trailing_x, y: ln.baseline - ln.ascent, w: 1, h: ln.ascent + ln.descent }, baseline: ln.baseline, ascent: ln.ascent, descent: ln.descent }
       }
     }
-    const ln = lines[lineIndex !== 0xffffffff && lineIndex < lines.length ? lineIndex : lines.length - 1]
+    let fallbackLi = lines.length - 1
+    if (lineIndex !== 0xffffffff && lineIndex < lines.length) {
+      fallbackLi = lineIndex
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].utf16_end >= off) {
+          fallbackLi = i
+          break
+        }
+      }
+    }
+    const ln = lines[fallbackLi]
     return { rect: { x: ln.width, y: ln.baseline - ln.ascent, w: 1, h: ln.ascent + ln.descent }, baseline: ln.baseline, ascent: ln.ascent, descent: ln.descent }
   }
 

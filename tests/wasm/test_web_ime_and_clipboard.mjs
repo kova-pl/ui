@@ -802,6 +802,15 @@ test('Web IME proxy reports actual UTF-8 cursor offset for collapsed mid-preedit
             assert.equal(afterEmoji.underlineEnd, 4, label)
             assert.equal(afterEmoji.cursorUtf8Offset, 5, label)
 
+            // Mid-surrogate UTF-16 offset clamps back to leading UTF-8 scalar boundary (offset 2 -> 1, never 4)
+            proxy.textarea.value = 'a🚀b'
+            proxy.textarea.setSelectionRange(2, 2)
+            fire(proxy.textarea, 'compositionupdate', { data: 'a🚀b' })
+            const midSurrogate = events.at(-1)
+            assert.equal(midSurrogate.underlineStart, 0, label)
+            assert.equal(midSurrogate.underlineEnd, 4, label)
+            assert.equal(midSurrogate.cursorUtf8Offset, 1, label)
+
             // Non-collapsed selection range keeps underlineStart/underlineEnd and cursor at selectionEnd
             proxy.textarea.value = '你好世界'
             proxy.textarea.setSelectionRange(1, 3)
@@ -816,6 +825,90 @@ test('Web IME proxy reports actual UTF-8 cursor offset for collapsed mid-preedit
             proxy.textarea.setSelectionRange(99, 99)
             fire(proxy.textarea, 'compositionupdate', { data: '你好' })
             assert.equal(events.at(-1).cursorUtf8Offset, 6, label)
+        } finally {
+            proxy.dispose()
+        }
+    }
+})
+
+test('Web IME proxy syncs sequence with shared router across intervening keyup/pointermove and pre-advanced seq', async () => {
+    const srcMod = await import('../../web/runtime/kova-ui-ime.src.mjs')
+    const implementations = [
+        ['minified', { createWebImeProxy, createInputImeRouterMirror, RouterRejectReason }],
+        ['source', srcMod],
+    ]
+
+    for (const [label, mod] of implementations) {
+        const { win, doc, canvas } = createMockDomEnv()
+        const router = mod.createInputImeRouterMirror()
+        // Pre-advance shared router seq before constructing proxy
+        assert.equal(router.onPointerMove(10, 0).ok, true, label)
+
+        const events = []
+        let clock = 5000
+        const proxy = mod.createWebImeProxy(canvas, {
+            window: win,
+            document: doc,
+            router,
+            now: () => clock,
+            onEvent: ev => events.push(ev),
+        })
+
+        try {
+            const gen = proxy.focusTarget(88, true, { ime_candidate_anchor: { x: 10, y: 20, w: 2, h: 16 } })
+
+            // 1. Composition commit succeeds immediately even when router started at lastDispatchedSeq = 10
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            assert.equal(events.at(-1).result.ok, true, label)
+            fire(proxy.textarea, 'compositionupdate', { data: 'nihao' })
+            assert.equal(events.at(-1).result.ok, true, label)
+            fire(proxy.textarea, 'compositionend', { data: '你好' })
+            assert.equal(events.at(-1).result.ok, true, label)
+            assert.equal(router.state.committedUtf8, '你好', label)
+            const commitSeq = router.state.lastCommitSeq
+            assert.equal(router.state.lastTextSeq, commitSeq, label)
+
+            // Host advances shared router with intervening keyup and pointermove
+            assert.equal(router.onKeyTransition(commitSeq + 1, gen, 0x28, true).ok, true, label)
+            assert.equal(router.onPointerMove(commitSeq + 2, 88).ok, true, label)
+            assert.equal(router.state.lastDispatchedSeq, commitSeq + 2, label)
+
+            // Duplicate post-commit beforeinput must advance seq past lastDispatchedSeq and be suppressed ONCE
+            clock += 5
+            const dupBefore = fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '你好' })
+            assert.equal(dupBefore.defaultPrevented, true, label)
+            const dupEv = events.at(-1)
+            assert.equal(dupEv.suppressed, true, label)
+            assert.equal(dupEv.result.ok, false, label)
+            assert.equal(dupEv.result.reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+            assert.ok(router.state.lastTextSeq > router.state.lastCommitSeq, label)
+            assert.equal(router.state.committedUtf8, '你好', label)
+
+            // Subsequent real user input must not be dropped as DuplicateEventSequence
+            clock += 5
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: 'X' })
+            assert.equal(events.at(-1).result.ok, true, label)
+            assert.equal(router.state.committedUtf8, '你好X', label)
+
+            // 2. Second commit + intervening keyup/pointermove + single duplicate + immediate intentional same text
+            clock += 100
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionend', { data: '世界' })
+            assert.equal(router.state.committedUtf8, '你好X世界', label)
+            const commitSeq2 = router.state.lastCommitSeq
+            assert.equal(router.onKeyTransition(commitSeq2 + 1, gen, 0x28, true).ok, true, label)
+            assert.equal(router.onPointerMove(commitSeq2 + 2, 88).ok, true, label)
+
+            clock += 4
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '世界' })
+            assert.equal(events.at(-1).result.reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+            assert.equal(router.state.committedUtf8, '你好X世界', label)
+
+            // Intentional second identical text immediately after first suppression must succeed
+            clock += 4
+            fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '世界' })
+            assert.equal(events.at(-1).result.ok, true, label)
+            assert.equal(router.state.committedUtf8, '你好X世界世界', label)
         } finally {
             proxy.dispose()
         }

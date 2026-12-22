@@ -1743,5 +1743,66 @@ test('shapeParagraphHost preserves exact UTF-16 offsets for empty lines in both 
     assert.equal(emptyText.lines.length, 1, label)
     assert.equal(emptyText.lines[0].utf16_start, 0, label)
     assert.equal(emptyText.lines[0].utf16_end, 0, label)
+
+    // 7. Trailing hard newlines preserve final empty lines
+    const trailingSingle = shapeFn({ text: 'a\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingSingle.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [2, 2],
+      ],
+      label,
+    )
+
+    const onlyNewline = shapeFn({ text: '\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      onlyNewline.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 0],
+        [1, 1],
+      ],
+      label,
+    )
+
+    const trailingCrlf = shapeFn({ text: 'a\r\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingCrlf.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [3, 3],
+      ],
+      label,
+    )
+
+    const trailingDouble = shapeFn({ text: 'a\n\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingDouble.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [2, 2],
+        [3, 3],
+      ],
+      label,
+    )
+
+    // 8. caretMetrics locates empty lines & hard-newline ends on their actual line (not last line)
+    const midCaret = emptyMiddle.caretMetrics(2)
+    assert.equal(midCaret.rect.x, 0, label)
+    assert.equal(midCaret.baseline, emptyMiddle.lines[1].baseline, label)
+    assert.equal(midCaret.rect.y, emptyMiddle.lines[1].baseline - emptyMiddle.lines[1].ascent, label)
+
+    const leadCaret = leadingEmpty.caretMetrics(0)
+    assert.equal(leadCaret.rect.x, 0, label)
+    assert.equal(leadCaret.baseline, leadingEmpty.lines[0].baseline, label)
+
+    const trailCaret = trailingSingle.caretMetrics(2)
+    assert.equal(trailCaret.rect.x, 0, label)
+    assert.equal(trailCaret.baseline, trailingSingle.lines[1].baseline, label)
+
+    const hardBreakEnd = shapeFn({ text: 'a\nb', maxWidth: 400, sizePx: 16, surface })
+    const line0EndCaret = hardBreakEnd.caretMetrics(1, false)
+    assert.equal(line0EndCaret.rect.x, hardBreakEnd.lines[0].width, label)
+    assert.equal(line0EndCaret.baseline, hardBreakEnd.lines[0].baseline, label)
   }
 })
