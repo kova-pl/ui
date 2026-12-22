@@ -1967,11 +1967,12 @@ export function createWebSurfaceManager(options = {}) {
           s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
           recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
         }
-        if (recoveryReceipt.status !== Present.Presented) {
-          s.phase = Phase.DeviceLost
-          s.needsFullRepaint = true
-          return recErr(WEB_PAL_ERR_DEVICE_LOST)
-        }
+      }
+      if (recoveryReceipt.status !== Present.Presented) {
+        const recoveryCode = recoveryReceipt.code ?? WEB_PAL_ERR_DEVICE_LOST
+        s.needsFullRepaint = true
+        if (recoveryCode !== WEB_PAL_ERR_EXCEEDS_LIMIT) s.phase = Phase.DeviceLost
+        return recErr(recoveryCode)
       }
     }
     s.stats.recoveries++
