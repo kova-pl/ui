@@ -7,7 +7,7 @@
 package x.ui.resource
 
 import std.collections.{Vec}
-import std.mem.{UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import std.sync.{Channel}
 import std.task.{TaskScope, monotonic_now_ns}
 import x.ui.binding.{UiScope, EventCtx, Signal, State}
@@ -30,8 +30,143 @@ struct ResourcePending[T, E] {
     arg_cleanup: Option[@no_suspend fn() -> void],
 }
 
-struct DeferredArg[J] {
-    value: Option[J],
+struct DeferredArgCell[J] {
+    ptr: *mut Option[J],
+}
+
+impl[J] DeferredArgCell[J] {
+    fn new(arena: ArenaMgr) -> DeferredArgCell[J] {
+        let slot = ArenaRef[Option[J]].new(arena) ?? {
+            assert(false)
+            return DeferredArgCell[J] {
+                ptr: unsafe { ptr.from_addr[*mut Option[J]](0) },
+            }
+        }
+        let cell = DeferredArgCell[J] {
+            ptr: unsafe { ptr.from_addr[*mut Option[J]](slot.address()) },
+        }
+        unsafe { *cell.ptr = None }
+        return cell
+    }
+
+    @no_suspend
+    fn take(self) -> Option[J] {
+        let out = unsafe { *self.ptr }
+        unsafe { *self.ptr = None }
+        return out
+    }
+
+    @no_suspend
+    fn set(self, move value: J) -> Option[J] {
+        let previous = self.take()
+        unsafe { *self.ptr = Some(move value) }
+        return previous
+    }
+
+    @no_suspend
+    fn clear(self) -> void {
+        let previous = self.take()
+        if let Some(move value) = move previous {}
+    }
+}
+
+struct ResourceTriggerSlot[J, T, E] {
+    arg: DeferredArgCell[J],
+    launcher: DeferredLauncher[ResourceState[T, E]],
+    clear_arg: @no_suspend fn() -> void,
+}
+
+struct ResourceTriggerCell[J, T, E] {
+    ptr: *mut ResourceTriggerSlot[J, T, E],
+}
+
+impl[J, T, E] ResourceTriggerCell[J, T, E] {
+    fn new(
+        arena: ArenaMgr,
+        arg: DeferredArgCell[J],
+        launcher: DeferredLauncher[ResourceState[T, E]],
+        clear_arg: @no_suspend fn() -> void,
+    ) -> ResourceTriggerCell[J, T, E] {
+        let slot = ArenaRef[ResourceTriggerSlot[J, T, E]].new(arena) ?? {
+            assert(false)
+            return ResourceTriggerCell[J, T, E] {
+                ptr: unsafe { ptr.from_addr[*mut ResourceTriggerSlot[J, T, E]](0) },
+            }
+        }
+        let cell = ResourceTriggerCell[J, T, E] {
+            ptr: unsafe { ptr.from_addr[*mut ResourceTriggerSlot[J, T, E]](slot.address()) },
+        }
+        unsafe { *cell.ptr = ResourceTriggerSlot[J, T, E] {
+            arg: arg, launcher: launcher, clear_arg: clear_arg,
+        } }
+        return cell
+    }
+
+    @no_suspend
+    fn clear_arg(self) -> void {
+        let clear = unsafe { (*self.ptr).clear_arg }
+        clear()
+    }
+
+    @no_suspend
+    fn set_arg(self, move value: J) -> Option[J] {
+        return unsafe { (*self.ptr).arg.set(move value) }
+    }
+
+    @no_suspend
+    fn launcher(self) -> DeferredLauncher[ResourceState[T, E]] {
+        return unsafe { (*self.ptr).launcher }
+    }
+
+    @no_suspend
+    fn cleanup(self) -> @no_suspend fn() -> void {
+        return unsafe { (*self.ptr).clear_arg }
+    }
+}
+
+// The pending submission lives in the host arena. Resource and trigger copies
+// carry only this shared cell handle, so a copied value cannot fork the
+// launcher, argument, or cleanup callback.
+struct ResourceDeferredCell[T, E] {
+    ptr: *mut ResourcePending[T, E],
+}
+
+impl[T, E] ResourceDeferredCell[T, E] {
+    fn new(arena: ArenaMgr) -> ResourceDeferredCell[T, E] {
+        let slot = ArenaRef[ResourcePending[T, E]].new(arena) ?? {
+            assert(false)
+            return ResourceDeferredCell[T, E] {
+                ptr: unsafe { ptr.from_addr[*mut ResourcePending[T, E]](0) },
+            }
+        }
+        let cell = ResourceDeferredCell[T, E] {
+            ptr: unsafe { ptr.from_addr[*mut ResourcePending[T, E]](slot.address()) },
+        }
+        unsafe { *cell.ptr = ResourcePending[T, E] { launcher: None, arg_cleanup: None } }
+        return cell
+    }
+
+    @no_suspend
+    fn get(self) -> ResourcePending[T, E] {
+        return unsafe { *self.ptr }
+    }
+
+    @no_suspend
+    fn set(self, move pending: ResourcePending[T, E]) -> void {
+        unsafe { *self.ptr = move pending }
+    }
+
+    @no_suspend
+    fn clear_arg(self) -> void {
+        let mut pending = self.get()
+        if let Some(cleanup) = pending.arg_cleanup {
+            pending.arg_cleanup = None
+            self.set(move pending)
+            cleanup()
+            return
+        }
+        self.set(move pending)
+    }
 }
 
 /// Copyable status projection of a `Resource[T, E]`. Safe to branch on directly
@@ -145,7 +280,7 @@ pub struct Resource[T, E] {
     has_deferred_state: State[bool],
     needs_fence_state: State[bool],
     host_open_state: State[bool],
-    pending: UnsafeCell[ResourcePending[T, E]],
+    deferred: ResourceDeferredCell[T, E],
 }
 
 /// Copyable UI-thread job trigger bound to a concrete `ResourceJob[Output = T, Error = E]`.
@@ -154,9 +289,7 @@ pub struct Resource[T, E] {
 @thread_bound
 pub struct ResourceTrigger[J, T, E] {
     pub resource: Resource[T, E],
-    arg: DeferredArg[J],
-    launcher: DeferredLauncher[ResourceState[T, E]],
-    clear_arg: @no_suspend fn() -> void,
+    deferred: ResourceTriggerCell[J, T, E],
 }
 
 /// Copyable UI-thread handle pairing a `Resource[T, E]` with a pre-bound
@@ -165,9 +298,7 @@ pub struct ResourceTrigger[J, T, E] {
 @thread_bound
 pub struct BoundResource[I, T, E] {
     pub resource: Resource[T, E],
-    arg: DeferredArg[I],
-    launcher: DeferredLauncher[ResourceState[T, E]],
-    clear_arg: @no_suspend fn() -> void,
+    deferred: ResourceTriggerCell[I, T, E],
 }
 
 impl[T, E] Resource[T, E] {
@@ -207,7 +338,7 @@ impl[T, E] Resource[T, E] {
 
     @no_suspend
     pub fn has_pending_submit(self) -> bool {
-        return self.pending.get().launcher.is_some()
+        return self.deferred.get().launcher.is_some()
     }
 
     @no_suspend
@@ -260,14 +391,7 @@ impl[T, E] Resource[T, E] {
 
     @no_suspend
     fn clear_pending_arg(mut self) -> void {
-        let mut pending = self.pending.get()
-        if let Some(cleanup) = pending.arg_cleanup {
-            pending.arg_cleanup = None
-            self.pending.set(move pending)
-            cleanup()
-            return
-        }
-        self.pending.set(move pending)
+        self.deferred.clear_arg()
     }
 
     @no_suspend
@@ -305,23 +429,17 @@ impl[T: Send, E: Send] Resource[T, E] {
     /// Multiple triggers of different job types may target the same `Resource[T, E]`.
     @io
     pub fn trigger[J: ResourceJob[Output = T, Error = E] + Send](self) -> ResourceTrigger[J, T, E] {
-        let arg = DeferredArg[J] { value: None }
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.value
-            arg.value = None
-            if let Some(move old_job) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.value
-            arg.value = None
-            let Some(move job) = move prev else { return false }
+            let Some(move job) = arg.take() else { return false }
             return Resource[T, E].spawn_job(tasks, replies, move job)
         }
         return ResourceTrigger[J, T, E] {
             resource: self,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 
@@ -332,23 +450,17 @@ impl[T: Send, E: Send] Resource[T, E] {
         self,
         launch: fn(TaskScope, Channel[ResourceState[T, E]], J) -> bool,
     ) -> ResourceTrigger[J, T, E] {
-        let arg = DeferredArg[J] { value: None }
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.value
-            arg.value = None
-            if let Some(move old_job) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.value
-            arg.value = None
-            let Some(move job) = move prev else { return false }
+            let Some(move job) = arg.take() else { return false }
             return launch(tasks, replies, move job)
         }
         return ResourceTrigger[J, T, E] {
             resource: self,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[J, T, E].new(self.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 }
@@ -379,23 +491,17 @@ impl[I: Send, T: Send, E: Send] BoundResource[I, T, E] {
         resource: Resource[T, E],
         loader: L,
     ) -> BoundResource[I, T, E] {
-        let arg = DeferredArg[I] { value: None }
+        let arg = DeferredArgCell[I].new(resource.scope.graph_arena())
         let clear_arg: @no_suspend fn() -> void = || {
-            let prev = arg.value
-            arg.value = None
-            if let Some(move old_input) = move prev {}
+            arg.clear()
         }
         let launcher: DeferredLauncher[ResourceState[T, E]] = |tasks: TaskScope, replies: Channel[ResourceState[T, E]]| -> bool {
-            let prev = arg.value
-            arg.value = None
-            let Some(move input) = move prev else { return false }
+            let Some(move input) = arg.take() else { return false }
             return BoundResource[I, T, E].spawn_loader(tasks, replies, loader, move input)
         }
         return BoundResource[I, T, E] {
             resource: resource,
-            arg: arg,
-            launcher: launcher,
-            clear_arg: clear_arg,
+            deferred: ResourceTriggerCell[I, T, E].new(resource.scope.graph_arena(), arg, launcher, clear_arg),
         }
     }
 
@@ -435,14 +541,13 @@ impl EventCtx {
         if !trigger.resource.is_open() { return false }
         if self.get(trigger.resource.version_state).is_none() { return false }
         trigger.resource.clear_pending_arg()
-        let prev = trigger.arg.value
-        trigger.arg.value = Some(move job)
+        let prev = trigger.deferred.set_arg(move job)
         if let Some(move old_job) = move prev {}
         trigger.resource.set_pending_action(DEFERRED_ACTION_NONE)
-        let mut pending = trigger.resource.pending.get()
-        pending.launcher = Some(trigger.launcher)
-        pending.arg_cleanup = Some(trigger.clear_arg)
-        trigger.resource.pending.set(move pending)
+        let mut pending = trigger.resource.deferred.get()
+        pending.launcher = Some(trigger.deferred.launcher())
+        pending.arg_cleanup = Some(trigger.deferred.cleanup())
+        trigger.resource.deferred.set(move pending)
         trigger.resource.mark_deferred()
         return true
     }
@@ -455,14 +560,13 @@ impl EventCtx {
         if !bound.resource.is_open() { return false }
         if self.get(bound.resource.version_state).is_none() { return false }
         bound.resource.clear_pending_arg()
-        let prev = bound.arg.value
-        bound.arg.value = Some(move input)
+        let prev = bound.deferred.set_arg(move input)
         if let Some(move old_input) = move prev {}
         bound.resource.set_pending_action(DEFERRED_ACTION_NONE)
-        let mut pending = bound.resource.pending.get()
-        pending.launcher = Some(bound.launcher)
-        pending.arg_cleanup = Some(bound.clear_arg)
-        bound.resource.pending.set(move pending)
+        let mut pending = bound.resource.deferred.get()
+        pending.launcher = Some(bound.deferred.launcher())
+        pending.arg_cleanup = Some(bound.deferred.cleanup())
+        bound.resource.deferred.set(move pending)
         bound.resource.mark_deferred()
         return true
     }
@@ -475,9 +579,9 @@ impl EventCtx {
         if !resource.is_open() { return false }
         if self.get(resource.version_state).is_none() { return false }
         resource.clear_pending_arg()
-        let mut pending = resource.pending.get()
+        let mut pending = resource.deferred.get()
         pending.launcher = None
-        resource.pending.set(move pending)
+        resource.deferred.set(move pending)
         resource.set_pending_action(DEFERRED_ACTION_CANCEL)
         resource.mark_deferred()
         return true
@@ -491,9 +595,9 @@ impl EventCtx {
         if !resource.is_open() { return false }
         if self.get(resource.version_state).is_none() { return false }
         resource.clear_pending_arg()
-        let mut pending = resource.pending.get()
+        let mut pending = resource.deferred.get()
         pending.launcher = None
-        resource.pending.set(move pending)
+        resource.deferred.set(move pending)
         resource.set_pending_action(DEFERRED_ACTION_RESET)
         resource.mark_deferred()
         return true
@@ -508,7 +612,8 @@ impl EventCtx {
 pub struct ResourceHost[T, E] {
     jobs: Latest[ResourceState[T, E]],
     slots: Vec[Option[Resource[T, E]]],
-    deferred: Vec[Option[UnsafeCell[ResourcePending[T, E]]]],
+    deferred_arena: ArenaMgr,
+    deferred: Vec[Option[ResourceDeferredCell[T, E]]],
     scan_cursor: i64,
     fence_cursor: i64,
     drain_cursor: i64,
@@ -521,7 +626,8 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         return ResourceHost[T, E] {
             jobs: Latest[ResourceState[T, E]].new(workers, capacity),
             slots: Vec[Option[Resource[T, E]]].new(),
-            deferred: Vec[Option[UnsafeCell[ResourcePending[T, E]]]].new(),
+            deferred_arena: ArenaMgr.new(ByteSize.b(65536)),
+            deferred: Vec[Option[ResourceDeferredCell[T, E]]].new(),
             scan_cursor: 0,
             fence_cursor: 0,
             drain_cursor: 0,
@@ -551,15 +657,12 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             has_deferred_state: has_deferred_state,
             needs_fence_state: needs_fence_state,
             host_open_state: host_open_state,
-            pending: UnsafeCell[ResourcePending[T, E]].new(ResourcePending[T, E] {
-                launcher: None,
-                arg_cleanup: None,
-            }),
+            deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
         while self.deferred.len() <= index { self.deferred.push(None) }
-        assert(self.deferred.set(index, Some(target.pending)))
+        assert(self.deferred.set(index, Some(target.deferred)))
         assert(self.slots.set(index, Some(target)))
         return target
     }
@@ -586,15 +689,12 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             has_deferred_state: has_deferred_state,
             needs_fence_state: needs_fence_state,
             host_open_state: host_open_state,
-            pending: UnsafeCell[ResourcePending[T, E]].new(ResourcePending[T, E] {
-                launcher: None,
-                arg_cleanup: None,
-            }),
+            deferred: ResourceDeferredCell[T, E].new(self.deferred_arena),
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
         while self.deferred.len() <= index { self.deferred.push(None) }
-        assert(self.deferred.set(index, Some(target.pending)))
+        assert(self.deferred.set(index, Some(target.deferred)))
         assert(self.slots.set(index, Some(target)))
         return target
     }
@@ -603,6 +703,15 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     fn target(self, index: i64) -> Option[Resource[T, E]] {
         if index < 0 || index >= self.slots.len() { return None }
         return self.slots.as_slice()[index]
+    }
+
+    @no_suspend
+    fn deferred_for(self, target: Resource[T, E]) -> Option[ResourceDeferredCell[T, E]] {
+        let index = builtin.lossy_to[i64](target.id.index())
+        let Some(slot) = self.target(index) else { return None }
+        if !slot.id.equals(target.id) { return None }
+        if index < 0 || index >= self.deferred.len() { return None }
+        return self.deferred.as_slice()[index]
     }
 
     @io
@@ -651,10 +760,11 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @no_suspend
     @io
     fn clear_deferred(self, mut target: Resource[T, E]) -> void {
-        target.clear_pending_arg()
-        let mut pending = target.pending.get()
+        let Some(cell) = self.deferred_for(target) else { return }
+        cell.clear_arg()
+        let mut pending = cell.get()
         pending.launcher = None
-        target.pending.set(move pending)
+        cell.set(move pending)
         target.set_pending_action(DEFERRED_ACTION_NONE)
         self.clear_fence(target)
         if target.has_deferred() {
@@ -893,7 +1003,8 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 processed += 1
                 continue
             }
-            if target.pending.get().launcher.is_none() {
+            let Some(cell) = self.deferred_for(target) else { continue }
+            if cell.get().launcher.is_none() {
                 self.clear_deferred(target)
                 continue
             }
@@ -932,14 +1043,15 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             if target.pending_action() != DEFERRED_ACTION_NONE {
                 continue
             }
-            let Some(launcher) = target.pending.get().launcher else {
+            let Some(cell) = self.deferred_for(target) else { continue }
+            let Some(launcher) = cell.get().launcher else {
                 self.clear_deferred(target)
                 continue
             }
-            let mut pending = target.pending.get()
+            let mut pending = cell.get()
             let cleanup = pending.arg_cleanup
             pending.arg_cleanup = None
-            target.pending.set(move pending)
+            cell.set(move pending)
             self.clear_deferred(target)
             if self.jobs.run_latest_launcher(target.id, launcher) {
                 if !target.has_deferred() {
