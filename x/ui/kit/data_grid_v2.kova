@@ -69,6 +69,7 @@ const HEADER_NODE_OFFSET: u64 = 10
 const RESIZE_HANDLE_OFFSET: u64 = 2000
 const CELL_NODE_OFFSET: u64 = 4000
 const MAX_COLUMNS_PER_GRID: i64 = 1000
+const MAX_VLIST_MATERIALIZED_ROWS: i64 = 1000000
 
 /// Tri-state column sort direction (`None -> Asc -> Desc -> None`).
 pub enum SortDirection {
@@ -266,6 +267,7 @@ pub struct KitDataGridV2 {
     mounted_panes: bool = false,
     mounted_dynamic_ids: Vec[u64],
     next_edit_seq: u64 = 0,
+    edit_cancelled_out_of_bounds: bool = false,
 }
 
 impl KitDataGridV2 {
@@ -290,8 +292,13 @@ impl KitDataGridV2 {
         let body_h = if body_h_raw > 1.0 { body_h_raw } else { grid.viewport.viewport_h }
         let safe_overscan_rows = if grid.viewport.overscan_rows < 0 { 0 } else { grid.viewport.overscan_rows }
         let overscan_px = builtin.lossy_to[f32](safe_overscan_rows) * grid.viewport.row_height_px
+        let initial_vlist_rows = if cfg.initial_row_count <= MAX_VLIST_MATERIALIZED_ROWS {
+            cfg.initial_row_count
+        } else {
+            0
+        }
         let vlist = VariableVirtualList.create(
-            cfg.initial_row_count,
+            initial_vlist_rows,
             grid.viewport.row_height_px,
             grid.viewport.viewport_w,
             body_h,
@@ -320,6 +327,7 @@ impl KitDataGridV2 {
             mounted_panes: false,
             mounted_dynamic_ids: Vec[u64].new(),
             next_edit_seq: 0,
+            edit_cancelled_out_of_bounds: false,
         })
     }
 
@@ -377,21 +385,20 @@ impl KitDataGridV2 {
         if self.has_view_projection {
             return self.view_row_map.len()
         }
-        let vl_len = self.vlist.len()
-        if vl_len > self.total_logical_rows {
-            return vl_len
-        }
         return self.total_logical_rows
     }
 
     pub fn resolve_source_row(self, visual_row: i64) -> i64 {
         if self.has_view_projection {
             if visual_row >= 0 && visual_row < self.view_row_map.len() {
-                return self.view_row_map.index_get(visual_row)
+                let src = self.view_row_map.index_get(visual_row)
+                if src >= 0 && src < self.total_logical_rows {
+                    return src
+                }
             }
             return -1
         }
-        if visual_row < 0 {
+        if visual_row < 0 || visual_row >= self.total_logical_rows {
             return -1
         }
         return visual_row
@@ -401,9 +408,112 @@ impl KitDataGridV2 {
     // 1. 2D Virtual Scrolling (100,000+ rows) + VariableVirtualList Sync
     // =========================================================================
 
+    @io
     pub fn set_total_logical_rows(mut self, total_rows: i64) -> void {
-        if total_rows >= 0 {
-            self.total_logical_rows = total_rows
+        if total_rows < 0 {
+            return
+        }
+        let old_active_src = self.resolve_source_row(self.grid.active_cell.row)
+        let old_anchor_src = self.resolve_source_row(self.grid.selection.anchor.row)
+        let old_focus_src = self.resolve_source_row(self.grid.selection.focus.row)
+        let prev_vlist_len = self.vlist.len()
+        let pre_clamp_scroll_y = self.grid.scroll_y_precise()
+        self.total_logical_rows = total_rows
+        if total_rows <= MAX_VLIST_MATERIALIZED_ROWS {
+            self.vlist.resize_len(total_rows, self.grid.viewport.row_height_px)
+        } else if self.vlist.len() > 0 {
+            self.vlist.resize_len(0, self.grid.viewport.row_height_px)
+        }
+        if self.has_view_projection {
+            let old_map_len = self.view_row_map.len()
+            let mut filtered = Vec[i64].with_capacity(if old_map_len > 0 { old_map_len } else { 1 })
+            let mut mi: i64 = 0
+            while mi < old_map_len {
+                let r = self.view_row_map.index_get(mi)
+                if r >= 0 && r < total_rows {
+                    filtered.push(r)
+                }
+                mi += 1
+            }
+            self.view_row_map = move filtered
+        }
+        let effective_total = self.effective_row_count()
+        if self.has_view_projection {
+            let mut new_active_row: i64 = -1
+            let mut new_anchor_row: i64 = -1
+            let mut new_focus_row: i64 = -1
+            let mut ri: i64 = 0
+            while ri < effective_total {
+                let src = self.view_row_map.index_get(ri)
+                if src == old_active_src { new_active_row = ri }
+                if src == old_anchor_src { new_anchor_row = ri }
+                if src == old_focus_src { new_focus_row = ri }
+                ri += 1
+            }
+            if new_active_row >= 0 {
+                self.grid.active_cell = CellCoord { row: new_active_row, col: self.grid.active_cell.col }
+            }
+            if new_anchor_row >= 0 {
+                self.grid.selection.anchor = CellCoord { row: new_anchor_row, col: self.grid.selection.anchor.col }
+            }
+            if new_focus_row >= 0 {
+                self.grid.selection.focus = CellCoord { row: new_focus_row, col: self.grid.selection.focus.col }
+            }
+        }
+        let was_editing = self.grid.editing
+        if self.has_view_projection && was_editing {
+            let edit_src = self.grid.edit_row_index
+            let edit_col = self.grid.edit_col_index
+            let mut new_vis_row: i64 = -1
+            if edit_src >= 0 && edit_src < total_rows && edit_col >= 0 && edit_col < self.grid.columns.len() {
+                let mut fi: i64 = 0
+                while fi < effective_total {
+                    if self.view_row_map.index_get(fi) == edit_src {
+                        new_vis_row = fi
+                        break
+                    }
+                    fi += 1
+                }
+            }
+            if new_vis_row >= 0 {
+                self.grid.active_cell = CellCoord { row: new_vis_row, col: self.grid.active_cell.col }
+                self.grid.edit_row_index = new_vis_row
+                self.grid.clamp_to_row_count(effective_total)
+                self.grid.edit_row_index = edit_src
+            } else {
+                self.grid.cancel_edit()
+                self.edit_cancelled_out_of_bounds = true
+                self.grid.clamp_to_row_count(effective_total)
+            }
+        } else {
+            self.grid.clamp_to_row_count(effective_total)
+            if was_editing && !self.grid.editing {
+                self.edit_cancelled_out_of_bounds = true
+            }
+        }
+        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == effective_total {
+            if prev_vlist_len == 0 {
+                self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(pre_clamp_scroll_y))
+            }
+            let synced_y = self.vlist.scroll_y_f64()
+            if is_finite_f64(synced_y) {
+                let mut scroll_cap_rows = effective_total
+                let row_h = builtin.lossy_to[f64](self.grid.viewport.row_height_px)
+                let vp_h = builtin.lossy_to[f64](self.grid.viewport.viewport_h)
+                if is_finite_f64(row_h) && row_h > 0.0 && is_finite_f64(vp_h) && vp_h >= 0.0 {
+                    let needed_f64 = (synced_y + vp_h) / row_h
+                    if is_finite_f64(needed_f64) && needed_f64 > 0.0 {
+                        let needed_rows = builtin.lossy_to[i64](needed_f64) + 2
+                        if needed_rows > scroll_cap_rows {
+                            scroll_cap_rows = needed_rows
+                        }
+                    }
+                }
+                self.grid.scroll_to_f64(self.grid.viewport.scroll_x, synced_y, scroll_cap_rows)
+            }
+        }
+        if self.cell_drag.active {
+            self.cell_drag.anchor = self.grid.selection.anchor
         }
     }
 
@@ -516,7 +626,8 @@ impl KitDataGridV2 {
         if col_index < 0 || col_index >= self.resize_bounds.len() {
             return Err(DataDenseError.OutOfBounds)
         }
-        if min_width_px <= 0.0 || max_width_px < min_width_px {
+        if !is_finite_f32(min_width_px) || !is_finite_f32(max_width_px) ||
+            min_width_px <= 0.0 || max_width_px < min_width_px {
             return Err(DataDenseError.InvalidConfig)
         }
         let _ = self.resize_bounds.set(col_index, ColumnResizeBounds {
@@ -924,6 +1035,7 @@ impl KitDataGridV2 {
         if self.grid.editing {
             self.grid.cancel_edit()
         }
+        self.edit_cancelled_out_of_bounds = false
         self.view_row_map = self.compute_view_row_indices(mut store, candidate_rows)
         self.has_view_projection = true
         self.clamp_state_to_projection()
@@ -937,6 +1049,7 @@ impl KitDataGridV2 {
         if self.grid.editing {
             self.grid.cancel_edit()
         }
+        self.edit_cancelled_out_of_bounds = false
         self.view_row_map.clear()
         self.has_view_projection = false
         self.clamp_state_to_projection()
@@ -972,6 +1085,7 @@ impl KitDataGridV2 {
             return Err(DataDenseError.OutOfBounds)
         }
         let cur = store.read_cell_direct(src_row, col_idx) ?? ""
+        self.edit_cancelled_out_of_bounds = false
         self.grid.editing = true
         self.grid.edit_original = cur
         self.grid.edit_draft = cur
@@ -1015,8 +1129,13 @@ impl KitDataGridV2 {
     /// Commits the active inline edit and emits a generation-fenced `EditIntent`.
     pub fn commit_edit(mut self, mut store: DataWindowStore) -> Result[EditIntent, DataDenseError] {
         if !self.grid.editing {
+            if self.edit_cancelled_out_of_bounds {
+                self.edit_cancelled_out_of_bounds = false
+                return Err(DataDenseError.OutOfBounds)
+            }
             return Err(DataDenseError.InvalidConfig)
         }
+        self.edit_cancelled_out_of_bounds = false
         let is_composing = match self.grid.ime_phase { .Composing => true, _ => false }
         if is_composing {
             return Err(DataDenseError.ImeComposing)
@@ -1098,6 +1217,7 @@ impl KitDataGridV2 {
 
     /// Handles `Escape` key: cancels IME preedit if composing, otherwise reverts and exits edit mode.
     pub fn press_escape(mut self) -> bool {
+        self.edit_cancelled_out_of_bounds = false
         if !self.grid.editing {
             return false
         }
@@ -1115,14 +1235,17 @@ impl KitDataGridV2 {
     // =========================================================================
 
     pub fn select_cell(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.select_cell(row, col, self.effective_row_count())
     }
 
     pub fn extend_selection_to(mut self, row: i64, col: i64) -> Result[void, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.extend_selection_to(row, col, self.effective_row_count())
     }
 
     pub fn handle_key(mut self, key: GridNavKey, shift: bool) -> Result[bool, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         return self.grid.handle_key(key, shift, self.effective_row_count())
     }
 
@@ -1134,6 +1257,7 @@ impl KitDataGridV2 {
         row: i64,
         col: i64,
     ) -> Result[void, DataDenseError] {
+        self.edit_cancelled_out_of_bounds = false
         self.grid.select_cell(row, col, self.effective_row_count())?
         let _ = router.set_capture(pointer_id, self.root_node_id)
         self.cell_drag = CellDragSelectionState {

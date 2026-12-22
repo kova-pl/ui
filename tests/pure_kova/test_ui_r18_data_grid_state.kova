@@ -1,0 +1,705 @@
+//! Unit tests for DataGrid logical row reconciliation and resize-bounds validation (`ui-r18-c-pr-04`):
+//! - `VariableVirtualList.resize_len` shrink/grow preserving existing heights and valid scroll anchors
+//! - `KitDataGridV2.set_total_logical_rows`: 1000 -> 100 shrink, 1000 -> 5000 grow, fixed-height fallback
+//! - Editing state cancellation and clamping on shrink (no ghost editable/navigable/scrollable rows)
+//! - View projection row-mapping semantics preserved across logical row updates
+//! - `set_column_resize_bounds` rejecting NaN, +/-Inf, non-positive min, and max < min without mutating state
+
+package tests.pure_kova.test_ui_r18_data_grid_state
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.ui.effects.{io}
+import x.ui.math_util.{is_finite_f32, is_finite_f64}
+import x.ui.kit.data_grid_v2.{
+    KitDataGridV2,
+    KitDataGridV2Config,
+}
+import x.ui.runtime.event_router.{EventRouter}
+import x.ui.surfaces.types.{
+    ColumnKey,
+    ColumnPin,
+    DataBudgetConfig,
+    DataDenseError,
+    DataGridColumnSpec,
+    DataWindowStore,
+    GridNavKey,
+    GridViewport2D,
+    RowKey,
+    ScrollAnchorMode,
+}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+fn approx(a: f32, b: f32) -> bool {
+    let d = a - b
+    return d >= -0.01 && d <= 0.01
+}
+
+fn approx_f64(a: f64, b: f64) -> bool {
+    let d = a - b
+    return d >= -0.01 && d <= 0.01
+}
+
+fn make_columns(col_count: i64) -> Vec[DataGridColumnSpec] {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(col_count)
+    let mut i: i64 = 0
+    while i < col_count {
+        let w: f32 = if i == 0 { 100.0 } else if i == 1 { 120.0 } else { 110.0 }
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: "col_" + fmt_i64(i) },
+            title: "Col " + fmt_i64(i),
+            width_px: w,
+            pin: ColumnPin.None,
+            editable: i != 0,
+            sortable: true,
+        })
+        i += 1
+    }
+    return move cols
+}
+
+@io
+fn seed_rows(
+    mut store: DataWindowStore,
+    snap_gen: u64,
+    start_row: i64,
+    count: i64,
+    col_count: i64,
+    total_hint: Option[i64],
+) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        let r = start_row + i
+        let mut cells = Vec[String].with_capacity(col_count)
+        let mut c: i64 = 0
+        while c < col_count {
+            cells.push("r" + fmt_i64(r) + "_c" + fmt_i64(c))
+            c += 1
+        }
+        let res = store.apply_snapshot_row(
+            snap_gen,
+            r,
+            RowKey { value: 10000 + builtin.lossy_to[u64](r) },
+            move cells,
+            total_hint,
+        )
+        assert(res.is_ok())
+        i += 1
+    }
+}
+
+@test("VariableVirtualList.resize_len preserves retained heights and reconciles scroll anchors")
+@io
+fn test_variable_virtual_list_resize_len() -> void {
+    let vlist = VariableVirtualList.create(
+        1000,
+        24.0,
+        640.0,
+        480.0,
+        48.0,
+        32,
+        ScrollAnchorMode.FreeScroll(18000.0),
+    )
+    assert(vlist.len() == 1000)
+    assert(vlist.sum_tree_len() == 1000)
+
+    // Customize several row heights before shrinking.
+    let _ = vlist.update_item_height(5, 48.0)
+    let _ = vlist.update_item_height(50, 72.0)
+    let _ = vlist.update_item_height(900, 60.0)
+
+    // Shrink 1000 -> 100: retained heights preserved, scroll_y clamped to valid range.
+    vlist.resize_len(100, 24.0)
+    assert(vlist.len() == 100)
+    assert(vlist.sum_tree_len() == 100)
+    assert(approx(vlist.item_height(5), 48.0))
+    assert(approx(vlist.item_height(50), 72.0))
+    assert(approx(vlist.item_height(99), 24.0))
+    assert(approx(vlist.item_height(100), 0.0))
+    assert(vlist.item_key(100).is_none())
+    // Total height = 98 * 24 + 48 + 72 = 2472, max scroll = 2472 - 480 = 1992.
+    assert(approx_f64(vlist.total_height_f64(), 2472.0))
+    assert(approx_f64(vlist.scroll_y_f64(), 1992.0))
+    let vr_shrunk = vlist.visible_range()
+    assert(vr_shrunk.end_index <= 100)
+
+    // PinItemOffset to item 90 (key 91), then shrink to 50 -> pinned item gone, detaches cleanly.
+    vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset(91, 4.0))
+    vlist.resize_len(50, 24.0)
+    assert(vlist.len() == 50)
+    assert(vlist.sum_tree_len() == 50)
+    // Total height = 49 * 24 + 48 = 1224, max scroll = 1224 - 480 = 744.
+    assert(approx_f64(vlist.total_height_f64(), 1224.0))
+    assert(approx_f64(vlist.scroll_y_f64(), 744.0))
+    assert(match vlist.anchor_mode() { .FreeScroll(_) => true, _ => false })
+
+    // PinItemOffset to item 5 (key 6) survives shrink 50 -> 20.
+    vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset(6, 2.0))
+    vlist.resize_len(20, 24.0)
+    assert(vlist.len() == 20)
+    assert(match vlist.anchor_mode() { .PinItemOffset(k, _) => k == 6, _ => false })
+
+    // Grow 20 -> 5000 with FollowBottom stays pinned at bottom and preserves row 5 height.
+    vlist.set_anchor_mode(ScrollAnchorMode.FollowBottom(8.0))
+    vlist.resize_len(5000, 24.0)
+    assert(vlist.len() == 5000)
+    assert(vlist.sum_tree_len() == 5000)
+    assert(approx(vlist.item_height(5), 48.0))
+    assert(approx(vlist.item_height(4999), 24.0))
+    assert(vlist.is_following_bottom())
+    // Total height = 4999 * 24 + 48 = 120024, max scroll = 120024 - 480 = 119544.
+    assert(approx_f64(vlist.total_height_f64(), 120024.0))
+    assert(approx_f64(vlist.scroll_y_f64(), 119544.0))
+
+    // Shrink to 0 resets total height and scroll cleanly.
+    vlist.resize_len(0, 24.0)
+    assert(vlist.len() == 0)
+    assert(vlist.sum_tree_len() == 0)
+    assert(approx_f64(vlist.total_height_f64(), 0.0))
+    assert(approx_f64(vlist.scroll_y_f64(), 0.0))
+    let vr_empty = vlist.visible_range()
+    assert(vr_empty.first_index == 0 && vr_empty.end_index == 0)
+
+    vlist.destroy()
+}
+
+@test("KitDataGridV2 shrink 1000 to 100 eliminates ghost rows and clamps selection, navigation, and scroll")
+@io
+fn test_data_grid_shrink_1000_to_100_no_ghost_rows() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9100,
+        initial_row_count: 1000,
+        header_height_px: 32.0,
+        resize_handle_width_px: 6.0,
+        vlist_slot_cap: 64,
+        viewport: GridViewport2D {
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_w: 800.0,
+            viewport_h: 480.0,
+            row_height_px: 24.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(4), cfg) catch { assert(false); return }
+    assert(grid.effective_row_count() == 1000)
+    assert(grid.vlist.len() == 1000)
+
+    // Customize an early row height and scroll/select deep in the 1000-row range.
+    let _ = grid.vlist.update_item_height(10, 48.0)
+    grid.scroll_to(0.0, 850.0 * 24.0)
+    assert(grid.select_cell(850, 1).is_ok())
+    assert(grid.extend_selection_to(900, 2).is_ok())
+    assert(grid.grid.active_cell.row == 900)
+
+    // Shrink 1000 -> 100.
+    grid.set_total_logical_rows(100)
+    assert(grid.effective_row_count() == 100)
+    assert(grid.vlist.len() == 100)
+    assert(approx(grid.vlist.item_height(10), 48.0))
+
+    // Active cell, selection, and scroll must all be clamped within [0, 100).
+    assert(grid.grid.active_cell.row == 99)
+    assert(grid.grid.selection.anchor.row == 99)
+    assert(grid.grid.selection.focus.row == 99)
+    assert(is_finite_f64(grid.grid.scroll_y_precise()))
+    // Total height = 99 * 24 + 48 = 2424, body_h = 480 - 32 = 448, max_scroll = 1976.
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 1976.0))
+    assert(approx_f64(grid.grid.scroll_y_precise(), 1976.0))
+
+    // Visible/render window must never expose rows >= 100.
+    let win = grid.compute_visible_window()
+    assert(win.visible_row_begin >= 0 && win.visible_row_end <= 100)
+    assert(win.render_row_begin >= 0 && win.render_row_end <= 100)
+    assert(win.visible_row_begin < win.visible_row_end)
+
+    // Ghost rows >= 100 must not be resolvable or navigable.
+    assert(grid.resolve_source_row(99) == 99)
+    assert(grid.resolve_source_row(100) == -1)
+    assert(grid.resolve_source_row(500) == -1)
+    match grid.select_cell(100, 1) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    let _ = grid.handle_key(GridNavKey.ArrowDown, false) catch { assert(false); return }
+    assert(grid.grid.active_cell.row == 99)
+
+    // Shrink 100 -> 0 leaves zero rows and zero scroll.
+    grid.set_total_logical_rows(0)
+    assert(grid.effective_row_count() == 0)
+    assert(grid.vlist.len() == 0)
+    assert(approx_f64(grid.grid.scroll_y_precise(), 0.0))
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 0.0))
+    match grid.select_cell(0, 1) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2 grow 1000 to 5000 syncs vlist and supports fixed-height fallback for huge counts")
+@io
+fn test_data_grid_grow_1000_to_5000_and_fallback() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9200,
+        initial_row_count: 1000,
+        viewport: GridViewport2D {
+            viewport_w: 800.0,
+            viewport_h: 480.0,
+            row_height_px: 24.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(4), cfg) catch { assert(false); return }
+    let _ = grid.vlist.update_item_height(15, 56.0)
+
+    // Grow 1000 -> 5000.
+    grid.set_total_logical_rows(5000)
+    assert(grid.effective_row_count() == 5000)
+    assert(grid.vlist.len() == 5000)
+    assert(approx(grid.vlist.item_height(15), 56.0))
+    assert(approx(grid.vlist.item_height(4999), 24.0))
+
+    // Can select and scroll to the newly grown tail.
+    assert(grid.select_cell(4999, 1).is_ok())
+    assert(grid.grid.active_cell.row == 4999)
+    grid.scroll_to(0.0, 5000.0 * 24.0)
+    let win_tail = grid.compute_visible_window()
+    assert(win_tail.visible_row_end == 5000)
+    assert(win_tail.visible_row_begin < win_tail.visible_row_end)
+
+    // Growing beyond materialized vlist threshold cleanly falls back to fixed-height mode.
+    grid.set_total_logical_rows(100000000)
+    assert(grid.effective_row_count() == 100000000)
+    assert(grid.vlist.len() == 0)
+    grid.scroll_to_f64(0.0, 2400000000.0)
+    let win_huge = grid.compute_visible_window()
+    assert(win_huge.visible_row_end == 100000000)
+    assert(win_huge.visible_row_begin < win_huge.visible_row_end)
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2 shrink while editing cancels out-of-bounds edit and preserves valid edit")
+@io
+fn test_data_grid_shrink_while_editing() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9300,
+        initial_row_count: 1000,
+        viewport: GridViewport2D {
+            viewport_w: 600.0,
+            viewport_h: 240.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig { max_cached_rows: 128 }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(1000))
+    grid.grid.sync_generation(gen)
+    seed_rows(mut store, gen, 495, 10, 3, Some(1000))
+    seed_rows(mut store, gen, 0, 30, 3, Some(1000))
+
+    // 1. Begin editing row 500, then shrink 1000 -> 100: edit must cancel immediately.
+    assert(grid.double_click_cell(mut store, 500, 1).is_ok())
+    assert(grid.is_editing())
+    grid.update_edit_draft("ghost_edit")
+    grid.set_total_logical_rows(100)
+    assert(!grid.is_editing())
+    assert(grid.effective_row_count() == 100)
+    assert(grid.vlist.len() == 100)
+    assert(grid.grid.active_cell.row == 99)
+
+    // Commit immediately after shrink eviction fails with OutOfBounds, then idle commit fails with InvalidConfig.
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 2. Begin editing valid row 20, then shrink 100 -> 50: edit remains valid and commits cleanly.
+    assert(grid.double_click_cell(mut store, 20, 1).is_ok())
+    assert(grid.is_editing())
+    grid.update_edit_draft("survived_shrink")
+    grid.set_total_logical_rows(50)
+    assert(grid.is_editing())
+    assert(grid.grid.active_cell.row == 20)
+    let intent = grid.commit_edit(mut store) catch { assert(false); return }
+    assert(intent.row_index == 20)
+    assert(intent.new_value == "survived_shrink")
+    assert(!grid.is_editing())
+
+    // 3. Begin editing row 10, then shrink to 0: edit cancels immediately.
+    assert(grid.double_click_cell(mut store, 10, 1).is_ok())
+    assert(grid.is_editing())
+    grid.set_total_logical_rows(0)
+    assert(!grid.is_editing())
+    assert(grid.effective_row_count() == 0)
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2 preserves view projection row mapping across set_total_logical_rows")
+@io
+fn test_data_grid_view_projection_preserved() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9400,
+        initial_row_count: 10,
+        viewport: GridViewport2D {
+            viewport_w: 600.0,
+            viewport_h: 240.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig { max_cached_rows: 32 }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(10))
+    grid.grid.sync_generation(gen)
+    seed_rows(mut store, gen, 0, 10, 3, Some(10))
+
+    let mut candidates = Vec[i64].with_capacity(3)
+    candidates.push(7)
+    candidates.push(2)
+    candidates.push(5)
+    assert(grid.refresh_view_projection(mut store, candidates.as_slice()) == 3)
+    assert(grid.has_view_projection)
+    assert(grid.effective_row_count() == 3)
+    assert(grid.resolve_source_row(0) == 7)
+    assert(grid.resolve_source_row(1) == 2)
+    assert(grid.resolve_source_row(2) == 5)
+    assert(grid.resolve_source_row(3) == -1)
+
+    // A non-editing active row and selection must follow source row 2 to visual row 0.
+    assert(grid.select_cell(1, 1).is_ok())
+    grid.set_total_logical_rows(6)
+    assert(grid.grid.active_cell.row == 0)
+    assert(grid.grid.selection.anchor.row == 0)
+    assert(grid.grid.selection.focus.row == 0)
+
+    // The shrink prunes out-of-bounds projected source row 7, preserving [2, 5].
+    assert(grid.has_view_projection)
+    assert(grid.effective_row_count() == 2)
+    assert(grid.resolve_source_row(0) == 2)
+    assert(grid.resolve_source_row(1) == 5)
+    assert(grid.resolve_source_row(2) == -1)
+    match grid.select_cell(2, 1) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Clearing projection restores direct 1:1 indexing with the updated logical row count.
+    grid.clear_view_projection()
+    assert(!grid.has_view_projection)
+    assert(grid.effective_row_count() == 6)
+    assert(grid.vlist.len() == 6)
+    assert(grid.resolve_source_row(5) == 5)
+    assert(grid.resolve_source_row(6) == -1)
+
+    // Re-project and shrink to 0: no ghost rows remain.
+    let mut c2 = Vec[i64].with_capacity(2)
+    c2.push(2)
+    c2.push(5)
+    assert(grid.refresh_view_projection(mut store, c2.as_slice()) == 2)
+    grid.set_total_logical_rows(0)
+    assert(grid.has_view_projection)
+    assert(grid.effective_row_count() == 0)
+    assert(grid.resolve_source_row(0) == -1)
+    match grid.select_cell(0, 1) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    grid.destroy()
+}
+
+@test("set_column_resize_bounds rejects NaN, +/-Inf, and invalid ranges without mutating bounds or width")
+@io
+fn test_column_resize_bounds_rejects_non_finite_and_preserves_drag() -> void {
+    let zero_f32: f32 = 0.0
+    let one_f32: f32 = 1.0
+    let neg_one_f32: f32 = -1.0
+    let nan_f32: f32 = zero_f32 / zero_f32
+    let pos_inf_f32: f32 = one_f32 / zero_f32
+    let neg_inf_f32: f32 = neg_one_f32 / zero_f32
+
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9500,
+        initial_row_count: 50,
+        viewport: GridViewport2D {
+            viewport_w: 800.0,
+            viewport_h: 360.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(4), cfg) catch { assert(false); return }
+    assert(grid.set_column_resize_bounds(1, 60.0, 240.0).is_ok())
+    assert(approx(grid.column_width(1) ?? 0.0, 120.0))
+
+    // Reject NaN min, NaN max, both NaN, +/-Inf min/max, <= 0 min, and max < min.
+    match grid.set_column_resize_bounds(1, nan_f32, 200.0) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, 60.0, nan_f32) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, nan_f32, nan_f32) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, pos_inf_f32, pos_inf_f32) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, 60.0, pos_inf_f32) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, neg_inf_f32, 200.0) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, 60.0, neg_inf_f32) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, 0.0, 200.0) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, -10.0, 200.0) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    match grid.set_column_resize_bounds(1, 200.0, 100.0) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Prior bounds and column width must remain untouched after every rejected call.
+    let kept = grid.resize_bounds.index_get(1)
+    assert(is_finite_f32(kept.min_width_px) && approx(kept.min_width_px, 60.0))
+    assert(is_finite_f32(kept.max_width_px) && approx(kept.max_width_px, 240.0))
+    assert(approx(grid.column_width(1) ?? 0.0, 120.0))
+
+    // Valid drag resize continues to clamp to [60.0, 240.0].
+    let mut router = EventRouter.new()
+    let mut snap = grid.build_layout_snapshot()
+    let ptr_id: u32 = 9
+    let _ = grid.begin_column_resize(mut router, ptr_id, 1, 220.0) catch { assert(false); return }
+    let w_clamped_max = grid.update_column_resize(mut router, mut snap, ptr_id, 900.0, 20.0) catch { assert(false); return }
+    assert(approx(w_clamped_max, 240.0))
+    let w_clamped_min = grid.update_column_resize(mut router, mut snap, ptr_id, -200.0, 20.0) catch { assert(false); return }
+    assert(approx(w_clamped_min, 60.0))
+    let w_mid = grid.update_column_resize(mut router, mut snap, ptr_id, 270.0, 20.0) catch { assert(false); return }
+    assert(approx(w_mid, 170.0))
+    let _ = grid.end_column_resize(mut router, ptr_id)
+    assert(approx(grid.column_width(1) ?? 0.0, 170.0))
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2 view projection editing survives valid shrink/grow and cancels pruned rows")
+@io
+fn test_data_grid_view_projection_editing_reconcile() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9600,
+        initial_row_count: 10,
+        viewport: GridViewport2D {
+            viewport_w: 600.0,
+            viewport_h: 240.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig { max_cached_rows: 32 }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(10))
+    grid.grid.sync_generation(gen)
+    seed_rows(mut store, gen, 0, 10, 3, Some(10))
+
+    // Case A: Single projected row [5] (edit_src = 5 >= view_row_map.len() == 1).
+    // Valid shrink (10 -> 8) and grow (8 -> 20) must NOT falsely cancel the active edit.
+    let mut single_proj = Vec[i64].with_capacity(1)
+    single_proj.push(5)
+    assert(grid.refresh_view_projection(mut store, single_proj.as_slice()) == 1)
+    assert(grid.double_click_cell(mut store, 0, 1).is_ok())
+    assert(grid.is_editing())
+    grid.update_edit_draft("proj_single_edit")
+    grid.set_total_logical_rows(8)
+    assert(grid.is_editing())
+    grid.set_total_logical_rows(20)
+    assert(grid.is_editing())
+    let intent_a = grid.commit_edit(mut store) catch { assert(false); return }
+    assert(intent_a.row_index == 5)
+    assert(intent_a.new_value == "proj_single_edit")
+
+    // Case B: Projected [7, 2, 5], editing visual row 1 (source row 2).
+    // Shrinking to 6 prunes row 7 -> projection becomes [2, 5], active_cell.row shifts 1 -> 0,
+    // and commit_edit succeeds for source row 2 without StaleRowView.
+    grid.set_total_logical_rows(10)
+    let mut trio = Vec[i64].with_capacity(3)
+    trio.push(7)
+    trio.push(2)
+    trio.push(5)
+    assert(grid.refresh_view_projection(mut store, trio.as_slice()) == 3)
+    assert(grid.double_click_cell(mut store, 1, 1).is_ok())
+    grid.update_edit_draft("shifted_vis_row")
+    grid.grid.selection.anchor = CellCoord { row: 2, col: 0 }
+    grid.grid.selection.focus = CellCoord { row: 1, col: 2 }
+    grid.set_total_logical_rows(6)
+    assert(grid.is_editing())
+    assert(grid.effective_row_count() == 2)
+    assert(grid.grid.active_cell.row == 0)
+    assert(grid.grid.selection.anchor.row == 1)
+    assert(grid.grid.selection.focus.row == 0)
+    assert(grid.resolve_source_row(0) == 2)
+    let intent_b = grid.commit_edit(mut store) catch { assert(false); return }
+    assert(intent_b.row_index == 2)
+    assert(intent_b.new_value == "shifted_vis_row")
+
+    // Case C: Projected [7, 2, 5], editing visual row 0 (source row 7).
+    // Shrinking to 6 prunes source row 7 -> edit cancels immediately and commit returns OutOfBounds.
+    grid.set_total_logical_rows(10)
+    assert(grid.refresh_view_projection(mut store, trio.as_slice()) == 3)
+    assert(grid.double_click_cell(mut store, 0, 1).is_ok())
+    grid.update_edit_draft("pruned_src_row")
+    grid.set_total_logical_rows(6)
+    assert(!grid.is_editing())
+    assert(grid.effective_row_count() == 2)
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .OutOfBounds => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2 preserves variable-height scroll range and FollowBottom/PinItemOffset anchors across resize")
+@io
+fn test_data_grid_variable_height_scroll_and_anchors() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9700,
+        initial_row_count: 1000,
+        header_height_px: 32.0,
+        viewport: GridViewport2D {
+            viewport_w: 800.0,
+            viewport_h: 480.0,
+            row_height_px: 24.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+
+    // Set first 100 rows to 60px (total_height = 6000px, body_h = 448px, max_scroll = 5552px).
+    let mut i: i64 = 0
+    while i < 100 {
+        let _ = grid.vlist.update_item_height(i, 60.0)
+        i += 1
+    }
+    grid.scroll_to_f64(0.0, 4000.0)
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 4000.0))
+
+    // Shrink 1000 -> 100: scroll_y = 4000.0 is valid (< 5552.0) and must NOT be truncated to fixed-height 1920.0.
+    grid.set_total_logical_rows(100)
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 4000.0))
+    assert(approx_f64(grid.grid.scroll_y_precise(), 4000.0))
+
+    // FollowBottom anchor mode must be preserved across grow.
+    grid.vlist.set_anchor_mode(ScrollAnchorMode.FollowBottom(8.0))
+    grid.set_total_logical_rows(200)
+    assert(grid.vlist.is_following_bottom())
+    // Total height = 100 * 60 + 100 * 24 = 8400, body_h = 448, max_scroll = 7952.
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 7952.0))
+    assert(approx_f64(grid.grid.scroll_y_precise(), 7952.0))
+
+    // PinItemOffset anchor mode on retained row 10 (key 11) must be preserved across shrink.
+    grid.vlist.set_anchor_mode(ScrollAnchorMode.PinItemOffset(11, 5.0))
+    grid.set_total_logical_rows(150)
+    assert(match grid.vlist.anchor_mode() { .PinItemOffset(k, _) => k == 11, _ => false })
+    assert(approx_f64(grid.vlist.scroll_y_f64(), 605.0))
+    assert(approx_f64(grid.grid.scroll_y_precise(), 605.0))
+
+    grid.destroy()
+}
+
+@test("KitDataGridV2.create applies MAX_VLIST_MATERIALIZED_ROWS fallback for huge initial_row_count")
+@io
+fn test_data_grid_create_huge_initial_row_count_fallback() -> void {
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9800,
+        initial_row_count: 100000000,
+        viewport: GridViewport2D {
+            viewport_w: 800.0,
+            viewport_h: 480.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+    assert(grid.effective_row_count() == 100000000)
+    assert(grid.vlist.len() == 0)
+    grid.scroll_to_f64(0.0, 2400000000.0)
+    let win = grid.compute_visible_window()
+    assert(win.visible_row_end == 100000000)
+    assert(win.visible_row_begin < win.visible_row_end)
+    grid.destroy()
+}
+
+@test("VariableVirtualList.resize_len wraps safely past u64::MAX keys and begin_cell_drag_selection clears OOB flag")
+@io
+fn test_resize_len_u64_max_wrap_and_drag_clears_oob() -> void {
+    // 1. u64::MAX key wrap collision avoidance.
+    let vlist = VariableVirtualList.create(
+        3,
+        24.0,
+        400.0,
+        200.0,
+        24.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let max_u64: u64 = 18446744073709551615
+    vlist.set_item_key(0, 1)
+    vlist.set_item_key(1, 2)
+    vlist.set_item_key(2, max_u64)
+    vlist.resize_len(5, 24.0)
+    assert(vlist.len() == 5)
+    let k3 = vlist.item_key(3) ?? 0
+    let k4 = vlist.item_key(4) ?? 0
+    assert(k3 != 0 && k3 != 1 && k3 != 2 && k3 != max_u64)
+    assert(k4 != 0 && k4 != 1 && k4 != 2 && k4 != max_u64 && k4 != k3)
+    vlist.destroy()
+
+    // 2. begin_cell_drag_selection resets edit_cancelled_out_of_bounds.
+    let cfg = KitDataGridV2Config {
+        root_node_id: 9900,
+        initial_row_count: 100,
+        viewport: GridViewport2D {
+            viewport_w: 600.0,
+            viewport_h: 240.0,
+            row_height_px: 24.0,
+        },
+    }
+    let mut grid = KitDataGridV2.create(make_columns(3), cfg) catch { assert(false); return }
+    let mut store = DataWindowStore.create(DataBudgetConfig { max_cached_rows: 32 }) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(Some(100))
+    grid.grid.sync_generation(gen)
+    seed_rows(mut store, gen, 45, 10, 3, Some(100))
+    assert(grid.double_click_cell(mut store, 50, 1).is_ok())
+    grid.set_total_logical_rows(10)
+    assert(!grid.is_editing())
+
+    let mut router = EventRouter.new()
+    assert(grid.begin_cell_drag_selection(mut router, 7, 2, 1).is_ok())
+    match grid.commit_edit(mut store) {
+        Err(e) => { assert(match e { .InvalidConfig => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    grid.destroy()
+}
