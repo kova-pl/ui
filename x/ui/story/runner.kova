@@ -25,8 +25,10 @@ import x.ui.story.codec.{
     encode_png_rgba,
     render_diff_heatmap_rgba,
 }
-import x.ui.story.offscreen.{CaptureBackend, CaptureKind, OffscreenConfig, capture_offscreen_frame, capture_software_canvas}
+import x.ui.story.offscreen.{CaptureBackend, CaptureKind, OffscreenConfig, capture_offscreen_frame}
 import x.infra.headless.capture_provenance.{CaptureHonestyError}
+import x.infra.render.frame_arena.{FrameScratch, FrameScratchConfig}
+import x.infra.render.tape.{PaintRect, RenderTape}
 import x.ui.story.offscreen.{resolve_capture_backend}
 import x.ui.story.report_html.{build_verification_html}
 import x.ui.story.report_json.{build_evidence_manifest_json, build_summary_json}
@@ -206,6 +208,37 @@ fn report_capture_kind(kind: CaptureKind) -> ReportCaptureKind {
         .SoftwareFallbackFromGpu => ReportCaptureKind.SoftwareFallbackFromGpu,
         _ => ReportCaptureKind.SoftwareReference,
     }
+}
+
+fn gpu_capture_error_message(err: CaptureHonestyError) -> String {
+    return match err {
+        .GpuUnavailableForGpuOffscreen => "GPU offscreen capture is unavailable",
+        .GpuReplayFailed => "GPU offscreen replay failed",
+        .SemanticOnlyHasNoPixels => "GPU offscreen capture has no pixel export",
+        .BackwardClockStep => "GPU offscreen capture clock moved backwards",
+        .WindowServerUnavailableForRealNative => "GPU offscreen capture window server is unavailable",
+        .UnrenderedNativeIslandsForbidRealNative => "GPU offscreen capture contains unrendered native islands",
+    }
+}
+
+fn gpu_capture_failure_story(spec: StorySpec, err: CaptureHonestyError) -> ReportStory {
+    let mut report = ReportStory.new(
+        spec.id,
+        spec.group,
+        spec.title,
+        spec.description,
+        ReportStatus.Fail,
+        ReportCaptureKind.SoftwareReference,
+    )
+    report.cli_command = "kova-studio --story \"" + spec.id + "\""
+    copy_spec_tags(mut report, spec.tags.as_slice())
+    report.add_diagnostic(ReportDiagnostic {
+        code: "GPU_CAPTURE_FAILED",
+        severity: "error",
+        message: gpu_capture_error_message(err),
+        node_key: "gpu.capture",
+    })
+    return report
 }
 
 fn build_apng_play_clip(
@@ -607,6 +640,28 @@ fn assemble_agent_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportSt
 }
 
 fn assemble_gpu_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportStory {
+    let mut tape = RenderTape.new()
+    let _ = tape.fill_rect(PaintRect {
+        x: 0.0,
+        y: 0.0,
+        width: builtin.lossy_to[f32](CATALOG_WIDTH),
+        height: builtin.lossy_to[f32](CATALOG_HEIGHT),
+        color_rgba: 0x0B0D12FF,
+        corner_radius: 0.0,
+    }) catch {
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
+    let mut scratch = FrameScratch.new(FrameScratchConfig {})
+    scratch.begin_frame()
+    let tape_len_i64 = tape.record_into_scratch(mut scratch) catch {
+        scratch.destroy()
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
+    let tape_ptr = scratch.ptr_at(0)
+    if tape_ptr == 0 || tape_len_i64 <= 0 {
+        scratch.destroy()
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
     let captured = capture_offscreen_frame(
         OffscreenConfig {
             backend: config.backend,
@@ -615,12 +670,16 @@ fn assemble_gpu_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportStor
             jpeg_quality: config.jpeg_quality,
             generate_apng: false,
             channel_tolerance: config.channel_tolerance,
+            tape_ptr: tape_ptr,
+            tape_len: builtin.lossy_to[usize](tape_len_i64),
         },
         render_story_variant(spec.id, true),
         184,
-    ) catch {
-        capture_software_canvas(render_story_variant(spec.id, true), 184)
+    ) catch err {
+        scratch.destroy()
+        return gpu_capture_failure_story(spec, err)
     }
+    scratch.end_frame()
     let cap_kind = report_capture_kind(captured.actual_kind)
     let mut report = ReportStory.new(
         spec.id,
@@ -719,13 +778,25 @@ pub fn suite_for_catalog(config: StudioVerifyConfig) -> ReportSuite {
     )
     let sel = selected.as_slice()
     let mut i: i64 = 0
+    let mut has_gpu = false
+    let mut has_software = false
     while i < sel.len() {
         let report = assemble_story(sel[i], config)
+        match report.capture_kind {
+            ReportCaptureKind.GpuMetalOffscreen => { has_gpu = true },
+            ReportCaptureKind.GpuD3d11Offscreen => { has_gpu = true },
+            ReportCaptureKind.GpuWebGpuOffscreen => { has_gpu = true },
+            _ => { has_software = true },
+        }
         suite.add_story(move report)
         i += 1
     }
     if suite.stories.len() > 0 {
-        suite.platform = "pure-kova · " + suite.stories[0].capture_kind.as_str()
+        if has_gpu && has_software {
+            suite.platform = "pure-kova · mixed GPU and software"
+        } else {
+            suite.platform = "pure-kova · " + suite.stories[0].capture_kind.as_str()
+        }
     }
     return suite
 }
