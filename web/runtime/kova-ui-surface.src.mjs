@@ -79,7 +79,7 @@ params:vec4f,uv_rect:vec4f,grad_vec:vec4f,extra:vec4f,
 radii:vec4f,
 };
 struct GradStop{
-color:vec4f,offset:f32,_pad:vec3f,
+color:vec4f,offset:f32,_pad0:f32,_pad1:f32,_pad2:f32,
 };
 struct VsOut{
 @builtin(position) pos:vec4f,
