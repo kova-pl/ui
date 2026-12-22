@@ -25,7 +25,7 @@ add_executable(kova_desktop_shell_mixed_dpi_tests
     "${PROJECT_SOURCE_DIR}/src/ui_host/win32/desktop_shell_win32.cpp")
 target_compile_definitions(kova_desktop_shell_mixed_dpi_tests PRIVATE KOVA_DESKTOP_SHELL_TESTING=1)
 if(WIN32)
-    target_link_libraries(kova_desktop_shell_mixed_dpi_tests PRIVATE advapi32 shell32 user32)
+    target_link_libraries(kova_desktop_shell_mixed_dpi_tests PRIVATE advapi32 gdi32 ole32 shell32 user32)
 endif()
 add_test(NAME kova_desktop_shell_mixed_dpi_tests COMMAND kova_desktop_shell_mixed_dpi_tests)
 if(KOVA_UI_ENABLE_GTK4)
