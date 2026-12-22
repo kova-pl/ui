@@ -4,7 +4,29 @@ const pending = new Set()
 const deviceLostListeners = new Set()
 const compositorHooks = new Map()
 const retiredDevices = new WeakSet()
+const MAX_DYNAMIC_LAYER_RETRIES = 3
+const MAX_STATIC_LAYER_RETRIES = 1
 let animation = 0, devicePromise, activeDevice = null, deviceGeneration = 0
+
+function safeUnconfigure(context) {
+    try { context?.unconfigure?.() } catch {}
+}
+
+function safeDestroyBuffer(buffer) {
+    try { buffer?.destroy?.() } catch {}
+}
+
+function rebuildMatchingLayers(match) {
+    for (const layer of Array.from(layers.values())) {
+        if (!match(layer)) continue
+        try {
+            layer.retryCount = 0
+            rebuild(layer)
+        } catch (error) {
+            console.error('ShaderView layer recovery failed', error)
+        }
+    }
+}
 
 function notifyDeviceLost(device, info, gen) {
     if (device && retiredDevices.has(device)) return
@@ -14,9 +36,7 @@ function notifyDeviceLost(device, info, gen) {
     deviceGeneration++
     devicePromise = undefined
     activeDevice = null
-    for (const layer of layers.values()) {
-        if (layer.gpu?.device === device || layer.setup) rebuild(layer)
-    }
+    rebuildMatchingLayers(layer => layer.gpu?.device === device || layer.setup)
     for (const listener of Array.from(deviceLostListeners)) {
         try { listener(info ?? { reason: 'unknown', message: 'GPUDevice lost' }, device) } catch {}
     }
@@ -29,7 +49,7 @@ async function requestDevice(env = globalThis, gen = deviceGeneration) {
     if (!adapter || gen !== deviceGeneration) return null
     const device = await adapter.requestDevice()
     if (!device) return null
-    if (gen !== deviceGeneration) {
+    if (gen !== deviceGeneration || retiredDevices.has(device)) {
         retiredDevices.add(device)
         return null
     }
@@ -71,9 +91,7 @@ export function resetSharedGpuDevice(failedDevice = null) {
     deviceGeneration++
     devicePromise = undefined
     activeDevice = null
-    for (const layer of layers.values()) {
-        if (!prev || layer.gpu?.device === prev || layer.setup) rebuild(layer)
-    }
+    rebuildMatchingLayers(layer => !prev || layer.gpu?.device === prev || layer.setup)
 }
 
 export function onSharedGpuDeviceLost(listener) {
@@ -118,7 +136,7 @@ struct _kova_vertex_output { @builtin(position) position: vec4f, @location(0) uv
 }
 
 function validUniforms(text) {
-    return text.length <= 8192 && text.length % 32 === 0 && !/[^0-9a-f]/i.test(text)
+    return typeof text === 'string' && text.length <= 8192 && text.length % 32 === 0 && !/[^0-9a-f]/i.test(text)
 }
 
 function unpackUniforms(text) {
@@ -166,11 +184,10 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
         })
         if (uniforms.length) device.queue.writeBuffer(buffers[1], 0, uniforms)
     } catch (err) {
-        for (const buffer of buffers) {
-            try { buffer.destroy?.() } catch {}
-        }
+        for (const buffer of buffers) safeDestroyBuffer(buffer)
         throw err
     }
+    let destroyed = false
     return {
         device, format, pipeline, bindings, buffers,
         renderIntoPass(pass, width, height, timeSec, scale, clipRect, targetWidth = null, targetHeight = null) {
@@ -203,9 +220,22 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
             return true
         },
         destroy() {
-            for (const buffer of buffers) buffer.destroy?.()
+            if (destroyed) return
+            destroyed = true
+            for (const buffer of buffers) safeDestroyBuffer(buffer)
         },
     }
+}
+
+function scheduleRetry(layer) {
+    if (!layer || !layer.canvas?.isConnected || layers.get(layer.canvas) !== layer) return false
+    if (!validUniforms(layer.uniforms)) return false
+    const maxRetries = layer.isStatic ? MAX_STATIC_LAYER_RETRIES : MAX_DYNAMIC_LAYER_RETRIES
+    const nextAttempt = (layer.retryCount ?? 0) + 1
+    layer.retryCount = nextAttempt
+    if (nextAttempt > maxRetries) return false
+    wake(layer)
+    return true
 }
 
 function prepare(layer) {
@@ -216,10 +246,14 @@ function prepare(layer) {
         let configuredContext = null
         const buffers = []
         try {
-            const device = await getSharedGpuDevice(globalThis)
-            if (!device || activeDevice !== device || !layer.canvas.isConnected ||
-                layers.get(layer.canvas) !== layer || layer.revision !== revision) return
             const uniformText = layer.uniforms
+            if (!validUniforms(uniformText)) {
+                layer.uniformsValid = false
+                return
+            }
+            const device = await getSharedGpuDevice(globalThis)
+            if (!device || activeDevice !== device || retiredDevices.has(device) || !layer.canvas.isConnected ||
+                layers.get(layer.canvas) !== layer || layer.revision !== revision) return
             const uniforms = unpackUniforms(uniformText)
             const format = getSharedGpuPreferredFormat(globalThis)
             const module = device.createShaderModule({ code: shaderModule(layer.source, uniforms.length > 0) })
@@ -232,7 +266,7 @@ function prepare(layer) {
                 vertex: { module, entryPoint: '_kova_vertex' },
                 fragment: { module, entryPoint: '_kova_fragment', targets: [{ format }] },
             })
-            if (activeDevice !== device || !layer.canvas.isConnected ||
+            if (activeDevice !== device || retiredDevices.has(device) || !layer.canvas.isConnected ||
                 layers.get(layer.canvas) !== layer || layer.revision !== revision) return
             const context = layer.canvas.getContext('webgpu')
             if (!context) return
@@ -252,13 +286,12 @@ function prepare(layer) {
             configuredContext = null
             wake(layer)
         } catch (error) {
-            if (configuredContext) {
-                try { configuredContext.unconfigure?.() } catch {}
-            }
-            for (const buffer of buffers) {
-                try { buffer.destroy?.() } catch {}
-            }
+            safeUnconfigure(configuredContext)
+            for (const buffer of buffers) safeDestroyBuffer(buffer)
             console.error('ShaderView pipeline could not be created', error)
+            if (!layer.isStatic && layer.revision === revision && layers.get(layer.canvas) === layer) {
+                scheduleRetry(layer)
+            }
         } finally {
             settled = true
             if (layer.setup === task) layer.setup = undefined
@@ -269,14 +302,18 @@ function prepare(layer) {
 }
 
 function releaseGpu(layer) {
-    if (layer.gpu) {
-        layer.gpu.context.unconfigure()
-        for (const buffer of layer.gpu.buffers) buffer.destroy()
-    }
+    if (!layer) return
+    const gpu = layer.gpu
     Object.assign(layer, {
         gpu: undefined, setup: undefined, uploaded: undefined,
         frameWidth: undefined, frameHeight: undefined, scale: undefined,
     })
+    if (gpu) {
+        safeUnconfigure(gpu.context)
+        if (Array.isArray(gpu.buffers)) {
+            for (const buffer of gpu.buffers) safeDestroyBuffer(buffer)
+        }
+    }
 }
 
 function rebuild(layer) {
@@ -302,6 +339,7 @@ function cornerPath(width, height, radius) {
 
 function wake(layer) {
     if (!layer?.visible || (typeof document !== 'undefined' && document.hidden)) return
+    if (!validUniforms(layer.uniforms)) return
     pending.add(layer)
     if (!animation && typeof requestAnimationFrame === 'function') animation = requestAnimationFrame(render)
 }
@@ -311,52 +349,73 @@ function render(time) {
     const work = Array.from(pending)
     pending.clear()
     for (const layer of work) {
-        const { width, height, canvas } = layer
-        if (!layer.visible || !width || !height || !canvas.isConnected || document.hidden ||
-            canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue
-        const radius = Math.min(width / 2, height / 2,
-            parseFloat(getComputedStyle(canvas.parentElement).borderTopLeftRadius) || 0)
-        if (radius !== layer.radius || width !== layer.clipWidth || height !== layer.clipHeight) {
-            canvas.style.clipPath = cornerPath(width, height, radius)
-            Object.assign(layer, { radius, clipWidth: width, clipHeight: height })
+        try {
+            const { width, height, canvas } = layer
+            if (!layer.visible || !width || !height || !canvas.isConnected ||
+                (typeof document !== 'undefined' && document.hidden) ||
+                canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue
+            if (!validUniforms(layer.uniforms)) {
+                layer.uniformsValid = false
+                continue
+            }
+            const parentStyle = canvas.parentElement ? getComputedStyle(canvas.parentElement) : null
+            const radius = Math.min(width / 2, height / 2,
+                parseFloat(parentStyle?.borderTopLeftRadius) || 0)
+            if (radius !== layer.radius || width !== layer.clipWidth || height !== layer.clipHeight) {
+                canvas.style.clipPath = cornerPath(width, height, radius)
+                Object.assign(layer, { radius, clipWidth: width, clipHeight: height })
+            }
+            if (!layer.gpu) {
+                if (!layer.setup) prepare(layer)
+                continue
+            }
+            const { device, context, pipeline, bindings, buffers } = layer.gpu
+            if (retiredDevices.has(device) || (activeDevice && activeDevice !== device)) {
+                rebuild(layer)
+                continue
+            }
+            const limit = device.limits?.maxTextureDimension2D || 4096
+            const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1
+            const scale = Math.min(dpr, limit / width, limit / height)
+            if (layer.isStatic && layer.frameWidth === width && layer.frameHeight === height &&
+                layer.scale === scale && layer.uploaded === layer.uniforms) continue
+            if (layer.uploaded !== layer.uniforms) {
+                const bytes = unpackUniforms(layer.uniforms)
+                if (bytes.length !== (buffers[1]?.size ?? 0)) {
+                    rebuild(layer)
+                    continue
+                }
+                device.queue.writeBuffer(buffers[1], 0, bytes)
+                layer.uploaded = layer.uniforms
+            }
+            const pixelWidth = Math.max(1, Math.round(width * scale))
+            const pixelHeight = Math.max(1, Math.round(height * scale))
+            if (canvas.width !== pixelWidth) canvas.width = pixelWidth
+            if (canvas.height !== pixelHeight) canvas.height = pixelHeight
+            device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, time / 1000, scale]))
+            const encoder = device.createCommandEncoder()
+            const view = context.getCurrentTexture().createView()
+            const pass = encoder.beginRenderPass({
+                colorAttachments: [{
+                    view, clearValue: [0, 0, 0, 0],
+                    loadOp: 'clear', storeOp: 'store',
+                }],
+            })
+            pass.setPipeline(pipeline)
+            pass.setBindGroup(0, bindings)
+            pass.draw(3)
+            const hook = compositorHooks.get(canvas)
+            if (hook) hook({ device, encoder, pass, view, width, height, pixelWidth, pixelHeight, scale, time })
+            pass.end()
+            device.queue.submit([encoder.finish()])
+            Object.assign(layer, { frameWidth: width, frameHeight: height, scale, retryCount: 0 })
+            if (!layer.isStatic) wake(layer)
+        } catch (error) {
+            console.error('ShaderView render failed', error)
+            releaseGpu(layer)
+            layer.revision++
+            scheduleRetry(layer)
         }
-        if (!layer.gpu) {
-            if (!layer.setup) prepare(layer)
-            continue
-        }
-        const { device, context, pipeline, bindings, buffers } = layer.gpu
-        const limit = device.limits.maxTextureDimension2D
-        const scale = Math.min(window.devicePixelRatio || 1, limit / width, limit / height)
-        if (layer.isStatic && layer.frameWidth === width && layer.frameHeight === height &&
-            layer.scale === scale && layer.uploaded === layer.uniforms) continue
-        if (layer.uploaded !== layer.uniforms) {
-            const bytes = unpackUniforms(layer.uniforms)
-            if (bytes.length !== buffers[1]?.size) continue
-            device.queue.writeBuffer(buffers[1], 0, bytes)
-            layer.uploaded = layer.uniforms
-        }
-        const pixelWidth = Math.max(1, Math.round(width * scale))
-        const pixelHeight = Math.max(1, Math.round(height * scale))
-        if (canvas.width !== pixelWidth) canvas.width = pixelWidth
-        if (canvas.height !== pixelHeight) canvas.height = pixelHeight
-        device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, time / 1000, scale]))
-        const encoder = device.createCommandEncoder()
-        const view = context.getCurrentTexture().createView()
-        const pass = encoder.beginRenderPass({
-            colorAttachments: [{
-                view, clearValue: [0, 0, 0, 0],
-                loadOp: 'clear', storeOp: 'store',
-            }],
-        })
-        pass.setPipeline(pipeline)
-        pass.setBindGroup(0, bindings)
-        pass.draw(3)
-        const hook = compositorHooks.get(canvas)
-        if (hook) hook({ device, encoder, pass, view, width, height, pixelWidth, pixelHeight, scale, time })
-        pass.end()
-        device.queue.submit([encoder.finish()])
-        Object.assign(layer, { frameWidth: width, frameHeight: height, scale })
-        if (!layer.isStatic) wake(layer)
     }
 }
 
@@ -382,9 +441,16 @@ const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries
 function mount(canvas) {
     const existing = layers.get(canvas)
     if (existing) return existing
+    const rawUniforms = canvas.dataset.kovaUniforms ?? ''
+    const uniformsValid = validUniforms(rawUniforms)
+    if (!uniformsValid) {
+        console.error('ShaderView invalid uniform buffer ignored')
+    }
     const layer = {
-        canvas, source: canvas.dataset.kovaWgsl, uniforms: canvas.dataset.kovaUniforms ?? '',
+        canvas, source: canvas.dataset.kovaWgsl ?? '', uniforms: rawUniforms,
+        uniformsValid,
         isStatic: canvas.hasAttribute('data-kova-shader-static'), visible: false, revision: 0,
+        retryCount: 0,
     }
     layers.set(canvas, layer)
     intersection?.observe(canvas)
@@ -410,11 +476,22 @@ function forCanvases(node, visit) {
 
 function updateShader(canvas, layer) {
     const source = canvas.dataset.kovaWgsl ?? ''
-    const uniforms = canvas.dataset.kovaUniforms ?? ''
+    const rawUniforms = canvas.dataset.kovaUniforms ?? ''
     const isStatic = canvas.hasAttribute('data-kova-shader-static')
-    if (source === layer.source && uniforms === layer.uniforms && isStatic === layer.isStatic) return
-    const pipeline = source !== layer.source || uniforms.length !== layer.uniforms.length
-    Object.assign(layer, { source, uniforms, isStatic })
+    const rawValid = validUniforms(rawUniforms)
+    if (!rawValid) {
+        console.error('ShaderView invalid uniform buffer ignored')
+        if (!layer.uniformsValid) {
+            Object.assign(layer, { source, uniforms: rawUniforms, isStatic })
+            pending.delete(layer)
+            releaseGpu(layer)
+            return
+        }
+    }
+    const uniforms = rawValid ? rawUniforms : layer.uniforms
+    if (source === layer.source && uniforms === layer.uniforms && isStatic === layer.isStatic && layer.uniformsValid) return
+    const pipeline = source !== layer.source || uniforms.length !== layer.uniforms.length || !layer.uniformsValid
+    Object.assign(layer, { source, uniforms, uniformsValid: true, isStatic, retryCount: 0 })
     if (pipeline) rebuild(layer)
     else wake(layer)
 }
@@ -432,7 +509,10 @@ if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'un
                 const layer = layers.get(record.target)
                 if (layer) {
                     if (record.attributeName === 'data-kova-uniforms' &&
-                        !validUniforms(record.target.dataset.kovaUniforms ?? '')) continue
+                        !validUniforms(record.target.dataset.kovaUniforms ?? '')) {
+                        console.error('ShaderView invalid uniform buffer ignored')
+                        continue
+                    }
                     updateShader(record.target, layer)
                 } else if (record.attributeName === 'data-kova-wgsl') {
                     forCanvases(record.target, mount)
@@ -446,7 +526,10 @@ if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'un
         attributeFilter: ['class', 'style', 'hidden', 'data-kova-wgsl', 'data-kova-uniforms',
             'data-kova-shader-static'],
     })
-    const wakeAll = () => layers.forEach(wake)
+    const wakeAll = () => layers.forEach(layer => {
+        layer.retryCount = 0
+        wake(layer)
+    })
     document.addEventListener('visibilitychange', wakeAll)
     window.addEventListener('resize', wakeAll)
 }
