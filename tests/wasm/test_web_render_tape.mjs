@@ -3204,7 +3204,64 @@ test('executeRtp2Tape PushOpacity(0.5) renders overlapping rectangles to offscre
 })
 
 // ---------------------------------------------------------------------------
-// Test 35: Synchronous device.destroy() + presentFrame() race bumps epoch once and zeroes old GPU resources
+// Test 35: executeRtp2Tape interleaved PushClip/PushOpacity/PushTransform preserves clip and transform state
+// ---------------------------------------------------------------------------
+
+test('executeRtp2Tape keeps clip active across interleaved PushClip, PushOpacity, PushTransform, PopOpacity, PopTransform', () => {
+  // Build RTP2 binary tape:
+  // PushClip(0,0,10,10) -> PushOpacity(0.5) -> PushTransform(2,0,1,1) -> FillRect(red)
+  // -> PopOpacity -> PopTransform -> FillRect(green) -> PopClip
+  const parts = []
+  let opCount = 0
+  const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b) }
+  const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); parts.push(b) }
+  const pushClip = (x, y, w, h, r = 0) => { u32(1); f32(x); f32(y); f32(w); f32(h); f32(r); opCount++ }
+  const popClip = () => { u32(2); opCount++ }
+  const fillRect = (x, y, w, h, rgba) => { u32(3); f32(x); f32(y); f32(w); f32(h); u32(rgba); f32(0); opCount++ }
+  const pushOpacity = (a) => { u32(6); f32(a); opCount++ }
+  const popOpacity = () => { u32(7); opCount++ }
+  const pushTransform = (tx, ty, sx, sy) => { u32(8); f32(tx); f32(ty); f32(sx); f32(sy); opCount++ }
+  const popTransform = () => { u32(9); opCount++ }
+
+  pushClip(0, 0, 10, 10)
+  pushOpacity(0.5)
+  pushTransform(2, 0, 1, 1)
+  fillRect(0, 0, 20, 20, 0xFF0000FF)
+  popOpacity()
+  popTransform()
+  fillRect(0, 0, 80, 40, 0x00FF00FF)
+  popClip()
+
+  const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
+  const tape = new Uint8Array(8 + bodyLen)
+  const dv = new DataView(tape.buffer)
+  dv.setUint32(0, 0x52545032, true)
+  dv.setUint32(4, opCount, true)
+  let off = 8
+  for (const p of parts) { tape.set(p, off); off += p.byteLength }
+
+  const env = {
+    OffscreenCanvas: class { constructor(w, h) { return createRichSoftwareCanvas2d(w, h) } },
+  }
+  const mainCanvas = createRichSoftwareCanvas2d(80, 40)
+  executeRtp2Tape(mainCanvas.getContext('2d'), tape, env)
+
+  const pxAt = (x, y) => {
+    const i = (y * 80 + x) * 4
+    return [mainCanvas.pixels[i], mainCanvas.pixels[i + 1], mainCanvas.pixels[i + 2], mainCanvas.pixels[i + 3]]
+  }
+
+  // The offscreen transform is undone by PopTransform, so the green fill starts at x=0 inside the clip.
+  const inside = pxAt(1, 5)
+  assert.deepEqual(inside, [0, 255, 0, 255], `expected opaque green inside clip, got ${inside}`)
+
+  // PopTransform must not pop the parent clip save: drawing outside the clip stays transparent.
+  const outside = pxAt(50, 5)
+  assert.deepEqual(outside, [0, 0, 0, 0], `clip must remain active after PopTransform, got ${outside}`)
+})
+
+// ---------------------------------------------------------------------------
+// Test 36: Synchronous device.destroy() + presentFrame() race bumps epoch once and zeroes old GPU resources
 // ---------------------------------------------------------------------------
 
 test('synchronous device.destroy() followed by presentFrame() shares single recovery transaction and zeroes old resources', async () => {
