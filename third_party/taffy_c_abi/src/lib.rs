@@ -181,6 +181,41 @@ impl TaffyTreeHandle {
         }
     }
 
+    fn is_ancestor(&self, ancestor_id: u64, node_id: u64) -> bool {
+        if ancestor_id == 0 || node_id == 0 {
+            return false;
+        }
+        let mut cur = node_id;
+        let max_steps = self.id_to_node.len();
+        let mut steps = 0usize;
+        while steps <= max_steps {
+            if cur == ancestor_id {
+                return true;
+            }
+            let Some(&parent_id) = self.parent_of.get(&cur) else {
+                break;
+            };
+            cur = parent_id;
+            steps += 1;
+        }
+        false
+    }
+
+    fn validate_children(&self, node_id: u64, children_ids: &[u64]) -> Result<Vec<NodeId>, i32> {
+        let mut child_nodes = Vec::with_capacity(children_ids.len());
+        let mut seen = HashSet::with_capacity(children_ids.len());
+        for &cid in children_ids {
+            if cid == node_id || !seen.insert(cid) || self.is_ancestor(cid, node_id) {
+                return Err(KOVA_TAFFY_ERR_INVALID_ID);
+            }
+            let Some(&cnode) = self.id_to_node.get(&cid) else {
+                return Err(KOVA_TAFFY_ERR_NOT_FOUND);
+            };
+            child_nodes.push(cnode);
+        }
+        Ok(child_nodes)
+    }
+
     fn upsert_leaf(&mut self, node_id: u64, style_c: &LayoutStyleC) -> i32 {
         let id_u32 = match Self::validate_id(node_id) {
             Ok(v) => v,
@@ -217,16 +252,10 @@ impl TaffyTreeHandle {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let mut child_nodes = Vec::with_capacity(children_ids.len());
-        for &cid in children_ids {
-            if cid == node_id {
-                return KOVA_TAFFY_ERR_INVALID_ID;
-            }
-            let Some(&cnode) = self.id_to_node.get(&cid) else {
-                return KOVA_TAFFY_ERR_NOT_FOUND;
-            };
-            child_nodes.push(cnode);
-        }
+        let child_nodes = match self.validate_children(node_id, children_ids) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let prev_rows = self.meta.get(&node_id).map(|m| m.grid_rows).unwrap_or(0);
         let style = style_from_c(style_c, prev_rows);
         if let Some(&existing) = self.id_to_node.get(&node_id) {
@@ -272,16 +301,10 @@ impl TaffyTreeHandle {
         let Some(&node) = self.id_to_node.get(&node_id) else {
             return KOVA_TAFFY_ERR_NOT_FOUND;
         };
-        let mut child_nodes = Vec::with_capacity(children_ids.len());
-        for &cid in children_ids {
-            if cid == node_id {
-                return KOVA_TAFFY_ERR_INVALID_ID;
-            }
-            let Some(&cnode) = self.id_to_node.get(&cid) else {
-                return KOVA_TAFFY_ERR_NOT_FOUND;
-            };
-            child_nodes.push(cnode);
-        }
+        let child_nodes = match self.validate_children(node_id, children_ids) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         self.detach_old_children(node_id, node);
         if self.tree.set_children(node, &child_nodes).is_err() {
             return KOVA_TAFFY_ERR_TAFFY;
@@ -1377,6 +1400,90 @@ mod tests {
                 assert_eq!(kova_taffy_remove_node(h, id), KOVA_TAFFY_OK);
             }
             assert_eq!(kova_taffy_node_count(h), 1);
+        }
+
+        kova_taffy_free(h);
+    }
+
+    #[test]
+    fn set_children_and_upsert_reject_duplicates_and_cycles_atomically() {
+        let h = kova_taffy_new();
+        assert!(!h.is_null());
+
+        let container = LayoutStyleC {
+            display: 2,
+            flex_dir: 0,
+            width: pts(240.0),
+            height: pts(100.0),
+            ..Default::default()
+        };
+        let leaf = LayoutStyleC {
+            display: 1,
+            width: pts(80.0),
+            height: pts(40.0),
+            ..Default::default()
+        };
+
+        assert_eq!(kova_taffy_new_leaf(h, 3, &leaf), KOVA_TAFFY_OK);
+        let c2 = [3u64];
+        assert_eq!(
+            kova_taffy_new_with_children(h, 2, &container, c2.as_ptr(), c2.len()),
+            KOVA_TAFFY_OK
+        );
+        let c1 = [2u64];
+        assert_eq!(
+            kova_taffy_new_with_children(h, 1, &container, c1.as_ptr(), c1.len()),
+            KOVA_TAFFY_OK
+        );
+        assert_eq!(kova_taffy_new_leaf(h, 4, &leaf), KOVA_TAFFY_OK);
+
+        // Duplicate child IDs (especially for a node not yet under parent) must fail
+        // atomically without triggering Taffy panic or partial mutation.
+        let dup = [4u64, 4u64];
+        assert_eq!(
+            kova_taffy_set_children(h, 1, dup.as_ptr(), dup.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+        assert_eq!(
+            kova_taffy_new_with_children(h, 1, &container, dup.as_ptr(), dup.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+        assert_eq!(
+            kova_taffy_new_with_children(h, 5, &container, dup.as_ptr(), dup.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+        assert_eq!(kova_taffy_node_count(h), 4);
+
+        // Direct and transitive ancestor cycles must be rejected atomically.
+        let cyc_direct = [1u64];
+        assert_eq!(
+            kova_taffy_set_children(h, 2, cyc_direct.as_ptr(), cyc_direct.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+        assert_eq!(
+            kova_taffy_set_children(h, 3, cyc_direct.as_ptr(), cyc_direct.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+        assert_eq!(
+            kova_taffy_new_with_children(h, 3, &container, cyc_direct.as_ptr(), cyc_direct.len()),
+            KOVA_TAFFY_ERR_INVALID_ID
+        );
+
+        // Handle remains completely healthy and layout still succeeds with intact parent_of.
+        assert_eq!(
+            kova_taffy_compute_layout(h, 1, 240.0, 100.0, None, std::ptr::null_mut()),
+            KOVA_TAFFY_OK
+        );
+        let mut b3 = LayoutBoxC::default();
+        assert_eq!(kova_taffy_get_layout_box(h, 3, &mut b3), KOVA_TAFFY_OK);
+        assert_eq!(b3.parent_id, 2);
+        assert!((b3.width - 80.0).abs() < 0.05);
+        unsafe {
+            let handle = &*h;
+            assert_eq!(handle.parent_of.get(&2), Some(&1));
+            assert_eq!(handle.parent_of.get(&3), Some(&2));
+            assert!(!handle.parent_of.contains_key(&1));
+            assert!(!handle.parent_of.contains_key(&4));
         }
 
         kova_taffy_free(h);

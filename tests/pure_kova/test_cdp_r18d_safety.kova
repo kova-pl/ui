@@ -1,0 +1,454 @@
+//! Safety regression tests for bounded CDP scene walks and host input failure propagation
+//! (R18-D PR-01).
+
+package tests.pure_kova.test_cdp_r18d_safety
+
+import std.collections.{HashMap, Vec}
+import x.dev.cdp.protocol.{write_dom_node_json}
+import x.dev.cdp_handlers.{
+    build_ancestor_idx_chain, install_all_cdp_handlers, promote_to_interactive_ancestor_idx,
+}
+import x.dev.cdp_router.{CdpDomainDispatchContext, cdp_router_new}
+import x.dev.dev_session.{
+    DevSceneNodeSnapshot, DevSourceProvenance, HostBackendKind, default_launch_config,
+    dev_session_new,
+}
+import x.dev.ws_http.{fmt_f64_fixed, i64_to_str, jdoc_parse, json_quote, str_contains, u64_to_str}
+import x.pal.sys.{sb_finish, sb_new}
+
+fn make_test_node(
+    bid: i64,
+    parent_bid: i64,
+    children: Vec[i64],
+    prim: String,
+    role: String,
+    name: String,
+    value: String,
+) -> DevSceneNodeSnapshot {
+    return DevSceneNodeSnapshot {
+        slot_id: builtin.lossy_to[u32](bid),
+        node_generation: 1,
+        backend_node_id: bid,
+        parent_backend_node_id: parent_bid,
+        child_backend_node_ids: move children,
+        primitive: prim,
+        role: role,
+        name: name,
+        value: value,
+        template_id: "tpl_" + i64_to_str(bid),
+        instance_id: "inst_" + i64_to_str(bid),
+        native_peer_id: "",
+        enabled: true,
+        focused: false,
+        clips_children: false,
+        local_x: 0.0,
+        local_y: 0.0,
+        width: 100.0,
+        height: 40.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        provenance: DevSourceProvenance {
+            resolved: false,
+            relative_file: "",
+            line: 0,
+            column: 0,
+            build_source_revision: "",
+            build_identity: "",
+            frozen_snippet: "",
+        },
+    }
+}
+
+fn test_dom_walk_cycles_depth_and_redaction() {
+    let mut prot_inst = HashMap[String, bool].new()
+    let mut prot_nodes = HashMap[i64, bool].new()
+
+    // 1) Self-cycle: node 1 -> child 1 must terminate with finite parseable JSON.
+    let mut self_nodes = Vec[DevSceneNodeSnapshot].new()
+    let mut self_children = Vec[i64].new()
+    self_children.push(1)
+    self_nodes.push(make_test_node(1, 0, move self_children, "BOX", "region", "SelfLoop", "v1"))
+
+    let b_self = sb_new()
+    write_dom_node_json(b_self, self_nodes.as_slice(), 0, -1, mut prot_inst, mut prot_nodes)
+    let json_self = sb_finish(b_self)
+    assert(str_contains(json_self, "\"nodeId\":1"))
+    assert(str_contains(json_self, "\"children\":[]"))
+    match jdoc_parse(json_self) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // 2) Mutual cycle: node 10 -> node 20 -> node 10 must terminate with finite parseable JSON.
+    let mut mut_nodes = Vec[DevSceneNodeSnapshot].new()
+    let mut c10 = Vec[i64].new()
+    c10.push(20)
+    let mut c20 = Vec[i64].new()
+    c20.push(10)
+    mut_nodes.push(make_test_node(10, 20, move c10, "BOX", "region", "NodeA", "va"))
+    mut_nodes.push(make_test_node(20, 10, move c20, "BOX", "region", "NodeB", "vb"))
+
+    let b_mut = sb_new()
+    write_dom_node_json(b_mut, mut_nodes.as_slice(), 0, -1, mut prot_inst, mut prot_nodes)
+    let json_mut = sb_finish(b_mut)
+    assert(str_contains(json_mut, "\"nodeId\":10"))
+    assert(str_contains(json_mut, "\"nodeId\":20"))
+    match jdoc_parse(json_mut) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // 3) depth: 0 must not expand children; depth: -1 expands full legitimate tree and preserves redaction.
+    let mut tree_nodes = Vec[DevSceneNodeSnapshot].new()
+    let mut root_c = Vec[i64].new()
+    root_c.push(101)
+    root_c.push(102)
+    tree_nodes.push(make_test_node(100, 0, move root_c, "BOX", "region", "Root", "root_val"))
+    tree_nodes.push(make_test_node(101, 100, Vec[i64].new(), "TEXT", "label", "Title", "hello"))
+    tree_nodes.push(make_test_node(102, 100, Vec[i64].new(), "INPUT", "password", "PasswordField", "s3cr3t"))
+
+    let b_d0 = sb_new()
+    write_dom_node_json(b_d0, tree_nodes.as_slice(), 0, 0, mut prot_inst, mut prot_nodes)
+    let json_d0 = sb_finish(b_d0)
+    assert(str_contains(json_d0, "\"nodeId\":100"))
+    assert(!str_contains(json_d0, "\"children\""))
+    match jdoc_parse(json_d0) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let b_full = sb_new()
+    write_dom_node_json(b_full, tree_nodes.as_slice(), 0, -1, mut prot_inst, mut prot_nodes)
+    let json_full = sb_finish(b_full)
+    assert(str_contains(json_full, "\"nodeId\":100"))
+    assert(str_contains(json_full, "\"nodeId\":101"))
+    assert(str_contains(json_full, "\"nodeId\":102"))
+    assert(str_contains(json_full, "\"[REDACTED]\""))
+    assert(str_contains(json_full, "\"data-kova-redacted\",\"true\""))
+    assert(!str_contains(json_full, "s3cr3t"))
+    match jdoc_parse(json_full) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // 4) Deep chain exceeding hard depth cap (128) must terminate cleanly with valid JSON.
+    let mut deep_nodes = Vec[DevSceneNodeSnapshot].new()
+    let mut d: i64 = 1
+    while d <= 150 {
+        let mut ch = Vec[i64].new()
+        if d < 150 {
+            ch.push(d + 1)
+        }
+        let parent_id = if d == 1 { 0 } else { d - 1 }
+        deep_nodes.push(make_test_node(d, parent_id, move ch, "BOX", "region", "D", ""))
+        d = d + 1
+    }
+    let b_deep = sb_new()
+    write_dom_node_json(b_deep, deep_nodes.as_slice(), 0, -1, mut prot_inst, mut prot_nodes)
+    let json_deep = sb_finish(b_deep)
+    assert(str_contains(json_deep, "\"nodeId\":1"))
+    assert(str_contains(json_deep, "\"nodeId\":129"))
+    assert(!str_contains(json_deep, "\"nodeId\":130"))
+    // Note: jdoc_parse enforces a 64-level JSON nesting cap, so verify bounded finite JSON
+    // on a 20-level chain with depth = -1 via jdoc_parse as well.
+    let b_deep_20 = sb_new()
+    write_dom_node_json(b_deep_20, deep_nodes.as_slice(), 0, 20, mut prot_inst, mut prot_nodes)
+    let json_deep_20 = sb_finish(b_deep_20)
+    assert(str_contains(json_deep_20, "\"nodeId\":21"))
+    assert(!str_contains(json_deep_20, "\"nodeId\":22"))
+    match jdoc_parse(json_deep_20) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
+
+fn test_parent_pointer_cycle_bounds() {
+    // 1) Self parent loop: node 0 has parent = 1 (itself)
+    let mut self_p = Vec[DevSceneNodeSnapshot].new()
+    self_p.push(make_test_node(1, 1, Vec[i64].new(), "TEXT", "label", "SelfParent", ""))
+    let chain1 = build_ancestor_idx_chain(self_p.as_slice(), 0)
+    assert(chain1.len() == 1 && chain1.index_get(0) == 0)
+    let promo1 = promote_to_interactive_ancestor_idx(self_p.as_slice(), 0)
+    assert(promo1 == 0)
+
+    // 2) Mutual parent cycle: 10 -> parent 20 -> parent 10 (no interactive role)
+    let mut cyc_p = Vec[DevSceneNodeSnapshot].new()
+    cyc_p.push(make_test_node(10, 20, Vec[i64].new(), "TEXT", "label", "A", ""))
+    cyc_p.push(make_test_node(20, 10, Vec[i64].new(), "BOX", "region", "B", ""))
+    let chain2 = build_ancestor_idx_chain(cyc_p.as_slice(), 0)
+    assert(chain2.len() == 2)
+    let promo2 = promote_to_interactive_ancestor_idx(cyc_p.as_slice(), 0)
+    assert(promo2 == 0)
+
+    // 3) Valid ancestor chain still promotes child label to parent button
+    let mut valid_p = Vec[DevSceneNodeSnapshot].new()
+    valid_p.push(make_test_node(1, 0, Vec[i64].new(), "BOX", "button", "SubmitBtn", ""))
+    valid_p.push(make_test_node(2, 1, Vec[i64].new(), "TEXT", "label", "SubmitLabel", ""))
+    let chain3 = build_ancestor_idx_chain(valid_p.as_slice(), 1)
+    assert(chain3.len() == 2 && chain3.index_get(0) == 0 && chain3.index_get(1) == 1)
+    let promo3 = promote_to_interactive_ancestor_idx(valid_p.as_slice(), 1)
+    assert(promo3 == 0)
+}
+
+
+
+fn test_input_host_failure_propagation_and_receipts() {
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_r18d"
+    cfg.worktree_root = "/tmp/wt_cdp_r18d"
+    cfg.app_name = "CdpR18dSafetyApp"
+    cfg.application_run_id = "run_cdp_r18d_live"
+    cfg.build_identity = "bld_cdp_r18d_001"
+
+    let session = dev_session_new(cfg.worktree_id, cfg.worktree_root, cfg.app_name, HostBackendKind.Gtk4)
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+
+    let targets = session.live_windows()
+    assert(targets.len() > 0)
+    let target_id = targets.index_get(0).target_id
+    let (cid, sid, err) = router.connect_page_client(target_id, "controller")
+    assert(err == "" && cid > 0 && sid != "")
+
+    let nodes = session.inspect_scene_nodes(target_id)
+    let scene = nodes.as_slice()
+    let mut btn_cx: f64 = 0.0
+    let mut btn_cy: f64 = 0.0
+    let mut found_btn = false
+    let mut input_bid: i64 = 0
+    let mut i: i64 = 0
+    while i < scene.len() {
+        if scene[i].role == "button" && scene[i].name == "IncrementButton" {
+            btn_cx = scene[i].local_x + scene[i].width * 0.5
+            btn_cy = scene[i].local_y + scene[i].height * 0.5
+            found_btn = true
+        }
+        if scene[i].role == "textbox" && scene[i].name == "DevTextInput" {
+            input_bid = scene[i].backend_node_id
+        }
+        i = i + 1
+    }
+    assert(found_btn && input_bid > 0)
+
+    let stale_run = "run_stale_r18d"
+    let receipt_msg = "{\"id\":100,\"sessionId\":" + json_quote(sid) +
+                      ",\"method\":\"KovaDev.getLastInputReceipt\",\"params\":{}}"
+    let gesture_msg = "{\"id\":101,\"sessionId\":" + json_quote(sid) +
+                      ",\"method\":\"KovaDev.getGestureState\",\"params\":{\"sessionId\":" + json_quote(sid) + "}}"
+
+    // 1) control.focus rejected on mousePressed -> error + failure receipt + no pressed state + no forged rev/frame
+    let rev_before_focus = session.state_revision()
+    let fid_before_focus = session.frame_id()
+    let focus_doc = match jdoc_parse("{\"type\":\"mousePressed\",\"x\":" + fmt_f64_fixed(btn_cx, 1) +
+        ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut focus_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchMouseEvent",
+        doc: move focus_doc,
+        params_idx: 0,
+    }
+    let focus_res = suite.dispatch_input(mut focus_ctx)
+    assert(focus_res.handled && !focus_res.ok)
+    let focus_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(focus_rec, "\"ok\":false"))
+    assert(str_contains(focus_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(focus_rec, "\"state_revision\":" + u64_to_str(rev_before_focus)))
+    assert(str_contains(focus_rec, "\"frame_id\":" + u64_to_str(fid_before_focus)))
+    let focus_gs = router.handle_message(cid, gesture_msg).reply
+    assert(str_contains(focus_gs, "\"pressedButtonsMask\":0"))
+    assert(str_contains(focus_gs, "\"activePressBackendNodeId\":0"))
+
+    // 2) mouseWheel host dispatch failure -> CDP error + failure receipt
+    let rev_before_wheel = session.state_revision()
+    let fid_before_wheel = session.frame_id()
+    let wheel_doc = match jdoc_parse("{\"type\":\"mouseWheel\",\"x\":" + fmt_f64_fixed(btn_cx, 1) +
+        ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"deltaY\":40}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut wheel_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchMouseEvent",
+        doc: move wheel_doc,
+        params_idx: 0,
+    }
+    let wheel_res = suite.dispatch_input(mut wheel_ctx)
+    assert(wheel_res.handled && !wheel_res.ok)
+    let wheel_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(wheel_rec, "\"ok\":false"))
+    assert(str_contains(wheel_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(wheel_rec, "\"state_revision\":" + u64_to_str(rev_before_wheel)))
+    assert(str_contains(wheel_rec, "\"frame_id\":" + u64_to_str(fid_before_wheel)))
+
+    // 3) mouseReleased button.click host failure -> CDP error + failure receipt + cleared press state
+    let valid_press_msg = "{\"id\":200,\"sessionId\":" + json_quote(sid) +
+                          ",\"method\":\"Input.dispatchMouseEvent\",\"params\":{\"type\":\"mousePressed\",\"x\":" +
+                          fmt_f64_fixed(btn_cx, 1) + ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}}"
+    let _ = router.handle_message(cid, valid_press_msg)
+    let rev_before_rel = session.state_revision()
+    let fid_before_rel = session.frame_id()
+    let rel_doc = match jdoc_parse("{\"type\":\"mouseReleased\",\"x\":" + fmt_f64_fixed(btn_cx, 1) +
+        ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut rel_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchMouseEvent",
+        doc: move rel_doc,
+        params_idx: 0,
+    }
+    let rel_res = suite.dispatch_input(mut rel_ctx)
+    assert(rel_res.handled && !rel_res.ok)
+    let rel_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(rel_rec, "\"ok\":false"))
+    assert(str_contains(rel_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(rel_rec, "\"state_revision\":" + u64_to_str(rev_before_rel)))
+    assert(str_contains(rel_rec, "\"frame_id\":" + u64_to_str(fid_before_rel)))
+    let rel_gs = router.handle_message(cid, gesture_msg).reply
+    assert(str_contains(rel_gs, "\"pressedButtonsMask\":0"))
+    assert(str_contains(rel_gs, "\"activePressBackendNodeId\":0"))
+
+    // 4) Keyboard input (focused button Enter -> button.click) host failure -> CDP error + failure receipt + no stuck key
+    let rev_before_btn_key = session.state_revision()
+    let fid_before_btn_key = session.frame_id()
+    let btn_key_doc = match jdoc_parse("{\"type\":\"keyDown\",\"key\":\"Enter\"}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut btn_key_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchKeyEvent",
+        doc: move btn_key_doc,
+        params_idx: 0,
+    }
+    let btn_key_res = suite.dispatch_input(mut btn_key_ctx)
+    assert(btn_key_res.handled && !btn_key_res.ok)
+    let btn_key_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(btn_key_rec, "\"ok\":false"))
+    assert(str_contains(btn_key_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(btn_key_rec, "\"state_revision\":" + u64_to_str(rev_before_btn_key)))
+    assert(str_contains(btn_key_rec, "\"frame_id\":" + u64_to_str(fid_before_btn_key)))
+    let btn_key_gs = router.handle_message(cid, gesture_msg).reply
+    assert(str_contains(btn_key_gs, "\"pressedKeyCount\":0"))
+
+    // 5) Keyboard input (focused textbox keyDown -> input.set_text) + Input.insertText host failures
+    let focus_input_msg = "{\"id\":210,\"sessionId\":" + json_quote(sid) +
+                          ",\"method\":\"DOM.focus\",\"params\":{\"backendNodeId\":" + i64_to_str(input_bid) + "}}"
+    let _ = router.handle_message(cid, focus_input_msg)
+
+    let rev_before_key = session.state_revision()
+    let fid_before_key = session.frame_id()
+    let key_doc = match jdoc_parse("{\"type\":\"keyDown\",\"key\":\"a\",\"text\":\"a\"}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut key_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchKeyEvent",
+        doc: move key_doc,
+        params_idx: 0,
+    }
+    let key_res = suite.dispatch_input(mut key_ctx)
+    assert(key_res.handled && !key_res.ok)
+    let key_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(key_rec, "\"ok\":false"))
+    assert(str_contains(key_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(key_rec, "\"state_revision\":" + u64_to_str(rev_before_key)))
+    assert(str_contains(key_rec, "\"frame_id\":" + u64_to_str(fid_before_key)))
+    let key_gs = router.handle_message(cid, gesture_msg).reply
+    assert(str_contains(key_gs, "\"pressedKeyCount\":0"))
+
+    let rev_before_ins = session.state_revision()
+    let fid_before_ins = session.frame_id()
+    let ins_doc = match jdoc_parse("{\"text\":\"hello\"}") {
+        Ok(move d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut ins_ctx = CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: stale_run,
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.insertText",
+        doc: move ins_doc,
+        params_idx: 0,
+    }
+    let ins_res = suite.dispatch_input(mut ins_ctx)
+    assert(ins_res.handled && !ins_res.ok)
+    let ins_rec = router.handle_message(cid, receipt_msg).reply
+    assert(str_contains(ins_rec, "\"ok\":false"))
+    assert(str_contains(ins_rec, "\"action_delivered\":\"rejected\""))
+    assert(str_contains(ins_rec, "\"state_revision\":" + u64_to_str(rev_before_ins)))
+    assert(str_contains(ins_rec, "\"frame_id\":" + u64_to_str(fid_before_ins)))
+
+    let _ = router.shutdown_session()
+    suite.shutdown()
+}
+
+fn main() {
+    test_dom_walk_cycles_depth_and_redaction()
+    test_parent_pointer_cycle_bounds()
+    test_input_host_failure_propagation_and_receipts()
+    println("PASS: test_cdp_r18d_safety")
+}
+
+@test("cdp r18d bounded scene walks and input failure propagation")
+fn test_cdp_r18d_safety_suite() {
+    test_dom_walk_cycles_depth_and_redaction()
+    test_parent_pointer_cycle_bounds()
+    test_input_host_failure_propagation_and_receipts()
+}

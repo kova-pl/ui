@@ -1,6 +1,6 @@
 # `kova-pl/ui` Pure-Kova UI & Independent App SDK Architecture
 
-`kova-pl/ui` implements a **Pure-Kova-first, frozen C11 thin-PAL/host, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). The UI has one authoritative, forward-only path from its declarative semantic tree through scene computation to platform output. Layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). The rendering-independent App SDK lives separately in `x/app/**`. Native C/C++/ObjC++ is strictly confined to thin OS widget shells (`src/ui_host/*`) and stateless OS raster/shaping PAL backends (`src/pal/*`).
+`kova-pl/ui` implements a **Pure-Kova-first, frozen C/C++20 and ObjC++ thin OS-shell/PAL, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). The UI has one authoritative, forward-only path from its declarative semantic tree through scene computation to platform output. Layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). The rendering-independent App SDK lives separately in `x/app/**`. Native C/C++20 and ObjC++ are strictly confined to thin OS widget shells (`src/ui_host/*`) and stateless OS raster/shaping PAL backends (`src/pal/*`). The transitional Rust Taffy C ABI remains an optional layout bridge under `third_party/taffy_c_abi`, with Pure-Kova layout contracts authoritative at the boundary.
 
 ## 1. UI Rendering Data Flow and Source of Truth
 
@@ -26,7 +26,7 @@ Layer 4: x/app/ App SDK (independent of the rendering pipeline)
 
 | Spine / Package | Path | Responsibility |
 | :--- | :--- | :--- |
-| **Spine 1: Unified Text & UAX** | `x/ui/text_layout.kova`, `x/infra/text/unicode_{grapheme,linebreak,bidi}.kova` | Dual-tier `ParagraphLayoutCache` (`RetainedImmutable(2048)` O(1) hash + `TransientStream(4)`), `StrutMetrics`, zero-width UTF-16 `InlineBoxSpec`, box-aware IME geometry, and Pure-Kova UAX #9/#14/#29 tables (zero ICU) |
+| **Spine 1: Unified Text & UAX** | `x/ui/paragraph_shaper.kova`, `x/infra/text/unicode_{grapheme,linebreak,bidi}.kova` | Dual-tier `ParagraphLayoutCache` (`RetainedImmutable(2048)` O(1) hash + `TransientStream(4)`), `StrutMetrics`, zero-width UTF-16 `InlineBoxSpec`, box-aware IME geometry, and Pure-Kova UAX #9/#14/#29 tables (zero ICU) |
 | **Spine 2: Unified RenderTape & MonoGrid** | `x/ui/canvas.kova`, `x/infra/render/{tape,damage,hit_test,mono_grid_pal}.kova` | Single 2D vector `RenderTape` (`CubicTo`, `EvenOdd`, `DrawParagraphSpan`), analytical single-pass damage rects, pure-Kova geometric hit-test, and 3-band ring-seam clipping over O(1) ring-scrolled `MonoGrid` textures |
 | **Spine 3: Unified SceneCore & VirtualAX** | `x/infra/compositor/scene_core.kova`, `x/ui/cdp_dom_ax.kova` | Authoritative retained mount scene, `VirtualAxSubtree` (`<= 256` cap, `DIRTY_PAINT` / `0 DIRTY_TREE`), 4-way AX/Agent JSON projection, and 64-bit `(node_id << 32) \| virtual_id` CDP action routing |
 | **General Self-Drawn Surfaces (`x.ui.surfaces`)** | `x/ui/surfaces/{variable_list,mono_code_surface,diff_surface,rich_doc_surface,rich_input_surface,timeline_lane,annotation_overlay,waveform_strip}.kova` | Zero-Agent-coupled high-FPS surfaces: `VariableVirtualList` (`f32` Fenwick sum-tree + bidirectional anchor), `MonoCodeSurface`/`DiffSurface` (sibling `Overlay` `BlockDecorationSlot`), single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface` (us..hr log zoom + live open spans), `SceneAnnotationOverlay` (`[0,1]` normalized HiDPI/crop-invariant vector overlay), and `WaveformStripSurface` |
@@ -37,9 +37,13 @@ Layer 4: x/app/ App SDK (independent of the rendering pipeline)
 
 - `@kova-pl/ui-web-runtime` (`web/runtime/package.json`): Web uses the same `SceneCore`-derived `RenderTape` in a self-drawn WebGPU or Canvas2D path; it does not emit HTML DOM as rendered output. Zero-dependency ESM modules provide the Web Agent semantic bridge (`kova-ui-agent.mjs`), WebGPU/WebGL2 WGSL shader surface (`kova-ui-shader.mjs`), and virtual accessibility (`kova-ui-a11y.mjs`).
 
-## 4. Thin Native C11 PAL & 5-OS Host Shells (`<= 5,800 LOC` Ratchet)
+## 4. Thin Native C/C++20 and ObjC++ PAL & 5-OS Host Shells (`<= 9,458 LOC` Ratchet)
 
 | Target | Path | Role & Budget Constraint |
 | :--- | :--- | :--- |
 | `kova_ui` | `src/pal/*` + Pure-Kova `@export` `.o` archives | Stateless platform raster & glyph shaping PAL (`CoreGraphics`/`CoreText` on Apple, `Direct2D`/`DirectWrite` on Windows, `Cairo`/`Pango` on Linux) + `sys_pal.c`; zero `src/ui/`, zero `ICU`, zero `yyjson` |
+
+The PAL and host ratchet is measured by `scripts/check_decpp_budget.py`. Existing native code is retained as a thin compatibility shell while new UI behavior stays in Pure-Kova.
 | `kova_ui_host_*` | `src/ui_host/{macos,ios,win32,gtk4,android,gpui}/*` | Thin native OS window/input/IME shells & 5-OS `VirtualAX` bridges (`NSAccessibilityElement`, `UIAccessibilityElement`, Win32 UIA, GTK4 AT-SPI, Android `AccessibilityNodeProvider` JNI) |
+
+The PAL and host ratchet is measured by `scripts/check_decpp_budget.py`. Existing native code is retained as a thin compatibility shell while new UI behavior stays in Pure-Kova.
