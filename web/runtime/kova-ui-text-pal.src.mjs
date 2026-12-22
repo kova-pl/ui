@@ -353,7 +353,7 @@ export function createDualGlyphAtlas(options = {}) {
   const gutterPx = options.gutterPx ?? 1
   const maxEntriesPerFormat = options.maxEntriesPerFormat ?? 256
   const surface = options.surface ?? createHostCanvasSurface(options.env ?? globalThis, 128, 128)
-  const gpuQueue = options.gpuQueue ?? null
+  const gpuQueue = options.gpuQueue ?? options.gpuDevice?.queue ?? null
   const gpuTextures = options.gpuTextures ?? null
   const createGpuTexture =
     typeof options.createGpuTexture === 'function'
@@ -370,12 +370,16 @@ export function createDualGlyphAtlas(options = {}) {
   const canCopyToGpu = Boolean(gpuQueue && typeof gpuQueue.copyExternalImageToTexture === 'function')
 
   function allocateInitialGpuTexture(format) {
-    if (!canCopyToGpu) return null
-    if (gpuTextures?.[format]) return gpuTextures[format]
-    return createGpuTexture ? createGpuTexture(format, width, height, 1) : null
+    if (!canCopyToGpu) return { texture: null, owned: false }
+    if (gpuTextures?.[format]) return { texture: gpuTextures[format], owned: false }
+    if (createGpuTexture) {
+      const tex = createGpuTexture(format, width, height, 1)
+      return { texture: tex ?? null, owned: Boolean(tex) }
+    }
+    return { texture: null, owned: false }
   }
 
-  function makePage(format, pageGeneration, gpuTexture = null) {
+  function makePage(format, pageGeneration, gpuTexture = null, ownsGpuTexture = false) {
     return {
       format,
       pageGeneration,
@@ -386,14 +390,15 @@ export function createDualGlyphAtlas(options = {}) {
       cursorY: gutterPx,
       shelfHeight: 0,
       gpuTexture: gpuTexture ?? null,
+      ownsGpuTexture: Boolean(gpuTexture && ownsGpuTexture),
       pixels: gpuTexture ? null : new Uint8Array(width * height * (format === GlyphAtlasFormat.Rgba8 ? 4 : 1)),
       retired: false,
     }
   }
 
   function makePlane(format) {
-    const initialTex = allocateInitialGpuTexture(format)
-    const initialPage = makePage(format, 1, initialTex)
+    const { texture: initialTex, owned: initialOwned } = allocateInitialGpuTexture(format)
+    const initialPage = makePage(format, 1, initialTex, initialOwned)
     const pages = new Map([[1, initialPage]])
     const plane = {
       format,
@@ -407,6 +412,7 @@ export function createDualGlyphAtlas(options = {}) {
       evictions: 0,
       rasterizations: 0,
       rolloverRefusals: 0,
+      pendingRollover: false,
       activePage: initialPage,
       pages,
       // Tracks pageGenerations whose UVs were returned during the active frame.
@@ -446,9 +452,14 @@ export function createDualGlyphAtlas(options = {}) {
     [GlyphAtlasFormat.Rgba8]: makePlane(GlyphAtlasFormat.Rgba8),
   }
 
-  function releasePage(plane, page, destroyGpu = true) {
+  function releasePage(plane, page) {
     plane.pages.delete(page.pageGeneration)
-    if (destroyGpu && page.gpuTexture && typeof page.gpuTexture.destroy === 'function') {
+    if (
+      page.ownsGpuTexture &&
+      page.gpuTexture &&
+      page.gpuTexture !== plane.activePage?.gpuTexture &&
+      typeof page.gpuTexture.destroy === 'function'
+    ) {
       page.gpuTexture.destroy()
     }
   }
@@ -456,7 +467,7 @@ export function createDualGlyphAtlas(options = {}) {
   function flushRetiredPages(plane) {
     for (const [gen, page] of plane.pages.entries()) {
       if (gen !== plane.pageGeneration) {
-        releasePage(plane, page, true)
+        releasePage(plane, page)
       }
     }
   }
@@ -466,6 +477,10 @@ export function createDualGlyphAtlas(options = {}) {
       const plane = planes[fmt]
       plane.inFramePages.clear()
       flushRetiredPages(plane)
+      if (plane.pendingRollover) {
+        plane.pendingRollover = false
+        rolloverPlanePage(plane)
+      }
     }
   }
 
@@ -480,7 +495,6 @@ export function createDualGlyphAtlas(options = {}) {
     const usingGpu = Boolean(canCopyToGpu && prevPage.gpuTexture)
 
     let nextPage
-    let destroyPrevIfUnused = true
     if (usingGpu) {
       if (createGpuTexture) {
         const nextTex = createGpuTexture(plane.format, plane.width, plane.height, nextGen)
@@ -488,20 +502,20 @@ export function createDualGlyphAtlas(options = {}) {
           plane.rolloverRefusals += 1
           return false
         }
-        nextPage = makePage(plane.format, nextGen, nextTex)
+        nextPage = makePage(plane.format, nextGen, nextTex, true)
       } else {
         // Fixed single GPU texture: refuse in-place reset while current frame still holds active UVs.
         if (hasActiveInFrameUv) {
+          plane.pendingRollover = true
           plane.rolloverRefusals += 1
           return false
         }
-        nextPage = makePage(plane.format, nextGen, prevPage.gpuTexture)
-        destroyPrevIfUnused = false
+        nextPage = makePage(plane.format, nextGen, prevPage.gpuTexture, false)
       }
     } else {
       // CPU fallback mirrors GPU page rollover: allocate a fresh backing buffer so
       // previous-page UVs remain intact until the frame completes.
-      nextPage = makePage(plane.format, nextGen, null)
+      nextPage = makePage(plane.format, nextGen, null, false)
     }
 
     if (plane.lru.size > 0) {
@@ -509,14 +523,14 @@ export function createDualGlyphAtlas(options = {}) {
       plane.lru.clear()
     }
 
-    prevPage.retired = true
-    if (!hasActiveInFrameUv) {
-      releasePage(plane, prevPage, destroyPrevIfUnused)
-    }
-
     plane.pageGeneration = nextGen
     plane.activePage = nextPage
     plane.pages.set(nextGen, nextPage)
+
+    prevPage.retired = true
+    if (!hasActiveInFrameUv) {
+      releasePage(plane, prevPage)
+    }
     return true
   }
 
@@ -541,7 +555,8 @@ export function createDualGlyphAtlas(options = {}) {
           : GlyphAtlasFormat.R8
     const plane = planes[format]
     const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1
-    const sizeQ6 = Math.max(1, Math.floor(sizePx * 64 + 0.5))
+    const safeSizePx = Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 14
+    const sizeQ6 = Math.max(1, Math.floor(safeSizePx * 64 + 0.5))
     const dprQ6 = Math.max(1, Math.floor(safeDpr * 64 + 0.5))
     const key = makeEntryKey(fontCacheKey, cluster, sizeQ6, dprQ6)
 
@@ -557,7 +572,7 @@ export function createDualGlyphAtlas(options = {}) {
       plane.lru.delete(key)
     }
 
-    const metrics = measureTextWithHost(surface, cluster, fontCss, sizePx)
+    const metrics = measureTextWithHost(surface, cluster, fontCss, safeSizePx)
     const padLogical = 1
     const logicalW = Math.max(1, Math.ceil(metrics.width) + padLogical * 2)
     const logicalH = Math.max(1, Math.ceil(metrics.ascent + metrics.descent) + padLogical * 2)
@@ -1630,7 +1645,12 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
       outUvPtr,
       outUvCap,
     ) {
-      if (outUvCap < PAL_GLYPH_UV_BYTES) return WEB_PAL_ERR_OUT_OF_BOUNDS
+      if (!Number.isInteger(outUvCap) || outUvCap < PAL_GLYPH_UV_BYTES) return WEB_PAL_ERR_OUT_OF_BOUNDS
+      if (!Number.isFinite(sizePx) || sizePx <= 0 || !Number.isFinite(dpr) || dpr <= 0) {
+        return WEB_PAL_ERR_INVALID_ARG
+      }
+      const preSlice = mem.validateSlice(outUvPtr, PAL_GLYPH_UV_BYTES)
+      if (!preSlice.ok) return preSlice.code
       const textRes = mem.readUtf8(utf8Ptr, utf8Len)
       if (!textRes.ok) return textRes.code
       const css = resolveCssForKey(fontCacheKey, sizePx)

@@ -1242,12 +1242,21 @@ test('Fixed single GPU texture refuses same-frame in-place reset, preserves acti
   assert.equal(hit.cacheHit, true)
   assert.equal(hit.atlasPage, 1)
 
-  // After endFrame(), page 1 has no active UVs in the new frame -> rollover succeeds on page 2
+  // After endFrame(), pendingRollover proactively rolls to clean page 2; consecutive beginFrame() is idempotent
   pal.atlas.endFrame()
-  const afterFence = pal.atlas.rasterizeAndPack(fk, overflowChar, '16px system-ui', 16, 1)
-  assert.ok(afterFence !== null)
-  assert.equal(afterFence.atlasPage, 2)
-  assert.equal(afterFence.gpuTexture, fixedR8Tex)
+  assert.equal(pal.atlas.stats().r8.pageGeneration, 2)
+  pal.atlas.beginFrame()
+  assert.equal(pal.atlas.stats().r8.pageGeneration, 2)
+
+  // Frame 2 sequential UI render: request previously cached 'A' first, then previously refused overflowChar
+  const frame2First = pal.atlas.rasterizeAndPack(fk, packedPage1[0].cluster, '16px system-ui', 16, 1)
+  const frame2Overflow = pal.atlas.rasterizeAndPack(fk, overflowChar, '16px system-ui', 16, 1)
+  assert.ok(frame2First !== null)
+  assert.ok(frame2Overflow !== null)
+  assert.equal(frame2First.atlasPage, 2)
+  assert.equal(frame2Overflow.atlasPage, 2)
+  assert.equal(frame2First.gpuTexture, fixedR8Tex)
+  assert.equal(frame2Overflow.gpuTexture, fixedR8Tex)
   assert.equal(pal.atlas.getPage(GlyphAtlasFormat.R8, 1), null)
   assert.equal(pal.atlas.getPageTexture(GlyphAtlasFormat.R8, 2), fixedR8Tex)
 })
@@ -1371,4 +1380,216 @@ test('Glyph atlas DPR=1 vs DPR=2 uses setTransform(dpr,0,0,dpr,0,0) with consist
 
   // Context transform is restored to identity after rasterization
   assert.deepEqual(activeTransform, [1, 0, 0, 1, 0, 0])
+})
+
+test('External gpuTextures are never destroyed on rollover/endFrame while owned createGpuTexture pages are destroyed', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const externalR8 = {
+    id: 'external-r8',
+    destroyed: false,
+    destroy() {
+      this.destroyed = true
+    },
+  }
+  const externalRgba8 = {
+    id: 'external-rgba8',
+    destroyed: false,
+    destroy() {
+      this.destroyed = true
+    },
+  }
+  const ownedCreated = []
+  const copies = []
+
+  const atlas = createDualGlyphAtlas({
+    env,
+    width: 40,
+    height: 40,
+    gutterPx: 1,
+    maxEntriesPerFormat: 64,
+    gpuQueue: {
+      copyExternalImageToTexture(_src, dst, size) {
+        copies.push({ texture: dst.texture, x: dst.origin.x, y: dst.origin.y, w: size.width, h: size.height })
+      },
+    },
+    gpuTextures: {
+      [GlyphAtlasFormat.R8]: externalR8,
+      [GlyphAtlasFormat.Rgba8]: externalRgba8,
+    },
+    createGpuTexture(format, w, h, pageGeneration) {
+      const tex = {
+        id: `owned-${format}-p${pageGeneration}`,
+        w,
+        h,
+        destroyed: false,
+        destroy() {
+          this.destroyed = true
+        },
+      }
+      ownedCreated.push(tex)
+      return tex
+    },
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  // Roll over page 1 (external) -> page 2 (owned)
+  let page2Entry = null
+  for (let i = 0; i < 30; i++) {
+    const res = atlas.rasterizeAndPack(fk, String.fromCharCode(65 + i), '16px system-ui', 16, 1)
+    if (res.atlasPage === 2) {
+      page2Entry = res
+      break
+    }
+  }
+  assert.ok(page2Entry !== null)
+  const ownedPage2Tex = atlas.getPageTexture(GlyphAtlasFormat.R8, 2)
+  assert.ok(ownedPage2Tex !== null && ownedPage2Tex !== externalR8)
+  assert.equal(externalR8.destroyed, false)
+
+  atlas.endFrame()
+  // External initial texture must NOT be destroyed when page 1 is retired
+  assert.equal(externalR8.destroyed, false)
+  assert.equal(ownedPage2Tex.destroyed, false)
+
+  // Roll over page 2 (owned) -> page 3 (owned)
+  let page3Entry = null
+  for (let i = 0; i < 30; i++) {
+    const res = atlas.rasterizeAndPack(fk, String.fromCharCode(97 + i), '16px system-ui', 16, 1)
+    if (res.atlasPage === 3) {
+      page3Entry = res
+      break
+    }
+  }
+  assert.ok(page3Entry !== null)
+  const ownedPage3Tex = atlas.getPageTexture(GlyphAtlasFormat.R8, 3)
+  assert.ok(ownedPage3Tex !== null && ownedPage3Tex !== ownedPage2Tex)
+  assert.equal(ownedPage2Tex.destroyed, false)
+
+  atlas.endFrame()
+  assert.equal(externalR8.destroyed, false)
+  assert.equal(ownedPage2Tex.destroyed, true)
+  assert.equal(ownedPage3Tex.destroyed, false)
+  assert.ok(copies.length >= 4)
+})
+
+test('Passing only gpuDevice wires device.queue and createTexture for full GPU rollover lifecycle', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const createdTextures = []
+  const copies = []
+  const gpuDevice = {
+    queue: {
+      copyExternalImageToTexture(_src, dst, size) {
+        copies.push({ texture: dst.texture, x: dst.origin.x, y: dst.origin.y, w: size.width, h: size.height })
+      },
+    },
+    createTexture(desc) {
+      const tex = {
+        ...desc,
+        destroyed: false,
+        destroy() {
+          this.destroyed = true
+        },
+      }
+      createdTextures.push(tex)
+      return tex
+    },
+  }
+
+  const atlas = createDualGlyphAtlas({
+    env,
+    width: 40,
+    height: 40,
+    gutterPx: 1,
+    maxEntriesPerFormat: 64,
+    gpuDevice,
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  let page1Tex = atlas.getPageTexture(GlyphAtlasFormat.R8, 1)
+  assert.ok(page1Tex !== null, 'expected initial GPU texture allocated via gpuDevice.createTexture')
+  assert.equal(atlas.getPage(GlyphAtlasFormat.R8, 1).pixels, null)
+
+  let page2Entry = null
+  for (let i = 0; i < 30; i++) {
+    const res = atlas.rasterizeAndPack(fk, String.fromCharCode(65 + i), '16px system-ui', 16, 1)
+    if (res.atlasPage === 2) {
+      page2Entry = res
+      break
+    }
+  }
+  assert.ok(page2Entry !== null)
+  const page2Tex = atlas.getPageTexture(GlyphAtlasFormat.R8, 2)
+  assert.ok(page2Tex !== null && page2Tex !== page1Tex)
+  assert.equal(page1Tex.destroyed, false)
+  assert.equal(copies[copies.length - 1].texture, page2Tex)
+
+  atlas.endFrame()
+  assert.equal(page1Tex.destroyed, true)
+  assert.equal(page2Tex.destroyed, false)
+  assert.ok(createdTextures.length >= 3)
+})
+
+test('web_pal_font_raster_glyph_atlas validates outUvPtr/cap/sizePx/dpr before mutating atlas and rasterizeAndPack guards NaN sizePx on whitespace', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true, customAscent: 0, customDescent: 0 })
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const pal = createWebTextAndImagePal(() => memory, {
+    env,
+    atlasOptions: { width: 128, height: 128, gutterPx: 1 },
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  const utf8Ptr = 64
+  const uvPtr = 128
+  const txt = pal.mem.writeUtf8(utf8Ptr, 16, 'A')
+
+  const before = pal.atlas.stats().r8
+  assert.equal(before.rasterizations, 0)
+  assert.equal(before.entries, 0)
+
+  // Null outUvPtr must fail closed BEFORE mutating atlas state
+  assert.notEqual(
+    pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, 16, 1, 0, PAL_GLYPH_UV_BYTES),
+    WEB_PAL_OK,
+  )
+  // Out-of-bounds outUvPtr must fail closed BEFORE mutating atlas state
+  assert.equal(
+    pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, 16, 1, 65536, PAL_GLYPH_UV_BYTES),
+    WEB_PAL_ERR_OUT_OF_BOUNDS,
+  )
+  // Non-integer or too-small outUvCap must fail closed
+  assert.equal(
+    pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, 16, 1, uvPtr, Number.NaN),
+    WEB_PAL_ERR_OUT_OF_BOUNDS,
+  )
+  assert.equal(
+    pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, 16, 1, uvPtr, PAL_GLYPH_UV_BYTES - 1),
+    WEB_PAL_ERR_OUT_OF_BOUNDS,
+  )
+  // Invalid sizePx or dpr must return WEB_PAL_ERR_INVALID_ARG without mutating atlas state
+  for (const [badSize, badDpr] of [
+    [Number.NaN, 1],
+    [0, 1],
+    [-16, 1],
+    [Number.POSITIVE_INFINITY, 1],
+    [16, Number.NaN],
+    [16, 0],
+    [16, -2],
+  ]) {
+    assert.equal(
+      pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, badSize, badDpr, uvPtr, PAL_GLYPH_UV_BYTES),
+      WEB_PAL_ERR_INVALID_ARG,
+    )
+  }
+
+  const afterInvalid = pal.atlas.stats().r8
+  assert.equal(afterInvalid.rasterizations, 0)
+  assert.equal(afterInvalid.entries, 0)
+  assert.equal(afterInvalid.uploadEpoch, 0)
+
+  // Direct rasterizeAndPack with sizePx=NaN on whitespace (' ', where ascent/descent=0) must not throw or produce NaN
+  const spacePacked = pal.atlas.rasterizeAndPack(fk, ' ', '16px system-ui', Number.NaN, 1)
+  assert.ok(spacePacked !== null)
+  assert.ok(Number.isFinite(spacePacked.w) && spacePacked.w >= 1)
+  assert.ok(Number.isFinite(spacePacked.h) && spacePacked.h >= 1)
+  assert.ok(Number.isFinite(spacePacked.baselineY) && spacePacked.baselineY >= 1)
 })
