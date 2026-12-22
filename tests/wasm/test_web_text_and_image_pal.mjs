@@ -1593,3 +1593,11 @@ test('web_pal_font_raster_glyph_atlas validates outUvPtr/cap/sizePx/dpr before m
   assert.ok(Number.isFinite(spacePacked.h) && spacePacked.h >= 1)
   assert.ok(Number.isFinite(spacePacked.baselineY) && spacePacked.baselineY >= 1)
 })
+
+test('text PAL exposes frame finalization for atlas page retirement', () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const pal = createWebTextAndImagePal(() => memory, { env: makeMockCanvasEnv() })
+
+  assert.equal(typeof pal.beginFrame, 'function')
+  assert.equal(typeof pal.endFrame, 'function')
+})
