@@ -2289,15 +2289,17 @@ export function createWebSurfaceManager(options = {}) {
     return tx.promise
   }
 
-  async function replayGpuOffscreenRgba(
+  async function replayGpuOffscreenReadback(
     rgbaPtr, width, height, stride, tapePtr, tapeLen,
     slotsPtr = 0, slotCount = 0, clipPtr = 0, clipCount = 0, clearClips = true,
   ) {
     if (!memBridge || !env?.navigator?.gpu || !resolvedGpuPipe ||
         !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
-        !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0) return false
+        !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0) {
+      return { ok: false, rgba: null }
+    }
     const Canvas = env.OffscreenCanvas
-    if (typeof Canvas !== 'function') return false
+    if (typeof Canvas !== 'function') return { ok: false, rgba: null }
     let handle = 0n
     try {
       const canvas = new Canvas(width, height)
@@ -2305,31 +2307,46 @@ export function createWebSurfaceManager(options = {}) {
         canvas, logicalW: width, logicalH: height, dpr: 1,
         preferredBackend: Backend.WebGpuSdfPrimary,
       })
-      if (!created?.ok || !created.handle) return false
+      if (!created?.ok || !created.handle) return { ok: false, rgba: null }
       handle = created.handle
       const slots = slotCount > 0 ? memBridge.readF32ArrayCopy(slotsPtr, slotCount) : { ok: true, values: null }
-      if (!slots.ok) return false
+      if (!slots.ok) return { ok: false, rgba: null }
       const tapeBytes = memBridge.readBytesCopy(tapePtr, tapeLen)
-      if (!tapeBytes.ok) return false
+      if (!tapeBytes.ok) return { ok: false, rgba: null }
       const tapeOps = decodeOffscreenRtp2(tapeBytes.bytes)
-      if (!tapeOps) return false
+      if (!tapeOps) return { ok: false, rgba: null }
       const surface = lookupSurface(handle)
-      if (!surface?.gpu || surface.backend !== Backend.WebGpuSdfPrimary) return false
+      if (!surface?.gpu || surface.backend !== Backend.WebGpuSdfPrimary) return { ok: false, rgba: null }
       submitDecodedTape(handle, 1n, tapeOps, [{ x: 0, y: 0, w: width, h: height }])
       const receipt = presentFrame(handle, 1n)
-      if (receipt.code !== WEB_PAL_OK) return false
+      if (receipt.code !== WEB_PAL_OK) return { ok: false, rgba: null }
       await surface.gpu.device.queue?.onSubmittedWorkDone?.()
       const rgba = await readbackWebGpuTextureRgba(surface.gpu.device, surface.gpu.backingTexture, width, height)
-      if (!rgba) return false
-      if (stride === width * 4) return memBridge.writeBytes(rgbaPtr, rgba, rgba.byteLength).ok
-      const packed = new Uint8Array(stride * height)
-      for (let y = 0; y < height; y++) packed.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * stride)
-      return memBridge.writeBytes(rgbaPtr, packed, packed.byteLength).ok
+      return rgba ? { ok: true, rgba } : { ok: false, rgba: null }
     } catch {
-      return false
+      return { ok: false, rgba: null }
     } finally {
       if (handle) destroySurface(handle)
     }
+  }
+
+  function copyOffscreenReadback(rec) {
+    if (!rec?.rgba || !memBridge) return false
+    if (rec.stride === rec.width * 4) {
+      return memBridge.writeBytes(rec.rgbaPtr, rec.rgba, rec.rgba.byteLength).ok
+    }
+    const packed = new Uint8Array(rec.stride * rec.height)
+    for (let y = 0; y < rec.height; y++) {
+      packed.set(rec.rgba.subarray(y * rec.width * 4, (y + 1) * rec.width * 4), y * rec.stride)
+    }
+    return memBridge.writeBytes(rec.rgbaPtr, packed, packed.byteLength).ok
+  }
+
+  async function replayGpuOffscreenRgba(...args) {
+    const result = await replayGpuOffscreenReadback(...args)
+    return result.ok && copyOffscreenReadback({
+      rgbaPtr: args[0], width: args[1], height: args[2], stride: args[3], rgba: result.rgba,
+    })
   }
 
   function submitDecodedTape(handle, frameId, ops, damageRects = null, scrollBlit = null) {
@@ -2861,10 +2878,14 @@ export function createWebSurfaceManager(options = {}) {
     web_pal_gpu_offscreen_replay_rgba_ticket: (...args) => {
       if (disposed) return 0
       const ticket = nextOffscreenTicket++
-      const rec = { status: WEB_PAL_PENDING }
+      const rec = {
+        status: WEB_PAL_PENDING,
+        rgbaPtr: args[0], width: args[1], height: args[2], stride: args[3], rgba: null,
+      }
       offscreenTickets.set(ticket, rec)
-      replayGpuOffscreenRgba(...args).then(ok => {
-        rec.status = ok ? WEB_PAL_OK : WEB_PAL_ERR_INVALID_ARG
+      replayGpuOffscreenReadback(...args).then(result => {
+        rec.rgba = result.rgba
+        rec.status = result.ok ? WEB_PAL_OK : WEB_PAL_ERR_INVALID_ARG
       }).catch(() => {
         rec.status = WEB_PAL_ERR_INVALID_ARG
       })
@@ -2874,6 +2895,9 @@ export function createWebSurfaceManager(options = {}) {
       const rec = offscreenTickets.get(ticket)
       if (!rec) return WEB_PAL_ERR_STALE_HANDLE
       if (rec.status === WEB_PAL_PENDING) return WEB_PAL_PENDING
+      if (rec.status === WEB_PAL_OK && !copyOffscreenReadback(rec)) {
+        rec.status = WEB_PAL_ERR_INVALID_ARG
+      }
       offscreenTickets.delete(ticket)
       return rec.status
     },
