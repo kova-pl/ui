@@ -261,13 +261,10 @@ kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
 
 kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
 
-kova_import_object(KOVA_DESKTOP_HOST_OBJ "kova_desktop_host.o")
-
 add_library(kova_ui STATIC
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
     "${KOVA_UNICODE_UAX_OBJ}"
-    "${KOVA_DESKTOP_HOST_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
     src/pal/native_host_contract.cpp
