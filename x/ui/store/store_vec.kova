@@ -2,13 +2,13 @@
 //! observers track the order revision, row observers track their own leaves,
 //! and selection bindings use the graph's sparse Selector buckets.
 //!
-//! Pure safe Kova: zero raw pointers, zero `unsafe` blocks.
+//! Row storage is allocated in the creating reactive graph arena and accessed
+//! only through validated ReadCtx, TrackCtx, and WriteCtx owner handles.
 
 package x.ui.store
 
 import std.collections.{HashKey, HashMap, Vec}
-import std.mem.{UnsafeCell}
-import std.sync.{Mutex}
+import std.mem.{ArenaRef}
 import x.ui.{OwnerHandle, ReadCtx, Rx, SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx}
 import x.ui.effects.{io}
 
@@ -30,13 +30,14 @@ struct StoreVecInner[K, T] {
     next_token: i64,
 }
 
+struct StoreVecState[K, T] {
+    inner: StoreVecInner[K, T],
+}
+
 @thread_bound
 pub struct StoreVec[K, T] {
     graph_instance: u64,
-    alive: UnsafeCell[bool],
-    selected_token_cell: UnsafeCell[i64],
-    selected_key_cell: UnsafeCell[Option[K]],
-    inner: Mutex[Option[StoreVecInner[K, T]]],
+    liveness: SignalHandle,
     owner: OwnerHandle,
     revision: SignalHandle,
     selected: SignalHandle,
@@ -88,6 +89,17 @@ impl[K: HashKey, T] StoreVecInner[K, T] {
         if idx < 0 || idx >= self.order.len() { return None }
         if self.order.index_get(idx).token != row_val.token { return None }
         return Some(idx)
+    }
+
+    fn key_for_token(self, token: i64) -> Option[K] {
+        if token <= 0 { return None }
+        let mut index: i64 = 0
+        while index < self.order.len() {
+            let entry = self.order.index_get(index)
+            if entry.token == token { return Some(entry.key) }
+            index += 1
+        }
+        return None
     }
 
     fn can_insert(self, index: i64, at_tail: bool, key: K) -> bool {
@@ -180,46 +192,77 @@ impl[K: HashKey, T] StoreVec[K, T] {
     // may do that synchronously, so validate again after it returns.
     @io
     @no_suspend
-    fn live(self) -> bool {
-        return self.alive.get()
+    fn live(self, read: ReadCtx) -> bool {
+        return read.graph_instance() == self.graph_instance &&
+            (read.peek_bool(self.liveness) ?? false) &&
+            read.owner_is_live(self.owner)
     }
 
     @io
     @no_suspend
     fn accepts(self, write: WriteCtx) -> bool {
-        return self.live() && write.graph_is_live() && write.graph_instance() == self.graph_instance &&
+        return write.graph_is_live() && write.graph_instance() == self.graph_instance &&
+            (write.peek_bool(self.liveness) ?? false) &&
             write.owner_is_live(self.owner)
     }
 
-    @no_suspend
-    fn sync_selected_cache(self, token: i64, key: Option[K]) -> void {
-        self.selected_token_cell.set(token)
-        self.selected_key_cell.set(if token > 0 { key } else { None })
+    fn state_ptr(self, address: u64) -> *mut StoreVecState[K, T] {
+        return unsafe { ptr.from_addr[*mut StoreVecState[K, T]](builtin.to[usize](address)) }
     }
 
-    @no_suspend
-    fn lookup_selected_key_cached(self, token: i64) -> Option[K] {
-        if token <= 0 || !self.live() { return None }
-        if token != self.selected_token_cell.get() { return None }
-        return self.selected_key_cell.get()
+    fn lookup_row_read(self, read: ReadCtx, key: K) -> Option[StoreRow[T]] {
+        let address = read.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.lookup_row(key) }
     }
 
-    fn take_inner(self) -> Option[StoreVecInner[K, T]] {
-        let none_val: Option[StoreVecInner[K, T]] = None
-        return self.inner.replace(move none_val)
+    fn lookup_row_write(self, write: WriteCtx, key: K) -> Option[StoreRow[T]] {
+        let address = write.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.lookup_row(key) }
     }
 
-    fn put_inner(self, move state: StoreVecInner[K, T]) -> void {
-        let prev = self.inner.replace(Some(move state))
-        let _ = move prev
+    fn can_insert(self, write: WriteCtx, index: i64, at_tail: bool, key: K) -> bool {
+        let address = write.owner_payload(self.owner) ?? { return false }
+        return unsafe { (*self.state_ptr(address)).inner.can_insert(index, at_tail, key) }
     }
 
-    fn lookup_row(self, key: K) -> Option[StoreRow[T]] {
-        if !self.live() { return None }
-        let state = self.take_inner() ?? { return None }
-        let out = state.lookup_row(key)
-        self.put_inner(move state)
-        return out
+    fn commit_insert(self, write: WriteCtx, index: i64, at_tail: bool, key: K, owner: OwnerHandle, fields: T) -> bool {
+        let address = write.owner_payload(self.owner) ?? { return false }
+        return unsafe { (*self.state_ptr(address)).inner.commit_insert(index, at_tail, key, owner, fields) }
+    }
+
+    fn commit_replace(self, write: WriteCtx, key: K, owner: OwnerHandle, fields: T) -> Option[(OwnerHandle, i64, i64)] {
+        let address = write.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.commit_replace(key, owner, fields) }
+    }
+
+    fn move_key(self, write: WriteCtx, key: K, index: i64) -> bool {
+        let address = write.owner_payload(self.owner) ?? { return false }
+        return unsafe { (*self.state_ptr(address)).inner.move_key(key, index) }
+    }
+
+    fn remove_key(self, write: WriteCtx, key: K) -> Option[(OwnerHandle, i64)] {
+        let address = write.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.remove_key(key) }
+    }
+
+    fn drain_all_owners(self, write: WriteCtx) -> Vec[OwnerHandle] {
+        let address = write.owner_payload(self.owner) ?? { return Vec[OwnerHandle].new() }
+        return unsafe { (*self.state_ptr(address)).inner.drain_all_owners() }
+    }
+
+    fn key_for_token_read(self, read: ReadCtx, token: i64) -> Option[K] {
+        let address = read.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
+    }
+
+    fn key_for_token_track(self, track: TrackCtx, token: i64) -> Option[K] {
+        let address = track.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
+    }
+
+    fn key_for_token_write(self, write: WriteCtx, token: i64) -> Option[K] {
+        let address = write.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
     }
 
     @io
@@ -230,18 +273,28 @@ impl[K: HashKey, T] StoreVec[K, T] {
         defer { graph.restore_owner(previous) }
         let selected = graph.create_i64(0)
         let revision = graph.create_i64(0)
+        let liveness = graph.create_bool(true)
         let selector = graph.create_selector(selected)
-        let state = StoreVecInner[K, T] {
-            rows: HashMap[K, StoreRow[T]].new(),
-            order: Vec[OrderedKey[K]].new(),
-            next_token: 1,
+        let state = StoreVecState[K, T] {
+            inner: StoreVecInner[K, T] {
+                rows: HashMap[K, StoreRow[T]].new(),
+                order: Vec[OrderedKey[K]].new(),
+                next_token: 1,
+            },
         }
+        let slot = ArenaRef[StoreVecState[K, T]].new(graph.graph_arena()) ?? {
+            assert(false)
+            return StoreVec[K, T] {
+                graph_instance: graph.graph_instance(), liveness: liveness, owner: owner,
+                revision: revision, selected: selected, selector: selector,
+            }
+        }
+        let address = builtin.to[u64](slot.address())
+        unsafe { *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state }
+        assert(graph.set_owner_payload(owner, address))
         return StoreVec[K, T] {
             graph_instance: graph.graph_instance(),
-            alive: UnsafeCell[bool].new(true),
-            selected_token_cell: UnsafeCell[i64].new(0),
-            selected_key_cell: UnsafeCell[Option[K]].new(None),
-            inner: Mutex[Option[StoreVecInner[K, T]]].new(Some(move state)),
+            liveness: liveness,
             owner: owner,
             revision: revision,
             selected: selected,
@@ -260,18 +313,22 @@ impl[K: HashKey, T] StoreVec[K, T] {
         defer { graph.restore_owner(previous) }
         let selected = graph.create_i64(0)
         let revision = graph.create_i64(0)
+        let liveness = graph.create_bool(true)
         let selector = graph.create_selector(selected)
-        let state = StoreVecInner[K, T] {
-            rows: HashMap[K, StoreRow[T]].new(),
-            order: Vec[OrderedKey[K]].new(),
-            next_token: 1,
+        let state = StoreVecState[K, T] {
+            inner: StoreVecInner[K, T] {
+                rows: HashMap[K, StoreRow[T]].new(),
+                order: Vec[OrderedKey[K]].new(),
+                next_token: 1,
+            },
         }
+        let slot = ArenaRef[StoreVecState[K, T]].new(graph.graph_arena()) ?? { return None }
+        let address = builtin.to[u64](slot.address())
+        unsafe { *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state }
+        assert(graph.set_owner_payload(owner, address))
         return Some(StoreVec[K, T] {
             graph_instance: graph.graph_instance(),
-            alive: UnsafeCell[bool].new(true),
-            selected_token_cell: UnsafeCell[i64].new(0),
-            selected_key_cell: UnsafeCell[Option[K]].new(None),
-            inner: Mutex[Option[StoreVecInner[K, T]]].new(Some(move state)),
+            liveness: liveness,
             owner: owner,
             revision: revision,
             selected: selected,
@@ -302,76 +359,66 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn destroy(self, write: WriteCtx) {
         let mut graph = write
-        if !self.live() || !graph.graph_is_live() || graph.graph_instance() != self.graph_instance { return }
+        if !self.accepts(graph) { return }
         assert(!graph.is_in_compute_phase())
-        self.alive.set(false)
-        self.sync_selected_cache(0, None)
+        let _ = graph.set_bool(self.liveness, false)
         let _ = graph.dispose_owner(self.owner)
-        self.inner.destroy()
     }
 
     // Track this only when reading the list's membership or order.
     @io
     @no_suspend
     pub fn order_revision(self, track: TrackCtx) -> Option[i64] {
-        if !self.live() || track.graph_instance() != self.graph_instance { return None }
+        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return None }
         return track.get_i64(self.revision)
     }
 
     @io
-    pub fn len(self) -> i64 {
-        if !self.live() { return 0 }
-        let state = self.take_inner() ?? { return 0 }
-        let n = state.order.len()
-        self.put_inner(move state)
-        return n
+    pub fn len(self, read: ReadCtx) -> i64 {
+        if !self.live(read) { return 0 }
+        let address = read.owner_payload(self.owner) ?? { return 0 }
+        return unsafe { (*self.state_ptr(address)).inner.order.len() }
     }
 
     @io
-    pub fn key_at(self, index: i64) -> Option[K] {
-        if !self.live() { return None }
-        let state = self.take_inner() ?? { return None }
-        let out = state.key_at_idx(index)
-        self.put_inner(move state)
-        return out
+    pub fn key_at(self, read: ReadCtx, index: i64) -> Option[K] {
+        if !self.live(read) { return None }
+        let address = read.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.key_at_idx(index) }
     }
 
     @io
-    pub fn contains(self, key: K) -> bool {
-        if !self.live() { return false }
-        let state = self.take_inner() ?? { return false }
-        let has = state.rows.contains(key)
-        self.put_inner(move state)
-        return has
+    pub fn contains(self, read: ReadCtx, key: K) -> bool {
+        if !self.live(read) { return false }
+        let address = read.owner_payload(self.owner) ?? { return false }
+        return unsafe { (*self.state_ptr(address)).inner.rows.contains(key) }
     }
 
     @io
-    pub fn index_of_key(self, key: K) -> Option[i64] {
-        if !self.live() { return None }
-        let state = self.take_inner() ?? { return None }
-        let out = state.index_of_key_inner(key)
-        self.put_inner(move state)
-        return out
+    pub fn index_of_key(self, read: ReadCtx, key: K) -> Option[i64] {
+        if !self.live(read) { return None }
+        let address = read.owner_payload(self.owner) ?? { return None }
+        return unsafe { (*self.state_ptr(address)).inner.index_of_key_inner(key) }
     }
 
     @io
-    pub fn token_of(self, key: K) -> Option[i64] {
-        if !self.live() { return None }
-        let row_val = self.lookup_row(key) ?? { return None }
+    pub fn token_of(self, read: ReadCtx, key: K) -> Option[i64] {
+        if !self.live(read) { return None }
+        let row_val = self.lookup_row_read(read, key) ?? { return None }
         return Some(row_val.token)
     }
 
     @io
-    pub fn row(self, key: K) -> Option[T] {
-        if !self.live() { return None }
-        let row_val = self.lookup_row(key) ?? { return None }
+    pub fn row(self, read: ReadCtx, key: K) -> Option[T] {
+        if !self.live(read) { return None }
+        let row_val = self.lookup_row_read(read, key) ?? { return None }
         return Some(row_val.fields)
     }
 
     @io
-    pub fn row_if_token(self, key: K, token: i64) -> Option[T] {
-        if !self.live() { return None }
-        let row_val = self.lookup_row(key) ?? { return None }
+    pub fn row_if_token(self, read: ReadCtx, key: K, token: i64) -> Option[T] {
+        if !self.live(read) { return None }
+        let row_val = self.lookup_row_read(read, key) ?? { return None }
         if row_val.token != token { return None }
         return Some(row_val.fields)
     }
@@ -387,9 +434,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     // that change membership, so commit only after it returns.
     fn insert_entry_at(self, write: WriteCtx, index: i64, at_tail: bool, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
         if !self.accepts(write) || write.is_in_compute_phase() { return None }
-        let pre_state = self.take_inner() ?? { return None }
-        let pre_ok = pre_state.can_insert(index, at_tail, key)
-        self.put_inner(move pre_state)
+        let pre_ok = self.can_insert(write, index, at_tail, key)
         if !pre_ok { return None }
 
         let mut graph = write
@@ -403,18 +448,14 @@ impl[K: HashKey, T] StoreVec[K, T] {
             let _ = graph.dispose_owner(owner)
             return None
         }
-        let mut state = self.take_inner() ?? {
-            let _ = graph.dispose_owner(owner)
-            return None
-        }
-        let committed = state.commit_insert(index, at_tail, key, owner, fields)
-        self.put_inner(move state)
+        let committed = self.commit_insert(graph, index, at_tail, key, owner, fields)
         if !committed {
             let _ = graph.dispose_owner(owner)
             return None
         }
         let _ = graph.set_i64(self.revision, revision)
-        return self.row(key)
+        let inserted = self.lookup_row_write(graph, key) ?? { return None }
+        return Some(inserted.fields)
     }
 
     @io
@@ -430,7 +471,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn replace(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
         if !self.accepts(write) || write.is_in_compute_phase() { return None }
-        if !self.contains(key) { return None }
+        if self.lookup_row_write(write, key).is_none() { return None }
         let mut graph = write
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) ?? { return None }
@@ -438,31 +479,24 @@ impl[K: HashKey, T] StoreVec[K, T] {
         graph.restore_owner(previous)
         if !self.accepts(graph) || !graph.owner_is_live(owner) { return None }
 
-        let mut state = self.take_inner() ?? {
-            let _ = graph.dispose_owner(owner)
-            return None
-        }
-        let replaced = state.commit_replace(key, owner, fields)
-        self.put_inner(move state)
+        let replaced = self.commit_replace(graph, key, owner, fields)
         let (old_owner, prev_token, new_token) = replaced ?? {
             let _ = graph.dispose_owner(owner)
             return None
         }
         if (graph.peek_i64(self.selected) ?? 0) == prev_token {
             let _ = graph.set_i64(self.selected, new_token)
-            self.sync_selected_cache(new_token, Some(key))
         }
         let _ = graph.dispose_owner(old_owner)
-        return self.row(key)
+        let replaced_row = self.lookup_row_write(graph, key) ?? { return None }
+        return Some(replaced_row.fields)
     }
 
     @io
     pub fn move_to(self, write: WriteCtx, key: K, index: i64) -> bool {
         if !self.accepts(write) { return false }
         let revision = self.next_revision(write) ?? { return false }
-        let mut state = self.take_inner() ?? { return false }
-        let moved = state.move_key(key, index)
-        self.put_inner(move state)
+        let moved = self.move_key(write, key, index)
         if !moved { return false }
         let mut graph = write
         return graph.set_i64(self.revision, revision)
@@ -472,14 +506,11 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn remove(self, write: WriteCtx, key: K) -> bool {
         if !self.accepts(write) { return false }
         let revision = self.next_revision(write) ?? { return false }
-        let mut state = self.take_inner() ?? { return false }
-        let removed = state.remove_key(key)
-        self.put_inner(move state)
+        let removed = self.remove_key(write, key)
         let (entry_owner, entry_token) = removed ?? { return false }
         let mut graph = write
         if (graph.peek_i64(self.selected) ?? 0) == entry_token {
             let _ = graph.set_i64(self.selected, 0)
-            self.sync_selected_cache(0, None)
         }
         let _ = graph.dispose_owner(entry_owner)
         return graph.set_i64(self.revision, revision)
@@ -489,9 +520,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn clear(self, write: WriteCtx) -> i64 {
         if !self.accepts(write) { return 0 }
         let revision = self.next_revision(write) ?? { return 0 }
-        let mut state = self.take_inner() ?? { return 0 }
-        let owners = state.drain_all_owners()
-        self.put_inner(move state)
+        let owners = self.drain_all_owners(write)
         let count = owners.len()
         if count == 0 { return 0 }
         let mut graph = write
@@ -503,7 +532,6 @@ impl[K: HashKey, T] StoreVec[K, T] {
         if (graph.peek_i64(self.selected) ?? 0) != 0 {
             let _ = graph.set_i64(self.selected, 0)
         }
-        self.sync_selected_cache(0, None)
         let _ = graph.set_i64(self.revision, revision)
         return count
     }
@@ -513,25 +541,22 @@ impl[K: HashKey, T] StoreVec[K, T] {
         if !self.accepts(write) { return false }
         let token = match key {
             Some(value) => {
-                let row_val = self.lookup_row(value) ?? { return false }
+                let row_val = self.lookup_row_write(write, value) ?? { return false }
                 row_val.token
             },
             None => 0,
         }
         let mut graph = write
         let changed = graph.set_i64(self.selected, token)
-        if (graph.peek_i64(self.selected) ?? 0) == token {
-            self.sync_selected_cache(token, key)
-        }
         return changed
     }
 
     @io
     @no_suspend
     pub fn selected_key(self, track: TrackCtx) -> Option[K] {
-        if !self.live() || track.graph_instance() != self.graph_instance { return None }
+        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return None }
         let token = track.get_i64(self.selected) ?? { return None }
-        return self.lookup_selected_key_cached(token)
+        return self.key_for_token_track(track, token)
     }
 
     @io
@@ -539,23 +564,23 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn peek_selected_key(self, write: WriteCtx) -> Option[K] {
         if !self.accepts(write) { return None }
         let token = write.peek_i64(self.selected) ?? { return None }
-        return self.lookup_selected_key_cached(token)
+        return self.key_for_token_write(write, token)
     }
 
     @io
     @no_suspend
     pub fn peek_selected_key_read(self, read: ReadCtx) -> Option[K] {
-        if !self.live() || read.graph_instance() != self.graph_instance { return None }
+        if read.graph_instance() != self.graph_instance || !(read.peek_bool(self.liveness) ?? false) { return None }
         let token = read.peek_i64(self.selected) ?? { return None }
-        return self.lookup_selected_key_cached(token)
+        return self.key_for_token_read(read, token)
     }
 
     @io
     @no_suspend
     pub fn is_selected(self, track: TrackCtx, key: K) -> bool {
-        if !self.live() || track.graph_instance() != self.graph_instance { return false }
+        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return false }
         let selected = track.get_i64(self.selected) ?? { return false }
-        let cur = self.lookup_selected_key_cached(selected) ?? { return false }
+        let cur = self.key_for_token_track(track, selected) ?? { return false }
         return cur == key
     }
 
@@ -564,16 +589,16 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
         if !self.accepts(write) { return None }
         let selected = write.peek_i64(self.selected) ?? { return None }
-        let row_val = self.lookup_row(key) ?? { return None }
+        let row_val = self.lookup_row_write(write, key) ?? { return None }
         let entry_token = row_val.token
         return Some(Rx[bool].selected(self.selector, UiKey.Signed(entry_token), selected == entry_token))
     }
 
     @io
     pub fn selected_rx_read(self, read: ReadCtx, key: K) -> Option[Rx[bool]] {
-        if !self.live() || read.graph_instance() != self.graph_instance { return None }
+        if read.graph_instance() != self.graph_instance || !(read.peek_bool(self.liveness) ?? false) { return None }
         let selected = read.peek_i64(self.selected) ?? { return None }
-        let row_val = self.lookup_row(key) ?? { return None }
+        let row_val = self.lookup_row_read(read, key) ?? { return None }
         let entry_token = row_val.token
         return Some(Rx[bool].selected(self.selector, UiKey.Signed(entry_token), selected == entry_token))
     }
