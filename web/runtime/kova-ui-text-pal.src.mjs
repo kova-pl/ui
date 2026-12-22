@@ -761,7 +761,7 @@ export function createDualGlyphAtlas(options = {}) {
 }
 
 /**
- * Paragraph shaper & hit-testing mirroring x/ui/text_layout.kova (`PalLineMetricsC`,
+ * Paragraph shaper & hit-testing mirroring x/ui/paragraph_shaper.kova (`PalLineMetricsC`,
  * `PalClusterCellC`, `InlineBoxSpec`, `StrutMetrics`, `CaretHit`, `selection_rects`).
  */
 export function shapeParagraphHost(options) {

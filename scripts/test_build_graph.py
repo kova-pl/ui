@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ("kova-ui", "kova_ui_sim", "kova_ui_dev_host", "kova-studio")
 EXPORTS = (
     "x/infra/compositor/scene_core.kova",
-    "x/ui/text_layout.kova",
+    "x/ui/paragraph_shaper.kova",
     "x/infra/text/unicode_exports.kova",
     "x/pal/desktop_host_win32.kova",
 )
