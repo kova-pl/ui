@@ -20,8 +20,10 @@ pub struct Refresh[T] {
     id: ControllerId,
     pub state: State[T],
     pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]],
+    pending_fence: UnsafeCell[bool],
     host_closing: UnsafeCell[bool],
     host_queued: UnsafeCell[i64],
+    host_unfenced: UnsafeCell[i64],
 }
 
 /// Copyable UI-thread submission trigger bound to a concrete `OwnerJob` type.
@@ -62,8 +64,34 @@ impl[T: Send] Refresh[T] {
         let arg = UnsafeCell[Option[J]].new(None)
         let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
             let Some(job) = arg.get() else { return false }
+            if !Refresh[T].spawn_job(tasks, replies, move job) {
+                return false
+            }
             arg.set(None)
-            return Refresh[T].spawn_job(tasks, replies, move job)
+            return true
+        }
+        return RefreshTrigger[J, T] {
+            target: self,
+            arg: arg,
+            launcher: launcher,
+        }
+    }
+
+    /// Build a reusable UI-thread trigger backed by a custom launch callback.
+    /// If `launch` returns `false`, the deferred argument is preserved for retry.
+    @io
+    pub fn trigger_with_launcher[J](
+        self,
+        launch: fn(TaskScope, Channel[T], J) -> bool,
+    ) -> RefreshTrigger[J, T] {
+        let arg = UnsafeCell[Option[J]].new(None)
+        let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
+            let Some(job) = arg.get() else { return false }
+            if !launch(tasks, replies, move job) {
+                return false
+            }
+            arg.set(None)
+            return true
         }
         return RefreshTrigger[J, T] {
             target: self,
@@ -87,6 +115,10 @@ impl EventCtx {
         if trigger.target.pending_launcher.get().is_none() {
             trigger.target.host_queued.set(trigger.target.host_queued.get() + 1)
         }
+        if !trigger.target.pending_fence.get() {
+            trigger.target.pending_fence.set(true)
+            trigger.target.host_unfenced.set(trigger.target.host_unfenced.get() + 1)
+        }
         trigger.target.pending_launcher.set(Some(trigger.launcher))
         return true
     }
@@ -106,10 +138,12 @@ pub struct RefreshHost[T] {
     jobs: Latest[T],
     slots: Vec[Option[Refresh[T]]],
     next: i64,
+    fence_cursor: i64,
     drain_cursor: i64,
     closing: bool,
     closing_flag: UnsafeCell[bool],
     queued_count: UnsafeCell[i64],
+    unfenced_count: UnsafeCell[i64],
 }
 
 impl[T: Bindable + Send + Copy] RefreshHost[T] {
@@ -119,10 +153,12 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             jobs: Latest[T].new(workers, capacity),
             slots: Vec[Option[Refresh[T]]].new(),
             next: 0,
+            fence_cursor: 0,
             drain_cursor: 0,
             closing: false,
             closing_flag: UnsafeCell[bool].new(false),
             queued_count: UnsafeCell[i64].new(0),
+            unfenced_count: UnsafeCell[i64].new(0),
         }
     }
 
@@ -136,8 +172,10 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             id: id,
             state: state,
             pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]].new(None),
+            pending_fence: UnsafeCell[bool].new(false),
             host_closing: self.closing_flag,
             host_queued: self.queued_count,
+            host_unfenced: self.unfenced_count,
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
@@ -146,7 +184,19 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     }
 
     @no_suspend
+    fn clear_fence(self, target: Refresh[T]) -> bool {
+        if target.pending_fence.get() {
+            target.pending_fence.set(false)
+            let u = self.unfenced_count.get()
+            if u > 0 { self.unfenced_count.set(u - 1) }
+            return true
+        }
+        return false
+    }
+
+    @no_suspend
     fn clear_deferred(self, target: Refresh[T]) -> bool {
+        let _ = self.clear_fence(target)
         if target.pending_launcher.get().is_some() {
             target.pending_launcher.set(None)
             let q = self.queued_count.get()
@@ -179,6 +229,33 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
         assert(self.slots.set(index, None))
     }
 
+    /// Fence deferred latest-wins submissions by advancing their target epoch
+    /// and cancelling superseded in-flight work before any reply is dispatched,
+    /// without requiring worker capacity. Bounded by `budget`.
+    @io
+    fn fence_deferred(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        if count == 0 || budget <= 0 || self.unfenced_count.get() <= 0 { return 0 }
+        let mut scanned: i64 = 0
+        let mut fenced: i64 = 0
+        while scanned < count && fenced < budget && self.unfenced_count.get() > 0 {
+            let index = self.fence_cursor
+            self.fence_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            let Some(target) = self.target(index) else { continue }
+            if !target.pending_fence.get() { continue }
+            if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+                fenced += 1
+                continue
+            }
+            let _ = self.clear_fence(target)
+            let _ = self.jobs.cancel(target.id)
+            fenced += 1
+        }
+        return fenced
+    }
+
     @io
     fn drain_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
@@ -186,29 +263,31 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
         let mut scanned: i64 = 0
         let mut launched: i64 = 0
         while scanned < count && launched < budget && self.queued_count.get() > 0 {
+            if self.jobs.pending() >= self.jobs.capacity() {
+                break
+            }
             let index = self.drain_cursor
             self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
             let Some(target) = self.target(index) else { continue }
             let Some(launcher) = target.pending_launcher.get() else { continue }
+            if target.pending_fence.get() { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 continue
             }
-            if self.jobs.pending() >= self.jobs.capacity() {
-                break
+            if self.jobs.run_latest_launcher(target.id, launcher) {
+                let _ = self.clear_deferred(target)
+                launched += 1
             }
-            let _ = self.clear_deferred(target)
-            let _ = self.jobs.run_latest_launcher(target.id, launcher)
-            launched += 1
         }
         return launched
     }
 
     /// Call outside reactive computation. Scan at most budget mount slots,
-    /// drain up to budget deferred event submissions, and visit at most budget
-    /// pending replies. Return dispatched updates, including equal values.
-    /// Closed scopes never receive writes even if retirement is deferred.
+    /// fence and drain up to budget deferred event submissions, and visit at
+    /// most budget pending replies. Return dispatched updates, including equal
+    /// values. Closed scopes never receive writes even if retirement is deferred.
     @io
     pub fn frame(mut self, budget: i64) -> i64 {
         let _ = self.prepare_frame(budget)
@@ -251,20 +330,34 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
                 if !target.scope.is_open() { self.retire(index, target.id) }
             }
         }
+        let _ = self.fence_deferred(budget)
+        if self.unfenced_count.get() > 0 {
+            return 0
+        }
         return self.drain_deferred(budget)
     }
 
     @io
     fn dispatch_replies(mut self, budget: i64) -> i64 {
+        if self.unfenced_count.get() > 0 {
+            return 0
+        }
         let limit = self.jobs.pending()
         let mut visited = 0
         let mut applied = 0
-        while visited < limit && visited < budget {
+        while visited < limit && visited < budget && self.unfenced_count.get() == 0 {
             visited += 1
             let Some(id) = self.jobs.visit() else { continue }
             let index = builtin.lossy_to[i64](id.index())
             let Some(target) = self.target(index) else { assert(false) }
             assert(target.id.equals(id))
+            if !target.scope.is_open() {
+                self.retire(index, id)
+                continue
+            }
+            if target.has_pending_submit() {
+                continue
+            }
             let Some(value) = self.jobs.value(id) else { assert(false) }
             if target.scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(target.state, value) }) {
                 applied += 1
@@ -279,7 +372,9 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
 
     pub fn pending(self) -> i64 { return self.jobs.pending() }
     pub fn queued(self) -> i64 { return self.queued_count.get() }
-    pub fn has_work(self) -> bool { return self.jobs.pending() > 0 || self.queued_count.get() > 0 }
+    pub fn has_work(self) -> bool {
+        return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
+    }
 
     /// Stop admission, clear deferred submissions, retire every target and drain
     /// workers at shutdown. A timeout leaves the host alive. Retry before destroying.
@@ -292,6 +387,7 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
                 if let Some(target) = self.target(index) { self.retire(index, target.id) }
             }
             self.queued_count.set(0)
+            self.unfenced_count.set(0)
         }
         return self.jobs.settle(timeout_ns)
     }
