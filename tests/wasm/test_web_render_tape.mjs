@@ -3228,8 +3228,9 @@ test('executeRtp2Tape keeps clip active across interleaved PushClip, PushOpacity
   pushTransform(2, 0, 1, 1)
   fillRect(0, 0, 20, 20, 0xFF0000FF)
   popOpacity()
+  fillRect(0, 0, 1, 40, 0x0000FFFF)
   popTransform()
-  fillRect(0, 0, 80, 40, 0x00FF00FF)
+  fillRect(0, 0, 2, 40, 0x00FF00FF)
   popClip()
 
   const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
@@ -3258,6 +3259,55 @@ test('executeRtp2Tape keeps clip active across interleaved PushClip, PushOpacity
   // PopTransform must not pop the parent clip save: drawing outside the clip stays transparent.
   const outside = pxAt(50, 5)
   assert.deepEqual(outside, [0, 0, 0, 0], `clip must remain active after PopTransform, got ${outside}`)
+})
+
+test('executeRtp2Tape fallback keeps transform and clip state across PopOpacity', () => {
+  const parts = []
+  let opCount = 0
+  const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b) }
+  const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); parts.push(b) }
+  const pushClip = (x, y, w, h) => { u32(1); f32(x); f32(y); f32(w); f32(h); f32(0); opCount++ }
+  const popClip = () => { u32(2); opCount++ }
+  const fillRect = (x, y, w, h, rgba) => { u32(3); f32(x); f32(y); f32(w); f32(h); u32(rgba); f32(0); opCount++ }
+  const pushOpacity = (a) => { u32(6); f32(a); opCount++ }
+  const popOpacity = () => { u32(7); opCount++ }
+  const pushTransform = (tx, ty, sx, sy) => { u32(8); f32(tx); f32(ty); f32(sx); f32(sy); opCount++ }
+  const popTransform = () => { u32(9); opCount++ }
+
+  pushClip(0, 0, 10, 10)
+  pushOpacity(0.5)
+  pushTransform(2, 0, 1, 1)
+  fillRect(0, 0, 20, 20, 0xFF0000FF)
+  popOpacity()
+  popTransform()
+  fillRect(0, 0, 80, 40, 0x00FF00FF)
+  popClip()
+
+  const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
+  const tape = new Uint8Array(8 + bodyLen)
+  const dv = new DataView(tape.buffer)
+  dv.setUint32(0, 0x52545032, true)
+  dv.setUint32(4, opCount, true)
+  let off = 8
+  for (const p of parts) { tape.set(p, off); off += p.byteLength }
+
+  const mainCanvas = createRichSoftwareCanvas2d(80, 40)
+  const realContext = mainCanvas.getContext('2d')
+  const fallbackContext = new Proxy(realContext, {
+    get(target, property, receiver) {
+      if (property === 'canvas' || property === 'drawImage') return undefined
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  executeRtp2Tape(fallbackContext, tape, {})
+
+  const pxAt = (x, y) => {
+    const i = (y * 80 + x) * 4
+    return [mainCanvas.pixels[i], mainCanvas.pixels[i + 1], mainCanvas.pixels[i + 2], mainCanvas.pixels[i + 3]]
+  }
+  assert.deepEqual(pxAt(1, 5), [0, 255, 0, 255])
+  assert.deepEqual(pxAt(3, 5), [0, 0, 255, 255])
+  assert.deepEqual(pxAt(50, 5), [0, 0, 0, 0])
 })
 
 // ---------------------------------------------------------------------------
