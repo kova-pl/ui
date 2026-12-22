@@ -26,23 +26,17 @@ void unpack_rgba(uint32_t packed, float out[4]) {
     out[3] = static_cast<float>(packed & 0xffu) / 255.0f;
 }
 
-bool create_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context,
-    uint32_t* driver_kind) {
-    if (driver_kind) *driver_kind = KOVA_PAL_GPU_DRIVER_UNAVAILABLE;
+bool create_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context, uint32_t* driver_kind) {
+    if (driver_kind) *driver_kind = 0;
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
         D3D11_SDK_VERSION, &device, nullptr, &context);
-    if (SUCCEEDED(hr) && device && context) {
-        if (driver_kind) *driver_kind = KOVA_PAL_GPU_DRIVER_D3D11_HARDWARE;
-        return true;
-    }
+    if (SUCCEEDED(hr) && device && context) { if (driver_kind) *driver_kind = 1; return true; }
     device.Reset();
     context.Reset();
     hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1,
         D3D11_SDK_VERSION, &device, nullptr, &context);
-    if (SUCCEEDED(hr) && device && context && driver_kind) {
-        *driver_kind = KOVA_PAL_GPU_DRIVER_D3D11_WARP;
-    }
+    if (SUCCEEDED(hr) && device && context && driver_kind) *driver_kind = 2;
     return SUCCEEDED(hr) && device && context;
 }
 
@@ -84,13 +78,7 @@ extern "C" bool kova_pal_gpu_offscreen_probe(void) {
     return create_device(device, context, nullptr);
 }
 
-extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) {
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    uint32_t driver_kind = KOVA_PAL_GPU_DRIVER_UNAVAILABLE;
-    create_device(device, context, &driver_kind);
-    return driver_kind;
-}
+extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) { ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context; uint32_t driver_kind = 0; create_device(device, context, &driver_kind); return driver_kind; }
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
     uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
