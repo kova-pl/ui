@@ -14,7 +14,8 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{BufReader, Stdin, stdin, eprintln}
 import std.json.{JsonBuilder}
-import std.mem.{ByteSize, QuotaArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
+import std.sync.{Mutex}
 import std.text.{copy_string, byte_at, byte_len, trim_ascii}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
 import x.app.mcp.protocol.{
@@ -70,49 +71,88 @@ pub struct StdioStepOutcome {
     pub action: StdioLoopAction,
     pub reply: Option[ProtocolReply],
     pub parse_count: i64,
+    pub had_frame_error: bool,
 }
 
 /// Single reusable resettable scratch arena for stdio JSON-RPC request parsing.
 /// Lifetime of `scratch` covers parsing, cancel interception, and request dispatch;
 /// `reset()` is invoked only after all retained/returned strings are copied or built
 /// in the caller's allocator.
+struct StdioScratchState {
+    mgr: ArenaMgr,
+    base_used: i64,
+    limit: i64,
+}
+
 pub struct StdioScratchArena {
-    mgr: QuotaArenaMgr,
+    slot: Mutex[StdioScratchState],
 }
 
 impl StdioScratchArena {
+    @io
     pub fn create() -> StdioScratchArena {
         return StdioScratchArena.with_limit(STDIO_SCRATCH_ARENA_BYTES)
     }
 
+    @io
     pub fn with_limit(limit_bytes: i64) -> StdioScratchArena {
         let clamped = if limit_bytes < 0 { 0 } else { limit_bytes }
+        let mgr = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](clamped)))
+        let base_used = mgr.used()
         return StdioScratchArena {
-            mgr: QuotaArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](clamped))),
+            slot: Mutex[StdioScratchState].new(StdioScratchState {
+                mgr: mgr,
+                base_used: base_used,
+                limit: clamped,
+            }),
         }
     }
 
+    @io
+    fn current_mgr(self) -> ArenaMgr {
+        return self.slot.get().mgr
+    }
+
+    @io
     pub fn parse_rpc(self, line: String) -> Result[ParsedRpcRequest, McpError] {
-        let mgr = self.mgr
+        let mgr = self.current_mgr()
         with (mem: mgr) {
             return parse_rpc_request(line)
         }
     }
 
+    @io
     pub fn used_bytes(self) -> i64 {
-        return self.mgr.used_bytes()
+        let st = self.slot.get()
+        let u = st.mgr.used() - st.base_used
+        return if u < 0 { 0 } else { u }
     }
 
+    @io
     pub fn limit_bytes(self) -> i64 {
-        return self.mgr.limit_bytes()
+        return self.slot.get().limit
     }
 
+    @io
     pub fn reset(self) -> void {
-        unsafe { self.mgr.reset() }
+        let st = self.slot.get()
+        if st.mgr.live() > 0 || st.mgr.used() > st.base_used {
+            let next_mgr = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](st.limit)))
+            let next_base = next_mgr.used()
+            self.slot.set(StdioScratchState {
+                mgr: next_mgr,
+                base_used: next_base,
+                limit: st.limit,
+            })
+            st.mgr.destroy()
+        }
     }
 
+    @io
     pub fn destroy(self) -> void {
-        self.mgr.destroy()
+        let st = self.slot.get()
+        st.mgr.destroy()
+        self.slot.destroy()
     }
 }
 
@@ -518,7 +558,8 @@ fn apply_parsed_cancel(mut tracker: StdioCancelTracker, scratch: StdioScratchAre
     if req.method == "notifications/cancelled" {
         let mut target = ""
         let mut message = ""
-        with (mem: scratch.mgr) {
+        let mgr = scratch.current_mgr()
+        with (mem: mgr) {
             target = json_field_raw(req.params_raw, "requestId") ?? ""
             message = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
         }
@@ -831,6 +872,25 @@ fn format_parse_error_reply(err: McpError) -> ProtocolReply {
     }
 }
 
+@io
+fn process_trimmed_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Principal,
+                                        mut tracker: StdioCancelTracker,
+                                        scratch: StdioScratchArena,
+                                        trimmed: String) -> Option[ProtocolReply] {
+    defer scratch.reset()
+    let parsed = scratch.parse_rpc(trimmed)
+    let req = parsed catch err {
+        return Some(format_parse_error_reply(err))
+    }
+
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    if apply_parsed_cancel(mut tracker, scratch, req, "modern", cancel) { return None }
+    let reply = dispatch_modern_parsed_request[S](mut host, mut principal, req, cancel)
+    if !reply.has_response { return None }
+    return Some(reply)
+}
+
 /// Process a single line of stdio input in modern `2026-07-28` mode using a
 /// caller-owned reusable `StdioScratchArena`. Parses the JSON-RPC frame once
 /// and resets `scratch` after dispatch completes.
@@ -845,19 +905,7 @@ pub fn process_stdio_line_modern_with_scratch[S](mut host: AppMcpHost[S], mut pr
     }
     let line = trim_ascii(raw_line)
     if line == "" { return None }
-
-    defer scratch.reset()
-    let parsed = scratch.parse_rpc(line)
-    let req = parsed catch err {
-        return Some(format_parse_error_reply(err))
-    }
-
-    let cancel = CancelFlag.create()
-    defer cancel.destroy()
-    if apply_parsed_cancel(mut tracker, scratch, req, "modern", cancel) { return None }
-    let reply = dispatch_modern_parsed_request[S](mut host, mut principal, req, cancel)
-    if !reply.has_response { return None }
-    return Some(reply)
+    return process_trimmed_stdio_line_modern[S](mut host, mut principal, mut tracker, scratch, line)
 }
 
 /// Process a single line of stdio input in modern `2026-07-28` mode.
@@ -868,6 +916,25 @@ pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Prin
     let scratch = StdioScratchArena.create()
     defer scratch.destroy()
     return process_stdio_line_modern_with_scratch[S](mut host, mut principal, mut tracker, scratch, raw_line)
+}
+
+@io
+fn process_trimmed_stdio_line_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
+                                        mut tracker: StdioCancelTracker,
+                                        scratch: StdioScratchArena,
+                                        trimmed: String) -> Option[ProtocolReply] {
+    defer scratch.reset()
+    let parsed = scratch.parse_rpc(trimmed)
+    let req = parsed catch err {
+        return Some(format_parse_error_reply(err))
+    }
+
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    if apply_parsed_cancel(mut tracker, scratch, req, "legacy", cancel) { return None }
+    let reply = dispatch_legacy_parsed_request[S](mut adapter, mut principal, req, trimmed, cancel)
+    if !reply.has_response { return None }
+    return Some(reply)
 }
 
 /// Process a single line of stdio input in isolated legacy `2025-06-18` mode using a
@@ -884,19 +951,7 @@ pub fn process_stdio_line_legacy_with_scratch[S](mut adapter: LegacyMcpAdapter[S
     }
     let trimmed = trim_ascii(raw_line)
     if trimmed == "" { return None }
-
-    defer scratch.reset()
-    let parsed = scratch.parse_rpc(trimmed)
-    let req = parsed catch err {
-        return Some(format_parse_error_reply(err))
-    }
-
-    let cancel = CancelFlag.create()
-    defer cancel.destroy()
-    if apply_parsed_cancel(mut tracker, scratch, req, "legacy", cancel) { return None }
-    let reply = dispatch_legacy_parsed_request[S](mut adapter, mut principal, req, trimmed, cancel)
-    if !reply.has_response { return None }
-    return Some(reply)
+    return process_trimmed_stdio_line_legacy[S](mut adapter, mut principal, mut tracker, scratch, trimmed)
 }
 
 /// Process a single line of stdio input in isolated legacy `2025-06-18` mode.
@@ -924,6 +979,7 @@ pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: 
                     action: StdioLoopAction.Continue,
                     reply: Some(stdio_frame_too_long_reply()),
                     parse_count: 0,
+                    had_frame_error: true,
                 }
             }
             let trimmed = trim_ascii(read_res.line)
@@ -932,14 +988,16 @@ pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: 
                     action: StdioLoopAction.Continue,
                     reply: None,
                     parse_count: 0,
+                    had_frame_error: had_frame_error,
                 }
             }
-            let reply = process_stdio_line_modern_with_scratch[S](
+            let reply = process_trimmed_stdio_line_modern[S](
                 mut host, mut principal, mut tracker, scratch, trimmed)
             return StdioStepOutcome {
                 action: StdioLoopAction.Continue,
                 reply: reply,
                 parse_count: 1,
+                had_frame_error: had_frame_error,
             }
         },
         .TooLong => {
@@ -948,6 +1006,7 @@ pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: 
                 action: StdioLoopAction.Continue,
                 reply: Some(stdio_frame_too_long_reply()),
                 parse_count: 0,
+                had_frame_error: true,
             }
         },
         .IoError => {
@@ -956,6 +1015,7 @@ pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: 
                 action: StdioLoopAction.ExitIoError,
                 reply: None,
                 parse_count: 0,
+                had_frame_error: had_frame_error,
             }
         },
         .Eof => {
@@ -963,6 +1023,7 @@ pub fn step_stdio_read_result_modern[S](mut host: AppMcpHost[S], mut principal: 
                 action: if had_frame_error { StdioLoopAction.ExitFrameTooLong } else { StdioLoopAction.ExitOk },
                 reply: None,
                 parse_count: 0,
+                had_frame_error: had_frame_error,
             }
         },
     }
@@ -983,6 +1044,7 @@ pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut pr
                     action: StdioLoopAction.Continue,
                     reply: Some(stdio_frame_too_long_reply()),
                     parse_count: 0,
+                    had_frame_error: true,
                 }
             }
             let trimmed = trim_ascii(read_res.line)
@@ -991,14 +1053,16 @@ pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut pr
                     action: StdioLoopAction.Continue,
                     reply: None,
                     parse_count: 0,
+                    had_frame_error: had_frame_error,
                 }
             }
-            let reply = process_stdio_line_legacy_with_scratch[S](
+            let reply = process_trimmed_stdio_line_legacy[S](
                 mut adapter, mut principal, mut tracker, scratch, trimmed)
             return StdioStepOutcome {
                 action: StdioLoopAction.Continue,
                 reply: reply,
                 parse_count: 1,
+                had_frame_error: had_frame_error,
             }
         },
         .TooLong => {
@@ -1007,6 +1071,7 @@ pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut pr
                 action: StdioLoopAction.Continue,
                 reply: Some(stdio_frame_too_long_reply()),
                 parse_count: 0,
+                had_frame_error: true,
             }
         },
         .IoError => {
@@ -1015,6 +1080,7 @@ pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut pr
                 action: StdioLoopAction.ExitIoError,
                 reply: None,
                 parse_count: 0,
+                had_frame_error: had_frame_error,
             }
         },
         .Eof => {
@@ -1022,6 +1088,7 @@ pub fn step_stdio_read_result_legacy[S](mut adapter: LegacyMcpAdapter[S], mut pr
                 action: if had_frame_error { StdioLoopAction.ExitFrameTooLong } else { StdioLoopAction.ExitOk },
                 reply: None,
                 parse_count: 0,
+                had_frame_error: had_frame_error,
             }
         },
     }
@@ -1039,12 +1106,9 @@ pub fn serve_stdio_modern[S](mut host: AppMcpHost[S], mut principal: Principal) 
     let mut had_frame_error = false
     while true {
         let read_res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
-        match read_res.status {
-            .TooLong => { had_frame_error = true },
-            _ => {},
-        }
         let step = step_stdio_read_result_modern[S](
             mut host, mut principal, mut tracker, scratch, read_res, had_frame_error)
+        had_frame_error = step.had_frame_error
         if let Some(reply) = step.reply {
             write_protocol_line(reply.json_body)
         }
@@ -1069,12 +1133,9 @@ pub fn serve_stdio_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Pr
     let mut had_frame_error = false
     while true {
         let read_res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
-        match read_res.status {
-            .TooLong => { had_frame_error = true },
-            _ => {},
-        }
         let step = step_stdio_read_result_legacy[S](
             mut adapter, mut principal, mut tracker, scratch, read_res, had_frame_error)
+        had_frame_error = step.had_frame_error
         if let Some(reply) = step.reply {
             write_protocol_line(reply.json_body)
         }
