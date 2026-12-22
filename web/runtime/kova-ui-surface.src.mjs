@@ -2912,6 +2912,10 @@ export function createWebSurfaceManager(options = {}) {
       offscreenTickets.delete(ticket)
       return rec.status
     },
+    web_pal_gpu_offscreen_release: (ticket) => {
+      if (!offscreenTickets.delete(ticket)) return WEB_PAL_ERR_STALE_HANDLE
+      return WEB_PAL_OK
+    },
     web_pal_surface_submit_tape: (
       surfaceHandle, frameId, tapePtr, tapeLen, slotsPtr, slotCount,
       damagePtr, damageCount, scrollBlitPtr, scrollBlitCount
@@ -3018,6 +3022,10 @@ export function createWebSurfaceManager(options = {}) {
     web_gpu_offscreen_replay_rgba_ticket: (...args) =>
       webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(...args),
     web_gpu_offscreen_poll: (ticket) => webPalImports.web_pal_gpu_offscreen_poll(ticket),
+    web_gpu_offscreen_release: (ticket) => {
+      if (disposed) return WEB_PAL_ERR_STALE_HANDLE
+      return webPalImports.web_pal_gpu_offscreen_release(ticket)
+    },
   }
 
   return {

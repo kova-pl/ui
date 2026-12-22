@@ -300,6 +300,12 @@ int32_t web_gpu_offscreen_poll(int32_t ticket) {
     return wgo_poll(ticket);
 }
 
+WEB_GPU_OFFSCREEN_IMPORT(web_gpu_offscreen_release)
+extern void wgo_release(int32_t ticket);
+void web_gpu_offscreen_release(int32_t ticket) {
+    wgo_release(ticket);
+}
+
 /* ---- Freestanding Wasm linear-heap allocator forwarding (zero OS imports) ---- */
 extern void *calloc(size_t nmemb, size_t size);
 extern void free(void *ptr);
