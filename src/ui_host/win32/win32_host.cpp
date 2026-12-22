@@ -506,7 +506,11 @@ void Win32NativeHost::handle_dpi_changed(uint32_t nd, uint32_t pw, uint32_t ph) 
 void Win32NativeHost::inject_focus(bool foc) { if (!foc) impl_->captured = false; impl_->push_ev({foc ? Win32EventKind::Focus : Win32EventKind::Blur, impl_->win_gen.load()}); }
 void Win32NativeHost::inject_key(uint32_t vk, bool dn) { impl_->push_ev({dn ? Win32EventKind::KeyDown : Win32EventKind::KeyUp, impl_->win_gen.load(), 0, 0, impl_->scale(), 0, 0, 0, 0, impl_->dpi, vk}); }
 void Win32NativeHost::inject_pointer_px(float px, float py, bool dn, bool up) { if (dn) impl_->captured = true; if (up) impl_->captured = false; impl_->push_ev({Win32EventKind::Pointer, impl_->win_gen.load(), px / impl_->scale(), py / impl_->scale(), impl_->scale()}); }
-void Win32NativeHost::request_close_event() { impl_->captured = false; impl_->push_ev({Win32EventKind::CloseRequested, impl_->win_gen.load()}); }
+void Win32NativeHost::request_close_event() {
+#ifdef _WIN32
+if (impl_->hwnd && GetCapture() == impl_->hwnd) ReleaseCapture();
+#endif
+impl_->captured = false; impl_->push_ev({Win32EventKind::CloseRequested, impl_->win_gen.load()}); }
 std::optional<Win32DesktopEvent> Win32NativeHost::next_desktop_event() { if (!impl_->session_open.load()) return std::nullopt; std::lock_guard lk(impl_->ev_mu); if (impl_->ev_q.empty()) return std::nullopt; auto e = impl_->ev_q.front(); impl_->ev_q.pop_front(); if (e.kind == Win32EventKind::FrameOpportunity) impl_->wake_inflight.store(false); return e; }
 ui::GpuViewport Win32NativeHost::surface_viewport() const noexcept { return ui::GpuViewport::from_logical(float(impl_->options.width), float(impl_->options.height), impl_->scale()); }
 uint64_t Win32NativeHost::coalesced_resize_count() const noexcept { return impl_->coalesced_rsz.load(); }
