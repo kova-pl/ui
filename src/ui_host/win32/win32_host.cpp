@@ -244,7 +244,12 @@ if (auto ed_it = editors.find(id); ed_it != editors.end()) SetWindowTextW(ed_it-
 case PropertyId::ScrollX: return n.composite.scroll_x; case PropertyId::ScrollY: return n.composite.scroll_y; default: throw std::invalid_argument("property is not compositor-animated");
 } } void push_ev(Win32DesktopEvent e) { if (!session_open.load()) { ++stale_drops; return; } const uint64_t g = win_gen.load(); if (e.generation && e.generation != g) { ++stale_drops; return; }
 e.generation = g; std::lock_guard lk(ev_mu); if (e.kind == Win32EventKind::Resize && !ev_q.empty() && ev_q.back().kind == Win32EventKind::Resize) { ev_q.back() = e; ++coalesced_rsz; return; }
-if (ev_q.size() < 256) ev_q.push_back(e); }
+ if (ev_q.size() >= 256) {
+if (e.kind != Win32EventKind::CloseRequested) return;
+const auto it = std::find_if(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& queued) { return queued.kind != Win32EventKind::CloseRequested; });
+ev_q.erase(it == ev_q.end() ? ev_q.begin() : it);
+}
+ev_q.push_back(e); }
 void begin_session() { if (session_open.load()) return; if (options.window_mode == Win32WindowMode::Interactive) { if (g_win32_thread_state.interactive_count++ == 0) {
 #ifdef _WIN32
 discard_host_quit();
