@@ -151,6 +151,133 @@ pub struct PendingHybridReclaim {
     pub retry_count: u32,
 }
 
+struct SweepPendingResult {
+    reclaimed: u64,
+    remaining: u32,
+    err: Option[DrawnLifecycleError],
+}
+
+@io
+fn dc_sweep_pending_reclaims_vec(
+    mut pending_reclaims: Vec[PendingHybridReclaim],
+    app: AppScopes,
+    write: WriteCtx,
+) -> SweepPendingResult {
+    if write.is_in_compute_phase() {
+        return SweepPendingResult {
+            reclaimed: 0,
+            remaining: builtin.lossy_to[u32](pending_reclaims.len()),
+            err: Some(DrawnLifecycleError.ComputePhaseDomainMutationForbidden),
+        }
+    }
+    let mut reclaimed: u64 = 0
+    let mut i: i64 = 0
+    while i < pending_reclaims.len() {
+        let mut rec = pending_reclaims.index_get(i)
+        let sc = rec.hybrid_mount.scope_id()
+        if let Some(snap) = app.snapshot(sc) {
+            if snap.phase != ScopePhase.Quiet {
+                rec.last_reason = HybridError.Pending
+                rec.retry_count = rec.retry_count + 1
+                let _ = pending_reclaims.set(i, rec)
+                i = i + 1
+                continue
+            }
+        }
+        match rec.hybrid_mount.detach() {
+            Ok(_) => {
+                let last = pending_reclaims.len() - 1
+                let mut k = i
+                while k < last {
+                    let _ = pending_reclaims.set(k, pending_reclaims.index_get(k + 1))
+                    k = k + 1
+                }
+                let _ = pending_reclaims.pop()
+                reclaimed = reclaimed + 1
+            },
+            Err(HybridError.Pending) => {
+                rec.last_reason = HybridError.Pending
+                rec.retry_count = rec.retry_count + 1
+                let _ = pending_reclaims.set(i, rec)
+                i = i + 1
+            },
+            Err(HybridError.Busy) => {
+                rec.last_reason = HybridError.Busy
+                rec.retry_count = rec.retry_count + 1
+                let _ = pending_reclaims.set(i, rec)
+                i = i + 1
+            },
+            Err(other) => {
+                let last = pending_reclaims.len() - 1
+                let mut k = i
+                while k < last {
+                    let _ = pending_reclaims.set(k, pending_reclaims.index_get(k + 1))
+                    k = k + 1
+                }
+                let _ = pending_reclaims.pop()
+                return SweepPendingResult {
+                    reclaimed: reclaimed,
+                    remaining: builtin.lossy_to[u32](pending_reclaims.len()),
+                    err: Some(DrawnLifecycleError.DetachFailed { reason: other }),
+                }
+            },
+        }
+    }
+    return SweepPendingResult {
+        reclaimed: reclaimed,
+        remaining: builtin.lossy_to[u32](pending_reclaims.len()),
+        err: None,
+    }
+}
+
+@io
+fn dc_try_reclaim_quiet_pending_vec(
+    mut pending_reclaims: Vec[PendingHybridReclaim],
+) -> SweepPendingResult {
+    let mut reclaimed: u64 = 0
+    let mut i: i64 = 0
+    while i < pending_reclaims.len() {
+        let rec = pending_reclaims.index_get(i)
+        match rec.hybrid_mount.detach() {
+            Ok(_) => {
+                let last = pending_reclaims.len() - 1
+                let mut k = i
+                while k < last {
+                    let _ = pending_reclaims.set(k, pending_reclaims.index_get(k + 1))
+                    k = k + 1
+                }
+                let _ = pending_reclaims.pop()
+                reclaimed = reclaimed + 1
+            },
+            Err(HybridError.Pending) => {
+                i = i + 1
+            },
+            Err(HybridError.Busy) => {
+                i = i + 1
+            },
+            Err(other) => {
+                let last = pending_reclaims.len() - 1
+                let mut k = i
+                while k < last {
+                    let _ = pending_reclaims.set(k, pending_reclaims.index_get(k + 1))
+                    k = k + 1
+                }
+                let _ = pending_reclaims.pop()
+                return SweepPendingResult {
+                    reclaimed: reclaimed,
+                    remaining: builtin.lossy_to[u32](pending_reclaims.len()),
+                    err: Some(DrawnLifecycleError.DetachFailed { reason: other }),
+                }
+            },
+        }
+    }
+    return SweepPendingResult {
+        reclaimed: reclaimed,
+        remaining: builtin.lossy_to[u32](pending_reclaims.len()),
+        err: None,
+    }
+}
+
 /// Retryable queue of deferred `HybridMount` reclaims handed off when a `DrawnComponentStore`
 /// or `DrawnComponentInstance` is destroyed with `WriteCtx` while mounts are still draining.
 @unique
@@ -177,92 +304,17 @@ impl PendingHybridReclaimQueue {
         app: AppScopes,
         write: WriteCtx,
     ) -> Result[u32, DrawnLifecycleError] {
-        if write.is_in_compute_phase() {
-            return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
+        let out = dc_sweep_pending_reclaims_vec(mut self.pending_reclaims, app, write)
+        self.reclaimed_count = self.reclaimed_count + out.reclaimed
+        if let Some(err) = out.err {
+            return Err(err)
         }
-        let mut i: i64 = 0
-        while i < self.pending_reclaims.len() {
-            let mut rec = self.pending_reclaims.index_get(i)
-            let sc = rec.hybrid_mount.scope_id()
-            if let Some(snap) = app.snapshot(sc) {
-                if snap.phase != ScopePhase.Quiet {
-                    rec.last_reason = HybridError.Pending
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                    continue
-                }
-            }
-            match rec.hybrid_mount.detach() {
-                Ok(_) => {
-                    let last = self.pending_reclaims.len() - 1
-                    let mut k = i
-                    while k < last {
-                        let _ = self.pending_reclaims.set(k, self.pending_reclaims.index_get(k + 1))
-                        k = k + 1
-                    }
-                    let _ = self.pending_reclaims.pop()
-                    self.reclaimed_count = self.reclaimed_count + 1
-                },
-                Err(HybridError.Pending) => {
-                    rec.last_reason = HybridError.Pending
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                },
-                Err(HybridError.Busy) => {
-                    rec.last_reason = HybridError.Busy
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                },
-                Err(other) => {
-                    let last = self.pending_reclaims.len() - 1
-                    let mut k = i
-                    while k < last {
-                        let _ = self.pending_reclaims.set(k, self.pending_reclaims.index_get(k + 1))
-                        k = k + 1
-                    }
-                    let _ = self.pending_reclaims.pop()
-                    return Err(DrawnLifecycleError.DetachFailed { reason: other })
-                },
-            }
-        }
-        return Ok(builtin.lossy_to[u32](self.pending_reclaims.len()))
-    }
-
-    @io
-    pub fn destroy_with_write(
-        move self,
-        write: WriteCtx,
-    ) -> Result[PendingHybridReclaimQueue, DrawnLifecycleError] {
-        let DrawnComponentInstance { store: move store, .. } = move self
-        return store.destroy_with_write(write)
+        return Ok(out.remaining)
     }
 
     @io
     pub fn destroy(move self) -> void {
-        let DrawnComponentInstance {
-            store: move store,
-            write_ctx,
-            ..
-        } = move self
-        if store.live_count() > 0 {
-            match store.destroy_with_write(write_ctx) {
-                Ok(move pending) => {
-                    assert_msg(
-                        pending.is_empty(),
-                        "DC_INSTANCE_DESTROY_DROPPED_PENDING_RECLAIM",
-                    )
-                    pending.destroy()
-                },
-                Err(_) => {
-                    assert_msg(false, "DC_INSTANCE_DESTROY_UNMOUNT_FAILED")
-                },
-            }
-            return
-        }
-        store.destroy()
+        self.drop()
     }
 }
 
@@ -2152,9 +2204,9 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
     /// 1. `dc_cleanup_snapshot_sub` (once);
     /// 2. Dispose all live stage `OwnerHandle`s and `root_owner`;
     /// 3. Run `spec.on_unmount` (once);
-    /// 4. Drop `ax_nodes` and destroy retained `PaintRecording` strictly once (destructuring
-    ///    `move entry` so `DrawnComponentEntry.drop` never runs a second time);
-    /// 5. Close and detach `HybridMount`, queueing `Pending`/`Busy` into `pending_reclaims`.
+    /// 4. Close and detach `HybridMount`, queueing `Pending`/`Busy` into `pending_reclaims`;
+    /// 5. Drop `ax_nodes` and destroy retained `PaintRecording` strictly once (destructuring
+    ///    `move entry` so `DrawnComponentEntry.drop` never runs a second time).
     @io
     fn cleanup_removed_entry(
         mut self,
@@ -2198,21 +2250,24 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             let _ = graph.dispose_owner(root_owner)
         }
 
-        // Run unmount hook & release retained recordings strictly once.
+        // Run unmount hook strictly once.
         if let Some(hook) = spec.on_unmount {
             hook(domain, layout_cache)
         }
+        self.total_unmounts = self.total_unmounts + 1
+
+        // Step 3: Close & detach `HybridMount`, then release retained recordings strictly once.
+        let _ = hybrid_mount.close()
+        let detach_res = hybrid_mount.detach()
+
         ax_nodes.drop()
         let mut retained_vec = move retained
         while let Some(move rec) = retained_vec.pop() {
             rec.destroy()
         }
         retained_vec.drop()
-        self.total_unmounts = self.total_unmounts + 1
 
-        // Step 3: Close & detach `HybridMount` with `viewport_session.kova`-style deferred reclaim.
-        let _ = hybrid_mount.close()
-        return match hybrid_mount.detach() {
+        return match detach_res {
             Ok(_) => {
                 self.reclaimed_count = self.reclaimed_count + 1
                 Ok(DrawnUnmountOutcome.Reclaimed)
@@ -2245,9 +2300,20 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         }
     }
 
+    @io
+    fn try_reclaim_quiet_pending(mut self) -> Result[void, DrawnLifecycleError] {
+        let out = dc_try_reclaim_quiet_pending_vec(mut self.pending_reclaims)
+        self.reclaimed_count = self.reclaimed_count + out.reclaimed
+        if let Some(err) = out.err {
+            return Err(err)
+        }
+        return Ok(void)
+    }
+
     /// Unmounts every active entry in this store using the exact `unmount` cleanup sequence.
     /// Any `HybridMount` returning `Pending` or `Busy` is retained in `self.pending_reclaims`
-    /// for subsequent retry via `sweep_pending_reclaims`.
+    /// for subsequent retry via `sweep_pending_reclaims`. Opportunistically reclaims any
+    /// previously queued `pending_reclaims` that have already reached `ScopePhase.Quiet`.
     @io
     pub fn unmount_all(
         mut self,
@@ -2283,6 +2349,11 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
                 }
             }
         }
+        if let Err(err) = self.try_reclaim_quiet_pending() {
+            if first_err.is_none() {
+                first_err = Some(err)
+            }
+        }
         if let Some(err) = first_err {
             return Err(err)
         }
@@ -2301,58 +2372,12 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         app: AppScopes,
         write: WriteCtx,
     ) -> Result[u32, DrawnLifecycleError] {
-        if write.is_in_compute_phase() {
-            return Err(DrawnLifecycleError.ComputePhaseDomainMutationForbidden)
+        let out = dc_sweep_pending_reclaims_vec(mut self.pending_reclaims, app, write)
+        self.reclaimed_count = self.reclaimed_count + out.reclaimed
+        if let Some(err) = out.err {
+            return Err(err)
         }
-        let mut i: i64 = 0
-        while i < self.pending_reclaims.len() {
-            let mut rec = self.pending_reclaims.index_get(i)
-            let sc = rec.hybrid_mount.scope_id()
-            if let Some(snap) = app.snapshot(sc) {
-                if snap.phase != ScopePhase.Quiet {
-                    rec.last_reason = HybridError.Pending
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                    continue
-                }
-            }
-            match rec.hybrid_mount.detach() {
-                Ok(_) => {
-                    let last = self.pending_reclaims.len() - 1
-                    let mut k = i
-                    while k < last {
-                        let _ = self.pending_reclaims.set(k, self.pending_reclaims.index_get(k + 1))
-                        k = k + 1
-                    }
-                    let _ = self.pending_reclaims.pop()
-                    self.reclaimed_count = self.reclaimed_count + 1
-                },
-                Err(HybridError.Pending) => {
-                    rec.last_reason = HybridError.Pending
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                },
-                Err(HybridError.Busy) => {
-                    rec.last_reason = HybridError.Busy
-                    rec.retry_count = rec.retry_count + 1
-                    let _ = self.pending_reclaims.set(i, rec)
-                    i = i + 1
-                },
-                Err(other) => {
-                    let last = self.pending_reclaims.len() - 1
-                    let mut k = i
-                    while k < last {
-                        let _ = self.pending_reclaims.set(k, self.pending_reclaims.index_get(k + 1))
-                        k = k + 1
-                    }
-                    let _ = self.pending_reclaims.pop()
-                    return Err(DrawnLifecycleError.DetachFailed { reason: other })
-                },
-            }
-        }
-        return Ok(builtin.lossy_to[u32](self.pending_reclaims.len()))
+        return Ok(out.remaining)
     }
 
     /// Full lifecycle teardown with `WriteCtx`: unmounts all active entries using the exact
@@ -2372,12 +2397,26 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             reclaimed_count,
             ..
         } = move store
+        let live_left = entries.len()
+        let pending_left = pending_reclaims.len()
         entries.drop()
         active_ids.drop()
         if let Err(err) = unmount_res {
             pending_reclaims.drop()
+            assert_msg(
+                live_left == 0,
+                "DRAWN_STORE_DESTROY_WITH_WRITE_ERR_LOST_LIVE_ENTRIES",
+            )
+            assert_msg(
+                pending_left == 0,
+                "DRAWN_STORE_DESTROY_WITH_WRITE_ERR_LOST_PENDING_RECLAIMS",
+            )
             return Err(err)
         }
+        assert_msg(
+            live_left == 0,
+            "DRAWN_STORE_DESTROY_WITH_WRITE_LIVE_ENTRIES_REMAIN",
+        )
         return Ok(PendingHybridReclaimQueue {
             pending_reclaims: move pending_reclaims,
             reclaimed_count: reclaimed_count,
@@ -2385,9 +2424,11 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
     }
 
     /// Consumes the store. If active entries remain, reclaims them via each entry's captured
-    /// `WriteCtx` in the exact `unmount` cleanup order. Fails loudly if any `PendingHybridReclaim`
-    /// remains so draining `HybridMount`s are never silently lost (call `destroy_with_write` or
-    /// `unmount_all` + `sweep_pending_reclaims` when in-flight work may defer detach).
+    /// `WriteCtx` in the exact `unmount` cleanup order and opportunistically detaches any
+    /// previously pending `HybridMount`s that have reached `ScopePhase.Quiet`. Fails loudly if
+    /// any `PendingHybridReclaim` still remains so draining `HybridMount`s are never silently
+    /// lost (call `destroy_with_write` or `unmount_all` + `sweep_pending_reclaims` when
+    /// in-flight work may defer detach).
     @io
     pub fn destroy(move self) -> void {
         let mut store = move self
@@ -2410,6 +2451,8 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             let res = store.cleanup_removed_entry(id, move entry, graph)
             assert_msg(res.is_ok(), "DRAWN_STORE_DESTROY_DETACH_FAILED")
         }
+        let quiet_res = store.try_reclaim_quiet_pending()
+        assert_msg(quiet_res.is_ok(), "DRAWN_STORE_DESTROY_DETACH_FAILED")
         let DrawnComponentStore {
             entries: move entries,
             active_ids: move active_ids,
@@ -2738,8 +2781,37 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     }
 
     @io
+    pub fn destroy_with_write(
+        move self,
+        write: WriteCtx,
+    ) -> Result[PendingHybridReclaimQueue, DrawnLifecycleError] {
+        let DrawnComponentInstance { store: move store, .. } = move self
+        return store.destroy_with_write(write)
+    }
+
+    @io
     pub fn destroy(move self) -> void {
-        self.drop()
+        let DrawnComponentInstance {
+            store: move store,
+            write_ctx,
+            ..
+        } = move self
+        if store.live_count() > 0 || store.pending_reclaim_count() > 0 {
+            match store.destroy_with_write(write_ctx) {
+                Ok(move pending) => {
+                    assert_msg(
+                        pending.is_empty(),
+                        "DC_INSTANCE_DESTROY_DROPPED_PENDING_RECLAIM",
+                    )
+                    pending.destroy()
+                },
+                Err(_) => {
+                    assert_msg(false, "DC_INSTANCE_DESTROY_UNMOUNT_FAILED")
+                },
+            }
+            return
+        }
+        store.destroy()
     }
 }
 
