@@ -76,7 +76,7 @@ class TapeBuilder {
 // Mock WebGPU & OffscreenCanvas & Software Pixel Rasterizer for SSIM Oracle
 // ---------------------------------------------------------------------------
 
-function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true } = {}) {
+function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true, readbackBytes = null } = {}) {
   const stats = {
     devicesCreated: 0,
     shaderModules: 0,
@@ -132,7 +132,13 @@ function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true } 
         return { desc, createView: () => ({ textureDesc: desc }), destroy() {} }
       },
       createBuffer(desc) {
-        return { size: desc.size, usage: desc.usage, destroy() {} }
+        const buffer = { size: desc.size, usage: desc.usage, destroy() {} }
+        if (readbackBytes && (desc.usage & 1) !== 0) {
+          buffer.mapAsync = async () => {}
+          buffer.getMappedRange = () => readbackBytes
+          buffer.unmap = () => {}
+        }
+        return buffer
       },
       createBindGroup(desc) { return { desc } },
       createCommandEncoder() {
@@ -174,6 +180,7 @@ function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true } 
             stats.copyTextureCalls.push({ src, dst, size })
           }
         }
+        encoder.copyTextureToBuffer = () => {}
         return encoder
       },
       queue: {
@@ -203,6 +210,13 @@ function createMockWebGpuEnv({ adapterNull = false, supportCopyTexture = true } 
       this.ops = []
     }
     getContext(kind) {
+      if (kind === 'webgpu') {
+        return {
+          configure() {},
+          unconfigure() {},
+          getCurrentTexture: () => ({ createView: () => ({}) }),
+        }
+      }
       assert.equal(kind, '2d')
       const ops = this.ops
       return {
@@ -1286,6 +1300,70 @@ test('manager dispose() closes all existing ImageBitmaps and retires in-flight d
   await flushMicrotasks()
   assert.equal(bmp2.closed, 1, 'late ImageBitmap resolving after dispose() must be closed')
   assert.equal(mgr.webPalImports.web_pal_image_poll(t2, 64, 12), -4)
+})
+
+test('GPU offscreen tickets retain readback bytes until poll copies them to Wasm memory', async () => {
+  resetSharedGpuDevice()
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const tape = new TapeBuilder()
+  tape.pushU32(0x52545032)
+  tape.pushU32(1)
+  tape.pushU32(3)
+  tape.pushF32(0)
+  tape.pushF32(0)
+  tape.pushF32(1)
+  tape.pushF32(1)
+  tape.pushU32(0xff0000ff)
+  tape.pushF32(0)
+  new Uint8Array(mem.buffer, 16, tape.toUint8Array().byteLength).set(tape.toUint8Array())
+  const mapped = new Uint8Array(256)
+  mapped.set([11, 22, 33, 44], 0)
+  const mockGpu = createMockWebGpuEnv({ readbackBytes: mapped })
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, memory: mem, prewarm: true })
+  await mgr.prewarm()
+  await flushMicrotasks()
+
+  const ticket = mgr.webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(
+    128, 1, 1, 8, 16, tape.toUint8Array().byteLength, 0, 0, 0, 0, true,
+  )
+  assert.ok(ticket > 0)
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), -1)
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [0, 0, 0, 0, 0, 0, 0, 0])
+
+  await flushMicrotasks(12)
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), 0)
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [11, 22, 33, 44, 0, 0, 0, 0])
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), -4)
+  mgr.dispose()
+})
+
+test('GPU offscreen async replay yields between ticket polls', async () => {
+  resetSharedGpuDevice()
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const tape = new TapeBuilder()
+  tape.pushU32(0x52545032)
+  tape.pushU32(1)
+  tape.pushU32(3)
+  tape.pushF32(0)
+  tape.pushF32(0)
+  tape.pushF32(1)
+  tape.pushF32(1)
+  tape.pushU32(0xff0000ff)
+  tape.pushF32(0)
+  new Uint8Array(mem.buffer, 16, tape.toUint8Array().byteLength).set(tape.toUint8Array())
+  const mapped = new Uint8Array(256)
+  mapped.set([51, 52, 53, 54], 0)
+  const mockGpu = createMockWebGpuEnv({ readbackBytes: mapped })
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, memory: mem, prewarm: true })
+  await mgr.prewarm()
+  await flushMicrotasks()
+
+  const replayed = await mgr.replayGpuOffscreenRgba(
+    128, 1, 1, 8, 16, tape.toUint8Array().byteLength, 0, 0, 0, 0, true,
+  )
+  assert.equal(replayed, true)
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [51, 52, 53, 54, 0, 0, 0, 0])
+  mgr.dispose()
 })
 
 // ---------------------------------------------------------------------------

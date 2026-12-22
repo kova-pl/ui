@@ -4,6 +4,21 @@ package x.ui.story.offscreen
 import std.collections.{Vec}
 
 import x.ui.story.codec.{RgbaCanvas}
+import x.infra.render.frame_arena.{FrameScratch}
+import x.infra.headless.capture_provenance.{
+    CaptureHonestyError,
+    CaptureKind as EvidenceCaptureKind,
+    NativeIslandHole,
+    verify_capture_evidence_kind,
+}
+import x.infra.render.tape_pal.{
+    pal_gpu_offscreen_probe,
+    pal_gpu_offscreen_driver_kind,
+    pal_gpu_offscreen_release,
+    pal_gpu_offscreen_replay_rgba_poll,
+    pal_gpu_offscreen_replay_rgba_start,
+}
+import x.pal.web_pal.{WEB_PAL_OK, WEB_PAL_PENDING}
 
 pub enum CaptureBackend { SoftwareReference, GpuOffscreen, Auto }
 pub enum CaptureKind {
@@ -11,6 +26,7 @@ pub enum CaptureKind {
     GpuMetalOffscreen,
     GpuD3d11Offscreen,
     GpuWarpOffscreen,
+    GpuWebGpuOffscreen,
     SoftwareFallbackFromGpu,
 }
 pub struct OffscreenConfig {
@@ -20,35 +36,209 @@ pub struct OffscreenConfig {
     pub jpeg_quality: i64,
     pub generate_apng: bool,
     pub channel_tolerance: i64,
+    // RTP2 bytes recorded in FrameScratch. GPU captures must replay this tape.
+    pub tape_ptr: usize = 0,
+    pub tape_len: usize = 0,
+    pub anim_slots_ptr: usize = 0,
+    pub slot_count: usize = 0,
+    pub clip_rects_ptr: usize = 0,
+    pub clip_count: usize = 0,
+    pub clear_clips: bool = true,
 }
 pub struct OffscreenFrame {
     pub width: i64,
     pub height: i64,
     pub rgba: Vec[u8],
     pub capture_kind: CaptureKind,
+    pub requested_backend: CaptureBackend,
+    pub resolved_backend: CaptureBackend,
+    pub actual_kind: CaptureKind,
     pub render_us: i64,
+}
+
+// Owns the canvas and replay inputs until the host ticket reaches completion.
+pub struct OffscreenCapturePending {
+    pub config: OffscreenConfig,
+    pub canvas: RgbaCanvas,
+    pub scratch: FrameScratch,
+    pub render_us: i64,
+    pub ticket: i32,
+    pub resolved_backend: CaptureBackend,
+    pub fallback_to_software: bool,
+}
+
+impl OffscreenCapturePending {
+    pub fn destroy(mut self) {
+        pal_gpu_offscreen_release(self.ticket)
+        self.scratch.destroy()
+        self.ticket = 0
+    }
+}
+
+pub enum OffscreenCapturePoll {
+    Pending(OffscreenCapturePending),
+    Complete(OffscreenFrame),
 }
 
 pub fn capture_software_canvas(canvas: RgbaCanvas, render_us: i64) -> OffscreenFrame {
     return OffscreenFrame { width: canvas.width, height: canvas.height, rgba: move canvas.pixels,
-        capture_kind: CaptureKind.SoftwareReference, render_us: render_us,
+        capture_kind: CaptureKind.SoftwareReference,
+        requested_backend: CaptureBackend.SoftwareReference,
+        resolved_backend: CaptureBackend.SoftwareReference,
+        actual_kind: CaptureKind.SoftwareReference,
+        render_us: render_us,
     }
 }
 
-pub fn probe_gpu_offscreen_available() -> bool { return false }
+pub fn probe_gpu_offscreen_available() -> bool { return pal_gpu_offscreen_probe() }
 
-pub fn capture_offscreen_frame(
+@cfg(target_os: "macos")
+pub fn gpu_offscreen_capture_kind(_driver_kind: i32) -> CaptureKind { return CaptureKind.GpuMetalOffscreen }
+
+@cfg(target_os: "windows")
+pub fn gpu_offscreen_capture_kind(driver_kind: i32) -> CaptureKind {
+    return if driver_kind == 2 { CaptureKind.GpuWarpOffscreen } else { CaptureKind.GpuD3d11Offscreen }
+}
+
+@cfg(target_family: "wasm")
+pub fn gpu_offscreen_capture_kind(_driver_kind: i32) -> CaptureKind { return CaptureKind.GpuWebGpuOffscreen }
+
+@cfg(target_os: "linux")
+pub fn gpu_offscreen_capture_kind(_driver_kind: i32) -> CaptureKind { return CaptureKind.GpuWarpOffscreen }
+
+pub fn resolve_capture_backend(backend: CaptureBackend) -> Result[CaptureBackend, CaptureHonestyError] {
+    let gpu_available = probe_gpu_offscreen_available()
+    let requested_evidence = if backend == .GpuOffscreen ||
+        (backend == .Auto && gpu_available) {
+        EvidenceCaptureKind.GpuOffscreen
+    } else {
+        EvidenceCaptureKind.SoftwareReference
+    }
+    let mut islands = Vec[NativeIslandHole].new()
+    let resolved_evidence = verify_capture_evidence_kind(
+        requested_evidence, true, gpu_available, false, move islands,
+    ) catch err { return Err(err) }
+    return if resolved_evidence == EvidenceCaptureKind.GpuOffscreen {
+        Ok(CaptureBackend.GpuOffscreen)
+    } else {
+        Ok(CaptureBackend.SoftwareReference)
+    }
+}
+
+fn frame_with_provenance(
+    canvas: RgbaCanvas,
+    render_us: i64,
+    requested: CaptureBackend,
+    resolved: CaptureBackend,
+    actual: CaptureKind,
+) -> OffscreenFrame {
+    return OffscreenFrame {
+        width: canvas.width,
+        height: canvas.height,
+        rgba: move canvas.pixels,
+        capture_kind: actual,
+        requested_backend: requested,
+        resolved_backend: resolved,
+        actual_kind: actual,
+        render_us: render_us,
+    }
+}
+
+pub fn capture_offscreen_frame_start(
     config: OffscreenConfig,
     canvas: RgbaCanvas,
     render_us: i64,
-) -> OffscreenFrame {
-    if config.backend == .SoftwareReference || !probe_gpu_offscreen_available() {
-        return OffscreenFrame { width: canvas.width,
-            height: canvas.height,
-            rgba: move canvas.pixels,
-            capture_kind: if config.backend == .GpuOffscreen { CaptureKind.SoftwareFallbackFromGpu } else { CaptureKind.SoftwareReference },
+    mut scratch: FrameScratch,
+) -> Result[OffscreenCapturePending, CaptureHonestyError] {
+    let resolved_backend = resolve_capture_backend(config.backend) catch err { return Err(err) }
+    if resolved_backend == CaptureBackend.GpuOffscreen {
+        if config.tape_ptr == 0 || config.tape_len == 0 {
+            if config.backend == CaptureBackend.Auto {
+                return Ok(OffscreenCapturePending {
+                    config: move config,
+                    canvas: move canvas,
+                    scratch: move scratch,
+                    render_us: render_us,
+                    ticket: 0,
+                    resolved_backend: CaptureBackend.SoftwareReference,
+                    fallback_to_software: true,
+                })
+            }
+            return Err(CaptureHonestyError.GpuReplayFailed)
+        }
+        let ticket = pal_gpu_offscreen_replay_rgba_start(
+            canvas.pixels.ptr_addr(),
+            builtin.lossy_to[u32](canvas.width),
+            builtin.lossy_to[u32](canvas.height),
+            builtin.lossy_to[u32](canvas.width * 4),
+            config.tape_ptr, config.tape_len,
+            config.anim_slots_ptr, config.slot_count,
+            config.clip_rects_ptr, config.clip_count, config.clear_clips,
+        )
+        if ticket <= 0 {
+            if config.backend == CaptureBackend.Auto {
+                return Ok(OffscreenCapturePending {
+                    config: move config,
+                    canvas: move canvas,
+                    scratch: move scratch,
+                    render_us: render_us,
+                    ticket: 0,
+                    resolved_backend: CaptureBackend.SoftwareReference,
+                    fallback_to_software: true,
+                })
+            }
+            return Err(CaptureHonestyError.GpuReplayFailed)
+        }
+        return Ok(OffscreenCapturePending {
+            config: move config,
+            canvas: move canvas,
+            scratch: move scratch,
             render_us: render_us,
+            ticket: ticket,
+            resolved_backend: resolved_backend,
+            fallback_to_software: false,
+        })
+    }
+    return Ok(OffscreenCapturePending {
+        config: move config,
+        canvas: move canvas,
+        scratch: move scratch,
+        render_us: render_us,
+        ticket: 0,
+        resolved_backend: CaptureBackend.SoftwareReference,
+        fallback_to_software: false,
+    })
+}
+
+pub fn capture_offscreen_frame_poll(
+    mut pending: OffscreenCapturePending,
+) -> Result[OffscreenCapturePoll, CaptureHonestyError] {
+    if pending.ticket > 0 {
+        let poll_result = pal_gpu_offscreen_replay_rgba_poll(pending.ticket)
+        if poll_result == WEB_PAL_PENDING {
+            return Ok(OffscreenCapturePoll.Pending(move pending))
+        }
+        if poll_result != WEB_PAL_OK {
+            if !pending.fallback_to_software && pending.config.backend != CaptureBackend.Auto {
+                return Err(CaptureHonestyError.GpuReplayFailed)
+            }
+            pending.fallback_to_software = true
+            pending.resolved_backend = CaptureBackend.SoftwareReference
         }
     }
-    return capture_software_canvas(move canvas, render_us)
+    pending.scratch.end_frame()
+    let actual = if pending.fallback_to_software {
+        CaptureKind.SoftwareFallbackFromGpu
+    } else if pending.resolved_backend == CaptureBackend.GpuOffscreen {
+        gpu_offscreen_capture_kind(pal_gpu_offscreen_driver_kind())
+    } else {
+        CaptureKind.SoftwareReference
+    }
+    return Ok(OffscreenCapturePoll.Complete(frame_with_provenance(
+        move pending.canvas,
+        pending.render_us,
+        pending.config.backend,
+        pending.resolved_backend,
+        actual,
+    )))
 }

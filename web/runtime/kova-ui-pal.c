@@ -4,6 +4,7 @@
  *
  * Supplies freestanding WebAssembly import trampolines strictly for:
  *   - "kova:web_pal" : Frozen v1 self-drawn Web PAL (contracts/web-drawn/web-pal-v1.json)
+ *   - "kova:web_gpu_offscreen" : WebGPU offscreen ticket bridge
  *
  * Zero "env", "wasi_snapshot_preview1", "wasi_unstable", or "emscripten" imports.
  */
@@ -11,6 +12,8 @@
 #include <stdint.h>
 
 #define WEB_PAL_IMPORT(symbol) __attribute__((import_module("kova:web_pal"), import_name(#symbol)))
+#define WEB_GPU_OFFSCREEN_IMPORT(symbol) \
+    __attribute__((import_module("kova:web_gpu_offscreen"), import_name(#symbol)))
 
 /* ---- "kova:web_pal" v1 namespace (35 frozen imports) ---- */
 
@@ -272,6 +275,35 @@ WEB_PAL_IMPORT(web_pal_vax_clear)
 extern int32_t wp_vax_clear(int64_t handle);
 int32_t web_pal_vax_clear(int64_t handle) {
     return wp_vax_clear(handle);
+}
+
+/* ---- Dedicated WebGPU offscreen ticket namespace ---- */
+WEB_GPU_OFFSCREEN_IMPORT(web_gpu_offscreen_replay_rgba_ticket)
+extern int32_t wgo_replay_rgba_ticket(
+    int32_t rgba, int32_t width, int32_t height, int32_t stride,
+    int32_t tape_bytes, int32_t tape_len,
+    int32_t anim_slots, int32_t slot_count,
+    int32_t clip_rects, int32_t clip_count, int32_t clear_clips);
+int32_t web_gpu_offscreen_replay_rgba_ticket(
+    int32_t rgba, int32_t width, int32_t height, int32_t stride,
+    int32_t tape_bytes, int32_t tape_len,
+    int32_t anim_slots, int32_t slot_count,
+    int32_t clip_rects, int32_t clip_count, int32_t clear_clips) {
+    return wgo_replay_rgba_ticket(
+        rgba, width, height, stride, tape_bytes, tape_len,
+        anim_slots, slot_count, clip_rects, clip_count, clear_clips);
+}
+
+WEB_GPU_OFFSCREEN_IMPORT(web_gpu_offscreen_poll)
+extern int32_t wgo_poll(int32_t ticket);
+int32_t web_gpu_offscreen_poll(int32_t ticket) {
+    return wgo_poll(ticket);
+}
+
+WEB_GPU_OFFSCREEN_IMPORT(web_gpu_offscreen_release)
+extern void wgo_release(int32_t ticket);
+void web_gpu_offscreen_release(int32_t ticket) {
+    wgo_release(ticket);
 }
 
 /* ---- Freestanding Wasm linear-heap allocator forwarding (zero OS imports) ---- */

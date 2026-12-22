@@ -267,6 +267,7 @@ add_library(kova_ui STATIC
     "${KOVA_UNICODE_UAX_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
+    src/pal/gpu_offscreen.cpp
     src/pal/native_host_contract.cpp
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
@@ -286,15 +287,16 @@ if(ZLIB_FOUND)
     endif()
 endif()
 if(_kova_canvas_backend STREQUAL "d2d")
-    target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
+    target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp src/pal/gpu_offscreen_d3d11.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
-        PRIVATE Threads::Threads d2d1 dwrite windowscodecs ole32 user32 gdi32 dwmapi ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads d2d1 d3dcompiler dwrite windowscodecs ole32 user32 gdi32 dwmapi ${CMAKE_DL_LIBS})
 elseif(APPLE)
-    target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm)
+    target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm src/pal/gpu_offscreen_metal.mm)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(src/pal/gpu_offscreen_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
-        PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" "-framework Metal" ${CMAKE_DL_LIBS})
 else()
     target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_pango.cpp)
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"

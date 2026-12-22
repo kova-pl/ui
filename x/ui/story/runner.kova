@@ -4,7 +4,8 @@ package x.ui.story.runner
 import std.collections.{Vec}
 import std.fmt.{Buf}
 import std.fs.{OsFs}
-import std.text.{byte_slice, contains, starts_with}
+import std.process.{Cmd, env_get}
+import std.text.{byte_slice, contains, starts_with, trim_ascii}
 import x.ui.story.catalog.{
     CATALOG_HEIGHT,
     CATALOG_WIDTH,
@@ -24,7 +25,20 @@ import x.ui.story.codec.{
     encode_png_rgba,
     render_diff_heatmap_rgba,
 }
-import x.ui.story.offscreen.{CaptureBackend, probe_gpu_offscreen_available}
+import x.ui.story.offscreen.{
+    CaptureBackend,
+    CaptureKind,
+    OffscreenFrame,
+    OffscreenConfig,
+    OffscreenCapturePoll,
+    capture_offscreen_frame_poll,
+    capture_offscreen_frame_start,
+}
+import x.infra.headless.capture_provenance.{CaptureHonestyError}
+import x.infra.render.frame_arena.{FrameScratch, FrameScratchConfig}
+import x.infra.render.tape.{PaintRect, RenderTape}
+import x.ui.story.offscreen.{resolve_capture_backend}
+import x.pal.sys.{kova_pal_sleep_ms}
 import x.ui.story.report_html.{build_verification_html}
 import x.ui.story.report_json.{build_evidence_manifest_json, build_summary_json}
 import x.ui.story.report_model.{
@@ -69,10 +83,24 @@ impl StudioVerifyConfig {
             channel_tolerance: 2,
             out_dir: ".",
             baseline_dir: ".",
-            build_commit: "983cf06c",
+            build_commit: resolve_build_commit(),
             build_timestamp: "2026-12-20T12:25:00Z",
         }
     }
+}
+
+fn resolve_build_commit() -> String {
+    if let Some(commit) = env_get("KOVA_BUILD_COMMIT") {
+        let clean = trim_ascii(commit)
+        if clean != "" { return clean }
+    }
+    let cmd = Cmd.new("git") catch { return "unknown" }
+    let out = cmd.arg("rev-parse").arg("HEAD").output() catch { return "unknown" }
+    defer { out.destroy() }
+    if !out.success() { return "unknown" }
+    let commit = out.stdout_str() catch { return "unknown" }
+    let clean = trim_ascii(commit)
+    return if clean == "" { "unknown" } else { clean }
 }
 
 pub struct StudioVerifyOutput {
@@ -181,11 +209,46 @@ fn copy_spec_tags(mut report: ReportStory, tags: []String) -> void {
     }
 }
 
-fn resolve_gpu_capture_kind(backend: CaptureBackend) -> ReportCaptureKind {
-    if backend == CaptureBackend.GpuOffscreen && !probe_gpu_offscreen_available() {
-        return ReportCaptureKind.SoftwareFallbackFromGpu
+fn report_capture_kind(kind: CaptureKind) -> ReportCaptureKind {
+    return match kind {
+        .GpuMetalOffscreen => ReportCaptureKind.GpuMetalOffscreen,
+        .GpuD3d11Offscreen => ReportCaptureKind.GpuD3d11Offscreen,
+        .GpuWarpOffscreen => ReportCaptureKind.GpuWarpOffscreen,
+        .GpuWebGpuOffscreen => ReportCaptureKind.GpuWebGpuOffscreen,
+        .SoftwareFallbackFromGpu => ReportCaptureKind.SoftwareFallbackFromGpu,
+        _ => ReportCaptureKind.SoftwareReference,
     }
-    return ReportCaptureKind.SoftwareReference
+}
+
+fn gpu_capture_error_message(err: CaptureHonestyError) -> String {
+    return match err {
+        .GpuUnavailableForGpuOffscreen => "GPU offscreen capture is unavailable",
+        .GpuReplayFailed => "GPU offscreen replay failed",
+        .SemanticOnlyHasNoPixels => "GPU offscreen capture has no pixel export",
+        .BackwardClockStep => "GPU offscreen capture clock moved backwards",
+        .WindowServerUnavailableForRealNative => "GPU offscreen capture window server is unavailable",
+        .UnrenderedNativeIslandsForbidRealNative => "GPU offscreen capture contains unrendered native islands",
+    }
+}
+
+fn gpu_capture_failure_story(spec: StorySpec, err: CaptureHonestyError) -> ReportStory {
+    let mut report = ReportStory.new(
+        spec.id,
+        spec.group,
+        spec.title,
+        spec.description,
+        ReportStatus.Fail,
+        ReportCaptureKind.GpuRequestedFailed,
+    )
+    report.cli_command = "kova-studio --story \"" + spec.id + "\""
+    copy_spec_tags(mut report, spec.tags.as_slice())
+    report.add_diagnostic(ReportDiagnostic {
+        code: "GPU_CAPTURE_FAILED",
+        severity: "error",
+        message: gpu_capture_error_message(err),
+        node_key: "gpu.capture",
+    })
+    return report
 }
 
 fn build_apng_play_clip(
@@ -586,8 +649,110 @@ fn assemble_agent_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportSt
     return report
 }
 
+// The software story renderer is the source of truth for the GPU replay input.
+// Encode each horizontal run so every visible pixel, including text and line
+// primitives, is represented in the RenderTape consumed by the PAL.
+fn render_canvas_tape(canvas: RgbaCanvas) -> RenderTape {
+    let mut tape = RenderTape.new()
+    let mut y: i64 = 0
+    while y < canvas.height {
+        let mut x: i64 = 0
+        while x < canvas.width {
+            let base = (y * canvas.width + x) * 4
+            let r = canvas.pixels[base]
+            let g = canvas.pixels[base + 1]
+            let b = canvas.pixels[base + 2]
+            let a = canvas.pixels[base + 3]
+            let color = (builtin.to[u32](r) << 24) |
+                (builtin.to[u32](g) << 16) |
+                (builtin.to[u32](b) << 8) |
+                builtin.to[u32](a)
+            let mut run: i64 = 1
+            while x + run < canvas.width {
+                let next = (y * canvas.width + x + run) * 4
+                if canvas.pixels[next] != r || canvas.pixels[next + 1] != g ||
+                    canvas.pixels[next + 2] != b || canvas.pixels[next + 3] != a {
+                    break
+                }
+                run += 1
+            }
+            let _ = tape.fill_rect(PaintRect {
+                x: builtin.lossy_to[f32](x),
+                y: builtin.lossy_to[f32](y),
+                width: builtin.lossy_to[f32](run),
+                height: 1.0,
+                color_rgba: color,
+                corner_radius: 0.0,
+            }) catch {
+                return RenderTape.new()
+            }
+            x += run
+        }
+        y += 1
+    }
+    return tape
+}
+
 fn assemble_gpu_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportStory {
-    let cap_kind = resolve_gpu_capture_kind(config.backend)
+    let tape_canvas = render_story_variant(spec.id, true)
+    let mut tape = render_canvas_tape(move tape_canvas)
+    let mut scratch = FrameScratch.new(FrameScratchConfig {})
+    scratch.begin_frame()
+    let tape_len_i64 = tape.record_into_scratch(mut scratch) catch {
+        scratch.destroy()
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
+    let tape_ptr = scratch.ptr_at(0)
+    if tape_ptr == 0 || tape_len_i64 <= 0 {
+        scratch.destroy()
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
+    let mut pending = capture_offscreen_frame_start(
+        OffscreenConfig {
+            backend: config.backend,
+            width: CATALOG_WIDTH,
+            height: CATALOG_HEIGHT,
+            jpeg_quality: config.jpeg_quality,
+            generate_apng: false,
+            channel_tolerance: config.channel_tolerance,
+            tape_ptr: tape_ptr,
+            tape_len: builtin.lossy_to[usize](tape_len_i64),
+        },
+        render_story_variant(spec.id, true),
+        184,
+        move scratch,
+    ) catch err {
+        return gpu_capture_failure_story(spec, err)
+    }
+    let mut poll_count = 0
+    let mut capture_complete = false
+    let mut captured_frame: Option[OffscreenFrame] = None
+    while poll_count < 120 {
+        let polled = capture_offscreen_frame_poll(mut pending) catch err {
+            return gpu_capture_failure_story(spec, err)
+        }
+        match polled {
+            OffscreenCapturePoll.Complete(frame) => {
+                captured_frame = Some(frame)
+                capture_complete = true
+                break
+            }
+            OffscreenCapturePoll.Pending(next_pending) => {
+                pending = move next_pending
+                kova_pal_sleep_ms(1)
+                poll_count += 1
+            }
+        }
+    }
+    if !capture_complete {
+        pending.destroy()
+        return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed)
+    }
+    let captured = match captured_frame {
+        Some(frame) => frame,
+        None => return gpu_capture_failure_story(spec, CaptureHonestyError.GpuReplayFailed),
+    }
+    let cap_kind = report_capture_kind(captured.actual_kind)
     let mut report = ReportStory.new(
         spec.id,
         spec.group,
@@ -607,19 +772,11 @@ fn assemble_gpu_story(spec: StorySpec, config: StudioVerifyConfig) -> ReportStor
         warning_count: 0,
         error_count: 0,
     }
-    if cap_kind == ReportCaptureKind.SoftwareFallbackFromGpu {
-        report.add_diagnostic(ReportDiagnostic {
-            code: "W1305",
-            severity: "info",
-            message: "Hardware GPU offscreen surface unavailable; honestly recorded as SoftwareFallbackFromGpu.",
-            node_key: "gpu.viewport",
-        })
-    }
     report.add_ax_node(ReportAxNode { stable_key: "gpu.viewport", role: "Canvas", label: "Shader Gradient & Wireframe Viewport", value: "60 FPS · 1280 verts", depth: 0, x: 22.0, y: 42.0, w: 266.0, h: 176.0 })
     report.add_ax_node(ReportAxNode { stable_key: "gpu.hud", role: "Status", label: "Frame Pass Readout", value: "PASS 1/1 | 60 FPS", depth: 1, x: 30.0, y: 50.0, w: 114.0, h: 18.0 })
     report.add_ax_node(ReportAxNode { stable_key: "gpu.metrics", role: "Region", label: "GPU Frame-Time Histogram", value: "8.4 ms / 16.6 ms budget", depth: 1, x: 298.0, y: 42.0, w: 98.0, h: 176.0 })
 
-    let dark_canvas = render_story_variant(spec.id, true)
+    let dark_canvas = RgbaCanvas { width: captured.width, height: captured.height, pixels: move captured.rgba }
     let poster_png = png_payload(dark_canvas.pixels.as_slice(), dark_canvas.width, dark_canvas.height, "assets/gpu-poster.png")
     report.add_variant(build_variant(move dark_canvas, "gpu-dark", "Dark / Obsidian Shader Viewport", "dark", "running", "gpu-dark", config.jpeg_quality))
     report.add_variant(build_variant(render_story_variant(spec.id, false), "gpu-light", "Light / Alabaster Shader Viewport", "light", "running", "gpu-light", config.jpeg_quality))
@@ -689,14 +846,31 @@ pub fn suite_for_catalog(config: StudioVerifyConfig) -> ReportSuite {
         config.build_commit,
         config.build_timestamp,
         "feat/ui-studio-v1",
-        "pure-kova · SoftwareReference",
+        "pure-kova",
     )
     let sel = selected.as_slice()
     let mut i: i64 = 0
+    let mut has_gpu = false
+    let mut has_software = false
     while i < sel.len() {
         let report = assemble_story(sel[i], config)
+        match report.capture_kind {
+            ReportCaptureKind.GpuMetalOffscreen => { has_gpu = true },
+            ReportCaptureKind.GpuD3d11Offscreen => { has_gpu = true },
+            ReportCaptureKind.GpuWarpOffscreen => { has_gpu = true },
+            ReportCaptureKind.GpuWebGpuOffscreen => { has_gpu = true },
+            ReportCaptureKind.GpuRequestedFailed => { has_gpu = true },
+            _ => { has_software = true },
+        }
         suite.add_story(move report)
         i += 1
+    }
+    if suite.stories.len() > 0 {
+        if has_gpu && has_software {
+            suite.platform = "pure-kova · mixed GPU and software"
+        } else {
+            suite.platform = "pure-kova · " + suite.stories[0].capture_kind.as_str()
+        }
     }
     return suite
 }
@@ -759,6 +933,11 @@ pub fn verify_catalog(config: StudioVerifyConfig) -> StudioVerifyOutput {
         fail_count: fail_count,
         new_count: new_count,
     }
+}
+
+pub fn verify_catalog_honest(config: StudioVerifyConfig) -> Result[StudioVerifyOutput, CaptureHonestyError] {
+    let _ = resolve_capture_backend(config.backend) catch err { return Err(err) }
+    return Ok(verify_catalog(config))
 }
 
 // ---------------------------------------------------------------------------

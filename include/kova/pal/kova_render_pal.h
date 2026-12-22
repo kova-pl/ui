@@ -61,6 +61,13 @@ bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const ui
 bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips);
+/* Real GPU offscreen capture. A false probe means the caller must not label a
+ * GPU request as a GPU capture. The replay function reads back RGBA8 pixels
+ * only after the GPU replay has completed. */
+bool kova_pal_gpu_offscreen_probe(void);
+bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
+    const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
+    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips);
 uint8_t* kova_pal_decode_image_rgba(const uint8_t* encoded, size_t encoded_len, uint32_t* out_w, uint32_t* out_h);
 uint8_t* kova_pal_encode_webp_rgba(const uint8_t* rgba, uint32_t width, uint32_t height, size_t* out_len);
 #ifdef __cplusplus
