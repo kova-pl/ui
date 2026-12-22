@@ -48,23 +48,40 @@ def double_track_errors(repo: Path, cfg: dict) -> list[str]:
                     f"{path.relative_to(repo)}"
                 )
 
+    versioned_allowlist = set(ratchet.get("legacy_file_allowlist", ()))
+    duplicate_allowlist = {
+        frozenset(paths) for paths in ratchet.get("duplicate_path_sets", ())
+    }
+    files: list[Path] = []
     for root in roots:
-        if not root.exists():
-            continue
-        for path in sorted(p for p in root.rglob("*") if p.is_file()):
-            stem = path.stem
-            base_stem = next(
-                (stem[: -len(suffix)] for suffix in forbidden_suffixes if stem.endswith(suffix)),
-                None,
-            )
-            if base_stem is None:
-                continue
-            legacy = path.with_name(base_stem + path.suffix)
-            if legacy.is_file():
+        if root.exists():
+            files.extend(p for p in root.rglob("*") if p.is_file())
+
+    by_stem: dict[str, list[Path]] = {}
+    for path in sorted(files):
+        relative = str(path.relative_to(repo))
+        stem = path.stem
+        if any(stem.endswith(suffix) for suffix in forbidden_suffixes):
+            if relative not in versioned_allowlist:
                 errors.append(
-                    f"G2 zero-double-track violation: {path.relative_to(repo)} "
-                    f"coexists with legacy {legacy.relative_to(repo)}"
+                    f"G2 zero-double-track violation: new standalone versioned file {relative}"
                 )
+        core_stem = next(
+            (stem[: -len(suffix)] for suffix in forbidden_suffixes if stem.endswith(suffix)),
+            stem,
+        )
+        by_stem.setdefault(core_stem, []).append(path)
+
+    for core_stem, paths in sorted(by_stem.items()):
+        directories = {path.parent for path in paths}
+        if len(directories) < 2:
+            continue
+        relative_paths = frozenset(str(path.relative_to(repo)) for path in paths)
+        if relative_paths not in duplicate_allowlist:
+            rendered = ", ".join(sorted(relative_paths))
+            errors.append(
+                f"G3 zero-double-track violation: duplicate core stem {core_stem!r} across directories ({rendered})"
+            )
     return errors
 
 
