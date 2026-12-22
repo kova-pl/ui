@@ -3014,6 +3014,12 @@ export function createWebSurfaceManager(options = {}) {
     },
   }
 
+  const webGpuOffscreenImports = {
+    web_gpu_offscreen_replay_rgba_ticket: (...args) =>
+      webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(...args),
+    web_gpu_offscreen_poll: (ticket) => webPalImports.web_pal_gpu_offscreen_poll(ticket),
+  }
+
   return {
     queryCapabilities,
     prewarm: () => initGpuBackend(),
@@ -3028,6 +3034,7 @@ export function createWebSurfaceManager(options = {}) {
     destroySurface,
     getSurface: (handle) => lookupSurface(handle),
     webPalImports,
+    webGpuOffscreenImports,
     get gpuEpoch() { return gpuEpoch },
     dispose() {
       if (disposed) return
