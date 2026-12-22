@@ -2631,6 +2631,7 @@ struct RetainedCacheEntry {
     text_len: i64,
     span_sig: u64,
     box_sig: u64,
+    strut_sig: u64,
     handle: usize,
     prev_lru: i64,
     next_lru: i64,
@@ -2642,6 +2643,12 @@ struct TransientSlot {
     occupied: u32,
     revision: u32,
     width_bits: u32,
+    key_hash: u64,
+    key_hash2: u64,
+    text_len: i64,
+    span_sig: u64,
+    box_sig: u64,
+    strut_sig: u64,
     handle: usize,
 }
 
@@ -2661,6 +2668,7 @@ struct ParagraphLayoutCacheRaw {
     backend_det: u32,
     entries: Vec[RetainedCacheEntry],
     ring: Vec[TransientSlot],
+    retired: Vec[usize],
     buckets: Vec[i64],
     stats: ParagraphLayoutCacheStats,
 }
@@ -2704,11 +2712,23 @@ fn tl_pin_handle(handle: usize) -> void {
     }
 }
 
+fn tl_compute_strut_sig(strut: StrutMetrics) -> u64 {
+    if !strut.enabled { return 0 }
+    let asc = builtin.to[u64](builtin.bitcast[u32](strut.min_ascent))
+    let desc = builtin.to[u64](builtin.bitcast[u32](strut.min_descent))
+    let mut h: u64 = 14695981039346656037
+    h = (h ^ 1).wrapping_mul(1099511628211)
+    h = (h ^ asc).wrapping_mul(1099511628211)
+    h = (h ^ desc).wrapping_mul(1099511628211)
+    return if h == 0 { 1 } else { h }
+}
+
 fn tl_compute_spans_boxes_sig(spans: []TextSpan, boxes: []InlineBoxSpec, strut: StrutMetrics) -> (u64, u64) {
     let mut ssig: u64 = if strut.enabled {
         (builtin.to[u64](builtin.bitcast[u32](strut.min_ascent)) << 32) |
         builtin.to[u64](builtin.bitcast[u32](strut.min_descent))
     } else { 14695981039346656037 }
+    ssig = (ssig ^ builtin.lossy_to[u64](spans.len())).wrapping_mul(1099511628211)
     let mut i: i64 = 0
     while i < spans.len() {
         let s = spans[i]
@@ -2720,6 +2740,7 @@ fn tl_compute_spans_boxes_sig(spans: []TextSpan, boxes: []InlineBoxSpec, strut: 
         i = i + 1
     }
     let mut bsig: u64 = 5381
+    bsig = (bsig ^ builtin.lossy_to[u64](boxes.len())).wrapping_mul(33)
     let mut j: i64 = 0
     while j < boxes.len() {
         let b = boxes[j]
@@ -2768,6 +2789,7 @@ fn tl_insert_cache_retained(
     w_bits: u32,
     ssig: u64,
     bsig: u64,
+    stsig: u64,
     handle: usize,
 ) -> void {
     if raw.capacity <= 0 { return }
@@ -2781,7 +2803,7 @@ fn tl_insert_cache_retained(
         if old.occupied != 0 {
             tl_bucket_unlink(mut raw, target_idx, old.key_hash)
             if old.handle != 0 {
-                tl_free_paragraph_handle(old.handle, true)
+                raw.retire_gracefully(old.handle)
             }
         }
         raw.stats.retained_evictions = raw.stats.retained_evictions + 1
@@ -2801,6 +2823,7 @@ fn tl_insert_cache_retained(
         text_len: tlen,
         span_sig: ssig,
         box_sig: bsig,
+        strut_sig: stsig,
         handle: handle,
         prev_lru: -1,
         next_lru: raw.lru_head,
@@ -2833,7 +2856,18 @@ impl ParagraphLayoutCache {
         if raw_ptr == 0 { return ParagraphLayoutCache { handle: 0 } }
         let mut ring = Vec[TransientSlot].with_capacity(TRANSIENT_PARAGRAPH_RING_CAP)
         for i in 0..TRANSIENT_PARAGRAPH_RING_CAP {
-            ring.push(TransientSlot { occupied: 0, revision: 0, width_bits: 0, handle: 0 })
+            ring.push(TransientSlot {
+                occupied: 0,
+                revision: 0,
+                width_bits: 0,
+                key_hash: 0,
+                key_hash2: 0,
+                text_len: 0,
+                span_sig: 0,
+                box_sig: 0,
+                strut_sig: 0,
+                handle: 0,
+            })
         }
         let mut buckets = Vec[i64].with_capacity(RETAINED_HASH_BUCKETS)
         for i in 0..RETAINED_HASH_BUCKETS { buckets.push(-1) }
@@ -2845,6 +2879,7 @@ impl ParagraphLayoutCache {
             backend_det: match backend { .Native => 0, .Deterministic => 1 },
             entries: Vec[RetainedCacheEntry].with_capacity(cap),
             ring: move ring,
+            retired: Vec[usize].new(),
             buckets: move buckets,
             stats: ParagraphLayoutCacheStats {},
         }
@@ -2867,7 +2902,12 @@ impl ParagraphLayoutCache {
     pub fn retained_hits(self) -> u64 { return self.stats().retained_hits }
     pub fn retained_misses(self) -> u64 { return self.stats().retained_misses }
     pub fn retained_evictions(self) -> u64 { return self.stats().retained_evictions }
+    pub fn transient_hits(self) -> u64 { return self.stats().transient_hits }
     pub fn transient_shapes(self) -> u64 { return self.stats().transient_shapes }
+    pub fn retired_len(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        return unsafe { (*self.state()).retired.len() }
+    }
 
     @io
     pub fn destroy(self) -> void {
@@ -2898,6 +2938,27 @@ impl ParagraphLayoutCache {
 
 impl ParagraphLayoutCacheRaw {
     @io
+    fn retire_gracefully(mut self, old_handle: usize) -> void {
+        if old_handle == 0 { return }
+        if self.retired.len() >= RETIRED_PARAGRAPH_GRACE_CAP {
+            let victim = self.retired.index_get(0)
+            if victim != 0 {
+                tl_free_paragraph_handle(victim, true)
+            }
+            let last = self.retired.len() - 1
+            let mut k: i64 = 0
+            while k < last {
+                let next_h = self.retired.index_get(k + 1)
+                let _ = self.retired.set(k, next_h)
+                k = k + 1
+            }
+            let _ = self.retired.set(last, old_handle)
+        } else {
+            self.retired.push(old_handle)
+        }
+    }
+
+    @io
     fn clear(mut self) -> void {
         let mut i: i64 = 0
         while i < self.count {
@@ -2910,6 +2971,13 @@ impl ParagraphLayoutCacheRaw {
             let sl = self.ring.index_get(r)
             if sl.occupied != 0 && sl.handle != 0 { tl_free_paragraph_handle(sl.handle, true) }
             r = r + 1
+        }
+        let mut oi: i64 = 0
+        let old_len = self.retired.len()
+        while oi < old_len {
+            let h = self.retired.index_get(oi)
+            if h != 0 { tl_free_paragraph_handle(h, true) }
+            oi = oi + 1
         }
     }
 
@@ -2927,8 +2995,16 @@ impl ParagraphLayoutCacheRaw {
         return match tier {
             .TransientStream(revision, slot_hint) => {
                 let slot_idx = builtin.to[i64](slot_hint) % TRANSIENT_PARAGRAPH_RING_CAP
+                let thash = fnv1a_text_hash(text)
+                let thash2 = tl_djb2_text_hash(text)
+                let tlen = byte_len(text)
+                let (ssig, bsig) = tl_compute_spans_boxes_sig(spans, boxes, strut)
+                let stsig = tl_compute_strut_sig(strut)
                 let cur = self.ring.index_get(slot_idx)
-                if cur.occupied != 0 && cur.revision == revision && cur.width_bits == w_bits && cur.handle != 0 {
+                if cur.occupied != 0 && cur.revision == revision && cur.width_bits == w_bits &&
+                   cur.key_hash == thash && cur.key_hash2 == thash2 && cur.text_len == tlen &&
+                   cur.span_sig == ssig && cur.box_sig == bsig && cur.strut_sig == stsig &&
+                   cur.handle != 0 {
                     self.stats.transient_hits = self.stats.transient_hits + 1
                     return Ok(ShapedParagraph { handle: cur.handle })
                 }
@@ -2936,11 +3012,19 @@ impl ParagraphLayoutCacheRaw {
                     return Err(err)
                 }
                 tl_pin_handle(para.handle)
-                if cur.occupied != 0 && cur.handle != 0 { tl_free_paragraph_handle(cur.handle, true) }
+                if cur.occupied != 0 && cur.handle != 0 {
+                    self.retire_gracefully(cur.handle)
+                }
                 let _ = self.ring.set(slot_idx, TransientSlot {
                     occupied: 1,
                     revision: revision,
                     width_bits: w_bits,
+                    key_hash: thash,
+                    key_hash2: thash2,
+                    text_len: tlen,
+                    span_sig: ssig,
+                    box_sig: bsig,
+                    strut_sig: stsig,
                     handle: para.handle,
                 })
                 self.stats.transient_shapes = self.stats.transient_shapes + 1
@@ -2951,11 +3035,12 @@ impl ParagraphLayoutCacheRaw {
                 let thash2 = if pre_hash != 0 { pre_hash ^ 0x9e3779b97f4a7c15 } else { tl_djb2_text_hash(text) }
                 let tlen = byte_len(text)
                 let (ssig, bsig) = tl_compute_spans_boxes_sig(spans, boxes, strut)
+                let stsig = tl_compute_strut_sig(strut)
                 let mut cur_idx = self.buckets.index_get(tl_bucket_index(thash))
                 while cur_idx >= 0 {
                     let e = self.entries.index_get(cur_idx)
                     if e.occupied != 0 && e.key_hash == thash && e.key_hash2 == thash2 && e.text_len == tlen &&
-                       e.width_bits == w_bits && e.span_sig == ssig && e.box_sig == bsig {
+                       e.width_bits == w_bits && e.span_sig == ssig && e.box_sig == bsig && e.strut_sig == stsig {
                         self.stats.retained_hits = self.stats.retained_hits + 1
                         tl_promote_cache_lru(mut self, cur_idx)
                         return Ok(ShapedParagraph { handle: e.handle })
@@ -2968,7 +3053,7 @@ impl ParagraphLayoutCacheRaw {
                 }
                 if self.capacity == 0 { return Ok(para) }
                 tl_pin_handle(para.handle)
-                tl_insert_cache_retained(mut self, thash, thash2, tlen, w_bits, ssig, bsig, para.handle)
+                tl_insert_cache_retained(mut self, thash, thash2, tlen, w_bits, ssig, bsig, stsig, para.handle)
                 Ok(para)
             },
         }
