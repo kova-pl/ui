@@ -846,28 +846,32 @@ export function shapeParagraphHost(options) {
   // Greedy UAX #14 line wrapping keeping inline boxes & grapheme clusters atomic
   const rawLines = []
   let curLine = []
+  let curLineStartUtf16 = 0
   let curWidth = 0
   let lastBreakIdx = -1
 
   for (let i = 0; i < items.length; i++) {
     const it = items[i]
     if (it.kind === 'newline') {
-      rawLines.push(curLine)
+      rawLines.push({ items: curLine, utf16Start: curLineStartUtf16 })
       curLine = []
+      curLineStartUtf16 = it.utf16End
       curWidth = 0
       lastBreakIdx = -1
       continue
     }
     if (curLine.length > 0 && curWidth + it.width > maxWidth) {
       if (lastBreakIdx > 0) {
-        rawLines.push(curLine.slice(0, lastBreakIdx))
+        rawLines.push({ items: curLine.slice(0, lastBreakIdx), utf16Start: curLineStartUtf16 })
         const tail = curLine.slice(lastBreakIdx)
         curLine = tail
+        curLineStartUtf16 = tail.length > 0 ? tail[0].utf16Start : it.utf16Start
         curWidth = tail.reduce((acc, x) => acc + x.width, 0)
         lastBreakIdx = -1
       } else {
-        rawLines.push(curLine)
+        rawLines.push({ items: curLine, utf16Start: curLineStartUtf16 })
         curLine = []
+        curLineStartUtf16 = it.utf16Start
         curWidth = 0
         lastBreakIdx = -1
       }
@@ -883,7 +887,9 @@ export function shapeParagraphHost(options) {
       if (canBreak) lastBreakIdx = curLine.length
     }
   }
-  if (curLine.length > 0 || rawLines.length === 0) rawLines.push(curLine)
+  if (curLine.length > 0 || rawLines.length === 0) {
+    rawLines.push({ items: curLine, utf16Start: curLineStartUtf16 })
+  }
 
   const lines = []
   const cells = []
@@ -892,12 +898,13 @@ export function shapeParagraphHost(options) {
   let boundsW = 0
 
   for (let li = 0; li < rawLines.length; li++) {
-    const lineItems = rawLines[li]
+    const rawLine = rawLines[li]
+    const lineItems = rawLine.items
     let lineAsc = sizePx * 0.8
     let lineDesc = sizePx * 0.2
     let xCursor = 0
-    let u16Start = lineItems.length > 0 ? lineItems[0].utf16Start : text.length
-    let u16End = lineItems.length > 0 ? lineItems[lineItems.length - 1].utf16End : text.length
+    let u16Start = lineItems.length > 0 ? lineItems[0].utf16Start : rawLine.utf16Start
+    let u16End = lineItems.length > 0 ? lineItems[lineItems.length - 1].utf16End : rawLine.utf16Start
 
     for (let j = 0; j < lineItems.length; j++) {
       const it = lineItems[j]

@@ -95,6 +95,7 @@ export function createInputImeRouterMirror() {
         pointerCaptureNode: 0,
         heldPhysicalKey: 0,
         lastDispatchedSeq: 0,
+        lastTextSeq: 0,
         lastCommitSeq: 0,
         lastCommitChunk: '',
         totalDispatches: 0,
@@ -102,6 +103,13 @@ export function createInputImeRouterMirror() {
 
     const ok = value => ({ ok: true, value })
     const err = reason => ({ ok: false, reason })
+    const isPostCommitDuplicate = (eventSeq, text) => (
+        state.lastCommitSeq !== 0 &&
+        state.lastTextSeq === state.lastCommitSeq &&
+        eventSeq > state.lastCommitSeq &&
+        eventSeq > state.lastDispatchedSeq &&
+        text === state.lastCommitChunk
+    )
 
     return {
         state,
@@ -116,6 +124,7 @@ export function createInputImeRouterMirror() {
                 }
                 state.pointerCaptureNode = 0
                 state.heldPhysicalKey = 0
+                state.lastTextSeq = 0
                 state.lastCommitSeq = 0
                 state.lastCommitChunk = ''
                 state.focusGeneration += 1
@@ -138,6 +147,7 @@ export function createInputImeRouterMirror() {
             state.heldPhysicalKey = 0
             state.focusedNodeId = 0
             state.focusedIsDrawn = false
+            state.lastTextSeq = 0
             state.lastCommitSeq = 0
             state.lastCommitChunk = ''
             state.focusGeneration += 1
@@ -160,6 +170,7 @@ export function createInputImeRouterMirror() {
             if (eventSeq <= state.lastDispatchedSeq) return err(RouterRejectReason.DuplicateEventSequence)
             if (state.focusedNodeId === 0) return err(RouterRejectReason.NoFocusedTarget)
             state.lastDispatchedSeq = eventSeq
+            state.lastTextSeq = eventSeq
             state.totalDispatches += 1
             state.imePhase = ImePhase.ComposingPreedit
             state.preeditUtf8 = preedit
@@ -182,6 +193,7 @@ export function createInputImeRouterMirror() {
             if (eventSeq <= state.lastDispatchedSeq) return err(RouterRejectReason.DuplicateEventSequence)
             if (state.focusedNodeId === 0) return err(RouterRejectReason.NoFocusedTarget)
             state.lastDispatchedSeq = eventSeq
+            state.lastTextSeq = eventSeq
             state.lastCommitSeq = eventSeq
             state.lastCommitChunk = committed
             state.totalDispatches += 1
@@ -198,16 +210,13 @@ export function createInputImeRouterMirror() {
             if (origin === InputActorOrigin.SyntheticAgentCdp && state.imePhase === ImePhase.ComposingPreedit) {
                 return err(RouterRejectReason.ActiveImePreemptBlocked)
             }
-            if (
-                origin === InputActorOrigin.HumanInteractive &&
-                state.lastCommitSeq !== 0 &&
-                eventSeq === state.lastCommitSeq + 1 &&
-                text === state.lastCommitChunk
-            ) {
+            if (origin === InputActorOrigin.HumanInteractive && isPostCommitDuplicate(eventSeq, text)) {
                 state.lastDispatchedSeq = eventSeq
+                state.lastTextSeq = eventSeq
                 return err(RouterRejectReason.DuplicatePostCommitChar)
             }
             state.lastDispatchedSeq = eventSeq
+            state.lastTextSeq = eventSeq
             state.totalDispatches += 1
             state.committedUtf8 += text
             return ok(state.focusedNodeId)
@@ -233,6 +242,7 @@ export function createInputImeRouterMirror() {
             state.pointerCaptureNode = 0
             return ok(target)
         },
+        isPostCommitDuplicate,
     }
 }
 
@@ -428,11 +438,13 @@ export function createWebImeProxy(canvas, options = {}) {
             return
         }
         const text = typeof event.data === 'string' ? event.data : (textarea.value ?? '')
-        const selStart = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : 0
-        const selEnd = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : text.length
-        const underlineStart = selStart < selEnd ? selStart : 0
-        const underlineEnd = selStart < selEnd ? selEnd : text.length
-        const cursorUtf8Offset = utf16ToUtf8Offset(text, underlineEnd)
+        const selStart = typeof textarea.selectionStart === 'number' ? clamp(textarea.selectionStart, 0, text.length) : 0
+        const selEnd = typeof textarea.selectionEnd === 'number' ? clamp(textarea.selectionEnd, 0, text.length) : text.length
+        const hasSelectionRange = selStart < selEnd
+        const underlineStart = hasSelectionRange ? selStart : 0
+        const underlineEnd = hasSelectionRange ? selEnd : text.length
+        const cursorUtf16 = hasSelectionRange ? underlineEnd : selEnd
+        const cursorUtf8Offset = utf16ToUtf8Offset(text, cursorUtf16)
         const s = nextSeq()
         const res = router.beginOrUpdatePreedit(s, text, underlineStart, underlineEnd)
         onEvent({
