@@ -42,6 +42,7 @@ import x.ui.math_util.{
     min_i32 as io_i32_min,
 }
 import x.ui.hybrid.{
+    AcquiredFrame,
     BoundedSurfacePresenter,
     DamageRectPx,
     FullRepaintReason,
@@ -106,13 +107,20 @@ fn io_pack_rgba_floats(r: f32, g: f32, b: f32, a: f32) -> u32 {
     return (rb << 24) | (gb << 16) | (bb << 8) | ab
 }
 
+/// Porter-Duff source-over compositing in straight-alpha RGBA8 (`0xRRGGBBAA`).
 @pure
 @no_alloc
 @no_suspend
 pub fn blend_src_over_rgba8(dst: u32, src: u32) -> u32 {
     let sa = src & 255
-    if sa == 0 { return dst }
-    if sa == 255 { return src }
+    let da = dst & 255
+    if sa == 0 {
+        if da == 0 { return 0 }
+        return dst
+    }
+    if sa == 255 || da == 0 {
+        return src
+    }
     let inv_sa: u32 = 255 - sa
     let sr = (src >> 24) & 255
     let sg = (src >> 16) & 255
@@ -121,12 +129,25 @@ pub fn blend_src_over_rgba8(dst: u32, src: u32) -> u32 {
     let dr = (dst >> 24) & 255
     let dg = (dst >> 16) & 255
     let db = (dst >> 8) & 255
-    let da = dst & 255
 
-    let out_r = ((sr * sa + dr * inv_sa + 127) / 255) & 255
-    let out_g = ((sg * sa + dg * inv_sa + 127) / 255) & 255
-    let out_b = ((sb * sa + db * inv_sa + 127) / 255) & 255
-    let out_a = (sa + ((da * inv_sa + 127) / 255)) & 255
+    // Straight-alpha source-over:
+    //   out_a = sa + da * (1 - sa)
+    //   out_c = (sc * sa + dc * da * (1 - sa)) / out_a
+    // Scaled by 255 * 255 = 65025 so all intermediate products fit in u32 without overflow.
+    let w_src: u32 = sa * 255
+    let w_dst: u32 = da * inv_sa
+    let out_a_num: u32 = w_src + w_dst
+    if out_a_num == 0 {
+        return 0
+    }
+    let half_den: u32 = out_a_num / 2
+    let out_r = ((sr * w_src + dr * w_dst + half_den) / out_a_num) & 255
+    let out_g = ((sg * w_src + dg * w_dst + half_den) / out_a_num) & 255
+    let out_b = ((sb * w_src + db * w_dst + half_den) / out_a_num) & 255
+    let out_a = ((out_a_num + 127) / 255) & 255
+    if out_a == 0 {
+        return 0
+    }
     return (out_r << 24) | (out_g << 16) | (out_b << 8) | out_a
 }
 
@@ -584,11 +605,17 @@ impl IncrementalDifferentialOracle {
             DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
             DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
         ]
-        let clamped_n = if d_count > 8 { 8 } else { d_count }
-        let mut ci: i64 = 0
-        while ci < clamped_n {
-            r_buf[ci] = plan.damage_rects.index_get(ci)
-            ci = ci + 1
+        let mut rect_count: i64 = 0
+        if d_count > 8 {
+            r_buf[0] = DamageRectPx { x: 0, y: 0, width: w, height: h }
+            rect_count = 1
+        } else {
+            rect_count = d_count
+            let mut ci: i64 = 0
+            while ci < rect_count {
+                r_buf[ci] = plan.damage_rects.index_get(ci)
+                ci = ci + 1
+            }
         }
 
         let partial_px = rasterize_tape_slice_rects_rgba8(
@@ -596,14 +623,14 @@ impl IncrementalDifferentialOracle {
             w,
             h,
             bg_rgba8,
-            r_buf[0..clamped_n],
+            r_buf[0..rect_count],
         )
         let empty_solids: [0]u32 = []
         let sub_receipt = self.presenter.submit_frame(
             acq,
             (st.frames_verified + 1) * 16666667,
             plan.scroll_blit,
-            r_buf[0..clamped_n],
+            r_buf[0..rect_count],
             Some(move partial_px),
             empty_solids[0..0],
         )
@@ -683,10 +710,17 @@ impl IncrementalDifferentialOracle {
                 })
             },
             Err(err) => {
-                
-                return Err(err)
+                return Err(self.reclaim_failed_submit(acq, err))
             },
         }
+    }
+
+    /// Reclaims an acquired frame slot via the presenter's dropped/retire path when `submit_frame`
+    /// fails, always preserving the original `HybridError` even if cleanup itself fails.
+    @io
+    pub fn reclaim_failed_submit(self, acq: AcquiredFrame, err: HybridError) -> HybridError {
+        let _ = self.presenter.retire_frame(acq, 0, true)
+        return err
     }
 }
 

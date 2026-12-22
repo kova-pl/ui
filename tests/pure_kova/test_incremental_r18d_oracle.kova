@@ -1,0 +1,361 @@
+//! Regression tests for R18-D PR-04:
+//! 1. Straight-alpha source-over compositing (`blend_src_over_rgba8`) on transparent,
+//!    semi-transparent, opaque, and zero-alpha targets;
+//! 2. Full-surface fallback in `IncrementalDifferentialOracle.verify_frame` when
+//!    `plan.damage_rects.len() > 8` (never silently dropping tail damage rects);
+//! 3. In-flight frame slot reclamation on `submit_frame` failure while preserving
+//!    the original `HybridError` even when cleanup fails.
+
+package tests.pure_kova.test_incremental_r18d_oracle
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.ui.effects.{io}
+import x.ui.hybrid.{
+    DamageRectPx,
+    HybridError,
+    PresentClockSource,
+    ScrollBlitDesc,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{
+    IncrementalDifferentialOracle,
+    blend_src_over_rgba8,
+    rasterize_resolved_tape_rects_rgba8,
+}
+import x.ui.paint.{Paint, Painter}
+import x.ui.scroll_domain.{ScrollFramePlan, ScrollPlanMode}
+import x.ui.{SurfaceRect}
+
+fn make_caps(max_in_flight: u32) -> SurfaceBackendCaps {
+    return SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: max_in_flight,
+    }
+}
+
+fn empty_tape() -> Bytes {
+    return Bytes.with_capacity(64)
+}
+
+@io
+fn build_tiles_tape(w: u32, h: u32, tile_count: i32, tile_color: u32) -> Bytes {
+    let fw = builtin.lossy_to[f32](w)
+    let fh = builtin.lossy_to[f32](h)
+    let mut p = Painter.create(fw, fh) catch {
+        assert_msg(false, "R18D_PAINTER_CREATE")
+        return empty_tape()
+    }
+    p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(0x101828ff))
+    let mut i: i32 = 0
+    while i < tile_count {
+        let col = i % 4
+        let row = i / 4
+        let tx = builtin.lossy_to[f32](col * 16 + 2)
+        let ty = builtin.lossy_to[f32](row * 16 + 2)
+        p.draw_rect(SurfaceRect { x: tx, y: ty, w: 12.0, h: 12.0 }, Paint.fill(tile_color))
+        i = i + 1
+    }
+    let rec = p.finish() catch {
+        assert_msg(false, "R18D_PAINTER_FINISH")
+        return empty_tape()
+    }
+    let mut out = empty_tape()
+    let no_clip: Option[SurfaceRect] = None
+    assert_msg(rec.bake_resolved_tape_into(mut out, 0.0, 0.0, no_clip).is_ok(), "R18D_BAKE")
+    rec.destroy()
+    return out
+}
+
+fn make_tile_damage_plan(tile_count: i32) -> ScrollFramePlan {
+    let mut rects = Vec[DamageRectPx].with_capacity(builtin.to[i64](tile_count))
+    let mut area: u64 = 0
+    let mut i: i32 = 0
+    while i < tile_count {
+        let col = i % 4
+        let row = i / 4
+        rects.push(DamageRectPx {
+            x: builtin.lossy_to[u32](col * 16 + 2),
+            y: builtin.lossy_to[u32](row * 16 + 2),
+            width: 12,
+            height: 12,
+        })
+        area = area + 144
+        i = i + 1
+    }
+    return ScrollFramePlan {
+        mode: ScrollPlanMode.NoScroll,
+        overlay_occluded: false,
+        scroll_blit: ScrollBlitDesc {},
+        damage_rects: move rects,
+        total_damage_area_px: area,
+        clamped_scroll_y_px: 0,
+        applied_delta_px: 0,
+    }
+}
+
+fn make_full_damage_plan(w: u32, h: u32) -> ScrollFramePlan {
+    let mut rects = Vec[DamageRectPx].with_capacity(1)
+    rects.push(DamageRectPx { x: 0, y: 0, width: w, height: h })
+    return ScrollFramePlan {
+        mode: ScrollPlanMode.FullSurfaceHostFallback,
+        overlay_occluded: false,
+        scroll_blit: ScrollBlitDesc {},
+        damage_rects: move rects,
+        total_damage_area_px: builtin.to[u64](w) * builtin.to[u64](h),
+        clamped_scroll_y_px: 0,
+        applied_delta_px: 0,
+    }
+}
+
+@test("straight-alpha blend on transparent and zero-alpha targets")
+@io
+fn test_blend_transparent_and_zero_alpha_contract() {
+    // Semi-transparent source over transparent destination must preserve straight-alpha RGB
+    // without premultiplication darkening.
+    assert_eq(blend_src_over_rgba8(0x00000000, 0xff000080), builtin.lossy_to[u32](0xff000080))
+    assert_eq(blend_src_over_rgba8(0x00000000, 0x38bdf840), builtin.lossy_to[u32](0x38bdf840))
+    assert_eq(blend_src_over_rgba8(0x00000000, 0xff804001), builtin.lossy_to[u32](0xff804001))
+
+    // Arbitrary RGB on a zero-alpha destination must not pollute the blended result.
+    assert_eq(blend_src_over_rgba8(0x12345600, 0x38bdf840), builtin.lossy_to[u32](0x38bdf840))
+
+    // Zero-alpha output (both src and dst transparent) must be canonical and stable.
+    assert_eq(blend_src_over_rgba8(0x00000000, 0x00000000), builtin.lossy_to[u32](0x00000000))
+    assert_eq(blend_src_over_rgba8(0x12345600, 0xabcdef00), builtin.lossy_to[u32](0x00000000))
+
+    // Verify rasterizer path on a transparent background preserves straight-alpha semi-transparent fill.
+    let mut p = Painter.create(4.0, 4.0) catch { assert(false); return }
+    p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, Paint.fill(0xff000080))
+    let rec = p.finish() catch { assert(false); return }
+    let mut tape = empty_tape()
+    let no_clip: Option[SurfaceRect] = None
+    assert_msg(rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, no_clip).is_ok(), "R18D_TRANS_BAKE")
+    rec.destroy()
+
+    let full_rect: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 4, height: 4 }]
+    let px = rasterize_resolved_tape_rects_rgba8(move tape, 4, 4, 0x00000000, full_rect[0..1])
+    assert_eq(px.len(), 16)
+    assert_eq(px.index_get(0), builtin.lossy_to[u32](0xff000080))
+    assert_eq(px.index_get(15), builtin.lossy_to[u32](0xff000080))
+    px.drop()
+}
+
+@test("straight-alpha source-over on non-transparent targets")
+fn test_blend_nontransparent_source_over() {
+    // Transparent source leaves non-transparent destination untouched.
+    assert_eq(blend_src_over_rgba8(0x12345680, 0xabcdef00), builtin.lossy_to[u32](0x12345680))
+    assert_eq(blend_src_over_rgba8(0x123456ff, 0xabcdef00), builtin.lossy_to[u32](0x123456ff))
+
+    // Opaque source replaces destination verbatim.
+    assert_eq(blend_src_over_rgba8(0x12345680, 0x445566ff), builtin.lossy_to[u32](0x445566ff))
+
+    // Standard source-over on opaque destination:
+    // src=(255,0,0,128) over dst=(0,0,255,255) -> (128, 0, 127, 255).
+    assert_eq(blend_src_over_rgba8(0x0000ffff, 0xff000080), builtin.lossy_to[u32](0x80007fff))
+
+    // Standard straight-alpha source-over on semi-transparent destination:
+    // src=(255,0,0,128) over dst=(0,0,255,128)
+    // out_a = 128 + round(128 * 127 / 255) = 192 (0xc0)
+    // w_src = 128 * 255 = 32640, w_dst = 128 * 127 = 16256, den = 48896
+    // out_r = round(255 * 32640 / 48896) = 170 (0xaa)
+    // out_b = round(255 * 16256 / 48896) = 85 (0x55)
+    assert_eq(blend_src_over_rgba8(0x0000ff80, 0xff000080), builtin.lossy_to[u32](0xaa0055c0))
+
+    // Very low non-zero alphas remain bounded and accurate without division-by-zero.
+    // src=(255,255,255,1) over dst=(0,0,0,1) -> out_a=2, out_rgb=128.
+    assert_eq(blend_src_over_rgba8(0x00000001, 0xffffff01), builtin.lossy_to[u32](0x80808002))
+}
+
+@test("more than eight damage rects falls back to full surface")
+@io
+fn test_more_than_eight_damage_rects_falls_back_to_full_surface() {
+    let w: u32 = 64
+    let h: u32 = 64
+    let bg: u32 = 0x101828ff
+    let caps = make_caps(2)
+    let oracle = IncrementalDifferentialOracle.create(w, h, 1.0, caps) catch {
+        assert_msg(false, "R18D_ORACLE_CREATE_DMG")
+        return
+    }
+
+    // Frame 1: cold start with 12 initial blue tiles.
+    let mut inc1 = build_tiles_tape(w, h, 12, 0x3b82f6ff)
+    let mut ref1 = build_tiles_tape(w, h, 12, 0x3b82f6ff)
+    let p1 = make_full_damage_plan(w, h)
+    let v1 = oracle.verify_frame(move inc1, move ref1, move p1, false, bg) catch {
+        assert_msg(false, "R18D_DMG_F1")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v1.matched && v1.mismatched_pixels == 0, "R18D_DMG_F1_MATCH")
+
+    // Frame 2: 10 damage rects (> 8) must fall back to a single full-surface damage rect
+    // instead of silently dropping tiles 8 and 9.
+    let mut inc_10 = build_tiles_tape(w, h, 10, 0x22c55eff)
+    let mut ref_10 = build_tiles_tape(w, h, 10, 0x22c55eff)
+    let p_10 = make_tile_damage_plan(10)
+    let v_10 = oracle.verify_frame(move inc_10, move ref_10, move p_10, false, bg) catch {
+        assert_msg(false, "R18D_DMG_F10")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v_10.matched && v_10.mismatched_pixels == 0, "R18D_DMG_10_NO_TAIL_DROP")
+    assert_eq(v_10.incremental_damage_area_px, v_10.full_surface_area_px)
+
+    // Frame 3: exactly 9 damage rects (> 8) also falls back to full-surface repaint with 0 diff.
+    let mut inc_9 = build_tiles_tape(w, h, 9, 0xf59e0bff)
+    let mut ref_9 = build_tiles_tape(w, h, 9, 0xf59e0bff)
+    let p_9 = make_tile_damage_plan(9)
+    let v_9 = oracle.verify_frame(move inc_9, move ref_9, move p_9, false, bg) catch {
+        assert_msg(false, "R18D_DMG_F9")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v_9.matched && v_9.mismatched_pixels == 0, "R18D_DMG_9_NO_TAIL_DROP")
+    assert_eq(v_9.incremental_damage_area_px, v_9.full_surface_area_px)
+
+    // Frame 4: 8 damage rects (<= 8) still uses partial damage without unnecessary full repaint.
+    // Mutate only tiles 0..7 to red while leaving tile 8 orange (from Frame 3).
+    let mut p_inc8 = Painter.create(64.0, 64.0) catch { assert(false); oracle.destroy(); return }
+    p_inc8.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }, Paint.fill(bg))
+    let mut ti: i32 = 0
+    while ti < 9 {
+        let col = ti % 4
+        let row = ti / 4
+        let tx = builtin.lossy_to[f32](col * 16 + 2)
+        let ty = builtin.lossy_to[f32](row * 16 + 2)
+        let c: u32 = if ti < 8 { 0xef4444ff } else { 0xf59e0bff }
+        p_inc8.draw_rect(SurfaceRect { x: tx, y: ty, w: 12.0, h: 12.0 }, Paint.fill(c))
+        ti = ti + 1
+    }
+    let rec8 = p_inc8.finish() catch { assert(false); oracle.destroy(); return }
+    let mut inc_8 = empty_tape()
+    let mut ref_8 = empty_tape()
+    let no_clip: Option[SurfaceRect] = None
+    assert(rec8.bake_resolved_tape_into(mut inc_8, 0.0, 0.0, no_clip).is_ok())
+    assert(rec8.bake_resolved_tape_into(mut ref_8, 0.0, 0.0, no_clip).is_ok())
+    rec8.destroy()
+
+    let p_8 = make_tile_damage_plan(8)
+    let v_8 = oracle.verify_frame(move inc_8, move ref_8, move p_8, false, bg) catch {
+        assert_msg(false, "R18D_DMG_F8")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v_8.matched && v_8.mismatched_pixels == 0, "R18D_DMG_8_MATCH")
+    assert_msg(v_8.incremental_damage_area_px < v_8.full_surface_area_px, "R18D_DMG_8_PARTIAL")
+
+    oracle.destroy()
+}
+
+@test("consecutive submit failures reclaim slots and preserve HybridError")
+@io
+fn test_consecutive_submit_failures_reclaim_slots_and_preserve_error() {
+    let w: u32 = 32
+    let h: u32 = 32
+    let bg: u32 = 0x101828ff
+    // max_in_flight = 1 ensures even a single leaked slot immediately blocks the next acquire.
+    let caps = make_caps(1)
+    let oracle = IncrementalDifferentialOracle.create(w, h, 1.0, caps) catch {
+        assert_msg(false, "R18D_ORACLE_CREATE_SLOT")
+        return
+    }
+    let pres = oracle.presenter_handle()
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    // 1. Consecutive failed submits must reclaim the acquired slot every time and preserve
+    //    the exact original HybridError.
+    let errs: [4]HybridError = [
+        HybridError.DeviceLost,
+        HybridError.Busy,
+        HybridError.InvalidSize,
+        HybridError.StaleGeneration,
+    ]
+    let mut last_retired_acq = pres.acquire_frame() catch {
+        assert_msg(false, "R18D_SEED_ACQ")
+        oracle.destroy()
+        return
+    }
+    let _ = oracle.reclaim_failed_submit(last_retired_acq, HybridError.Busy)
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    let mut i: i64 = 0
+    while i < 4 {
+        let acq = pres.acquire_frame() catch {
+            assert_msg(false, "R18D_CONSECUTIVE_ACQ_NOT_EXHAUSTED")
+            oracle.destroy()
+            return
+        }
+        assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](1))
+
+        // Confirm capacity is saturated while acq is live.
+        match pres.acquire_frame() {
+            Ok(_) => { assert_msg(false, "R18D_EXPECT_BUSY_WHILE_INFLIGHT") },
+            Err(busy_err) => { assert_msg(busy_err == HybridError.Busy, "R18D_BUSY_ERR") },
+        }
+
+        let returned_err = oracle.reclaim_failed_submit(acq, errs[i])
+        assert_msg(returned_err == errs[i], "R18D_PRESERVE_ORIGINAL_ERR")
+        assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+        last_retired_acq = acq
+        i = i + 1
+    }
+
+    // 2. Even when cleanup (`retire_frame`) itself returns an error (stale/already-retired handle),
+    //    `reclaim_failed_submit` must still preserve the original `HybridError`.
+    let cleanup_fail_preserved = oracle.reclaim_failed_submit(last_retired_acq, HybridError.InvalidSize)
+    assert_msg(cleanup_fail_preserved == HybridError.InvalidSize, "R18D_PRESERVE_ERR_ON_CLEANUP_FAIL")
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    // 3. Subsequent full `verify_frame` succeeds cleanly after consecutive failures.
+    let mut inc_ok = build_tiles_tape(w, h, 2, 0x38bdf8ff)
+    let mut ref_ok = build_tiles_tape(w, h, 2, 0x38bdf8ff)
+    let p_ok = make_full_damage_plan(w, h)
+    let v_ok = oracle.verify_frame(move inc_ok, move ref_ok, move p_ok, false, bg) catch {
+        assert_msg(false, "R18D_VERIFY_AFTER_FAILS")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v_ok.matched && v_ok.mismatched_pixels == 0, "R18D_VERIFY_AFTER_FAILS_MATCH")
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    // 4. Device-lost error propagation + recovery keeps oracle usable without leaking slots.
+    pres.notify_device_lost()
+    let mut inc_lost = build_tiles_tape(w, h, 2, 0x38bdf8ff)
+    let mut ref_lost = build_tiles_tape(w, h, 2, 0x38bdf8ff)
+    let p_lost = make_full_damage_plan(w, h)
+    match oracle.verify_frame(move inc_lost, move ref_lost, move p_lost, false, bg) {
+        Ok(_) => { assert_msg(false, "R18D_EXPECT_DEVICE_LOST") },
+        Err(e) => { assert_msg(e == HybridError.DeviceLost, "R18D_DEVICE_LOST_ERR") },
+    }
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    assert_msg(pres.recover_device().is_ok(), "R18D_RECOVER_DEVICE")
+    let mut inc_rec = build_tiles_tape(w, h, 2, 0xa855f7ff)
+    let mut ref_rec = build_tiles_tape(w, h, 2, 0xa855f7ff)
+    let p_rec = make_full_damage_plan(w, h)
+    let v_rec = oracle.verify_frame(move inc_rec, move ref_rec, move p_rec, false, bg) catch {
+        assert_msg(false, "R18D_VERIFY_AFTER_RECOVER")
+        oracle.destroy()
+        return
+    }
+    assert_msg(v_rec.matched && v_rec.mismatched_pixels == 0, "R18D_VERIFY_AFTER_RECOVER_MATCH")
+    assert_eq(pres.in_flight_count(), builtin.lossy_to[u32](0))
+
+    oracle.destroy()
+}
+
+@io
+fn main() -> void {
+    test_blend_transparent_and_zero_alpha_contract()
+    test_blend_nontransparent_source_over()
+    test_more_than_eight_damage_rects_falls_back_to_full_surface()
+    test_consecutive_submit_failures_reclaim_slots_and_preserve_error()
+    println("test_incremental_r18d_oracle PASS")
+}
