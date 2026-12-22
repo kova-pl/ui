@@ -5,13 +5,70 @@
 package x.ui.refresh
 
 import std.collections.{Vec}
-import std.mem.{UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.sync.{Channel}
 import std.task.{TaskScope}
 import x.ui.binding.{UiScope, EventCtx, Bindable, State}
 import x.app.scope.{ControllerId}
 import x.ui.latest.{Latest}
 import x.app.scope.{OwnerJob, DeferredLauncher}
+
+struct DeferredArgSlot[J] {
+    value: Option[J],
+    present: bool,
+}
+
+struct DeferredArgCell[J] {
+    ptr: *mut DeferredArgSlot[J],
+}
+
+impl[J] DeferredArgCell[J] {
+    fn new(arena: ArenaMgr) -> DeferredArgCell[J] {
+        let slot = ArenaRef[DeferredArgSlot[J]].new(arena) ?? {
+            assert(false)
+            return DeferredArgCell[J] {
+                ptr: unsafe { ptr.from_addr[*mut DeferredArgSlot[J]](0) },
+            }
+        }
+        let cell = DeferredArgCell[J] {
+            ptr: unsafe { ptr.from_addr[*mut DeferredArgSlot[J]](slot.address()) },
+        }
+        unsafe {
+            (*cell.ptr).value = None
+            (*cell.ptr).present = false
+        }
+        return cell
+    }
+
+    @no_suspend
+    fn is_some(self) -> bool {
+        return unsafe { (*self.ptr).present }
+    }
+
+    @no_suspend
+    fn take(self) -> Option[J] {
+        let empty: Option[J] = None
+        let value = unsafe { (*self.ptr).value.replace(move empty) }
+        unsafe { (*self.ptr).present = false }
+        return value
+    }
+
+    @no_suspend
+    fn set(self, move value: J) -> Option[J] {
+        let previous = self.take()
+        unsafe {
+            (*self.ptr).value = Some(move value)
+            (*self.ptr).present = true
+        }
+        return previous
+    }
+
+    @no_suspend
+    fn clear(self) -> void {
+        let previous = self.take()
+        if let Some(move value) = move previous {}
+    }
+}
 
 /// A read/write state and its single request key. Never sent to a worker.
 @thread_bound
@@ -20,7 +77,10 @@ pub struct Refresh[T] {
     id: ControllerId,
     pub state: State[T],
     pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]],
+    pending_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]],
+    pending_has_arg: UnsafeCell[Option[@no_suspend fn() -> bool]],
     pending_fence: UnsafeCell[bool],
+    submit_gen: UnsafeCell[u64],
     host_closing: UnsafeCell[bool],
     host_queued: UnsafeCell[i64],
     host_unfenced: UnsafeCell[i64],
@@ -32,8 +92,10 @@ pub struct Refresh[T] {
 @thread_bound
 pub struct RefreshTrigger[J, T] {
     pub target: Refresh[T],
-    arg: UnsafeCell[Option[J]],
+    arg: DeferredArgCell[J],
     launcher: DeferredLauncher[T],
+    clear_arg: @no_suspend fn() -> void,
+    has_arg: @no_suspend fn() -> bool,
 }
 
 impl[T: Send] Refresh[T] {
@@ -48,55 +110,95 @@ impl[T: Send] Refresh[T] {
         return self.pending_launcher.get().is_some()
     }
 
-    @io
-    fn spawn_job[J: OwnerJob[Output = T] + Send](tasks: TaskScope, replies: Channel[T], move job: J) -> bool {
-        return tasks.spawn(move || {
-            if let Some(move value) = job.run() {
-                let _sent = replies.send(move value).is_ok()
-            }
-        }).is_ok()
+    @no_suspend
+    fn clear_pending_arg(self) -> void {
+        if let Some(cleanup) = self.pending_cleanup.get() {
+            self.pending_cleanup.set(None)
+            self.pending_has_arg.set(None)
+            cleanup()
+            return
+        }
+        self.pending_has_arg.set(None)
+    }
+
+    @no_suspend
+    fn has_pending_arg(self) -> bool {
+        if let Some(check) = self.pending_has_arg.get() {
+            return check()
+        }
+        return false
     }
 
     /// Build a reusable UI-thread trigger for submitting `J` jobs from
     /// `@no_suspend` event closures via `EventCtx.run_latest_refresh`.
     @io
     pub fn trigger[J: OwnerJob[Output = T] + Send](self) -> RefreshTrigger[J, T] {
-        let arg = UnsafeCell[Option[J]].new(None)
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
+        let clear_arg: @no_suspend fn() -> void = || {
+            arg.clear()
+        }
+        let has_arg: @no_suspend fn() -> bool = || -> bool {
+            return arg.is_some()
+        }
         let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
-            let Some(job) = arg.get() else { return false }
-            if !Refresh[T].spawn_job(tasks, replies, move job) {
+            if !arg.is_some() { return false }
+            let Ok(move permit) = tasks.try_spawn_permit[(J, Channel[T])]() else { return false }
+            let Some(move job) = arg.take() else {
+                permit.drop()
                 return false
             }
-            arg.set(None)
+            permit.spawn_with_permit(move || {
+                if let Some(move value) = job.run() {
+                    let _sent = replies.send(move value).is_ok()
+                }
+            })
             return true
         }
         return RefreshTrigger[J, T] {
             target: self,
             arg: arg,
             launcher: launcher,
+            clear_arg: clear_arg,
+            has_arg: has_arg,
         }
     }
 
     /// Build a reusable UI-thread trigger backed by a custom launch callback.
-    /// If `launch` returns `false`, the deferred argument is preserved for retry.
+    /// Ownership of `J` is transferred to `launch`; return `Ok(void)` when
+    /// admission succeeds, or `Err(move job)` to return ownership for retry.
     @io
     pub fn trigger_with_launcher[J](
         self,
-        launch: fn(TaskScope, Channel[T], J) -> bool,
+        launch: fn(TaskScope, Channel[T], J) -> Result[void, J],
     ) -> RefreshTrigger[J, T] {
-        let arg = UnsafeCell[Option[J]].new(None)
+        let target = self
+        let arg = DeferredArgCell[J].new(self.scope.graph_arena())
+        let clear_arg: @no_suspend fn() -> void = || {
+            arg.clear()
+        }
+        let has_arg: @no_suspend fn() -> bool = || -> bool {
+            return arg.is_some()
+        }
         let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
-            let Some(job) = arg.get() else { return false }
-            if !launch(tasks, replies, move job) {
-                return false
+            let gen_before = target.submit_gen.get()
+            let Some(move job) = arg.take() else { return false }
+            return match launch(tasks, replies, move job) {
+                Ok(_) => true,
+                Err(move retry_job) => {
+                    if target.submit_gen.get() == gen_before && !arg.is_some() {
+                        let prev = arg.set(move retry_job)
+                        if let Some(move old_job) = move prev {}
+                    }
+                    false
+                },
             }
-            arg.set(None)
-            return true
         }
         return RefreshTrigger[J, T] {
             target: self,
             arg: arg,
             launcher: launcher,
+            clear_arg: clear_arg,
+            has_arg: has_arg,
         }
     }
 }
@@ -108,10 +210,12 @@ impl EventCtx {
     /// cleanly supersede older queued jobs on the same target.
     @no_suspend
     @io
-    pub fn run_latest_refresh[J, T: Bindable](self, trigger: RefreshTrigger[J, T], job: J) -> bool {
+    pub fn run_latest_refresh[J, T: Bindable + Send](self, trigger: RefreshTrigger[J, T], move job: J) -> bool {
         if trigger.target.host_closing.get() { return false }
         if self.get(trigger.target.state).is_none() { return false }
-        trigger.arg.set(Some(job))
+        trigger.target.clear_pending_arg()
+        let prev = trigger.arg.set(move job)
+        if let Some(move old_job) = move prev {}
         if trigger.target.pending_launcher.get().is_none() {
             trigger.target.host_queued.set(trigger.target.host_queued.get() + 1)
         }
@@ -119,7 +223,10 @@ impl EventCtx {
             trigger.target.pending_fence.set(true)
             trigger.target.host_unfenced.set(trigger.target.host_unfenced.get() + 1)
         }
+        trigger.target.submit_gen.set(trigger.target.submit_gen.get() + 1)
         trigger.target.pending_launcher.set(Some(trigger.launcher))
+        trigger.target.pending_cleanup.set(Some(trigger.clear_arg))
+        trigger.target.pending_has_arg.set(Some(trigger.has_arg))
         return true
     }
 }
@@ -172,7 +279,10 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             id: id,
             state: state,
             pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]].new(None),
+            pending_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]].new(None),
+            pending_has_arg: UnsafeCell[Option[@no_suspend fn() -> bool]].new(None),
             pending_fence: UnsafeCell[bool].new(false),
+            submit_gen: UnsafeCell[u64].new(0),
             host_closing: self.closing_flag,
             host_queued: self.queued_count,
             host_unfenced: self.unfenced_count,
@@ -197,6 +307,8 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     @no_suspend
     fn clear_deferred(self, target: Refresh[T]) -> bool {
         let _ = self.clear_fence(target)
+        target.clear_pending_arg()
+        target.submit_gen.set(target.submit_gen.get() + 1)
         if target.pending_launcher.get().is_some() {
             target.pending_launcher.set(None)
             let q = self.queued_count.get()
@@ -276,9 +388,18 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
                 self.retire(index, target.id)
                 continue
             }
+            let gen_before = target.submit_gen.get()
             if self.jobs.run_latest_launcher(target.id, launcher) {
-                let _ = self.clear_deferred(target)
+                if self.closing || !target.scope.is_open() {
+                    self.retire(index, target.id)
+                } else if target.submit_gen.get() == gen_before {
+                    let _ = self.clear_deferred(target)
+                }
                 launched += 1
+            } else if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+            } else if target.submit_gen.get() == gen_before && !target.has_pending_arg() {
+                let _ = self.clear_deferred(target)
             }
         }
         return launched
@@ -372,6 +493,7 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
 
     pub fn pending(self) -> i64 { return self.jobs.pending() }
     pub fn queued(self) -> i64 { return self.queued_count.get() }
+    pub fn discarded(self) -> i64 { return self.jobs.discarded() }
     pub fn has_work(self) -> bool {
         return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
     }

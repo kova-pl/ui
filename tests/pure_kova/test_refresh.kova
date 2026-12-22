@@ -1,13 +1,15 @@
 package tests.pure_kova.test_refresh
 
+import rt.atomic.{atomic_fetch_add_usize}
 import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
 import std.task.{TaskScope, monotonic_now_ns, is_canceled}
 import std.sync.{Channel, Completion}
 import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.binding.{UiScope, EventCtx}
-import x.ui.refresh.{RefreshHost}
+import x.ui.refresh.{RefreshHost, RefreshTrigger}
 import x.app.scope.{OwnerJob}
 
 struct Count { number: i64 }
@@ -36,6 +38,42 @@ impl OwnerJob for GatedCount {
         let _ = self.gate.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000))
         return Some(self.number)
     }
+}
+
+@unique
+struct UniqueCount {
+    number: i64,
+    drops: usize,
+}
+
+impl Drop for UniqueCount {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_usize(self.drops, 1)
+    }
+}
+
+impl OwnerJob for UniqueCount {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] { return Some(self.number) }
+}
+
+@unique
+struct AltUniqueCount {
+    number: i64,
+    drops: usize,
+}
+
+impl Drop for AltUniqueCount {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_usize(self.drops, 1)
+    }
+}
+
+impl OwnerJob for AltUniqueCount {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] { return Some(self.number) }
 }
 
 @io
@@ -138,6 +176,22 @@ fn deferred_fences_completed_reply_at_capacity_one(write: WriteCtx) {
     assert_eq(jobs.queued(), 1)
     assert(target.has_pending_submit())
 
+    // Drive until R1 is actually collected and discarded by the epoch fence (not merely Busy).
+    while jobs.discarded() == 0 {
+        assert(!deadline.expired())
+        assert_eq(jobs.frame(1), 0)
+        assert(page.dispatch(|ctx: EventCtx| {
+            assert_eq(ctx.get(target.state) ?? -1, 0)
+        }))
+    }
+    assert_eq(jobs.discarded(), 1)
+    assert_eq(jobs.pending(), 0)
+    assert_eq(jobs.queued(), 1)
+    assert(target.has_pending_submit())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 0)
+    }))
+
     // Subsequent frames must launch and publish R2 without ever writing R1.
     let mut applied = 0
     while jobs.has_work() {
@@ -149,6 +203,7 @@ fn deferred_fences_completed_reply_at_capacity_one(write: WriteCtx) {
         }))
     }
     assert_eq(applied, 1)
+    assert_eq(jobs.discarded(), 1)
     assert_eq(jobs.queued(), 0)
     assert(!target.has_pending_submit())
     assert(page.dispatch(|ctx: EventCtx| {
@@ -187,6 +242,7 @@ fn deferred_budget_truncation_fences_all_before_dispatch(write: WriteCtx) {
     // With budget=1, only one target can be fenced on frame 1; neither old reply may commit.
     assert_eq(jobs.frame(1), 0)
     assert_eq(jobs.queued(), 2)
+    assert_eq(jobs.discarded(), 0)
     assert(page.dispatch(|ctx: EventCtx| {
         assert_eq(ctx.get(a.state) ?? -1, 1)
         assert_eq(ctx.get(b.state) ?? -1, 2)
@@ -204,6 +260,7 @@ fn deferred_budget_truncation_fences_all_before_dispatch(write: WriteCtx) {
         }))
     }
     assert_eq(applied, 2)
+    assert_eq(jobs.discarded(), 2)
     assert_eq(jobs.queued(), 0)
     assert(page.dispatch(|ctx: EventCtx| {
         assert_eq(ctx.get(a.state) ?? -1, 100)
@@ -220,15 +277,19 @@ fn launcher_failure_preserves_retryable_arg(write: WriteCtx) {
     defer page.close()
     let target = jobs.bind(page, 0)
     let attempts = UnsafeCell[i64].new(0)
-    let trigger = target.trigger_with_launcher[i64](|tasks: TaskScope, replies: Channel[i64], value: i64| -> bool {
+    let trigger = target.trigger_with_launcher[i64](|tasks: TaskScope, replies: Channel[i64], value: i64| -> Result[void, i64] {
         let n = attempts.get() + 1
         attempts.set(n)
         if n == 1 {
-            return false
+            return Err(value)
         }
-        return tasks.spawn(move || {
+        let Ok(move permit) = tasks.try_spawn_permit[(Channel[i64], i64)]() else {
+            return Err(value)
+        }
+        permit.spawn_with_permit(move || {
             let _sent = replies.send(value).is_ok()
-        }).is_ok()
+        })
+        return Ok(void)
     })
 
     assert(page.dispatch(|ctx: EventCtx| {
@@ -261,7 +322,243 @@ fn launcher_failure_preserves_retryable_arg(write: WriteCtx) {
 }
 
 @io
+fn unique_job_retry_and_cleanup_invariants(write: WriteCtx) {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut jobs = RefreshHost[i64].new(1, 1)
+    defer jobs.destroy()
+    let page = UiScope.mount(write)
+    let target = jobs.bind(page, 0)
+    let trig_a = target.trigger[UniqueCount]()
+    let trig_b = target.trigger[AltUniqueCount]()
+
+    // 1. Default trigger retries safely across capacity saturation with @unique OwnerJob.
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+
+    assert(jobs.run_latest(target, GatedCount { number: 1, entered: entered, gate: gate }))
+    assert(entered.wait_deadline(deadline).is_ok())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_a, UniqueCount { number: 10, drops: drops }))
+    }))
+    assert_eq(jobs.frame(4), 0)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+    assert_eq(jobs.queued(), 1)
+
+    gate.complete()
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        let _ = jobs.frame(4)
+    }
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 10)
+    }))
+
+    // 2. Custom trigger_with_launcher returns Err(move job) on first try, succeeds on retry:
+    //    no UAF, no double-free, exactly one drop.
+    let attempts = UnsafeCell[i64].new(0)
+    let retry_trig = target.trigger_with_launcher[UniqueCount](
+        |tasks: TaskScope, replies: Channel[i64], move job: UniqueCount| -> Result[void, UniqueCount] {
+            let n = attempts.get() + 1
+            attempts.set(n)
+            if n == 1 {
+                return Err(move job)
+            }
+            let Ok(move permit) = tasks.try_spawn_permit[(UniqueCount, Channel[i64])]() else {
+                return Err(move job)
+            }
+            permit.spawn_with_permit(move || {
+                if let Some(value) = job.run() {
+                    let _sent = replies.send(value).is_ok()
+                }
+            })
+            return Ok(void)
+        },
+    )
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(retry_trig, UniqueCount { number: 20, drops: drops }))
+    }))
+    assert_eq(jobs.frame(4), 0)
+    assert_eq(attempts.get(), 1)
+    assert_eq(jobs.queued(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        let _ = jobs.frame(4)
+    }
+    assert_eq(attempts.get(), 2)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 20)
+    }))
+
+    // 3. Same-trigger overwrite and heterogeneous trigger switch drop superseded @unique args.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_a, UniqueCount { number: 30, drops: drops }))
+        assert(ctx.run_latest_refresh(trig_a, UniqueCount { number: 31, drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_b, AltUniqueCount { number: 32, drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 4)
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        let _ = jobs.frame(4)
+    }
+    assert_eq(atomic_fetch_add_usize(drops, 0), 5)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 32)
+    }))
+
+    // 4. Direct jobs.run_latest overwrites queued deferred @unique arg without leaking.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_a, UniqueCount { number: 40, drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 5)
+    assert(jobs.run_latest(target, UniqueCount { number: 41, drops: drops }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 6)
+    assert_eq(jobs.queued(), 0)
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        let _ = jobs.frame(4)
+    }
+    assert_eq(atomic_fetch_add_usize(drops, 0), 7)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 41)
+    }))
+
+    // 5. UiScope.close() retires target and drops queued @unique arg without writing state.
+    let closing_scope = UiScope.mount(write)
+    let closing_target = jobs.bind(closing_scope, 5)
+    let closing_trig = closing_target.trigger[UniqueCount]()
+    assert(closing_scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(closing_trig, UniqueCount { number: 50, drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 7)
+    closing_scope.close()
+    assert_eq(jobs.frame(4), 0)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 8)
+    assert_eq(jobs.queued(), 0)
+
+    // 6. RefreshHost.shutdown drops queued @unique arg immediately without spawning.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_a, UniqueCount { number: 60, drops: drops }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 8)
+    assert(jobs.shutdown(5000000000))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 9)
+    assert_eq(jobs.queued(), 0)
+    assert(!jobs.has_work())
+    page.close()
+}
+
+@io
+fn launcher_reentrant_submission_preserves_latest(write: WriteCtx) {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut jobs = RefreshHost[i64].new(1, 2)
+    defer jobs.destroy()
+    let page = UiScope.mount(write)
+    defer page.close()
+    let target = jobs.bind(page, 0)
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+
+    // Case 1: Custom launcher synchronously enqueues a newer request on the SAME trigger
+    // and returns Ok(void) after spawning the superseded job.
+    let self_trig_slot = UnsafeCell[Option[RefreshTrigger[UniqueCount, i64]]].new(None)
+    let reentrant_ok_trig = target.trigger_with_launcher[UniqueCount](
+        |tasks: TaskScope, replies: Channel[i64], move job: UniqueCount| -> Result[void, UniqueCount] {
+            let number = job.number
+            let Ok(move permit) = tasks.try_spawn_permit[(UniqueCount, Channel[i64])]() else {
+                return Err(move job)
+            }
+            permit.spawn_with_permit(move || {
+                if let Some(value) = job.run() {
+                    let _sent = replies.send(value).is_ok()
+                }
+            })
+            if number == 100 {
+                let Some(same_trig) = self_trig_slot.get() else { assert(false); return Ok(void) }
+                assert(page.dispatch(|ctx: EventCtx| {
+                    assert(ctx.run_latest_refresh(same_trig, UniqueCount { number: 200, drops: drops }))
+                }))
+            }
+            return Ok(void)
+        },
+    )
+    self_trig_slot.set(Some(reentrant_ok_trig))
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(reentrant_ok_trig, UniqueCount { number: 100, drops: drops }))
+    }))
+    // Frame 1 launches 100, which reentrantly enqueues 200. 200 stays queued and fenced;
+    // 100 must NEVER publish into target.state.
+    assert_eq(jobs.frame(4), 0)
+    assert_eq(jobs.queued(), 1)
+    assert(target.has_pending_submit())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 0)
+    }))
+
+    let mut applied = 0
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        applied += jobs.frame(4)
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur == 0 || cur == 200)
+        }))
+    }
+    assert_eq(applied, 1)
+    assert_eq(jobs.discarded(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 200)
+    }))
+
+    // Case 2: Custom launcher synchronously enqueues a heterogeneous fallback trigger
+    // and returns Err(move job). Returned job must drop cleanly without clobbering fallback.
+    let alt_trig = target.trigger[AltUniqueCount]()
+    let reentrant_err_trig = target.trigger_with_launcher[UniqueCount](
+        |_tasks: TaskScope, _replies: Channel[i64], move job: UniqueCount| -> Result[void, UniqueCount] {
+            assert(page.dispatch(|ctx: EventCtx| {
+                assert(ctx.run_latest_refresh(alt_trig, AltUniqueCount { number: 300, drops: drops }))
+            }))
+            return Err(move job)
+        },
+    )
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(reentrant_err_trig, UniqueCount { number: 250, drops: drops }))
+    }))
+    applied = 0
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        applied += jobs.frame(4)
+    }
+    assert_eq(applied, 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 4)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 300)
+    }))
+    assert(jobs.shutdown(5000000000))
+}
+
+@io
 fn rejected_submission_and_closed_scope_invariants(write: WriteCtx) {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
     let entered = Completion.new()
     defer entered.destroy()
     let gate = Completion.new()
@@ -273,6 +570,7 @@ fn rejected_submission_and_closed_scope_invariants(write: WriteCtx) {
     defer other.close()
     let target = jobs.bind(page, 5)
     let trigger = target.trigger[Count]()
+    let unique_trig = target.trigger[UniqueCount]()
 
     // Occupy capacity with R1; a rejected direct run_latest must preserve R1's prior ticket.
     assert(jobs.run_latest(target, GatedCount { number: 31, entered: entered, gate: gate }))
@@ -288,6 +586,41 @@ fn rejected_submission_and_closed_scope_invariants(write: WriteCtx) {
     assert_eq(applied, 1)
     assert(page.dispatch(|ctx: EventCtx| {
         assert_eq(ctx.get(target.state) ?? -1, 31)
+    }))
+
+    // At capacity=1 with R1 in-flight AND D2 queued, a rejected direct run_latest must
+    // drop the rejected job while preserving both R1's in-flight slot and D2's deferred arg.
+    let entered2 = Completion.new()
+    defer entered2.destroy()
+    let gate2 = Completion.new()
+    defer gate2.destroy()
+    assert(jobs.run_latest(target, GatedCount { number: 41, entered: entered2, gate: gate2 }))
+    assert(entered2.wait_deadline(deadline).is_ok())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(unique_trig, UniqueCount { number: 42, drops: drops }))
+    }))
+    assert_eq(jobs.queued(), 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+    assert(!jobs.run_latest(target, UniqueCount { number: 999, drops: drops }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    assert_eq(jobs.pending(), 1)
+    assert_eq(jobs.queued(), 1)
+    assert(target.has_pending_submit())
+
+    gate2.complete()
+    applied = 0
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        applied += jobs.frame(1)
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur == 31 || cur == 42)
+        }))
+    }
+    assert_eq(applied, 1)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 42)
     }))
 
     // Rejected deferred submission from a non-owning scope must not discard existing deferred arg.
@@ -338,6 +671,8 @@ fn main() {
             deferred_fences_completed_reply_at_capacity_one(write)
             deferred_budget_truncation_fences_all_before_dispatch(write)
             launcher_failure_preserves_retryable_arg(write)
+            unique_job_retry_and_cleanup_invariants(write)
+            launcher_reentrant_submission_preserves_latest(write)
             rejected_submission_and_closed_scope_invariants(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
