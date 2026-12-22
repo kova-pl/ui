@@ -18,6 +18,8 @@ import x.app.mcp.types.{
     McpError, MutationIntent, Principal, ToolOutput, ToolSpec, mcp_monotonic_now_ns,
 }
 
+pub const DEFAULT_AUDIT_LOG_CAPACITY: i64 = 4096
+
 pub type ToolHandler[S] = fn(S, CallContext, String) -> Result[ToolOutput, McpError]
 pub type WriteApprovalHook[S] = fn(S, CallContext, MutationIntent) -> ApprovalDecision
 pub type PermissionHook[S] = fn(S, Principal, ToolSpec) -> bool
@@ -46,6 +48,9 @@ pub struct AppMcpHost[S] {
     allowlist: Vec[String],
     hooks: Hooks[S],
     audit_log: Vec[AuditEvent],
+    audit_capacity: i64,
+    audit_head: i64,
+    audit_total_recorded: i64,
 }
 
 fn str_less(a: String, b: String) -> bool {
@@ -256,6 +261,9 @@ impl[S] AppMcpHost[S] {
             allowlist: Vec[String].new(),
             hooks: hooks,
             audit_log: Vec[AuditEvent].new(),
+            audit_capacity: DEFAULT_AUDIT_LOG_CAPACITY,
+            audit_head: 0,
+            audit_total_recorded: 0,
         }
     }
 
@@ -269,6 +277,50 @@ impl[S] AppMcpHost[S] {
 
     pub fn set_audit_hook(mut self, hook: AuditHook[S]) -> void {
         self.hooks.audit_hook = Some(hook)
+    }
+
+    /// Configure the maximum number of audit events retained in memory.
+    /// Non-positive capacities disable in-memory retention while still invoking `audit_hook`.
+    /// Shrinking preserves the most recent `capacity` events in chronological order.
+    pub fn set_audit_capacity(mut self, capacity: i64) -> void {
+        if capacity <= 0 {
+            self.audit_capacity = 0
+            self.audit_log = Vec[AuditEvent].new()
+            self.audit_head = 0
+            return
+        }
+        let current_len = self.audit_log.len()
+        if current_len == 0 {
+            self.audit_capacity = capacity
+            self.audit_head = 0
+            return
+        }
+        if capacity < current_len {
+            let mut trimmed = Vec[AuditEvent].new()
+            let start = current_len - capacity
+            let mut i: i64 = start
+            while i < current_len {
+                let phys = (self.audit_head + i) % current_len
+                trimmed.push(self.audit_log.index_get(phys))
+                i += 1
+            }
+            self.audit_log = move trimmed
+            self.audit_head = 0
+            self.audit_capacity = capacity
+            return
+        }
+        if self.audit_head != 0 {
+            let mut linearized = Vec[AuditEvent].new()
+            let mut i: i64 = 0
+            while i < current_len {
+                let phys = (self.audit_head + i) % current_len
+                linearized.push(self.audit_log.index_get(phys))
+                i += 1
+            }
+            self.audit_log = move linearized
+            self.audit_head = 0
+        }
+        self.audit_capacity = capacity
     }
 
     /// Register a tool WITHOUT exposing it. It only becomes discoverable and callable
@@ -381,20 +433,59 @@ impl[S] AppMcpHost[S] {
 
     @io
     fn record_audit(mut self, ev: AuditEvent) -> void {
-        self.audit_log.push(ev)
+        self.audit_total_recorded += 1
         let h = self.hooks
+        if self.audit_capacity > 0 {
+            let mut written_idx: i64 = 0
+            if self.audit_log.len() < self.audit_capacity {
+                written_idx = self.audit_log.len()
+                self.audit_log.push(ev)
+            } else {
+                written_idx = self.audit_head
+                let _ = self.audit_log.set(written_idx, ev)
+                self.audit_head = (self.audit_head + 1) % self.audit_capacity
+            }
+            if let Some(audit_fn) = h.audit_hook {
+                audit_fn(self.service, self.audit_log.index_get(written_idx))
+            }
+            return
+        }
         if let Some(audit_fn) = h.audit_hook {
-            audit_fn(self.service, self.audit_log.index_get(self.audit_log.len() - 1))
+            audit_fn(self.service, ev)
         }
     }
 
+    /// Returns the number of audit events currently retained in the bounded ring buffer
+    /// (always `<= audit_capacity()`).
     pub fn audit_count(self) -> i64 {
         return self.audit_log.len()
     }
 
+    /// Returns the maximum number of audit events retained in memory.
+    pub fn audit_capacity(self) -> i64 {
+        return self.audit_capacity
+    }
+
+    /// Returns the total number of audit events recorded over the lifetime of this host,
+    /// including events evicted from the bounded in-memory ring buffer.
+    pub fn audit_total_count(self) -> i64 {
+        return self.audit_total_recorded
+    }
+
+    /// Returns the number of oldest audit events evicted due to the retention capacity bound.
+    pub fn audit_dropped_count(self) -> i64 {
+        let retained = self.audit_log.len()
+        if self.audit_total_recorded <= retained { return 0 }
+        return self.audit_total_recorded - retained
+    }
+
+    /// Returns the retained audit event at chronological `index` (`0` = oldest retained,
+    /// `audit_count() - 1` = most recently recorded), or `None` if out of bounds.
     pub fn audit_at(self, index: i64) -> Option[AuditEvent] {
-        if index < 0 || index >= self.audit_log.len() { return None }
-        return Some(self.audit_log.index_get(index))
+        let n = self.audit_log.len()
+        if index < 0 || index >= n { return None }
+        let phys = (self.audit_head + index) % n
+        return Some(self.audit_log.index_get(phys))
     }
 
     /// Enforce output row & byte budgets deterministically with explicit truncation metadata.

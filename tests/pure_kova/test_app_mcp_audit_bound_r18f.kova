@@ -1,0 +1,440 @@
+//! Unit tests for bounded audit log retention in `AppMcpHost` (PR-03 / r18f).
+//!
+//! Verifies:
+//! - Default retention capacity (`DEFAULT_AUDIT_LOG_CAPACITY == 4096`) bounds memory under flood.
+//! - Ring-buffer eviction drops oldest events while keeping `audit_at(0..audit_count())` chronological.
+//! - `audit_hook` is invoked once per event for denied, cancelled, timeout, error, approval_denied,
+//!   and ok calls, always receiving the current event rather than a stale/overwritten backing slot.
+//! - Capacity edge cases (0, 1, shrink after wraparound, expand after wraparound).
+package tests.pure_kova.test_app_mcp_audit_bound_r18f
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr, ByteSize}
+import std.sync.{LockSlot}
+import x.app.mcp.handle.{HandleRegistry}
+import x.app.mcp.registry.{AppMcpHost, DEFAULT_AUDIT_LOG_CAPACITY}
+import x.app.mcp.types.{
+    AuditEvent, CallBudget, CallContext, CancelFlag, EffectKind, MCP_ERR_CANCELLED,
+    MCP_ERR_DEADLINE_EXCEEDED, MCP_ERR_FORBIDDEN, MCP_ERR_INVALID_PARAMS, McpError, Principal,
+    ProtocolProfile, ToolOutput, ToolSpec, TrustOrigin, compute_deadline_ns, mcp_monotonic_now_ns,
+}
+
+struct AuditProbeState {
+    hook_calls: i64,
+    last_request_id: String,
+    last_tool_name: String,
+    last_outcome: String,
+    last_error_code: i64,
+    ok_count: i64,
+    denied_count: i64,
+    cancelled_count: i64,
+    timeout_count: i64,
+    approval_denied_count: i64,
+    error_count: i64,
+}
+
+struct AuditProbeService {
+    state: LockSlot[AuditProbeState],
+}
+
+impl AuditProbeService {
+    fn create() -> AuditProbeService {
+        return AuditProbeService {
+            state: LockSlot[AuditProbeState].new(AuditProbeState {
+                hook_calls: 0,
+                last_request_id: "",
+                last_tool_name: "",
+                last_outcome: "",
+                last_error_code: 0,
+                ok_count: 0,
+                denied_count: 0,
+                cancelled_count: 0,
+                timeout_count: 0,
+                approval_denied_count: 0,
+                error_count: 0,
+            }),
+        }
+    }
+
+    fn snapshot(self) -> AuditProbeState {
+        return self.state.get()
+    }
+
+    fn destroy(self) -> void {
+        self.state.destroy()
+    }
+}
+
+fn probe_audit_hook(svc: AuditProbeService, ev: AuditEvent) -> void {
+    let mut st = svc.state.get()
+    st.hook_calls += 1
+    st.last_request_id = ev.request_id
+    st.last_tool_name = ev.tool_name
+    st.last_outcome = ev.outcome
+    st.last_error_code = ev.error_code
+    if ev.outcome == "ok" {
+        st.ok_count += 1
+    } else if ev.outcome == "denied" {
+        st.denied_count += 1
+    } else if ev.outcome == "cancelled" {
+        st.cancelled_count += 1
+    } else if ev.outcome == "timeout" {
+        st.timeout_count += 1
+    } else if ev.outcome == "approval_denied" {
+        st.approval_denied_count += 1
+    } else if ev.outcome == "error" {
+        st.error_count += 1
+    }
+    svc.state.set(st)
+}
+
+fn handler_ok(_svc: AuditProbeService, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    return Ok(ToolOutput.ok("application/json", "{\"ok\":true}", "ok", 1))
+}
+
+fn handler_fail(_svc: AuditProbeService, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    return Err(McpError.invalid_params("simulated handler error"))
+}
+
+fn make_principal(subject: String, scope: String) -> Principal {
+    let mut scopes = Vec[String].new()
+    if scope != "" {
+        scopes.push(scope)
+    }
+    return Principal.create(subject, "kova-app-mcp", move scopes, TrustOrigin.StdioCredentials)
+}
+
+fn build_host(svc: AuditProbeService) -> AppMcpHost[AuditProbeService] {
+    let budget = CallBudget.defaults()
+    let mut host = AppMcpHost[AuditProbeService].with_handles(
+        "audit-bound-host",
+        "1.0.0",
+        svc,
+        budget,
+        HandleRegistry.with_secret(1, "audit-bound-test-secret"),
+    )
+    host.set_audit_hook(probe_audit_hook)
+
+    host.register_allowed_tool(ToolSpec {
+        namespace: "demo",
+        name: "read",
+        description: "Authorized read tool",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_ok)
+
+    host.register_allowed_tool(ToolSpec {
+        namespace: "demo",
+        name: "fail",
+        description: "Tool that returns a protocol error",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_fail)
+
+    host.register_allowed_tool(ToolSpec {
+        namespace: "demo",
+        name: "write",
+        description: "Write tool without approval hook (fail-closed)",
+        effect: EffectKind.Write,
+        required_scope: "app.write",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_ok)
+
+    return host
+}
+
+@io
+fn make_ctx(req_id: String, principal: Principal, budget: CallBudget, cancel: CancelFlag, expired: bool) -> CallContext {
+    let now_ns = mcp_monotonic_now_ns()
+    let deadline_ns = if expired {
+        0
+    } else {
+        compute_deadline_ns(now_ns, budget, None)
+    }
+    return CallContext {
+        request_id: req_id,
+        principal: principal,
+        profile: ProtocolProfile.Modern2026_07_28,
+        started_ns: now_ns,
+        deadline_ns: deadline_ns,
+        budget: budget,
+        cancel: cancel,
+        approval_token: "",
+    }
+}
+
+@test("default audit capacity bounds unknown tool and unauthorized flood while hook sees every event")
+@io
+fn test_default_audit_capacity_bounds_unknown_and_unauthorized_flood() -> void {
+    let memory = ArenaMgr.new(ByteSize.b(134217728))
+    defer memory.destroy()
+    with (mem: memory) {
+        let svc = AuditProbeService.create()
+        defer svc.destroy()
+        let mut host = build_host(svc)
+
+        assert_eq(host.audit_capacity(), DEFAULT_AUDIT_LOG_CAPACITY)
+        assert_eq(host.audit_capacity(), 4096)
+        assert_eq(host.audit_count(), 0)
+        assert(host.audit_at(0).is_none())
+
+        let unpriv = make_principal("mallory", "")
+        let cancel = CancelFlag.create()
+        defer cancel.destroy()
+
+        let overflow: i64 = 256
+        let total_calls: i64 = DEFAULT_AUDIT_LOG_CAPACITY + overflow
+        let mut i: i64 = 0
+        while i < total_calls {
+            let req_id = "flood-" + fmt_i64(i)
+            let mut ctx = make_ctx(req_id, unpriv.snapshot(), host.default_budget, cancel, false)
+            if i % 2 == 0 {
+                // Unknown / unallowlisted tool -> invalid_params, outcome = "denied".
+                match host.invoke_tool(mut ctx, "unknown.tool", "{}") {
+                    Err(err) => assert_eq(err.code, MCP_ERR_INVALID_PARAMS),
+                    Ok(_) => assert_msg(false, "unknown tool must be rejected"),
+                }
+            } else {
+                // Known allowlisted tool without required scope -> forbidden, outcome = "denied".
+                match host.invoke_tool(mut ctx, "demo.read", "{}") {
+                    Err(err) => assert_eq(err.code, MCP_ERR_FORBIDDEN),
+                    Ok(_) => assert_msg(false, "unauthorized call must be rejected"),
+                }
+            }
+            let st = svc.snapshot()
+            assert_eq(st.hook_calls, i + 1)
+            assert_eq(st.last_request_id, req_id)
+            assert_eq(st.last_outcome, "denied")
+            i += 1
+        }
+
+        // Retained audit log is strictly bounded by DEFAULT_AUDIT_LOG_CAPACITY.
+        assert_eq(host.audit_count(), DEFAULT_AUDIT_LOG_CAPACITY)
+        assert_eq(host.audit_total_count(), total_calls)
+        assert_eq(host.audit_dropped_count(), overflow)
+
+        // Hook received every single event without loss.
+        let final_st = svc.snapshot()
+        assert_eq(final_st.hook_calls, total_calls)
+        assert_eq(final_st.denied_count, total_calls)
+
+        // Out-of-bounds indices return None.
+        assert(host.audit_at(-1).is_none())
+        assert(host.audit_at(host.audit_count()).is_none())
+
+        // Index 0 is the oldest retained event (index `overflow`), and last index is newest.
+        let Some(oldest) = host.audit_at(0) else {
+            assert_msg(false, "expected oldest retained audit event")
+            return
+        }
+        assert_eq(oldest.request_id, "flood-" + fmt_i64(overflow))
+        assert_eq(oldest.tool_name, "unknown.tool")
+        assert_eq(oldest.error_code, MCP_ERR_INVALID_PARAMS)
+
+        let Some(second) = host.audit_at(1) else {
+            assert_msg(false, "expected second retained audit event")
+            return
+        }
+        assert_eq(second.request_id, "flood-" + fmt_i64(overflow + 1))
+        assert_eq(second.tool_name, "demo.read")
+        assert_eq(second.error_code, MCP_ERR_FORBIDDEN)
+
+        let Some(newest) = host.audit_at(host.audit_count() - 1) else {
+            assert_msg(false, "expected newest retained audit event")
+            return
+        }
+        assert_eq(newest.request_id, "flood-" + fmt_i64(total_calls - 1))
+        assert_eq(newest.tool_name, "demo.read")
+        assert_eq(newest.error_code, MCP_ERR_FORBIDDEN)
+    }
+}
+
+@test("ring wraparound preserves chronological indexing and delivers current event to audit hook for all outcomes")
+@io
+fn test_ring_wraparound_all_outcomes_and_hook_fidelity() -> void {
+    let svc = AuditProbeService.create()
+    defer svc.destroy()
+    let mut host = build_host(svc)
+    host.set_audit_capacity(4)
+    assert_eq(host.audit_capacity(), 4)
+
+    let reader = make_principal("alice", "app.read")
+    let writer = make_principal("bob", "app.write")
+    let unpriv = make_principal("mallory", "")
+    let ok_cancel = CancelFlag.create()
+    defer ok_cancel.destroy()
+    let tripped_cancel = CancelFlag.create()
+    defer tripped_cancel.destroy()
+    tripped_cancel.cancel("client_abort")
+
+    // 1. Denied (unknown tool)
+    let mut c0 = make_ctx("ev-0", reader.snapshot(), host.default_budget, ok_cancel, false)
+    assert(host.invoke_tool(mut c0, "missing.tool", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-0")
+    assert_eq(svc.snapshot().last_outcome, "denied")
+    assert_eq(host.audit_count(), 1)
+
+    // 2. Denied (unauthorized scope)
+    let mut c1 = make_ctx("ev-1", unpriv.snapshot(), host.default_budget, ok_cancel, false)
+    assert(host.invoke_tool(mut c1, "demo.read", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-1")
+    assert_eq(svc.snapshot().last_outcome, "denied")
+    assert_eq(host.audit_count(), 2)
+
+    // 3. Cancelled
+    let mut c2 = make_ctx("ev-2", reader.snapshot(), host.default_budget, tripped_cancel, false)
+    match host.invoke_tool(mut c2, "demo.read", "{}") {
+        Err(err) => assert_eq(err.code, MCP_ERR_CANCELLED),
+        Ok(_) => assert_msg(false, "cancelled call must fail"),
+    }
+    assert_eq(svc.snapshot().last_request_id, "ev-2")
+    assert_eq(svc.snapshot().last_outcome, "cancelled")
+    assert_eq(host.audit_count(), 3)
+
+    // 4. Timeout
+    let mut c3 = make_ctx("ev-3", reader.snapshot(), host.default_budget, ok_cancel, true)
+    match host.invoke_tool(mut c3, "demo.read", "{}") {
+        Err(err) => assert_eq(err.code, MCP_ERR_DEADLINE_EXCEEDED),
+        Ok(_) => assert_msg(false, "expired call must fail"),
+    }
+    assert_eq(svc.snapshot().last_request_id, "ev-3")
+    assert_eq(svc.snapshot().last_outcome, "timeout")
+    assert_eq(host.audit_count(), 4)
+
+    // 5. Wraparound #1: Success (`ok`) overwrites physical slot 0 (`ev-0`).
+    // Hook MUST receive `ev-4` (`ok`), NOT `ev-3` (backing tail) or `ev-0` (evicted slot).
+    let mut c4 = make_ctx("ev-4", reader.snapshot(), host.default_budget, ok_cancel, false)
+    assert(host.invoke_tool(mut c4, "demo.read", "{}").is_ok())
+    assert_eq(svc.snapshot().last_request_id, "ev-4")
+    assert_eq(svc.snapshot().last_outcome, "ok")
+    assert_eq(host.audit_count(), 4)
+
+    // 6. Wraparound #2: Write approval denied (`approval_denied`) overwrites physical slot 1 (`ev-1`).
+    let mut c5 = make_ctx("ev-5", writer.snapshot(), host.default_budget, ok_cancel, false)
+    assert(host.invoke_tool(mut c5, "demo.write", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-5")
+    assert_eq(svc.snapshot().last_outcome, "approval_denied")
+    assert_eq(host.audit_count(), 4)
+
+    // 7. Wraparound #3: Handler error (`error`) overwrites physical slot 2 (`ev-2`).
+    let mut c6 = make_ctx("ev-6", reader.snapshot(), host.default_budget, ok_cancel, false)
+    assert(host.invoke_tool(mut c6, "demo.fail", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-6")
+    assert_eq(svc.snapshot().last_outcome, "error")
+    assert_eq(host.audit_count(), 4)
+
+    // 8. Wraparound #4: Cancelled again overwrites physical slot 3 (`ev-3`).
+    let mut c7 = make_ctx("ev-7", reader.snapshot(), host.default_budget, tripped_cancel, false)
+    assert(host.invoke_tool(mut c7, "demo.read", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-7")
+    assert_eq(svc.snapshot().last_outcome, "cancelled")
+    assert_eq(host.audit_count(), 4)
+
+    // 9. Wraparound #5: Timeout again overwrites physical slot 0 (`ev-4`).
+    let mut c8 = make_ctx("ev-8", reader.snapshot(), host.default_budget, ok_cancel, true)
+    assert(host.invoke_tool(mut c8, "demo.read", "{}").is_err())
+    assert_eq(svc.snapshot().last_request_id, "ev-8")
+    assert_eq(svc.snapshot().last_outcome, "timeout")
+    assert_eq(host.audit_count(), 4)
+
+    // Verify all 9 hook calls fired across every outcome category.
+    let st = svc.snapshot()
+    assert_eq(st.hook_calls, 9)
+    assert_eq(st.denied_count, 2)
+    assert_eq(st.cancelled_count, 2)
+    assert_eq(st.timeout_count, 2)
+    assert_eq(st.ok_count, 1)
+    assert_eq(st.approval_denied_count, 1)
+    assert_eq(st.error_count, 1)
+    assert_eq(host.audit_total_count(), 9)
+    assert_eq(host.audit_dropped_count(), 5)
+
+    // Verify retained window is strictly [ev-5, ev-6, ev-7, ev-8] in chronological order.
+    let Some(r0) = host.audit_at(0) else { assert_msg(false, "missing r0"); return }
+    let Some(r1) = host.audit_at(1) else { assert_msg(false, "missing r1"); return }
+    let Some(r2) = host.audit_at(2) else { assert_msg(false, "missing r2"); return }
+    let Some(r3) = host.audit_at(3) else { assert_msg(false, "missing r3"); return }
+    assert_eq(r0.request_id, "ev-5")
+    assert_eq(r0.outcome, "approval_denied")
+    assert_eq(r1.request_id, "ev-6")
+    assert_eq(r1.outcome, "error")
+    assert_eq(r2.request_id, "ev-7")
+    assert_eq(r2.outcome, "cancelled")
+    assert_eq(r3.request_id, "ev-8")
+    assert_eq(r3.outcome, "timeout")
+}
+
+@test("audit capacity resize handles shrink, expand after wraparound, capacity 1, and capacity 0")
+@io
+fn test_audit_capacity_resize_and_zero_capacity() -> void {
+    let svc = AuditProbeService.create()
+    defer svc.destroy()
+    let mut host = build_host(svc)
+    let reader = make_principal("alice", "app.read")
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+
+    // Fill capacity 3 and wrap twice (5 events -> retained [r-2, r-3, r-4], head == 2).
+    host.set_audit_capacity(3)
+    let mut i: i64 = 0
+    while i < 5 {
+        let mut ctx = make_ctx("r-" + fmt_i64(i), reader.snapshot(), host.default_budget, cancel, false)
+        assert(host.invoke_tool(mut ctx, "demo.read", "{}").is_ok())
+        i += 1
+    }
+    assert_eq(host.audit_count(), 3)
+
+    // Expand capacity after wraparound: must linearize so subsequent pushes stay chronological.
+    host.set_audit_capacity(5)
+    assert_eq(host.audit_count(), 3)
+    let mut c5 = make_ctx("r-5", reader.snapshot(), host.default_budget, cancel, false)
+    assert(host.invoke_tool(mut c5, "demo.read", "{}").is_ok())
+    let mut c6 = make_ctx("r-6", reader.snapshot(), host.default_budget, cancel, false)
+    assert(host.invoke_tool(mut c6, "demo.read", "{}").is_ok())
+    assert_eq(host.audit_count(), 5)
+    let mut k: i64 = 0
+    while k < 5 {
+        let Some(ev) = host.audit_at(k) else { assert_msg(false, "missing expanded event"); return }
+        assert_eq(ev.request_id, "r-" + fmt_i64(k + 2))
+        k += 1
+    }
+
+    // Shrink capacity to 2: must keep the 2 most recent events [r-5, r-6].
+    host.set_audit_capacity(2)
+    assert_eq(host.audit_count(), 2)
+    let Some(s0) = host.audit_at(0) else { assert_msg(false, "missing s0"); return }
+    let Some(s1) = host.audit_at(1) else { assert_msg(false, "missing s1"); return }
+    assert_eq(s0.request_id, "r-5")
+    assert_eq(s1.request_id, "r-6")
+
+    // Capacity 1 retains only the newest event.
+    host.set_audit_capacity(1)
+    let mut c7 = make_ctx("r-7", reader.snapshot(), host.default_budget, cancel, false)
+    assert(host.invoke_tool(mut c7, "demo.read", "{}").is_ok())
+    assert_eq(host.audit_count(), 1)
+    let Some(only) = host.audit_at(0) else { assert_msg(false, "missing only"); return }
+    assert_eq(only.request_id, "r-7")
+    assert_eq(svc.snapshot().last_request_id, "r-7")
+
+    // Capacity 0 disables in-memory retention while still invoking audit_hook.
+    host.set_audit_capacity(0)
+    assert_eq(host.audit_capacity(), 0)
+    assert_eq(host.audit_count(), 0)
+    assert(host.audit_at(0).is_none())
+    let mut c8 = make_ctx("r-8", reader.snapshot(), host.default_budget, cancel, false)
+    assert(host.invoke_tool(mut c8, "demo.read", "{}").is_ok())
+    assert_eq(host.audit_count(), 0)
+    assert_eq(svc.snapshot().hook_calls, 9)
+    assert_eq(svc.snapshot().last_request_id, "r-8")
+    assert_eq(host.audit_total_count(), 9)
+    assert_eq(host.audit_dropped_count(), 9)
+}
