@@ -261,13 +261,10 @@ kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
 
 kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
 
-kova_import_object(KOVA_DESKTOP_HOST_OBJ "kova_desktop_host.o")
-
 add_library(kova_ui STATIC
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
     "${KOVA_UNICODE_UAX_OBJ}"
-    "${KOVA_DESKTOP_HOST_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
     src/pal/native_host_contract.cpp
@@ -325,7 +322,13 @@ add_subdirectory(benchmarks)
 
 install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
 install(DIRECTORY web/runtime/ DESTINATION web/runtime FILES_MATCHING PATTERN "*.mjs" PATTERN "kova-ui-pal.c")
-install(DIRECTORY x/ui x/pal x/infra x/view_backend x/app DESTINATION x)
+install(DIRECTORY x/ui x/infra x/view_backend x/app DESTINATION x)
+install(FILES
+    x/pal/effects.kova
+    x/pal/host_abi.kova
+    x/pal/sys.kova
+    x/pal/web_pal.kova
+    DESTINATION x/pal)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
