@@ -137,3 +137,166 @@ assert.deepEqual(events.at(-1).items, [new Map([["image/jpeg", Uint8Array.of(255
 unbindTarget();
 unbindSource();
 assert.equal(source.draggable, false);
+
+// Global dragend clears hover & accepted and is idempotent with dragleave, blur, and unmount.
+{
+    const win = new EventTarget();
+    const dropTarget = new Element();
+    dropTarget.ownerDocument = {defaultView: win};
+    const dropEvents = [];
+    const unbind = bindDropTarget(dropTarget, event => { dropEvents.push(event); return true; });
+
+    assert.equal(send(dropTarget, "dragenter").defaultPrevented, true);
+    assert.equal(dropEvents.length, 1);
+    assert.equal(dropEvents[0].phase, DropPhase.Hover);
+
+    win.dispatchEvent(new Event("dragend"));
+    assert.equal(dropEvents.length, 2);
+    assert.equal(dropEvents[1].phase, DropPhase.Leave);
+    assert.deepEqual([dropEvents[1].x, dropEvents[1].y], [25, 20]);
+    assert.deepEqual(dropEvents[1].items, []);
+
+    // Drop after dragend cancellation must not be accepted.
+    assert.equal(send(dropTarget, "drop").defaultPrevented, false);
+
+    // Subsequent dragend, blur, dragleave, and unmount must not emit duplicate Leave.
+    win.dispatchEvent(new Event("dragend"));
+    win.dispatchEvent(new Event("blur"));
+    send(dropTarget, "dragleave");
+    unbind();
+    unbind();
+    assert.equal(dropEvents.filter(e => e.phase === DropPhase.Leave).length, 1);
+}
+
+// Global window blur clears hover & accepted and prevents subsequent drop.
+{
+    const win = new EventTarget();
+    const dropTarget = new Element();
+    dropTarget.ownerDocument = {defaultView: win};
+    const dropEvents = [];
+    const unbind = bindDropTarget(dropTarget, event => { dropEvents.push(event); return true; });
+
+    assert.equal(send(dropTarget, "dragover").defaultPrevented, true);
+    win.dispatchEvent(new Event("blur"));
+    assert.equal(dropEvents.length, 2);
+    assert.equal(dropEvents[1].phase, DropPhase.Leave);
+
+    assert.equal(send(dropTarget, "drop").defaultPrevented, false);
+    win.dispatchEvent(new Event("blur"));
+    win.dispatchEvent(new Event("dragend"));
+    unbind();
+    assert.equal(dropEvents.filter(e => e.phase === DropPhase.Leave).length, 1);
+}
+
+// Unmounting while hovered resets state and emits Leave once (including re-entrant unbind).
+{
+    const win = new EventTarget();
+    const dropTarget = new Element();
+    dropTarget.ownerDocument = {defaultView: win};
+    const dropEvents = [];
+    let unbind;
+    unbind = bindDropTarget(dropTarget, event => {
+        dropEvents.push(event);
+        if (event.phase === DropPhase.Leave) unbind();
+        return true;
+    });
+
+    assert.equal(send(dropTarget, "dragenter").defaultPrevented, true);
+    unbind();
+    unbind();
+    assert.equal(dropEvents.length, 2);
+    assert.equal(dropEvents[1].phase, DropPhase.Leave);
+
+    // Events after unmount are ignored.
+    assert.equal(send(dropTarget, "dragenter").defaultPrevented, false);
+    assert.equal(send(dropTarget, "drop").defaultPrevented, false);
+    win.dispatchEvent(new Event("dragend"));
+    win.dispatchEvent(new Event("blur"));
+    assert.equal(dropEvents.length, 2);
+}
+
+// Normal dragleave followed by dragend and unmount emits only one Leave.
+{
+    const win = new EventTarget();
+    const dropTarget = new Element();
+    dropTarget.ownerDocument = {defaultView: win};
+    const dropEvents = [];
+    const unbind = bindDropTarget(dropTarget, event => { dropEvents.push(event); return true; });
+
+    send(dropTarget, "dragenter");
+    send(dropTarget, "dragleave");
+    win.dispatchEvent(new Event("dragend"));
+    win.dispatchEvent(new Event("blur"));
+    unbind();
+    assert.equal(dropEvents.filter(e => e.phase === DropPhase.Leave).length, 1);
+}
+
+// Async drop Promise completing after unmount must not dispatch Drop or onError.
+{
+    const win = new EventTarget();
+    const dropTarget = new Element();
+    dropTarget.ownerDocument = {defaultView: win};
+    const dropEvents = [];
+    const errors = [];
+    const unbind = bindDropTarget(
+        dropTarget,
+        event => { dropEvents.push(event); return true; },
+        err => { errors.push(err); },
+    );
+
+    let resolveBuffer;
+    const deferredFile = {
+        type: "image/jpeg",
+        size: 3,
+        arrayBuffer: () => new Promise(resolve => { resolveBuffer = resolve; }),
+    };
+    const deferredData = {
+        files: [deferredFile],
+        items: [{type: "image/jpeg"}],
+        types: ["Files"],
+        getData: () => "",
+    };
+
+    assert.equal(send(dropTarget, "dragover", deferredData).defaultPrevented, true);
+    assert.equal(send(dropTarget, "drop", deferredData).defaultPrevented, true);
+    unbind();
+
+    // Unmounting after drop must not emit Leave, and resolving async drop must not emit Drop.
+    resolveBuffer(Uint8Array.of(255, 216, 0).buffer);
+    await flush();
+    assert.equal(dropEvents.length, 1);
+    assert.equal(dropEvents[0].phase, DropPhase.Hover);
+    assert.equal(errors.length, 0);
+}
+
+// Async drop Promise rejecting after unmount must not invoke onError.
+{
+    const dropTarget = new Element();
+    const errors = [];
+    const unbind = bindDropTarget(
+        dropTarget,
+        () => true,
+        err => { errors.push(err); },
+    );
+
+    let rejectBuffer;
+    const deferredFile = {
+        type: "image/jpeg",
+        size: 3,
+        arrayBuffer: () => new Promise((_, reject) => { rejectBuffer = reject; }),
+    };
+    const deferredData = {
+        files: [deferredFile],
+        items: [{type: "image/jpeg"}],
+        types: ["Files"],
+        getData: () => "",
+    };
+
+    send(dropTarget, "dragover", deferredData);
+    send(dropTarget, "drop", deferredData);
+    unbind();
+
+    rejectBuffer(new Error("read failed"));
+    await flush();
+    assert.equal(errors.length, 0);
+}

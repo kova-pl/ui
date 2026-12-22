@@ -615,7 +615,7 @@ function dropData(data) {
 }
 
 // The callback returns true from Hover to allow the browser's Drop event.
-export function bindDropTarget(element, onDrop, onError = () => {}) {
+export function bindDropTarget(element, onDrop, onError = () => {}, {globalTarget} = {}) {
     let enabled = true;
     let hovered = false;
     let accepted = false;
@@ -624,29 +624,40 @@ export function bindDropTarget(element, onDrop, onError = () => {}) {
         const bounds = element.getBoundingClientRect();
         return {x: event.clientX - bounds.left, y: event.clientY - bounds.top};
     };
+    const clearHover = () => {
+        if (!hovered) {
+            accepted = false;
+            return;
+        }
+        hovered = accepted = false;
+        try { onDrop({...last, phase: DropPhase.Leave, items: []}); }
+        catch (error) { onError(error); }
+    };
     const hover = event => {
-        if (!event.dataTransfer || event.defaultPrevented) return;
+        if (!enabled || !event.dataTransfer || event.defaultPrevented) return;
         last = position(event);
         hovered = true;
         const types = offeredTypes(event.dataTransfer);
         const items = types.length ? [new Map(types.map(mime => [mime, new Uint8Array()]))] : [];
         try {
             accepted = false;
-            if (onDrop({...last, phase: DropPhase.Hover, items})) {
+            if (onDrop({...last, phase: DropPhase.Hover, items}) && enabled) {
                 accepted = true;
                 event.preventDefault();
                 event.dataTransfer.dropEffect = "copy";
             }
-        } catch (error) { onError(error); }
+        } catch (error) { if (enabled) onError(error); }
     };
     const leave = event => {
-        if (!hovered || (event.relatedTarget && element.contains(event.relatedTarget))) return;
-        hovered = accepted = false;
-        try { onDrop({...last, phase: DropPhase.Leave, items: []}); }
-        catch (error) { onError(error); }
+        if (!enabled || !hovered || (event.relatedTarget && element.contains(event.relatedTarget))) return;
+        clearHover();
+    };
+    const cancel = () => {
+        if (!enabled) return;
+        clearHover();
     };
     const drop = event => {
-        if (!event.dataTransfer || !accepted || event.defaultPrevented) return;
+        if (!enabled || !event.dataTransfer || !accepted || event.defaultPrevented) return;
         event.preventDefault();
         hovered = accepted = false;
         const point = position(event);
@@ -654,12 +665,22 @@ export function bindDropTarget(element, onDrop, onError = () => {}) {
             dropData(event.dataTransfer).then(items => {
                 if (enabled) onDrop({...point, phase: DropPhase.Drop, items});
             }).catch(error => { if (enabled) onError(error); });
-        } catch (error) { onError(error); }
+        } catch (error) { if (enabled) onError(error); }
     };
-    const listeners = {dragenter: hover, dragover: hover, dragleave: leave, drop};
+    const listeners = {dragenter: hover, dragover: hover, dragleave: leave, dragend: cancel, drop};
+    const globalListeners = {dragend: cancel, blur: cancel};
+    const host = globalTarget ?? element.ownerDocument?.defaultView ?? globalThis.window ?? null;
     for (const [name, listener] of Object.entries(listeners)) element.addEventListener(name, listener);
+    if (host && typeof host.addEventListener === "function") {
+        for (const [name, listener] of Object.entries(globalListeners)) host.addEventListener(name, listener);
+    }
     return () => {
+        if (!enabled) return;
         enabled = false;
         for (const [name, listener] of Object.entries(listeners)) element.removeEventListener(name, listener);
+        if (host && typeof host.removeEventListener === "function") {
+            for (const [name, listener] of Object.entries(globalListeners)) host.removeEventListener(name, listener);
+        }
+        clearHover();
     };
 }
