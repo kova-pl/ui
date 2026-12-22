@@ -14,6 +14,7 @@ import {
   getSharedGpuDevice, prewarmSharedGpuDevice, resetSharedGpuDevice,
   onSharedGpuDeviceLost, getSharedGpuPreferredFormat, createCustomShaderLayer,
 } from './kova-ui-shader.mjs'
+import {decodeRtp2Tape} from './kova-ui-canvas.mjs'
 
 export const OP_BEGIN_PATH = 0, OP_MOVE_TO = 1, OP_LINE_TO = 2, OP_QUAD_TO = 3, OP_CUBIC_TO = 4
 export const OP_ARC_TO = 5, OP_ELLIPSE_TO = 6, OP_RECT = 7, OP_ROUNDED_RECT = 8, OP_CLOSE_PATH = 9
@@ -23,6 +24,72 @@ export const OP_LINEAR_GRADIENT = 19, OP_RADIAL_GRADIENT = 20, OP_COLOR_STOP = 2
 export const OP_CLIP = 23, OP_FILL = 24, OP_STROKE = 25, OP_DRAW_TEXT = 26
 export const OP_DRAW_PARAGRAPH_SPAN = 27, OP_DRAW_BITMAP = 28, OP_PUSH_LINEAR_MASK = 29, OP_POP_MASK = 30
 export const TAPE_FLAG_COLOR_TOKEN = 0x10
+
+function decodeOffscreenRtp2(bytes) {
+  let frame
+  try { frame = decodeRtp2Tape(bytes) } catch { return null }
+  const ops = []
+  const emit = (opcode, args = []) => ops.push({ opcode, argc: args.length, animMask: 0, flags: 0, args: new Float32Array(args) })
+  const color = (rgba, opacity) => [
+    ((rgba >>> 24) & 255) / 255,
+    ((rgba >>> 16) & 255) / 255,
+    ((rgba >>> 8) & 255) / 255,
+    ((rgba & 255) / 255) * opacity,
+  ]
+  const transforms = [[0, 0, 1, 1]]
+  const opacities = [1]
+  for (const op of frame.ops) {
+    switch (op.type) {
+      case 'PushClip':
+        emit(OP_SAVE)
+        emit(OP_BEGIN_PATH)
+        emit(op.cornerRadius ? OP_ROUNDED_RECT : OP_RECT,
+          op.cornerRadius ? [op.x, op.y, op.width, op.height, op.cornerRadius] : [op.x, op.y, op.width, op.height])
+        emit(OP_CLIP)
+        break
+      case 'PopClip': emit(OP_RESTORE); break
+      case 'PushOpacity':
+        opacities.push(opacities[opacities.length - 1] * op.opacity)
+        break
+      case 'PopOpacity':
+        if (opacities.length <= 1) return null
+        opacities.pop()
+        break
+      case 'PushTransform':
+        transforms.push([
+          transforms[transforms.length - 1][0] + op.translateX * transforms[transforms.length - 1][2],
+          transforms[transforms.length - 1][1] + op.translateY * transforms[transforms.length - 1][3],
+          transforms[transforms.length - 1][2] * op.scaleX,
+          transforms[transforms.length - 1][3] * op.scaleY,
+        ])
+        break
+      case 'PopTransform':
+        if (transforms.length <= 1) return null
+        transforms.pop()
+        break
+      case 'FillRect':
+      case 'StrokeRect': {
+        const t = transforms[transforms.length - 1]
+        const x = t[0] + op.x * t[2], y = t[1] + op.y * t[3]
+        const w = op.width * t[2], h = op.height * t[3]
+        const radius = op.cornerRadius * Math.min(Math.abs(t[2]), Math.abs(t[3]))
+        emit(OP_BEGIN_PATH)
+        emit(radius ? OP_ROUNDED_RECT : OP_RECT, radius ? [x, y, w, h, radius] : [x, y, w, h])
+        if (op.type === 'FillRect') {
+          emit(OP_FILL_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))
+          emit(OP_FILL)
+        } else {
+          emit(OP_STROKE_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))
+          emit(OP_STROKE_WIDTH, [op.strokeWidth * Math.min(Math.abs(t[2]), Math.abs(t[3]))])
+          emit(OP_STROKE)
+        }
+        break
+      }
+      default: return null
+    }
+  }
+  return opacities.length === 1 && transforms.length === 1 ? ops : null
+}
 
 export const SurfaceSlotPhase = Object.freeze({
   Created: 0, Mounted: 1, Active: 2, DeviceLost: 3, Destroyed: 4,
@@ -2183,11 +2250,13 @@ export function createWebSurfaceManager(options = {}) {
       handle = created.handle
       const slots = slotCount > 0 ? memBridge.readF32ArrayCopy(slotsPtr, slotCount) : { ok: true, values: null }
       if (!slots.ok) return false
-      const tape = decodeRenderTape(memory, tapePtr, tapeLen, slots.values)
-      if (!tape.ok) return false
+      const tapeBytes = memBridge.readBytesCopy(tapePtr, tapeLen)
+      if (!tapeBytes.ok) return false
+      const tapeOps = decodeOffscreenRtp2(tapeBytes.bytes)
+      if (!tapeOps) return false
       const surface = lookupSurface(handle)
       if (!surface?.gpu || surface.backend !== Backend.WebGpuSdfPrimary) return false
-      submitDecodedTape(handle, 1n, tape.ops, [{ x: 0, y: 0, w: width, h: height }])
+      submitDecodedTape(handle, 1n, tapeOps, [{ x: 0, y: 0, w: width, h: height }])
       const receipt = presentFrame(handle, 1n)
       if (receipt.code !== WEB_PAL_OK) return false
       await surface.gpu.device.queue?.onSubmittedWorkDone?.()
