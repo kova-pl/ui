@@ -17,7 +17,14 @@
 
 namespace {
 using Microsoft::WRL::ComPtr;
-struct D3dVertex { float x, y; uint32_t rgba; };
+struct D3dVertex { float x, y; float rgba[4]; };
+
+void unpack_rgba(uint32_t packed, float out[4]) {
+    out[0] = static_cast<float>((packed >> 24) & 0xffu) / 255.0f;
+    out[1] = static_cast<float>((packed >> 16) & 0xffu) / 255.0f;
+    out[2] = static_cast<float>((packed >> 8) & 0xffu) / 255.0f;
+    out[3] = static_cast<float>(packed & 0xffu) / 255.0f;
+}
 
 bool create_warp_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -29,10 +36,12 @@ bool create_warp_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext
 bool build_vertices(const std::vector<KovaGpuTapeRect>& rects, std::vector<D3dVertex>& out) {
     for (const auto& r : rects) {
         if (!(r.w >= 0.0f) || !(r.h >= 0.0f)) return false;
-        const D3dVertex a{r.x, r.y, r.rgba};
-        const D3dVertex b{r.x + r.w, r.y, r.rgba};
-        const D3dVertex c{r.x, r.y + r.h, r.rgba};
-        const D3dVertex d{r.x + r.w, r.y + r.h, r.rgba};
+        float color[4];
+        unpack_rgba(r.rgba, color);
+        const D3dVertex a{r.x, r.y, {color[0], color[1], color[2], color[3]}};
+        const D3dVertex b{r.x + r.w, r.y, {color[0], color[1], color[2], color[3]}};
+        const D3dVertex c{r.x, r.y + r.h, {color[0], color[1], color[2], color[3]}};
+        const D3dVertex d{r.x + r.w, r.y + r.h, {color[0], color[1], color[2], color[3]}};
         out.insert(out.end(), {a, b, c, b, d, c});
     }
     return true;
@@ -64,8 +73,9 @@ extern "C" bool kova_pal_gpu_offscreen_probe(void) {
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
     uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
-    const kova_ui_rect_c_t*, size_t, bool) {
+    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
     if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride < width * 4u) return false;
+    if (clip_count != 0 || !clear_clips) return false;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     if (!create_warp_device(device, context)) return false;
@@ -86,7 +96,7 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
         FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps))) return false;
     const D3D11_INPUT_ELEMENT_DESC layout[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     ComPtr<ID3D11InputLayout> input_layout;
     if (FAILED(device->CreateInputLayout(layout, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &input_layout))) return false;

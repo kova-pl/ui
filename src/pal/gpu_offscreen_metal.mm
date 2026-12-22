@@ -22,8 +22,8 @@ vertex Out kova_vs(uint id [[vertex_id]], device const Vertex* vertices [[buffer
         1.0 - (v.pos.y / viewport.y) * 2.0);
     Out out;
     out.position = float4(ndc, 0.0, 1.0);
-    out.color = float4(float((v.rgba >> 0) & 255u), float((v.rgba >> 8) & 255u),
-        float((v.rgba >> 16) & 255u), float((v.rgba >> 24) & 255u)) / 255.0;
+    out.color = float4(float((v.rgba >> 24) & 255u), float((v.rgba >> 16) & 255u),
+        float((v.rgba >> 8) & 255u), float(v.rgba & 255u)) / 255.0;
     return out;
 }
 fragment float4 kova_fs(Out in [[stage_in]]) { return in.color; }
@@ -48,8 +48,9 @@ extern "C" bool kova_pal_gpu_offscreen_probe(void) {
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
     uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
-    const kova_ui_rect_c_t*, size_t, bool) {
+    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
     if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride < width * 4u) return false;
+    if (clip_count != 0 || !clear_clips) return false;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return false;
 
