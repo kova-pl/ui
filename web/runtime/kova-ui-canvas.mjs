@@ -193,45 +193,117 @@ export function decodeRtp2Tape(bytes) {
   return {magic, opCount, bytesConsumed: pos, maxClipDepth, maxOpacityDepth, maxTransformDepth, digest: h, ops}
 }
 
-export function executeRtp2Tape(ctx, bytes) {
+function makeOpacityLayer(ctx, env) {
+  const w = ctx.canvas?.width | 0, h = ctx.canvas?.height | 0
+  if (w <= 0 || h <= 0 || typeof ctx.drawImage !== "function") return null
+  let c = null
+  try { c = new (env?.OffscreenCanvas ?? globalThis.OffscreenCanvas)(w, h) } catch {}
+  if (!c) try {
+    c = (ctx.canvas?.ownerDocument ?? env?.document ?? globalThis.document).createElement("canvas")
+    c.width = w; c.height = h
+  } catch {}
+  const g = c?.getContext?.("2d")
+  return g && {canvas: c, ctx: g}
+}
+
+export function executeRtp2Tape(ctx, bytes, env = globalThis) {
   if (!ctx || typeof ctx !== "object") throw new TypeError("kova: canvas 2d context required")
   const frame = decodeRtp2Tape(bytes)
-  const rr = (x, y, w, h, r) => (r > 0 && typeof ctx.roundRect === "function" ? (ctx.beginPath(), ctx.roundRect(x, y, w, h, r), true) : false)
+  let cur = ctx
+  const t0 = ctx.getTransform?.()
+  let m = t0 ? [t0.a, t0.b, t0.c, t0.d, t0.e, t0.f] : [1, 0, 0, 1, 0, 0]
+  const cs = [], ts = [], ls = []
+  const rr = (x, y, w, h, r) => (r > 0 && cur.roundRect ? (cur.beginPath(), cur.roundRect(x, y, w, h, r), true) : false)
+  const setM = (c, v) => c.setTransform && (c.setTransform(v[0], v[1], v[2], v[3], v[4], v[5]), true)
   for (const op of frame.ops) {
     switch (op.opcode) {
       case 1:
-        ctx.save()
-        if (!rr(op.x, op.y, op.width, op.height, op.cornerRadius)) { ctx.beginPath(); ctx.rect(op.x, op.y, op.width, op.height) }
-        ctx.clip()
+        cur.save()
+        if (!rr(op.x, op.y, op.width, op.height, op.cornerRadius)) { cur.beginPath(); cur.rect(op.x, op.y, op.width, op.height) }
+        cur.clip()
+        cs.push(cur)
         break
-      case 2: case 7: case 9:
-        ctx.restore()
+      case 2: {
+        const c = cs.pop()
+        c.restore()
+        setM(c, m)
         break
+      }
       case 3:
-        ctx.fillStyle = rgbaCss(op.colorRgba)
-        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) ctx.fill()
-        else ctx.fillRect(op.x, op.y, op.width, op.height)
+        cur.fillStyle = rgbaCss(op.colorRgba)
+        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) cur.fill()
+        else cur.fillRect(op.x, op.y, op.width, op.height)
         break
       case 4:
-        ctx.strokeStyle = rgbaCss(op.colorRgba)
-        ctx.lineWidth = op.strokeWidth
-        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) ctx.stroke()
-        else ctx.strokeRect(op.x, op.y, op.width, op.height)
+        cur.strokeStyle = rgbaCss(op.colorRgba)
+        cur.lineWidth = op.strokeWidth
+        if (rr(op.x, op.y, op.width, op.height, op.cornerRadius)) cur.stroke()
+        else cur.strokeRect(op.x, op.y, op.width, op.height)
         break
       case 5:
-        ctx.fillStyle = rgbaCss(op.colorRgba)
-        ctx.font = `${op.fontSize}px sans-serif`
-        ctx.fillText(op.text, op.x, op.y)
+        cur.fillStyle = rgbaCss(op.colorRgba)
+        cur.font = `${op.fontSize}px sans-serif`
+        cur.fillText(op.text, op.x, op.y)
         break
-      case 6:
-        ctx.save()
-        ctx.globalAlpha = (Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1) * op.opacity
+      case 6: {
+        const off = makeOpacityLayer(cur, env)
+        if (off) {
+          if (!setM(off.ctx, m)) {
+            if (m[4] || m[5]) off.ctx.translate?.(m[4], m[5])
+            if (m[0] !== 1 || m[3] !== 1) off.ctx.scale?.(m[0], m[3])
+          }
+          off.ctx.globalAlpha = 1
+          ls.push({p: cur, v: off.canvas, o: op.opacity})
+          cur = off.ctx
+        } else {
+          const state = {
+            globalAlpha: Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1,
+            fillStyle: cur.fillStyle,
+            strokeStyle: cur.strokeStyle,
+            lineWidth: cur.lineWidth,
+            font: cur.font,
+          }
+          cur.globalAlpha = state.globalAlpha * op.opacity
+          ls.push({p: null, state})
+        }
         break
-      case 8:
-        ctx.save()
-        ctx.translate(op.translateX, op.translateY)
-        if ((op.scaleX !== 1 || op.scaleY !== 1) && typeof ctx.scale === "function") ctx.scale(op.scaleX, op.scaleY)
+      }
+      case 7: {
+        const l = ls.pop()
+        if (l.p) {
+          cur = l.p
+          cur.save()
+          cur.setTransform?.(1, 0, 0, 1, 0, 0)
+          cur.globalAlpha = (Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1) * l.o
+          cur.drawImage(l.v, 0, 0)
+          cur.restore()
+          setM(cur, m)
+        } else {
+          cur.globalAlpha = l.state.globalAlpha
+          cur.fillStyle = l.state.fillStyle
+          cur.strokeStyle = l.state.strokeStyle
+          cur.lineWidth = l.state.lineWidth
+          cur.font = l.state.font
+        }
         break
+      }
+      case 8: {
+        ts.push([cur, m])
+        m = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
+             m[4] + m[0] * op.translateX + m[2] * op.translateY, m[5] + m[1] * op.translateX + m[3] * op.translateY]
+        if (!setM(cur, m)) {
+          cur.save()
+          cur.translate(op.translateX, op.translateY)
+          if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
+        }
+        break
+      }
+      case 9: {
+        const t = ts.pop()
+        m = t[1]
+        if (!setM(cur, m)) t[0].restore()
+        break
+      }
     }
   }
   return frame
