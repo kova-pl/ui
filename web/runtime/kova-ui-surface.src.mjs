@@ -29,8 +29,10 @@ export const SurfaceSlotPhase = Object.freeze({
 })
 export const FramePresentStatus = Object.freeze({ Presented: 0, Dropped: 1 })
 export const RenderBackendKind = Object.freeze({ Unavailable: 0, WebGpuSdfPrimary: 1, Canvas2dFallback: 2 })
-export const SDF_INSTANCE_FLOATS = 32
+export const SDF_INSTANCE_FLOATS = 36
 export const SDF_INSTANCE_BYTES = SDF_INSTANCE_FLOATS * 4
+export const SDF_GRAD_STOP_FLOATS = 8
+export const SDF_MAX_GRAD_STOPS = 16
 
 // Single <200-line WGSL SDF Uber-Shader covering 95% UI primitives:
 // kind 0: rounded rect + stroke + linear/radial gradient
@@ -44,6 +46,10 @@ ring_band_y0:f32,ring_band_y1:f32,atlas_w:f32,atlas_h:f32,
 struct Inst{
 rect:vec4f,clip:vec4f,color0:vec4f,color1:vec4f,
 params:vec4f,uv_rect:vec4f,grad_vec:vec4f,extra:vec4f,
+radii:vec4f,
+};
+struct GradStop{
+color:vec4f,offset:f32,_pad:vec3f,
 };
 struct VsOut{
 @builtin(position) pos:vec4f,
@@ -55,8 +61,13 @@ struct VsOut{
 @group(0)@binding(1)var<storage,read> insts:array<Inst>;
 @group(0)@binding(2)var atlas_tex:texture_2d<f32>;
 @group(0)@binding(3)var atlas_smp:sampler;
-fn sdr(p:vec2f,hs:vec2f,r:f32) -> f32{
-let cr=min(r,min(hs.x,hs.y));
+@group(0)@binding(4)var<storage,read> grad_stops:array<GradStop>;
+fn sdr4(p:vec2f,hs:vec2f,radii:vec4f) -> f32{
+let right=p.x>0.0;
+let bottom=p.y>0.0;
+let left_r=select(radii.x,radii.w,bottom);
+let right_r=select(radii.y,radii.z,bottom);
+let cr=min(select(left_r,right_r,right),min(hs.x,hs.y));
 let q=abs(p)-hs+vec2f(cr);
 return length(max(q,vec2f(0.0)))+min(max(q.x,q.y),0.0)-cr;
 }
@@ -67,13 +78,39 @@ let t=1.0/(1.0+0.3275911*a);
 let py=(((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592;
 return s*(1.0-py*t*exp(-a*a));
 }
-fn gra(p:vec2f,hs:vec2f,r:f32,blur:f32) -> f32{
+fn gra(p:vec2f,hs:vec2f,radii:vec4f,blur:f32) -> f32{
 let sg=max(blur*0.5,0.5);
-let d=sdr(p,hs,r);
+let d=sdr4(p,hs,radii);
 return clamp(0.5*(1.0-erfa(d/(sg*1.41421356))),0.0,1.0);
 }
 fn eg(it:Inst,p:vec2f) -> vec4f{
 let gt=i32(it.params.w+0.5);
+let stop_count=u32(clamp(it.extra.w,0.0,16.0));
+if (stop_count>2u){
+let start=u32(max(it.extra.z,0.0));
+var t=0.0;
+if (gt==1){
+let d=it.grad_vec.zw-it.grad_vec.xy;
+let dn=max(dot(d,d),1e-6);
+t=clamp(dot(p-it.grad_vec.xy,d)/dn,0.0,1.0);
+}else if (gt==2){
+let dist=length(p-it.grad_vec.xy);
+t=clamp((dist-it.grad_vec.z)/max(it.grad_vec.w-it.grad_vec.z,1e-4),0.0,1.0);
+}
+var result=grad_stops[start].color;
+for(var i=1u;i<16u;i++){
+if(i>=stop_count){break;}
+let next=grad_stops[start+i];
+let prev=grad_stops[start+i-1u];
+if(t<=next.offset){
+let span=max(next.offset-prev.offset,1e-6);
+result=mix(prev.color,next.color,clamp((t-prev.offset)/span,0.0,1.0));
+break;
+}
+result=next.color;
+}
+return result;
+}
 if (gt==1){
 let d=it.grad_vec.zw-it.grad_vec.xy;
 let dn=max(dot(d,d),1e-6);
@@ -120,7 +157,7 @@ let hs=it.rect.zw*0.5;
 let lc=v.p_px-(it.rect.xy+hs);
 let op=clamp(it.extra.y,0.0,1.0);
 if (kind==1){
-let a=gra(lc,hs,it.params.x,it.params.y)*op;
+let a=gra(lc,hs,it.radii,it.params.y)*op;
 return it.color0*a;
 }
 if (kind==2){
@@ -137,7 +174,7 @@ return (fg+bg*(1.0-fg.a))*op;
 }
 return bg*op;
 }
-let d=sdr(lc,hs,it.params.x);
+let d=sdr4(lc,hs,it.radii);
 let fc=smoothstep(0.5,-0.5,d);
 let fl=eg(it,v.p_px)*fc;
 let sw=it.params.y;
@@ -500,6 +537,7 @@ export async function prewarmWebGpuSdfPipeline(env = globalThis, explicitDevice 
           { binding: 1, visibility: GpuStage.VERTEX | GpuStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: GpuStage.FRAGMENT, texture: { sampleType: 'float' } },
           { binding: 3, visibility: GpuStage.FRAGMENT, sampler: { type: 'filtering' } },
+          { binding: 4, visibility: GpuStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         ],
       })
       const pipeline = await device.createRenderPipelineAsync({
@@ -544,6 +582,11 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
   let uploads = 0
   let frameGeneration = 1
   let activeSlotsInFrame = 0
+  let overflowCount = 0
+  let overflowedThisFrame = false
+  let evictionCount = 0
+  let lruTick = 0
+  const slots = []
   let scratchCanvas = null
   let scratchCtx = null
 
@@ -553,6 +596,8 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     shelfY = 1
     shelfH = 0
     activeSlotsInFrame = 0
+    overflowedThisFrame = false
+    for (const entry of slots) entry.active = false
     return frameGeneration
   }
 
@@ -564,13 +609,22 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     return true
   }
 
-  function allocate(w, h) {
+  function allocate(w, h, key = null) {
     if (!fin(w) || !fin(h) || w <= 0 || h <= 0) return null
     const reqW = Math.max(1, Math.ceil(w))
     const reqH = Math.max(1, Math.ceil(h))
     const pw = Math.min(size - 2, reqW)
     const ph = Math.min(size - 2, reqH)
     const truncated = pw < reqW || ph < reqH
+    if (key != null) {
+      const cached = slots.find(entry => entry.key === key)
+      if (cached && cached.w >= pw && cached.h >= ph) {
+        cached.active = true
+        cached.lastUsed = ++lruTick
+        activeSlotsInFrame++
+        return { ...cached, uv: [cached.x / size, cached.y / size, (cached.x + pw) / size, (cached.y + ph) / size], w: pw, h: ph, truncated }
+      }
+    }
     let x = shelfX
     let y = shelfY
     let nextShelfH = shelfH
@@ -580,25 +634,46 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       nextShelfH = 0
     }
     if (y + ph + 1 > size) {
-      return null
+      const reusable = slots
+        .filter(entry => !entry.active && entry.w >= pw && entry.h >= ph)
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0]
+      if (!reusable) {
+        overflowCount++
+        overflowedThisFrame = true
+        return null
+      }
+      reusable.active = true
+      reusable.lastUsed = ++lruTick
+      reusable.key = key
+      reusable.w = pw
+      reusable.h = ph
+      reusable.truncated = truncated
+      evictionCount++
+      activeSlotsInFrame++
+      return { ...reusable, uv: [reusable.x / size, reusable.y / size, (reusable.x + pw) / size, (reusable.y + ph) / size] }
     }
     shelfX = x + pw + 1
     shelfY = y
     shelfH = ph > nextShelfH ? ph : nextShelfH
     activeSlotsInFrame++
-    return {
+    const slot = {
       x, y, w: pw, h: ph,
       truncated,
       frameGeneration,
+      key,
+      active: true,
+      lastUsed: ++lruTick,
       uv: [x / size, y / size, (x + pw) / size, (y + ph) / size],
     }
+    slots.push(slot)
+    return slot
   }
 
-  function rasterizeAndUpload(w, h, drawFn) {
+  function rasterizeAndUpload(w, h, drawFn, key = null) {
     const Offscreen = env?.OffscreenCanvas ?? globalThis.OffscreenCanvas
     if (typeof Offscreen !== 'function') return { ok: false, slot: null }
-    const slot = allocate(w, h)
-    if (!slot) return { ok: false, slot: null, overflow: true }
+    const slot = allocate(w, h, key)
+    if (!slot) return { ok: false, slot: null, overflow: true, overflowCount }
     if (!scratchCanvas || scratchCanvas.width < slot.w || scratchCanvas.height < slot.h) {
       if (!scratchCanvas) scratchCanvas = new Offscreen(slot.w, slot.h)
       else {
@@ -618,7 +693,7 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       { width: slot.w, height: slot.h }
     )
     uploads++
-    return { ok: true, slot, offscreen: scratchCanvas }
+    return { ok: true, slot, offscreen: scratchCanvas, overflowCount }
   }
 
   function uploadRgba(rgba, w, h) {
@@ -627,7 +702,7 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       return { ok: false, slot: null }
     }
     const slot = allocate(w, h)
-    if (!slot) return { ok: false, slot: null, overflow: true }
+    if (!slot) return { ok: false, slot: null, overflow: true, overflowCount }
     if (typeof device.queue.writeTexture === 'function') {
       const premul = premultiplyRgba8(rgba, expectedBytes)
       device.queue.writeTexture(
@@ -638,13 +713,17 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       )
       uploads++
     }
-    return { ok: true, slot }
+    return { ok: true, slot, overflowCount }
   }
 
   return {
     size, texture, view, beginFrame, allocate, rasterizeAndUpload, uploadRgba, reset,
     get uploadCount() { return uploads },
     get frameGeneration() { return frameGeneration },
+    get overflowCount() { return overflowCount },
+    get overflowedThisFrame() { return overflowedThisFrame },
+    get evictionCount() { return evictionCount },
+    get lruSize() { return slots.length },
     destroy() {
       texture.destroy?.()
       scratchCanvas = null
@@ -770,6 +849,7 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
   let lastGradTarget = 0
   let complexRasterCount = 0
   let atlasOverflow = false
+  const gradientStops = []
 
   const flushDrawRun = () => {
     if (instances.length > runStart) {
@@ -778,8 +858,8 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     }
   }
 
-  const pushInst = (rect, clip, color0, color1, params, uvRect, gradVec, extra) => {
-    instances.push({ rect, clip, color0, color1, params, uvRect, gradVec, extra })
+  const pushInst = (rect, clip, color0, color1, params, uvRect, gradVec, extra, radii = null) => {
+    instances.push({ rect, clip, color0, color1, params, uvRect, gradVec, extra, radii: radii ?? [params[0], params[0], params[0], params[0]] })
   }
   const pushAtlasInst = (res, x, y, w, h, isComplex = false) => {
     if (res.overflow) { atlasOverflow = true; return }
@@ -788,7 +868,7 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     pushInst([x, y, w, h], clipPx(), W4, Z4, [0, 0, 2, 0], res.slot.uv, Z4, [0, st.maskOpacity, 0, 0])
   }
 
-  const mapRectPx = (x, y, w, h, r) => {
+  const mapRectPx = (x, y, w, h, r, cornerRadii = null) => {
     const [x0, y0] = mapPt(st.m, x, y)
     const [x1, y1] = mapPt(st.m, x + w, y + h)
     const rx = Math.round(Math.min(x0, x1) * dpr)
@@ -796,7 +876,8 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     const rw = Math.max(0, Math.round(Math.abs(x1 - x0) * dpr))
     const rh = Math.max(0, Math.round(Math.abs(y1 - y0) * dpr))
     const scale = Math.max(Math.abs(st.m[0]), Math.abs(st.m[3]))
-    return { x: rx, y: ry, w: rw, h: rh, r: Math.max(0, r * scale * dpr) }
+    const radii = (cornerRadii ?? [r, r, r, r]).map(v => Math.max(0, v * scale * dpr))
+    return { x: rx, y: ry, w: rw, h: rh, r: radii[0], radii }
   }
 
   const clipPx = () => [
@@ -808,19 +889,27 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     const grad = isStroke ? st.strokeGrad : st.fillGrad
     const base = isStroke ? st.strokeColor : st.fillColor
     if (!grad || !grad.stops.length) {
-      return { c0: premultiplySrgb(...base), c1: Z4, gradType: 0, gradVec: Z4 }
+      return { c0: premultiplySrgb(...base), c1: Z4, gradType: 0, gradVec: Z4, gradStart: 0, gradCount: 0 }
     }
-    const s0 = grad.stops[0], s1 = grad.stops[grad.stops.length - 1]
+    const stops = grad.stops.slice().sort((a, b) => a.offset - b.offset).slice(0, SDF_MAX_GRAD_STOPS)
+    const s0 = stops[0], s1 = stops[stops.length - 1]
     const c0 = premultiplySrgb(...s0.color)
     const c1 = premultiplySrgb(...s1.color)
+    let gradStart = 0
+    let gradCount = 0
+    if (stops.length > 2) {
+      gradStart = gradientStops.length
+      gradCount = stops.length
+      for (const stop of stops) gradientStops.push({ offset: Math.max(0, Math.min(1, stop.offset)), color: premultiplySrgb(...stop.color) })
+    }
     if (grad.type === 1) {
       const [gx0, gy0] = mapPt(st.m, grad.x0, grad.y0)
       const [gx1, gy1] = mapPt(st.m, grad.x1, grad.y1)
-      return { c0, c1, gradType: 1, gradVec: [gx0 * dpr, gy0 * dpr, gx1 * dpr, gy1 * dpr] }
+      return { c0, c1, gradType: 1, gradVec: [gx0 * dpr, gy0 * dpr, gx1 * dpr, gy1 * dpr], gradStart, gradCount }
     }
     const [gx0, gy0] = mapPt(st.m, grad.x0, grad.y0)
     const sc = Math.max(Math.abs(st.m[0]), Math.abs(st.m[3]))
-    return { c0, c1, gradType: 2, gradVec: [gx0 * dpr, gy0 * dpr, grad.r0 * sc * dpr, grad.r1 * sc * dpr] }
+    return { c0, c1, gradType: 2, gradVec: [gx0 * dpr, gy0 * dpr, grad.r0 * sc * dpr, grad.r1 * sc * dpr], gradStart, gradCount }
   }
 
   const emitComplexPathViaAtlas = (isStroke, rule) => {
@@ -881,7 +970,11 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       case OP_RECT:
       case OP_ROUNDED_RECT:
         pathCmds.push({ op: op.opcode, a })
-        if (!pathIsComplex && pathCmds.length === 1) pathIsSimpleRect = { x: a[0], y: a[1], w: a[2], h: a[3], r: op.opcode === OP_ROUNDED_RECT ? a[4] : 0 }
+        if (!pathIsComplex && pathCmds.length === 1) {
+          const fallbackRadius = op.opcode === OP_ROUNDED_RECT ? a[4] : 0
+          const cornerRadii = op.radii?.length >= 4 ? op.radii.slice(0, 4) : [fallbackRadius, fallbackRadius, fallbackRadius, fallbackRadius]
+          pathIsSimpleRect = { x: a[0], y: a[1], w: a[2], h: a[3], r: cornerRadii[0], radii: cornerRadii }
+        }
         else { pathIsSimpleRect = null; pathIsComplex = true }
         break
       case OP_CLOSE_PATH:
@@ -960,19 +1053,19 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       case OP_FILL: {
         const isEvenOdd = isEvenOddOp(op)
         if (pathIsSimpleRect && isAxisAligned(st.m) && !isEvenOdd && !st.hasComplexClip) {
-          const r = mapRectPx(pathIsSimpleRect.x, pathIsSimpleRect.y, pathIsSimpleRect.w, pathIsSimpleRect.h, pathIsSimpleRect.r)
+          const r = mapRectPx(pathIsSimpleRect.x, pathIsSimpleRect.y, pathIsSimpleRect.w, pathIsSimpleRect.h, pathIsSimpleRect.r, pathIsSimpleRect.radii)
           if (st.shadow) {
             const sc = premultiplySrgb(...st.shadow.color)
             pushInst(
               [r.x + Math.round(st.shadow.dx * dpr), r.y + Math.round(st.shadow.dy * dpr), r.w, r.h],
               clipPx(), sc, Z4, [r.r, st.shadow.blur * dpr, 1, 0],
-              Z4, Z4, [0, st.maskOpacity, 0, 0]
+              Z4, Z4, [0, st.maskOpacity, 0, 0], r.radii
             )
           }
           const p = resolvePaint(false)
           pushInst(
             [r.x, r.y, r.w, r.h], clipPx(), p.c0, p.c1,
-            [r.r, 0, 0, p.gradType], Z4, p.gradVec, [0, st.maskOpacity, 0, 0]
+            [r.r, 0, 0, p.gradType], Z4, p.gradVec, [0, st.maskOpacity, p.gradStart, p.gradCount], r.radii
           )
         } else {
           emitComplexPathViaAtlas(false, isEvenOdd ? 'evenodd' : 'nonzero')
@@ -982,12 +1075,12 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       case OP_STROKE: {
         if (st.strokeWidth <= 0) break
         if (pathIsSimpleRect && isAxisAligned(st.m) && !st.hasComplexClip) {
-          const r = mapRectPx(pathIsSimpleRect.x, pathIsSimpleRect.y, pathIsSimpleRect.w, pathIsSimpleRect.h, pathIsSimpleRect.r)
+          const r = mapRectPx(pathIsSimpleRect.x, pathIsSimpleRect.y, pathIsSimpleRect.w, pathIsSimpleRect.h, pathIsSimpleRect.r, pathIsSimpleRect.radii)
           const p = resolvePaint(true)
           const sc = Math.max(Math.abs(st.m[0]), Math.abs(st.m[3]))
           pushInst(
             [r.x, r.y, r.w, r.h], clipPx(), Z4, p.c0,
-            [r.r, st.strokeWidth * sc * dpr, 0, 0], Z4, Z4, [0, st.maskOpacity, 0, 0]
+            [r.r, st.strokeWidth * sc * dpr, 0, 0], Z4, Z4, [0, st.maskOpacity, p.gradStart, p.gradCount], r.radii
           )
         } else {
           emitComplexPathViaAtlas(true, 'nonzero')
@@ -1084,7 +1177,8 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     st = entry.savedState
   }
 
-  return { instances, commands, hasMaskGroups, complexRasterCount, atlasOverflow }
+  return { instances, commands, hasMaskGroups, complexRasterCount, atlasOverflow, gradientStops,
+    atlasOverflowCount: atlas?.overflowCount ?? 0, atlasEvictions: atlas?.evictionCount ?? 0 }
 }
 
 export function packInstancesToFloat32(instances) {
@@ -1099,6 +1193,18 @@ export function packInstancesToFloat32(instances) {
     out.set(it.uvRect, b + 20)
     out.set(it.gradVec, b + 24)
     out.set(it.extra, b + 28)
+    out.set(it.radii ?? [0, 0, 0, 0], b + 32)
+  }
+  return out
+}
+
+export function packGradientStopsToFloat32(stops) {
+  const out = new Float32Array(stops.length * SDF_GRAD_STOP_FLOATS)
+  for (let i = 0; i < stops.length; i++) {
+    const stop = stops[i]
+    const b = i * SDF_GRAD_STOP_FLOATS
+    out.set(stop.color ?? [0, 0, 0, 0], b)
+    out[b + 4] = stop.offset ?? 0
   }
   return out
 }
@@ -1748,7 +1854,7 @@ export function createWebSurfaceManager(options = {}) {
     }
   }
 
-  const makeBindGroup = (d, l, g, i, a, s) => d.createBindGroup({ layout: l, entries: [{ binding: 0, resource: { buffer: g } }, { binding: 1, resource: { buffer: i } }, { binding: 2, resource: a }, { binding: 3, resource: s }] })
+  const makeBindGroup = (d, l, g, i, a, s, gs) => d.createBindGroup({ layout: l, entries: [{ binding: 0, resource: { buffer: g } }, { binding: 1, resource: { buffer: i } }, { binding: 2, resource: a }, { binding: 3, resource: s }, { binding: 4, resource: { buffer: gs } }] })
 
   function bindGpuResourcesToSurface(s, pipe, expectedEpoch = gpuEpoch) {
     if (!isPipeCurrent(pipe, expectedEpoch)) return false
@@ -1757,12 +1863,14 @@ export function createWebSurfaceManager(options = {}) {
     if (!context) return false
     let globalsBuffer = null
     let instanceBuffer = null
+    let gradStopBuffer = null
     let atlas = null
     let backing = null
     const cleanup = () => {
       try { context.unconfigure?.() } catch {}
       safeDestroy(globalsBuffer)
       safeDestroy(instanceBuffer)
+      safeDestroy(gradStopBuffer)
       safeDestroy(atlas)
       safeDestroy(backing?.backingTexture)
     }
@@ -1782,6 +1890,10 @@ export function createWebSurfaceManager(options = {}) {
         size: instanceCapacity * SDF_INSTANCE_BYTES,
         usage: BufUsage.STORAGE | BufUsage.COPY_DST,
       })
+      gradStopBuffer = device.createBuffer({
+        size: SDF_MAX_GRAD_STOPS * SDF_GRAD_STOP_FLOATS * 4,
+        usage: BufUsage.STORAGE | BufUsage.COPY_DST,
+      })
       atlas = createZeroCopyVectorAtlas(device, env, options.atlasSize ?? 1024)
       const limit = device?.limits?.maxTextureDimension2D ?? 8192
       const safeDpr = Math.max(0.25, Number(s.dpr) || 1)
@@ -1789,11 +1901,13 @@ export function createWebSurfaceManager(options = {}) {
       const clampedH = clampPx(s.logicalH, safeDpr, limit)
       backing = createBackingTexture(device, format, clampedW, clampedH)
       const clearPipeline = getOrCreateDamageClearPipeline(device, format)
-      const bindGroup = makeBindGroup(device, bindGroupLayout, globalsBuffer, instanceBuffer, atlas.view, sampler)
+      const bindGroup = makeBindGroup(device, bindGroupLayout, globalsBuffer, instanceBuffer, atlas.view, sampler, gradStopBuffer)
       if (!isPipeCurrent(pipe, expectedEpoch)) { cleanup(); return false }
       s.gpu = {
         device, format, context, bindGroupLayout, pipeline, clearPipeline, sampler,
-        globalsBuffer, instanceBuffer, instanceCapacity, atlas, bindGroup,
+        globalsBuffer, instanceBuffer, instanceCapacity,
+        gradStopBuffer, gradStopCapacity: SDF_MAX_GRAD_STOPS,
+        atlas, bindGroup,
         ...backing,
       }
       s.ctx2d = null
@@ -1825,7 +1939,10 @@ export function createWebSurfaceManager(options = {}) {
       pendingOps: null, pendingDamage: null, pendingScrollBlit: null, lastOps: null, lastInstances: [],
       ringOriginYPx: 0, ringBandY0Px: 0, ringBandY1Px: 0,
       monoGridInstances: [], monoGridRowCache: new Map(), monoGridMeta: null,
-      stats: { submissions: 0, drawCalls: 0, skippedStaticFrames: 0, recoveries: 0, complexAtlasUploads: 0 },
+      stats: {
+        submissions: 0, drawCalls: 0, skippedStaticFrames: 0, recoveries: 0,
+        complexAtlasUploads: 0, atlasOverflowCount: 0, atlasEvictions: 0, frameBudgetWarnings: 0,
+      },
       resizeObserver: null,
     }
   }
@@ -1882,6 +1999,7 @@ export function createWebSurfaceManager(options = {}) {
     try { s.gpu.context?.unconfigure?.() } catch {}
     safeDestroy(s.gpu.globalsBuffer)
     safeDestroy(s.gpu.instanceBuffer)
+    safeDestroy(s.gpu.gradStopBuffer)
     safeDestroy(s.gpu.atlas)
     safeDestroy(s.gpu.backingTexture)
     for (const layer of s.customLayers) {
@@ -2119,6 +2237,7 @@ export function createWebSurfaceManager(options = {}) {
         uvRect: Z4,
         gradVec: Z4,
         extra: [1, 1, row, 0],
+        radii: Z4,
       }
       updatedInstances.push(inst)
       s.monoGridRowCache.set(row, inst)
@@ -2157,13 +2276,31 @@ export function createWebSurfaceManager(options = {}) {
       usage: BufUsage.STORAGE | BufUsage.COPY_DST,
     })
     gpu.instanceCapacity = nextCap
-    gpu.bindGroup = makeBindGroup(gpu.device, gpu.bindGroupLayout, gpu.globalsBuffer, gpu.instanceBuffer, gpu.atlas.view, gpu.sampler)
+    gpu.bindGroup = makeBindGroup(gpu.device, gpu.bindGroupLayout, gpu.globalsBuffer, gpu.instanceBuffer, gpu.atlas.view, gpu.sampler, gpu.gradStopBuffer)
+  }
+
+  function ensureGradientStopBufferCapacity(gpu, count) {
+    if (count <= gpu.gradStopCapacity) return
+    const nextCap = Math.max(count, gpu.gradStopCapacity * 2)
+    const BufUsage = getBufUsage(env)
+    gpu.gradStopBuffer?.destroy?.()
+    gpu.gradStopBuffer = gpu.device.createBuffer({
+      size: nextCap * SDF_GRAD_STOP_FLOATS * 4,
+      usage: BufUsage.STORAGE | BufUsage.COPY_DST,
+    })
+    gpu.gradStopCapacity = nextCap
+    gpu.bindGroup = makeBindGroup(gpu.device, gpu.bindGroupLayout, gpu.globalsBuffer, gpu.instanceBuffer, gpu.atlas.view, gpu.sampler, gpu.gradStopBuffer)
   }
 
   function presentFrame(handle, frameId = 0n, explicitInstances = null, fallbackFullInstances = null, isRecoveryReplay = false) {
+    const frameStartMs = typeof env?.performance?.now === 'function' ? env.performance.now() : Date.now()
+    const frameTiming = () => {
+      const frameTimeMs = Math.max(0, (typeof env?.performance?.now === 'function' ? env.performance.now() : Date.now()) - frameStartMs)
+      return { frameTimeMs, frameBudgetMs: 2.0, frameBudgetWarning: frameTimeMs > 2.0 }
+    }
     const drop = (code, generation = 0, backend, extra) => ({
       frameId, generation, status: Present.Dropped, code, backend,
-      drawCalls: 0, submissions: 0, skippedStatic: false, ...extra,
+      drawCalls: 0, submissions: 0, skippedStatic: false, ...frameTiming(), ...extra,
     })
     const s = lookupSurface(handle)
     if (!s) return drop(WEB_PAL_ERR_STALE_HANDLE)
@@ -2180,6 +2317,7 @@ export function createWebSurfaceManager(options = {}) {
       return {
         frameId, generation: s.generation, status: Present.Presented,
         code: WEB_PAL_OK, backend: s.backend, drawCalls: 0, submissions: 0, skippedStatic: true,
+        ...frameTiming(),
       }
     }
 
@@ -2214,20 +2352,30 @@ export function createWebSurfaceManager(options = {}) {
           : (fallbackFullInstances ?? explicitInstances)
         let drawCommands = null
         let hasMaskGroups = false
+        let gradientStops = []
         if (!instances) {
           gpu.atlas.beginFrame?.()
           const built = buildSdfInstancesFromTape(s.pendingOps ?? [], s.logicalW, s.logicalH, s.dpr, gpu.atlas)
           s.stats.complexAtlasUploads = gpu.atlas.uploadCount
-          if (built.atlasOverflow) return drop(WEB_PAL_ERR_EXCEEDS_LIMIT, s.generation, s.backend, { atlasOverflow: true })
+          s.stats.atlasOverflowCount = gpu.atlas.overflowCount
+          s.stats.atlasEvictions = gpu.atlas.evictionCount
+          if (built.atlasOverflow) return drop(WEB_PAL_ERR_EXCEEDS_LIMIT, s.generation, s.backend, {
+            atlasOverflow: true, atlasOverflowCount: gpu.atlas.overflowCount, atlasEvictions: gpu.atlas.evictionCount,
+          })
           instances = built.instances
           drawCommands = built.commands
           hasMaskGroups = built.hasMaskGroups
+          gradientStops = built.gradientStops
         }
         s.lastInstances = instances
         const packed = packInstancesToFloat32(instances)
         if (instances.length > 0) {
           ensureInstanceBufferCapacity(gpu, instances.length)
           gpu.device.queue.writeBuffer(gpu.instanceBuffer, 0, packed)
+        }
+        ensureGradientStopBufferCapacity(gpu, gradientStops.length)
+        if (gradientStops.length > 0) {
+          gpu.device.queue.writeBuffer(gpu.gradStopBuffer, 0, packGradientStopsToFloat32(gradientStops))
         }
         const globals = new Float32Array([
           s.pixelWidth, s.pixelHeight, s.dpr, s.ringOriginYPx,
@@ -2409,10 +2557,14 @@ export function createWebSurfaceManager(options = {}) {
         s.stats.drawCalls += drawCalls
         s.needsFullRepaint = false
         s.pendingScrollBlit = null
+        const receiptTiming = frameTiming()
+        if (receiptTiming.frameBudgetWarning) s.stats.frameBudgetWarnings++
         return {
           frameId, generation: s.generation, status: Present.Presented,
           code: WEB_PAL_OK, backend: s.backend, drawCalls, submissions: 1,
           instanceCount: instances.length, skippedStatic: false,
+          atlasOverflowCount: gpu.atlas.overflowCount, atlasEvictions: gpu.atlas.evictionCount,
+          ...receiptTiming,
         }
       } catch {
         if (isRecoveryReplay) {
