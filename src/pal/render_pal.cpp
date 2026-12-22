@@ -835,6 +835,7 @@ const float min_x_coord = std::max(0.0f, std::min({v0.x, v1.x, v2.x}));
 const float max_x_coord = std::min(static_cast<float>(rec->width - 1), std::max({v0.x, v1.x, v2.x}));
 const float min_y_coord = std::max(0.0f, std::min({v0.y, v1.y, v2.y}));
 const float max_y_coord = std::min(static_cast<float>(rec->height - 1), std::max({v0.y, v1.y, v2.y}));
+if (min_x_coord > max_x_coord || min_y_coord > max_y_coord) return true;
 const int min_x = static_cast<int>(std::floor(min_x_coord));
 const int max_x = static_cast<int>(std::ceil(max_x_coord));
 const int min_y = static_cast<int>(std::floor(min_y_coord));
