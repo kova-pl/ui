@@ -2442,6 +2442,32 @@ test('vector atlas fences same-frame reset/overflow with frameGeneration and reu
   mgr.dispose()
 })
 
+test('recovery replay propagates atlas overflow without counting a recovery', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, prewarm: true, atlasSize: 64 })
+  const created = await mgr.createSurfaceAsync({
+    canvas: makeMockWebGpuCanvas(), logicalW: 128, logicalH: 128, dpr: 1,
+  })
+  const tb = new TapeBuilder()
+  const bmpRgba = new Uint8Array(30 * 30 * 4).fill(255)
+  for (let i = 0; i < 5; i++) {
+    tb.emit(OP_DRAW_BITMAP, [i * 10, 0, 30, 30])
+    tb.pushU32(30)
+    tb.pushU32(30)
+    tb.pushBytes(bmpRgba)
+  }
+  created.surface.lastOps = decodeRenderTape(tb.toUint8Array()).ops
+
+  const recovery = await mgr.recoverSurfaceAsync(created.handle)
+  assert.equal(recovery.ok, false)
+  assert.equal(recovery.code, -8, 'recovery must return WEB_PAL_ERR_EXCEEDS_LIMIT')
+  assert.equal(created.surface.phase, SurfaceSlotPhase.Active, 'atlas overflow is recoverable without losing the device')
+  assert.equal(created.surface.needsFullRepaint, true, 'dropped replay must retain full repaint state')
+  assert.equal(created.surface.stats.recoveries, 0, 'dropped replay must not increment recoveries')
+  mgr.dispose()
+})
+
 // ---------------------------------------------------------------------------
 // Test 27: Oversized OP_DRAW_TEXT and OP_DRAW_BITMAP sync instance rect to truncated atlas slot
 // ---------------------------------------------------------------------------
