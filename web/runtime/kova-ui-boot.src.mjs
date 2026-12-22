@@ -406,6 +406,7 @@ export async function bootWebDrawn(config = {}) {
     dataUrl = null,
     fetchInitialData = null,
     importObject = {},
+    surfaceManager = null,
     prewarmGpu = null,
     onFirstFrame = null,
     document: doc = globalThis.document ?? null,
@@ -423,8 +424,12 @@ export async function bootWebDrawn(config = {}) {
   const bootStartMs = now();
   const lazy = createLazyExtensionLoader({ fetch: fetchFn, now, ...lazyOptions });
 
+  const wasmImportObject = surfaceManager?.wasmImportObject
+    ? { ...importObject, ...surfaceManager.wasmImportObject }
+    : importObject;
+
   // 1. Launch Wasm streaming download + compilation at T+0.
-  const wasmPromise = instantiateWasmStreaming(wasmUrl, importObject, {
+  const wasmPromise = instantiateWasmStreaming(wasmUrl, wasmImportObject, {
     fetch: fetchFn,
     WebAssembly: wasmApi,
     warn,

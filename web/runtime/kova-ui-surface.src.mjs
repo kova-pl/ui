@@ -3035,6 +3035,10 @@ export function createWebSurfaceManager(options = {}) {
     getSurface: (handle) => lookupSurface(handle),
     webPalImports,
     webGpuOffscreenImports,
+    wasmImportObject: {
+      'kova:web_pal': webPalImports,
+      'kova:web_gpu_offscreen': webGpuOffscreenImports,
+    },
     get gpuEpoch() { return gpuEpoch },
     dispose() {
       if (disposed) return
