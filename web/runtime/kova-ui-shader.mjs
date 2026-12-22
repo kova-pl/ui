@@ -238,6 +238,11 @@ function scheduleRetry(layer) {
     return true
 }
 
+function schedulePrepareRetry(layer, revision) {
+    if (layer.revision !== revision || layers.get(layer.canvas) !== layer) return
+    scheduleRetry(layer)
+}
+
 function prepare(layer) {
     const revision = layer.revision
     let settled = false
@@ -252,7 +257,11 @@ function prepare(layer) {
                 return
             }
             const device = await getSharedGpuDevice(globalThis)
-            if (!device || activeDevice !== device || retiredDevices.has(device) || !layer.canvas.isConnected ||
+            if (!device) {
+                schedulePrepareRetry(layer, revision)
+                return
+            }
+            if (activeDevice !== device || retiredDevices.has(device) || !layer.canvas.isConnected ||
                 layers.get(layer.canvas) !== layer || layer.revision !== revision) return
             const uniforms = unpackUniforms(uniformText)
             const format = getSharedGpuPreferredFormat(globalThis)
@@ -269,7 +278,10 @@ function prepare(layer) {
             if (activeDevice !== device || retiredDevices.has(device) || !layer.canvas.isConnected ||
                 layers.get(layer.canvas) !== layer || layer.revision !== revision) return
             const context = layer.canvas.getContext('webgpu')
-            if (!context) return
+            if (!context) {
+                schedulePrepareRetry(layer, revision)
+                return
+            }
             context.configure({ device, format, alphaMode: 'premultiplied' })
             configuredContext = context
             for (const { buffer } of entries) {
@@ -289,9 +301,7 @@ function prepare(layer) {
             safeUnconfigure(configuredContext)
             for (const buffer of buffers) safeDestroyBuffer(buffer)
             console.error('ShaderView pipeline could not be created', error)
-            if (!layer.isStatic && layer.revision === revision && layers.get(layer.canvas) === layer) {
-                scheduleRetry(layer)
-            }
+            schedulePrepareRetry(layer, revision)
         } finally {
             settled = true
             if (layer.setup === task) layer.setup = undefined
