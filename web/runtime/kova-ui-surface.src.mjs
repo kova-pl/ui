@@ -2298,6 +2298,7 @@ export function createWebSurfaceManager(options = {}) {
         !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0) {
       return { ok: false, rgba: null }
     }
+    if (clipCount > 0 || clearClips === false) return { ok: false, rgba: null }
     const Canvas = env.OffscreenCanvas
     if (typeof Canvas !== 'function') return { ok: false, rgba: null }
     let handle = 0n
