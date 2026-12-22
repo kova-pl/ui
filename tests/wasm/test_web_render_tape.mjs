@@ -3309,6 +3309,61 @@ test('executeRtp2Tape fallback keeps transform and clip state across PopOpacity'
   assert.deepEqual(pxAt(50, 5), [0, 0, 0, 0])
 })
 
+test('executeRtp2Tape fallback restores all drawing state across PopOpacity', () => {
+  const parts = []
+  let opCount = 0
+  const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b) }
+  const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); parts.push(b) }
+  const pushOpacity = (a) => { u32(6); f32(a); opCount++ }
+  const popOpacity = () => { u32(7); opCount++ }
+  const fillRect = () => { u32(3); f32(0); f32(0); f32(1); f32(1); u32(0xFF0000FF); f32(0); opCount++ }
+  const strokeRect = () => { u32(4); f32(0); f32(0); f32(1); f32(1); u32(0x00FF00FF); f32(3); f32(0); opCount++ }
+  const drawTextRun = () => {
+    const text = new TextEncoder().encode('inside')
+    u32(5); f32(0); f32(0); u32(0x0000FFFF); f32(24); u32(text.byteLength); parts.push(text); opCount++
+  }
+
+  pushOpacity(0.5)
+  fillRect()
+  strokeRect()
+  drawTextRun()
+  popOpacity()
+
+  const bodyLen = parts.reduce((acc, p) => acc + p.byteLength, 0)
+  const tape = new Uint8Array(8 + bodyLen)
+  const dv = new DataView(tape.buffer)
+  dv.setUint32(0, 0x52545032, true)
+  dv.setUint32(4, opCount, true)
+  let off = 8
+  for (const p of parts) { tape.set(p, off); off += p.byteLength }
+
+  const ctx = {
+    globalAlpha: 0.7,
+    fillStyle: 'before-fill',
+    strokeStyle: 'before-stroke',
+    lineWidth: 2,
+    font: 'before-font',
+    fillRect() {},
+    strokeRect() {},
+    fillText() {},
+  }
+  executeRtp2Tape(ctx, tape, {})
+
+  assert.deepEqual({
+    globalAlpha: ctx.globalAlpha,
+    fillStyle: ctx.fillStyle,
+    strokeStyle: ctx.strokeStyle,
+    lineWidth: ctx.lineWidth,
+    font: ctx.font,
+  }, {
+    globalAlpha: 0.7,
+    fillStyle: 'before-fill',
+    strokeStyle: 'before-stroke',
+    lineWidth: 2,
+    font: 'before-font',
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Test 36: Synchronous device.destroy() + presentFrame() race bumps epoch once and zeroes old GPU resources
 // ---------------------------------------------------------------------------

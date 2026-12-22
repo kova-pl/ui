@@ -256,9 +256,15 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
           ls.push({p: cur, v: off.canvas, o: op.opacity})
           cur = off.ctx
         } else {
-          const alpha = Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1
-          cur.globalAlpha = alpha * op.opacity
-          ls.push({p: null, a: alpha})
+          const state = {
+            globalAlpha: Number.isFinite(cur.globalAlpha) ? cur.globalAlpha : 1,
+            fillStyle: cur.fillStyle,
+            strokeStyle: cur.strokeStyle,
+            lineWidth: cur.lineWidth,
+            font: cur.font,
+          }
+          cur.globalAlpha = state.globalAlpha * op.opacity
+          ls.push({p: null, state})
         }
         break
       }
@@ -273,7 +279,11 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
           cur.restore()
           setM(cur, m)
         } else {
-          cur.globalAlpha = l.a
+          cur.globalAlpha = l.state.globalAlpha
+          cur.fillStyle = l.state.fillStyle
+          cur.strokeStyle = l.state.strokeStyle
+          cur.lineWidth = l.state.lineWidth
+          cur.font = l.state.font
         }
         break
       }
