@@ -2163,6 +2163,47 @@ export function createWebSurfaceManager(options = {}) {
     return tx.promise
   }
 
+  async function replayGpuOffscreenRgba(
+    rgbaPtr, width, height, stride, tapePtr, tapeLen,
+    slotsPtr = 0, slotCount = 0, clipPtr = 0, clipCount = 0, clearClips = true,
+  ) {
+    if (!memBridge || !env?.navigator?.gpu || !resolvedGpuPipe ||
+        !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
+        !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0) return false
+    const Canvas = env.OffscreenCanvas
+    if (typeof Canvas !== 'function') return false
+    let handle = 0n
+    try {
+      const canvas = new Canvas(width, height)
+      const created = await createSurfaceAsync({
+        canvas, logicalW: width, logicalH: height, dpr: 1,
+        preferredBackend: Backend.WebGpuSdfPrimary,
+      })
+      if (!created?.ok || !created.handle) return false
+      handle = created.handle
+      const slots = slotCount > 0 ? memBridge.readF32ArrayCopy(slotsPtr, slotCount) : { ok: true, values: null }
+      if (!slots.ok) return false
+      const tape = decodeRenderTape(memory, tapePtr, tapeLen, slots.values)
+      if (!tape.ok) return false
+      const surface = lookupSurface(handle)
+      if (!surface?.gpu || surface.backend !== Backend.WebGpuSdfPrimary) return false
+      submitDecodedTape(handle, 1n, tape.ops, [{ x: 0, y: 0, w: width, h: height }])
+      const receipt = presentFrame(handle, 1n)
+      if (receipt.code !== WEB_PAL_OK) return false
+      await surface.gpu.device.queue?.onSubmittedWorkDone?.()
+      const rgba = await readbackWebGpuTextureRgba(surface.gpu.device, surface.gpu.backingTexture, width, height)
+      if (!rgba) return false
+      if (stride === width * 4) return memBridge.writeBytes(rgbaPtr, rgba, rgba.byteLength).ok
+      const packed = new Uint8Array(stride * height)
+      for (let y = 0; y < height; y++) packed.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * stride)
+      return memBridge.writeBytes(rgbaPtr, packed, packed.byteLength).ok
+    } catch {
+      return false
+    } finally {
+      if (handle) destroySurface(handle)
+    }
+  }
+
   function submitDecodedTape(handle, frameId, ops, damageRects = null, scrollBlit = null) {
     const s = lookupSurface(handle)
     if (!s) return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE }
@@ -2682,6 +2723,13 @@ export function createWebSurfaceManager(options = {}) {
       applyBackingSize(s, logicalW, logicalH, dpr)
       return WEB_PAL_OK
     },
+    web_pal_gpu_offscreen_replay_rgba: (...args) => {
+      // GPUBuffer.mapAsync is asynchronous. Callers that can await should use
+      // replayGpuOffscreenRgba directly. The ABI import reports pending while
+      // the operation is in flight and never fabricates a completed readback.
+      replayGpuOffscreenRgba(...args).catch(() => {})
+      return WEB_PAL_PENDING
+    },
     web_pal_surface_submit_tape: (
       surfaceHandle, frameId, tapePtr, tapeLen, slotsPtr, slotCount,
       damagePtr, damageCount, scrollBlitPtr, scrollBlitCount
@@ -2790,6 +2838,7 @@ export function createWebSurfaceManager(options = {}) {
     createSurfaceAsync,
     resizeSurface: (handle, w, h, dpr) => webPalImports.web_pal_surface_resize(handle, w, h, dpr),
     submitDecodedTape,
+    replayGpuOffscreenRgba,
     submitMonoGrid,
     presentFrame,
     recoverSurfaceAsync,
