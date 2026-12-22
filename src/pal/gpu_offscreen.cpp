@@ -5,6 +5,7 @@
  * becoming a software capture. */
 #if !defined(__APPLE__) && !defined(_WIN32)
 bool kova_pal_gpu_offscreen_probe(void) { return false; }
+uint32_t kova_pal_gpu_offscreen_driver_kind(void) { return KOVA_PAL_GPU_DRIVER_UNAVAILABLE; }
 
 bool kova_pal_gpu_offscreen_replay_rgba(uint8_t*, uint32_t, uint32_t, uint32_t,
     const uint8_t*, size_t, const float*, size_t, const kova_ui_rect_c_t*, size_t, bool) {

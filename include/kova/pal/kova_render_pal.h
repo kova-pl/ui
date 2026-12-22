@@ -64,7 +64,13 @@ bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t he
 /* Real GPU offscreen capture. A false probe means the caller must not label a
  * GPU request as a GPU capture. The replay function reads back RGBA8 pixels
  * only after the GPU replay has completed. */
+typedef enum {
+    KOVA_PAL_GPU_DRIVER_UNAVAILABLE = 0,
+    KOVA_PAL_GPU_DRIVER_D3D11_HARDWARE = 1,
+    KOVA_PAL_GPU_DRIVER_D3D11_WARP = 2,
+} kova_pal_gpu_driver_kind_t;
 bool kova_pal_gpu_offscreen_probe(void);
+uint32_t kova_pal_gpu_offscreen_driver_kind(void);
 bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips);
