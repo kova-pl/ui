@@ -275,19 +275,31 @@ async function withIsolatedShaderEnv(canvases, requestDeviceImpl, run) {
   class LocalIO {
     constructor(cb) {
       this.callback = cb
+      this.observed = []
+      this.unobserved = []
       localIO = this
     }
-    observe() {}
-    unobserve() {}
+    observe(target) {
+      this.observed.push(target)
+    }
+    unobserve(target) {
+      this.unobserved.push(target)
+    }
   }
 
   class LocalRO {
     constructor(cb) {
       this.callback = cb
+      this.observed = []
+      this.unobserved = []
       localRO = this
     }
-    observe() {}
-    unobserve() {}
+    observe(target) {
+      this.observed.push(target)
+    }
+    unobserve(target) {
+      this.unobserved.push(target)
+    }
   }
 
   const stepFrame = async (time = 16) => {
@@ -873,6 +885,347 @@ test("invalid uniforms are isolated before render and never terminate rAF batch 
       assert.equal(submits.badInitial, 1, "layer must recover once valid uniforms are supplied")
       assert.equal(submits.dynA, 5)
       assert.equal(submits.dynB, 5)
+    },
+  )
+})
+
+test("removing a ShaderView node tears down observers, GPU resources, and compositorHooks without reactivation on device loss", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let pipelineBuilds = 0
+  let submits = 0
+  let hookCalls = 0
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "removed"})}),
+    }),
+  })
+
+  const makeTrackedDevice = id => {
+    const dev = makeMockDevice(id, {
+      onSubmit() { submits++ },
+      onCreateBuffer(_idx, size) {
+        return {
+          size,
+          destroy() { destroyedBuffers++ },
+        }
+      },
+    })
+    const origModule = dev.createShaderModule.bind(dev)
+    dev.createShaderModule = arg => {
+      moduleBuilds++
+      return origModule(arg)
+    }
+    const origPipeline = dev.createRenderPipelineAsync.bind(dev)
+    dev.createRenderPipelineAsync = (...args) => {
+      pipelineBuilds++
+      return origPipeline(...args)
+    }
+    return dev
+  }
+
+  const dev1 = makeTrackedDevice(1)
+  const dev2 = makeTrackedDevice(2)
+  let deviceRequests = 0
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => (++deviceRequests === 1 ? dev1 : dev2),
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=teardown-node-remove")
+      mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(moduleBuilds, 1)
+      assert.equal(pipelineBuilds, 1)
+      assert.equal(submits, 1)
+      assert.equal(hookCalls, 1)
+
+      // Detach node from DOM and notify MutationObserver.
+      layerCanvas.isConnected = false
+      env.mo.removeNodes([layerCanvas])
+
+      assert.deepEqual(env.io.unobserved, [layerCanvas])
+      assert.deepEqual(env.ro.unobserved, [layerCanvas])
+      assert.equal(unconfigures, 1)
+      assert.equal(destroyedBuffers, 1)
+
+      // Pending rAF and device-loss recovery must not reactivate the unmounted layer.
+      await env.stepFrame(48)
+      dev1.resolveLost({reason: "destroyed", message: "gpu lost after unmount"})
+      await settle()
+      mod.resetSharedGpuDevice()
+      await env.stepFrame(64)
+      await env.stepFrame(80)
+
+      assert.equal(moduleBuilds, 1, "unmounted layer must not rebuild shader on device loss")
+      assert.equal(pipelineBuilds, 1, "unmounted layer must not rebuild pipeline on device loss")
+      assert.equal(submits, 1, "unmounted layer must not render after teardown")
+      assert.equal(hookCalls, 1, "compositor hook must not fire after teardown")
+
+      // Re-inserting the canvas later mounts a fresh layer, and the old hook stays released.
+      layerCanvas.isConnected = true
+      env.mo.addNodes([layerCanvas])
+      env.showAll([layerCanvas])
+      await env.stepFrame(96)
+      await env.stepFrame(112)
+
+      assert.equal(moduleBuilds, 2)
+      assert.equal(pipelineBuilds, 2)
+      assert.equal(submits, 2)
+      assert.equal(hookCalls, 1, "released compositor hook must not persist across teardown and remount")
+      assert.deepEqual(env.errors, [])
+    },
+  )
+})
+
+test("removing data-kova-wgsl performs explicit teardown without building an empty shader pipeline", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let pipelineBuilds = 0
+  let submits = 0
+  let hookCalls = 0
+  const compiledSources = []
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "attr-removed"})}),
+    }),
+  })
+
+  const dev1 = makeMockDevice(1, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule = dev1.createShaderModule.bind(dev1)
+  dev1.createShaderModule = arg => {
+    moduleBuilds++
+    compiledSources.push(arg.code)
+    return origModule(arg)
+  }
+  const origPipeline = dev1.createRenderPipelineAsync.bind(dev1)
+  dev1.createRenderPipelineAsync = (...args) => {
+    pipelineBuilds++
+    return origPipeline(...args)
+  }
+  const dev2 = makeMockDevice(2, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule2 = dev2.createShaderModule.bind(dev2)
+  dev2.createShaderModule = arg => {
+    moduleBuilds++
+    compiledSources.push(arg.code)
+    return origModule2(arg)
+  }
+  const origPipeline2 = dev2.createRenderPipelineAsync.bind(dev2)
+  dev2.createRenderPipelineAsync = (...args) => {
+    pipelineBuilds++
+    return origPipeline2(...args)
+  }
+
+  let deviceRequests = 0
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => (++deviceRequests === 1 ? dev1 : dev2),
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=teardown-attr-remove")
+      mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(moduleBuilds, 1)
+      assert.equal(pipelineBuilds, 1)
+      assert.equal(submits, 1)
+      assert.equal(hookCalls, 1)
+
+      // Remove data-kova-wgsl while canvas remains connected.
+      layerCanvas.removeAttribute("data-kova-wgsl")
+      env.mo.attribute(layerCanvas, "data-kova-wgsl")
+
+      assert.deepEqual(env.io.unobserved, [layerCanvas])
+      assert.deepEqual(env.ro.unobserved, [layerCanvas])
+      assert.equal(unconfigures, 1)
+      assert.equal(destroyedBuffers, 1)
+
+      // Next frames and device loss must NOT build an empty shader pipeline or reactivate the layer.
+      await env.stepFrame(48)
+      dev1.resolveLost({reason: "destroyed", message: "gpu lost after attr removal"})
+      await settle()
+      await env.stepFrame(64)
+      await env.stepFrame(80)
+
+      assert.equal(moduleBuilds, 1, "removing data-kova-wgsl must not compile empty shader source")
+      assert.equal(pipelineBuilds, 1, "removing data-kova-wgsl must not create empty shader pipeline")
+      assert.equal(submits, 1)
+      assert.equal(hookCalls, 1)
+
+      // Setting data-kova-wgsl back remounts cleanly with the new shader and without the old hook.
+      layerCanvas.setAttribute("data-kova-wgsl", secondSource)
+      env.mo.attribute(layerCanvas, "data-kova-wgsl")
+      env.showAll([layerCanvas])
+      await env.stepFrame(96)
+      await env.stepFrame(112)
+
+      assert.equal(moduleBuilds, 2)
+      assert.equal(pipelineBuilds, 2)
+      assert.equal(submits, 2)
+      assert.ok(compiledSources[1].includes(secondSource))
+      assert.equal(hookCalls, 1, "old compositor hook must remain released after attribute removal")
+      assert.deepEqual(env.errors, [])
+    },
+  )
+})
+
+test("moving a connected ShaderView node preserves retained-frame GPU state and compositor hook", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let pipelineBuilds = 0
+  let submits = 0
+  let hookCalls = 0
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: false,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "moved"})}),
+    }),
+  })
+
+  const dev = makeMockDevice(1, {
+    onSubmit() { submits++ },
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule = dev.createShaderModule.bind(dev)
+  dev.createShaderModule = arg => {
+    moduleBuilds++
+    return origModule(arg)
+  }
+  const origPipeline = dev.createRenderPipelineAsync.bind(dev)
+  dev.createRenderPipelineAsync = (...args) => {
+    pipelineBuilds++
+    return origPipeline(...args)
+  }
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=move-preserves-retained-frame")
+      mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(moduleBuilds, 1)
+      assert.equal(pipelineBuilds, 1)
+      assert.equal(submits, 1)
+      assert.equal(hookCalls, 1)
+
+      // Move node within the DOM: canvas stays connected and keeps data-kova-wgsl.
+      layerCanvas.isConnected = true
+      env.mo.callback([
+        {type: "childList", removedNodes: [layerCanvas], addedNodes: [layerCanvas]},
+      ])
+
+      assert.deepEqual(env.io.unobserved, [])
+      assert.deepEqual(env.ro.unobserved, [])
+      assert.equal(unconfigures, 0)
+      assert.equal(destroyedBuffers, 0)
+
+      // Subsequent frame reuses the retained GPU state and still invokes the compositor hook.
+      await env.stepFrame(48)
+      assert.equal(moduleBuilds, 1)
+      assert.equal(pipelineBuilds, 1)
+      assert.equal(submits, 2)
+      assert.equal(hookCalls, 2)
+      assert.deepEqual(env.errors, [])
+    },
+  )
+})
+
+test("repeated teardown across attribute removal and node removal is idempotent", async () => {
+  let unconfigures = 0
+  let destroyedBuffers = 0
+  let moduleBuilds = 0
+  let hookCalls = 0
+
+  const layerCanvas = new Canvas(firstSource, {
+    isStatic: true,
+    contextFactory: () => ({
+      configure() {},
+      unconfigure() { unconfigures++ },
+      getCurrentTexture: () => ({createView: () => ({tag: "idempotent"})}),
+    }),
+  })
+
+  const dev = makeMockDevice(1, {
+    onCreateBuffer(_idx, size) {
+      return {size, destroy() { destroyedBuffers++ }}
+    },
+  })
+  const origModule = dev.createShaderModule.bind(dev)
+  dev.createShaderModule = arg => {
+    moduleBuilds++
+    return origModule(arg)
+  }
+
+  await withIsolatedShaderEnv(
+    [layerCanvas],
+    async () => dev,
+    async env => {
+      const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=teardown-idempotent")
+      const disposeHook = mod.registerShaderCompositorHook(layerCanvas, () => { hookCalls++ })
+
+      env.showAll([layerCanvas])
+      await env.stepFrame(16)
+      await env.stepFrame(32)
+
+      assert.equal(moduleBuilds, 1)
+      assert.equal(hookCalls, 1)
+
+      // Repeated attribute removals + repeated node removals must be completely idempotent.
+      layerCanvas.removeAttribute("data-kova-wgsl")
+      env.mo.attribute(layerCanvas, "data-kova-wgsl")
+      env.mo.attribute(layerCanvas, "data-kova-wgsl")
+      layerCanvas.isConnected = false
+      env.mo.removeNodes([layerCanvas])
+      env.mo.removeNodes([layerCanvas])
+      disposeHook()
+      mod.unregisterShaderCompositorHook(layerCanvas)
+
+      assert.deepEqual(env.io.unobserved, [layerCanvas])
+      assert.deepEqual(env.ro.unobserved, [layerCanvas])
+      assert.equal(unconfigures, 1)
+      assert.equal(destroyedBuffers, 1)
+      assert.equal(moduleBuilds, 1)
+
+      await env.stepFrame(48)
+      assert.equal(hookCalls, 1)
+      assert.deepEqual(env.errors, [])
     },
   )
 })

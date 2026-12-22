@@ -348,7 +348,8 @@ function cornerPath(width, height, radius) {
 }
 
 function wake(layer) {
-    if (!layer?.visible || (typeof document !== 'undefined' && document.hidden)) return
+    if (!layer || layers.get(layer.canvas) !== layer) return
+    if (!layer.visible || (typeof document !== 'undefined' && document.hidden)) return
     if (!validUniforms(layer.uniforms)) return
     pending.add(layer)
     if (!animation && typeof requestAnimationFrame === 'function') animation = requestAnimationFrame(render)
@@ -361,7 +362,7 @@ function render(time) {
     for (const layer of work) {
         try {
             const { width, height, canvas } = layer
-            if (!layer.visible || !width || !height || !canvas.isConnected ||
+            if (layers.get(canvas) !== layer || !layer.visible || !width || !height || !canvas.isConnected ||
                 (typeof document !== 'undefined' && document.hidden) ||
                 canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue
             if (!validUniforms(layer.uniforms)) {
@@ -468,15 +469,22 @@ function mount(canvas) {
     return layer
 }
 
-function unmount(canvas) {
-    if (canvas.isConnected) return // Moving a native child preserves the retained frame.
+function teardownLayer(canvas) {
+    if (!canvas) return
+    compositorHooks.delete(canvas)
     const layer = layers.get(canvas)
     if (!layer) return
     intersection?.unobserve(canvas)
     resize?.unobserve(canvas)
     pending.delete(layer)
     layers.delete(canvas)
+    layer.revision++
     releaseGpu(layer)
+}
+
+function unmount(canvas) {
+    if (canvas.isConnected) return // Moving a native child preserves the retained frame.
+    teardownLayer(canvas)
 }
 
 function forCanvases(node, visit) {
@@ -484,7 +492,16 @@ function forCanvases(node, visit) {
     node.querySelectorAll?.(selector).forEach(visit)
 }
 
+function forRemovedCanvases(node, visit) {
+    if (node.matches?.(selector) || layers.has(node) || compositorHooks.has(node)) visit(node)
+    node.querySelectorAll?.(selector).forEach(visit)
+}
+
 function updateShader(canvas, layer) {
+    if (!canvas.hasAttribute('data-kova-wgsl')) {
+        teardownLayer(canvas)
+        return
+    }
     const source = canvas.dataset.kovaWgsl ?? ''
     const rawUniforms = canvas.dataset.kovaUniforms ?? ''
     const isStatic = canvas.hasAttribute('data-kova-shader-static')
@@ -511,13 +528,18 @@ if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'un
     new MutationObserver(records => {
         for (const record of records) {
             if (record.type === 'childList') {
-                record.removedNodes.forEach(node => forCanvases(node, unmount))
+                record.removedNodes.forEach(node => forRemovedCanvases(node, unmount))
                 record.addedNodes.forEach(node => forCanvases(node, mount))
             } else if (record.attributeName === 'data-kova-wgsl' ||
                 record.attributeName === 'data-kova-uniforms' ||
                 record.attributeName === 'data-kova-shader-static') {
                 const layer = layers.get(record.target)
                 if (layer) {
+                    if (record.attributeName === 'data-kova-wgsl' &&
+                        !record.target.hasAttribute('data-kova-wgsl')) {
+                        teardownLayer(record.target)
+                        continue
+                    }
                     if (record.attributeName === 'data-kova-uniforms' &&
                         !validUniforms(record.target.dataset.kovaUniforms ?? '')) {
                         console.error('ShaderView invalid uniform buffer ignored')
@@ -525,7 +547,11 @@ if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'un
                     }
                     updateShader(record.target, layer)
                 } else if (record.attributeName === 'data-kova-wgsl') {
-                    forCanvases(record.target, mount)
+                    if (!record.target.hasAttribute('data-kova-wgsl')) {
+                        teardownLayer(record.target)
+                    } else {
+                        forCanvases(record.target, mount)
+                    }
                 }
             } else if (!layers.has(record.target)) {
                 forCanvases(record.target, canvas => wake(layers.get(canvas)))
