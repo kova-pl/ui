@@ -1022,3 +1022,353 @@ test('web_pal_font_measure_clusters rejects invalid UTF-8, non-monotonic, mid-co
   assert.equal(advs.ok, true)
   assert.ok(advs.values[0] > 0 && advs.values[1] > advs.values[0] && advs.values[2] > advs.values[1])
 })
+
+test('Glyph atlas same-frame rollover preserves old glyph pixels (CPU fallback) and allocates new GPU texture until endFrame', () => {
+  // 1. CPU fallback: each glyph writes its own distinct alpha byte so any clobbering is immediately detected
+  let lastFilledCluster = ''
+  class TaggedMockOffscreenCanvas {
+    constructor(w, h) {
+      this.width = w
+      this.height = h
+      this._ctx = {
+        font: '16px system-ui',
+        textBaseline: 'alphabetic',
+        fillStyle: '#ffffff',
+        setTransform() {},
+        clearRect() {},
+        measureText() {
+          return { width: 9.6, actualBoundingBoxAscent: 12.8, actualBoundingBoxDescent: 3.2 }
+        },
+        fillText(str) {
+          lastFilledCluster = String(str)
+        },
+        getImageData(_x, _y, w, h) {
+          const tag = lastFilledCluster.charCodeAt(0) & 0xff
+          const data = new Uint8ClampedArray(w * h * 4)
+          for (let i = 3; i < data.length; i += 4) data[i] = tag
+          return { width: w, height: h, data }
+        },
+      }
+    }
+    getContext(kind) {
+      return kind === '2d' ? this._ctx : null
+    }
+  }
+
+  const cpuSurface = createHostCanvasSurface({ OffscreenCanvas: TaggedMockOffscreenCanvas }, 64, 64)
+  const cpuAtlas = createDualGlyphAtlas({
+    surface: cpuSurface,
+    width: 40,
+    height: 40,
+    gutterPx: 1,
+    maxEntriesPerFormat: 64,
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  const page1Entries = []
+  let page2Entry = null
+  for (let i = 0; i < 20; i++) {
+    const ch = String.fromCharCode(65 + i)
+    const packed = cpuAtlas.rasterizeAndPack(fk, ch, '16px system-ui', 16, 1)
+    assert.ok(packed !== null)
+    if (packed.atlasPage === 1) {
+      page1Entries.push(packed)
+    } else {
+      page2Entry = packed
+      break
+    }
+  }
+
+  assert.ok(page1Entries.length >= 2)
+  assert.ok(page2Entry !== null)
+  assert.equal(page2Entry.atlasPage, 2)
+
+  const page1 = cpuAtlas.getPage(GlyphAtlasFormat.R8, 1)
+  const page2 = cpuAtlas.getPage(GlyphAtlasFormat.R8, 2)
+  assert.ok(page1 !== null && page2 !== null)
+  assert.notEqual(page1.pixels, page2.pixels)
+  assert.equal(cpuAtlas.stats().r8.livePages, 2)
+  assert.equal(cpuAtlas.stats().r8.retiredPages, 1)
+
+  // Every page-1 glyph's pixels must remain completely un-overwritten during the same frame
+  for (const oldGlyph of page1Entries) {
+    const expectedAlpha = oldGlyph.cluster.charCodeAt(0) & 0xff
+    for (let row = 0; row < oldGlyph.h; row++) {
+      for (let col = 0; col < oldGlyph.w; col++) {
+        assert.equal(page1.pixels[(oldGlyph.y + row) * 40 + (oldGlyph.x + col)], expectedAlpha)
+      }
+    }
+  }
+  // And the new page-2 glyph's pixels live on page 2's fresh buffer
+  const newAlpha = page2Entry.cluster.charCodeAt(0) & 0xff
+  assert.equal(page2.pixels[page2Entry.y * 40 + page2Entry.x], newAlpha)
+
+  // Completing the frame releases retired page 1 while keeping active page 2 live
+  cpuAtlas.endFrame()
+  assert.equal(cpuAtlas.getPage(GlyphAtlasFormat.R8, 1), null)
+  assert.equal(cpuAtlas.getPage(GlyphAtlasFormat.R8, 2), page2)
+  assert.equal(cpuAtlas.stats().r8.livePages, 1)
+  assert.equal(cpuAtlas.stats().r8.retiredPages, 0)
+
+  // 2. GPU path with createGpuTexture: rollover allocates a new texture & preserves page-1 texture until endFrame
+  const allocatedTextures = []
+  const gpuCopies = []
+  const gpuAtlas = createDualGlyphAtlas({
+    surface: createHostCanvasSurface({ OffscreenCanvas: TaggedMockOffscreenCanvas }, 64, 64),
+    width: 40,
+    height: 40,
+    gutterPx: 1,
+    maxEntriesPerFormat: 64,
+    gpuQueue: {
+      copyExternalImageToTexture(_src, dst, size) {
+        gpuCopies.push({ texture: dst.texture, x: dst.origin.x, y: dst.origin.y, w: size.width, h: size.height })
+      },
+    },
+    createGpuTexture(format, w, h, pageGeneration) {
+      const tex = {
+        id: `tex-${format}-p${pageGeneration}`,
+        format,
+        w,
+        h,
+        pageGeneration,
+        destroyed: false,
+        destroy() {
+          this.destroyed = true
+        },
+      }
+      allocatedTextures.push(tex)
+      return tex
+    },
+  })
+
+  const gpuPage1Entries = []
+  let gpuPage2Entry = null
+  for (let i = 0; i < 20; i++) {
+    const ch = String.fromCharCode(65 + i)
+    const packed = gpuAtlas.rasterizeAndPack(fk, ch, '16px system-ui', 16, 1)
+    assert.ok(packed !== null)
+    if (packed.atlasPage === 1) {
+      gpuPage1Entries.push(packed)
+    } else {
+      gpuPage2Entry = packed
+      break
+    }
+  }
+
+  assert.ok(gpuPage1Entries.length >= 2)
+  assert.ok(gpuPage2Entry !== null)
+  const tex1 = gpuAtlas.getPageTexture(GlyphAtlasFormat.R8, 1)
+  const tex2 = gpuAtlas.getPageTexture(GlyphAtlasFormat.R8, 2)
+  assert.ok(tex1 !== null && tex2 !== null)
+  assert.notEqual(tex1, tex2)
+  assert.equal(gpuPage1Entries[0].gpuTexture, tex1)
+  assert.equal(gpuPage2Entry.gpuTexture, tex2)
+  assert.equal(tex1.destroyed, false)
+  assert.equal(tex2.destroyed, false)
+  // Last copy targeted tex2, never overwriting tex1 after rollover
+  assert.equal(gpuCopies[gpuCopies.length - 1].texture, tex2)
+
+  gpuAtlas.endFrame()
+  assert.equal(tex1.destroyed, true)
+  assert.equal(tex2.destroyed, false)
+  assert.equal(gpuAtlas.getPageTexture(GlyphAtlasFormat.R8, 1), null)
+  assert.equal(gpuAtlas.getPageTexture(GlyphAtlasFormat.R8, 2), tex2)
+})
+
+test('Fixed single GPU texture refuses same-frame in-place reset, preserves active UVs, and rolls over after endFrame', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
+  const copyLog = []
+  const fixedR8Tex = { id: 'fixed-r8' }
+  const fixedRgba8Tex = { id: 'fixed-rgba8' }
+
+  const pal = createWebTextAndImagePal(() => memory, {
+    env,
+    atlasOptions: {
+      width: 40,
+      height: 40,
+      gutterPx: 1,
+      maxEntriesPerFormat: 64,
+      gpuQueue: {
+        copyExternalImageToTexture(_src, dst, size) {
+          copyLog.push({ texture: dst.texture, x: dst.origin.x, y: dst.origin.y, w: size.width, h: size.height })
+        },
+      },
+      gpuTextures: {
+        [GlyphAtlasFormat.R8]: fixedR8Tex,
+        [GlyphAtlasFormat.Rgba8]: fixedRgba8Tex,
+      },
+    },
+  })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  // Pack until page 1 is full within Frame 1
+  const packedPage1 = []
+  let overflowChar = null
+  for (let i = 0; i < 20; i++) {
+    const ch = String.fromCharCode(65 + i)
+    const res = pal.atlas.rasterizeAndPack(fk, ch, '16px system-ui', 16, 1)
+    if (res === null) {
+      overflowChar = ch
+      break
+    }
+    assert.equal(res.atlasPage, 1)
+    assert.equal(res.gpuTexture, fixedR8Tex)
+    packedPage1.push(res)
+  }
+
+  assert.ok(packedPage1.length >= 2)
+  assert.ok(overflowChar !== null, 'expected fixed single GPU texture to refuse same-frame rollover')
+  assert.equal(pal.atlas.stats().r8.pageGeneration, 1)
+  assert.equal(pal.atlas.stats().r8.rolloverRefusals, 1)
+  const copiesBeforeRefusal = copyLog.length
+
+  // Wasm PAL import fails closed with WEB_PAL_ERR_EXCEEDS_LIMIT without overwriting outUvPtr
+  const utf8Ptr = 64
+  const uvPtr = 128
+  const txt = pal.mem.writeUtf8(utf8Ptr, 16, overflowChar)
+  const u8 = new Uint8Array(memory.buffer)
+  u8.fill(0xaa, uvPtr, uvPtr + PAL_GLYPH_UV_BYTES)
+  assert.equal(
+    pal.imports.web_pal_font_raster_glyph_atlas(1n, fk, utf8Ptr, txt.written, 16, 1, uvPtr, PAL_GLYPH_UV_BYTES),
+    WEB_PAL_ERR_EXCEEDS_LIMIT,
+  )
+  assert.equal(u8[uvPtr], 0xaa)
+  assert.equal(copyLog.length, copiesBeforeRefusal)
+
+  // Existing page-1 glyph still hits cache cleanly
+  const hit = pal.atlas.rasterizeAndPack(fk, packedPage1[0].cluster, '16px system-ui', 16, 1)
+  assert.ok(hit !== null)
+  assert.equal(hit.cacheHit, true)
+  assert.equal(hit.atlasPage, 1)
+
+  // After endFrame(), page 1 has no active UVs in the new frame -> rollover succeeds on page 2
+  pal.atlas.endFrame()
+  const afterFence = pal.atlas.rasterizeAndPack(fk, overflowChar, '16px system-ui', 16, 1)
+  assert.ok(afterFence !== null)
+  assert.equal(afterFence.atlasPage, 2)
+  assert.equal(afterFence.gpuTexture, fixedR8Tex)
+  assert.equal(pal.atlas.getPage(GlyphAtlasFormat.R8, 1), null)
+  assert.equal(pal.atlas.getPageTexture(GlyphAtlasFormat.R8, 2), fixedR8Tex)
+})
+
+test('Glyph atlas LRU eviction never reclaims shelf coordinates and still rolls over cleanly', () => {
+  const env = makeMockCanvasEnv({ withOffscreen: true })
+  const atlas = createDualGlyphAtlas({ env, width: 40, height: 40, gutterPx: 1, maxEntriesPerFormat: 2 })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  const gA = atlas.rasterizeAndPack(fk, 'A', '16px system-ui', 16, 1)
+  const gB = atlas.rasterizeAndPack(fk, 'B', '16px system-ui', 16, 1)
+  // Packing 'C' evicts 'A' from LRU (cap=2), but must NOT reuse 'A's shelf rect (gA.x, gA.y)
+  const gC = atlas.rasterizeAndPack(fk, 'C', '16px system-ui', 16, 1)
+  assert.equal(gA.atlasPage, 1)
+  assert.equal(gB.atlasPage, 1)
+  assert.equal(gC.atlasPage, 1)
+  assert.ok(gC.x !== gA.x || gC.y !== gA.y, 'LRU eviction must not reclaim shelf space')
+  assert.equal(atlas.stats().r8.entries, 2)
+
+  // Continuing to pack still fills shelf and rolls over to page 2 even though lru.size <= 2
+  let rolledOver = null
+  for (let i = 3; i < 20; i++) {
+    const packed = atlas.rasterizeAndPack(fk, String.fromCharCode(65 + i), '16px system-ui', 16, 1)
+    if (packed.atlasPage === 2) {
+      rolledOver = packed
+      break
+    }
+  }
+  assert.ok(rolledOver !== null, 'expected shelf exhaustion to trigger page 2 rollover despite LRU cap')
+  assert.equal(atlas.stats().r8.livePages, 2)
+})
+
+test('Glyph atlas DPR=1 vs DPR=2 uses setTransform(dpr,0,0,dpr,0,0) with consistent logical dimensions and baseline', () => {
+  const drawEvents = []
+  let activeTransform = [1, 0, 0, 1, 0, 0]
+
+  class TransformTrackingCanvas {
+    constructor(w, h) {
+      this._w = w
+      this._h = h
+      this._ctx = {
+        font: '16px system-ui',
+        textBaseline: 'alphabetic',
+        fillStyle: '#ffffff',
+        setTransform(a, b, c, d, e, f) {
+          activeTransform = [a, b, c, d, e, f]
+        },
+        clearRect(x, y, cw, ch) {
+          drawEvents.push({ op: 'clearRect', x, y, w: cw, h: ch, transform: [...activeTransform] })
+        },
+        measureText() {
+          return { width: 9.6, actualBoundingBoxAscent: 12.8, actualBoundingBoxDescent: 3.2 }
+        },
+        fillText(str, x, y) {
+          drawEvents.push({
+            op: 'fillText',
+            str,
+            x,
+            y,
+            font: this.font,
+            textBaseline: this.textBaseline,
+            transform: [...activeTransform],
+          })
+        },
+        getImageData(_x, _y, gw, gh) {
+          return { width: gw, height: gh, data: new Uint8ClampedArray(gw * gh * 4) }
+        },
+      }
+    }
+    get width() {
+      return this._w
+    }
+    set width(v) {
+      this._w = v
+      activeTransform = [1, 0, 0, 1, 0, 0]
+    }
+    get height() {
+      return this._h
+    }
+    set height(v) {
+      this._h = v
+      activeTransform = [1, 0, 0, 1, 0, 0]
+    }
+    getContext(kind) {
+      return kind === '2d' ? this._ctx : null
+    }
+  }
+
+  const surface = createHostCanvasSurface({ OffscreenCanvas: TransformTrackingCanvas }, 64, 64)
+  const atlas = createDualGlyphAtlas({ surface, width: 256, height: 256, gutterPx: 1 })
+  const fk = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+
+  const g1 = atlas.rasterizeAndPack(fk, 'A', '16px system-ui', 16, 1)
+  const g2 = atlas.rasterizeAndPack(fk, 'A', '16px system-ui', 16, 2)
+
+  // Physical tile dimensions scale 2x at dpr=2 while logical dimensions and logical baseline match exactly
+  assert.equal(g2.w, g1.w * 2)
+  assert.equal(g2.h, g1.h * 2)
+  assert.equal(g2.logicalW, g1.logicalW)
+  assert.equal(g2.logicalH, g1.logicalH)
+  assert.equal(g2.baselineY, g1.baselineY)
+  assert.equal(g2.baselinePx, g1.baselinePx * 2)
+
+  const fills = drawEvents.filter((e) => e.op === 'fillText')
+  const clears = drawEvents.filter((e) => e.op === 'clearRect')
+  assert.equal(fills.length, 2)
+  assert.equal(clears.length, 2)
+
+  // clearRect runs under identity transform in physical pixel dimensions
+  assert.deepEqual(clears[1].transform, [1, 0, 0, 1, 0, 0])
+  assert.equal(clears[1].w, g2.w)
+  assert.equal(clears[1].h, g2.h)
+
+  // fillText at dpr=2 runs under setTransform(2, 0, 0, 2, 0, 0) with the same logical origin & baseline as dpr=1
+  assert.deepEqual(fills[0].transform, [1, 0, 0, 1, 0, 0])
+  assert.deepEqual(fills[1].transform, [2, 0, 0, 2, 0, 0])
+  assert.equal(fills[1].font, '16px system-ui')
+  assert.equal(fills[1].x, fills[0].x)
+  assert.equal(fills[1].y, fills[0].y)
+  assert.equal(fills[1].y * fills[1].transform[3], fills[0].y * 2)
+
+  // Context transform is restored to identity after rasterization
+  assert.deepEqual(activeTransform, [1, 0, 0, 1, 0, 0])
+})
