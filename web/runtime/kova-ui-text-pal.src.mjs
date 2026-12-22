@@ -1516,6 +1516,20 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
   const fonts = options.fonts ?? createFontInstanceRegistry({ env, atlas, surface })
   const images = createWebImageBridge(mem, { env, ...options.imageOptions })
   const fontCssByKey = new Map()
+  let frameOpen = false
+
+  // Hosts must call beginFrame before submitting raster work and endFrame after
+  // the corresponding surface presentation. endFrame is the ownership boundary
+  // that retires pages and destroys GPU textures owned by this PAL.
+  function beginFrame() {
+    atlas.beginFrame?.()
+    frameOpen = true
+  }
+
+  function endFrame() {
+    atlas.endFrame?.()
+    frameOpen = false
+  }
 
   function resolveCssForKey(fontCacheKey, fallbackSizePx = 14) {
     return fontCssByKey.get(String(fontCacheKey)) ?? buildCssFontString({ sizePx: fallbackSizePx })
@@ -1889,6 +1903,9 @@ export function createWebTextAndImagePal(memorySrc, options = {}) {
     imports,
     kova_pal_measure_canvas_text,
     kova_pal_shape_paragraph,
+    beginFrame,
+    endFrame,
+    get frameOpen() { return frameOpen },
     shapeParagraphHost: (opts) => shapeParagraphHost({ surface, ...opts }),
     mem,
     surface,

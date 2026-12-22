@@ -1594,10 +1594,71 @@ test('web_pal_font_raster_glyph_atlas validates outUvPtr/cap/sizePx/dpr before m
   assert.ok(Number.isFinite(spacePacked.baselineY) && spacePacked.baselineY >= 1)
 })
 
-test('text PAL exposes frame finalization for atlas page retirement', () => {
+test('text PAL finalizes the atlas at the host frame boundary', () => {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
-  const pal = createWebTextAndImagePal(() => memory, { env: makeMockCanvasEnv() })
+  const env = makeMockCanvasEnv()
+  const createdTextures = []
+  const pal = createWebTextAndImagePal(() => memory, {
+    env,
+    atlasOptions: {
+      width: 40,
+      height: 40,
+      gutterPx: 1,
+      gpuQueue: { copyExternalImageToTexture() {} },
+      createGpuTexture(format, width, height, pageGeneration) {
+        const texture = {
+          format,
+          width,
+          height,
+          pageGeneration,
+          destroyed: false,
+          destroy() {
+            this.destroyed = true
+          },
+        }
+        createdTextures.push(texture)
+        return texture
+      },
+    },
+  })
 
   assert.equal(typeof pal.beginFrame, 'function')
   assert.equal(typeof pal.endFrame, 'function')
+  assert.equal(pal.frameOpen, false)
+
+  const fontKey = computeFontInstanceKey({ primaryFamily: 'system-ui', sizePx: 16 })
+  const utf8Ptr = 64
+  const uvPtr = 128
+  pal.beginFrame()
+  assert.equal(pal.frameOpen, true)
+
+  let page2Seen = false
+  for (let i = 0; i < 40; i++) {
+    const text = pal.mem.writeUtf8(utf8Ptr, 8, String.fromCharCode(65 + i))
+    assert.equal(
+      pal.imports.web_pal_font_raster_glyph_atlas(
+        1n,
+        fontKey,
+        utf8Ptr,
+        text.written,
+        16,
+        1,
+        uvPtr,
+        PAL_GLYPH_UV_BYTES,
+      ),
+      WEB_PAL_OK,
+    )
+    if (pal.atlas.stats().r8.pageGeneration === 2) {
+      page2Seen = true
+      break
+    }
+  }
+  assert.equal(page2Seen, true)
+  const page1Texture = createdTextures[0]
+  assert.equal(page1Texture.destroyed, false)
+
+  pal.endFrame()
+  assert.equal(pal.frameOpen, false)
+  assert.equal(page1Texture.destroyed, true)
+  assert.equal(pal.atlas.getPage(GlyphAtlasFormat.R8, 1), null)
 })
