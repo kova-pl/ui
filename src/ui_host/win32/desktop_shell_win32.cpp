@@ -75,6 +75,22 @@ typedef struct kova_display_metrics_c {
     uint32_t _pad;
 } kova_display_metrics_c_t;
 
+#ifdef KOVA_DESKTOP_SHELL_TESTING
+typedef struct kova_raw_win32_display_c {
+    uint64_t display_id;
+    int64_t left;
+    int64_t top;
+    int64_t right;
+    int64_t bottom;
+    int64_t work_left;
+    int64_t work_top;
+    int64_t work_right;
+    int64_t work_bottom;
+    float scale_factor;
+    uint32_t primary;
+} kova_raw_win32_display_c_t;
+#endif
+
 typedef void (*kova_appearance_callback_t)(uint32_t appearance, void* user_data);
 
 } // extern "C"
@@ -665,6 +681,49 @@ int32_t kova_desktop_shell_validate_url(const char* url_utf8, size_t url_len) {
         return KOVA_SHELL_ERR_OS_FAILURE;
     }
 }
+
+#ifdef KOVA_DESKTOP_SHELL_TESTING
+size_t kova_desktop_shell_test_normalize_displays(
+    const kova_raw_win32_display_c_t* raw_displays,
+    size_t raw_count,
+    kova_display_metrics_c_t* out_displays,
+    size_t capacity) {
+    try {
+        if (raw_displays == nullptr && raw_count != 0) {
+            return 0;
+        }
+        std::vector<RawWin32Display> raw;
+        raw.reserve(raw_count);
+        for (size_t i = 0; i < raw_count; ++i) {
+            const kova_raw_win32_display_c_t& d = raw_displays[i];
+            raw.push_back(RawWin32Display{
+                d.display_id,
+                d.left,
+                d.top,
+                d.right,
+                d.bottom,
+                d.work_left,
+                d.work_top,
+                d.work_right,
+                d.work_bottom,
+                d.scale_factor,
+                d.primary,
+            });
+        }
+        const std::vector<kova_display_metrics_c_t> normalized = normalize_win32_displays(raw);
+        const size_t total = normalized.size();
+        if (out_displays != nullptr && capacity != 0) {
+            const size_t count = std::min(total, capacity);
+            for (size_t i = 0; i < count; ++i) {
+                out_displays[i] = normalized[i];
+            }
+        }
+        return total;
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
 
 int32_t kova_desktop_shell_open_url(const char* url_utf8, size_t url_len) {
     try {
