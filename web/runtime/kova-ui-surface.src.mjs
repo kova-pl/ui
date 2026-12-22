@@ -1747,6 +1747,8 @@ export function createWebSurfaceManager(options = {}) {
   const images = new Map()
   let nextSlotId = 1
   let nextImageTicket = 1
+  const offscreenTickets = new Map()
+  let nextOffscreenTicket = 1
   let sharedGpuReady = null
   let resolvedGpuPipe = null
   let gpuEpoch = 0
@@ -2799,6 +2801,25 @@ export function createWebSurfaceManager(options = {}) {
       replayGpuOffscreenRgba(...args).catch(() => {})
       return WEB_PAL_PENDING
     },
+    web_pal_gpu_offscreen_replay_rgba_ticket: (...args) => {
+      if (disposed) return 0
+      const ticket = nextOffscreenTicket++
+      const rec = { status: WEB_PAL_PENDING }
+      offscreenTickets.set(ticket, rec)
+      replayGpuOffscreenRgba(...args).then(ok => {
+        rec.status = ok ? WEB_PAL_OK : WEB_PAL_ERR_INVALID_ARG
+      }).catch(() => {
+        rec.status = WEB_PAL_ERR_INVALID_ARG
+      })
+      return ticket
+    },
+    web_pal_gpu_offscreen_poll: (ticket) => {
+      const rec = offscreenTickets.get(ticket)
+      if (!rec) return WEB_PAL_ERR_STALE_HANDLE
+      if (rec.status === WEB_PAL_PENDING) return WEB_PAL_PENDING
+      offscreenTickets.delete(ticket)
+      return rec.status
+    },
     web_pal_surface_submit_tape: (
       surfaceHandle, frameId, tapePtr, tapeLen, slotsPtr, slotCount,
       damagePtr, damageCount, scrollBlitPtr, scrollBlitCount
@@ -2932,6 +2953,7 @@ export function createWebSurfaceManager(options = {}) {
         rec.bitmap = null
         images.delete(ticket)
       }
+      offscreenTickets.clear()
     },
   }
 }
