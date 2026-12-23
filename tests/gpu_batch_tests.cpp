@@ -1,10 +1,11 @@
 #include "kova/ui/gpu_batch.hpp"
 
 #include <cstdlib>
+#include <cstdio>
 
 using namespace kova::ui;
 using Kind = GpuPrimitiveKind;
-static void check(bool ok) { if (!ok) std::abort(); }
+#define check(ok) do { if (!(ok)) { std::fprintf(stderr, "failed %s\n", #ok); std::abort(); } } while (false)
 
 static GpuBatchInstance item(Kind kind, BatchRect rect, uint32_t color = 0xffffffff) {
     return {rect, {}, {0,0,1,1}, kind, 0, color, 0xffffffff, 1, 0, {}};
@@ -36,6 +37,47 @@ static void batching() {
     check(draws == 3);
 }
 
+static void raster() {
+    GpuBatchEncoder e;
+    const uint32_t atlas[] = {0xff0000ff,0x00000080,0x00800080};
+    const BatchTexture textures[] = {{3,1,atlas}};
+    auto render = [&](bool sort = true) {
+        return CpuBatchRasterizer::render(e.finish(6,4,sort),6,4,textures);
+    };
+    e.push(item(Kind::LinearGradient, {0,0,2,1}, 0x000000ff));
+    auto glyph = item(Kind::GlyphQuad, {2,0,1,1}, 0x00ff00ff);
+    glyph.uv = {1.f/3,0,2.f/3,1};
+    e.push(glyph);
+    auto image = item(Kind::ImageQuad, {3,0,1,1});
+    image.uv.u1 = 1.f/3;
+    e.push(image);
+    auto layer = item(Kind::LayerComposite, {4,0,1,1});
+    layer.uv.u0 = 2.f/3;
+    e.push(layer);
+    e.push(item(Kind::RoundedRect, {0,1,6,3}, 0x0000ffff));
+    e.push(item(Kind::ClipPush, {1,1,1,1}));
+    e.push(item(Kind::RoundedRect, {0,0,6,4}, 0xff000080));
+    e.push(item(Kind::ClipPop, {}));
+    auto p = render();
+    check(p == render(false));
+    check(p[0] == 0x404040ff && p[1] == 0xbfbfbfff);
+    check(p[2] == 0x00800080 && p[3] == 0xff0000ff && p[4] == 0x00800080);
+    check(p[6] == 0x0000ffff && p[7] == 0x80007fff && p[8] == 0x0000ffff);
+    e.clear();
+    auto border = item(Kind::Border, {0,0,4,4});
+    border.radii[0] = 2;
+    e.push(border);
+    p = render();
+    check(p[0] == 0x61616161 && p[3] == 0xffffffff && p[8] == 0);
+    e.clear();
+    auto shadow = item(Kind::BoxShadow, {1,1,3,3});
+    shadow.blur = 1;
+    e.push(shadow);
+    p = render();
+    check(p[6] == 0x40404040 && p[7] == 0xbfbfbfbf && p[14] == 0xffffffff);
+}
+
 int main() {
     batching();
+    raster();
 }

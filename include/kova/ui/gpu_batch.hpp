@@ -60,4 +60,18 @@ private:
     std::vector<GpuBatchInstance> input_, instances_;
     std::vector<GpuBatchCommand> commands_;
 };
+
+// Texture slots are indexed by instance.texture. Nearest, clamp-to-edge.
+// Glyphs use alpha, images use straight RGBA, layers use premultiplied RGBA.
+struct BatchTexture {
+    uint32_t width, height;
+    std::span<const uint32_t> pixels;
+};
+
+class CpuBatchRasterizer {
+public:
+    // Transparent clear, premultiplied 0xRRGGBBAA result.
+    static std::vector<uint32_t> render(GpuBatchBuffer buffer, uint32_t width, uint32_t height,
+                                        std::span<const BatchTexture> textures = {});
+};
 } // namespace kova::ui
