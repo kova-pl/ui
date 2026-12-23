@@ -63,10 +63,37 @@ test('Python packager includes the surface shader dependency once', async () => 
         'from pathlib import Path; from scripts.check_web_drawn_budget import pack_web_drawn_bundle; import sys; pack_web_drawn_bundle(Path(sys.argv[1]), include_lazy=tuple(sys.argv[2:]))', dir, ...requested],
         { cwd: REPO_ROOT });
       const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'web-drawn-manifest.json'), 'utf8'));
-      assert.equal(manifest.lazy_modules.filter(name => name === 'kova-ui-shader.mjs').length, 1);
+      assert.equal(manifest.core_modules.filter(name => name === 'kova-ui-shader.mjs').length, 1);
+      assert.equal(manifest.lazy_modules.filter(name => name === 'kova-ui-offscreen.mjs').length, 1);
       const surface = await import(pathToFileURL(path.join(dir, 'kova-ui-surface.mjs')).href);
       assert.equal(typeof surface.createWebSurfaceManager, 'function');
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('offscreen decoder ships separately and rejects malformed RTP2 data', async () => {
+  const src = fs.readFileSync(path.join(RUNTIME_DIR, 'kova-ui-surface.src.mjs'), 'utf8');
+  assert.match(src, /import\('\.\/kova-ui-offscreen\.mjs'\)/);
+  const decoder = await import(pathToFileURL(path.join(RUNTIME_DIR, 'kova-ui-offscreen.mjs')).href);
+  assert.equal(decoder.decodeOffscreenRtp2(new Uint8Array([1, 2, 3])), null);
+  assert.deepEqual(decoder.decodeOffscreenRtp2(new Uint8Array([0x32, 0x50, 0x54, 0x52, 0, 0, 0, 0])), []);
+});
+
+test('budget records transitive static imports and rejects missing dependencies', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-graph-'));
+  try {
+    runBudgetScript(['--pack-dir', dir]);
+    const surface = path.join(dir, 'kova-ui-surface.mjs');
+    fs.appendFileSync(surface, '\nexport * from "./budget-extra.mjs";\n');
+    fs.writeFileSync(path.join(dir, 'budget-extra.mjs'), 'export const extra = 1;\n');
+    let report = JSON.parse(runBudgetScript(['--bundle-dir', dir, '--json']).stdout);
+    assert.ok(report.breakdown.some(row => row.file === 'budget-extra.mjs' && row.first_paint));
+    assert.ok(report.breakdown.some(row => row.file === 'kova-ui-shader.mjs' && row.first_paint));
+    fs.unlinkSync(path.join(dir, 'budget-extra.mjs'));
+    report = JSON.parse(runBudgetScript(['--bundle-dir', dir, '--json']).stdout);
+    assert.ok(report.errors.some(error => error.includes('budget-extra.mjs')));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
