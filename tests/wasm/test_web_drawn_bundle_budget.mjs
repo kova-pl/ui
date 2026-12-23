@@ -123,18 +123,7 @@ test('Kova packaging fails when the offscreen decoder is missing', (t) => {
 while [ "$#" -gt 1 ]; do shift; done
 printf '\000asm\001\000\000\000' > "$1"
 `, { mode: 0o755 });
-  const source = path.join(dir, 'probe.kova');
-  fs.writeFileSync(source, String.raw`package probe
-import x.tooling.web_drawn_pack.{default_web_drawn_options, build_web_drawn_bundle}
-@io
-fn main() -> i32 {
-    let opts = default_web_drawn_options("app.kova", "out", "./fake-kova", ".")
-    let result = build_web_drawn_bundle(opts)
-    assert(result.exit_code == 1)
-    assert(result.stderr == "kova-ui: cannot copy runtime module kova-ui-offscreen.mjs\n")
-    return 0
-}
-`);
+  const source = path.join(REPO_ROOT, 'tests/wasm/missing_decoder_probe.kova');
   const probe = path.join(dir, 'probe');
   execFileSync('kova', ['build', source, `--link-lib=${pal}`, '-o', probe], { cwd: REPO_ROOT });
   execFileSync(probe, [], { cwd: dir });
