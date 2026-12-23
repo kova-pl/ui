@@ -42,12 +42,16 @@ CORE_FIRST_PAINT_MODULES = (
     "kova-ui-wasm-mem.mjs",
     "kova-ui-surface.mjs",
     "kova-ui-shader.mjs",
+)
+
+# Shipped with every bundle, loaded only when the corresponding feature is used.
+DEFAULT_LAZY_MODULES = (
     "kova-ui-text-pal.mjs",
     "kova-ui-ime.mjs",
+    "kova-ui-offscreen.mjs",
 )
 
 OPTIONAL_LAZY_MODULES = (
-    "kova-ui-offscreen.mjs",
     "kova-ui-a11y.mjs",
     "kova-ui-agent.mjs",
     "kova-ui-webmcp.mjs",
@@ -239,9 +243,8 @@ def pack_web_drawn_bundle(
         shutil.copy2(src, out_dir / mod)
         copied_core.append(mod)
 
-    # Offscreen replay is loaded dynamically by the surface manager.
     copied_lazy: list[str] = []
-    include_lazy += ("kova-ui-offscreen.mjs",)
+    include_lazy += DEFAULT_LAZY_MODULES
     if "kova-ui-agent.mjs" in include_lazy and "kova-ui-webmcp.mjs" not in include_lazy:
         include_lazy += ("kova-ui-webmcp.mjs",)
     for mod in dict.fromkeys(include_lazy):
@@ -437,7 +440,11 @@ def audit_bundle(
     if font_refs:
         errors.append(f"default index.html must make 0 font requests, found: {font_refs}")
 
-    for lazy_mod in OPTIONAL_LAZY_MODULES:
+    for mod in DEFAULT_LAZY_MODULES:
+        if not (bundle_dir / mod).is_file():
+            errors.append(f"missing default lazy runtime module in bundle: {mod}")
+
+    for lazy_mod in DEFAULT_LAZY_MODULES + OPTIONAL_LAZY_MODULES:
         if lazy_mod in html_text:
             errors.append(f"lazy extension '{lazy_mod}' must not be eagerly referenced in index.html")
 
@@ -555,7 +562,7 @@ def audit_bundle(
     # Optional lazy modules (deferred, non-blocking)
     deferred_br = 0
     deferred_gz = 0
-    for mod in OPTIONAL_LAZY_MODULES:
+    for mod in DEFAULT_LAZY_MODULES + OPTIONAL_LAZY_MODULES:
         mp = bundle_dir / mod
         if mp.is_file() and mod not in first_paint_files:
             _, b, g = record_item(mp, "lazy_deferred_extension", False)
