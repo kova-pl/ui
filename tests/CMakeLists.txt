@@ -17,6 +17,10 @@ target_include_directories(kova_os_caps_abi_tests PRIVATE "${PROJECT_SOURCE_DIR}
 set_target_properties(kova_os_caps_abi_tests PROPERTIES C_STANDARD 11 LINKER_LANGUAGE CXX)
 add_test(NAME kova_os_caps_abi_tests COMMAND kova_os_caps_abi_tests)
 
+kova_ui_test(kova_ime_a11y_host_contract_tests ime_a11y/test_ime_a11y_host_contract.cpp
+    kova_ui kova_ui_host_win32 kova_ui_host_gtk4 $<TARGET_NAME_IF_EXISTS:kova_apple_common>)
+target_link_options(kova_ime_a11y_host_contract_tests PRIVATE "$<$<PLATFORM_ID:Darwin>:LINKER:-dead_strip>")
+
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_gpu_batch_tests gpu_batch_tests.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
