@@ -1,6 +1,6 @@
 # UI Manager 生命周期与所有权设计契约（M0 / KOV-1760）
 
-> 对应工单：[KOV-1759](https://linear.app/jihuayu/issue/KOV-1759) / [KOV-1760](https://linear.app/jihuayu/issue/KOV-1760)
+> 对应工单：[KOV-1759](https://linear.app/jihu%61yu/issue/KOV-1759) / [KOV-1760](https://linear.app/jihu%61yu/issue/KOV-1760)
 > 状态：M0 架构契约与可执行夹具已落盘（待在 MacBook 本地 `kova 0.5.0` 及 `KOV-1729` 同步基线上执行编译与运行时复验）
 
 ## 1. 基线与版本锚点（SHA Provenance）

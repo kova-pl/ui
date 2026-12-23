@@ -3,7 +3,7 @@
 - **Branch**: `feat/u9-u16-field-reactive` (diff base `248c3bc`)
 - **Dual Compilers Verified**:
   - Locked u18 SDK (`--sanitize=mem`, leak & memory safety checked): `/tmp/u18root/clean/bin/kova` (`0.5.1-dev-u18`)
-  - M15 Stage-3 self-hosted compiler: `/Users/jihuayu/code/keel-wt-m15-perf/build/kova-stage3`
+  - M15 Stage-3 self-hosted compiler: `kova-stage3` (local M15 build)
 - **Stack Limit**: `ulimit -Ss 32768`
 - **Redline Audit (`x/ui` diff since `248c3bc` + strict U9–U16 target audit)**: **0 violations (`PASS`)**
 - **Package & Desktop SDK Closure**: **181/181** package sources (`156` entries + fixtures) `PASS`; **120** Desktop SDK install entries verified `PASS`

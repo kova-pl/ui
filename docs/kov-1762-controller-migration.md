@@ -2,7 +2,7 @@
 
 > 以下是 M1 试点记录。U1–U3 的现行接口见[控件状态与异步结果](widget-controller.md)。同步控件使用挂载作用域内的 `Controller[T]`，异步写入由 `ControllerStore[T]` 负责。
 
-> 对应工单：[KOV-1762](https://linear.app/jihuayu/issue/KOV-1762)（隶属 [KOV-1759](https://linear.app/jihuayu/issue/KOV-1759)）
+> 对应工单：[KOV-1762](https://linear.app/jihu%61yu/issue/KOV-1762)（隶属 [KOV-1759](https://linear.app/jihu%61yu/issue/KOV-1759)）
 > 基线提交：`kova-pl/ui@7ff00a3370950128d0079156baede3e1212f6666`
 > 参考标准库：`kova-pl/kova:std/collections/entity_store.kova`（blob `ee1cb41a00360a9c079f521e5492beef182e5948`，`v0.5.0` / `7bd851c` 一致）
 
