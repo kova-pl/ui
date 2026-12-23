@@ -8,6 +8,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <cassert>
 #include <cmath>
 #include <limits>
@@ -155,23 +156,21 @@ const NSPoint o = NSMakePoint(tgt.scroll_x, tgt.scroll_y); if (!NSEqualPoints(cl
 NSTextView* active_text_editor(NSWindow* w) { if (!w) { return nil; } NSResponder* r = w.firstResponder;
 if ([r isKindOfClass:NSTextView.class]) { return (NSTextView*)r; } return [r isKindOfClass:NSTextField.class] ? (NSTextView*)((NSTextField*)r).currentEditor : nil;
 } KovaTextInputView* text_input_view(NSResponder* r) { return [r isKindOfClass:KovaTextInputView.class] ? (KovaTextInputView*)r : nil; }
-bool slot_is_editing(const NodeSlot& n) { return n.field && (n.field.currentEditor != nil || (n.view.window != nil && n.view.window.firstResponder == n.field)); } }
+bool slot_is_editing(const NodeSlot& n) { return n.field && (n.field.currentEditor != nil || (n.view.window != nil && n.view.window.firstResponder == n.field)); } std::atomic<uint64_t> g_next_gen{0}; }
 struct MacOsNativeHost::WakeControl {
-  mutable std::mutex mu;
-  bool alive = true;
-  State* state = nullptr;
-  bool win_open = false;
-  uint64_t live_gen = 0;
-  bool wake_queued = false;
-  uint64_t stale_wakes = 0;
-  std::deque<MacOsDesktopEvent> ev_q;
-  void push_ev_locked(MacOsDesktopEvent e) {
-    if (!alive || !win_open) { ++stale_wakes; return; }
-    if (e.generation && e.generation != live_gen) { ++stale_wakes; return; }
-    e.generation = live_gen;
-    if (e.kind == MacOsEventKind::Resize && !ev_q.empty() && ev_q.back().kind == MacOsEventKind::Resize) { ev_q.back() = e; return; }
-    if (ev_q.size() < 256) ev_q.push_back(e);
-  }
+  mutable std::mutex mu; bool alive = true; State* state = nullptr; bool win_open = false; uint64_t live_gen = 0; bool wake_queued = false; uint64_t stale_wakes = 0; std::deque<MacOsDesktopEvent> ev_q;
+  struct Registry { std::mutex mu; std::unordered_map<uintptr_t, std::shared_ptr<WakeControl>> hosts; };
+  static Registry& registry() noexcept { static auto* r = new Registry(); return *r; }
+  static void register_host(const MacOsNativeHost* h, std::shared_ptr<WakeControl> c) { auto& r = registry(); std::lock_guard lk(r.mu); r.hosts[reinterpret_cast<uintptr_t>(h)] = std::move(c); }
+  static std::shared_ptr<WakeControl> unregister_host(const MacOsNativeHost* h) noexcept { auto& r = registry(); std::lock_guard lk(r.mu); auto it = r.hosts.find(reinterpret_cast<uintptr_t>(h)); if (it == r.hosts.end()) return nullptr; auto out = std::move(it->second); r.hosts.erase(it); return out; }
+  static std::shared_ptr<WakeControl> lookup(const MacOsNativeHost* h) noexcept { if (!h) return nullptr; auto& r = registry(); std::lock_guard lk(r.mu); auto it = r.hosts.find(reinterpret_cast<uintptr_t>(h)); return it == r.hosts.end() ? nullptr : it->second; }
+  void push_ev_locked(MacOsDesktopEvent e) { if (!alive || !win_open) { ++stale_wakes; return; } if (e.generation && e.generation != live_gen) { ++stale_wakes; return; } e.generation = live_gen; if (e.kind == MacOsEventKind::Resize && !ev_q.empty() && ev_q.back().kind == MacOsEventKind::Resize) { ev_q.back() = e; return; } if (ev_q.size() < 256) ev_q.push_back(e); }
+  static bool wake_ctrl(const std::shared_ptr<WakeControl>& ctrl, uint64_t exp) noexcept {
+    if (!ctrl) return false; CFRunLoopRef rl = CFRunLoopGetMain(); if (!rl) return false; uint64_t cur = 0;
+    { std::lock_guard lk(ctrl->mu); if (!ctrl->alive || !ctrl->state) return false; if (!ctrl->win_open) { ++ctrl->stale_wakes; return false; } cur = ctrl->live_gen; if (exp && exp != cur) { ++ctrl->stale_wakes; return false; } if (ctrl->wake_queued) return true; ctrl->wake_queued = true; }
+    std::weak_ptr<WakeControl> weak_ctrl = ctrl;
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ auto locked = weak_ctrl.lock(); if (!locked) return; std::lock_guard lk(locked->mu); if (!locked->alive || !locked->state) return; if (locked->live_gen != cur || !locked->win_open) { ++locked->stale_wakes; return; } locked->wake_queued = false; locked->push_ev_locked({MacOsEventKind::Wake, cur}); });
+    CFRunLoopWakeUp(rl); return true; }
 };
 struct MacOsNativeHost::State { MacOsHostOptions options; KovaScene* scene = nullptr; NodeSlot root;
 std::unordered_map<NodeId, NodeSlot> views; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::AppKitView>> hatch_keys;
@@ -221,42 +220,16 @@ KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_nod
 [NSApp setActivationPolicy:options.activation_policy == MacOsActivationPolicy::Accessory ? NSApplicationActivationPolicyAccessory
 : (options.activation_policy == MacOsActivationPolicy::Prohibited ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular)];
 state_ = std::make_unique<State>(std::move(options)); state_->root.view = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; state_->root.view.wantsLayer = YES;
-wake_ctrl_ = std::make_shared<WakeControl>(); wake_ctrl_->state = state_.get(); }
-MacOsNativeHost::~MacOsNativeHost() {
-  assert([NSThread isMainThread]);
-  if (wake_ctrl_) {
-    std::lock_guard lk(wake_ctrl_->mu);
-    wake_ctrl_->alive = false;
-    wake_ctrl_->win_open = false;
-    wake_ctrl_->wake_queued = false;
-    wake_ctrl_->state = nullptr;
-    wake_ctrl_->ev_q.clear();
-  }
-  if (state_) {
-    state_->hatches.clear(); state_->gpu_mounts.clear(); state_->update_display_link(this);
-    if (state_->confirmation_panel) {
-      if (state_->confirmation_target) { state_->confirmation_target.resolution = nil; }
-      [state_->confirmation_panel orderOut:nil]; state_->confirmation_panel = nil;
-    }
-    state_->confirmation_target = nil;
-    if (state_->menu_tgt) { state_->menu_tgt.handler = nil; }
-    if (state_->app_menu) {
-      for (NSMenuItem* mi in state_->app_menu.itemArray) { mi.target = nil; mi.action = nil; }
-      [state_->app_menu removeAllItems]; state_->app_menu = nil;
-    }
-    state_->menu_tgt = nil;
-    if (state_->std_win) { close_window(); }
-    if (state_->win_del) { state_->win_del.onEvent = nil; state_->win_del = nil; }
-    if (state_->panel) {
-      [state_->panel orderOut:nil];
-      if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; }
-      state_->panel = nil;
-    }
-    for (auto& [id, s] : state_->views) { if (auto* v = text_input_view(s.view)) { v->client.reset(); } [s.view removeFromSuperview]; }
-    [state_->root.view removeFromSuperview];
-    state_.reset();
-  }
-} const MacOsHostOptions& MacOsNativeHost::options() const noexcept { return state_->options; }
+wake_ctrl_ = std::make_shared<WakeControl>(); wake_ctrl_->state = state_.get(); WakeControl::register_host(this, wake_ctrl_); }
+MacOsNativeHost::~MacOsNativeHost() { assert([NSThread isMainThread]); auto ctrl = WakeControl::unregister_host(this); if (!ctrl) ctrl = wake_ctrl_;
+  if (ctrl) { std::lock_guard lk(ctrl->mu); ctrl->alive = false; ctrl->win_open = false; ctrl->wake_queued = false; ctrl->state = nullptr; ctrl->ev_q.clear(); }
+  if (state_) { state_->hatches.clear(); state_->gpu_mounts.clear(); state_->update_display_link(this);
+    if (state_->confirmation_panel) { if (state_->confirmation_target) { state_->confirmation_target.resolution = nil; } state_->confirmation_panel.delegate = nil; [state_->confirmation_panel orderOut:nil]; state_->confirmation_panel = nil; } state_->confirmation_target = nil;
+    if (state_->menu_tgt) { state_->menu_tgt.handler = nil; } if (state_->app_menu) { for (NSMenuItem* mi in state_->app_menu.itemArray) { mi.target = nil; mi.action = nil; } [state_->app_menu removeAllItems]; state_->app_menu = nil; } state_->menu_tgt = nil;
+    if (state_->std_win) { close_window(); } if (state_->win_del) { state_->win_del.onEvent = nil; state_->win_del = nil; }
+    if (state_->panel) { state_->panel.delegate = nil; [state_->panel orderOut:nil]; if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; } state_->panel = nil; }
+    for (auto& [id, s] : state_->views) { if (auto* v = text_input_view(s.view)) { v->client.reset(); } [s.view removeFromSuperview]; } [state_->root.view removeFromSuperview]; state_.reset(); } }
+const MacOsHostOptions& MacOsNativeHost::options() const noexcept { return state_->options; }
 void MacOsNativeHost::attach_to_view(void* parent_view) { require_main_thread(); NSView* p = (__bridge NSView*)parent_view; NSView* v = state_->root.view;
 if (p == v || (p && [p isDescendantOf:v])) { throw std::invalid_argument("cannot embed an AppKit host in its own view tree"); } if (p != v.superview) { { const LayerTx tx; [v removeFromSuperview];
 if (p) { v.frame = p.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [p addSubview:v]; [p layoutSubtreeIfNeeded]; } } [CATransaction flush]; } const LayerTx tx; for (auto& [id, s] : state_->views) {
@@ -324,7 +297,7 @@ p.kovaNonActivating = state_->options.non_activating_panel; p.title = copy_strin
 p.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
 p.contentView = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, state_->options.width, state_->options.height)];
 p.initialFirstResponder = nil; state_->panel = p; state_->panel_non_activating = state_->options.non_activating_panel; if (!hp) { attach_to_view((__bridge void*)p.contentView); } return (__bridge void*)p;
-} void MacOsNativeHost::destroy_panel() { require_main_thread(); if (!state_->panel) { return; } [state_->panel orderOut:nil];
+} void MacOsNativeHost::destroy_panel() { require_main_thread(); if (!state_->panel) { return; } state_->panel.delegate = nil; [state_->panel orderOut:nil];
 if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; } state_->panel = nil;
 } void* MacOsNativeHost::native_panel() const { require_main_thread(); return (__bridge void*)state_->panel; } bool MacOsNativeHost::panel_created() const noexcept { return state_->panel != nil; }
 bool MacOsNativeHost::panel_non_activating() const { require_main_thread(); return state_->panel ? state_->panel.kovaNonActivating : state_->panel_non_activating; }
@@ -393,324 +366,75 @@ bool MacOsNativeHost::is_system_shortcut(uint32_t k, uint8_t m) noexcept { if (!
 if (nm == 8u && (k == 'q' || k == 'h' || k == 'm' || k == 9u || k == ' ' || k == '`')) return true;
 if (nm == 12u && k == 'h') return true; if (nm == 10u && k == 'f') return true; if (nm == 9u && (k == '3' || k == '4' || k == '5')) return true; return false; }
 void* MacOsNativeHost::create_window() { require_main_thread(); if (state_->std_win) return (__bridge void*)state_->std_win;
-const NSRect r = NSMakeRect(0, 0, std::max(1u, state_->options.width), std::max(1u, state_->options.height));
-NSWindow* w = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
-w.releasedWhenClosed = NO; w.title = copy_string(state_->options.title); w.contentView = [[KovaFlippedView alloc] initWithFrame:r];
-uint64_t g = 0;
-{
-  std::lock_guard lk(wake_ctrl_->mu);
-  g = ++wake_ctrl_->live_gen;
-  wake_ctrl_->win_open = true;
-  wake_ctrl_->wake_queued = false;
-  wake_ctrl_->ev_q.clear();
-}
-KovaWindowDelegate* d = [KovaWindowDelegate new];
-std::weak_ptr<WakeControl> weak_ctrl = wake_ctrl_;
-d.onEvent = ^(uint8_t kind, CGFloat lw, CGFloat lh, CGFloat sc) {
-  auto ctrl = weak_ctrl.lock();
-  if (!ctrl) return;
-  NSWindow* win = nil;
-  {
-    std::lock_guard lk(ctrl->mu);
-    if (!ctrl->alive || !ctrl->state) return;
-    if (!ctrl->win_open || ctrl->live_gen != g) { ++ctrl->stale_wakes; return; }
-    if (kind == 1) win = ctrl->state->std_win;
-  }
-  if (kind == 1) {
-    if (auto* v = text_input_view(win.firstResponder); v && v->client && v->client->cancel_composition()) [v.inputContext discardMarkedText];
-    State* st_main = nullptr;
-    {
-      std::lock_guard lk(ctrl->mu);
-      if (!ctrl->alive || !ctrl->state) return;
-      st_main = ctrl->state;
-    }
-    st_main->human_editing = false;
-    st_main->flush_deferred_text();
-  }
-  const float fsc = sc > 0 ? float(sc) : 1.0f; const int32_t ilw = int32_t(std::lround(lw)), ilh = int32_t(std::lround(lh));
-  std::lock_guard lk(ctrl->mu);
-  if (!ctrl->alive || !ctrl->state) return;
-  ctrl->push_ev_locked({static_cast<MacOsEventKind>(kind), g, ilw, ilh, uint32_t(std::max(0L, std::lround(lw * fsc))), uint32_t(std::max(0L, std::lround(lh * fsc))), 0, fsc});
-};
-w.delegate = d; state_->win_del = d; state_->std_win = w; attach_to_view((__bridge void*)w.contentView); [w makeKeyAndOrderFront:nil]; return (__bridge void*)w; }
-void MacOsNativeHost::close_window() {
-  require_main_thread();
-  bool was_open = false;
-  if (wake_ctrl_) {
-    std::lock_guard lk(wake_ctrl_->mu);
-    was_open = wake_ctrl_->win_open;
-    if (was_open || state_->std_win) {
-      wake_ctrl_->win_open = false;
-      ++wake_ctrl_->live_gen;
-      wake_ctrl_->wake_queued = false;
-      wake_ctrl_->ev_q.clear();
-    }
-  }
-  if (!was_open && !state_->std_win) return;
-  if (state_->std_win) {
-    if (auto* v = text_input_view(state_->std_win.firstResponder); v && v->client && v->client->cancel_composition()) [v.inputContext discardMarkedText];
-    state_->std_win.delegate = nil; [state_->std_win orderOut:nil];
-    if (state_->root.view.superview == state_->std_win.contentView) [state_->root.view removeFromSuperview];
-    state_->std_win = nil;
-  }
-  if (state_->win_del) { state_->win_del.onEvent = nil; state_->win_del = nil; }
-  state_->human_editing = false; state_->flush_deferred_text();
-}
-bool MacOsNativeHost::window_open() const noexcept {
-  auto ctrl = wake_ctrl_;
-  if (!ctrl) return false;
-  std::lock_guard lk(ctrl->mu);
-  return ctrl->alive && ctrl->win_open;
-}
-uint64_t MacOsNativeHost::window_generation() const noexcept {
-  auto ctrl = wake_ctrl_;
-  if (!ctrl) return 0;
-  std::lock_guard lk(ctrl->mu);
-  return ctrl->alive ? ctrl->live_gen : 0;
-}
-bool MacOsNativeHost::wake_async(uint64_t exp) noexcept {
-  auto ctrl = wake_ctrl_;
-  if (!ctrl) return false;
-  uint64_t cur = 0;
-  {
-    std::lock_guard lk(ctrl->mu);
-    if (!ctrl->alive || !ctrl->state) return false;
-    if (!ctrl->win_open) { ++ctrl->stale_wakes; return false; }
-    cur = ctrl->live_gen;
-    if (exp && exp != cur) { ++ctrl->stale_wakes; return false; }
-    if (ctrl->wake_queued) return true;
-    ctrl->wake_queued = true;
-  }
-  std::weak_ptr<WakeControl> weak_ctrl = ctrl;
-  CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-    auto locked = weak_ctrl.lock();
-    if (!locked) return;
-    std::lock_guard lk(locked->mu);
-    if (!locked->alive || !locked->state) return;
-    if (locked->live_gen != cur || !locked->win_open) { ++locked->stale_wakes; return; }
-    locked->wake_queued = false;
-    locked->push_ev_locked({MacOsEventKind::Wake, cur});
-  });
-  CFRunLoopWakeUp(CFRunLoopGetMain());
-  return true;
-}
-void MacOsNativeHost::set_menu_items(std::span<const MacOsMenuItem> items) {
-  require_main_thread();
-  state_->menu_items.assign(items.begin(), items.end());
-  if (!state_->menu_tgt) {
-    state_->menu_tgt = [KovaMenuTarget new];
-    std::weak_ptr<WakeControl> weak_ctrl = wake_ctrl_;
-    state_->menu_tgt.handler = ^(uint32_t aid) {
-      auto ctrl = weak_ctrl.lock();
-      if (!ctrl) return;
-      std::lock_guard lk(ctrl->mu);
-      if (!ctrl->alive || !ctrl->state) return;
-      ctrl->push_ev_locked({MacOsEventKind::MenuAction, ctrl->live_gen, 0, 0, 0, 0, aid, 1.0f});
-    };
-  }
-  NSMenu* m = [[NSMenu alloc] initWithTitle:@"Kova"];
-  for (const auto& it : items) {
-    if (!it.key_equivalent.empty() && is_system_shortcut(uint8_t(it.key_equivalent[0]), it.modifiers)) continue;
-    NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:copy_string(it.label) action:@selector(invokeMenuAction:) keyEquivalent:copy_string(it.key_equivalent)];
-    mi.target = state_->menu_tgt; mi.tag = NSInteger(it.action_id); mi.enabled = it.enabled;
-    NSEventModifierFlags fl = 0; if (it.modifiers & 1u) fl |= NSEventModifierFlagShift; if (it.modifiers & 2u) fl |= NSEventModifierFlagControl; if (it.modifiers & 4u) fl |= NSEventModifierFlagOption; if (it.modifiers & 8u) fl |= NSEventModifierFlagCommand;
-    mi.keyEquivalentModifierMask = fl; [m addItem:mi];
-  }
-  if (state_->app_menu) {
-    for (NSMenuItem* old_mi in state_->app_menu.itemArray) { old_mi.target = nil; old_mi.action = nil; }
-    [state_->app_menu removeAllItems];
-  }
-  state_->app_menu = m;
-}
-std::optional<uint32_t> MacOsNativeHost::trigger_menu_shortcut(uint32_t k, uint8_t mods) {
-  require_main_thread();
-  if (!window_open() || is_system_shortcut(k, mods)) return std::nullopt;
-  for (const auto& it : state_->menu_items) {
-    if (!it.key_equivalent.empty() && uint32_t(uint8_t(it.key_equivalent[0])) == k && it.modifiers == (mods & ~16u)) {
-      if (!it.enabled) return std::nullopt;
-      if (wake_ctrl_) {
-        std::lock_guard lk(wake_ctrl_->mu);
-        if (!wake_ctrl_->alive || !wake_ctrl_->win_open) return std::nullopt;
-        wake_ctrl_->push_ev_locked({MacOsEventKind::MenuAction, wake_ctrl_->live_gen, 0, 0, 0, 0, it.action_id, 1.0f});
-      }
-      return it.action_id;
-    }
-  }
-  return std::nullopt;
-}
-std::optional<MacOsDesktopEvent> MacOsNativeHost::next_desktop_event() {
-  require_main_thread();
-  if (!wake_ctrl_) return std::nullopt;
-  std::lock_guard lk(wake_ctrl_->mu);
-  if (!wake_ctrl_->alive || !wake_ctrl_->win_open || wake_ctrl_->ev_q.empty()) return std::nullopt;
-  auto e = wake_ctrl_->ev_q.front();
-  wake_ctrl_->ev_q.pop_front();
-  return e;
-}
-uint64_t MacOsNativeHost::stale_wake_drops() const noexcept {
-  auto ctrl = wake_ctrl_;
-  if (!ctrl) return 0;
-  std::lock_guard lk(ctrl->mu);
-  return ctrl->stale_wakes;
-} }
-
-extern "C" int32_t kova_macos_host_submit_rtp2_tape(
-    void* cg_context,
-    const uint8_t* tape_bytes,
-    size_t tape_len,
-    kova::ui_host::rtp2::Rtp2FrameSummary* out_summary) noexcept {
+  const NSRect r = NSMakeRect(0, 0, std::max(1u, state_->options.width), std::max(1u, state_->options.height));
+  NSWindow* w = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+  w.releasedWhenClosed = NO; w.title = copy_string(state_->options.title); w.contentView = [[KovaFlippedView alloc] initWithFrame:r];
+  uint64_t g = 0; { std::lock_guard lk(wake_ctrl_->mu); g = g_next_gen.fetch_add(1, std::memory_order_relaxed) + 1; wake_ctrl_->live_gen = g; wake_ctrl_->win_open = true; wake_ctrl_->wake_queued = false; wake_ctrl_->ev_q.clear(); }
+  KovaWindowDelegate* d = [KovaWindowDelegate new]; std::weak_ptr<WakeControl> weak_ctrl = wake_ctrl_;
+  d.onEvent = ^(uint8_t kind, CGFloat lw, CGFloat lh, CGFloat sc) { auto ctrl = weak_ctrl.lock(); if (!ctrl) return; NSWindow* win = nil;
+    { std::lock_guard lk(ctrl->mu); if (!ctrl->alive || !ctrl->state) return; if (!ctrl->win_open || ctrl->live_gen != g) { ++ctrl->stale_wakes; return; } if (kind == 1) win = ctrl->state->std_win; }
+    if (kind == 1) { if (auto* v = text_input_view(win.firstResponder); v && v->client && v->client->cancel_composition()) [v.inputContext discardMarkedText]; State* st_main = nullptr;
+      { std::lock_guard lk(ctrl->mu); if (!ctrl->alive || !ctrl->state) return; if (!ctrl->win_open || ctrl->live_gen != g) { ++ctrl->stale_wakes; return; } st_main = ctrl->state; }
+      st_main->human_editing = false; st_main->flush_deferred_text(); }
+    const float fsc = sc > 0 ? float(sc) : 1.0f; const int32_t ilw = int32_t(std::lround(lw)), ilh = int32_t(std::lround(lh));
+    std::lock_guard lk(ctrl->mu); if (!ctrl->alive || !ctrl->state) return; if (!ctrl->win_open || ctrl->live_gen != g) { ++ctrl->stale_wakes; return; }
+    ctrl->push_ev_locked({static_cast<MacOsEventKind>(kind), g, ilw, ilh, uint32_t(std::max(0L, std::lround(lw * fsc))), uint32_t(std::max(0L, std::lround(lh * fsc))), 0, fsc}); };
+  w.delegate = d; state_->win_del = d; state_->std_win = w; attach_to_view((__bridge void*)w.contentView); [w makeKeyAndOrderFront:nil]; return (__bridge void*)w; }
+void MacOsNativeHost::close_window() { require_main_thread(); bool was_open = false;
+  if (wake_ctrl_) { std::lock_guard lk(wake_ctrl_->mu); was_open = wake_ctrl_->win_open; if (was_open || state_->std_win) { wake_ctrl_->win_open = false; wake_ctrl_->live_gen = g_next_gen.fetch_add(1, std::memory_order_relaxed) + 1; wake_ctrl_->wake_queued = false; wake_ctrl_->ev_q.clear(); } }
+  if (!was_open && !state_->std_win) return; if (state_->std_win) { state_->std_win.delegate = nil; } if (state_->win_del) { state_->win_del.onEvent = nil; state_->win_del = nil; }
+  if (state_->std_win) { if (auto* v = text_input_view(state_->std_win.firstResponder); v && v->client && v->client->cancel_composition()) [v.inputContext discardMarkedText]; [state_->std_win orderOut:nil]; if (state_->root.view.superview == state_->std_win.contentView) [state_->root.view removeFromSuperview]; state_->std_win = nil; }
+  state_->human_editing = false; state_->flush_deferred_text(); }
+bool MacOsNativeHost::window_open() const noexcept { auto c = WakeControl::lookup(this); if (!c) return false; std::lock_guard lk(c->mu); return c->alive && c->win_open; }
+uint64_t MacOsNativeHost::window_generation() const noexcept { auto c = WakeControl::lookup(this); if (!c) return 0; std::lock_guard lk(c->mu); return c->alive ? c->live_gen : 0; }
+bool MacOsNativeHost::wake_async(uint64_t exp) noexcept { return WakeControl::wake_ctrl(WakeControl::lookup(this), exp); }
+MacOsNativeHost::WakeHandle MacOsNativeHost::waker() const noexcept { WakeHandle h; h.ctrl_ = WakeControl::lookup(this); return h; }
+bool MacOsNativeHost::WakeHandle::wake_async(uint64_t exp) const noexcept { return WakeControl::wake_ctrl(ctrl_.lock(), exp); }
+bool MacOsNativeHost::WakeHandle::window_open() const noexcept { auto c = ctrl_.lock(); if (!c) return false; std::lock_guard lk(c->mu); return c->alive && c->win_open; }
+uint64_t MacOsNativeHost::WakeHandle::window_generation() const noexcept { auto c = ctrl_.lock(); if (!c) return 0; std::lock_guard lk(c->mu); return c->alive ? c->live_gen : 0; }
+uint64_t MacOsNativeHost::WakeHandle::stale_wake_drops() const noexcept { auto c = ctrl_.lock(); if (!c) return 0; std::lock_guard lk(c->mu); return c->stale_wakes; }
+void MacOsNativeHost::set_menu_items(std::span<const MacOsMenuItem> items) { require_main_thread(); state_->menu_items.assign(items.begin(), items.end());
+  if (!state_->menu_tgt) { state_->menu_tgt = [KovaMenuTarget new]; std::weak_ptr<WakeControl> weak_ctrl = wake_ctrl_; state_->menu_tgt.handler = ^(uint32_t aid) { auto ctrl = weak_ctrl.lock(); if (!ctrl) return; std::lock_guard lk(ctrl->mu); if (!ctrl->alive || !ctrl->state) return; ctrl->push_ev_locked({MacOsEventKind::MenuAction, ctrl->live_gen, 0, 0, 0, 0, aid, 1.0f}); }; }
+  NSMenu* m = [[NSMenu alloc] initWithTitle:@"Kova"]; for (const auto& it : items) { if (!it.key_equivalent.empty() && is_system_shortcut(uint8_t(it.key_equivalent[0]), it.modifiers)) continue; NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:copy_string(it.label) action:@selector(invokeMenuAction:) keyEquivalent:copy_string(it.key_equivalent)]; mi.target = state_->menu_tgt; mi.tag = NSInteger(it.action_id); mi.enabled = it.enabled; NSEventModifierFlags fl = 0; if (it.modifiers & 1u) fl |= NSEventModifierFlagShift; if (it.modifiers & 2u) fl |= NSEventModifierFlagControl; if (it.modifiers & 4u) fl |= NSEventModifierFlagOption; if (it.modifiers & 8u) fl |= NSEventModifierFlagCommand; mi.keyEquivalentModifierMask = fl; [m addItem:mi]; }
+  if (state_->app_menu) { for (NSMenuItem* old_mi in state_->app_menu.itemArray) { old_mi.target = nil; old_mi.action = nil; } [state_->app_menu removeAllItems]; } state_->app_menu = m; }
+std::optional<uint32_t> MacOsNativeHost::trigger_menu_shortcut(uint32_t k, uint8_t mods) { require_main_thread(); if (!window_open() || is_system_shortcut(k, mods)) return std::nullopt;
+  for (const auto& it : state_->menu_items) { if (!it.key_equivalent.empty() && uint32_t(uint8_t(it.key_equivalent[0])) == k && it.modifiers == (mods & ~16u)) { if (!it.enabled) return std::nullopt; if (wake_ctrl_) { std::lock_guard lk(wake_ctrl_->mu); if (!wake_ctrl_->alive || !wake_ctrl_->win_open) return std::nullopt; wake_ctrl_->push_ev_locked({MacOsEventKind::MenuAction, wake_ctrl_->live_gen, 0, 0, 0, 0, it.action_id, 1.0f}); } return it.action_id; } } return std::nullopt; }
+std::optional<MacOsDesktopEvent> MacOsNativeHost::next_desktop_event() { require_main_thread(); if (!wake_ctrl_) return std::nullopt; std::lock_guard lk(wake_ctrl_->mu); if (!wake_ctrl_->alive || !wake_ctrl_->win_open || wake_ctrl_->ev_q.empty()) return std::nullopt; auto e = wake_ctrl_->ev_q.front(); wake_ctrl_->ev_q.pop_front(); return e; }
+uint64_t MacOsNativeHost::stale_wake_drops() const noexcept { auto c = WakeControl::lookup(this); if (!c) return 0; std::lock_guard lk(c->mu); return c->stale_wakes; }
+bool MacOsNativeHost::stress_async_wake_lifetime(uint32_t iterations) noexcept { if (![NSThread isMainThread]) return false; try { uint64_t prev_gen = 0; const MacOsMenuItem items[1] = {{1001, "Stress", "t", 8, true}};
+  for (uint32_t it = 0; it < std::max(1u, iterations); ++it) { @autoreleasepool { std::optional<MacOsNativeHost> host; host.emplace(MacOsHostOptions{}); host->create_window(); const uint64_t g1 = host->window_generation(); if (g1 == 0 || g1 <= prev_gen) return false; prev_gen = g1;
+    host->set_menu_items(items); auto waker = host->waker(); MacOsNativeHost* raw = &*host; KovaMenuTarget* saved_mt = host->state_->menu_tgt; NSMenuItem* saved_mi = host->state_->app_menu.itemArray.firstObject; KovaWindowDelegate* saved_wd = host->state_->win_del; std::atomic<bool> stop{false};
+    std::thread bg([raw, waker, g1, &stop]() noexcept { while (!stop.load(std::memory_order_acquire)) { (void)raw->wake_async(g1); (void)raw->wake_async(0); (void)raw->wake_async(g1 + 999); (void)waker.wake_async(g1); (void)waker.wake_async(0); (void)raw->window_open(); (void)raw->window_generation(); (void)raw->stale_wake_drops(); } });
+    struct JoinGuard { std::atomic<bool>& s; std::thread& t; ~JoinGuard() { s.store(true, std::memory_order_release); if (t.joinable()) t.join(); } } jg{stop, bg};
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); host->close_window(); host->create_window(); const uint64_t g2 = host->window_generation(); if (g2 <= g1) return false; prev_gen = g2;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); host.reset(); stop.store(true, std::memory_order_release); bg.join(); CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
+    if (saved_mt && saved_mi) [saved_mt invokeMenuAction:saved_mi]; if (saved_wd) { [saved_wd windowDidResignKey:nil]; [saved_wd windowShouldClose:nil]; }
+    if (waker.wake_async(g1) || waker.wake_async(0) || waker.window_open() || waker.window_generation() != 0) return false; } } return true; } catch (...) { return false; } } }
+extern "C" bool kova_macos_host_stress_wake_lifetime(uint32_t iterations) noexcept { return kova::ui_host::MacOsNativeHost::stress_async_wake_lifetime(iterations); }
+extern "C" int32_t kova_macos_host_submit_rtp2_tape(void* cg_context, const uint8_t* tape_bytes, size_t tape_len, kova::ui_host::rtp2::Rtp2FrameSummary* out_summary) noexcept {
   using namespace kova::ui_host::rtp2;
-  if (!cg_context) {
-    const Rtp2FrameSummary summary = validate_rtp2(tape_bytes, tape_len);
-    if (out_summary) *out_summary = summary;
-    return static_cast<int32_t>(summary.status);
-  }
-
-  CGContextRef ctx = static_cast<CGContextRef>(cg_context);
-  float opacity_stack[128];
-  size_t opacity_sp = 0;
-  float current_opacity = 1.0f;
-
-  auto add_rounded_rect = [](CGContextRef c, CGRect rect, float radius) noexcept {
-    const CGFloat cr = std::min<CGFloat>(
-        static_cast<CGFloat>(radius),
-        std::min(rect.size.width, rect.size.height) * 0.5);
-    if (cr > 0.0) {
-      CGPathRef path = CGPathCreateWithRoundedRect(rect, cr, cr, nullptr);
-      if (path) {
-        CGContextAddPath(c, path);
-        CGPathRelease(path);
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const Rtp2FrameSummary summary = decode_rtp2(
-      tape_bytes, tape_len, [&](const Rtp2Command& cmd) noexcept {
-        switch (cmd.opcode) {
-          case Rtp2Opcode::PushClip: {
-            CGContextSaveGState(ctx);
-            const CGRect r = CGRectMake(cmd.clip.x, cmd.clip.y,
-                                        cmd.clip.width, cmd.clip.height);
-            if (cmd.clip.corner_radius > 0.0f &&
-                add_rounded_rect(ctx, r, cmd.clip.corner_radius)) {
-              CGContextClip(ctx);
-            } else {
-              CGContextClipToRect(ctx, r);
-            }
-            break;
-          }
-          case Rtp2Opcode::PopClip: {
-            CGContextRestoreGState(ctx);
-            break;
-          }
-          case Rtp2Opcode::FillRect: {
-            const auto col = unpack_rgba8(cmd.fill.color_rgba);
-            CGContextSetRGBFillColor(ctx, col.r / 255.0, col.g / 255.0,
-                                     col.b / 255.0, col.a / 255.0);
-            const CGRect r = CGRectMake(cmd.fill.x, cmd.fill.y,
-                                        cmd.fill.width, cmd.fill.height);
-            if (cmd.fill.corner_radius > 0.0f &&
-                add_rounded_rect(ctx, r, cmd.fill.corner_radius)) {
-              CGContextFillPath(ctx);
-            } else {
-              CGContextFillRect(ctx, r);
-            }
-            break;
-          }
-          case Rtp2Opcode::StrokeRect: {
-            const auto col = unpack_rgba8(cmd.stroke.color_rgba);
-            CGContextSetRGBStrokeColor(ctx, col.r / 255.0, col.g / 255.0,
-                                       col.b / 255.0, col.a / 255.0);
-            CGContextSetLineWidth(ctx, cmd.stroke.stroke_width);
-            const CGRect r = CGRectMake(cmd.stroke.x, cmd.stroke.y,
-                                        cmd.stroke.width, cmd.stroke.height);
-            if (cmd.stroke.corner_radius > 0.0f &&
-                add_rounded_rect(ctx, r, cmd.stroke.corner_radius)) {
-              CGContextStrokePath(ctx);
-            } else {
-              CGContextStrokeRect(ctx, r);
-            }
-            break;
-          }
-          case Rtp2Opcode::DrawTextRun: {
-            if (cmd.text.text.empty() || cmd.text.font_size <= 0.0f) break;
-            CGContextSaveGState(ctx);
-            CFStringRef str = CFStringCreateWithBytes(
-                kCFAllocatorDefault,
-                reinterpret_cast<const UInt8*>(cmd.text.text.data()),
-                static_cast<CFIndex>(cmd.text.text.size()),
-                kCFStringEncodingUTF8, false);
-            if (str) {
-              CTFontRef font = kova::ui_host::apple_common::create_font(
-                  0, static_cast<CGFloat>(cmd.text.font_size));
-              const auto col = unpack_rgba8(cmd.text.color_rgba);
-              CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-              const CGFloat comps[4] = {
-                  col.r / 255.0, col.g / 255.0, col.b / 255.0, col.a / 255.0};
-              CGColorRef cg_color = cs ? CGColorCreate(cs, comps) : nullptr;
-              const void* keys[2] = {
-                  kCTFontAttributeName, kCTForegroundColorAttributeName};
-              const void* vals[2] = {font, cg_color};
-              const CFIndex count = cg_color ? 2 : 1;
-              CFDictionaryRef attrs = CFDictionaryCreate(
-                  kCFAllocatorDefault, keys, vals, count,
-                  &kCFTypeDictionaryKeyCallBacks,
-                  &kCFTypeDictionaryValueCallBacks);
-              CFAttributedStringRef attr_str = attrs
-                  ? CFAttributedStringCreate(kCFAllocatorDefault, str, attrs)
-                  : nullptr;
-              CTLineRef line = attr_str
-                  ? CTLineCreateWithAttributedString(attr_str)
-                  : nullptr;
-              if (line) {
-                CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-                CGContextSetTextPosition(ctx, cmd.text.x, cmd.text.y);
-                CTLineDraw(line, ctx);
-                CFRelease(line);
-              }
-              if (attr_str) CFRelease(attr_str);
-              if (attrs) CFRelease(attrs);
-              if (cg_color) CFRelease(cg_color);
-              if (cs) CFRelease(cs);
-              if (font) CFRelease(font);
-              CFRelease(str);
-            }
-            CGContextRestoreGState(ctx);
-            break;
-          }
-          case Rtp2Opcode::PushOpacity: {
-            CGContextSaveGState(ctx);
-            if (opacity_sp < 128) opacity_stack[opacity_sp] = current_opacity;
-            ++opacity_sp;
-            current_opacity *= cmd.opacity.opacity;
-            CGContextSetAlpha(ctx, current_opacity);
-            break;
-          }
-          case Rtp2Opcode::PopOpacity: {
-            if (opacity_sp > 0) {
-              --opacity_sp;
-              if (opacity_sp < 128) current_opacity = opacity_stack[opacity_sp];
-            }
-            CGContextRestoreGState(ctx);
-            break;
-          }
-          case Rtp2Opcode::PushTransform: {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, cmd.transform.translate_x,
-                                  cmd.transform.translate_y);
-            CGContextScaleCTM(ctx, cmd.transform.scale_x,
-                              cmd.transform.scale_y);
-            break;
-          }
-          case Rtp2Opcode::PopTransform: {
-            CGContextRestoreGState(ctx);
-            break;
-          }
-        }
-      });
-
-  if (out_summary) *out_summary = summary;
-  return static_cast<int32_t>(summary.status);
-}
+  if (!cg_context) { const Rtp2FrameSummary summary = validate_rtp2(tape_bytes, tape_len); if (out_summary) *out_summary = summary; return static_cast<int32_t>(summary.status); }
+  CGContextRef ctx = static_cast<CGContextRef>(cg_context); float opacity_stack[128]; size_t opacity_sp = 0; float current_opacity = 1.0f;
+  auto add_rounded_rect = [](CGContextRef c, CGRect rect, float radius) noexcept { const CGFloat cr = std::min<CGFloat>(static_cast<CGFloat>(radius), std::min(rect.size.width, rect.size.height) * 0.5); if (cr > 0.0) { if (CGPathRef path = CGPathCreateWithRoundedRect(rect, cr, cr, nullptr)) { CGContextAddPath(c, path); CGPathRelease(path); return true; } } return false; };
+  const Rtp2FrameSummary summary = decode_rtp2(tape_bytes, tape_len, [&](const Rtp2Command& cmd) noexcept {
+    switch (cmd.opcode) {
+      case Rtp2Opcode::PushClip: { CGContextSaveGState(ctx); const CGRect r = CGRectMake(cmd.clip.x, cmd.clip.y, cmd.clip.width, cmd.clip.height); if (cmd.clip.corner_radius > 0.0f && add_rounded_rect(ctx, r, cmd.clip.corner_radius)) CGContextClip(ctx); else CGContextClipToRect(ctx, r); break; }
+      case Rtp2Opcode::PopClip: CGContextRestoreGState(ctx); break;
+      case Rtp2Opcode::FillRect: { const auto col = unpack_rgba8(cmd.fill.color_rgba); CGContextSetRGBFillColor(ctx, col.r / 255.0, col.g / 255.0, col.b / 255.0, col.a / 255.0); const CGRect r = CGRectMake(cmd.fill.x, cmd.fill.y, cmd.fill.width, cmd.fill.height); if (cmd.fill.corner_radius > 0.0f && add_rounded_rect(ctx, r, cmd.fill.corner_radius)) CGContextFillPath(ctx); else CGContextFillRect(ctx, r); break; }
+      case Rtp2Opcode::StrokeRect: { const auto col = unpack_rgba8(cmd.stroke.color_rgba); CGContextSetRGBStrokeColor(ctx, col.r / 255.0, col.g / 255.0, col.b / 255.0, col.a / 255.0); CGContextSetLineWidth(ctx, cmd.stroke.stroke_width); const CGRect r = CGRectMake(cmd.stroke.x, cmd.stroke.y, cmd.stroke.width, cmd.stroke.height); if (cmd.stroke.corner_radius > 0.0f && add_rounded_rect(ctx, r, cmd.stroke.corner_radius)) CGContextStrokePath(ctx); else CGContextStrokeRect(ctx, r); break; }
+      case Rtp2Opcode::DrawTextRun: {
+        if (cmd.text.text.empty() || cmd.text.font_size <= 0.0f) break; CGContextSaveGState(ctx);
+        if (CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(cmd.text.text.data()), static_cast<CFIndex>(cmd.text.text.size()), kCFStringEncodingUTF8, false)) {
+          CTFontRef font = kova::ui_host::apple_common::create_font(0, static_cast<CGFloat>(cmd.text.font_size)); const auto col = unpack_rgba8(cmd.text.color_rgba); CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+          const CGFloat comps[4] = {col.r / 255.0, col.g / 255.0, col.b / 255.0, col.a / 255.0}; CGColorRef cg_color = cs ? CGColorCreate(cs, comps) : nullptr; const void* keys[2] = {kCTFontAttributeName, kCTForegroundColorAttributeName}; const void* vals[2] = {font, cg_color};
+          CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, cg_color ? 2 : 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+          CFAttributedStringRef attr_str = attrs ? CFAttributedStringCreate(kCFAllocatorDefault, str, attrs) : nullptr; CTLineRef line = attr_str ? CTLineCreateWithAttributedString(attr_str) : nullptr;
+          if (line) { CGContextSetTextMatrix(ctx, CGAffineTransformIdentity); CGContextSetTextPosition(ctx, cmd.text.x, cmd.text.y); CTLineDraw(line, ctx); CFRelease(line); }
+          if (attr_str) CFRelease(attr_str); if (attrs) CFRelease(attrs); if (cg_color) CFRelease(cg_color); if (cs) CFRelease(cs); if (font) CFRelease(font); CFRelease(str); }
+        CGContextRestoreGState(ctx); break; }
+      case Rtp2Opcode::PushOpacity: CGContextSaveGState(ctx); if (opacity_sp < 128) opacity_stack[opacity_sp] = current_opacity; ++opacity_sp; current_opacity *= cmd.opacity.opacity; CGContextSetAlpha(ctx, current_opacity); break;
+      case Rtp2Opcode::PopOpacity: if (opacity_sp > 0) { --opacity_sp; if (opacity_sp < 128) current_opacity = opacity_stack[opacity_sp]; } CGContextRestoreGState(ctx); break;
+      case Rtp2Opcode::PushTransform: CGContextSaveGState(ctx); CGContextTranslateCTM(ctx, cmd.transform.translate_x, cmd.transform.translate_y); CGContextScaleCTM(ctx, cmd.transform.scale_x, cmd.transform.scale_y); break;
+      case Rtp2Opcode::PopTransform: CGContextRestoreGState(ctx); break;
+    } });
+  if (out_summary) *out_summary = summary; return static_cast<int32_t>(summary.status); }
