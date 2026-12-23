@@ -402,10 +402,10 @@ test('2. Real HTTP bounded data across Chromium/Firefox/Safari profiles: streami
       const tape = grid.encode_render_tape(store.effective_row_count());
       const decoded = decodeRenderTape(tape);
       assert.equal(decoded.ok, true);
-      const sdf = buildSdfInstancesFromTape(decoded.ops, { width: 1280, height: 720 });
+      const sdf = buildSdfInstancesFromTape(decoded.ops, 1280, 720, profile.dpr);
       assert.ok(sdf.instances.length > 20, `${profile.name} SDF instances must be non-empty`);
       const mockCtx = createMockCanvas2dRecorder();
-      replayTapeCanvas2d(mockCtx, decoded.ops, { width: 1280, height: 720 });
+      replayTapeCanvas2d(mockCtx, decoded.ops, 1280 * profile.dpr, 720 * profile.dpr, profile.dpr);
       assert.ok(mockCtx.ops.length > 20, `${profile.name} Canvas2D replay must be non-empty`);
 
       // Trigger LRU eviction over multiple 1M-row HTTP jumps
@@ -839,7 +839,7 @@ test('8. Real HTTP benchmarks (first paint, P95/P99 frame times, peak memory, sc
     const firstTape = grid.encode_render_tape(store.effective_row_count());
     const firstDecoded = decodeRenderTape(firstTape);
     assert.equal(firstDecoded.ok, true);
-    const firstSdf = buildSdfInstancesFromTape(firstDecoded.ops, { width: 1280, height: 720 });
+    const firstSdf = buildSdfInstancesFromTape(firstDecoded.ops, 1280, 720, 2);
     assert.ok(firstSdf.instances.length > 0);
     const firstPaintMs = performance.now() - tFirstPaintStart;
 
@@ -862,7 +862,7 @@ test('8. Real HTTP benchmarks (first paint, P95/P99 frame times, peak memory, sc
       grid.scroll_to(targetX, targetRow * 24, store.effective_row_count());
       const tape = grid.encode_render_tape(store.effective_row_count());
       const dec = decodeRenderTape(tape);
-      buildSdfInstancesFromTape(dec.ops, { width: 1280, height: 720 });
+      buildSdfInstancesFromTape(dec.ops, 1280, 720, 2);
       scrollFrameMs.push(performance.now() - t0);
       const mem = process.memoryUsage();
       if (mem.rss > peakRssBytes) peakRssBytes = mem.rss;
