@@ -55,6 +55,23 @@ function runBudgetScript(args) {
   }
 }
 
+test('Python packager includes the surface shader dependency once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-python-deps-'));
+  try {
+    for (const requested of [[], ['kova-ui-shader.mjs', 'kova-ui-shader.mjs']]) {
+      execFileSync('python3', ['-c',
+        'from pathlib import Path; from scripts.check_web_drawn_budget import pack_web_drawn_bundle; import sys; pack_web_drawn_bundle(Path(sys.argv[1]), include_lazy=tuple(sys.argv[2:]))', dir, ...requested],
+        { cwd: REPO_ROOT });
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'web-drawn-manifest.json'), 'utf8'));
+      assert.equal(manifest.lazy_modules.filter(name => name === 'kova-ui-shader.mjs').length, 1);
+      const surface = await import(pathToFileURL(path.join(dir, 'kova-ui-surface.mjs')).href);
+      assert.equal(typeof surface.createWebSurfaceManager, 'function');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('web/runtime/package.json unifies all W0/W1/W2/W3 subpath exports and every module imports cleanly', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@kova-pl/ui-web-runtime');

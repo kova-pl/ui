@@ -236,10 +236,14 @@ def pack_web_drawn_bundle(
         shutil.copy2(src, out_dir / mod)
         copied_core.append(mod)
 
+    # Surface imports shader statically, even when custom shaders are not enabled.
+    # Keep the dependency in every bundle and avoid duplicate manifest entries.
     copied_lazy: list[str] = []
+    if "kova-ui-shader.mjs" not in include_lazy:
+        include_lazy += ("kova-ui-shader.mjs",)
     if "kova-ui-agent.mjs" in include_lazy and "kova-ui-webmcp.mjs" not in include_lazy:
         include_lazy += ("kova-ui-webmcp.mjs",)
-    for mod in include_lazy:
+    for mod in dict.fromkeys(include_lazy):
         src = RUNTIME_DIR / mod
         if not src.is_file():
             raise FileNotFoundError(f"Missing optional lazy module: {src}")
