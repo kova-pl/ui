@@ -1,0 +1,334 @@
+//! Regression tests for latest-wins fencing on deferred `RefreshHost` submissions.
+package tests.pure_kova.test_r19_e_refresh_latest_wins
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr}
+import std.sync.{Completion}
+import std.task.{is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
+import x.app.scope.{OwnerJob}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.refresh.{RefreshHost}
+
+struct ValueJob {
+    value: i64,
+}
+
+impl OwnerJob for ValueJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.value)
+    }
+}
+
+struct CancelFencedJob {
+    entered: Completion,
+    gate: Completion,
+    canceled_flag: Completion,
+    value: i64,
+}
+
+impl OwnerJob for CancelFencedJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        self.entered.complete()
+        let _ = self.gate.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000))
+        if is_canceled() {
+            self.canceled_flag.complete()
+        }
+        // Even if the superseded job still produces a value, the fence must discard it.
+        return Some(self.value)
+    }
+}
+
+struct FinishedBeforeFrameJob {
+    finished: Completion,
+    value: i64,
+}
+
+impl OwnerJob for FinishedBeforeFrameJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        self.finished.complete()
+        return Some(self.value)
+    }
+}
+
+@io
+fn test_same_target_j1_j2_race_capacity_1(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let target = host.bind(page, 0)
+    let trig = target.trigger[ValueJob]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_flag = Completion.new()
+    defer canceled_flag.destroy()
+
+    // J1 occupies the single worker capacity slot on `target`.
+    assert(host.run_latest(target, CancelFencedJob {
+        entered: entered,
+        gate: gate,
+        canceled_flag: canceled_flag,
+        value: 111,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(entered.wait_deadline(deadline).is_ok())
+    assert_eq(host.pending(), 1)
+
+    // Queue J2 on the same target while capacity (1) is saturated.
+    let submit_j2 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig, ValueJob { value: 222 }))
+    })
+    submit_j2()
+    assert_eq(host.queued(), 1)
+    assert(target.has_pending_submit())
+
+    // First frame under saturation must fence & cancel J1 while preserving J2 queued.
+    let (applied1, obs1) = host.frame_with_obs(1, 4)
+    assert_eq(applied1, 0)
+    assert_eq(obs1.promoted, 0)
+    assert_eq(obs1.budget_deferred, 1)
+    assert_eq(host.queued(), 1)
+    assert(target.has_pending_submit())
+
+    // J1 must observe cancellation from the fence without releasing `gate`.
+    assert(canceled_flag.wait_deadline(deadline).is_ok())
+
+    // Pump frames until J1 is collected and J2 launches and commits.
+    let mut total_applied: i64 = 0
+    let mut total_promoted: u64 = 0
+    let mut epoch: u64 = 2
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        total_applied += applied
+        total_promoted += obs.promoted
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur != 111)
+        }))
+    }
+
+    assert_eq(total_applied, 1)
+    assert_eq(total_promoted, 1)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert(!target.has_pending_submit())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 222)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_completed_j1_buffered_reply_fenced_by_deferred_j2_capacity_1(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let target = host.bind(page, 0)
+    let trig = target.trigger[ValueJob]()
+
+    let finished = Completion.new()
+    defer finished.destroy()
+
+    // J1 finishes and buffers its reply (111) BEFORE J2 is queued and BEFORE frame() runs.
+    assert(host.run_latest(target, FinishedBeforeFrameJob {
+        finished: finished,
+        value: 111,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(finished.wait_deadline(deadline).is_ok())
+    assert_eq(host.pending(), 1)
+
+    // Queue J2 (222) on the same target while J1's uncollected reply still occupies capacity 1.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig, ValueJob { value: 222 }))
+    }))
+    assert_eq(host.queued(), 1)
+
+    // Frame 1 must fence J1 BEFORE dispatch_replies collects J1, so 111 is discarded.
+    let (applied1, obs1) = host.frame_with_obs(1, 4)
+    assert_eq(applied1, 0)
+    assert_eq(obs1.promoted, 0)
+    assert_eq(obs1.budget_deferred, 1)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 0)
+    }))
+
+    // Subsequent frames must launch J2 and commit 222 exactly once.
+    let mut total_applied: i64 = 0
+    let mut total_promoted: u64 = 0
+    let mut epoch: u64 = 2
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        total_applied += applied
+        total_promoted += obs.promoted
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur != 111)
+        }))
+    }
+    assert_eq(total_applied, 1)
+    assert_eq(total_promoted, 1)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 222)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_multi_target_and_coalesced_j3_capacity_1(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    // Slot 0 is `other`; slot 1 is `target` (occupied by J1).
+    let other = host.bind(page, 0)
+    let target = host.bind(page, 0)
+    let trig_other = other.trigger[ValueJob]()
+    let trig_target = target.trigger[ValueJob]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_flag = Completion.new()
+    defer canceled_flag.destroy()
+
+    assert(host.run_latest(target, CancelFencedJob {
+        entered: entered,
+        gate: gate,
+        canceled_flag: canceled_flag,
+        value: 10,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(entered.wait_deadline(deadline).is_ok())
+
+    // Queue `other` (slot 0) AND coalesce J2 -> J3 on `target` (slot 1).
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_other, ValueJob { value: 20 }))
+        assert(ctx.run_latest_refresh(trig_target, ValueJob { value: 30 }))
+        assert(ctx.run_latest_refresh(trig_target, ValueJob { value: 40 }))
+    }))
+    assert_eq(host.queued(), 2)
+
+    // Saturation on slot 0 (`other`) must NOT prevent fencing slot 1 (`target`).
+    let (applied1, obs1) = host.frame_with_obs(1, 4)
+    assert_eq(applied1, 0)
+    assert_eq(obs1.promoted, 0)
+    assert_eq(obs1.budget_deferred, 2)
+    assert(canceled_flag.wait_deadline(deadline).is_ok())
+
+    let mut total_applied: i64 = 0
+    let mut total_promoted: u64 = 0
+    let mut epoch: u64 = 2
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        total_applied += applied
+        total_promoted += obs.promoted
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur != 10 && cur != 30)
+        }))
+    }
+    assert_eq(total_applied, 2)
+    assert_eq(total_promoted, 2)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(other.state) ?? -1, 20)
+        assert_eq(ctx.get(target.state) ?? -1, 40)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_closed_scope_retires_and_cancels_with_pending_deferred_capacity_1(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let ephemeral = UiScope.mount(write)
+    let target = host.bind(ephemeral, 0)
+    let trig = target.trigger[ValueJob]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_flag = Completion.new()
+    defer canceled_flag.destroy()
+
+    assert(host.run_latest(target, CancelFencedJob {
+        entered: entered,
+        gate: gate,
+        canceled_flag: canceled_flag,
+        value: 55,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(entered.wait_deadline(deadline).is_ok())
+
+    assert(ephemeral.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig, ValueJob { value: 66 }))
+    }))
+    assert_eq(host.queued(), 1)
+
+    // Closing the scope must still retire the target, drop deferred work, and cancel J1.
+    ephemeral.close()
+    let (applied, obs) = host.frame_with_obs(1, 4)
+    assert_eq(applied, 0)
+    assert_eq(obs.promoted, 0)
+    assert_eq(obs.retired_stale, 1)
+    assert_eq(obs.budget_deferred, 0)
+    assert_eq(host.queued(), 0)
+    assert(canceled_flag.wait_deadline(deadline).is_ok())
+
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        assert_eq(host.frame(4), 0)
+    }
+    assert(host.shutdown(5000000000))
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            test_same_target_j1_j2_race_capacity_1(write)
+            test_completed_j1_buffered_reply_fenced_by_deferred_j2_capacity_1(write)
+            test_multi_target_and_coalesced_j3_capacity_1(write)
+            test_closed_scope_retires_and_cancels_with_pending_deferred_capacity_1(write)
+            assert_eq(write.active_nodes(), 0)
+            assert_eq(write.active_owners(), 0)
+        })
+        graph.destroy()
+    }
+}
