@@ -1,21 +1,36 @@
-//! Regression tests for latest-wins fencing on deferred `RefreshHost` submissions.
+//! Regression tests for latest-wins fencing, ownership safety, fairness, and
+//! bounded-budget fencing on deferred `RefreshHost` submissions.
 package tests.pure_kova.test_r19_e_refresh_latest_wins
 
 import std.bytes.bytesize.{ByteSize}
-import std.mem.{ArenaMgr}
-import std.sync.{Completion}
-import std.task.{is_canceled, monotonic_now_ns}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.sync.{Channel, Completion}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{TaskScope, is_canceled, monotonic_now_ns}
 import std.time.{Deadline}
 import x.app.scope.{OwnerJob}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.binding.{EventCtx, UiScope}
-import x.ui.refresh.{RefreshHost}
+import x.ui.refresh.{RefreshHost, RefreshLauncher}
 
 struct ValueJob {
     value: i64,
 }
 
 impl OwnerJob for ValueJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.value)
+    }
+}
+
+struct AltValueJob {
+    value: i64,
+}
+
+impl OwnerJob for AltValueJob {
     type Output = i64
 
     @io
@@ -61,6 +76,57 @@ impl OwnerJob for FinishedBeforeFrameJob {
     }
 }
 
+@unique
+struct TrackedUniqueJob {
+    value: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for TrackedUniqueJob {
+    fn drop(move self) -> void {
+        let TrackedUniqueJob { value: _, drops: move drops } = move self
+        let _ = drops.fetch_add(1, SyncMemoryOrder.SeqCst).is_ok()
+    }
+}
+
+impl OwnerJob for TrackedUniqueJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        let v = self.value
+        self.drop()
+        return Some(v)
+    }
+}
+
+struct FailOnceLauncher {
+    attempts: UnsafeCell[i64],
+}
+
+impl RefreshLauncher[TrackedUniqueJob, i64] for FailOnceLauncher {
+    @no_suspend
+    fn can_launch(self) -> bool {
+        let n = self.attempts.get()
+        self.attempts.set(n + 1)
+        return n > 0
+    }
+
+    @io
+    fn launch(
+        self,
+        tasks: TaskScope,
+        replies: Channel[i64],
+        move job: TrackedUniqueJob,
+    ) -> bool {
+        return tasks.spawn(move || {
+            if let Some(move value) = job.run() {
+                let _sent = replies.send(value).is_ok()
+            }
+        }).is_ok()
+    }
+}
+
 @io
 fn test_same_target_j1_j2_race_capacity_1(write: WriteCtx) -> void {
     let mut host = RefreshHost[i64].new(1, 1)
@@ -91,10 +157,9 @@ fn test_same_target_j1_j2_race_capacity_1(write: WriteCtx) -> void {
     assert_eq(host.pending(), 1)
 
     // Queue J2 on the same target while capacity (1) is saturated.
-    let submit_j2 = page.action(|ctx: EventCtx| {
+    assert(page.dispatch(|ctx: EventCtx| {
         assert(ctx.run_latest_refresh(trig, ValueJob { value: 222 }))
-    })
-    submit_j2()
+    }))
     assert_eq(host.queued(), 1)
     assert(target.has_pending_submit())
 
@@ -316,6 +381,278 @@ fn test_closed_scope_retires_and_cancels_with_pending_deferred_capacity_1(write:
     assert(host.shutdown(5000000000))
 }
 
+@io
+fn test_launch_failure_retains_unique_job_and_retries(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 2)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let target = host.bind(page, 0)
+    let attempts = UnsafeCell[i64].new(0)
+    let trig = target.trigger_with_launcher[TrackedUniqueJob, FailOnceLauncher](FailOnceLauncher {
+        attempts: attempts,
+    })
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_flag = Completion.new()
+    defer canceled_flag.destroy()
+
+    // J1 is in-flight, leaving capacity open (pending 1 < capacity 2).
+    assert(host.run_latest(target, CancelFencedJob {
+        entered: entered,
+        gate: gate,
+        canceled_flag: canceled_flag,
+        value: 111,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(entered.wait_deadline(deadline).is_ok())
+    assert_eq(host.pending(), 1)
+
+    let drops = SyncAtomicI64.new(0)
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig, TrackedUniqueJob {
+            value: 222,
+            drops: drops.retain(),
+        }))
+    }))
+    assert_eq(host.queued(), 1)
+
+    // Frame 1: `pending() < capacity()`, so `run_latest_launcher` is invoked and fails on attempt 0.
+    // Must keep `obs.promoted == 0`, keep `queued() == 1`, fence J1, and NOT drop the `@unique` job.
+    let (applied1, obs1) = host.frame_with_obs(1, 4)
+    assert_eq(applied1, 0)
+    assert_eq(obs1.promoted, 0)
+    assert_eq(obs1.budget_deferred, 1)
+    assert_eq(host.queued(), 1)
+    assert(target.has_pending_submit())
+    assert_eq(attempts.get(), 1)
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 0)
+    assert(canceled_flag.wait_deadline(deadline).is_ok())
+
+    // Frame 2+: attempt 1 succeeds, commits 222, never commits 111, and drops `@unique` job once.
+    let mut total_applied: i64 = 0
+    let mut total_promoted: u64 = 0
+    let mut epoch: u64 = 2
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        total_applied += applied
+        total_promoted += obs.promoted
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur != 111)
+        }))
+    }
+
+    assert_eq(total_applied, 1)
+    assert_eq(total_promoted, 1)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert_eq(attempts.get(), 2)
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 1)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 222)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_supersede_preempt_retire_drop_unique_pending_args(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 2)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let target = host.bind(page, 0)
+    let trig_unique = target.trigger[TrackedUniqueJob]()
+    let trig_alt = target.trigger[AltValueJob]()
+    let drops = SyncAtomicI64.new(0)
+
+    // 1. Cross-trigger overwrite (`trig_alt` superseding `trig_unique`) must drop the old `@unique` job.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_unique, TrackedUniqueJob { value: 1, drops: drops.retain() }))
+        assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 0)
+        assert(ctx.run_latest_refresh(trig_alt, AltValueJob { value: 2 }))
+    }))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 1)
+
+    // 2. Direct `host.run_latest` preemption must drop a pending `@unique` job.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_unique, TrackedUniqueJob { value: 3, drops: drops.retain() }))
+    }))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 1)
+    assert(host.run_latest(target, ValueJob { value: 4 }))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 2)
+
+    // 3. `UiScope.close()` retirement must drop a pending `@unique` job.
+    let ephemeral = UiScope.mount(write)
+    let eph_target = host.bind(ephemeral, 0)
+    let eph_trig = eph_target.trigger[TrackedUniqueJob]()
+    assert(ephemeral.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(eph_trig, TrackedUniqueJob { value: 5, drops: drops.retain() }))
+    }))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 2)
+    ephemeral.close()
+    let _ = host.frame(4)
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 3)
+
+    // 4. `host.shutdown()` must drop any remaining pending `@unique` job.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_unique, TrackedUniqueJob { value: 6, drops: drops.retain() }))
+    }))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 3)
+    assert(host.shutdown(5000000000))
+    assert_eq(drops.load(SyncMemoryOrder.SeqCst) catch { -1 }, 4)
+}
+
+@io
+fn test_round_robin_fairness_no_starvation_capacity_1(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let t0 = host.bind(page, 0)
+    let t1 = host.bind(page, 0)
+    let trig_t0 = t0.trigger[ValueJob]()
+    let trig_t1 = t1.trigger[ValueJob]()
+
+    // Queue both T0 (slot 0) and T1 (slot 1) under capacity == 1, budget == 4.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_t0, ValueJob { value: 101 }))
+        assert(ctx.run_latest_refresh(trig_t1, ValueJob { value: 202 }))
+    }))
+    assert_eq(host.queued(), 2)
+
+    // Window 1: T0 launches and occupies capacity 1; drain_cursor must stop at slot 1 (T1).
+    let (applied1, obs1) = host.frame_with_obs(1, 4)
+    assert_eq(obs1.promoted, 1)
+    assert_eq(host.queued(), 1)
+    let mut t0_done = applied1 > 0
+
+    let limit = monotonic_now_ns() + 5000000000
+    let mut epoch: u64 = 2
+    while !t0_done {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        assert_eq(obs.promoted, 0)
+        if applied > 0 { t0_done = true }
+    }
+    assert_eq(host.pending(), 0)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(t0.state) ?? -1, 101)
+        assert_eq(ctx.get(t1.state) ?? -1, 0)
+    }))
+
+    // Immediately resubmit T0 before the next scheduling window.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_t0, ValueJob { value: 102 }))
+    }))
+    assert_eq(host.queued(), 2)
+
+    // Window 2: T1 MUST be scheduled next rather than starving behind T0.
+    let (applied2, obs2) = host.frame_with_obs(epoch, 4)
+    epoch += 1
+    assert_eq(obs2.promoted, 1)
+    assert_eq(host.queued(), 1)
+    let mut t1_done = applied2 > 0
+    while !t1_done {
+        assert(monotonic_now_ns() < limit)
+        let (applied, obs) = host.frame_with_obs(epoch, 4)
+        epoch += 1
+        assert_eq(obs.promoted, 0)
+        if applied > 0 { t1_done = true }
+    }
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(t1.state) ?? -1, 202)
+        assert_eq(ctx.get(t0.state) ?? -1, 101)
+    }))
+
+    // Window 3: remaining T0 resubmission (102) completes cleanly.
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let _ = host.frame(4)
+    }
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(t0.state) ?? -1, 102)
+        assert_eq(ctx.get(t1.state) ?? -1, 202)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_budget_1_fencing_pauses_dispatch_until_all_fenced(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let other = host.bind(page, 0)
+    let target = host.bind(page, 0)
+    let trig_other = other.trigger[ValueJob]()
+    let trig_target = target.trigger[ValueJob]()
+
+    let finished = Completion.new()
+    defer finished.destroy()
+
+    assert(host.run_latest(target, FinishedBeforeFrameJob {
+        finished: finished,
+        value: 111,
+    }))
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert(finished.wait_deadline(deadline).is_ok())
+
+    // Two unfenced targets with `budget == 1`: frame 1 fences `other` (slot 0) only,
+    // and must pause `dispatch_replies` so `target`'s buffered 111 cannot commit early.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_other, ValueJob { value: 20 }))
+        assert(ctx.run_latest_refresh(trig_target, ValueJob { value: 222 }))
+    }))
+
+    let (applied1, obs1) = host.frame_with_obs(1, 1)
+    assert_eq(applied1, 0)
+    assert_eq(obs1.promoted, 0)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 0)
+    }))
+
+    // Frame 2 fences `target` (slot 1) and discards 111.
+    let (applied2, obs2) = host.frame_with_obs(2, 1)
+    assert_eq(applied2, 0)
+    assert_eq(obs2.promoted, 0)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 0)
+    }))
+
+    // Drain remaining work with `budget == 1`.
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let _ = host.frame(1)
+        assert(page.dispatch(|ctx: EventCtx| {
+            let cur = ctx.get(target.state) ?? -1
+            assert(cur != 111)
+        }))
+    }
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(other.state) ?? -1, 20)
+        assert_eq(ctx.get(target.state) ?? -1, 222)
+    }))
+    assert(host.shutdown(5000000000))
+}
+
 fn main() -> void {
     let arena = ArenaMgr.new(ByteSize.b(2097152))
     defer arena.destroy()
@@ -326,6 +663,10 @@ fn main() -> void {
             test_completed_j1_buffered_reply_fenced_by_deferred_j2_capacity_1(write)
             test_multi_target_and_coalesced_j3_capacity_1(write)
             test_closed_scope_retires_and_cancels_with_pending_deferred_capacity_1(write)
+            test_launch_failure_retains_unique_job_and_retries(write)
+            test_supersede_preempt_retire_drop_unique_pending_args(write)
+            test_round_robin_fairness_no_starvation_capacity_1(write)
+            test_budget_1_fencing_pauses_dispatch_until_all_fenced(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
         })
