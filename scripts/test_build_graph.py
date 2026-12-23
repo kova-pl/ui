@@ -1,4 +1,4 @@
-"""Exercise the real mod.kova 4-package workspace and build graph independently of the UI source dialect."""
+"""Exercise the real mod.kova 5-package workspace and build graph independently of the UI source dialect."""
 
 import os
 from pathlib import Path
@@ -97,8 +97,17 @@ add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch n
             assert (root / "build/native-built").is_file() == native
             shutil.rmtree(root / "kova-out")
 
-        # 2. Verify all 4 workspace packages build individually and in topological DAG order.
-        for rel_dir, pkg_name in WORKSPACE_PACKAGES:
+        # 2. Verify all 5 workspace packages build individually and in topological DAG order.
+        for rank, (rel_dir, pkg_name) in enumerate(WORKSPACE_PACKAGES):
+            # Check the immediate dependency here, where both packages are visible.
+            if rank:
+                previous_dir, previous_name = WORKSPACE_PACKAGES[rank - 1]
+                manifest = (root / rel_dir / "mod.kova").read_text(encoding="utf-8")
+                assert re.search(
+                    rf'{previous_name}\s*:\s*\.\{{\s*path:\s*"\.\./{Path(previous_dir).name}"',
+                    manifest,
+                ), f"missing dependency: {pkg_name} -> {previous_name}"
+            subprocess.run([compiler, "test", "src/lib.kova"], cwd=root / rel_dir, check=True, timeout=120)
             subprocess.run([compiler, "build", "-p", pkg_name], cwd=root, check=True, timeout=120)
             lib_file = root / rel_dir / "kova-out/lib" / f"lib{pkg_name}.a"
             assert lib_file.is_file(), f"missing library artifact: {lib_file}"
