@@ -1,5 +1,4 @@
 import assert from "node:assert/strict"
-import {createHash} from "node:crypto"
 import {execFileSync} from "node:child_process"
 import {existsSync, readFileSync} from "node:fs"
 import {join} from "node:path"
@@ -25,7 +24,6 @@ const DEPRECATED_PATHS = [
 // Independent Frozen Expected v1 Pin Tables (NEVER derived from contract JSON)
 // ---------------------------------------------------------------------------
 
-const FROZEN_HOST_HEADER_SHA256 = "ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702"
 const MAX_TOTAL_BYTES = 550 * 1024                // <= 563,200 B
 const MAX_WASM_BYTES = 450 * 1024                 // <= 460,800 B
 const MAX_GLUE_COMBINED_BYTES = 35 * 1024         // <= 35,840 B
@@ -288,8 +286,7 @@ function assertContractMatchesFrozenV1(candidate) {
   assert.equal(candidate.import_namespace, "kova:web_pal")
   assert.equal(candidate.abi_version, 1)
   assert.equal(candidate.wasm_target, "wasm32-unknown-unknown")
-  assert.equal(candidate.frozen_c_host_abi?.sha256, FROZEN_HOST_HEADER_SHA256)
-  assert.equal(candidate.frozen_c_host_abi?.modified, false)
+  assert.ok(!Object.hasOwn(candidate, "frozen_c_host_abi"), "retired C host header must stay out of the Web PAL contract")
 
   // Strict < 200 LOC WGSL check
   const wgslLines = candidate.graphics_pipeline?.wgsl_uber_shader_max_lines
@@ -602,9 +599,9 @@ test("canonical contracts/web-drawn & docs/web-self-drawn.md paths exist and dep
   assert.ok(docText.includes("contracts/web-drawn/web-pal-v1.json"))
   assert.ok(docText.includes("contracts/web-drawn/web-pal-v1.schema.json"))
 
-  const hostAbiBytes = readFileSync(join(rootDir, contract.frozen_c_host_abi.header_path))
-  const hostSha = createHash("sha256").update(hostAbiBytes).digest("hex")
-  assert.equal(hostSha, FROZEN_HOST_HEADER_SHA256)
+  assert.equal(schema.additionalProperties, false)
+  for (const key of schema.required) assert.ok(Object.hasOwn(contract, key), `missing ${key}`)
+  for (const key of Object.keys(contract)) assert.ok(Object.hasOwn(schema.properties, key), `unexpected ${key}`)
 })
 
 test("kova:web_pal v1 manifest matches independent frozen v1 pin tables and V8 WebAssembly.Module oracle", () => {
