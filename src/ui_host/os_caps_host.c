@@ -37,6 +37,13 @@ static _Atomic(const KovaOsCapsVTable *) active = &fallback;
 const KovaOsCapsVTable *kova_os_caps_default(void) { return &fallback; }
 const KovaOsCapsVTable *kova_os_caps_active(void) { return atomic_load(&active); }
 
+// Platform tables copy the validated fallback. An explicit registration wins
+// even if it races the first desktop host constructor.
+void kova_os_caps_install_platform(const KovaOsCapsVTable *vt) {
+    const KovaOsCapsVTable *expected = &fallback;
+    atomic_compare_exchange_strong(&active, &expected, vt);
+}
+
 static KovaOsCapability lookup(const KovaOsCapsVTable *vt, int32_t op) {
     switch (op) {
     case KOVA_OS_OPEN_WINDOW: return vt->open_window;

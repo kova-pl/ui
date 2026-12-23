@@ -1,3 +1,4 @@
+#include "kova/ffi/kova_ui_os_caps.h"
 #include "kova/ui_host/gtk4_host.hpp"
 #include <algorithm>
 #include <atomic>
@@ -293,7 +294,11 @@ native_tick_id = 0; if (flush_text_id) { g_source_remove(flush_text_id); flush_t
 detail::cancel_native_file_choosers(native_window_widget); gtk_window_destroy(GTK_WINDOW(native_window_widget)); g_object_unref(native_window_widget); g_gtk4_native_windows.fetch_sub(1, std::memory_order_relaxed); } native_window_widget = native_box_widget = native_overlay_widget = native_root_widget = native_confirmation = nullptr;
 native_dirty_nodes.clear(); structural_dirty = native_initialized = false; last_tick_us = 0; detached_ctx.reset(); }
 #endif
-}; Gtk4NativeHost::Gtk4NativeHost(Viewport vp) : impl_(std::make_unique<Impl>(vp)) {} Gtk4NativeHost::~Gtk4NativeHost() = default; Gtk4NativeHost::Gtk4NativeHost(Gtk4NativeHost&&) noexcept = default; Gtk4NativeHost& Gtk4NativeHost::operator=(Gtk4NativeHost&&) noexcept = default; void Gtk4NativeHost::apply_mount_batch(const MountBatch& batch) {
+}; Gtk4NativeHost::Gtk4NativeHost(Viewport vp) : impl_(std::make_unique<Impl>(vp)) {
+#if defined(__linux__) && defined(KOVA_HAVE_GTK4)
+    kova_os_caps_init_gtk4();
+#endif
+} Gtk4NativeHost::~Gtk4NativeHost() = default; Gtk4NativeHost::Gtk4NativeHost(Gtk4NativeHost&&) noexcept = default; Gtk4NativeHost& Gtk4NativeHost::operator=(Gtk4NativeHost&&) noexcept = default; void Gtk4NativeHost::apply_mount_batch(const MountBatch& batch) {
 if (!batch.bytes().empty()) impl_->apply_batch(batch); } void Gtk4NativeHost::set_linux_props(NodeId id, const LinuxProps& props) { auto& st = impl_->require(id); std::string next; if (!props.gtk_css_class.empty()) { auto s = sanitize_gtk_css_class(props.gtk_css_class); if (!s) throw std::invalid_argument("invalid GTK4 CSS class"); next = std::move(*s); }
 if (next != st.node.gtk_css_class) { st.node.gtk_css_class = std::move(next); ++impl_->stats.css_updates;
 #if defined(KOVA_HAVE_GTK4)

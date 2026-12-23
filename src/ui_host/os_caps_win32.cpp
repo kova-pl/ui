@@ -21,12 +21,14 @@ static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
     }
 }
 
+extern "C" void kova_os_caps_install_platform(const KovaOsCapsVTable *);
+
 extern "C" void kova_os_caps_init_win32(void) {
     static const KovaOsCapsVTable host = [] {
         auto table = *kova_os_caps_default();
         table.open_external_url = open_url;
         return table;
     }();
-    kova_os_caps_register_host(&host);
+    kova_os_caps_install_platform(&host);
 }
 #endif
