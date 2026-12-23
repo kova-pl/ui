@@ -11,8 +11,8 @@ static KovaOsCapStatus echo(const KovaOsPacket *in, KovaOsPacket *out) {
 int main(void) {
     const KovaOsCapsVTable *base = kova_os_caps_active();
     CHECK(base == kova_os_caps_default() && base->abi_version == 1);
-    const uint8_t bytes[] = {0, 255, 1};
-    KovaOsPacket in = {42, KOVA_OS_PNG, 0, 0, bytes, sizeof bytes}, out;
+    const uint8_t bytes[] = {0, 255, 1, 255};
+    KovaOsPacket in = {42, KOVA_OS_RGBA, 1, 1, bytes, sizeof bytes, 9, 3}, out;
     for (int op = 0; op <= KOVA_OS_OPEN_EXTERNAL_URL; ++op) {
         out.id = 1;
         CHECK(kova_os_caps_call(op, &in, &out) == KOVA_OS_CAP_UNSUPPORTED);
@@ -34,7 +34,8 @@ int main(void) {
         KOVA_OS_CLIPBOARD_READ, KOVA_OS_POLL_DROP, KOVA_OS_POST_NOTIFICATION, KOVA_OS_POLL_DEEP_LINK};
     for (size_t i = 0; i < sizeof ops / sizeof *ops; ++i) {
         CHECK(kova_os_caps_call(ops[i], &in, &out) == KOVA_OS_CAP_OK);
-        CHECK(out.id == 42 && out.len == 3 && out.data[1] == 255);
+        CHECK(out.a == 1 && out.b == 1 && out.drop_x == 9 && out.drop_y == 3);
+        CHECK(out.id == 42 && out.len == 4 && out.data[1] == 255);
     }
     CHECK(kova_os_caps_call(-1, &in, &out) == KOVA_OS_CAP_INVALID_ARG);
     in.data = NULL;

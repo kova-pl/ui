@@ -22,12 +22,13 @@ typedef enum {
  * PNG/RGBA. Lists use NUL separators (file URIs, menu id/label pairs,
  * notification title/body, tray icon/tooltip, dialog title/default path).
  * id carries window/parent, menu item, drop or notification ID. a,b carry
- * pixel dimensions, drop coordinates or accept disposition (a: 0 reject,
+ * pixel dimensions or accept disposition (a: 0 reject,
  * 1 copy, 2 move). Dialog a enables multiple selection. */
 typedef struct {
     int64_t id, kind, a, b;
     const uint8_t *data;
     size_t len;
+    int64_t drop_x, drop_y; /* poll_drop coordinates, independent of image size */
 } KovaOsPacket;
 
 typedef KovaOsCapStatus (*KovaOsCapability)(const KovaOsPacket *, KovaOsPacket *);
