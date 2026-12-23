@@ -1,0 +1,151 @@
+//! Single-request JSON-RPC bridge. The host supplies current layout and graph
+//! snapshots. Refresh accepts the complete next component list in tree order.
+package x.ui.devtools.cdp_extension
+
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_at, byte_len}
+import x.ui.dev_fast_refresh.{Component, ViewTree, ReloadOutcome, apply_fast_refresh, diff_view_trees}
+import x.ui.devtools.inspector.{LayoutNode, ReactiveGraphSnapshot, query_box_model, export_frame_timeline}
+import x.ui.obs_bridge.{UiObsRecorder}
+
+fn field(input: String, name: String) -> Option[String] {
+    let mut c = JsonCursor.new(input)
+    c.expect_object_start() catch { return None }
+    let mut value: Option[String] = None
+    while true {
+        let key = c.next_object_field() catch { return None }
+        let Some(k) = key else { break }
+        if k == name {
+            if value.is_some() { return None }
+            value = Some(c.read_raw_value() catch { return None })
+        } else {
+            c.skip_value() catch { return None }
+        }
+    }
+    c.expect_eof() catch { return None }
+    return value
+}
+
+fn string_value(raw: String) -> String {
+    let mut c = JsonCursor.new(raw)
+    return c.read_string() catch { return "" }
+}
+
+// Decimal strings preserve 64-bit schema fingerprints across JS transports.
+fn schema(raw: String) -> Option[u64] {
+    let digits = if byte_at(raw, 0) == 34 { string_value(raw) } else { raw }
+    if byte_len(digits) == 0 { return None }
+    let mut n: u64 = 0
+    let mut i: i64 = 0
+    while i < byte_len(digits) {
+        let d = byte_at(digits, i) - 48
+        if d < 0 || d > 9 || n > 1844674407370955161 || (n == 1844674407370955161 && d > 5) {
+            return None
+        }
+        n = n * 10 + builtin.lossy_to[u64](d)
+        i += 1
+    }
+    return Some(n)
+}
+
+fn read_tree(raw: String, mut tree: ViewTree) -> bool {
+    let mut c = JsonCursor.new(raw)
+    c.expect_array_start() catch { return false }
+    while true {
+        let more = c.next_array_elem() catch { return false }
+        if !more { break }
+        let item = c.read_raw_value() catch { return false }
+        let key = string_value(field(item, "key") ?? { return false })
+        if key == "" || tree.component(key).is_some() { return false }
+        let hash = schema(field(item, "schema_hash") ?? { return false }) ?? { return false }
+        tree.components.push(Component { key: key, schema_hash: hash })
+    }
+    return true
+}
+
+fn keys(mut b: JsonBuilder, name: String, values: []String) -> void {
+    b.begin_field_array(name)
+    let mut i: i64 = 0
+    while i < values.len() {
+        b.elem_str(values[i])
+        i += 1
+    }
+    b.end_array()
+}
+
+fn refresh(mut live: ViewTree, components: String) -> Option[String] {
+    let mut next = ViewTree.new()
+    if !read_tree(components, mut next) { return None }
+    let diff = diff_view_trees(live, next)
+    let outcome = apply_fast_refresh(live, mut next)
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("outcome", if outcome == ReloadOutcome.Preserved { "Preserved" } else { "CleanRemount" })
+    keys(mut b, "preserved_keys", diff.preserved_keys.as_slice())
+    keys(mut b, "remounted_keys", diff.remounted_keys.as_slice())
+    keys(mut b, "added_keys", diff.added_keys.as_slice())
+    keys(mut b, "removed_keys", diff.removed_keys.as_slice())
+    b.end_object()
+    live.components = move next.components
+    live.slots = move next.slots
+    return Some(b.finish())
+}
+
+fn reply(id: String, code: i64, body: String) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("jsonrpc", "2.0")
+    b.field_raw("id", id)
+    if code == 0 {
+        b.field_raw("result", body)
+    } else {
+        b.begin_field_object("error")
+        b.field_i64("code", code)
+        b.field_str("message", body)
+        b.end_object()
+    }
+    b.end_object()
+    return b.finish()
+}
+
+pub fn dispatch(request: String, nodes: []LayoutNode, graph: ReactiveGraphSnapshot,
+                recorder: UiObsRecorder, mut live: ViewTree) -> String {
+    let mut c = JsonCursor.new(request)
+    c.skip_value() catch { return reply("null", -32700, "Parse error") }
+    c.expect_eof() catch { return reply("null", -32700, "Parse error") }
+    let id = field(request, "id") ?? { return reply("null", -32600, "Missing request id") }
+    let first = byte_at(id, 0)
+    if id != "null" && first != 34 && first != 45 && (first < 48 || first > 57) {
+        return reply("null", -32600, "Invalid request id")
+    }
+    let method = string_value(field(request, "method") ?? "")
+    let version = string_value(field(request, "jsonrpc") ?? "\"2.0\"")
+    if method == "" || version != "2.0" {
+        return reply(id, -32600, "Invalid request")
+    }
+    let params = field(request, "params") ?? "{}"
+    if byte_at(params, 0) != 123 { return reply(id, -32602, "Expected named parameters") }
+    if method == "KovaDevtools.getBoxModel" {
+        let raw = field(params, "node_id") ?? { return reply(id, -32602, "Missing node_id") }
+        let mut number = JsonCursor.new(raw)
+        let target = number.read_i64() catch { return reply(id, -32602, "Invalid node_id") }
+        number.expect_eof() catch { return reply(id, -32602, "Invalid node_id") }
+        let box = query_box_model(nodes, target) ?? { return reply(id, -32000, "Unknown node") }
+        return reply(id, 0, box.to_json())
+    }
+    if method == "KovaDevtools.getReactiveGraph" { return reply(id, 0, graph.to_json()) }
+    if method == "KovaDevtools.exportFrameTimeline" {
+        let timeline = export_frame_timeline(recorder)
+        let format = string_value(field(params, "format") ?? "\"json\"")
+        if format != "json" && format != "trace" { return reply(id, -32602, "Invalid format") }
+        return reply(id, 0, timeline.to_json(format == "trace"))
+    }
+    if method == "KovaDevtools.applyFastRefresh" {
+        let raw = field(params, "components") ?? { return reply(id, -32602, "Missing components") }
+        let result = refresh(mut live, raw) ?? { return reply(id, -32602, "Invalid components") }
+        return reply(id, 0, result)
+    }
+    return reply(id, -32601, "Method not found")
+}
