@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -74,4 +75,6 @@ public:
     static std::vector<uint32_t> render(GpuBatchBuffer buffer, uint32_t width, uint32_t height,
                                         std::span<const BatchTexture> textures = {});
 };
+std::string_view wgsl_batch_shader_source();
+std::string_view msl_batch_shader_source();
 } // namespace kova::ui

@@ -79,5 +79,11 @@ static void raster() {
 
 int main() {
     batching();
+    for (auto source : {wgsl_batch_shader_source(), msl_batch_shader_source()}) {
+        for (auto token : {"batch_vertex", "batch_fragment", "radii", "coverage", "nearestSampler"})
+            check(source.find(token) != source.npos);
+    }
+    check(wgsl_batch_shader_source().find("@builtin(instance_index)") != std::string_view::npos);
+    check(msl_batch_shader_source().find("[[instance_id]]") != std::string_view::npos);
     raster();
 }

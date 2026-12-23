@@ -148,4 +148,114 @@ std::vector<uint32_t> CpuBatchRasterizer::render(GpuBatchBuffer buffer, uint32_t
     });
     return pixels;
 }
+
+std::string_view wgsl_batch_shader_source() {
+    return R"shader(// Bind a nearest clamp-to-edge sampler. Blend One, OneMinusSrcAlpha.
+struct Instance {
+    rect: vec4f, radii: vec4f, uv: vec4f, state: vec4u, params: vec4f,
+}
+@group(0) @binding(0) var<storage, read> items: array<Instance>;
+@group(0) @binding(1) var<uniform> viewport: vec2f;
+@group(0) @binding(2) var atlas: texture_2d<f32>;
+@group(0) @binding(3) var nearestSampler: sampler;
+
+struct Vertex {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) id: u32,
+}
+@vertex fn batch_vertex(@builtin(vertex_index) vid: u32,
+                        @builtin(instance_index) iid: u32) -> Vertex {
+    let corners = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),
+                                vec2f(0,1),vec2f(1,0),vec2f(1,1));
+    let a = items[iid];
+    let pad = select(0.0, max(0.0,a.params.y), a.state.x == 2u);
+    let p = a.rect.xy - pad + corners[vid] * (a.rect.zw + 2.0*pad);
+    return Vertex(vec4f(p/viewport * vec2f(2,-2) + vec2f(-1,1),0,1), iid);
+}
+
+fn rgba(c: u32) -> vec4f {
+    return unpack4x8unorm(c).wzyx;
+}
+@fragment fn batch_fragment(in: Vertex) -> @location(0) vec4f {
+    let a = items[in.id];
+    let k = a.state.x;
+    let local = in.pos.xy - a.rect.xy;
+    let halfSize = a.rect.zw * 0.5;
+    let p = local - halfSize;
+    let top = select(a.radii.x,a.radii.y,p.x >= 0.0);
+    let bottom = select(a.radii.w,a.radii.z,p.x >= 0.0);
+    let r = clamp(select(top,bottom,p.y >= 0.0),0.0,min(halfSize.x,halfSize.y));
+    let q = abs(p) - halfSize + r;
+    let d = length(max(q,vec2f(0))) + min(0.0,max(q.x,q.y)) - r;
+    var coverage = saturate(0.5-d);
+    if k == 1u { coverage -= saturate(0.5-d-max(0.0,a.params.x)); }
+    if k == 2u && a.params.y > 0.0 { coverage = saturate(0.5-d/(2.0*a.params.y)); }
+    let f = local / a.rect.zw;
+    var c = rgba(a.state.z);
+    if k == 3u { c = mix(c,rgba(a.state.w),f.x); }
+    if k == 4u || k == 5u || k == 8u {
+        let uv = mix(a.uv.xy,a.uv.zw,f);
+        let tex = textureSampleLevel(atlas,nearestSampler,uv,0.0);
+        if k == 8u { return tex * vec4f(c.rgb,1) * c.a * coverage; }
+        if k == 4u { c.a *= tex.a; } else { c *= tex; }
+    }
+    return vec4f(c.rgb,1) * c.a * coverage;
+}
+)shader";
+}
+
+std::string_view msl_batch_shader_source() {
+    return R"shader(#include <metal_stdlib>
+using namespace metal;
+// Bind instances to both stages. Blend One, OneMinusSourceAlpha.
+struct Instance {
+    float4 rect, radii, uv;
+    uint4 state;
+    float4 params;
+};
+struct Vertex {
+    float4 pos [[position]];
+    uint id [[flat]];
+};
+vertex Vertex batch_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                           device const Instance* items [[buffer(0)]],
+                           constant float2& viewport [[buffer(1)]]) {
+    constexpr float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};
+    Instance a = items[iid];
+    float pad = a.state.x == 2 ? max(0.f,a.params.y) : 0.f;
+    float2 p = a.rect.xy - pad + corners[vid] * (a.rect.zw + 2*pad);
+    return {float4(p/viewport * float2(2,-2) + float2(-1,1),0,1), iid};
+}
+float4 rgba(uint c) {
+    return float4((uint4(c) >> uint4(24,16,8,0)) & 255u) / 255.f;
+}
+fragment float4 batch_fragment(Vertex in [[stage_in]],
+                               device const Instance* items [[buffer(0)]],
+                               texture2d<float> atlas [[texture(0)]]) {
+    Instance a = items[in.id];
+    uint k = a.state.x;
+    float2 local = in.pos.xy - a.rect.xy;
+    float2 halfSize = a.rect.zw * .5f;
+    float2 p = local - halfSize;
+    float top = p.x < 0 ? a.radii.x : a.radii.y;
+    float bottom = p.x < 0 ? a.radii.w : a.radii.z;
+    float r = clamp(p.y < 0 ? top : bottom,0.f,min(halfSize.x,halfSize.y));
+    float2 q = abs(p) - halfSize + r;
+    float d = length(max(q,0.f)) + min(0.f,max(q.x,q.y)) - r;
+    float coverage = saturate(.5f-d);
+    if (k == 1) coverage -= saturate(.5f-d-max(0.f,a.params.x));
+    if (k == 2 && a.params.y > 0) coverage = saturate(.5f-d/(2*a.params.y));
+    float2 f = local / a.rect.zw;
+    float4 c = rgba(a.state.z);
+    if (k == 3) c = mix(c,rgba(a.state.w),f.x);
+    if (k == 4 || k == 5 || k == 8) {
+        constexpr sampler nearestSampler(coord::normalized,address::clamp_to_edge,filter::nearest);
+        float4 tex = atlas.sample(nearestSampler,mix(a.uv.xy,a.uv.zw,f),level(0.f));
+        if (k == 8) return tex * float4(c.rgb,1) * c.a * coverage;
+        if (k == 4) c.a *= tex.a; else c *= tex;
+    }
+    return float4(c.rgb,1) * c.a * coverage;
+}
+)shader";
+}
 } // namespace kova::ui
