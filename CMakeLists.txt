@@ -274,7 +274,7 @@ target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DI
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(NOT WIN32)
     find_package(PNG 1.6 REQUIRED)
-    target_link_libraries(kova_ui PRIVATE "$<BUILD_INTERFACE:PNG::PNG>" "$<INSTALL_INTERFACE:png>")
+    target_link_libraries(kova_ui PRIVATE PNG::PNG)
 endif()
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
