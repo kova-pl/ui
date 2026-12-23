@@ -77,7 +77,33 @@ static void raster() {
     check(p[6] == 0x40404040 && p[7] == 0xbfbfbfbf && p[14] == 0xffffffff);
 }
 
+// Shared four-pixel golden with the headless Kova suite.
+static void texture_order() {
+    const uint32_t red[] = {0xff0000ff}, blue[] = {0x0000ffff};
+    const BatchTexture slots[] = {{1,1,red}, {1,1,blue}};
+    GpuBatchEncoder e;
+    auto image = item(Kind::ImageQuad, {0,0,1,1});
+    image.texture = 1;
+    e.push(image);
+    e.push(item(Kind::ImageQuad, {1,0,1,1}));
+    image.rect.x = 2;
+    e.push(image);
+    e.push(item(Kind::RoundedRect, {2,0,1,1}, 0xff000080));
+    e.push(item(Kind::ClipPush, {1,0,3,1}));
+    e.push(item(Kind::ClipPush, {0,0,2,1}));
+    e.push(item(Kind::RoundedRect, {0,0,4,1}, 0x00ff00ff));
+    e.push(item(Kind::ClipPop, {}));
+    e.push(item(Kind::RoundedRect, {3,0,1,1}));
+    e.push(item(Kind::ClipPop, {}));
+    auto b = e.finish(4,1);
+    check(b.commands[0].texture == 0 && b.commands[1].count == 2);
+    check(b.draw_call_count == 5 && b.pipeline_switches == 1);
+    const std::vector<uint32_t> expected{0x0000ffff,0x00ff00ff,0x80007fff,0xffffffff};
+    check(CpuBatchRasterizer::render(b,4,1,slots) == expected);
+}
+
 int main() {
+    texture_order();
     batching();
     for (auto source : {wgsl_batch_shader_source(), msl_batch_shader_source()}) {
         for (auto token : {"batch_vertex", "batch_fragment", "radii", "coverage", "nearestSampler"})
