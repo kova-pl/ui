@@ -2,6 +2,7 @@
 package x.ui.gpu_pipeline
 
 import std.collections.{Vec}
+import std.math.{FloatMath}
 
 pub enum GpuPrimitiveKind {
     RoundedRect, Border, BoxShadow, LinearGradient, GlyphQuad, ImageQuad,
@@ -148,5 +149,162 @@ impl GpuBatchEncoder {
             i += n
         }
         return out
+    }
+}
+
+// Slots point into a shared 0xRRGGBBAA texel array. Layers are premultiplied,
+// glyphs are alpha masks, all other inputs are straight RGBA.
+pub struct BatchTexture {
+    pub width: i64, pub height: i64, pub offset: i64 = 0,
+}
+
+struct Bounds {
+    l: f32, t: f32, r: f32, b: f32,
+}
+
+fn lower(a: f32, b: f32) -> f32 { if a < b { return a }; return b }
+fn upper(a: f32, b: f32) -> f32 { if a > b { return a }; return b }
+fn sat(a: f32) -> f32 { return lower(1.0, upper(0.0, a)) }
+
+fn bounds(c: Bounds, a: GpuBatchInstance) -> Bounds {
+    let p = pad(a)
+    return Bounds {
+        l: upper(c.l, a.x - p), t: upper(c.t, a.y - p),
+        r: lower(c.r, a.x + a.w + p), b: lower(c.b, a.y + a.h + p),
+    }
+}
+
+fn coverage(a: GpuBatchInstance, u: f32, v: f32) -> f32 {
+    let hx = a.w * 0.5
+    let hy = a.h * 0.5
+    let mut radius = a.tl
+    if v >= hy {
+        radius = a.bl
+        if u >= hx { radius = a.br }
+    } else if u >= hx { radius = a.tr }
+    let r = lower(lower(hx, hy), upper(radius, 0.0))
+    let x = (u - hx).abs() - hx + r
+    let y = (v - hy).abs() - hy + r
+    let dx = upper(x, 0.0)
+    let dy = upper(y, 0.0)
+    let d = (dx * dx + dy * dy).sqrt() + lower(0.0, upper(x, y)) - r
+    if a.kind == GpuPrimitiveKind.Border {
+        return sat(0.5 - d) - sat(0.5 - d - upper(0.0, a.stroke))
+    }
+    if a.kind == GpuPrimitiveKind.BoxShadow && a.blur > 0.0 {
+        return sat(0.5 - d / (2.0 * a.blur))
+    }
+    return sat(0.5 - d)
+}
+
+fn coord(p: f32, lo: f32, hi: f32, n: i64) -> i64 {
+    let i = builtin.lossy_to[i64](sat(lo + (hi - lo) * p) * builtin.lossy_to[f32](n))
+    if i >= n { return n - 1 }
+    return i
+}
+
+fn sample(a: GpuBatchInstance, u: f32, v: f32, slots: []BatchTexture, pixels: []u32) -> u32 {
+    if a.kind != GpuPrimitiveKind.ImageQuad && a.kind != GpuPrimitiveKind.GlyphQuad &&
+        a.kind != GpuPrimitiveKind.LayerComposite { return 0xffffffff }
+    if a.texture < 0 || a.texture >= slots.len() { return 0 }
+    let t = slots[a.texture]
+    if t.width <= 0 || t.height <= 0 || t.offset < 0 || t.offset > pixels.len() { return 0 }
+    if (pixels.len() - t.offset) / t.width < t.height { return 0 }
+    let x = coord(u, a.uv.u0, a.uv.u1, t.width)
+    let y = coord(v, a.uv.v0, a.uv.v1, t.height)
+    return pixels[t.offset + y * t.width + x]
+}
+
+fn channel(c: u32, s: u32) -> f32 {
+    return builtin.lossy_to[f32]((c >> s) & 255) / 255.0
+}
+
+fn tint(a: GpuBatchInstance, s: u32, t: f32) -> f32 {
+    let c = channel(a.color, s)
+    return c + (channel(a.end_color, s) - c) * t
+}
+
+fn shade(a: GpuBatchInstance, x: f32, y: f32, dst: u32, slots: []BatchTexture, pixels: []u32) -> u32 {
+    let u = x / a.w
+    let tex = sample(a, u, y / a.h, slots, pixels)
+    let mut t: f32 = 0.0
+    if a.kind == GpuPrimitiveKind.LinearGradient { t = u }
+    let opacity = tint(a, 0, t) * coverage(a, x, y)
+    let alpha = opacity * channel(tex, 0)
+    let mut out: u32 = 0
+    let mut s: u32 = 0
+    while s < 32 {
+        let mut src = alpha
+        if s != 0 {
+            let mut rgb = channel(tex, s)
+            if a.kind == GpuPrimitiveKind.GlyphQuad { rgb = 1.0 }
+            let mut scale = alpha
+            if a.kind == GpuPrimitiveKind.LayerComposite { scale = opacity }
+            src = tint(a, s, t) * rgb * scale
+        }
+        let value = src + channel(dst, s) * (1.0 - alpha)
+        out = out | (builtin.lossy_to[u32](sat(value) * 255.0 + 0.5) << s)
+        s += 8
+    }
+    return out
+}
+
+pub struct SimBatchParityVerifier {
+    pub width: i64, pub height: i64,
+}
+
+impl SimBatchParityVerifier {
+    pub fn render(self, list: BatchDrawList, slots: []BatchTexture, pixels: []u32) -> Vec[u32] {
+        let mut frame = Vec[u32].new()
+        if self.width <= 0 || self.height <= 0 { return frame }
+        let mut stack = Vec[Bounds].new()
+        stack.push(Bounds { l: 0.0, t: 0.0, r: builtin.lossy_to[f32](self.width), b: builtin.lossy_to[f32](self.height) })
+        while frame.len() < self.width * self.height { frame.push(0) }
+        let mut i: i64 = 0
+        while i < list.commands.len() {
+            let cmd = list.commands.index_get(i)
+            i += 1
+            let mut j = cmd.first
+            while j < cmd.first + cmd.count {
+                let a = list.items.index_get(j)
+                j += 1
+                if a.kind == GpuPrimitiveKind.ClipPop {
+                    if stack.len() > 1 { let removed = stack.pop() }
+                    continue
+                }
+                let b = bounds(stack.index_get(stack.len() - 1), a)
+                if a.kind == GpuPrimitiveKind.ClipPush {
+                    stack.push(b)
+                    continue
+                }
+                if a.w <= 0.0 || a.h <= 0.0 || b.l >= b.r || b.t >= b.b { continue }
+                let mut y = builtin.lossy_to[i64](b.t)
+                while builtin.lossy_to[f32](y) + 0.5 < b.b {
+                    let py = builtin.lossy_to[f32](y) + 0.5
+                    let mut x = builtin.lossy_to[i64](b.l)
+                    while builtin.lossy_to[f32](x) + 0.5 < b.r {
+                        let px = builtin.lossy_to[f32](x) + 0.5
+                        if px >= b.l && py >= b.t {
+                            let index = y * self.width + x
+                            let dst = frame.index_get(index)
+                            frame.index_set(index, shade(a, px - a.x, py - a.y, dst, slots, pixels))
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+            }
+        }
+        return frame
+    }
+
+    pub fn matches(self, frame: []u32, expected: []u32) -> bool {
+        if frame.len() != self.width * self.height || frame.len() != expected.len() { return false }
+        let mut i: i64 = 0
+        while i < frame.len() {
+            if frame[i] != expected[i] { return false }
+            i += 1
+        }
+        return true
     }
 }
