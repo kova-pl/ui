@@ -1,6 +1,6 @@
 # `KOV-1388` Audit Report: `src/obs` -> `std.obs` Closure & `src/runtime` / Portable-vs-Host Ledger
 
-- **Issue**: `KOV-1388` (`[keel-ui] 替换 C++ src/obs 为 std.obs、冻结便携层 C++ 增长并渐进迁移 UI 核心至纯 Kova`)
+- **Issue**: `KOV-1388` (`[kova-ui] 替换 C++ src/obs 为 std.obs、冻结便携层 C++ 增长并渐进迁移 UI 核心至纯 Kova`)
 - **Baseline**: `kova-pl/ui` `main @ f73657f72d` (`P-KOV-166` De-C++ Wave 2 M4)
 
 ## 1. Executive Summary & LOC Progression

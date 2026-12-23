@@ -1,4 +1,4 @@
-# Keel UI Field-Reactive & Incremental Verification Acceptance Report (U9–U16)
+# Kova UI Field-Reactive & Incremental Verification Acceptance Report (U9–U16)
 
 - **Branch**: `feat/u9-u16-field-reactive` (diff base `248c3bc`)
 - **Dual Compilers Verified**:
@@ -31,7 +31,7 @@
 
 ## 2. Independent Blind Business-App Dogfood (U16)
 
-Built a realistic pure-safe-Kova **Issue & Release Triage Workbench** using strictly public `keel-ui` APIs (0 raw pointers, 0 `unsafe`, 0 single-element `Vec`/`BoundedVec` cells, 0 diagnostic suppressions):
+Built a realistic pure-safe-Kova **Issue & Release Triage Workbench** using strictly public `kova-ui` APIs (0 raw pointers, 0 `unsafe`, 0 single-element `Vec`/`BoundedVec` cells, 0 diagnostic suppressions):
 
 - **Application**: [`examples/dogfood_u16_workspace.kova`](../examples/dogfood_u16_workspace.kova)
 - **Companion Edge-Case Harness**: [`tests/pure_kova/test_dogfood_u16_workspace.kova`](../tests/pure_kova/test_dogfood_u16_workspace.kova)
