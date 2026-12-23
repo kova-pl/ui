@@ -126,4 +126,3 @@ export function decodeOffscreenRtp2(bytes) {
   }
   return opacities.length === 1 && transforms.length === 1 ? ops : null
 }
-
