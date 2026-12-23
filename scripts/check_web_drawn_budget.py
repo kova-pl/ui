@@ -406,7 +406,7 @@ def audit_bundle(
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             values = dict(attrs)
-            if tag == "link" and "modulepreload" in (values.get("rel") or "").split():
+            if tag == "link" and "modulepreload" in (values.get("rel") or "").lower().split():
                 self.roots.append(values.get("href") or "")
             if tag == "script" and (values.get("type") or "").lower() == "module":
                 if values.get("src"):
