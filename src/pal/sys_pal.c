@@ -29,21 +29,7 @@ static int64_t pal_qpc_ticks_to_ns(int64_t ticks, int64_t freq) {
 #endif
 int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
 return snprintf(out, capacity, "%.*g", (int)precision, value); }
-// Count successful PAL allocations on the measuring thread, including
-// allocations freed before the frame ends. Other threads must not add noise.
-#if defined(_MSC_VER)
-static __declspec(thread) uint64_t pal_calloc_count;
-#else
-static _Thread_local uint64_t pal_calloc_count;
-#endif
-
-void* kova_pal_calloc(size_t nmemb, size_t size) {
-    void* ptr = calloc(nmemb, size);
-    if (ptr) ++pal_calloc_count;
-    return ptr;
-}
-uint64_t kova_pal_thread_calloc_count(void) { return pal_calloc_count; }
-void kova_pal_free(void* ptr) { free(ptr); }
+static _Thread_local uint64_t pal_calloc_count; void* kova_pal_calloc(size_t nmemb, size_t size) { void* ptr = calloc(nmemb, size); if (ptr) ++pal_calloc_count; return ptr; } uint64_t kova_pal_thread_calloc_count(void) { return pal_calloc_count; } void kova_pal_free(void* ptr) { free(ptr); }
 void  kova_pal_fast_exit(int32_t code) { _Exit((int)code); } static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
 size_t cap = 4096, len = 0; uint8_t* buf = (uint8_t*)malloc(cap); if (!buf) return NULL; while (!feof(fp)) { if (len + 4096 > cap) {
 cap *= 2; uint8_t* nb = (uint8_t*)realloc(buf, cap); if (!nb) { free(buf); return NULL; } buf = nb; }
