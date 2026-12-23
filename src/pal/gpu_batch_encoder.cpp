@@ -8,7 +8,6 @@
 namespace kova::ui {
 namespace {
 using Kind = GpuPrimitiveKind;
-
 float pad(const GpuBatchInstance& a) {
     return a.kind == Kind::BoxShadow ? std::max(a.blur, 0.f) : 0.f;
 }
@@ -58,6 +57,7 @@ GpuBatchBuffer GpuBatchEncoder::finish(uint32_t width, uint32_t height, bool sor
             else if (stack.size() > 1) stack.pop_back();
             continue;
         }
+        if (a.rect.w <= 0 || a.rect.h <= 0) continue;
         instances_.push_back(a);
         // Stable insertion stops at the first painter-order dependency.
         auto j = instances_.size()-1;

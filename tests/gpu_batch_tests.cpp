@@ -72,6 +72,10 @@ static void raster() {
     e.clear();
     auto shadow = item(Kind::BoxShadow, {1,1,3,3});
     shadow.blur = 1;
+    auto empty = shadow;
+    empty.rect.w = 0;
+    e.push(empty);
+    check(e.finish(6,4).instance_count == 0);
     e.push(shadow);
     p = render();
     check(p[6] == 0x40404040 && p[7] == 0xbfbfbfbf && p[14] == 0xffffffff);
