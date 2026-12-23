@@ -29,9 +29,13 @@
 
 ### 3.1 `src/runtime/rt_ed25519.c` (69 LOC — Only Remaining File in `src/runtime/`)
 
+An earlier version of this audit described a weak trap fallback for standalone
+tests. That fallback is no longer present in the UI sources or tests. The pinned
+SDK supplies its own strong trap implementation; this historical fallback is
+not a current UI runtime requirement.
+
 | Symbol Group | Lines | Callers in `kova-pl/ui` | Overlap with `kova/runtime/native/` | Action / Disposition |
 | :--- | :---: | :--- | :--- | :--- |
-| `keel_trap_with_kind` (weak fallback) | 5 | Standalone C++ `kova_ed25519_sandbox_tests` | Strong symbol lives in `kova/runtime/native/keel_rt.c` | **Keep**: weak fallback prevents link errors when `kova_kview_rt` is tested standalone without `libkeel_rt.a`; overridden automatically when linked with Kova runtime. |
 | `kova_rt_leaf_scratch_ptr`, `kova_rt_tls_frame_push`, `kova_rt_tls_frame_pop` | 5 | `x/runtime/kview_vm.kova` (lines 23–25, 182, 504, 510, 1667, 1721, 1840, 1878, 2321, 2467) | None (`kova/runtime/native` does not expose KView VM `_Thread_local` frame stacks) | **Keep**: required for zero-heap-alloc KView VM execution. |
 | `kova_rt_f32_math_op`, `kova_rt_f64_math_op` | 16 | `x/runtime/kview_vm.kova` (lines 26–27, 851, 863) | None (KView bytecode bit-level IEEE-754 ALU) | **Keep**: minimal 16-LOC bitcast ALU until Pure-Kova float-bit intrinsics replace FFI. |
 | `kova_ed25519_public_key_from_seed`, `kova_ed25519_sign`, `ed25519_point_reject_small_order`, `kova_ed25519_verify_parts`, `kova_ed25519_verify` | 34 | `x/runtime/view_sandbox.kova` (line 49, 188), `tests/test_ed25519_sandbox.cpp` | **Verified non-duplicate**: `kova-pl/kova/runtime/native/rt_crypto_provider.h` provides ChaCha20-Poly1305, AES-256-GCM, SHA-512, X25519, and P-256, but **does not provide Ed25519** | **Keep**: backed by SHA-256-frozen `third_party/monocypher/`. Future deduplication is gated on upstream `std.crypto.ed25519`. |
