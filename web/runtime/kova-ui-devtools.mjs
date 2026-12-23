@@ -9,6 +9,7 @@ export class KovaUiDevtoolsOverlay {
   #document
   #send
   #id = 0
+  #highlightGeneration = 0
 
   constructor({ document = globalThis.document, send } = {}) {
     this.#document = document
@@ -56,6 +57,7 @@ export class KovaUiDevtoolsOverlay {
   }
 
   clear() {
+    ++this.#highlightGeneration
     this.#root?.remove()
     this.#root = undefined
   }
@@ -89,7 +91,10 @@ export class KovaUiDevtoolsOverlay {
   }
 
   async highlightNode(node_id) {
-    return this.highlight(await this.command('KovaDevtools.getBoxModel', { node_id }))
+    const generation = ++this.#highlightGeneration
+    const box = await this.command('KovaDevtools.getBoxModel', { node_id })
+    if (generation !== this.#highlightGeneration) return []
+    return this.highlight(box)
   }
 
   async dependencies(id) {

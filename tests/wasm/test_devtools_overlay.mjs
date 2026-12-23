@@ -69,3 +69,33 @@ const failed = new KovaUiDevtoolsOverlay({
   send: ({ id }) => ({ id, error: { code: -32000, message: 'Unknown node' } }),
 })
 await assert.rejects(failed.highlightNode(0), { code: -32000 })
+
+const pending = new Map()
+const delayed = new KovaUiDevtoolsOverlay({
+  document,
+  send({ id, method, params }) {
+    if (method === 'KovaDevtools.applyFastRefresh') return { id, result: { outcome: 'CleanRemount' } }
+    return new Promise(resolve => pending.set(params.node_id, () => resolve({ id, result: box })))
+  },
+})
+const older = delayed.highlightNode(1)
+const newer = delayed.highlightNode(2)
+pending.get(2)()
+await newer
+const [selected] = document.body.children
+assert.ok(selected)
+pending.get(1)()
+await older
+assert.equal(document.body.children[0], selected, 'late response replaced the selected overlay')
+
+const cleared = delayed.highlightNode(3)
+delayed.clear()
+pending.get(3)()
+await cleared
+assert.equal(document.body.children.length, 0)
+
+const obsolete = delayed.highlightNode(4)
+await delayed.applyFastRefresh(components)
+pending.get(4)()
+await obsolete
+assert.equal(document.body.children.length, 0)
