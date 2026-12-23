@@ -79,6 +79,7 @@ def main():
             write(root, source, f"package smoke{i}\n@export\npub fn smoke{i}() -> i64 {{ return {i} }}\n")
         write(root, "include/probe.h", "#define PROBE 1\n")
         write(root, "src/pal/sys_pal.c", '#include "probe.h"\nint probe(void) { return PROBE; }\n')
+        write(root, "src/pal/gpu_offscreen.cpp", "// Standalone CLI GPU fallback\n")
         write(root, "CMakeLists.txt", """cmake_minimum_required(VERSION 3.20)
 project(probe C)
 add_library(probe STATIC src/pal/sys_pal.c
