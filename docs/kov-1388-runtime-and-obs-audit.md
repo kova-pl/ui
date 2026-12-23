@@ -21,7 +21,7 @@
 
 ## 2. `src/obs` -> `std.obs` Replacement & Gate Enforcement
 
-1. **Zero residual C++ `src/obs`**: Repository-wide audit confirmed zero files under `src/obs/` or `include/kova/obs/` and zero references to `kova_obs_*` or `keel_obs_*` symbols in `src/`, `include/`, `tests/`, `CMakeLists.txt`, or `x/`.
+1. **Zero residual C++ `src/obs`**: Repository-wide audit confirmed zero files under `src/obs/` or `include/kova/obs/` and zero references to legacy observability symbols in `src/`, `include/`, `tests/`, `CMakeLists.txt`, or `x/`.
 2. **Permanent 0-LOC ratchet**: Added `src_obs_max: 0` and `include_kova_obs_max: 0` to `scripts/decpp_budget.json` and directory/file enforcement to `scripts/check_decpp_budget.py`, verified by negative tests in `tests/pure_kova/test_std_obs_bridge.kova`.
 3. **Pure-Kova `std.obs` bridge**: Added `x/infra/headless/obs_bridge.kova` (with `tests/pure_kova/test_std_obs_bridge.kova`), routing structured headless UI render diagnostics (`Logger`, `LogLevel`, `LogFields`) and W3C `traceparent` parsing/formatting directly through `std.obs` and `std.obs.trace` without introducing any C/C++ code or layer-boundary violations (`scripts/check_ui_layer_boundaries.py`: 0 violations).
 
@@ -43,12 +43,12 @@
 | `include/kova/runtime/rt_ed25519.h` | 17 | 3 (`src/runtime/rt_ed25519.c`, `rt_view_sandbox.h`, `tests/test_ed25519_sandbox.cpp`) | **Keep** (active C11 ABI) |
 | `include/kova/runtime/rt_view_sandbox.h` | 25 | 5 (`rt_kview_vm.h`, `x/runtime/view_sandbox.kova`, `tests/test_ed25519_sandbox.cpp`) | **Keep** (active C11 ABI) |
 | `include/kova/runtime/rt_kview_vm.h` | 54 | 2 (`x/runtime/kview_vm.kova`) | **Keep** (active C11 ABI) |
-| `include/kova/runtime/sdk_process.h` | 19 | **0** | **Removed (`-19 LOC`)**: dead compatibility wrapper over `keel/runtime/rt_os_crypto.h` (`keel_process_run_at`), superseded by `src/pal/sys_pal.c` and external Kova SDK |
-| `include/kova/runtime/sdk_types.h` | 21 | **0** | **Removed (`-21 LOC`)**: dead `keel_str_t` <-> `kova_str_t` macro shim from pre-external-SDK era |
+| `include/kova/runtime/sdk_process.h` | 19 | **0** | **Removed (`-19 LOC`)**: dead compatibility wrapper for process execution, superseded by `src/pal/sys_pal.c` and external Kova SDK |
+| `include/kova/runtime/sdk_types.h` | 21 | **0** | **Removed (`-21 LOC`)**: dead string type compatibility shim from before the external SDK |
 
 ### 3.3 Follow-Up Deduplication Note: `src/pal/sys_pal.c` (421 LOC)
 
-`src/pal/sys_pal.c` contains thin cross-platform OS wrappers (file I/O, loopback TCP sockets, process capture, monotonic clock, TTY raw mode, PNG encoding) exported as `kova_pal_*` C11 symbols for `kova_pal_sys` and Pure-Kova CLI/dev-host tests. Several primitives (filesystem, monotonic clock, process spawn) conceptually overlap with `kova/runtime/native/kova_pal_{fs,io,net}.c`, but remain distinct because `kova_pal_sys` is linked as an independent C11 archive without requiring internal `keel_*` headers. Any future consolidation should happen via a dedicated `std.fs`/`std.net`/`std.process` migration PR after confirming all `kova_ui` CLI and `desktop-sdk` targets pass without `kova_pal_sys`.
+`src/pal/sys_pal.c` contains thin cross-platform OS wrappers (file I/O, loopback TCP sockets, process capture, monotonic clock, TTY raw mode, PNG encoding) exported as `kova_pal_*` C11 symbols for `kova_pal_sys` and Pure-Kova CLI/dev-host tests. Several primitives (filesystem, monotonic clock, process spawn) conceptually overlap with `kova/runtime/native/kova_pal_{fs,io,net}.c`, but remain distinct because `kova_pal_sys` is linked as an independent C11 archive without requiring internal runtime headers. Any future consolidation should happen via a dedicated `std.fs`/`std.net`/`std.process` migration PR after confirming all `kova_ui` CLI and `desktop-sdk` targets pass without `kova_pal_sys`.
 
 ## 4. Portable Layer vs. Platform Host Layer Split Ledger
 
