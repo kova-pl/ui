@@ -1,5 +1,8 @@
 #include "rtp2_decoder.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -438,6 +441,171 @@ void test_nested_depth_tracking() {
   assert(std::string(status_name(s.status)) == "Ok");
 }
 
+void test_reject_interleaved_gstate_stack_order() {
+  assert(std::string(status_name(Rtp2Status::StackOrderMismatch)) ==
+         "StackOrderMismatch");
+
+  auto expect_mismatch = [](const TapeBuilder& tb) {
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) { ++visited; });
+    assert(s.status == Rtp2Status::StackOrderMismatch);
+    assert(visited == 0);
+  };
+
+  // PushClip -> PushTransform -> PopClip -> PopTransform (with valid prefix draw)
+  {
+    TapeBuilder tb;
+    tb.fill_rect(0, 0, 10, 10, 0xFFFFFFFFu, 0);
+    tb.push_clip(0, 0, 100, 100, 0);
+    tb.push_transform(1, 2, 1, 1);
+    tb.pop_clip();
+    tb.pop_transform();
+    expect_mismatch(tb);
+  }
+  // PushClip -> PushOpacity -> PopClip -> PopOpacity
+  {
+    TapeBuilder tb;
+    tb.push_clip(0, 0, 50, 50, 0);
+    tb.push_opacity(0.5f);
+    tb.pop_clip();
+    tb.pop_opacity();
+    expect_mismatch(tb);
+  }
+  // PushOpacity -> PushTransform -> PopOpacity -> PopTransform
+  {
+    TapeBuilder tb;
+    tb.push_opacity(0.5f);
+    tb.push_transform(2, 3, 1, 1);
+    tb.pop_opacity();
+    tb.pop_transform();
+    expect_mismatch(tb);
+  }
+  // PushTransform -> PushClip -> PopTransform -> PopClip
+  {
+    TapeBuilder tb;
+    tb.push_transform(2, 3, 1, 1);
+    tb.push_clip(0, 0, 50, 50, 0);
+    tb.pop_transform();
+    tb.pop_clip();
+    expect_mismatch(tb);
+  }
+  // Single mismatched pops on non-empty stack
+  {
+    TapeBuilder tb;
+    tb.push_clip(0, 0, 10, 10, 0);
+    tb.pop_transform();
+    expect_mismatch(tb);
+  }
+  {
+    TapeBuilder tb;
+    tb.push_opacity(0.5f);
+    tb.pop_clip();
+    expect_mismatch(tb);
+  }
+  {
+    TapeBuilder tb;
+    tb.push_transform(1, 1, 1, 1);
+    tb.pop_opacity();
+    expect_mismatch(tb);
+  }
+}
+
+void test_opacity_depth_limit_and_fail_closed() {
+  assert(std::string(status_name(Rtp2Status::OpacityStackOverflow)) ==
+         "OpacityStackOverflow");
+
+  // Exactly kRtp2MaxOpacityDepth (128) nested opacity pushes must succeed.
+  {
+    TapeBuilder tb;
+    for (uint32_t i = 0; i < kRtp2MaxOpacityDepth; ++i) {
+      tb.push_opacity(0.99f);
+    }
+    tb.fill_rect(0, 0, 10, 10, 0xFFFFFFFFu, 0);
+    for (uint32_t i = 0; i < kRtp2MaxOpacityDepth; ++i) {
+      tb.pop_opacity();
+    }
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) { ++visited; });
+    assert(s.ok());
+    assert(s.max_opacity_depth == kRtp2MaxOpacityDepth);
+    assert(s.push_opacity_count == kRtp2MaxOpacityDepth);
+    assert(visited == kRtp2MaxOpacityDepth * 2u + 1u);
+  }
+
+  // 129 nested opacity pushes must fail closed with zero visitor calls.
+  {
+    TapeBuilder tb;
+    tb.fill_rect(0, 0, 10, 10, 0xFFFFFFFFu, 0);
+    for (uint32_t i = 0; i < kRtp2MaxOpacityDepth + 1u; ++i) {
+      tb.push_opacity(0.99f);
+    }
+    for (uint32_t i = 0; i < kRtp2MaxOpacityDepth + 1u; ++i) {
+      tb.pop_opacity();
+    }
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) { ++visited; });
+    assert(s.status == Rtp2Status::OpacityStackOverflow);
+    assert(visited == 0);
+  }
+
+  // >128 sequential (non-nested) opacity scopes remain valid.
+  {
+    TapeBuilder tb;
+    for (uint32_t i = 0; i < 200; ++i) {
+      tb.push_opacity(0.5f);
+      tb.pop_opacity();
+    }
+    const auto s = validate_rtp2(tb.bytes.data(), tb.bytes.size());
+    assert(s.ok());
+    assert(s.push_opacity_count == 200);
+    assert(s.max_opacity_depth == 1);
+  }
+}
+
+void test_valid_mixed_lifo_and_unclosed_top() {
+  // Valid interleaved LIFO nesting matches CGContext's single GState stack.
+  {
+    TapeBuilder tb;
+    tb.push_clip(0, 0, 200, 200, 0);
+    tb.push_transform(10, 20, 1, 1);
+    tb.push_opacity(0.75f);
+    tb.push_clip(5, 5, 50, 50, 4);
+    tb.fill_rect(0, 0, 20, 20, 0x00FF00FFu, 0);
+    tb.pop_clip();
+    tb.pop_opacity();
+    tb.pop_transform();
+    tb.pop_clip();
+
+    std::vector<Rtp2Opcode> ops;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command& c) { ops.push_back(c.opcode); });
+    assert(s.ok());
+    assert(s.max_clip_depth == 2);
+    assert(s.max_opacity_depth == 1);
+    assert(s.max_transform_depth == 1);
+    assert(ops.size() == 9);
+    assert(ops[0] == Rtp2Opcode::PushClip && ops[1] == Rtp2Opcode::PushTransform &&
+           ops[2] == Rtp2Opcode::PushOpacity && ops[3] == Rtp2Opcode::PushClip &&
+           ops[4] == Rtp2Opcode::FillRect && ops[5] == Rtp2Opcode::PopClip &&
+           ops[6] == Rtp2Opcode::PopOpacity && ops[7] == Rtp2Opcode::PopTransform &&
+           ops[8] == Rtp2Opcode::PopClip);
+  }
+  // Unclosed mixed stack reports innermost unclosed state with zero visitor calls.
+  {
+    TapeBuilder tb;
+    tb.push_clip(0, 0, 100, 100, 0);
+    tb.push_transform(1, 2, 1, 1);
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) { ++visited; });
+    assert(s.status == Rtp2Status::UnclosedTransformStack);
+    assert(visited == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +617,9 @@ int main() {
   test_reject_stack_imbalances_and_fail_closed();
   test_reject_malformed_payloads_and_non_finite();
   test_nested_depth_tracking();
-  std::cout << "test_rtp2_decoder: all 8 test groups passed\n";
+  test_reject_interleaved_gstate_stack_order();
+  test_opacity_depth_limit_and_fail_closed();
+  test_valid_mixed_lifo_and_unclosed_top();
+  std::cout << "test_rtp2_decoder: all 11 test groups passed\n";
   return 0;
 }
