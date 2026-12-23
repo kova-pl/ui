@@ -357,6 +357,7 @@ kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
 kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
 
 add_library(kova_ui STATIC
+    src/ui_host/os_caps_host.c
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
     "${KOVA_UNICODE_UAX_OBJ}"

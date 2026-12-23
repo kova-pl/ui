@@ -11,8 +11,8 @@ function(kova_ui_test target source)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
-add_executable(kova_os_caps_abi_tests os_caps_sim/test_os_caps_abi.c
-    "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_host.c")
+add_executable(kova_os_caps_abi_tests os_caps_sim/test_os_caps_abi.c)
+target_link_libraries(kova_os_caps_abi_tests PRIVATE kova_ui)
 target_include_directories(kova_os_caps_abi_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")
 set_target_properties(kova_os_caps_abi_tests PROPERTIES C_STANDARD 11 LINKER_LANGUAGE CXX)
 add_test(NAME kova_os_caps_abi_tests COMMAND kova_os_caps_abi_tests)
