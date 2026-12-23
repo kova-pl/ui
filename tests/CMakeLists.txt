@@ -11,6 +11,12 @@ function(kova_ui_test target source)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
+add_executable(kova_os_caps_abi_tests os_caps_sim/test_os_caps_abi.c
+    "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_host.c")
+target_include_directories(kova_os_caps_abi_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")
+set_target_properties(kova_os_caps_abi_tests PROPERTIES C_STANDARD 11 LINKER_LANGUAGE CXX)
+add_test(NAME kova_os_caps_abi_tests COMMAND kova_os_caps_abi_tests)
+
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_gpu_batch_tests gpu_batch_tests.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
