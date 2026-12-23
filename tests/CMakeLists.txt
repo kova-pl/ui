@@ -218,7 +218,6 @@ add_test(NAME kova_agent_stream_4k_120hz_bench COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_example_agent_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${PROJECT_SOURCE_DIR}/examples/agent_workbench/main.kova" ${kova_ui_pal_link_args})
 set_tests_properties(
-    kova_ui_canvas_tests
     kova_surface_variable_list_tests
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
