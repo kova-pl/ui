@@ -7,7 +7,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
+#include <new>
 
 namespace kova::ui_host::rtp2 {
 
@@ -49,6 +49,7 @@ enum class Rtp2Status : uint32_t {
   TrailingBytes = 15,
   StackOrderMismatch = 16,
   OpacityStackOverflow = 17,
+  OutOfMemory = 18,
 };
 
 [[nodiscard]] constexpr const char* status_name(Rtp2Status status) noexcept {
@@ -71,6 +72,7 @@ enum class Rtp2Status : uint32_t {
     case Rtp2Status::TrailingBytes: return "TrailingBytes";
     case Rtp2Status::StackOrderMismatch: return "StackOrderMismatch";
     case Rtp2Status::OpacityStackOverflow: return "OpacityStackOverflow";
+    case Rtp2Status::OutOfMemory: return "OutOfMemory";
   }
   return "Unknown";
 }
@@ -176,6 +178,38 @@ enum class GStateKind : uint8_t {
   Transform = 2,
 };
 
+struct EmptyStack {};
+
+struct GStateStack {
+  static constexpr size_t kInlineCap = 256;
+  GStateKind inline_buf[kInlineCap];
+  GStateKind* data = inline_buf;
+  size_t size = 0;
+  size_t cap = kInlineCap;
+
+  GStateStack() noexcept = default;
+  GStateStack(const GStateStack&) = delete;
+  GStateStack& operator=(const GStateStack&) = delete;
+  ~GStateStack() noexcept { if (data != inline_buf) delete[] data; }
+
+  [[nodiscard]] bool empty() const noexcept { return size == 0; }
+  [[nodiscard]] GStateKind back() const noexcept { return data[size - 1]; }
+  void pop_back() noexcept { --size; }
+  [[nodiscard]] bool push_back(GStateKind kind) noexcept {
+    if (size == cap) {
+      if (cap > SIZE_MAX / 2u) return false;
+      auto* next = new (std::nothrow) GStateKind[cap * 2u];
+      if (next == nullptr) return false;
+      std::memcpy(next, data, size * sizeof(GStateKind));
+      if (data != inline_buf) delete[] data;
+      data = next;
+      cap *= 2u;
+    }
+    data[size++] = kind;
+    return true;
+  }
+};
+
 [[nodiscard]] inline bool has_bytes(size_t pos, size_t size, size_t need) noexcept {
   return pos <= size && need <= (size - pos);
 }
@@ -256,8 +290,8 @@ template <bool Emit, typename Visitor>
   }
 
   uint64_t hash = fnv_u32(kFnv1aOffsetBasis, op_count);
-  std::vector<GStateKind> state_stack;
-  uint32_t active_depth[3] = {0, 0, 0};
+  [[maybe_unused]] std::conditional_t<!Emit, GStateStack, EmptyStack> state_stack;
+  [[maybe_unused]] uint32_t active_depth[3] = {0, 0, 0};
   size_t pos = kRtp2HeaderBytes;
 
   auto fail = [&](Rtp2Status st) noexcept {
@@ -292,9 +326,11 @@ template <bool Emit, typename Visitor>
         hash = fnv_u32(hash, bw);
         hash = fnv_u32(hash, bh);
         hash = fnv_u32(hash, br);
-        state_stack.push_back(GStateKind::Clip);
-        const uint32_t depth = ++active_depth[0];
-        if (depth > summary.max_clip_depth) summary.max_clip_depth = depth;
+        if constexpr (!Emit) {
+          if (!state_stack.push_back(GStateKind::Clip)) return fail(Rtp2Status::OutOfMemory);
+          const uint32_t depth = ++active_depth[0];
+          if (depth > summary.max_clip_depth) summary.max_clip_depth = depth;
+        }
         ++summary.push_clip_count;
         pos += 24;
         if constexpr (Emit) {
@@ -305,10 +341,12 @@ template <bool Emit, typename Visitor>
         break;
       }
       case static_cast<uint32_t>(Rtp2Opcode::PopClip): {
-        if (state_stack.empty()) return fail(Rtp2Status::ClipStackUnderflow);
-        if (state_stack.back() != GStateKind::Clip) return fail(Rtp2Status::StackOrderMismatch);
-        state_stack.pop_back();
-        --active_depth[0];
+        if constexpr (!Emit) {
+          if (state_stack.empty()) return fail(Rtp2Status::ClipStackUnderflow);
+          if (state_stack.back() != GStateKind::Clip) return fail(Rtp2Status::StackOrderMismatch);
+          state_stack.pop_back();
+          --active_depth[0];
+        }
         hash = fnv_u8(hash, 2);
         pos += 4;
         if constexpr (Emit) {
@@ -427,14 +465,14 @@ template <bool Emit, typename Visitor>
         if (op.opacity < 0.0f || op.opacity > 1.0f) {
           return fail(Rtp2Status::InvalidOpacity);
         }
-        if (active_depth[1] >= kRtp2MaxOpacityDepth) {
-          return fail(Rtp2Status::OpacityStackOverflow);
+        if constexpr (!Emit) {
+          if (active_depth[1] >= kRtp2MaxOpacityDepth) return fail(Rtp2Status::OpacityStackOverflow);
+          if (!state_stack.push_back(GStateKind::Opacity)) return fail(Rtp2Status::OutOfMemory);
+          const uint32_t depth = ++active_depth[1];
+          if (depth > summary.max_opacity_depth) summary.max_opacity_depth = depth;
         }
         hash = fnv_u8(hash, 6);
         hash = fnv_u32(hash, bop);
-        state_stack.push_back(GStateKind::Opacity);
-        const uint32_t depth = ++active_depth[1];
-        if (depth > summary.max_opacity_depth) summary.max_opacity_depth = depth;
         ++summary.push_opacity_count;
         pos += 8;
         if constexpr (Emit) {
@@ -445,10 +483,12 @@ template <bool Emit, typename Visitor>
         break;
       }
       case static_cast<uint32_t>(Rtp2Opcode::PopOpacity): {
-        if (state_stack.empty()) return fail(Rtp2Status::OpacityStackUnderflow);
-        if (state_stack.back() != GStateKind::Opacity) return fail(Rtp2Status::StackOrderMismatch);
-        state_stack.pop_back();
-        --active_depth[1];
+        if constexpr (!Emit) {
+          if (state_stack.empty()) return fail(Rtp2Status::OpacityStackUnderflow);
+          if (state_stack.back() != GStateKind::Opacity) return fail(Rtp2Status::StackOrderMismatch);
+          state_stack.pop_back();
+          --active_depth[1];
+        }
         hash = fnv_u8(hash, 7);
         pos += 4;
         if constexpr (Emit) {
@@ -472,9 +512,11 @@ template <bool Emit, typename Visitor>
         hash = fnv_u32(hash, bty);
         hash = fnv_u32(hash, bsx);
         hash = fnv_u32(hash, bsy);
-        state_stack.push_back(GStateKind::Transform);
-        const uint32_t depth = ++active_depth[2];
-        if (depth > summary.max_transform_depth) summary.max_transform_depth = depth;
+        if constexpr (!Emit) {
+          if (!state_stack.push_back(GStateKind::Transform)) return fail(Rtp2Status::OutOfMemory);
+          const uint32_t depth = ++active_depth[2];
+          if (depth > summary.max_transform_depth) summary.max_transform_depth = depth;
+        }
         ++summary.push_transform_count;
         pos += 20;
         if constexpr (Emit) {
@@ -485,10 +527,12 @@ template <bool Emit, typename Visitor>
         break;
       }
       case static_cast<uint32_t>(Rtp2Opcode::PopTransform): {
-        if (state_stack.empty()) return fail(Rtp2Status::TransformStackUnderflow);
-        if (state_stack.back() != GStateKind::Transform) return fail(Rtp2Status::StackOrderMismatch);
-        state_stack.pop_back();
-        --active_depth[2];
+        if constexpr (!Emit) {
+          if (state_stack.empty()) return fail(Rtp2Status::TransformStackUnderflow);
+          if (state_stack.back() != GStateKind::Transform) return fail(Rtp2Status::StackOrderMismatch);
+          state_stack.pop_back();
+          --active_depth[2];
+        }
         hash = fnv_u8(hash, 9);
         pos += 4;
         if constexpr (Emit) {
@@ -510,13 +554,15 @@ template <bool Emit, typename Visitor>
     summary.status = Rtp2Status::TrailingBytes;
     return summary;
   }
-  if (!state_stack.empty()) {
-    switch (state_stack.back()) {
-      case GStateKind::Clip: summary.status = Rtp2Status::UnclosedClipStack; break;
-      case GStateKind::Opacity: summary.status = Rtp2Status::UnclosedOpacityStack; break;
-      case GStateKind::Transform: summary.status = Rtp2Status::UnclosedTransformStack; break;
+  if constexpr (!Emit) {
+    if (!state_stack.empty()) {
+      switch (state_stack.back()) {
+        case GStateKind::Clip: summary.status = Rtp2Status::UnclosedClipStack; break;
+        case GStateKind::Opacity: summary.status = Rtp2Status::UnclosedOpacityStack; break;
+        case GStateKind::Transform: summary.status = Rtp2Status::UnclosedTransformStack; break;
+      }
+      return summary;
     }
-    return summary;
   }
 
   summary.digest = hash;
@@ -544,7 +590,8 @@ template <typename Visitor>
   if (!precheck.ok()) {
     return precheck;
   }
-  return detail::parse_rtp2<true>(data, size, std::forward<Visitor>(visitor));
+  (void)detail::parse_rtp2<true>(data, size, std::forward<Visitor>(visitor));
+  return precheck;
 }
 
 }  // namespace kova::ui_host::rtp2

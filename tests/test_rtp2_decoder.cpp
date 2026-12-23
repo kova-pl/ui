@@ -606,6 +606,44 @@ void test_valid_mixed_lifo_and_unclosed_top() {
   }
 }
 
+void test_deep_sbo_spill_valid_and_mismatch() {
+  assert(std::string(status_name(Rtp2Status::OutOfMemory)) == "OutOfMemory");
+  static_assert(noexcept(validate_rtp2(nullptr, 0)));
+  constexpr uint32_t kPairs = 150;  // 300 deep (> 256 inline SBO cap)
+  {
+    TapeBuilder tb;
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      tb.push_clip(0, 0, 100, 100, 0);
+      tb.push_transform(1, 2, 1, 1);
+    }
+    tb.fill_rect(0, 0, 10, 10, 0xFFFFFFFFu, 0);
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      tb.pop_transform();
+      tb.pop_clip();
+    }
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) noexcept { ++visited; });
+    assert(s.ok());
+    assert(s.max_clip_depth == kPairs && s.max_transform_depth == kPairs);
+    assert(visited == kPairs * 4u + 1u);
+  }
+  {
+    TapeBuilder tb;
+    tb.fill_rect(0, 0, 10, 10, 0xFFFFFFFFu, 0);
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      tb.push_clip(0, 0, 100, 100, 0);
+      tb.push_transform(1, 2, 1, 1);
+    }
+    tb.pop_clip();  // Mismatch at depth 300 (top is Transform)
+    size_t visited = 0;
+    const auto s = decode_rtp2(tb.bytes.data(), tb.bytes.size(),
+                               [&](const Rtp2Command&) noexcept { ++visited; });
+    assert(s.status == Rtp2Status::StackOrderMismatch);
+    assert(visited == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +658,7 @@ int main() {
   test_reject_interleaved_gstate_stack_order();
   test_opacity_depth_limit_and_fail_closed();
   test_valid_mixed_lifo_and_unclosed_top();
-  std::cout << "test_rtp2_decoder: all 11 test groups passed\n";
+  test_deep_sbo_spill_valid_and_mismatch();
+  std::cout << "test_rtp2_decoder: all 12 test groups passed\n";
   return 0;
 }
