@@ -73,6 +73,38 @@ test('Python packager includes the surface shader dependency once', async () => 
   }
 });
 
+test('packed text PAL and IME load on demand and static imports count against the cap', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-lazy-'));
+  try {
+    const packed = runBudgetScript(['--pack-dir', dir, '--strict', '--json']);
+    assert.equal(packed.code, 0, packed.stderr);
+    const report = JSON.parse(packed.stdout);
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'web-drawn-manifest.json'), 'utf8'));
+    const boot = await import(pathToFileURL(path.join(dir, manifest.runtime)).href);
+    const loader = boot.createLazyExtensionLoader();
+    for (const [id, file, factory] of [
+      ['textPal', 'kova-ui-text-pal.mjs', 'createWebTextAndImagePal'],
+      ['ime', 'kova-ui-ime.mjs', 'createWebImeProxy'],
+    ]) {
+      assert.ok(manifest.lazy_modules.includes(file));
+      assert.ok(!boot.WEB_DRAWN_CORE_MODULES.includes(file));
+      assert.ok(report.breakdown.some(row => row.file === file && !row.first_paint));
+      assert.equal(loader.isLoaded(id), false);
+      assert.equal(typeof (await loader.load(id))[factory], 'function');
+      assert.equal(loader.isLoaded(id), true);
+    }
+
+    fs.appendFileSync(path.join(dir, 'kova-ui-surface.mjs'), '\nimport "./kova-ui-text-pal.mjs";\n');
+    const eager = runBudgetScript(['--bundle-dir', dir, '--strict', '--json']);
+    assert.notEqual(eager.code, 0);
+    const audited = JSON.parse(eager.stdout);
+    assert.ok(audited.breakdown.some(row => row.file === 'kova-ui-text-pal.mjs' && row.first_paint));
+    assert.ok(audited.totals.glue_gz_bytes > 35_840);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('offscreen decoder ships separately and rejects malformed RTP2 data', async () => {
   const src = fs.readFileSync(path.join(RUNTIME_DIR, 'kova-ui-surface.src.mjs'), 'utf8');
   assert.match(src, /import\('\.\/kova-ui-offscreen\.mjs'\)/);
