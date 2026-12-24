@@ -9,7 +9,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, ArenaRef}
-import std.text.{byte_at, byte_len}
+import std.text.{byte_len}
 import x.pal.effects.{io}
 
 pub const UNICODE_DATA_VERSION: String = "16.0.0"
@@ -77,16 +77,23 @@ pub fn is_extended_pictographic(cp: u32) -> bool {
 @no_alloc
 @no_suspend
 pub fn classify_gcb(cp: u32) -> u8 {
-    if cp == 0x000d { return GCB_CR }
-    if cp == 0x000a { return GCB_LF }
-    if cp < 0x0020 || (cp >= 0x007f && cp <= 0x009f) { return GCB_CONTROL }
+    // Fast path for ASCII (printable 0x20..0x7E is the overwhelmingly common case)
+    if cp < 0x0080 {
+        if cp >= 0x0020 && cp < 0x007f { return GCB_OTHER }
+        if cp == 0x000d { return GCB_CR }
+        if cp == 0x000a { return GCB_LF }
+        return GCB_CONTROL
+    }
     if cp < 0x0300 {
-        if cp == 0x00ad { return GCB_CONTROL }
+        if cp <= 0x009f || cp == 0x00ad { return GCB_CONTROL }
         if cp == 0x00a9 || cp == 0x00ae { return GCB_EXTENDED_PICTOGRAPHIC }
         return GCB_OTHER
     }
     if cp == 0x200d { return GCB_ZWJ }
-    if cp == 0x200b || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff {
+    // UAX #29 Control includes Cf format chars (ALM U+061C, ZWSP U+200B, LRM U+200E, RLM U+200F,
+    // line/para separators & BiDi embeddings/overrides U+2028..U+202E, isolates U+2060..U+206F, BOM U+FEFF).
+    if cp == 0x061c || cp == 0x200b || cp == 0x200e || cp == 0x200f ||
+       (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff {
         return GCB_CONTROL
     }
     if cp >= 0x1f1e6 && cp <= 0x1f1ff { return GCB_REGIONAL_INDICATOR }
@@ -155,6 +162,7 @@ pub fn is_east_asian_wide(cp: u32) -> bool {
         return true
     }
     if cp >= 0x2600 && cp <= 0x27bf { return true }
+    if cp == 0x2b1b || cp == 0x2b1c || cp == 0x2b50 || cp == 0x2b55 { return true }
     if (cp >= 0x2e80 && cp <= 0x303e) || (cp >= 0x3041 && cp <= 0x33ff) || (cp >= 0x3400 && cp <= 0x4dbf) {
         return true
     }
@@ -165,6 +173,7 @@ pub fn is_east_asian_wide(cp: u32) -> bool {
         return true
     }
     if (cp >= 0xff01 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) { return true }
+    if cp == 0x1f004 || cp == 0x1f0cf || (cp >= 0x1f1e6 && cp <= 0x1f1ff) { return true }
     if (cp >= 0x1b000 && cp <= 0x1b16f) || (cp >= 0x1f200 && cp <= 0x1f251) || (cp >= 0x1f300 && cp <= 0x1faff) {
         return true
     }
@@ -314,38 +323,76 @@ pub fn decode_utf8_at_bytes(bytes: []u8, idx: i64) -> (u32, i64) {
 }
 
 pub fn count_uax29_graphemes_str(text: String) -> u32 {
-    let n = byte_len(text)
+    let bytes = text.as_bytes()
+    let n = bytes.len()
     let mut i: i64 = 0
     let mut clusters: u32 = 0
     let mut st = Uax29State {}
     while i < n {
-        let (cp, adv) = decode_utf8_at_str(text, i)
-        if adv <= 0 { break }
-        let (brk, next_st) = step_uax29(st, classify_gcb(cp))
+        let b0 = bytes[i]
+        // Printable ASCII fast path: GB999 (OTHER ÷ OTHER) is a fixed point for 0x20..0x7E
+        if b0 >= 0x20 && b0 < 0x7f && st.prev_gcb != GCB_PREPEND {
+            clusters = clusters + 1
+            st = Uax29State { prev_gcb: GCB_OTHER, ep_streak: false, after_ep_zwj: false, ri_odd: false }
+            i = i + 1
+            while i < n {
+                let b = bytes[i]
+                if b >= 0x20 && b < 0x7f {
+                    clusters = clusters + 1
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        let dec = decode_utf8_at_slice(bytes, i)
+        if dec.len <= 0 { break }
+        let (brk, next_st) = step_uax29(st, classify_gcb(dec.cp))
         if brk {
             clusters = clusters + 1
         }
         st = next_st
-        i = i + adv
+        i = i + dec.len
     }
     return clusters
 }
 
 @io
 pub fn collect_uax29_boundaries_str(text: String) -> Vec[u32] {
-    let mut out = Vec[u32].new()
-    let n = byte_len(text)
+    let bytes = text.as_bytes()
+    let n = bytes.len()
+    let init_cap = if n <= 64 { n } else { n / 2 + 1 }
+    let mut out = Vec[u32].with_capacity(init_cap)
     let mut i: i64 = 0
     let mut st = Uax29State {}
     while i < n {
-        let (cp, adv) = decode_utf8_at_str(text, i)
-        if adv <= 0 { break }
-        let (brk, next_st) = step_uax29(st, classify_gcb(cp))
+        let b0 = bytes[i]
+        if b0 >= 0x20 && b0 < 0x7f && st.prev_gcb != GCB_PREPEND {
+            if i > 0 {
+                out.push(builtin.lossy_to[u32](i))
+            }
+            st = Uax29State { prev_gcb: GCB_OTHER, ep_streak: false, after_ep_zwj: false, ri_odd: false }
+            i = i + 1
+            while i < n {
+                let b = bytes[i]
+                if b >= 0x20 && b < 0x7f {
+                    out.push(builtin.lossy_to[u32](i))
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        let dec = decode_utf8_at_slice(bytes, i)
+        if dec.len <= 0 { break }
+        let (brk, next_st) = step_uax29(st, classify_gcb(dec.cp))
         if brk && i > 0 {
             out.push(builtin.lossy_to[u32](i))
         }
         st = next_st
-        i = i + adv
+        i = i + dec.len
     }
     if n > 0 {
         out.push(builtin.lossy_to[u32](n))
@@ -373,6 +420,27 @@ struct GraphemeStreamState {
 }
 
 impl GraphemeStreamState {
+    fn feed_ascii_byte(mut self, b: u8, mut out_clusters: Vec[String]) -> void {
+        let gcb: u8 = if b >= 0x20 && b < 0x7f {
+            GCB_OTHER
+        } else if b == 0x0d {
+            GCB_CR
+        } else if b == 0x0a {
+            GCB_LF
+        } else {
+            GCB_CONTROL
+        }
+        let (is_break, next_uax) = step_uax29(self.uax_state, gcb)
+        if is_break && self.pending_cluster.len() > 0 {
+            if let Ok(s) = self.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            self.pending_cluster.clear()
+        }
+        self.pending_cluster.push_byte(b) catch {}
+        self.uax_state = next_uax
+    }
+
     fn feed_scalar_slice(mut self, cp: u32, raw_bytes: []u8, mut out_clusters: Vec[String]) -> void {
         let gcb = classify_gcb(cp)
         let (is_break, next_uax) = step_uax29(self.uax_state, gcb)
@@ -395,13 +463,7 @@ impl GraphemeStreamState {
             }
             self.pending_cluster.clear()
         }
-        let n = self.utf8_buf.len()
-        let mut k: i64 = 0
-        while k < n {
-            let b = self.utf8_buf.at(k) ?? 0
-            self.pending_cluster.push_byte(b) catch {}
-            k += 1
-        }
+        self.pending_cluster.append_bytes(self.utf8_buf.as_slice()) catch {}
         self.uax_state = next_uax
     }
 
@@ -427,14 +489,19 @@ impl GraphemeStreamState {
 
     fn push_byte_one(mut self, b: u8, mut out_clusters: Vec[String]) -> bool {
         if self.utf8_need == 0 {
+            if b < 0x80 {
+                self.feed_ascii_byte(b, mut out_clusters)
+                return true
+            }
             let need = GraphemeStream.utf8_seq_len(b)
+            if need == 1 {
+                // Invalid lead byte (>= 0x80 with need == 1): emit canonical U+FFFD directly
+                self.feed_fffd(mut out_clusters)
+                return true
+            }
             self.utf8_buf.clear()
             self.utf8_buf.push_byte(b) catch {}
-            if need == 1 {
-                self.flush_utf8_buf(1, mut out_clusters)
-            } else {
-                self.utf8_need = need
-            }
+            self.utf8_need = need
             return true
         }
         if (b & 0xC0) != 0x80 {
@@ -523,15 +590,7 @@ impl GraphemeStream {
 
     @io
     pub fn push_chunk(self, chunk: String, mut out_clusters: Vec[String]) -> void {
-        if builtin.addr(self.ptr) == 0 { return }
-        let n = byte_len(chunk)
-        let mut i: i64 = 0
-        while i < n {
-            let b = builtin.lossy_to[u8](byte_at(chunk, i))
-            if unsafe { (*self.ptr).push_byte_one(b, mut out_clusters) } {
-                i += 1
-            }
-        }
+        self.push_slice(chunk.as_bytes(), mut out_clusters)
     }
 
     @io
@@ -563,7 +622,8 @@ pub struct ClusterAnalysis {
 }
 
 pub fn analyze_grapheme_cluster(cluster: String) -> ClusterAnalysis {
-    let n = byte_len(cluster)
+    let bytes = cluster.as_bytes()
+    let n = bytes.len()
     let mut i: i64 = 0
     let mut first_cp: u32 = 0
     let mut count: u32 = 0
@@ -573,8 +633,9 @@ pub fn analyze_grapheme_cluster(cluster: String) -> ClusterAnalysis {
     let mut has_comb = false
     let mut any_ep = false
     while i < n {
-        let (cp, adv) = decode_utf8_at_str(cluster, i)
-        if adv <= 0 { break }
+        let dec = decode_utf8_at_slice(bytes, i)
+        if dec.len <= 0 { break }
+        let cp = dec.cp
         if count == 0 { first_cp = cp }
         count += 1
         if cp == 0x200D { has_zwj = true }
@@ -586,7 +647,7 @@ pub fn analyze_grapheme_cluster(cluster: String) -> ClusterAnalysis {
         if is_extended_pictographic(cp) || (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
             any_ep = true
         }
-        i += adv
+        i += dec.len
     }
     let ctrl = count > 0 && (first_cp < 0x20 || (first_cp >= 0x7F && first_cp <= 0x9F))
     let wide = count > 0 && is_east_asian_wide(first_cp)
