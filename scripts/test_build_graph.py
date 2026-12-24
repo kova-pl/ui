@@ -48,9 +48,11 @@ def verify_cycle_rejection(compiler: str):
         mutated = text.replace("deps: .{},", 'deps: .{ ui_dev: .{ path: "../ui-dev" } },')
         assert mutated != text, "failed to inject cycle into packages/ui-pal/mod.kova"
         pal_manifest.write_text(mutated, encoding="utf-8")
+        env = {**os.environ, "KOVA_CACHE_DIR": str(root / ".kova-cache")}
         res = subprocess.run(
             [compiler, "build", "--workspace", "-Dnative=false", "-Dobjects=false"],
             cwd=root,
+            env=env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -87,13 +89,14 @@ add_library(probe STATIC src/pal/sys_pal.c
 target_include_directories(probe PRIVATE include)
 add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch native-built)
 """)
+        env = {**os.environ, "KOVA_CACHE_DIR": str(root / ".kova-cache")}
         # 1. Verify root build graph (tools-only and full native + objects + CMake ordering).
         for native in (False, True):
             args = [] if native else ["-Dnative=false", "-Dobjects=false"]
-            subprocess.run([compiler, "build", "--release", *args], cwd=root, check=True, timeout=180)
+            subprocess.run([compiler, "build", "--release", *args], cwd=root, env=env, check=True, timeout=180)
             for name in TOOLS:
                 exe = name + (".exe" if os.name == "nt" else "")
-                subprocess.run([root / "kova-out/bin" / exe], cwd=root, check=True, timeout=10)
+                subprocess.run([root / "kova-out/bin" / exe], cwd=root, env=env, check=True, timeout=10)
             assert all((root / "kova-out/obj" / obj).is_file() == native for obj in objects)
             assert (root / "build/native-built").is_file() == native
             shutil.rmtree(root / "kova-out")
@@ -108,8 +111,8 @@ add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch n
                     rf'{previous_name}\s*:\s*\.\{{\s*path:\s*"\.\./{Path(previous_dir).name}"',
                     manifest,
                 ), f"missing dependency: {pkg_name} -> {previous_name}"
-            subprocess.run([compiler, "test", "src/lib.kova"], cwd=root / rel_dir, check=True, timeout=120)
-            subprocess.run([compiler, "build", "-p", pkg_name], cwd=root, check=True, timeout=120)
+            subprocess.run([compiler, "test", "src/lib.kova"], cwd=root / rel_dir, env=env, check=True, timeout=120)
+            subprocess.run([compiler, "build", "-p", pkg_name], cwd=root, env=env, check=True, timeout=120)
             lib_file = root / rel_dir / "kova-out/lib" / f"lib{pkg_name}.a"
             assert lib_file.is_file(), f"missing library artifact: {lib_file}"
             shutil.rmtree(root / rel_dir / "kova-out")
@@ -117,6 +120,7 @@ add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch n
         subprocess.run(
             [compiler, "build", "--workspace", "-Dnative=false", "-Dobjects=false"],
             cwd=root,
+            env=env,
             check=True,
             timeout=180,
         )

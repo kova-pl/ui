@@ -81,9 +81,6 @@ add_test(NAME kova_pure_cdp_document_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_pure_cdp_focus_press_guard_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_focus_press_guard.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
-add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
-    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_hybrid_sdk_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${PROJECT_SOURCE_DIR}/examples/hybrid_chart/main.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -120,7 +117,6 @@ set_tests_properties(
     kova_pure_cdp_dev_host_tests
     kova_pure_cdp_document_tests
     kova_pure_cdp_focus_press_guard_tests
-    kova_pure_scene_core_tests
     kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
@@ -229,6 +225,14 @@ set_tests_properties(
     kova_example_agent_workbench
     PROPERTIES TIMEOUT 150 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>" ${kova_ui_pal_link_args})
+set_tests_properties(kova_pure_scene_core_tests PROPERTIES
+    TIMEOUT 180
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_ui_canvas COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.kova" ${kova_ui_pal_link_args})
