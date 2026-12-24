@@ -17,7 +17,7 @@
 package x.ui.retained_recording
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.sync.{Mutex}
 import x.infra.render.tape.{TapeError}
 import x.ui.effects.{io}
@@ -97,6 +97,8 @@ fn rr_union_rects(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
 @unique
 struct RetainedRecordingInner {
     entries: Vec[RetainedSubtreeEntry],
+    key_to_idx: HashMap[u64, i64],
+    retired_gen_floor: u64,
     alive: bool,
     total_commits: u64,
     slot_fast_updates: u64,
@@ -106,22 +108,15 @@ struct RetainedRecordingInner {
 
 impl Drop for RetainedRecordingInner {
     fn drop(move self) -> void {
-        let RetainedRecordingInner { entries: move entries, .. } = move self
+        let RetainedRecordingInner { entries: move entries, key_to_idx: move key_to_idx, .. } = move self
         entries.drop()
+        key_to_idx.drop()
     }
 }
 
 impl RetainedRecordingInner {
     fn count_active(self) -> u32 {
-        let mut live: u32 = 0
-        let mut i: i64 = 0
-        while i < self.entries.len() {
-            if let Some(s) = self.entries.get(i) {
-                if s[0].active { live = live + 1 }
-            }
-            i = i + 1
-        }
-        return live
+        return builtin.to[u32](self.entries.len())
     }
 
     fn snapshot_stats(self) -> RetainedRecordingStats {
@@ -135,12 +130,8 @@ impl RetainedRecordingInner {
     }
 
     fn find_idx(self, subtree_key: u64) -> Option[i64] {
-        let mut i: i64 = 0
-        while i < self.entries.len() {
-            if let Some(s) = self.entries.get(i) {
-                if s[0].subtree_key == subtree_key { return Some(i) }
-            }
-            i = i + 1
+        if let Some(idx_ref) = self.key_to_idx.get(subtree_key) {
+            return Some(idx_ref[0])
         }
         return None
     }
@@ -408,6 +399,8 @@ impl RetainedRecordingArena {
     pub fn create() -> RetainedRecordingArena {
         let state = RetainedRecordingInner {
             entries: Vec[RetainedSubtreeEntry].new(),
+            key_to_idx: HashMap[u64, i64].new(),
+            retired_gen_floor: 0,
             alive: true,
             total_commits: 0,
             slot_fast_updates: 0,
@@ -452,39 +445,46 @@ impl RetainedRecordingArena {
             }
             next_gen
         } else {
+            let next_gen = state.retired_gen_floor + 1
+            let new_idx = state.entries.len()
             state.entries.push(RetainedSubtreeEntry {
                 subtree_key: subtree_key,
-                generation: 1,
+                generation: next_gen,
                 active: true,
                 recording: Some(move recording),
             })
-            1
+            let _ = state.key_to_idx.insert(subtree_key, new_idx)
+            next_gen
         }
         self.put_inner(move state)
         return gen_out
     }
 
-    /// Retires `subtree_key`'s recording while keeping a generation tombstone so a future
-    /// re-mount under the same `subtree_key` strictly advances past all historical generations.
+    /// Retires `subtree_key`'s recording via swap-remove while advancing `retired_gen_floor`
+    /// so a future re-mount under any key strictly advances past all historical generations
+    /// without accumulating permanent tombstones.
     @io
     pub fn remove_subtree(self, subtree_key: u64) -> bool {
         let mut state = self.take_inner() ?? { return false }
-        let removed = if let Some(idx) = state.find_idx(subtree_key) {
-            let (act, prev_gen, _, _, _) = state.entry_meta(idx)
-            if !act {
-                false
-            } else {
-                match state.entries.replace(idx, RetainedSubtreeEntry {
-                    subtree_key: subtree_key,
-                    generation: prev_gen + 1,
-                    active: false,
-                    recording: None,
-                }) {
-                    Ok(move _) => {},
-                    Err(_) => {},
-                }
-                true
+        let removed = if let Some(idx) = state.key_to_idx.remove(subtree_key) {
+            let (_, prev_gen, _, _, _) = state.entry_meta(idx)
+            if prev_gen + 1 > state.retired_gen_floor {
+                state.retired_gen_floor = prev_gen + 1
             }
+            let last_idx = state.entries.len() - 1
+            if idx < last_idx {
+                if let Some(move tail_entry) = state.entries.pop() {
+                    let moved_key = tail_entry.subtree_key
+                    match state.entries.replace(idx, move tail_entry) {
+                        Ok(move _) => {},
+                        Err(_) => {},
+                    }
+                    let _ = state.key_to_idx.insert(moved_key, idx)
+                }
+            } else {
+                let _ = state.entries.pop()
+            }
+            true
         } else {
             false
         }

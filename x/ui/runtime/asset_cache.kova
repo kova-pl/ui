@@ -97,21 +97,24 @@ pub fn compute_image_fit_rects(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32, f
     return out
 }
 
-struct AssetEntry {
+struct AssetNode {
+    key: String,
     bytes: usize,
     ref_count: u32,
-    last_tick: u64,
-}
-
-impl AssetEntry {
-    fn is_pinned(self) -> bool { return self.ref_count > 0 }
+    prev: i64,
+    next: i64,
+    in_lru: bool,
+    alive: bool,
 }
 
 pub struct AssetCache {
     max_bytes: usize,
     used_bytes: usize,
-    tick: u64,
-    entries: HashMap[String, AssetEntry],
+    nodes: Vec[AssetNode],
+    free_indices: Vec[i64],
+    index_by_key: HashMap[String, i64],
+    lru_head: i64,
+    lru_tail: i64,
 }
 
 impl AssetCache {
@@ -119,166 +122,218 @@ impl AssetCache {
         return AssetCache {
             max_bytes: max_bytes,
             used_bytes: 0,
-            tick: 0,
-            entries: HashMap[String, AssetEntry].new(),
+            nodes: Vec[AssetNode].new(),
+            free_indices: Vec[i64].new(),
+            index_by_key: HashMap[String, i64].new(),
+            lru_head: -1,
+            lru_tail: -1,
         }
     }
 
     pub fn used_bytes(self) -> usize { return self.used_bytes }
     pub fn max_bytes(self) -> usize { return self.max_bytes }
-    pub fn len(self) -> i64 { return self.entries.len() }
-    pub fn contains(self, key: String) -> bool { return self.entries.contains(key) }
+    pub fn len(self) -> i64 { return self.index_by_key.len() }
+    pub fn contains(self, key: String) -> bool { return self.index_by_key.contains(key) }
     pub fn destroy(move self) -> void {
-        let _ = move self.entries
+        let _ = move self.nodes
+        let _ = move self.free_indices
+        let _ = move self.index_by_key
     }
 
-    fn next_tick(mut self) -> u64 {
-        self.tick += 1
-        return self.tick
-    }
-
-    fn find_lru(
-        self,
-        keys: []String,
-        exclude_key: Option[String],
-        excluded: []String,
-        require_positive_bytes: bool,
-    ) -> Option[i64] {
-        let mut winner: Option[i64] = None
-        let mut winner_tick: u64 = 0
-        let mut i: i64 = 0
-        while i < keys.len() {
-            let key = keys[i]
-            let mut skip = false
-            if let Some(ex) = exclude_key {
-                if key == ex { skip = true }
-            }
-            if !skip {
-                let mut xi: i64 = 0
-                while xi < excluded.len() {
-                    if excluded[xi] == key {
-                        skip = true
-                        break
-                    }
-                    xi += 1
-                }
-            }
-            if !skip {
-                if let Some(entry) = self.entries.get(key) {
-                    if !entry[0].is_pinned() && (!require_positive_bytes || entry[0].bytes > 0) {
-                        if winner.is_none() || entry[0].last_tick < winner_tick {
-                            winner = Some(i)
-                            winner_tick = entry[0].last_tick
-                        }
-                    }
-                }
-            }
-            i += 1
+    fn lru_unlink(mut self, idx: i64) -> void {
+        if !self.nodes.as_slice()[idx].in_lru { return }
+        let p = self.nodes.as_slice()[idx].prev
+        let n = self.nodes.as_slice()[idx].next
+        if p >= 0 {
+            self.nodes.as_mut_slice()[p].next = n
+        } else {
+            self.lru_head = n
         }
-        return winner
+        if n >= 0 {
+            self.nodes.as_mut_slice()[n].prev = p
+        } else {
+            self.lru_tail = p
+        }
+        self.nodes.as_mut_slice()[idx].prev = -1
+        self.nodes.as_mut_slice()[idx].next = -1
+        self.nodes.as_mut_slice()[idx].in_lru = false
+    }
+
+    fn lru_push_head(mut self, idx: i64) -> void {
+        let old_head = self.lru_head
+        self.nodes.as_mut_slice()[idx].prev = -1
+        self.nodes.as_mut_slice()[idx].next = old_head
+        self.nodes.as_mut_slice()[idx].in_lru = true
+        if old_head >= 0 {
+            self.nodes.as_mut_slice()[old_head].prev = idx
+        } else {
+            self.lru_tail = idx
+        }
+        self.lru_head = idx
+    }
+
+    fn lru_move_to_head(mut self, idx: i64) -> void {
+        if !self.nodes.as_slice()[idx].in_lru { return }
+        if self.lru_head == idx { return }
+        self.lru_unlink(idx)
+        self.lru_push_head(idx)
+    }
+
+    fn free_node(mut self, idx: i64) -> void {
+        self.lru_unlink(idx)
+        let k = self.nodes.as_slice()[idx].key
+        let b = self.nodes.as_slice()[idx].bytes
+        let _ = self.index_by_key.remove(k)
+        self.nodes.as_mut_slice()[idx].alive = false
+        self.nodes.as_mut_slice()[idx].bytes = 0
+        self.nodes.as_mut_slice()[idx].ref_count = 0
+        self.nodes.as_mut_slice()[idx].key = ""
+        self.free_indices.push(idx)
+        self.used_bytes -= b
     }
 
     pub fn insert(mut self, key: String, bytes: usize) -> bool {
         if bytes > self.max_bytes { return false }
-        let mut exists = false
+        let mut existing_idx: i64 = -1
         let mut existing_bytes: usize = 0
-        if let Some(entry) = self.entries.get(key) {
-            exists = true
-            existing_bytes = entry[0].bytes
+        if let Some(idx_ref) = self.index_by_key.get(key) {
+            existing_idx = idx_ref[0]
+            existing_bytes = self.nodes.as_slice()[existing_idx].bytes
         }
         let additional = if bytes > existing_bytes { bytes - existing_bytes } else { 0 }
         let available = self.max_bytes - self.used_bytes
-        let mut to_reclaim: usize = if additional > available { additional - available } else { 0 }
-        let mut victims = Vec[String].new()
+        let to_reclaim: usize = if additional > available { additional - available } else { 0 }
+
+        // Phase 1: walk unpinned LRU list from tail to head without mutating state.
+        let mut victims = Vec[i64].new()
         if to_reclaim > 0 {
-            let keys = self.entries.keys()
-            while to_reclaim > 0 {
-                let idx = self.find_lru(keys.as_slice(), Some(key), victims.as_slice(), true) ?? { return false }
-                let victim = keys.index_get(idx)
-                let entry = self.entries.get(victim) ?? { return false }
-                if entry[0].bytes == 0 { return false }
-                if entry[0].bytes >= to_reclaim {
-                    to_reclaim = 0
-                } else {
-                    to_reclaim -= entry[0].bytes
+            let mut rem = to_reclaim
+            let mut cur = self.lru_tail
+            while rem > 0 && cur >= 0 {
+                let node_bytes = self.nodes.as_slice()[cur].bytes
+                let prev_idx = self.nodes.as_slice()[cur].prev
+                if cur != existing_idx && node_bytes > 0 {
+                    victims.push(cur)
+                    if node_bytes >= rem {
+                        rem = 0
+                    } else {
+                        rem -= node_bytes
+                    }
                 }
-                victims.push(victim)
+                cur = prev_idx
             }
-        }
-        let mut vi: i64 = 0
-        while vi < victims.len() {
-            let victim = victims.index_get(vi)
-            let removed = self.entries.remove(victim) ?? { vi += 1; continue }
-            self.used_bytes -= removed.bytes
-            vi += 1
+            if rem > 0 {
+                victims.drop()
+                return false
+            }
         }
 
-        let tick = self.next_tick()
-        if exists {
+        // Phase 2: O(1) unlink + remove each selected victim.
+        let mut vi: i64 = 0
+        while vi < victims.len() {
+            self.free_node(victims.index_get(vi))
+            vi += 1
+        }
+        victims.drop()
+
+        // Phase 3: update existing or allocate new node.
+        if existing_idx >= 0 {
             self.used_bytes = self.used_bytes - existing_bytes + bytes
-            if let Some(mut entry) = self.entries.get_mut(key) {
-                entry[0].bytes = bytes
-                entry[0].last_tick = tick
+            self.nodes.as_mut_slice()[existing_idx].bytes = bytes
+            if self.nodes.as_slice()[existing_idx].ref_count == 0 {
+                self.lru_move_to_head(existing_idx)
             }
         } else {
-            let _ = self.entries.insert(key, AssetEntry { bytes: bytes, ref_count: 0, last_tick: tick })
+            let idx = if let Some(reused) = self.free_indices.pop() {
+                self.nodes.as_mut_slice()[reused] = AssetNode {
+                    key: key,
+                    bytes: bytes,
+                    ref_count: 0,
+                    prev: -1,
+                    next: -1,
+                    in_lru: false,
+                    alive: true,
+                }
+                reused
+            } else {
+                let new_idx = self.nodes.len()
+                self.nodes.push(AssetNode {
+                    key: key,
+                    bytes: bytes,
+                    ref_count: 0,
+                    prev: -1,
+                    next: -1,
+                    in_lru: false,
+                    alive: true,
+                })
+                new_idx
+            }
+            let _ = self.index_by_key.insert(key, idx)
             self.used_bytes += bytes
+            self.lru_push_head(idx)
         }
         return true
     }
 
     pub fn touch(mut self, key: String) -> bool {
-        let tick = self.next_tick()
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            entry[0].last_tick = tick
+        let idx = if let Some(idx_ref) = self.index_by_key.get(key) {
+            idx_ref[0]
         } else {
             return false
         }
+        self.lru_move_to_head(idx)
         return true
     }
 
     pub fn pin(mut self, key: String) -> bool {
-        let tick = self.next_tick()
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            if entry[0].ref_count == 4294967295 { return false }
-            entry[0].ref_count += 1
-            entry[0].last_tick = tick
+        let idx = if let Some(idx_ref) = self.index_by_key.get(key) {
+            idx_ref[0]
         } else {
             return false
+        }
+        if self.nodes.as_slice()[idx].ref_count == 4294967295 { return false }
+        let was_zero = self.nodes.as_slice()[idx].ref_count == 0
+        self.nodes.as_mut_slice()[idx].ref_count += 1
+        if was_zero {
+            self.lru_unlink(idx)
         }
         return true
     }
 
     pub fn unpin(mut self, key: String) -> bool {
-        let tick = self.next_tick()
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            if entry[0].ref_count == 0 { return false }
-            entry[0].ref_count -= 1
-            entry[0].last_tick = tick
+        let idx = if let Some(idx_ref) = self.index_by_key.get(key) {
+            idx_ref[0]
         } else {
             return false
+        }
+        if self.nodes.as_slice()[idx].ref_count == 0 { return false }
+        self.nodes.as_mut_slice()[idx].ref_count -= 1
+        if self.nodes.as_slice()[idx].ref_count == 0 {
+            self.lru_push_head(idx)
         }
         return true
     }
 
     pub fn ref_count(self, key: String) -> u32 {
-        let entry = self.entries.get(key) ?? { return 0 }
-        return entry[0].ref_count
+        let idx_ref = self.index_by_key.get(key) ?? { return 0 }
+        return self.nodes.as_slice()[idx_ref[0]].ref_count
     }
 
     pub fn remove(mut self, key: String) -> bool {
-        let entry = self.entries.remove(key) ?? { return false }
-        self.used_bytes -= entry.bytes
+        let idx = if let Some(idx_ref) = self.index_by_key.get(key) {
+            idx_ref[0]
+        } else {
+            return false
+        }
+        self.free_node(idx)
         return true
     }
 
     pub fn evict_one(mut self) -> Option[String] {
-        let keys = self.entries.keys()
-        let no_exclusions = Vec[String].new()
-        let idx = self.find_lru(keys.as_slice(), None, no_exclusions.as_slice(), false) ?? { return None }
-        let victim = keys.index_get(idx)
-        let removed = self.entries.remove(victim) ?? { return None }
-        self.used_bytes -= removed.bytes
+        if self.lru_tail < 0 { return None }
+        let idx = self.lru_tail
+        let victim = self.nodes.as_slice()[idx].key
+        self.free_node(idx)
         return Some(victim)
     }
 }
