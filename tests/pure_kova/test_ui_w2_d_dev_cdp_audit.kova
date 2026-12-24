@@ -1,0 +1,310 @@
+//! Wave 2-d (`ui-w2-d`) regression suite:
+//! RFC 6455 WebSocket framing/fragmentation/HTTP Upgrade hardening,
+//! JSON-RPC router malformed request rejection, float/JSON parser edge cases,
+//! and zero-overhead `ObsEventRing` + `ReactiveTelemetryCollector` verification.
+
+import std.text.{byte_len}
+import x.dev.cdp_router.{cdp_router_new}
+import x.dev.dev_session.{
+    HostBackendKind, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    WS_MAX_PAYLOAD_BYTES, WsFragmentAssembler, WsFrameStatus, append_ws_close_code_frame,
+    append_ws_frame_header, append_ws_masked_frame, append_ws_masked_frame_fin,
+    decode_websocket_frame_raw, find_http_header, is_valid_ws_upgrade_request, jdoc_parse,
+    parse_f64_str, parse_http_request_line, rawbuf_free, rawbuf_new, rawbuf_push_u8,
+    str_contains,
+}
+import x.ui.observe.{ObsEventRing}
+
+@test("ws_http decodes 7-bit, 16-bit, and 64-bit masked frames and rejects non-minimal/oversized lengths")
+@io
+fn test_ws_extended_lengths_and_limits() -> void {
+    // 1. 16-bit extended length (payload > 125 bytes)
+    let mut p16 = ""
+    let mut i: i64 = 0
+    while i < 200 {
+        p16 = p16 + "A"
+        i = i + 1
+    }
+    let mut b16 = rawbuf_new(256)
+    b16 = append_ws_masked_frame(b16, 0x1, p16, 0xCAFEBABE)
+    assert(b16.len == 208)
+    let d16 = decode_websocket_frame_raw(b16, true)
+    assert(d16.status == WsFrameStatus.Ok && d16.fin && d16.opcode == 0x1)
+    assert(d16.consumed_bytes == 208 && byte_len(d16.payload_text) == 200 && d16.payload_text == p16)
+    rawbuf_free(b16)
+
+    // 2. 64-bit extended length (payload > 65535 bytes: 66000 bytes)
+    let mut chunk1k = ""
+    i = 0
+    while i < 1000 {
+        chunk1k = chunk1k + "Z"
+        i = i + 1
+    }
+    let mut p64 = ""
+    i = 0
+    while i < 66 {
+        p64 = p64 + chunk1k
+        i = i + 1
+    }
+    assert(byte_len(p64) == 66000)
+    let mut b64 = rawbuf_new(66100)
+    b64 = append_ws_masked_frame(b64, 0x1, p64, 0x13579BDF)
+    assert(b64.len == 66014)
+    let d64 = decode_websocket_frame_raw(b64, true)
+    assert(d64.status == WsFrameStatus.Ok && d64.consumed_bytes == 66014 && byte_len(d64.payload_text) == 66000)
+    rawbuf_free(b64)
+
+    // 3. Reject non-minimal 16-bit length encoding (len = 100 encoded via 126)
+    let mut nm16 = rawbuf_new(32)
+    nm16 = rawbuf_push_u8(nm16, 0x81)
+    nm16 = rawbuf_push_u8(nm16, 0x80 | 126)
+    nm16 = rawbuf_push_u8(nm16, 0x00)
+    nm16 = rawbuf_push_u8(nm16, 100)
+    let d_nm16 = decode_websocket_frame_raw(nm16, true)
+    assert(d_nm16.status == WsFrameStatus.ProtocolError && d_nm16.error_reason == "non_minimal_payload_length")
+    rawbuf_free(nm16)
+
+    // 4. Reject non-minimal 64-bit length encoding (len = 1000 encoded via 127)
+    let mut nm64 = rawbuf_new(32)
+    nm64 = rawbuf_push_u8(nm64, 0x81)
+    nm64 = rawbuf_push_u8(nm64, 0x80 | 127)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0)
+    nm64 = rawbuf_push_u8(nm64, 0x03)
+    nm64 = rawbuf_push_u8(nm64, 0xE8)
+    let d_nm64 = decode_websocket_frame_raw(nm64, true)
+    assert(d_nm64.status == WsFrameStatus.ProtocolError && d_nm64.error_reason == "non_minimal_payload_length")
+    rawbuf_free(nm64)
+
+    // 5. Reject oversized payload (> WS_MAX_PAYLOAD_BYTES) and MSB-set 64-bit length
+    let mut over = rawbuf_new(32)
+    over = rawbuf_push_u8(over, 0x81)
+    over = rawbuf_push_u8(over, 0x80 | 127)
+    over = rawbuf_push_u8(over, 0x80) // MSB bit 63 set!
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 0)
+    over = rawbuf_push_u8(over, 1)
+    let d_over = decode_websocket_frame_raw(over, true)
+    assert(d_over.status == WsFrameStatus.ProtocolError && d_over.error_reason == "frame_payload_too_large")
+    rawbuf_free(over)
+
+    let mut over2 = rawbuf_new(32)
+    over2 = append_ws_frame_header(over2, 0x1, builtin.lossy_to[usize](WS_MAX_PAYLOAD_BYTES + 1), true, 0x11223344)
+    let d_over2 = decode_websocket_frame_raw(over2, true)
+    assert(d_over2.status == WsFrameStatus.ProtocolError && d_over2.error_reason == "frame_payload_too_large")
+    rawbuf_free(over2)
+}
+
+@test("ws_http validates RFC 6455 close codes and fragmented message reassembly")
+@io
+fn test_ws_close_codes_and_fragmentation() -> void {
+    // Reject invalid close codes: 1005 (0x03ED), 1006 (0x03EE), 1015 (0x03F7), 5000 (0x1388)
+    let mut bad1005 = rawbuf_new(16)
+    bad1005 = append_ws_close_code_frame(bad1005, 0x03, 0xED, 2)
+    let dec1005 = decode_websocket_frame_raw(bad1005, false)
+    assert(dec1005.status == WsFrameStatus.ProtocolError && dec1005.error_reason == "invalid_close_code")
+    rawbuf_free(bad1005)
+
+    let mut bad5000 = rawbuf_new(16)
+    bad5000 = append_ws_close_code_frame(bad5000, 0x13, 0x88, 2)
+    let dec5000 = decode_websocket_frame_raw(bad5000, false)
+    assert(dec5000.status == WsFrameStatus.ProtocolError && dec5000.error_reason == "invalid_close_code")
+    rawbuf_free(bad5000)
+
+    // Accept valid close code 1000 (0x03E8) and 4000 (0x0FA0)
+    let mut ok4000 = rawbuf_new(16)
+    ok4000 = append_ws_close_code_frame(ok4000, 0x0F, 0xA0, 2)
+    let dec4000 = decode_websocket_frame_raw(ok4000, false)
+    assert(dec4000.status == WsFrameStatus.Ok && dec4000.close_reply_len == 2)
+    rawbuf_free(ok4000)
+
+    // Fragmentation reassembly with interleaved Ping control frame (RFC 6455 §5.4)
+    let mut asm = WsFragmentAssembler.new(64)
+    let mut f1 = rawbuf_new(32)
+    f1 = append_ws_masked_frame_fin(f1, false, 0x1, "hello ", 0x01020304)
+    let r1 = asm.push_frame(decode_websocket_frame_raw(f1, true))
+    assert(r1.status == WsFrameStatus.Ok && !r1.complete)
+    rawbuf_free(f1)
+
+    let mut ping = rawbuf_new(32)
+    ping = append_ws_masked_frame(ping, 0x9, "p", 0x05060708)
+    let rp = asm.push_frame(decode_websocket_frame_raw(ping, true))
+    assert(rp.status == WsFrameStatus.Ok && rp.complete && rp.opcode == 0x9 && rp.payload_text == "p")
+    rawbuf_free(ping)
+
+    let mut f2 = rawbuf_new(32)
+    f2 = append_ws_masked_frame_fin(f2, true, 0x0, "world", 0x090A0B0C)
+    let r2 = asm.push_frame(decode_websocket_frame_raw(f2, true))
+    assert(r2.status == WsFrameStatus.Ok && r2.complete && r2.opcode == 0x1 && r2.payload_text == "hello world")
+    rawbuf_free(f2)
+
+    // Stray continuation frame must fail
+    let mut stray = rawbuf_new(32)
+    stray = append_ws_masked_frame_fin(stray, true, 0x0, "orphan", 0x11111111)
+    let rs = asm.push_frame(decode_websocket_frame_raw(stray, true))
+    assert(rs.status == WsFrameStatus.ProtocolError && rs.error_reason == "unexpected_continuation_frame")
+    rawbuf_free(stray)
+
+    // Interleaved data frame during fragmentation must fail
+    let mut d1 = rawbuf_new(32)
+    d1 = append_ws_masked_frame_fin(d1, false, 0x1, "part1", 0x22222222)
+    let _ = asm.push_frame(decode_websocket_frame_raw(d1, true))
+    rawbuf_free(d1)
+    let mut d2 = rawbuf_new(32)
+    d2 = append_ws_masked_frame_fin(d2, true, 0x1, "illegal_new", 0x33333333)
+    let rd2 = asm.push_frame(decode_websocket_frame_raw(d2, true))
+    assert(rd2.status == WsFrameStatus.ProtocolError && rd2.error_reason == "interleaved_data_frame")
+    rawbuf_free(d2)
+}
+
+@test("ws_http hardens HTTP Upgrade headers, JSON leading zeros, and float exponent overflow")
+@io
+fn test_http_upgrade_and_parser_boundaries() -> void {
+    // Request line validation
+    assert(!parse_http_request_line(" /ws HTTP/1.1").has_target)
+    assert(!parse_http_request_line("GET /ws GARBAGE").has_target)
+    let good_rl = parse_http_request_line("GET /devtools/page/1?role=controller HTTP/1.1")
+    assert(good_rl.has_target && good_rl.method == "GET" && good_rl.path == "/devtools/page/1")
+
+    // Reject whitespace before ':' per RFC 7230 §3.2.4
+    let bad_hdr = "GET /ws HTTP/1.1\r\nUpgrade : websocket\r\n\r\n"
+    assert(find_http_header(bad_hdr, "upgrade") == "")
+
+    // Valid & invalid WebSocket upgrade requests
+    let valid_up = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert(is_valid_ws_upgrade_request(valid_up))
+
+    let bad_ver = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+    assert(!is_valid_ws_upgrade_request(bad_ver))
+
+    let bad_key = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert(!is_valid_ws_upgrade_request(bad_key))
+
+    // JSON RFC 8259 leading zeros rejected
+    assert(jdoc_parse("01").is_err())
+    assert(jdoc_parse("-01").is_err())
+    assert(jdoc_parse("00").is_err())
+    assert(jdoc_parse("0").is_ok())
+    assert(jdoc_parse("-0.5").is_ok())
+
+    // parse_f64_str exponent overflow rejected cleanly without i64 wraparound
+    assert(parse_f64_str("1e9999999999999999999999").is_none())
+    assert(parse_f64_str("1e500").is_none())
+    let under = parse_f64_str("1e-400")
+    let under_ok = match under {
+        Some(v) => v == 0.0,
+        None => false,
+    }
+    assert(under_ok)
+}
+
+@test("cdp_router rejects malformed JSON-RPC requests without crashing")
+@io
+fn test_cdp_router_malformed_json_rpc() -> void {
+    let sess = dev_session_new("wt_audit", "/tmp/wt_audit", "AuditApp", HostBackendKind.Gtk4)
+    let mut cfg = default_launch_config()
+    cfg.application_run_id = "run_audit_1"
+    cfg.worktree_id = "wt_audit"
+    cfg.worktree_root = "/tmp/wt_audit"
+    cfg.source_revision = "rev_audit"
+    cfg.build_identity = "bld_audit"
+    cfg.endpoint_port = 19223
+    cfg.endpoint_bind_verified = true
+    cfg.pid = 4243
+    cfg.start_time_ns = 1000000000
+    cfg.run_token = "tok_audit"
+    cfg.profile_dir = "/tmp/wt_audit_prof"
+    match sess.launch(cfg) {
+        Ok(_) => {},
+        Err(e) => { assert_msg(false, e) },
+    }
+    let router = cdp_router_new(sess)
+    let (cid, cerr) = router.connect_browser_client("run_audit_1")
+    assert(byte_len(cerr) == 0 && cid > 0)
+
+    // 1. Parse error
+    let r_parse = router.handle_message(cid, "{bad json")
+    assert(str_contains(r_parse.reply, "PARSE_ERROR"))
+
+    // 2. Non-object root
+    let r_arr = router.handle_message(cid, "[1,2,3]")
+    assert(str_contains(r_arr.reply, "INVALID_REQUEST"))
+
+    // 3. Float id rejected
+    let r_fid = router.handle_message(cid, "{\"id\":1.5,\"method\":\"Browser.getVersion\"}")
+    assert(str_contains(r_fid.reply, "INVALID_REQUEST"))
+
+    // 4. Non-object params rejected
+    let r_pstr = router.handle_message(cid, "{\"id\":2,\"method\":\"Browser.getVersion\",\"params\":\"oops\"}")
+    assert(str_contains(r_pstr.reply, "params must be a JSON object"))
+
+    let r_parr = router.handle_message(cid, "{\"id\":3,\"method\":\"Browser.getVersion\",\"params\":[1,2]}")
+    assert(str_contains(r_parr.reply, "params must be a JSON object"))
+
+    // 5. Non-string sessionId rejected
+    let r_sid = router.handle_message(cid, "{\"id\":4,\"method\":\"Browser.getVersion\",\"sessionId\":12345}")
+    assert(str_contains(r_sid.reply, "sessionId must be a string"))
+
+    // 6. Valid Browser.getVersion succeeds and hits cache identically on second call
+    let r_ok1 = router.handle_message(cid, "{\"id\":5,\"method\":\"Browser.getVersion\"}")
+    let r_ok2 = router.handle_message(cid, "{\"id\":5,\"method\":\"Browser.getVersion\"}")
+    assert(str_contains(r_ok1.reply, "protocolVersion") && r_ok1.reply == r_ok2.reply)
+}
+
+@test("ObsEventRing enforces zero-overhead disabled mode, ring wraparound, and deterministic sampling")
+fn test_obs_event_ring_contracts() -> void {
+    // 1. Disabled ring records nothing and allocates no slots
+    let mut off = ObsEventRing.new(4096, false, 1)
+    assert(!off.is_enabled())
+    let mut i: i64 = 0
+    while i < 100000 {
+        off.record_frame_begin(builtin.lossy_to[u64](i), builtin.lossy_to[u64](i), 16666667)
+        i = i + 1
+    }
+    let s_off = off.summarize()
+    assert(s_off.total_seen == 0 && s_off.sampled_events == 0 && s_off.retained_records == 0 && s_off.dropped_events == 0)
+
+    // 2. Enabled ring wraps cleanly at power-of-2 boundary
+    let mut on = ObsEventRing.new(64, true, 1)
+    i = 0
+    while i < 10000 {
+        let seq = builtin.lossy_to[u64](i)
+        if i % 2 == 0 {
+            on.record_frame_end(seq * 1000, seq, 8000000, 16666667, 1)
+        } else {
+            on.record_reactive_flush(seq * 1000, 4, 2, 2)
+        }
+        i = i + 1
+    }
+    let s_on = on.summarize()
+    assert(s_on.total_seen == 10000 && s_on.sampled_events == 10000)
+    assert(s_on.retained_records == 64 && s_on.dropped_events == 9936)
+    assert(s_on.total_frames == 32 && s_on.reactive_flushes == 32)
+
+    // 3. Deterministic 1-in-16 sampling stride
+    let mut sampled = ObsEventRing.new(256, true, 16)
+    i = 0
+    while i < 1600 {
+        sampled.record_frame_end(builtin.lossy_to[u64](i), builtin.lossy_to[u64](i), 5000000, 16666667, 1)
+        i = i + 1
+    }
+    let s_samp = sampled.summarize()
+    assert(s_samp.total_seen == 1600 && s_samp.sampled_events == 100 && s_samp.retained_records == 100 && s_samp.dropped_events == 0)
+
+    // 4. Dynamic toggle disabled -> enabled
+    off.set_enabled(true)
+    assert(off.is_enabled())
+    off.record_reactive_flush(42, 3, 1, 7)
+    let s_dyn = off.summarize()
+    assert(s_dyn.retained_records == 1 && s_dyn.reactive_flushes == 1)
+}

@@ -34,6 +34,150 @@ import x.pal.sys.{
 }
 
 pub const MAX_VIRTUAL_ROW_QUERY_ROWS: u32 = 256
+pub const MAX_AX_TREE_DEPTH: i64 = 128
+pub const MAX_AX_TREE_NODES: i64 = 16384
+pub const MAX_DIRTY_DIAGNOSTIC_ENTRIES: i64 = 4096
+
+fn u64_saturating_add(a: u64, b: u64) -> u64 {
+    let sum = a.wrapping_add(b)
+    if sum < a { return 18446744073709551615 }
+    return sum
+}
+
+fn is_finite_f64_dom(v: f64) -> bool {
+    return v == v && (v - v == 0.0)
+}
+
+/// Iterative (zero-recursion), cycle-safe, depth-bounded AX tree projection.
+/// Guarantees stack safety for arbitrarily deep trees and ensures truncated
+/// boundary nodes emit consistent `childIds` referencing only included nodes.
+pub fn project_ax_tree_json(
+    nodes: []DevSceneNodeSnapshot,
+    max_depth_in: i64,
+    mut protected_instances: HashMap[String, bool],
+    mut protected_nodes: HashMap[i64, bool],
+) -> String {
+    let n_cnt = nodes.len()
+    if n_cnt == 0 {
+        return "{\"nodes\":[]}"
+    }
+    let effective_depth = if max_depth_in < 0 || max_depth_in > MAX_AX_TREE_DEPTH {
+        MAX_AX_TREE_DEPTH
+    } else {
+        max_depth_in
+    }
+    let mut id_to_idx = HashMap[i64, i64].new()
+    let mut i: i64 = 0
+    while i < n_cnt {
+        let bid = nodes[i].backend_node_id
+        if !id_to_idx.contains(bid) {
+            let _ = id_to_idx.insert(bid, i)
+        }
+        i = i + 1
+    }
+
+    // Explicit BFS queue (node_idx, depth) — zero call-stack recursion.
+    let mut q_idx = Vec[i64].new()
+    let mut q_depth = Vec[i64].new()
+    let mut visited = HashMap[i64, bool].new()
+    let mut included_bids = HashMap[i64, bool].new()
+    let mut order = Vec[i64].new()
+
+    // Enqueue all root nodes (parent == 0 or parent not in snapshot).
+    i = 0
+    while i < n_cnt {
+        let pbid = nodes[i].parent_backend_node_id
+        if pbid == 0 || !id_to_idx.contains(pbid) {
+            if !visited.contains(i) && order.len() < MAX_AX_TREE_NODES {
+                let _ = visited.insert(i, true)
+                let _ = included_bids.insert(nodes[i].backend_node_id, true)
+                q_idx.push(i)
+                q_depth.push(0)
+                order.push(i)
+            }
+        }
+        i = i + 1
+    }
+    // Fallback for purely cyclic graphs with no root.
+    if order.len() == 0 {
+        let _ = visited.insert(0, true)
+        let _ = included_bids.insert(nodes[0].backend_node_id, true)
+        q_idx.push(0)
+        q_depth.push(0)
+        order.push(0)
+    }
+
+    let mut head: i64 = 0
+    while head < q_idx.len() && order.len() < MAX_AX_TREE_NODES {
+        let cur_idx = q_idx.index_get(head)
+        let cur_depth = q_depth.index_get(head)
+        head = head + 1
+        if cur_depth < effective_depth {
+            let c_cnt = nodes[cur_idx].child_backend_node_ids.len()
+            let mut ci: i64 = 0
+            while ci < c_cnt && order.len() < MAX_AX_TREE_NODES {
+                let cbid = nodes[cur_idx].child_backend_node_ids.index_get(ci)
+                if id_to_idx.contains(cbid) {
+                    let cidx = id_to_idx.index_get(cbid)
+                    if cidx >= 0 && cidx < n_cnt && !visited.contains(cidx) {
+                        let _ = visited.insert(cidx, true)
+                        let _ = included_bids.insert(nodes[cidx].backend_node_id, true)
+                        q_idx.push(cidx)
+                        q_depth.push(cur_depth + 1)
+                        order.push(cidx)
+                    }
+                }
+                ci = ci + 1
+            }
+        }
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"nodes\":[")
+    let mut oi: i64 = 0
+    while oi < order.len() {
+        if oi > 0 { sb_byte(b, 44) }
+        let nidx = order.index_get(oi)
+        let redacted = should_redact_node(nodes, nidx, mut protected_instances, mut protected_nodes)
+        let safe_val = if redacted { "[REDACTED]" } else { nodes[nidx].value }
+        let bid = nodes[nidx].backend_node_id
+        sb_str(b, "{\"nodeId\":\"ax_")
+        sb_i64(b, bid)
+        sb_str(b, "\",\"ignored\":false,\"role\":{\"type\":\"role\",\"value\":")
+        append_json_escaped(b, nodes[nidx].role)
+        sb_str(b, "},\"name\":{\"type\":\"computedString\",\"value\":")
+        append_json_escaped(b, nodes[nidx].name)
+        sb_str(b, "},\"value\":{\"type\":\"string\",\"value\":")
+        append_json_escaped(b, safe_val)
+        sb_str(b, "},\"properties\":[{\"name\":\"disabled\",\"value\":{\"type\":\"booleanOrUndefined\",\"value\":")
+        sb_str(b, if !nodes[nidx].enabled { "true" } else { "false" })
+        sb_str(b, "}},{\"name\":\"focused\",\"value\":{\"type\":\"booleanOrUndefined\",\"value\":")
+        sb_str(b, if nodes[nidx].focused { "true" } else { "false" })
+        if redacted {
+            sb_str(b, "}},{\"name\":\"redacted\",\"value\":{\"type\":\"booleanOrUndefined\",\"value\":true")
+        }
+        sb_str(b, "}}],\"backendDOMNodeId\":")
+        sb_i64(b, bid)
+        sb_str(b, ",\"childIds\":[")
+        let mut first_child = true
+        let mut ci: i64 = 0
+        while ci < nodes[nidx].child_backend_node_ids.len() {
+            let cbid = nodes[nidx].child_backend_node_ids.index_get(ci)
+            if included_bids.contains(cbid) {
+                if !first_child { sb_byte(b, 44) }
+                first_child = false
+                sb_str(b, "\"ax_")
+                sb_i64(b, cbid)
+                sb_byte(b, 34)
+            }
+            ci = ci + 1
+        }
+        sb_str(b, "]}")
+        oi = oi + 1
+    }
+    sb_str(b, "]}")
+    return sb_finish(b)
+}
 
 
 
@@ -460,7 +604,7 @@ impl CdpHandlersCell {
                 )
             }
             let mut scale = ctx.doc.f64_or(ctx.doc.at(p, "deviceScaleFactor"), 1.0)
-            if scale <= 0.0 { scale = 1.0 }
+            if !is_finite_f64_dom(scale) || !(scale > 0.0) || scale > 16.0 { scale = 1.0 }
             let box = compute_viewport_clipped_box(snapshot.as_slice(), nidx, vw, vh, scale)
             if !box.in_clip {
                 return cdp_err(
@@ -502,19 +646,17 @@ impl CdpHandlersCell {
         }
 
         if ctx.method == "Accessibility.getFullAXTree" {
-            let b = sb_new()
-            sb_str(b, "{\"nodes\":[")
-            let n_cnt = snapshot.len()
-            let mut i: i64 = 0
-            while i < n_cnt {
-                if i > 0 { sb_byte(b, 44) }
-                {
-                    write_ax_node_json(b, snapshot.as_slice(), i, mut self.protected_instance_ids, mut self.protected_backend_node_ids)
-                }
-                i = i + 1
+            let depth = if ctx.doc.is_obj(ctx.params_idx) && ctx.doc.is_num(ctx.doc.at(ctx.params_idx, "depth")) {
+                ctx.doc.i64_or(ctx.doc.at(ctx.params_idx, "depth"), -1)
+            } else {
+                -1
             }
-            sb_str(b, "]}")
-            return cdp_ok(sb_finish(b))
+            return cdp_ok(project_ax_tree_json(
+                snapshot.as_slice(),
+                depth,
+                mut self.protected_instance_ids,
+                mut self.protected_backend_node_ids,
+            ))
         }
 
         if ctx.method == "Accessibility.getPartialAXTree" {
@@ -688,6 +830,9 @@ impl CdpHandlersCell {
             let ab_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "atlasBytes"), 0))
             let bb_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "bufferBytes"), 0))
             let cid_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "lastChangeId"), 0))
+            if self.dirty_entries.len() >= MAX_DIRTY_DIAGNOSTIC_ENTRIES {
+                let _ = self.dirty_entries.remove(0)
+            }
             self.dirty_entries.push(DirtyComponentDiagnosticEntry {
                 backend_node_id: ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0),
                 instance_id: ctx.doc.str_val(ctx.doc.at(p, "instanceId")),
@@ -710,6 +855,17 @@ impl CdpHandlersCell {
                 )
             }
             let dom_nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let mut dom_index = HashMap[i64, i64].new()
+            {
+                let mut di_init: i64 = 0
+                while di_init < dom_nodes.len() {
+                    let dbid = dom_nodes.as_slice()[di_init].backend_node_id
+                    if !dom_index.contains(dbid) {
+                        let _ = dom_index.insert(dbid, di_init)
+                    }
+                    di_init = di_init + 1
+                }
+            }
             let mut slowest_id: i64 = 0
             let mut slowest_change_id: u64 = 0
             let mut slowest_us: u64 = 0
@@ -720,13 +876,13 @@ impl CdpHandlersCell {
             while i < self.dirty_entries.len() {
                 if i > 0 { sb_byte(eb, 44) }
                 let e = self.dirty_entries.index_get(i)
-                let tot_us = e.cpu_layout_us + e.cpu_raster_us + e.gpu_pass_us
+                let tot_us = u64_saturating_add(u64_saturating_add(e.cpu_layout_us, e.cpu_raster_us), e.gpu_pass_us)
                 if i == 0 || tot_us > slowest_us {
                     slowest_us = tot_us
                     slowest_id = e.backend_node_id
                     slowest_change_id = e.last_change_id
                 }
-                total_bytes = total_bytes + e.atlas_bytes + e.buffer_bytes
+                total_bytes = u64_saturating_add(total_bytes, u64_saturating_add(e.atlas_bytes, e.buffer_bytes))
                 sb_str(eb, "{\"backendNodeId\":")
                 sb_i64(eb, e.backend_node_id)
                 sb_str(eb, ",\"instanceId\":")
@@ -750,9 +906,9 @@ impl CdpHandlersCell {
                 sb_str(eb, ",\"bufferBytes\":")
                 sb_str(eb, u64_to_str(e.buffer_bytes))
                 let mut prov_found = false
-                let mut di: i64 = 0
-                while di < dom_nodes.as_slice().len() {
-                    if dom_nodes.as_slice()[di].backend_node_id == e.backend_node_id && dom_nodes.as_slice()[di].provenance.resolved &&
+                if dom_index.contains(e.backend_node_id) {
+                    let di = dom_index.index_get(e.backend_node_id)
+                    if di >= 0 && di < dom_nodes.as_slice().len() && dom_nodes.as_slice()[di].provenance.resolved &&
                        !should_redact_node(dom_nodes.as_slice(), di, mut self.protected_instance_ids, mut self.protected_backend_node_ids) {
                         sb_str(eb, ",\"provenance\":{\"precision\":\"node\",\"span_precision\":\"exact\",\"file\":")
                         append_json_escaped(eb, dom_nodes.as_slice()[di].provenance.relative_file)
@@ -762,9 +918,7 @@ impl CdpHandlersCell {
                         sb_str(eb, u32_to_str(dom_nodes.as_slice()[di].provenance.column))
                         sb_byte(eb, 125)
                         prov_found = true
-                        break
                     }
-                    di = di + 1
                 }
                 if !prov_found {
                     sb_str(eb, ",\"provenance\":{\"precision\":\"file\",\"span_precision\":\"fallback\"}")

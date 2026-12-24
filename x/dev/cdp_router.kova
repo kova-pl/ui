@@ -15,9 +15,11 @@ import x.dev.dev_session.{
     HostMessageEnvelope, WindowKind, WindowTarget, parse_window_kind, window_kind_name,
 }
 import x.dev.ws_http.{
-    JDoc, append_json_escaped, i64_to_str, jdoc_parse, json_quote, str_find, str_starts_with,
-    u64_to_str,
+    JDoc, J_NULL, append_json_escaped, i64_to_str, jdoc_parse, json_quote, str_find,
+    str_starts_with, u64_to_str,
 }
+
+pub const CDP_MAX_RPC_BYTES: i64 = 16777216
 import x.pal.sys.{slice_bytes_exact, sb_byte, sb_finish, sb_i64, sb_new, sb_str}
 
 pub struct CdpOutboundEvent {
@@ -119,13 +121,14 @@ pub fn cdp_err_with_events(code: i32, msg: String, move events: Vec[CdpOutboundE
 }
 
 pub fn format_rpc_result(id_raw: String, session_id: String, result_obj_json: String) -> String {
+    if byte_len(session_id) == 0 {
+        return "{\"id\":" + id_raw + ",\"result\":" + result_obj_json + "}"
+    }
     let b = sb_new()
     sb_str(b, "{\"id\":")
     sb_str(b, id_raw)
-    if byte_len(session_id) > 0 {
-        sb_str(b, ",\"sessionId\":")
-        append_json_escaped(b, session_id)
-    }
+    sb_str(b, ",\"sessionId\":")
+    append_json_escaped(b, session_id)
     sb_str(b, ",\"result\":")
     sb_str(b, result_obj_json)
     sb_byte(b, 125)
@@ -236,6 +239,9 @@ struct CdpRouterCell {
     retired_targets: HashMap[String, bool],
     domain_handlers: Vec[DomainHandlerEntry],
     detach_listeners: Vec[DetachListenerEntry],
+    cached_version_gen: u64,
+    cached_version_run_id: String,
+    cached_version_json: String,
 }
 
 pub struct CdpRouter {
@@ -257,6 +263,9 @@ pub fn cdp_router_new(session: DevSession) -> CdpRouter {
         retired_targets: HashMap[String, bool].new(),
         domain_handlers: Vec[DomainHandlerEntry].new(),
         detach_listeners: Vec[DetachListenerEntry].new(),
+        cached_version_gen: 0,
+        cached_version_run_id: "",
+        cached_version_json: "",
     }
     return CdpRouter { session: session, state: Mutex[Option[CdpRouterCell]].new(Some(move state)) }
 }
@@ -985,6 +994,9 @@ impl CdpRouter {
         }
 
         {
+            st.cached_version_gen = 0
+            st.cached_version_run_id = ""
+            st.cached_version_json = ""
             st.target_controllers.clear()
             let mut si: i64 = 0
             while si < st.sessions.len() {
@@ -1079,6 +1091,9 @@ impl CdpRouter {
             }
         }
         {
+            st.cached_version_gen = 0
+            st.cached_version_run_id = ""
+            st.cached_version_json = ""
             st.target_controllers.clear()
             st.sessions.clear()
         }
@@ -1102,6 +1117,13 @@ impl CdpRouter {
             }
         }
 
+        if byte_len(raw_json) > CDP_MAX_RPC_BYTES {
+            self.restore(move st)
+            return CdpWireBatch {
+                reply: format_rpc_error("null", "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: JSON-RPC payload exceeds maximum size"),
+                events: move events,
+            }
+        }
         let doc = match jdoc_parse(raw_json) {
             Ok(move d) => d,
             Err(ex) => {
@@ -1138,7 +1160,22 @@ impl CdpRouter {
             }
         }
         let params_idx = doc.at(doc.root, "params")
-        let mut session_id = doc.str_val(doc.at(doc.root, "sessionId"))
+        if params_idx >= 0 && !doc.is_obj(params_idx) && doc.kind(params_idx) != J_NULL {
+            self.restore(move st)
+            return CdpWireBatch {
+                reply: format_rpc_error(id_raw, "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: params must be a JSON object"),
+                events: move events,
+            }
+        }
+        let sid_idx = doc.at(doc.root, "sessionId")
+        if sid_idx >= 0 && !doc.is_str(sid_idx) && doc.kind(sid_idx) != J_NULL {
+            self.restore(move st)
+            return CdpWireBatch {
+                reply: format_rpc_error(id_raw, "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: sessionId must be a string"),
+                events: move events,
+            }
+        }
+        let mut session_id = doc.str_val(sid_idx)
         let def_sid = st.default_session(cidx)
         if byte_len(session_id) == 0 && byte_len(def_sid) > 0 &&
            !str_starts_with(method, "Target.") && !str_starts_with(method, "Browser.") {
@@ -1196,12 +1233,22 @@ impl CdpRouter {
 
         // --- Browser.getVersion ---
         if method == "Browser.getVersion" {
-            let caps = self.session.capabilities()
-            let res = "{\"protocolVersion\":" + json_quote(caps.protocol_version) +
-                      ",\"product\":" + json_quote(caps.product) +
-                      ",\"revision\":" + json_quote(cfg.source_revision) +
-                      ",\"userAgent\":" + json_quote(caps.product) +
-                      ",\"jsVersion\":\"\"}"
+            let res = if st.cached_version_gen == pgen &&
+                         st.cached_version_run_id == cfg.application_run_id &&
+                         byte_len(st.cached_version_json) > 0 {
+                st.cached_version_json
+            } else {
+                let caps = self.session.capabilities()
+                let built = "{\"protocolVersion\":" + json_quote(caps.protocol_version) +
+                            ",\"product\":" + json_quote(caps.product) +
+                            ",\"revision\":" + json_quote(cfg.source_revision) +
+                            ",\"userAgent\":" + json_quote(caps.product) +
+                            ",\"jsVersion\":\"\"}"
+                st.cached_version_gen = pgen
+                st.cached_version_run_id = cfg.application_run_id
+                st.cached_version_json = built
+                built
+            }
             self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, res),
@@ -1553,25 +1600,21 @@ impl CdpRouter {
             }
         }
 
-        let handlers_copy = st.domain_handlers.clone()
-        self.restore(move st)
-
         // --- Registered downstream domain handlers (LIFO per domain) ---
         let dot = str_find(method, ".", 0)
         if dot > 0 {
             let domain = slice_bytes_exact(method, 0, dot)
-            let mut any_for_domain = false
-            {
-                let mut hi: i64 = 0
-                while hi < handlers_copy.len() {
-                    if handlers_copy.index_get(hi).domain_prefix == domain {
-                        any_for_domain = true
-                        break
-                    }
-                    hi = hi + 1
+            let mut matched = Vec[DomainHandlerEntry].new()
+            let mut hi: i64 = 0
+            while hi < st.domain_handlers.len() {
+                let entry = st.domain_handlers.index_get(hi)
+                if entry.domain_prefix == domain {
+                    matched.push(entry)
                 }
+                hi = hi + 1
             }
-            if any_for_domain {
+            self.restore(move st)
+            if matched.len() > 0 {
                 if !has_active_session {
                     return CdpWireBatch {
                         reply: format_rpc_error(
@@ -1592,29 +1635,29 @@ impl CdpRouter {
                     doc: move doc,
                     params_idx: params_idx,
                 }
-                let mut r = handlers_copy.len() - 1
+                let mut r = matched.len() - 1
                 while r >= 0 {
-                    let entry = handlers_copy.index_get(r)
-                    if entry.domain_prefix == domain {
-                        let mut dres = match entry.handler {
-                            .Function(f) => f(self.session, self, ctx),
-                            .Suite(binding, f) => f(binding, domain, ctx),
+                    let entry = matched.index_get(r)
+                    let mut dres = match entry.handler {
+                        .Function(f) => f(self.session, self, ctx),
+                        .Suite(binding, f) => f(binding, domain, ctx),
+                    }
+                    if dres.handled {
+                        let reply_s = if dres.ok {
+                            format_rpc_result(id_raw, session_id, dres.result_json)
+                        } else {
+                            format_rpc_error(id_raw, session_id, dres.error_code, dres.error_message)
                         }
-                        if dres.handled {
-                            let reply_s = if dres.ok {
-                                format_rpc_result(id_raw, session_id, dres.result_json)
-                            } else {
-                                format_rpc_error(id_raw, session_id, dres.error_code, dres.error_message)
-                            }
-                            return CdpWireBatch {
-                                reply: reply_s,
-                                events: move dres.events,
-                            }
+                        return CdpWireBatch {
+                            reply: reply_s,
+                            events: move dres.events,
                         }
                     }
                     r = r - 1
                 }
             }
+        } else {
+            self.restore(move st)
         }
 
         return CdpWireBatch {
