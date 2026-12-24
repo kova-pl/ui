@@ -22,12 +22,23 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" ${_kova_gtk4_default})
 option(KOVA_UI_ENABLE_WEBP "Enable WebP image encode/decode support via libwebp" ON)
-find_program(KOVA_UI_CARGO_BIN NAMES cargo DOC "Path to Cargo for building third_party/taffy_c_abi")
+option(KOVA_UI_ENABLE_IMAGE_CODECS "Enable backend-agnostic image codecs C99 backend (kova_ui_image_backend)" ON)
+find_program(KOVA_UI_CARGO_BIN NAMES cargo DOC "Path to Cargo for building Rust C ABI static libraries")
 set(_kova_taffy_default OFF)
 if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.toml")
     set(_kova_taffy_default ON)
 endif()
 option(KOVA_UI_ENABLE_TAFFY "Build and expose the Rust Taffy C ABI static library (kova_taffy_c_abi)" ${_kova_taffy_default})
+set(_kova_svg_default OFF)
+if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/native/svg_backend/Cargo.toml")
+    set(_kova_svg_default ON)
+endif()
+option(KOVA_UI_ENABLE_SVG "Build and expose the Rust SVG rasterizer C ABI static library (kova_ui_svg_backend)" ${_kova_svg_default})
+set(_kova_i18n_native_default OFF)
+if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.toml")
+    set(_kova_i18n_native_default ON)
+endif()
+option(KOVA_UI_ENABLE_I18N_NATIVE "Build and expose the Rust i18n C ABI static library (kova_ui_i18n_backend)" ${_kova_i18n_native_default})
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -220,6 +231,90 @@ if(KOVA_UI_ENABLE_TAFFY)
     endif()
 endif()
 
+# Tier 2B: Backend-agnostic SVG rasterizer static library (`native/svg_backend` or C99 stub).
+if(KOVA_UI_ENABLE_SVG)
+    if(NOT KOVA_UI_CARGO_BIN)
+        message(FATAL_ERROR "KOVA_UI_ENABLE_SVG is ON, but cargo was not found on PATH.")
+    endif()
+    set(KOVA_SVG_MANIFEST "${PROJECT_SOURCE_DIR}/native/svg_backend/Cargo.toml")
+    if(MSVC)
+        set(KOVA_SVG_LIB_PATH "${PROJECT_SOURCE_DIR}/native/svg_backend/target/release/kova_ui_svg_backend.lib")
+    else()
+        set(KOVA_SVG_LIB_PATH "${PROJECT_SOURCE_DIR}/native/svg_backend/target/release/libkova_ui_svg_backend.a")
+    endif()
+    add_custom_command(
+        OUTPUT "${KOVA_SVG_LIB_PATH}"
+        COMMAND "${KOVA_UI_CARGO_BIN}" build --release --manifest-path "${KOVA_SVG_MANIFEST}"
+        DEPENDS
+            "${KOVA_SVG_MANIFEST}"
+            "${PROJECT_SOURCE_DIR}/native/svg_backend/Cargo.lock"
+            "${PROJECT_SOURCE_DIR}/native/svg_backend/src/lib.rs"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Building Rust SVG C ABI static library (kova_ui_svg_backend)"
+        VERBATIM)
+    add_custom_target(kova_ui_svg_backend_build ALL DEPENDS "${KOVA_SVG_LIB_PATH}")
+    add_library(kova_ui_svg_backend STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_ui_svg_backend PROPERTIES
+        IMPORTED_LOCATION "${KOVA_SVG_LIB_PATH}")
+    add_dependencies(kova_ui_svg_backend kova_ui_svg_backend_build)
+    if(WIN32)
+        set_target_properties(kova_ui_svg_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
+    elseif(APPLE)
+        set_target_properties(kova_ui_svg_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread")
+    elseif(UNIX)
+        set_target_properties(kova_ui_svg_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread;dl")
+    endif()
+else()
+    add_library(kova_ui_svg_backend STATIC pal/kova_ui_svg_stub.c)
+    target_include_directories(kova_ui_svg_backend PUBLIC "${PROJECT_SOURCE_DIR}")
+    set_target_properties(kova_ui_svg_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# Tier 2B: Backend-agnostic modern i18n static library (`native/i18n_backend` or C99 stub).
+if(KOVA_UI_ENABLE_I18N_NATIVE)
+    if(NOT KOVA_UI_CARGO_BIN)
+        message(FATAL_ERROR "KOVA_UI_ENABLE_I18N_NATIVE is ON, but cargo was not found on PATH.")
+    endif()
+    set(KOVA_I18N_MANIFEST "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.toml")
+    if(MSVC)
+        set(KOVA_I18N_LIB_PATH "${PROJECT_SOURCE_DIR}/native/i18n_backend/target/release/kova_ui_i18n_backend.lib")
+    else()
+        set(KOVA_I18N_LIB_PATH "${PROJECT_SOURCE_DIR}/native/i18n_backend/target/release/libkova_ui_i18n_backend.a")
+    endif()
+    add_custom_command(
+        OUTPUT "${KOVA_I18N_LIB_PATH}"
+        COMMAND "${KOVA_UI_CARGO_BIN}" build --release --manifest-path "${KOVA_I18N_MANIFEST}"
+        DEPENDS
+            "${KOVA_I18N_MANIFEST}"
+            "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.lock"
+            "${PROJECT_SOURCE_DIR}/native/i18n_backend/src/lib.rs"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Building Rust i18n C ABI static library (kova_ui_i18n_backend)"
+        VERBATIM)
+    add_custom_target(kova_ui_i18n_backend_build ALL DEPENDS "${KOVA_I18N_LIB_PATH}")
+    add_library(kova_ui_i18n_backend STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_ui_i18n_backend PROPERTIES
+        IMPORTED_LOCATION "${KOVA_I18N_LIB_PATH}")
+    add_dependencies(kova_ui_i18n_backend kova_ui_i18n_backend_build)
+    if(WIN32)
+        set_target_properties(kova_ui_i18n_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
+    elseif(APPLE)
+        set_target_properties(kova_ui_i18n_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread")
+    elseif(UNIX)
+        set_target_properties(kova_ui_i18n_backend PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread;dl")
+    endif()
+else()
+    add_library(kova_ui_i18n_backend STATIC pal/kova_ui_i18n_stub.c)
+    target_include_directories(kova_ui_i18n_backend PUBLIC "${PROJECT_SOURCE_DIR}")
+    set_target_properties(kova_ui_i18n_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
 set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cg cairo)
 
@@ -311,6 +406,64 @@ else()
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_HAS_WEBP=0)
 endif()
 set_target_properties(kova_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Tier 2B: Pure C99 backend-agnostic image codecs static library (`pal/kova_ui_image_backend.c`).
+set(KOVA_UI_IMAGE_BACKEND_LINK_LIBS "")
+if(KOVA_UI_ENABLE_IMAGE_CODECS)
+    add_library(kova_ui_image_backend STATIC pal/kova_ui_image_backend.c)
+    target_include_directories(kova_ui_image_backend PUBLIC "${PROJECT_SOURCE_DIR}")
+    set_target_properties(kova_ui_image_backend PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    if(NOT PkgConfig_FOUND)
+        find_package(PkgConfig QUIET)
+    endif()
+    set(KOVA_UI_IMAGE_HAS_PNG OFF)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KOVA_IMG_SPNG QUIET IMPORTED_TARGET spng>=0.7)
+        if(NOT KOVA_IMG_SPNG_FOUND)
+            pkg_check_modules(KOVA_IMG_SPNG QUIET IMPORTED_TARGET libspng>=0.7)
+        endif()
+        if(KOVA_IMG_SPNG_FOUND)
+            target_compile_definitions(kova_ui_image_backend PRIVATE KOVA_UI_IMG_HAS_SPNG=1)
+            target_link_libraries(kova_ui_image_backend PRIVATE PkgConfig::KOVA_IMG_SPNG)
+            list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS ${KOVA_IMG_SPNG_LINK_LIBRARIES})
+            set(KOVA_UI_IMAGE_HAS_PNG ON)
+        endif()
+    endif()
+    if(NOT KOVA_UI_IMAGE_HAS_PNG AND TARGET PNG::PNG)
+        target_compile_definitions(kova_ui_image_backend PRIVATE KOVA_UI_IMG_HAS_LIBPNG=1)
+        target_link_libraries(kova_ui_image_backend PRIVATE PNG::PNG)
+        list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS "$<TARGET_FILE:PNG::PNG>")
+        if(ZLIB_FOUND AND TARGET ZLIB::ZLIB)
+            list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS "$<TARGET_FILE:ZLIB::ZLIB>")
+        endif()
+        set(KOVA_UI_IMAGE_HAS_PNG ON)
+    endif()
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KOVA_IMG_TURBOJPEG QUIET IMPORTED_TARGET libturbojpeg)
+        if(KOVA_IMG_TURBOJPEG_FOUND)
+            target_compile_definitions(kova_ui_image_backend PRIVATE KOVA_UI_IMG_HAS_TURBOJPEG=1)
+            target_link_libraries(kova_ui_image_backend PRIVATE PkgConfig::KOVA_IMG_TURBOJPEG)
+            list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS ${KOVA_IMG_TURBOJPEG_LINK_LIBRARIES})
+        endif()
+        if(KOVA_UI_ENABLE_WEBP AND TARGET PkgConfig::KOVA_WEBP)
+            target_compile_definitions(kova_ui_image_backend PRIVATE KOVA_UI_IMG_HAS_WEBP=1)
+            target_link_libraries(kova_ui_image_backend PRIVATE PkgConfig::KOVA_WEBP)
+            list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS ${KOVA_WEBP_LINK_LIBRARIES})
+        endif()
+        pkg_check_modules(KOVA_IMG_DAV1D QUIET IMPORTED_TARGET dav1d)
+        if(KOVA_IMG_DAV1D_FOUND)
+            target_compile_definitions(kova_ui_image_backend PRIVATE KOVA_UI_IMG_HAS_DAV1D=1)
+            target_link_libraries(kova_ui_image_backend PRIVATE PkgConfig::KOVA_IMG_DAV1D)
+            list(APPEND KOVA_UI_IMAGE_BACKEND_LINK_LIBS ${KOVA_IMG_DAV1D_LINK_LIBRARIES})
+        endif()
+    endif()
+    if(UNIX)
+        target_link_libraries(kova_ui_image_backend PRIVATE m)
+    endif()
+endif()
 
 include("${PROJECT_SOURCE_DIR}/cmake/KovaUiHosts.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/KovaDesktopSdk.cmake")

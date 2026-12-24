@@ -1,0 +1,208 @@
+//! Backend-agnostic vector SVG rasterizer facade for Kova UI.
+//!
+//! Parses SVG documents into an owned RAII handle (`SvgDocument`) and
+//! rasterizes them into tightly packed straight RGBA8 `DecodedImage` buffers
+//! over a private C ABI seam so the underlying engine can be swapped with zero
+//! user code changes.
+
+package x.ui.svg
+
+import std.bytes.{Bytes}
+import x.ui.image.{DecodedImage, PixelFormat}
+
+/// Errors returned by SVG parsing and rasterization.
+@derive(Eq, Clone, Debug)
+pub enum SvgErr {
+    InvalidData,
+    InvalidDimensions,
+    RenderFailed,
+    OutOfMemory,
+    Unavailable,
+}
+
+/// Owned, RAII-managed parsed vector SVG document.
+@unique
+pub struct SvgDocument {
+    handle: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Private C ABI seam (`pal/kova_ui_svg_abi.h`)
+// ---------------------------------------------------------------------------
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_svg_parse(
+    data: *const u8,
+    len: usize,
+    out_doc: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_svg_get_size(
+    doc: usize,
+    out_width: *mut f32,
+    out_height: *mut f32,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_svg_render_rgba(
+    doc: usize,
+    width: u32,
+    height: u32,
+    out_pixels: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_svg_free(doc: usize) -> void
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_svg_free_pixels(pixels: *mut u8, len: usize) -> void
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
+
+@pure
+fn map_svg_err(code: i32) -> SvgErr {
+    if code == -1 { return SvgErr.InvalidData }
+    if code == -2 { return SvgErr.InvalidDimensions }
+    if code == -3 { return SvgErr.RenderFailed }
+    if code == -4 { return SvgErr.OutOfMemory }
+    if code == -5 { return SvgErr.Unavailable }
+    return SvgErr.RenderFailed
+}
+
+impl Drop for SvgDocument {
+    fn drop(move self) -> void {
+        let SvgDocument { handle: h } = move self
+        drop_svg_handle(h)
+    }
+}
+
+@cfg(target_family: "native")
+fn drop_svg_handle(h: usize) -> void {
+    if h != 0 {
+        unsafe { kova_ui_svg_free(h) }
+    }
+}
+
+@cfg(target_family: "wasm")
+fn drop_svg_handle(_h: usize) -> void {}
+
+impl SvgDocument {
+    /// Parses UTF-8 SVG bytes into an owned `SvgDocument`.
+    @cfg(target_family: "native")
+    @io
+    pub fn parse(data: []u8) -> Result[SvgDocument, SvgErr] {
+        if data.len() == 0 {
+            return Err(SvgErr.InvalidData)
+        }
+        let mut handle_slot: [1]usize = [0]
+        let data_ptr = unsafe { ptr.from_addr[*const u8](builtin.addr(data.as_ptr())) }
+        let data_len = builtin.lossy_to[usize](data.len())
+        let out_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(handle_slot[0..1].as_ptr())) }
+        let rc = unsafe { kova_ui_svg_parse(data_ptr, data_len, out_ptr) }
+        if rc != 0 {
+            return Err(map_svg_err(rc))
+        }
+        if handle_slot[0] == 0 {
+            return Err(SvgErr.InvalidData)
+        }
+        return Ok(SvgDocument { handle: handle_slot[0] })
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn parse(_data: []u8) -> Result[SvgDocument, SvgErr] {
+        return Err(SvgErr.Unavailable)
+    }
+
+    /// Returns the intrinsic `(width, height)` viewport dimensions of the SVG document.
+    @cfg(target_family: "native")
+    @io
+    pub fn size(self) -> (f32, f32) {
+        if self.handle == 0 {
+            return (0.0, 0.0)
+        }
+        let mut w_slot: [1]f32 = [0.0]
+        let mut h_slot: [1]f32 = [0.0]
+        let w_ptr = unsafe { ptr.from_addr[*mut f32](builtin.addr(w_slot[0..1].as_ptr())) }
+        let h_ptr = unsafe { ptr.from_addr[*mut f32](builtin.addr(h_slot[0..1].as_ptr())) }
+        let rc = unsafe { kova_ui_svg_get_size(self.handle, w_ptr, h_ptr) }
+        if rc != 0 {
+            return (0.0, 0.0)
+        }
+        return (w_slot[0], h_slot[0])
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn size(self) -> (f32, f32) {
+        return (0.0, 0.0)
+    }
+
+    /// Rasterizes the document at `width x height` into a tightly packed straight
+    /// RGBA8 `DecodedImage`.
+    @cfg(target_family: "native")
+    @io
+    pub fn render_rgba(self, width: u32, height: u32) -> Result[DecodedImage, SvgErr] {
+        if self.handle == 0 {
+            return Err(SvgErr.InvalidData)
+        }
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(SvgErr.InvalidDimensions)
+        }
+        let total_px = builtin.to[u64](width) * builtin.to[u64](height)
+        if total_px > 67108864 {
+            return Err(SvgErr.InvalidDimensions)
+        }
+
+        let mut pix_slot: [1]*mut u8 = [unsafe { ptr.from_addr[*mut u8](0) }]
+        let mut len_slot: [1]usize = [0]
+        let pix_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(pix_slot[0..1].as_ptr())) }
+        let len_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(len_slot[0..1].as_ptr())) }
+        let rc = unsafe { kova_ui_svg_render_rgba(self.handle, width, height, pix_out, len_out) }
+        if rc != 0 {
+            return Err(map_svg_err(rc))
+        }
+
+        let raw_ptr = pix_slot[0]
+        let raw_len = len_slot[0]
+        let n_i64 = builtin.lossy_to[i64](raw_len)
+        let expected = builtin.to[i64](width) * builtin.to[i64](height) * 4
+        if builtin.addr(raw_ptr) == 0 || n_i64 != expected {
+            unsafe { kova_ui_svg_free_pixels(raw_ptr, raw_len) }
+            return Err(SvgErr.RenderFailed)
+        }
+
+        let mut buf = Bytes.try_with_capacity(n_i64) catch {
+            unsafe { kova_ui_svg_free_pixels(raw_ptr, raw_len) }
+            return Err(SvgErr.OutOfMemory)
+        }
+        buf.resize(n_i64) catch {
+            unsafe { kova_ui_svg_free_pixels(raw_ptr, raw_len) }
+            return Err(SvgErr.OutOfMemory)
+        }
+        let src_const = unsafe { ptr.from_addr[*const u8](builtin.addr(raw_ptr)) }
+        let _ = unsafe { memcpy(buf.as_mut_ptr(), src_const, raw_len) }
+        unsafe { kova_ui_svg_free_pixels(raw_ptr, raw_len) }
+
+        let stride = width * 4
+        return match DecodedImage.new(width, height, stride, PixelFormat.Rgba8, move buf) {
+            Ok(move img) => Ok(move img),
+            Err(_) => Err(SvgErr.RenderFailed),
+        }
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn render_rgba(self, _width: u32, _height: u32) -> Result[DecodedImage, SvgErr] {
+        return Err(SvgErr.Unavailable)
+    }
+}
