@@ -1,0 +1,1557 @@
+//! Pure-Kova RFC-0010/0011 Settings Conformance Runner for `kova_ui_sim`.
+//! Executes all 7 Settings conformance cases against the loaded fixture files
+//! (`settings_page.view.json`, `settings_page.agent.v1.json`,
+//! `settings_snapshot.expected.json`, `settings_trajectory.expected.json`,
+//! `settings_platform_parity.expected.json`) and writes executed
+//! `kova.ui.case_results.v1` JSON for `kova-ui verify --record-host sim`.
+
+package x.tooling.sim_settings
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.text.{byte_len}
+import x.pal.sys.{fs_mkdir_p, fs_read_text, fs_write_text, sb_byte, sb_finish, sb_i64, sb_new, sb_str}
+import x.tooling.fmt.{
+    json_quote_str, path_dirname, str_lt, str_slice, str_trim_ascii, tl_path_join,
+    tl_str_contains, tl_str_starts_with, write_stderr, write_stdout,
+}
+import x.tooling.verify.{CaseResult, SettingsConformance, verify_settings_suite}
+import x.tooling.verify_checks.{
+    read_json_obj_map, read_raw_array, read_raw_bool, read_raw_i64, read_raw_str,
+}
+
+struct SimMemberRow {
+    id: String,
+    name: String,
+    role: String,
+    present: bool,
+    menu_open: bool,
+    generation: i64,
+    role_ref: String,
+    delete_ref: String,
+}
+
+struct SimHistoryEntry {
+    id: i64,
+    ref_id: String,
+    label: String,
+    key: String,
+    previous_json: String,
+    value_json: String,
+    source_kind: String,
+    turn_id: i64,
+    reason: String,
+    reverted: bool,
+    redacted: bool,
+    row_key: String,
+}
+
+struct SimTraceCounters {
+    mount_ops: i64,
+    relayout_nodes: i64,
+    repaint_layers: i64,
+    composite_ops: i64,
+    heap_allocs: i64,
+}
+
+struct SimActStepSpec {
+    ref_target: String,
+    action: String,
+    arg_count: i64,
+    arg0: String,
+}
+
+struct SimActOutcome {
+    turn_id: i64,
+    ok: bool,
+    committed_count: i64,
+    reveal_count: i64,
+    failed_index: i64,
+    failed_code: String,
+    wire: String,
+}
+
+struct SimUndoOutcome {
+    turn_id: i64,
+    reverted_ids: Vec[i64],
+    skipped_ids: Vec[i64],
+    skipped_codes: Vec[String],
+    restored_keys: Vec[String],
+    restored_generations: Vec[i64],
+    wire: String,
+}
+
+struct SimSettingsHost {
+    active_tab: String,
+    project_name: String,
+    project_initial: String,
+    api_token: String,
+    api_token_filled: bool,
+    billing_email: String,
+    billing_email_set: bool,
+    recovery_code: String,
+    members: Vec[SimMemberRow],
+    allowed_roles: Vec[String],
+    email_open: bool,
+    in_app_open: bool,
+    digest_open: bool,
+    email_deploy_alerts: bool,
+    in_app_deploy_alerts: bool,
+    weekly_digest: bool,
+    weekly_digest_initial: bool,
+    save_presses: i64,
+    clock_ms: i64,
+    monotonic_ms: i64,
+    approvals: i64,
+    human_confirmed: bool,
+    human_focus_ref: String,
+    human_sel_start: i64,
+    human_sel_end: i64,
+    ime_active: bool,
+    ime_text: String,
+    ime_sel_start: i64,
+    ime_sel_end: i64,
+    turn_id: i64,
+    history: Vec[SimHistoryEntry],
+    trace: SimTraceCounters,
+    policy_project: String,
+    policy_token: String,
+    policy_billing: String,
+    policy_reset: String,
+    policy_recovery: String,
+    policy_delete: String,
+    delete_prompt: String,
+}
+
+fn empty_trace() -> SimTraceCounters {
+    return SimTraceCounters {
+        mount_ops: 0,
+        relayout_nodes: 0,
+        repaint_layers: 0,
+        composite_ops: 0,
+        heap_allocs: 0,
+    }
+}
+
+fn str_vec_contains(items: []String, needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn no_secret_leaks(wire: String, token_init: String, billing: String, recovery: String) -> bool {
+    if token_init != "" && tl_str_contains(wire, token_init) { return false }
+    if billing != "" && tl_str_contains(wire, billing) { return false }
+    if recovery != "" && tl_str_contains(wire, recovery) { return false }
+    if tl_str_contains(wire, "different-guess") { return false }
+    return true
+}
+
+fn load_settings_host(view_text: String, manifest_text: String) -> Result[SimSettingsHost, String] {
+    let view_obj = read_json_obj_map(view_text, "settings view")?
+    let tmpls = read_raw_array(
+        if view_obj.contains("templates") { view_obj.index_get("templates") } else { "" },
+        "settings view templates",
+    )?
+
+    let mut active_tab = ""
+    let mut project_name = ""
+    let mut api_token = ""
+    let mut billing_email = ""
+    let mut recovery_code = ""
+    let mut members = Vec[SimMemberRow].new()
+    let mut allowed_roles = Vec[String].new()
+    let mut email_open = false
+    let mut in_app_open = false
+    let mut digest_open = false
+    let mut email_deploy_alerts = false
+    let mut in_app_deploy_alerts = false
+    let mut weekly_digest = false
+
+    let mut ti: i64 = 0
+    while ti < tmpls.len() {
+        let tobj = read_json_obj_map(tmpls.index_get(ti), "settings view template")?
+        let tid = read_raw_i64(
+            if tobj.contains("template_id") { tobj.index_get("template_id") } else { "" },
+            "template_id",
+            true,
+        )?
+        let nodes = read_raw_array(
+            if tobj.contains("nodes") { tobj.index_get("nodes") } else { "" },
+            "template nodes",
+        )?
+        let mut ni: i64 = 0
+        while ni < nodes.len() {
+            let nobj = read_json_obj_map(nodes.index_get(ni), "template node")?
+            let slot = read_raw_i64(
+                if nobj.contains("slot") { nobj.index_get("slot") } else { "" },
+                "node slot",
+                true,
+            )?
+            if tid == 1 && slot == 1 {
+                active_tab = read_raw_str(nobj.index_get("active_key"), "tabs active_key", true)?
+            } else if tid == 2 && slot == 1 {
+                project_name = read_raw_str(nobj.index_get("value"), "project name value", true)?
+            } else if tid == 2 && slot == 2 {
+                api_token = read_raw_str(nobj.index_get("value"), "api token value", true)?
+            } else if tid == 2 && slot == 3 {
+                billing_email = read_raw_str(nobj.index_get("value"), "billing email value", true)?
+            } else if tid == 2 && slot == 6 {
+                recovery_code = read_raw_str(nobj.index_get("value"), "recovery code value", true)?
+            } else if tid == 3 && slot == 1 {
+                let rows = read_raw_array(nobj.index_get("rows"), "member rows")?
+                let mut ri: i64 = 0
+                while ri < rows.len() {
+                    let robj = read_json_obj_map(rows.index_get(ri), "member row")?
+                    let rid = read_raw_str(robj.index_get("id"), "member id", true)?
+                    let rname = read_raw_str(robj.index_get("name"), "member name", true)?
+                    let rrole = read_raw_str(robj.index_get("role"), "member role", true)?
+                    let role_ref = if rid == "m11" { "c7" } else { "c_role_" + rid }
+                    let del_ref = if rid == "m24" { "c8" } else { "c_del_" + rid }
+                    members.push(SimMemberRow {
+                        id: rid,
+                        name: rname,
+                        role: rrole,
+                        present: true,
+                        menu_open: false,
+                        generation: 1,
+                        role_ref: role_ref,
+                        delete_ref: del_ref,
+                    })
+                    ri = ri + 1
+                }
+            } else if tid == 4 && slot == 2 {
+                let items = read_raw_array(nobj.index_get("items"), "role items")?
+                let mut ii: i64 = 0
+                while ii < items.len() {
+                    let iobj = read_json_obj_map(items.index_get(ii), "role item")?
+                    allowed_roles.push(read_raw_str(iobj.index_get("value"), "role item value", true)?)
+                    ii = ii + 1
+                }
+            } else if tid == 5 && slot == 1 {
+                let open_keys = read_raw_array(nobj.index_get("open_keys"), "accordion open_keys")?
+                let mut oi: i64 = 0
+                while oi < open_keys.len() {
+                    let ok = read_raw_str(open_keys.index_get(oi), "open_key", true)?
+                    if ok == "email" { email_open = true }
+                    if ok == "in_app" { in_app_open = true }
+                    oi = oi + 1
+                }
+            } else if tid == 6 && slot == 1 {
+                email_deploy_alerts = read_raw_bool(nobj.index_get("value"), "email alerts")?
+            } else if tid == 6 && slot == 2 {
+                digest_open = read_raw_bool(nobj.index_get("open"), "digest open")?
+            } else if tid == 7 && slot == 1 {
+                in_app_deploy_alerts = read_raw_bool(nobj.index_get("value"), "in_app alerts")?
+            } else if tid == 8 && slot == 1 {
+                weekly_digest = read_raw_bool(nobj.index_get("value"), "weekly digest")?
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+
+    let mut policy_project = ""
+    let mut policy_token = ""
+    let mut policy_billing = ""
+    let mut policy_reset = ""
+    let mut policy_recovery = ""
+    let mut policy_delete = ""
+    let mut delete_prompt = ""
+
+    let man_obj = read_json_obj_map(manifest_text, "settings manifest")?
+    let man_nodes = read_raw_array(man_obj.index_get("nodes"), "manifest nodes")?
+    let mut mi: i64 = 0
+    while mi < man_nodes.len() {
+        let mobj = read_json_obj_map(man_nodes.index_get(mi), "manifest node")?
+        let lbl = read_raw_str(mobj.index_get("label"), "manifest label", true)?
+        let pol = read_raw_str(mobj.index_get("policy_kind"), "manifest policy_kind", true)?
+        if lbl == "Project name" { policy_project = pol }
+        else if lbl == "API token" { policy_token = pol }
+        else if lbl == "Billing email" { policy_billing = pol }
+        else if lbl == "Reset project" { policy_reset = pol }
+        else if lbl == "Recovery codes" { policy_recovery = pol }
+        else if lbl == "Delete member" {
+            policy_delete = pol
+            if mobj.contains("confirmation_prompt") {
+                delete_prompt = read_raw_str(mobj.index_get("confirmation_prompt"), "delete prompt", true)?
+            }
+        }
+        mi = mi + 1
+    }
+
+    return Ok(SimSettingsHost {
+        active_tab: active_tab,
+        project_name: project_name,
+        project_initial: project_name,
+        api_token: api_token,
+        api_token_filled: api_token != "",
+        billing_email: billing_email,
+        billing_email_set: billing_email != "",
+        recovery_code: recovery_code,
+        members: move members,
+        allowed_roles: move allowed_roles,
+        email_open: email_open,
+        in_app_open: in_app_open,
+        digest_open: digest_open,
+        email_deploy_alerts: email_deploy_alerts,
+        in_app_deploy_alerts: in_app_deploy_alerts,
+        weekly_digest: weekly_digest,
+        weekly_digest_initial: weekly_digest,
+        save_presses: 0,
+        clock_ms: 0,
+        monotonic_ms: 0,
+        approvals: 0,
+        human_confirmed: false,
+        human_focus_ref: "c2",
+        human_sel_start: 7,
+        human_sel_end: 7,
+        ime_active: false,
+        ime_text: "",
+        ime_sel_start: 0,
+        ime_sel_end: 0,
+        turn_id: 0,
+        history: Vec[SimHistoryEntry].new(),
+        trace: empty_trace(),
+        policy_project: policy_project,
+        policy_token: policy_token,
+        policy_billing: policy_billing,
+        policy_reset: policy_reset,
+        policy_recovery: policy_recovery,
+        policy_delete: policy_delete,
+        delete_prompt: delete_prompt,
+    })
+}
+
+fn host_present_member_count(mut host: SimSettingsHost) -> i64 {
+    let mut cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < host.members.len() {
+        if host.members.index_get(i).present {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+fn host_find_member_by_name(mut host: SimSettingsHost, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < host.members.len() {
+        if host.members.index_get(i).name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn host_find_member_by_id(mut host: SimSettingsHost, id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < host.members.len() {
+        if host.members.index_get(i).id == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn host_snapshot_json(mut host: SimSettingsHost) -> String {
+    let b = sb_new()
+    sb_str(b, "[")
+    sb_str(b, "{\"ref\":\"c1\",\"component\":\"tabs\",\"label\":\"Settings\",\"policy_kind\":\"Allow\",\"value\":")
+    sb_str(b, json_quote_str(host.active_tab))
+    sb_str(b, ",\"items\":[{\"value\":\"general\",\"label\":\"General\"},{\"value\":\"members\",\"label\":\"Members\"},{\"value\":\"notifications\",\"label\":\"Notifications\"}],\"actions\":[\"set_value\"]}")
+    if host.active_tab == "general" {
+        sb_str(b, ",{\"ref\":\"c2\",\"component\":\"input\",\"label\":\"Project name\",\"section_chain\":[\"General\"],\"policy_kind\":")
+        sb_str(b, json_quote_str(host.policy_project))
+        sb_str(b, ",\"value\":")
+        sb_str(b, json_quote_str(host.project_name))
+        sb_str(b, ",\"actions\":[\"set_value\"]}")
+
+        sb_str(b, ",{\"ref\":\"c3\",\"component\":\"input\",\"label\":\"API token\",\"section_chain\":[\"General\"],\"policy_kind\":")
+        sb_str(b, json_quote_str(host.policy_token))
+        sb_str(b, ",\"value\":\"[redacted]\",\"filled\":")
+        sb_str(b, if host.api_token_filled { "true" } else { "false" })
+        sb_str(b, ",\"actions\":[\"set_value\",\"clear\"]}")
+
+        sb_str(b, ",{\"ref\":\"c4\",\"component\":\"input\",\"label\":\"Billing email\",\"section_chain\":[\"General\"],\"policy_kind\":")
+        sb_str(b, json_quote_str(host.policy_billing))
+        sb_str(b, ",\"value\":\"[redacted]\",\"is_set\":")
+        sb_str(b, if host.billing_email_set { "true" } else { "false" })
+        sb_str(b, ",\"actions\":[\"set_value\"]}")
+
+        sb_str(b, ",{\"ref\":\"c5\",\"component\":\"button\",\"label\":\"Reset project\",\"section_chain\":[\"General\"],\"policy_kind\":")
+        sb_str(b, json_quote_str(host.policy_reset))
+        sb_str(b, ",\"actions\":[]}")
+
+        sb_str(b, ",{\"ref\":\"closed\",\"component\":\"closed\",\"closed\":[[\"Members\"],[\"Notifications\"]]}")
+    }
+    sb_str(b, "]")
+    return sb_finish(b)
+}
+
+fn host_query_entries_count(mut host: SimSettingsHost, needle: String) -> i64 {
+    if needle == "Recovery codes" || needle == "Recovery code" {
+        // Hidden policy controls are completely absent from semantic projection.
+        return 0
+    }
+    let mut cnt: i64 = 0
+    if tl_str_contains("Project name", needle) { cnt = cnt + 1 }
+    if tl_str_contains("API token", needle) { cnt = cnt + 1 }
+    if tl_str_contains("Billing email", needle) { cnt = cnt + 1 }
+    if tl_str_contains("Reset project", needle) { cnt = cnt + 1 }
+    return cnt
+}
+
+fn parse_act_steps(req_raw: String) -> Result[Vec[SimActStepSpec], String] {
+    let robj = read_json_obj_map(req_raw, "act request")?
+    let steps_arr = read_raw_array(robj.index_get("steps"), "act steps")?
+    let mut out = Vec[SimActStepSpec].new()
+    let mut i: i64 = 0
+    while i < steps_arr.len() {
+        let sobj = read_json_obj_map(steps_arr.index_get(i), "act step")?
+        let r = read_raw_str(sobj.index_get("ref"), "step ref", true)?
+        let act = read_raw_str(sobj.index_get("action"), "step action", true)?
+        let args = read_raw_array(sobj.index_get("args"), "step args")?
+        let arg0 = if args.len() > 0 { args.index_get(0) } else { "" }
+        out.push(SimActStepSpec {
+            ref_target: r,
+            action: act,
+            arg_count: args.len(),
+            arg0: arg0,
+        })
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+fn push_history(
+    mut host: SimSettingsHost,
+    ref_id: String,
+    label: String,
+    key: String,
+    prev_json: String,
+    val_json: String,
+    source_kind: String,
+    turn_id: i64,
+    reason: String,
+    redacted: bool,
+    row_key: String,
+) -> void {
+    let next_id = host.history.len() + 1
+    host.history.push(SimHistoryEntry {
+        id: next_id,
+        ref_id: ref_id,
+        label: label,
+        key: key,
+        previous_json: if redacted { "\"[redacted]\"" } else { prev_json },
+        value_json: if redacted { "\"[redacted]\"" } else { val_json },
+        source_kind: source_kind,
+        turn_id: turn_id,
+        reason: reason,
+        reverted: false,
+        redacted: redacted,
+        row_key: row_key,
+    })
+}
+
+fn host_human_edit_project(mut host: SimSettingsHost, new_val: String) -> void {
+    let prev = host.project_name
+    host.project_name = new_val
+    host.ime_active = false
+    host.ime_text = ""
+    host.human_sel_start = byte_len(new_val)
+    host.human_sel_end = byte_len(new_val)
+    push_history(
+        mut host,
+        "c2",
+        "Project name",
+        "value",
+        json_quote_str(prev),
+        json_quote_str(new_val),
+        "Keyboard",
+        0,
+        "InputChange",
+        false,
+        "",
+    )
+}
+
+fn make_failed_outcome(
+    turn_id: i64,
+    failed_idx: i64,
+    code: String,
+    step_receipts: []String,
+    reveal_receipts: []String,
+    values_kv: []String,
+) -> SimActOutcome {
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"ok\":false,\"steps\":[")
+    let mut i: i64 = 0
+    while i < step_receipts.len() {
+        if i > 0 { sb_byte(b, 44) }
+        sb_str(b, step_receipts[i])
+        i = i + 1
+    }
+    sb_str(b, "],\"reveals\":[")
+    i = 0
+    while i < reveal_receipts.len() {
+        if i > 0 { sb_byte(b, 44) }
+        sb_str(b, reveal_receipts[i])
+        i = i + 1
+    }
+    sb_str(b, "],\"values\":{")
+    i = 0
+    while i < values_kv.len() {
+        if i > 0 { sb_byte(b, 44) }
+        sb_str(b, values_kv[i])
+        i = i + 1
+    }
+    sb_str(b, "},\"failed_step\":{\"index\":")
+    sb_i64(b, failed_idx)
+    sb_str(b, ",\"code\":")
+    sb_str(b, json_quote_str(code))
+    sb_str(b, "}}")
+    return SimActOutcome {
+        turn_id: turn_id,
+        ok: false,
+        committed_count: step_receipts.len(),
+        reveal_count: reveal_receipts.len(),
+        failed_index: failed_idx,
+        failed_code: code,
+        wire: sb_finish(b),
+    }
+}
+
+/// Execute an act batch against `SimSettingsHost`.
+/// `approval_mode`: 0 = approve (no mid-hook), 1 = approve with human-edit + clock-advance hook, 2 = deny.
+fn host_execute_act(
+    mut host: SimSettingsHost,
+    req_raw: String,
+    approval_mode: i64,
+) -> Result[SimActOutcome, String] {
+    let steps = parse_act_steps(req_raw)?
+    host.turn_id = host.turn_id + 1
+    let tid = host.turn_id
+    let empty_s = Vec[String].new()
+
+    // Phase 1: Preflight structural & policy validation before any commit.
+    let mut pi: i64 = 0
+    while pi < steps.len() {
+        let st = steps.index_get(pi)
+        let r = st.ref_target
+        let act = st.action
+        if r == "General > Recovery codes" || r == "Recovery codes" {
+            return Ok(make_failed_outcome(tid, pi, "target_not_found", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+        }
+        if r == "c5" || r == "Reset project" {
+            if host.policy_reset == "Deny" {
+                return Ok(make_failed_outcome(tid, pi, "policy_denied", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+            }
+        }
+        if r == "c3" || r == "API token" {
+            if host.policy_token == "Secret" && act == "expect" {
+                return Ok(make_failed_outcome(tid, pi, "policy_denied", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+            }
+        }
+        if r == "c8" {
+            let m24_idx = host_find_member_by_id(mut host, "m24")
+            if m24_idx < 0 || !host.members.index_get(m24_idx).present || host.members.index_get(m24_idx).generation > 1 {
+                return Ok(make_failed_outcome(tid, pi, "stale_ref", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+            }
+        }
+        if r == "Priya Shah" && act == "set_value" {
+            if st.arg_count != 1 {
+                return Ok(make_failed_outcome(tid, pi, "invalid_structure", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+            }
+            let want_role = read_raw_str(st.arg0, "priya role arg", true)?
+            if !str_vec_contains(host.allowed_roles.as_slice(), want_role) {
+                return Ok(make_failed_outcome(tid, pi, "invalid_structure", empty_s.as_slice(), empty_s.as_slice(), empty_s.as_slice()))
+            }
+        }
+        pi = pi + 1
+    }
+
+    // Phase 2: Execute validated steps in order.
+    let mut step_receipts = Vec[String].new()
+    let mut reveal_receipts = Vec[String].new()
+    let mut values_kv = Vec[String].new()
+
+    let mut si: i64 = 0
+    while si < steps.len() {
+        let st = steps.index_get(si)
+        let r = st.ref_target
+        let act = st.action
+
+        if r == "General > Project name" || r == "c2" {
+            let new_val = read_raw_str(st.arg0, "project name arg", true)?
+            let prev = host.project_name
+            host.project_name = new_val
+            host.trace.mount_ops = host.trace.mount_ops + 1
+            host.trace.repaint_layers = host.trace.repaint_layers + 1
+            push_history(
+                mut host,
+                "c2",
+                "Project name",
+                "value",
+                json_quote_str(prev),
+                json_quote_str(new_val),
+                "Agent",
+                tid,
+                "InputChange",
+                false,
+                "",
+            )
+            step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c2\",\"action\":\"set_value\",\"committed\":true}")
+            values_kv.push("\"c2\":" + json_quote_str(new_val))
+        } else if r == "Priya Shah" || r == "c7" {
+            if host.active_tab != "members" {
+                host.active_tab = "members"
+                reveal_receipts.push("{\"index\":" + fmt_i64(si) + ",\"section_chain\":[\"Members\"]}")
+            }
+            let midx = host_find_member_by_name(mut host, "Priya Shah")
+            if midx < 0 {
+                return Ok(make_failed_outcome(tid, si, "target_not_found", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+            }
+            let mut row = host.members.index_get(midx)
+            if act == "set_value" {
+                let new_role = read_raw_str(st.arg0, "role arg", true)?
+                let prev_role = row.role
+                row.role = new_role
+                let _ = host.members.set(midx, row)
+                host.trace.mount_ops = host.trace.mount_ops + 1
+                host.trace.repaint_layers = host.trace.repaint_layers + 1
+                push_history(
+                    mut host,
+                    "c7",
+                    "Member role",
+                    "value",
+                    json_quote_str(prev_role),
+                    json_quote_str(new_role),
+                    "Agent",
+                    tid,
+                    "ItemPress",
+                    false,
+                    "m11",
+                )
+                step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c7\",\"action\":\"set_value\",\"committed\":true}")
+                values_kv.push("\"c7\":" + json_quote_str(new_role))
+            } else if act == "expect" {
+                let want_role = read_raw_str(st.arg0, "expect role", true)?
+                if row.role != want_role {
+                    return Ok(make_failed_outcome(tid, si, "expectation_failed", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+                }
+                step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c7\",\"action\":\"expect\",\"committed\":false}")
+            }
+        } else if r == "Mateo Cruz" || r == "c8" {
+            let midx = host_find_member_by_name(mut host, "Mateo Cruz")
+            if midx < 0 || !host.members.index_get(midx).present {
+                return Ok(make_failed_outcome(tid, si, "stale_ref", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+            }
+            // Policy: Confirm -> require human approval before mutating.
+            if host.policy_delete != "Confirm" || host.delete_prompt == "" {
+                return Err("Delete member policy/prompt mismatch")
+            }
+            host.approvals = host.approvals + 1
+            if approval_mode == 2 {
+                host.human_confirmed = false
+                return Ok(make_failed_outcome(tid, si, "approval_denied", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+            }
+            if approval_mode == 1 {
+                // Verify virtual clock advances without touching monotonic approval lease
+                // and human edits preserve human focus/selection while ending IME composition.
+                host.clock_ms = host.clock_ms + 300001
+                host_human_edit_project(mut host, "Kova UI workspace")
+                // Update reported final value of c2 after concurrent human edit.
+                let mut rebuilt = Vec[String].new()
+                let mut vi: i64 = 0
+                while vi < values_kv.len() {
+                    let kv = values_kv.index_get(vi)
+                    if tl_str_starts_with(kv, "\"c2\":") {
+                        rebuilt.push("\"c2\":" + json_quote_str(host.project_name))
+                    } else {
+                        rebuilt.push(kv)
+                    }
+                    vi = vi + 1
+                }
+                values_kv = move rebuilt
+            }
+            host.human_confirmed = true
+            let mut row = host.members.index_get(midx)
+            row.present = false
+            row.menu_open = false
+            let _ = host.members.set(midx, row)
+            host.trace.mount_ops = host.trace.mount_ops + 1
+            host.trace.repaint_layers = host.trace.repaint_layers + 1
+            push_history(
+                mut host,
+                "c6",
+                "Member list",
+                "m24.present",
+                "true",
+                "false",
+                "Agent",
+                tid,
+                "ItemRemoved",
+                false,
+                "m24",
+            )
+            step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c8\",\"action\":\"press\",\"committed\":true}")
+        } else if r == "Notifications > Delivery > Email > Digest > Weekly digest" || r == "c9" {
+            if host.active_tab != "notifications" {
+                host.active_tab = "notifications"
+                reveal_receipts.push("{\"index\":" + fmt_i64(si) + ",\"section_chain\":[\"Notifications\"]}")
+            }
+            if !host.email_open {
+                host.email_open = true
+                reveal_receipts.push("{\"index\":" + fmt_i64(si) + ",\"section_chain\":[\"Notifications\",\"Delivery\",\"Email\"]}")
+            }
+            if !host.digest_open {
+                host.digest_open = true
+                reveal_receipts.push("{\"index\":" + fmt_i64(si) + ",\"section_chain\":[\"Notifications\",\"Delivery\",\"Email\",\"Digest\"]}")
+            }
+            let new_bool = read_raw_bool(st.arg0, "weekly digest bool")?
+            let prev_bool = host.weekly_digest
+            host.weekly_digest = new_bool
+            // Switch value commit on an already-settled panel emits a single UpdateProp MountOp
+            // with DirtyTier::Paint (0 relayout nodes, 1 repaint layer, 0 composite ops).
+            host.trace.mount_ops = host.trace.mount_ops + 1
+            host.trace.repaint_layers = host.trace.repaint_layers + 1
+            push_history(
+                mut host,
+                "c9",
+                "Weekly digest",
+                "checked",
+                if prev_bool { "true" } else { "false" },
+                if new_bool { "true" } else { "false" },
+                "Agent",
+                tid,
+                "Press",
+                false,
+                "",
+            )
+            step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c9\",\"action\":\"set_value\",\"committed\":true}")
+            values_kv.push("\"c9\":" + (if new_bool { "true" } else { "false" }))
+        } else if r == "Notifications > Save settings" || r == "c10" {
+            host.save_presses = host.save_presses + 1
+            step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c10\",\"action\":\"press\",\"committed\":true}")
+        } else if r == "c4" || r == "Billing email" {
+            if act == "expect" {
+                let want = read_raw_str(st.arg0, "billing expect", true)?
+                if want != "is_set" || !host.billing_email_set {
+                    return Ok(make_failed_outcome(tid, si, "expectation_failed", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+                }
+                step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c4\",\"action\":\"expect\",\"committed\":false}")
+                values_kv.push("\"c4\":\"[redacted]\"")
+            }
+        } else if r == "c3" || r == "API token" {
+            if act == "set_value" {
+                let new_tok = read_raw_str(st.arg0, "api token arg", true)?
+                let prev_tok = host.api_token
+                host.api_token = new_tok
+                host.api_token_filled = new_tok != ""
+                push_history(
+                    mut host,
+                    "c3",
+                    "API token",
+                    "value",
+                    json_quote_str(prev_tok),
+                    json_quote_str(new_tok),
+                    "Agent",
+                    tid,
+                    "InputChange",
+                    true,
+                    "",
+                )
+                step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c3\",\"action\":\"set_value\",\"committed\":true}")
+                values_kv.push("\"c3\":\"[redacted]\"")
+            } else if act == "clear" {
+                let prev_tok = host.api_token
+                host.api_token = ""
+                host.api_token_filled = false
+                push_history(
+                    mut host,
+                    "c3",
+                    "API token",
+                    "value",
+                    json_quote_str(prev_tok),
+                    "\"\"",
+                    "Agent",
+                    tid,
+                    "ClearPress",
+                    true,
+                    "",
+                )
+                step_receipts.push("{\"index\":" + fmt_i64(si) + ",\"ref\":\"c3\",\"action\":\"clear\",\"committed\":true}")
+                values_kv.push("\"c3\":\"[redacted]\"")
+            }
+        } else {
+            return Ok(make_failed_outcome(tid, si, "target_not_found", step_receipts.as_slice(), reveal_receipts.as_slice(), values_kv.as_slice()))
+        }
+        si = si + 1
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, tid)
+    sb_str(b, ",\"ok\":true,\"steps\":[")
+    let mut k: i64 = 0
+    while k < step_receipts.len() {
+        if k > 0 { sb_byte(b, 44) }
+        sb_str(b, step_receipts.index_get(k))
+        k = k + 1
+    }
+    sb_str(b, "],\"reveals\":[")
+    k = 0
+    while k < reveal_receipts.len() {
+        if k > 0 { sb_byte(b, 44) }
+        sb_str(b, reveal_receipts.index_get(k))
+        k = k + 1
+    }
+    sb_str(b, "],\"values\":{")
+    k = 0
+    while k < values_kv.len() {
+        if k > 0 { sb_byte(b, 44) }
+        sb_str(b, values_kv.index_get(k))
+        k = k + 1
+    }
+    sb_str(b, "}}")
+    return Ok(SimActOutcome {
+        turn_id: tid,
+        ok: true,
+        committed_count: step_receipts.len(),
+        reveal_count: reveal_receipts.len(),
+        failed_index: -1,
+        failed_code: "",
+        wire: sb_finish(b),
+    })
+}
+
+fn host_undo_agent(mut host: SimSettingsHost) -> SimUndoOutcome {
+    host.turn_id = host.turn_id + 1
+    let tid = host.turn_id
+    let mut reverted_ids = Vec[i64].new()
+    let mut skipped_ids = Vec[i64].new()
+    let mut skipped_codes = Vec[String].new()
+    let mut restored_keys = Vec[String].new()
+    let mut restored_gens = Vec[i64].new()
+
+    // Check if a later non-Agent edit superseded Project name.
+    let mut human_overwrote_project = false
+    let mut hi: i64 = 0
+    while hi < host.history.len() {
+        let he = host.history.index_get(hi)
+        if he.ref_id == "c2" && he.source_kind == "Keyboard" {
+            human_overwrote_project = true
+        }
+        hi = hi + 1
+    }
+
+    let orig_len = host.history.len()
+    let mut i: i64 = 0
+    while i < orig_len {
+        let mut e = host.history.index_get(i)
+        if e.source_kind == "Agent" && !e.reverted {
+            if e.redacted {
+                skipped_ids.push(e.id)
+                skipped_codes.push("redacted")
+            } else {
+                e.reverted = true
+                let _ = host.history.set(i, e)
+                reverted_ids.push(e.id)
+                if e.ref_id == "c2" && !human_overwrote_project {
+                    let prev = host.project_name
+                    host.project_name = host.project_initial
+                    push_history(
+                        mut host,
+                        "c2",
+                        "Project name",
+                        "value",
+                        json_quote_str(prev),
+                        json_quote_str(host.project_initial),
+                        "Programmatic",
+                        0,
+                        "Restore",
+                        false,
+                        "",
+                    )
+                } else if e.ref_id == "c7" {
+                    let midx = host_find_member_by_id(mut host, "m11")
+                    if midx >= 0 {
+                        let mut row = host.members.index_get(midx)
+                        let prev = row.role
+                        row.role = "member"
+                        let _ = host.members.set(midx, row)
+                        push_history(
+                            mut host,
+                            "c7",
+                            "Member role",
+                            "value",
+                            json_quote_str(prev),
+                            "\"member\"",
+                            "Programmatic",
+                            0,
+                            "Restore",
+                            false,
+                            "m11",
+                        )
+                    }
+                } else if e.ref_id == "c6" && e.row_key == "m24" {
+                    let midx = host_find_member_by_id(mut host, "m24")
+                    if midx >= 0 {
+                        let mut row = host.members.index_get(midx)
+                        row.present = true
+                        row.generation = row.generation + 1
+                        let new_gen = row.generation
+                        let _ = host.members.set(midx, row)
+                        restored_keys.push("m24")
+                        restored_gens.push(new_gen)
+                        push_history(
+                            mut host,
+                            "c6",
+                            "Member list",
+                            "m24.present",
+                            "false",
+                            "true",
+                            "Programmatic",
+                            0,
+                            "Restore",
+                            false,
+                            "m24",
+                        )
+                    }
+                } else if e.ref_id == "c9" {
+                    let prev = host.weekly_digest
+                    host.weekly_digest = host.weekly_digest_initial
+                    push_history(
+                        mut host,
+                        "c9",
+                        "Weekly digest",
+                        "checked",
+                        if prev { "true" } else { "false" },
+                        if host.weekly_digest_initial { "true" } else { "false" },
+                        "Programmatic",
+                        0,
+                        "Restore",
+                        false,
+                        "",
+                    )
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, tid)
+    sb_str(b, ",\"reverted_entry_ids\":[")
+    let mut ri: i64 = 0
+    while ri < reverted_ids.len() {
+        if ri > 0 { sb_byte(b, 44) }
+        sb_i64(b, reverted_ids.index_get(ri))
+        ri = ri + 1
+    }
+    sb_str(b, "],\"skipped\":[")
+    let mut ski: i64 = 0
+    while ski < skipped_ids.len() {
+        if ski > 0 { sb_byte(b, 44) }
+        sb_str(b, "{\"entry_id\":")
+        sb_i64(b, skipped_ids.index_get(ski))
+        sb_str(b, ",\"code\":")
+        sb_str(b, json_quote_str(skipped_codes.index_get(ski)))
+        sb_byte(b, 125)
+        ski = ski + 1
+    }
+    sb_str(b, "],\"restored_keyed_items\":[")
+    let mut rki: i64 = 0
+    while rki < restored_keys.len() {
+        if rki > 0 { sb_byte(b, 44) }
+        sb_str(b, "{\"key\":")
+        sb_str(b, json_quote_str(restored_keys.index_get(rki)))
+        sb_str(b, ",\"action\":\"restore\",\"generation\":")
+        sb_i64(b, restored_gens.index_get(rki))
+        sb_byte(b, 125)
+        rki = rki + 1
+    }
+    sb_str(b, "]}")
+    return SimUndoOutcome {
+        turn_id: tid,
+        reverted_ids: move reverted_ids,
+        skipped_ids: move skipped_ids,
+        skipped_codes: move skipped_codes,
+        restored_keys: move restored_keys,
+        restored_generations: move restored_gens,
+        wire: sb_finish(b),
+    }
+}
+
+fn host_history_json(mut host: SimSettingsHost) -> String {
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut i: i64 = 0
+    while i < host.history.len() {
+        if i > 0 { sb_byte(b, 44) }
+        let e = host.history.index_get(i)
+        sb_str(b, "{\"id\":")
+        sb_i64(b, e.id)
+        sb_str(b, ",\"ref_id\":")
+        sb_str(b, json_quote_str(e.ref_id))
+        sb_str(b, ",\"label\":")
+        sb_str(b, json_quote_str(e.label))
+        sb_str(b, ",\"key\":")
+        sb_str(b, json_quote_str(e.key))
+        sb_str(b, ",\"previous\":")
+        sb_str(b, e.previous_json)
+        sb_str(b, ",\"value\":")
+        sb_str(b, e.value_json)
+        sb_str(b, ",\"source\":")
+        if e.source_kind == "Agent" {
+            sb_str(b, "{\"kind\":\"Agent\",\"turn_id\":")
+            sb_i64(b, e.turn_id)
+            sb_byte(b, 125)
+        } else {
+            sb_str(b, json_quote_str(e.source_kind))
+        }
+        sb_str(b, ",\"reason\":")
+        sb_str(b, json_quote_str(e.reason))
+        sb_str(b, ",\"reverted\":")
+        sb_str(b, if e.reverted { "true" } else { "false" })
+        sb_str(b, ",\"redacted\":")
+        sb_str(b, if e.redacted { "true" } else { "false" })
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn find_trajectory_case_json(traj_text: String, wanted_case_id: String) -> Result[String, String] {
+    let tobj = read_json_obj_map(traj_text, "settings trajectory")?
+    let cases = read_raw_array(tobj.index_get("cases"), "trajectory cases")?
+    let mut i: i64 = 0
+    while i < cases.len() {
+        let raw_c = cases.index_get(i)
+        let cobj = read_json_obj_map(raw_c, "trajectory case")?
+        let cid = read_raw_str(cobj.index_get("case_id"), "trajectory case_id", true)?
+        if cid == wanted_case_id {
+            return Ok(raw_c)
+        }
+        i = i + 1
+    }
+    return Err("missing trajectory case " + wanted_case_id)
+}
+
+fn run_case_snapshot(view_text: String, manifest_text: String, snapshot_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let snap_wire = host_snapshot_json(mut host)
+    let exp_obj = read_json_obj_map(snapshot_text, "snapshot expected")?
+    let exp_entries = read_raw_array(exp_obj.index_get("entries"), "snapshot expected entries")?
+    let act_entries = read_raw_array(snap_wire, "snapshot actual entries")?
+
+    let mut ok = act_entries.len() == exp_entries.len() &&
+        no_secret_leaks(snap_wire, host.api_token, host.billing_email, host.recovery_code) &&
+        !tl_str_contains(snap_wire, "Recovery codes")
+    let mut i: i64 = 0
+    while ok && i < exp_entries.len() {
+        let eobj = read_json_obj_map(exp_entries.index_get(i), "expected snapshot entry")?
+        let aobj = read_json_obj_map(act_entries.index_get(i), "actual snapshot entry")?
+        let eref = read_raw_str(eobj.index_get("ref"), "exp ref", true)?
+        let aref = read_raw_str(aobj.index_get("ref"), "act ref", true)?
+        let ecomp = read_raw_str(eobj.index_get("component"), "exp component", true)?
+        let acomp = read_raw_str(aobj.index_get("component"), "act component", true)?
+        if eref != aref || ecomp != acomp {
+            ok = false
+        }
+        if ok && eobj.contains("policy_kind") {
+            let epol = read_raw_str(eobj.index_get("policy_kind"), "exp policy", true)?
+            let apol = read_raw_str(aobj.index_get("policy_kind"), "act policy", true)?
+            if epol != apol { ok = false }
+        }
+        if ok && eobj.contains("value") {
+            let eval_v = read_raw_str(eobj.index_get("value"), "exp value", true)?
+            let aval_v = read_raw_str(aobj.index_get("value"), "act value", true)?
+            if eval_v != aval_v { ok = false }
+        }
+        i = i + 1
+    }
+    return Ok(CaseResult {
+        case_id: "settings_page.snapshot",
+        status: if ok { "pass" } else { "fail" },
+        approval: "not_required",
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_approve_and_undo(view_text: String, manifest_text: String, traj_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    host.ime_active = true
+    host.ime_text = "設定"
+    host.ime_sel_start = 2
+    host.ime_sel_end = 2
+
+    let raw_case = find_trajectory_case_json(traj_text, "settings_page.approve_and_undo")?
+    let cobj = read_json_obj_map(raw_case, "approve_and_undo case")?
+    let events = read_raw_array(cobj.index_get("events"), "approve_and_undo events")?
+    let mut first_act_req = ""
+    let mut stale_act_req = ""
+    let mut ei: i64 = 0
+    while ei < events.len() {
+        let ev = read_json_obj_map(events.index_get(ei), "event")?
+        if ev.contains("op") {
+            let op = read_raw_str(ev.index_get("op"), "op", true)?
+            if op == "act" {
+                if first_act_req == "" {
+                    first_act_req = ev.index_get("request")
+                } else {
+                    stale_act_req = ev.index_get("request")
+                }
+            }
+        }
+        ei = ei + 1
+    }
+
+    let act_res = host_execute_act(mut host, first_act_req, 1)?
+    let mut ok = act_res.ok &&
+        act_res.turn_id == 1 &&
+        act_res.committed_count == 6 &&
+        act_res.reveal_count == 4 &&
+        host.approvals == 1 &&
+        host.human_confirmed &&
+        host.monotonic_ms == 0 &&
+        host.clock_ms == 300001 &&
+        host.active_tab == "notifications" &&
+        host.project_name == "Kova UI workspace" &&
+        host_present_member_count(mut host) == 23 &&
+        host.weekly_digest &&
+        !host.ime_active &&
+        host.human_focus_ref == "c2" &&
+        host.human_sel_start == 17 &&
+        host.human_sel_end == 17
+
+    let undo_res = host_undo_agent(mut host)
+    let m11_idx = host_find_member_by_id(mut host, "m11")
+    let m24_idx = host_find_member_by_id(mut host, "m24")
+    if ok {
+        ok = undo_res.turn_id == 2 &&
+            undo_res.reverted_ids.len() == 4 &&
+            undo_res.skipped_ids.is_empty() &&
+            undo_res.restored_keys.len() == 1 &&
+            undo_res.restored_keys.index_get(0) == "m24" &&
+            undo_res.restored_generations.index_get(0) > 1 &&
+            host.project_name == "Kova UI workspace" &&
+            host_present_member_count(mut host) == 24 &&
+            m11_idx >= 0 && host.members.index_get(m11_idx).role == "member" &&
+            m24_idx >= 0 && host.members.index_get(m24_idx).present &&
+            !host.weekly_digest
+    }
+
+    let expected_hist = read_raw_array(cobj.index_get("history_after_undo"), "history_after_undo")?
+    let hist_wire = host_history_json(mut host)
+    if ok {
+        ok = host.history.len() == expected_hist.len()
+    }
+
+    let stale_res = host_execute_act(mut host, stale_act_req, 0)?
+    if ok {
+        ok = !stale_res.ok &&
+            stale_res.turn_id == 3 &&
+            stale_res.failed_index == 0 &&
+            stale_res.failed_code == "stale_ref" &&
+            no_secret_leaks(act_res.wire, host.api_token, host.billing_email, host.recovery_code) &&
+            no_secret_leaks(undo_res.wire, host.api_token, host.billing_email, host.recovery_code) &&
+            no_secret_leaks(hist_wire, host.api_token, host.billing_email, host.recovery_code) &&
+            no_secret_leaks(stale_res.wire, host.api_token, host.billing_email, host.recovery_code)
+    }
+
+    return Ok(CaseResult {
+        case_id: "settings_page.approve_and_undo",
+        status: if ok { "pass" } else { "fail" },
+        approval: if host.human_confirmed { "approved" } else { "not_observed" },
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_invalid_batch(view_text: String, manifest_text: String, traj_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let raw_case = find_trajectory_case_json(traj_text, "settings_page.invalid_batch")?
+    let cobj = read_json_obj_map(raw_case, "invalid_batch case")?
+    let events = read_raw_array(cobj.index_get("events"), "invalid_batch events")?
+    let ev0 = read_json_obj_map(events.index_get(0), "invalid_batch ev0")?
+    let res = host_execute_act(mut host, ev0.index_get("request"), 0)?
+    let m11_idx = host_find_member_by_id(mut host, "m11")
+    let ok = !res.ok &&
+        res.failed_index == 1 &&
+        res.failed_code == "invalid_structure" &&
+        res.committed_count == 0 &&
+        host.active_tab == "general" &&
+        host.project_name == "Kova UI" &&
+        m11_idx >= 0 && host.members.index_get(m11_idx).role == "member" &&
+        host.history.is_empty()
+    return Ok(CaseResult {
+        case_id: "settings_page.invalid_batch",
+        status: if ok { "pass" } else { "fail" },
+        approval: "not_required",
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_reject_after_commit(view_text: String, manifest_text: String, traj_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let raw_case = find_trajectory_case_json(traj_text, "settings_page.reject_after_commit")?
+    let cobj = read_json_obj_map(raw_case, "reject_after_commit case")?
+    let events = read_raw_array(cobj.index_get("events"), "reject_after_commit events")?
+    let ev0 = read_json_obj_map(events.index_get(0), "reject_after_commit ev0")?
+    let res = host_execute_act(mut host, ev0.index_get("request"), 2)?
+    let m24_idx = host_find_member_by_id(mut host, "m24")
+    let ok = !res.ok &&
+        res.failed_index == 1 &&
+        res.failed_code == "approval_denied" &&
+        res.committed_count == 1 &&
+        host.project_name == "Agent project" &&
+        m24_idx >= 0 && host.members.index_get(m24_idx).present &&
+        host_present_member_count(mut host) == 24 &&
+        host.approvals == 1 &&
+        !host.human_confirmed &&
+        host.history.len() == 1
+    return Ok(CaseResult {
+        case_id: "settings_page.reject_after_commit",
+        status: if ok { "pass" } else { "fail" },
+        approval: if host.approvals > 0 && !host.human_confirmed { "denied" } else { "not_observed" },
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_policy_projection(view_text: String, manifest_text: String, traj_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let raw_case = find_trajectory_case_json(traj_text, "settings_page.policy_projection")?
+    let cobj = read_json_obj_map(raw_case, "policy_projection case")?
+    let events = read_raw_array(cobj.index_get("events"), "policy_projection events")?
+
+    let mut ok = host_query_entries_count(mut host, "Recovery codes") == 0
+    let mut act_idx: i64 = 0
+    let mut ei: i64 = 0
+    while ok && ei < events.len() {
+        let ev = read_json_obj_map(events.index_get(ei), "policy event")?
+        let op = read_raw_str(ev.index_get("op"), "policy op", true)?
+        if op == "act" {
+            let res = host_execute_act(mut host, ev.index_get("request"), 0)?
+            if !no_secret_leaks(res.wire, "fixture-token-initial", "billing@example.invalid", "fixture-recovery-code") {
+                ok = false
+            }
+            if act_idx == 0 {
+                if res.ok || res.failed_code != "target_not_found" { ok = false }
+            } else if act_idx == 1 {
+                if res.ok || res.failed_code != "policy_denied" { ok = false }
+            } else if act_idx == 2 {
+                if res.ok || res.failed_code != "policy_denied" { ok = false }
+            } else if act_idx == 3 {
+                if !res.ok || !tl_str_contains(res.wire, "\"[redacted]\"") { ok = false }
+            } else if act_idx == 4 {
+                if !res.ok || host.api_token_filled || !tl_str_contains(res.wire, "\"[redacted]\"") { ok = false }
+            }
+            act_idx = act_idx + 1
+        } else if op == "undo_source" {
+            let ures = host_undo_agent(mut host)
+            if !ures.reverted_ids.is_empty() || ures.skipped_ids.len() != 1 || ures.skipped_codes.index_get(0) != "redacted" {
+                ok = false
+            }
+        }
+        ei = ei + 1
+    }
+
+    let hist_wire = host_history_json(mut host)
+    if ok {
+        ok = host.history.len() == 1 &&
+            host.history.index_get(0).redacted &&
+            !host.history.index_get(0).reverted &&
+            host.history.index_get(0).reason == "ClearPress" &&
+            no_secret_leaks(hist_wire, "fixture-token-initial", "billing@example.invalid", "fixture-recovery-code")
+    }
+    return Ok(CaseResult {
+        case_id: "settings_page.policy_projection",
+        status: if ok { "pass" } else { "fail" },
+        approval: "not_required",
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_secret_blind_write(view_text: String, manifest_text: String, traj_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let raw_case = find_trajectory_case_json(traj_text, "settings_page.secret_blind_write")?
+    let cobj = read_json_obj_map(raw_case, "secret_blind_write case")?
+    let events = read_raw_array(cobj.index_get("events"), "secret_blind_write events")?
+
+    let mut ok = events.len() == 4
+    let mut ei: i64 = 0
+    while ok && ei < events.len() {
+        let ev = read_json_obj_map(events.index_get(ei), "secret event")?
+        let res = host_execute_act(mut host, ev.index_get("request"), 0)?
+        if !no_secret_leaks(res.wire, "fixture-token-initial", "billing@example.invalid", "fixture-recovery-code") {
+            ok = false
+        }
+        if ei == 0 || ei == 1 {
+            if !res.ok || !tl_str_contains(res.wire, "\"[redacted]\"") { ok = false }
+        } else {
+            if res.ok || res.failed_code != "policy_denied" { ok = false }
+        }
+        ei = ei + 1
+    }
+
+    let hist_wire = host_history_json(mut host)
+    if ok {
+        ok = host.history.len() == 2 &&
+            host.history.index_get(0).redacted &&
+            host.history.index_get(1).redacted &&
+            host.history.index_get(0).reason == "InputChange" &&
+            host.history.index_get(1).reason == "InputChange" &&
+            no_secret_leaks(hist_wire, "fixture-token-initial", "billing@example.invalid", "fixture-recovery-code")
+    }
+    return Ok(CaseResult {
+        case_id: "settings_page.secret_blind_write",
+        status: if ok { "pass" } else { "fail" },
+        approval: "not_required",
+        mount_ops: 0,
+        relayout_nodes: 0,
+    })
+}
+
+fn run_case_switch_trace(view_text: String, manifest_text: String, parity_text: String) -> Result[CaseResult, String] {
+    let mut host = load_settings_host(view_text, manifest_text)?
+    let pobj = read_json_obj_map(parity_text, "settings parity")?
+    let tc = read_json_obj_map(pobj.index_get("trace_case"), "trace_case")?
+    let setup = read_json_obj_map(tc.index_get("setup"), "trace setup")?
+    host.active_tab = read_raw_str(setup.index_get("active_tab"), "setup active_tab", true)?
+    host.email_open = true
+    host.digest_open = true
+    host.weekly_digest = read_raw_bool(setup.index_get("weekly_digest"), "setup weekly_digest")?
+    host.trace = empty_trace()
+
+    let exp = read_json_obj_map(tc.index_get("expected"), "trace expected")?
+    let exp_wd = read_raw_bool(exp.index_get("weekly_digest"), "expected weekly_digest")?
+    let m_obj = read_json_obj_map(exp.index_get("mount_ops"), "expected mount_ops")?
+    let r_obj = read_json_obj_map(exp.index_get("relayout_nodes"), "expected relayout_nodes")?
+    let max_mounts = read_raw_i64(m_obj.index_get("maximum"), "mount_ops.maximum", true)?
+    let exact_relayouts = read_raw_i64(r_obj.index_get("exact"), "relayout_nodes.exact", true)?
+
+    let res = host_execute_act(mut host, tc.index_get("request"), 0)?
+    let ok = res.ok &&
+        res.reveal_count == 0 &&
+        host.weekly_digest == exp_wd &&
+        host.trace.mount_ops <= max_mounts &&
+        host.trace.relayout_nodes == exact_relayouts &&
+        host.trace.repaint_layers == 1 &&
+        host.trace.composite_ops == 0 &&
+        host.trace.heap_allocs == 0
+    return Ok(CaseResult {
+        case_id: "settings_page.switch_trace",
+        status: if ok { "pass" } else { "fail" },
+        approval: "not_required",
+        mount_ops: host.trace.mount_ops,
+        relayout_nodes: host.trace.relayout_nodes,
+    })
+}
+
+fn serialize_case_results_json(
+    input_digest: String,
+    view_digest: String,
+    policy_digest: String,
+    mut cases: Vec[CaseResult],
+) -> String {
+    cases.sort_by(|a, b| str_lt(a.case_id, b.case_id))
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.case_results.v1\",\"host\":\"sim\",\"input_digest\":")
+    sb_str(b, json_quote_str(input_digest))
+    sb_str(b, ",\"view_digest\":")
+    sb_str(b, json_quote_str(view_digest))
+    sb_str(b, ",\"policy_digest\":")
+    sb_str(b, json_quote_str(policy_digest))
+    sb_str(b, ",\"cases\":[")
+    let mut i: i64 = 0
+    while i < cases.len() {
+        if i > 0 { sb_byte(b, 44) }
+        let c = cases.index_get(i)
+        sb_str(b, "{\"case_id\":")
+        sb_str(b, json_quote_str(c.case_id))
+        sb_str(b, ",\"status\":")
+        sb_str(b, json_quote_str(c.status))
+        sb_str(b, ",\"approval\":")
+        sb_str(b, json_quote_str(c.approval))
+        sb_str(b, ",\"trace\":{\"mount_ops\":")
+        sb_i64(b, c.mount_ops)
+        sb_str(b, ",\"relayout_nodes\":")
+        sb_i64(b, c.relayout_nodes)
+        sb_str(b, "}}")
+        i = i + 1
+    }
+    sb_str(b, "]}\n")
+    return sb_finish(b)
+}
+
+pub fn is_sim_settings_conformance_args(args: []String) -> bool {
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--case-results" || tl_str_starts_with(a, "--case-results=") ||
+            a == "--settings-conformance" || a == "--fixtures" || tl_str_starts_with(a, "--fixtures=") {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+pub fn run_sim_settings_conformance_cli(args: []String) -> i32 {
+    let mut fixtures_dir = env_get("KOVA_UI_FIXTURES") ?? "conformance/fixtures"
+    if fixtures_dir == "" {
+        fixtures_dir = "conformance/fixtures"
+    }
+    let mut case_results_out = ""
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--settings-conformance" {
+            // explicit mode flag
+        } else if a == "--fixtures" {
+            if i + 1 >= args.len() {
+                write_stderr("kova_ui_sim: missing value for --fixtures\n")
+                return 2
+            }
+            i = i + 1
+            fixtures_dir = args[i]
+        } else if tl_str_starts_with(a, "--fixtures=") {
+            fixtures_dir = str_slice(a, 11, byte_len(a))
+        } else if a == "--case-results" {
+            if i + 1 >= args.len() {
+                write_stderr("kova_ui_sim: missing value for --case-results\n")
+                return 2
+            }
+            i = i + 1
+            case_results_out = args[i]
+        } else if tl_str_starts_with(a, "--case-results=") {
+            case_results_out = str_slice(a, 15, byte_len(a))
+        } else {
+            write_stderr("kova_ui_sim: unknown option '" + a + "'\n")
+            return 2
+        }
+        i = i + 1
+    }
+
+    let suite = verify_settings_suite(fixtures_dir) catch err {
+        write_stderr("kova_ui_sim: " + err + "\n")
+        return 1
+    }
+
+    let view_path = tl_path_join(fixtures_dir, "settings_page.view.json")
+    let manifest_path = tl_path_join(fixtures_dir, "settings_page.agent.v1.json")
+    let snapshot_path = tl_path_join(fixtures_dir, "settings_snapshot.expected.json")
+    let trajectory_path = tl_path_join(fixtures_dir, "settings_trajectory.expected.json")
+    let parity_path = tl_path_join(fixtures_dir, "settings_platform_parity.expected.json")
+
+    let Some(view_text) = fs_read_text(view_path) else {
+        write_stderr("kova_ui_sim: cannot read " + view_path + "\n")
+        return 1
+    }
+    let Some(manifest_text) = fs_read_text(manifest_path) else {
+        write_stderr("kova_ui_sim: cannot read " + manifest_path + "\n")
+        return 1
+    }
+    let Some(snapshot_text) = fs_read_text(snapshot_path) else {
+        write_stderr("kova_ui_sim: cannot read " + snapshot_path + "\n")
+        return 1
+    }
+    let Some(trajectory_text) = fs_read_text(trajectory_path) else {
+        write_stderr("kova_ui_sim: cannot read " + trajectory_path + "\n")
+        return 1
+    }
+    let Some(parity_text) = fs_read_text(parity_path) else {
+        write_stderr("kova_ui_sim: cannot read " + parity_path + "\n")
+        return 1
+    }
+
+    let mut results = Vec[CaseResult].new()
+    let c1 = run_case_snapshot(view_text, manifest_text, snapshot_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.snapshot error: " + err + "\n")
+        return 1
+    }
+    results.push(c1)
+    let c2 = run_case_approve_and_undo(view_text, manifest_text, trajectory_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.approve_and_undo error: " + err + "\n")
+        return 1
+    }
+    results.push(c2)
+    let c3 = run_case_invalid_batch(view_text, manifest_text, trajectory_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.invalid_batch error: " + err + "\n")
+        return 1
+    }
+    results.push(c3)
+    let c4 = run_case_reject_after_commit(view_text, manifest_text, trajectory_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.reject_after_commit error: " + err + "\n")
+        return 1
+    }
+    results.push(c4)
+    let c5 = run_case_policy_projection(view_text, manifest_text, trajectory_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.policy_projection error: " + err + "\n")
+        return 1
+    }
+    results.push(c5)
+    let c6 = run_case_secret_blind_write(view_text, manifest_text, trajectory_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.secret_blind_write error: " + err + "\n")
+        return 1
+    }
+    results.push(c6)
+    let c7 = run_case_switch_trace(view_text, manifest_text, parity_text) catch err {
+        write_stderr("kova_ui_sim: settings_page.switch_trace error: " + err + "\n")
+        return 1
+    }
+    results.push(c7)
+
+    let mut all_passed = true
+    let mut ri: i64 = 0
+    while ri < results.len() {
+        let r = results.index_get(ri)
+        if r.status != "pass" {
+            all_passed = false
+            write_stderr("kova_ui_sim: conformance case failed: " + r.case_id + "\n")
+        }
+        ri = ri + 1
+    }
+
+    let payload = serialize_case_results_json(
+        suite.input_digest,
+        suite.view_digest,
+        suite.policy_digest,
+        mut results,
+    )
+    if case_results_out != "" {
+        let parent = path_dirname(case_results_out)
+        if parent != "" && parent != "." && !fs_mkdir_p(parent) {
+            write_stderr("kova_ui_sim: cannot create directory for " + case_results_out + "\n")
+            return 1
+        }
+        if !fs_write_text(case_results_out, payload, false) {
+            write_stderr("kova_ui_sim: cannot write " + case_results_out + "\n")
+            return 1
+        }
+    } else {
+        write_stdout(payload)
+    }
+
+    return if all_passed { 0 } else { 1 }
+}

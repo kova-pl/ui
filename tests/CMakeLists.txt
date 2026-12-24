@@ -139,11 +139,42 @@ if(UNIX)
 endif()
 
 # Pure-Kova CLI Conformance & 120k-Row Workbench Frame-Budget Traces.
+set(KOVA_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.kova-cache/sim-case-results.json")
+set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
+
+add_test(NAME kova_ui_sim_settings_conformance COMMAND "${KOVA_UI_SIM_EXE}"
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --case-results "${KOVA_UI_SIM_CASE_RESULTS}")
+set_tests_properties(kova_ui_sim_settings_conformance PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_SETUP kova_ui_sim_case_results)
+
+add_test(NAME kova_ui_record_sim_evidence COMMAND "${KOVA_UI_EXE}" verify
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${KOVA_UI_SIM_EVIDENCE}"
+    --case-results "sim=${KOVA_UI_SIM_CASE_RESULTS}"
+    --record-host sim
+    --host-binary "sim=${KOVA_UI_SIM_EXE}"
+    --format=json)
+set_tests_properties(kova_ui_record_sim_evidence PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_REQUIRED kova_ui_sim_case_results
+    FIXTURES_SETUP kova_ui_sim_evidence
+    DEPENDS kova_ui_sim_settings_conformance)
+
 add_test(NAME kova_ui_verify_settings COMMAND "${KOVA_UI_EXE}" verify
     --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${KOVA_UI_SIM_EVIDENCE}"
+    --host-binary "sim=${KOVA_UI_SIM_EXE}"
+    --require-hosts sim
     --format=json)
 set_tests_properties(kova_ui_verify_settings PROPERTIES
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_REQUIRED "kova_ui_sim_case_results;kova_ui_sim_evidence"
+    DEPENDS kova_ui_record_sim_evidence)
 
 foreach(scenario IN ITEMS data-table diff-view)
     add_test(NAME kova_ui_trace_${scenario}
