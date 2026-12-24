@@ -1,0 +1,717 @@
+//! Backend-agnostic Unicode locale, text segmentation, and collation facade.
+//!
+//! Exposes `Locale`, `BreakKind`, `TextSegmenter`, `Collator`, `SortOrder`, and
+//! `I18nErr` over a private C ABI seam (`pal/kova_ui_i18n_abi.h`) with a clean
+//! pure-Kova fallback seam when built without the native backend or on Wasm.
+
+package x.ui.i18n
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_address, byte_at, byte_len, byte_slice, is_valid_utf8}
+
+/// Errors returned by locale parsing, text segmentation, and collation.
+@derive(Eq, Clone, Debug)
+pub enum I18nErr {
+    InvalidLocale,
+    InvalidArgument,
+    InvalidUtf8,
+    OutOfMemory,
+    Unavailable,
+    InternalError,
+}
+
+/// Text segmentation boundary granularity.
+@derive(Eq, Clone, Debug)
+pub enum BreakKind {
+    Grapheme,
+    Word,
+    Line,
+    Sentence,
+}
+
+/// Result of comparing two strings with a locale-aware `Collator`.
+@derive(Eq, Clone, Debug)
+pub enum SortOrder {
+    Less,
+    Equal,
+    Greater,
+}
+
+/// Canonicalized BCP-47 locale identifier.
+@derive(Eq, Clone, Debug)
+pub struct Locale {
+    pub tag: String,
+    pub language: String,
+    pub script: String,
+    pub region: String,
+}
+
+/// Owned, RAII-managed Unicode text boundary segmenter.
+@unique
+pub struct TextSegmenter {
+    handle: usize,
+    kind: BreakKind,
+    use_fallback: bool,
+}
+
+/// Owned, RAII-managed locale-aware string collator.
+@unique
+pub struct Collator {
+    handle: usize,
+    locale_tag: String,
+    use_fallback: bool,
+}
+
+impl BreakKind {
+    @pure
+    fn abi_code(self) -> u32 {
+        match self {
+            .Grapheme => return 0,
+            .Word => return 1,
+            .Line => return 2,
+            .Sentence => return 3,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private C ABI seam (`pal/kova_ui_i18n_abi.h`)
+// ---------------------------------------------------------------------------
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_locale_canonicalize(
+    tag: *const u8,
+    tag_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_locale_parts(
+    tag: *const u8,
+    tag_len: usize,
+    out_lang: *mut u8,
+    lang_cap: usize,
+    out_lang_len: *mut usize,
+    out_script: *mut u8,
+    script_cap: usize,
+    out_script_len: *mut usize,
+    out_region: *mut u8,
+    region_cap: usize,
+    out_region_len: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_segmenter_new(
+    break_kind: u32,
+    locale_tag: *const u8,
+    locale_len: usize,
+    out_seg: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_segmenter_breaks(
+    seg: usize,
+    text: *const u8,
+    text_len: usize,
+    out_offsets: *mut u32,
+    out_cap: usize,
+    out_count: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_segmenter_free(seg: usize) -> void
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_collator_new(
+    locale_tag: *const u8,
+    locale_len: usize,
+    out_col: *mut usize,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_collator_compare(
+    col: usize,
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+    out_order: *mut i32,
+) -> i32
+
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_ui_i18n_collator_free(col: usize) -> void
+
+@pure
+fn map_i18n_err(code: i32) -> I18nErr {
+    if code == -1 { return I18nErr.InvalidLocale }
+    if code == -2 { return I18nErr.InvalidArgument }
+    if code == -3 { return I18nErr.InvalidUtf8 }
+    if code == -5 { return I18nErr.OutOfMemory }
+    if code == -6 { return I18nErr.Unavailable }
+    return I18nErr.InternalError
+}
+
+fn str_raw_ptr(s: String) -> (*const u8, usize) {
+    let n = byte_len(s)
+    if n <= 0 {
+        return (unsafe { ptr.from_addr[*const u8](0) }, 0)
+    }
+    let addr = byte_address(s)
+    let p = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](addr)) }
+    return (p, builtin.lossy_to[usize](n))
+}
+
+fn bytes_to_string_checked(buf: Bytes) -> Result[String, I18nErr] {
+    if buf.len() == 0 {
+        return Ok("")
+    }
+    return match buf.to_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(I18nErr.InvalidUtf8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clean fallback seam (used on Wasm or when built without native backend)
+// ---------------------------------------------------------------------------
+
+fn is_ascii_alpha_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_alnum_byte(b: i64) -> bool {
+    return is_ascii_alpha_byte(b) || (b >= 48 && b <= 57)
+}
+
+fn parse_locale_fallback(raw: String) -> Result[Locale, I18nErr] {
+    let n = byte_len(raw)
+    if n == 0 || !is_valid_utf8(raw) {
+        return Err(I18nErr.InvalidLocale)
+    }
+    // Validate BCP-47 subtag structure: non-empty subtags of 1..=8 ASCII alnum,
+    // separated by single '-' or '_', with primary language subtag 2..=3 or 5..=8 ASCII letters.
+    let mut subtag_idx: i64 = 0
+    let mut subtag_len: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(raw, i)
+        if b == 45 || b == 95 {
+            if subtag_len == 0 {
+                return Err(I18nErr.InvalidLocale)
+            }
+            if subtag_idx == 0 && (subtag_len < 2 || subtag_len == 4 || subtag_len > 8) {
+                return Err(I18nErr.InvalidLocale)
+            }
+            subtag_idx += 1
+            subtag_len = 0
+        } else {
+            if subtag_idx == 0 {
+                if !is_ascii_alpha_byte(b) {
+                    return Err(I18nErr.InvalidLocale)
+                }
+            } else {
+                if !is_ascii_alnum_byte(b) {
+                    return Err(I18nErr.InvalidLocale)
+                }
+            }
+            subtag_len += 1
+            if subtag_len > 8 {
+                return Err(I18nErr.InvalidLocale)
+            }
+        }
+        i += 1
+    }
+    if subtag_len == 0 {
+        return Err(I18nErr.InvalidLocale)
+    }
+    if subtag_idx == 0 && (subtag_len < 2 || subtag_len == 4 || subtag_len > 8) {
+        return Err(I18nErr.InvalidLocale)
+    }
+    let norm = normalize_locale_tag(raw)
+    let lang = locale_language(norm)
+    return Ok(Locale {
+        tag: norm,
+        language: lang,
+        script: locale_script(norm),
+        region: locale_region(norm),
+    })
+}
+
+fn utf8_char_width(b0: i64) -> i64 {
+    if b0 < 128 { return 1 }
+    if b0 >= 192 && b0 < 224 { return 2 }
+    if b0 >= 224 && b0 < 240 { return 3 }
+    if b0 >= 240 && b0 < 248 { return 4 }
+    return 1
+}
+
+fn is_ascii_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_ascii_word_char(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn fallback_boundaries(kind: BreakKind, text: String) -> Result[Vec[u32], I18nErr] {
+    if !is_valid_utf8(text) {
+        return Err(I18nErr.InvalidUtf8)
+    }
+    let n = byte_len(text)
+    let mut out = Vec[u32].new()
+    if n == 0 {
+        return Ok(move out)
+    }
+    out.push(0)
+    match kind {
+        .Grapheme => {
+            let mut i: i64 = 0
+            while i < n {
+                let step = utf8_char_width(byte_at(text, i))
+                i += if i + step <= n { step } else { n - i }
+                out.push(builtin.lossy_to[u32](i))
+            }
+        },
+        .Word => {
+            let mut i: i64 = 0
+            while i < n {
+                let b = byte_at(text, i)
+                if is_ascii_word_char(b) {
+                    while i < n && is_ascii_word_char(byte_at(text, i)) {
+                        i += 1
+                    }
+                } else if is_ascii_ws(b) {
+                    while i < n && is_ascii_ws(byte_at(text, i)) {
+                        i += 1
+                    }
+                } else {
+                    let step = utf8_char_width(b)
+                    i += if i + step <= n { step } else { n - i }
+                }
+                out.push(builtin.lossy_to[u32](i))
+            }
+        },
+        .Line => {
+            let mut i: i64 = 0
+            while i < n {
+                let b = byte_at(text, i)
+                let step = utf8_char_width(b)
+                let next = if i + step <= n { i + step } else { n }
+                if is_ascii_ws(b) || b == 45 {
+                    if next < n {
+                        out.push(builtin.lossy_to[u32](next))
+                    }
+                }
+                i = next
+            }
+            out.push(builtin.lossy_to[u32](n))
+        },
+        .Sentence => {
+            let mut i: i64 = 0
+            while i < n {
+                let b = byte_at(text, i)
+                let step = utf8_char_width(b)
+                let next = if i + step <= n { i + step } else { n }
+                if b == 46 || b == 33 || b == 63 {
+                    let mut after = next
+                    while after < n && is_ascii_ws(byte_at(text, after)) {
+                        after += 1
+                    }
+                    if after < n {
+                        out.push(builtin.lossy_to[u32](after))
+                    }
+                    i = after
+                } else {
+                    i = next
+                }
+            }
+            out.push(builtin.lossy_to[u32](n))
+        },
+    }
+    return Ok(move out)
+}
+
+fn fallback_compare(a: String, b: String) -> Result[SortOrder, I18nErr] {
+    if !is_valid_utf8(a) || !is_valid_utf8(b) {
+        return Err(I18nErr.InvalidUtf8)
+    }
+    let na = byte_len(a)
+    let nb = byte_len(b)
+    let limit = if na < nb { na } else { nb }
+    let mut i: i64 = 0
+    while i < limit {
+        let ba = byte_at(a, i)
+        let bb = byte_at(b, i)
+        if ba < bb { return Ok(SortOrder.Less) }
+        if ba > bb { return Ok(SortOrder.Greater) }
+        i += 1
+    }
+    if na < nb { return Ok(SortOrder.Less) }
+    if na > nb { return Ok(SortOrder.Greater) }
+    return Ok(SortOrder.Equal)
+}
+
+// ---------------------------------------------------------------------------
+// Locale implementation
+// ---------------------------------------------------------------------------
+
+impl Locale {
+    /// Returns the root (`"und"`) locale.
+    @pure
+    pub fn root() -> Locale {
+        return Locale {
+            tag: "und",
+            language: "und",
+            script: "",
+            region: "",
+        }
+    }
+
+    /// Returns the canonical BCP-47 tag string.
+    @pure
+    pub fn as_str(self) -> String {
+        return self.tag
+    }
+
+    /// Parses and canonicalizes a BCP-47 locale tag (e.g. `"en-US"`, `"zh_hans_cn"`).
+    @cfg(target_family: "native")
+    @io
+    pub fn parse(raw: String) -> Result[Locale, I18nErr] {
+        if byte_len(raw) == 0 {
+            return Err(I18nErr.InvalidLocale)
+        }
+        let (tag_ptr, tag_len) = str_raw_ptr(raw)
+        let null_mut = unsafe { ptr.from_addr[*mut u8](0) }
+        let mut need_slot: [1]usize = [0]
+        let need_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(need_slot[0..1].as_ptr())) }
+        let probe_rc = unsafe {
+            kova_ui_i18n_locale_canonicalize(tag_ptr, tag_len, null_mut, 0, need_ptr)
+        }
+        if probe_rc == -6 {
+            return parse_locale_fallback(raw)
+        }
+        if probe_rc != 0 && probe_rc != -4 {
+            return Err(map_i18n_err(probe_rc))
+        }
+        let need_i64 = builtin.lossy_to[i64](need_slot[0])
+        let mut tag_buf = Bytes.try_with_capacity(need_i64) catch { return Err(I18nErr.OutOfMemory) }
+        tag_buf.resize(need_i64) catch { return Err(I18nErr.OutOfMemory) }
+        let rc_canon = unsafe {
+            kova_ui_i18n_locale_canonicalize(
+                tag_ptr,
+                tag_len,
+                tag_buf.as_mut_ptr(),
+                need_slot[0],
+                need_ptr,
+            )
+        }
+        if rc_canon != 0 {
+            return Err(map_i18n_err(rc_canon))
+        }
+        let canonical = bytes_to_string_checked(tag_buf)?
+
+        let mut lang_len_slot: [1]usize = [0]
+        let mut script_len_slot: [1]usize = [0]
+        let mut region_len_slot: [1]usize = [0]
+        let lang_len_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(lang_len_slot[0..1].as_ptr())) }
+        let script_len_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(script_len_slot[0..1].as_ptr())) }
+        let region_len_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(region_len_slot[0..1].as_ptr())) }
+        let parts_probe = unsafe {
+            kova_ui_i18n_locale_parts(
+                tag_ptr, tag_len,
+                null_mut, 0, lang_len_ptr,
+                null_mut, 0, script_len_ptr,
+                null_mut, 0, region_len_ptr,
+            )
+        }
+        if parts_probe != 0 && parts_probe != -4 {
+            return Err(map_i18n_err(parts_probe))
+        }
+
+        let l_i64 = builtin.lossy_to[i64](lang_len_slot[0])
+        let s_i64 = builtin.lossy_to[i64](script_len_slot[0])
+        let r_i64 = builtin.lossy_to[i64](region_len_slot[0])
+        let mut lang_buf = Bytes.try_with_capacity(l_i64) catch { return Err(I18nErr.OutOfMemory) }
+        let mut script_buf = Bytes.try_with_capacity(s_i64) catch { return Err(I18nErr.OutOfMemory) }
+        let mut region_buf = Bytes.try_with_capacity(r_i64) catch { return Err(I18nErr.OutOfMemory) }
+        lang_buf.resize(l_i64) catch { return Err(I18nErr.OutOfMemory) }
+        script_buf.resize(s_i64) catch { return Err(I18nErr.OutOfMemory) }
+        region_buf.resize(r_i64) catch { return Err(I18nErr.OutOfMemory) }
+
+        let lang_ptr = if l_i64 > 0 { lang_buf.as_mut_ptr() } else { null_mut }
+        let script_ptr = if s_i64 > 0 { script_buf.as_mut_ptr() } else { null_mut }
+        let region_ptr = if r_i64 > 0 { region_buf.as_mut_ptr() } else { null_mut }
+        let rc_parts = unsafe {
+            kova_ui_i18n_locale_parts(
+                tag_ptr, tag_len,
+                lang_ptr, lang_len_slot[0], lang_len_ptr,
+                script_ptr, script_len_slot[0], script_len_ptr,
+                region_ptr, region_len_slot[0], region_len_ptr,
+            )
+        }
+        if rc_parts != 0 {
+            return Err(map_i18n_err(rc_parts))
+        }
+        let lang_str = bytes_to_string_checked(lang_buf)?
+        let script_str = bytes_to_string_checked(script_buf)?
+        let region_str = bytes_to_string_checked(region_buf)?
+        return Ok(Locale {
+            tag: canonical,
+            language: lang_str,
+            script: script_str,
+            region: region_str,
+        })
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn parse(raw: String) -> Result[Locale, I18nErr] {
+        return parse_locale_fallback(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextSegmenter implementation
+// ---------------------------------------------------------------------------
+
+impl Drop for TextSegmenter {
+    fn drop(move self) -> void {
+        let TextSegmenter { handle: h, kind: _, use_fallback: _ } = move self
+        drop_segmenter_handle(h)
+    }
+}
+
+@cfg(target_family: "native")
+fn drop_segmenter_handle(h: usize) -> void {
+    if h != 0 {
+        unsafe { kova_ui_i18n_segmenter_free(h) }
+    }
+}
+
+@cfg(target_family: "wasm")
+fn drop_segmenter_handle(_h: usize) -> void {}
+
+impl TextSegmenter {
+    /// Creates a `TextSegmenter` for the requested boundary kind using the root locale.
+    @io
+    pub fn new(kind: BreakKind) -> Result[TextSegmenter, I18nErr] {
+        return TextSegmenter.for_locale(kind, Locale.root())
+    }
+
+    /// Creates a locale-tailored `TextSegmenter` for the requested boundary kind.
+    @cfg(target_family: "native")
+    @io
+    pub fn for_locale(kind: BreakKind, locale: Locale) -> Result[TextSegmenter, I18nErr] {
+        let (tag_ptr, tag_len) = str_raw_ptr(locale.tag)
+        let mut h_slot: [1]usize = [0]
+        let out_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(h_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_ui_i18n_segmenter_new(kind.abi_code(), tag_ptr, tag_len, out_ptr)
+        }
+        if rc == -6 {
+            return Ok(TextSegmenter { handle: 0, kind: kind, use_fallback: true })
+        }
+        if rc != 0 {
+            return Err(map_i18n_err(rc))
+        }
+        if h_slot[0] == 0 {
+            return Err(I18nErr.InternalError)
+        }
+        return Ok(TextSegmenter { handle: h_slot[0], kind: kind, use_fallback: false })
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn for_locale(kind: BreakKind, _locale: Locale) -> Result[TextSegmenter, I18nErr] {
+        return Ok(TextSegmenter { handle: 0, kind: kind, use_fallback: true })
+    }
+
+    /// Returns the configured `BreakKind`.
+    @pure
+    pub fn kind(self) -> BreakKind {
+        return self.kind
+    }
+
+    /// Computes sorted UTF-8 byte boundary offsets for `text`.
+    /// Empty text returns an empty `Vec`.
+    @cfg(target_family: "native")
+    @io
+    pub fn boundaries(self, text: String) -> Result[Vec[u32], I18nErr] {
+        if self.use_fallback {
+            return fallback_boundaries(self.kind, text)
+        }
+        if self.handle == 0 {
+            return Err(I18nErr.InvalidArgument)
+        }
+        let n = byte_len(text)
+        if n == 0 {
+            return Ok(Vec[u32].new())
+        }
+        let (text_ptr, text_len) = str_raw_ptr(text)
+        let null_u32 = unsafe { ptr.from_addr[*mut u32](0) }
+        let mut count_slot: [1]usize = [0]
+        let count_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(count_slot[0..1].as_ptr())) }
+        let probe_rc = unsafe {
+            kova_ui_i18n_segmenter_breaks(self.handle, text_ptr, text_len, null_u32, 0, count_ptr)
+        }
+        if probe_rc != 0 && probe_rc != -4 {
+            return Err(map_i18n_err(probe_rc))
+        }
+        let total = builtin.lossy_to[i64](count_slot[0])
+        if total <= 0 {
+            return Ok(Vec[u32].new())
+        }
+        let mut out = Vec[u32].with_capacity(total)
+        let mut i: i64 = 0
+        while i < total {
+            out.push(0)
+            i += 1
+        }
+        let out_slice = out.as_slice()
+        let out_ptr = unsafe { ptr.from_addr[*mut u32](builtin.addr(out_slice.as_ptr())) }
+        let fill_rc = unsafe {
+            kova_ui_i18n_segmenter_breaks(
+                self.handle,
+                text_ptr,
+                text_len,
+                out_ptr,
+                count_slot[0],
+                count_ptr,
+            )
+        }
+        if fill_rc != 0 {
+            return Err(map_i18n_err(fill_rc))
+        }
+        return Ok(move out)
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn boundaries(self, text: String) -> Result[Vec[u32], I18nErr] {
+        return fallback_boundaries(self.kind, text)
+    }
+
+    /// Splits `text` into consecutive UTF-8 segment slices using `boundaries(text)`.
+    @io
+    pub fn segments(self, text: String) -> Result[Vec[String], I18nErr] {
+        let breaks = self.boundaries(text)?
+        let mut out = Vec[String].new()
+        let blen = breaks.len()
+        if blen < 2 {
+            return Ok(move out)
+        }
+        let mut i: i64 = 0
+        while i + 1 < blen {
+            let start = builtin.to[i64](breaks.index_get(i))
+            let end = builtin.to[i64](breaks.index_get(i + 1))
+            if end >= start {
+                out.push(byte_slice(text, start, end))
+            }
+            i += 1
+        }
+        return Ok(move out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collator implementation
+// ---------------------------------------------------------------------------
+
+impl Drop for Collator {
+    fn drop(move self) -> void {
+        let Collator { handle: h, locale_tag: _, use_fallback: _ } = move self
+        drop_collator_handle(h)
+    }
+}
+
+@cfg(target_family: "native")
+fn drop_collator_handle(h: usize) -> void {
+    if h != 0 {
+        unsafe { kova_ui_i18n_collator_free(h) }
+    }
+}
+
+@cfg(target_family: "wasm")
+fn drop_collator_handle(_h: usize) -> void {}
+
+impl Collator {
+    /// Creates a locale-aware `Collator` for `locale`.
+    @cfg(target_family: "native")
+    @io
+    pub fn new(locale: Locale) -> Result[Collator, I18nErr] {
+        let (tag_ptr, tag_len) = str_raw_ptr(locale.tag)
+        let mut h_slot: [1]usize = [0]
+        let out_ptr = unsafe { ptr.from_addr[*mut usize](builtin.addr(h_slot[0..1].as_ptr())) }
+        let rc = unsafe { kova_ui_i18n_collator_new(tag_ptr, tag_len, out_ptr) }
+        if rc == -6 {
+            return Ok(Collator { handle: 0, locale_tag: locale.tag, use_fallback: true })
+        }
+        if rc != 0 {
+            return Err(map_i18n_err(rc))
+        }
+        if h_slot[0] == 0 {
+            return Err(I18nErr.InternalError)
+        }
+        return Ok(Collator { handle: h_slot[0], locale_tag: locale.tag, use_fallback: false })
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn new(locale: Locale) -> Result[Collator, I18nErr] {
+        return Ok(Collator { handle: 0, locale_tag: locale.tag, use_fallback: true })
+    }
+
+    /// Creates a `Collator` using the root locale.
+    @io
+    pub fn root() -> Result[Collator, I18nErr] {
+        return Collator.new(Locale.root())
+    }
+
+    /// Returns the BCP-47 locale tag associated with this collator.
+    @pure
+    pub fn locale_tag(self) -> String {
+        return self.locale_tag
+    }
+
+    /// Compares two UTF-8 strings according to this collator's locale rules.
+    @cfg(target_family: "native")
+    @io
+    pub fn compare(self, a: String, b: String) -> Result[SortOrder, I18nErr] {
+        if self.use_fallback {
+            return fallback_compare(a, b)
+        }
+        if self.handle == 0 {
+            return Err(I18nErr.InvalidArgument)
+        }
+        let (a_ptr, a_len) = str_raw_ptr(a)
+        let (b_ptr, b_len) = str_raw_ptr(b)
+        let mut ord_slot: [1]i32 = [0]
+        let ord_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(ord_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_ui_i18n_collator_compare(self.handle, a_ptr, a_len, b_ptr, b_len, ord_ptr)
+        }
+        if rc != 0 {
+            return Err(map_i18n_err(rc))
+        }
+        if ord_slot[0] < 0 { return Ok(SortOrder.Less) }
+        if ord_slot[0] > 0 { return Ok(SortOrder.Greater) }
+        return Ok(SortOrder.Equal)
+    }
+
+    @cfg(target_family: "wasm")
+    @io
+    pub fn compare(self, a: String, b: String) -> Result[SortOrder, I18nErr] {
+        return fallback_compare(a, b)
+    }
+}

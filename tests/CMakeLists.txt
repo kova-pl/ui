@@ -512,3 +512,57 @@ add_test(NAME kova_ui_py_retire_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_ui_py_retire_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+# Tier 2B: Backend-agnostic Image Codecs (`x.ui.image`), SVG Rasterizer (`x.ui.svg`), and Modern i18n (`x.ui.i18n`).
+set(_kova_tier2b_san_args "")
+if(UNIX)
+    list(APPEND _kova_tier2b_san_args "--sanitize=mem")
+endif()
+
+set(_kova_rust_sys_link_args "")
+if(WIN32)
+    list(APPEND _kova_rust_sys_link_args
+        "--link-lib=-lws2_32" "--link-lib=-luserenv" "--link-lib=-lbcrypt" "--link-lib=-lntdll")
+elseif(APPLE)
+    list(APPEND _kova_rust_sys_link_args "--link-lib=-lm" "--link-lib=-lpthread")
+elseif(UNIX)
+    list(APPEND _kova_rust_sys_link_args "--link-lib=-lm" "--link-lib=-lpthread" "--link-lib=-ldl")
+endif()
+
+if(TARGET kova_ui_image_backend)
+    set(_kova_image_link_args "--link-lib=$<TARGET_FILE:kova_ui_image_backend>")
+    foreach(_lib IN LISTS KOVA_UI_IMAGE_BACKEND_LINK_LIBS)
+        list(APPEND _kova_image_link_args "--link-lib=${_lib}")
+    endforeach()
+    if(UNIX AND NOT APPLE)
+        list(APPEND _kova_image_link_args "--link-lib=-lm")
+    endif()
+    if(KOVA_UI_IMAGE_HAS_PNG AND KOVA_IMG_TURBOJPEG_FOUND AND KOVA_UI_ENABLE_WEBP)
+        add_test(NAME kova_ui_image_codecs_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+            "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_image_codecs.kova"
+            ${_kova_image_link_args})
+        set_tests_properties(kova_ui_image_codecs_tests PROPERTIES
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+            ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+    endif()
+    if(KOVA_UI_ENABLE_SVG AND KOVA_UI_IMAGE_HAS_PNG AND TARGET kova_ui_svg_backend)
+        add_test(NAME kova_ui_svg_rasterizer_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+            "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_svg_rasterizer.kova"
+            "--link-lib=$<TARGET_FILE:kova_ui_svg_backend>"
+            ${_kova_image_link_args}
+            ${_kova_rust_sys_link_args})
+        set_tests_properties(kova_ui_svg_rasterizer_tests PROPERTIES
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+            ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+    endif()
+endif()
+
+if(KOVA_UI_ENABLE_I18N_NATIVE AND TARGET kova_ui_i18n_backend)
+    add_test(NAME kova_ui_i18n_modern_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_i18n_modern.kova"
+        "--link-lib=$<TARGET_FILE:kova_ui_i18n_backend>"
+        ${_kova_rust_sys_link_args})
+    set_tests_properties(kova_ui_i18n_modern_tests PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+        ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+endif()
