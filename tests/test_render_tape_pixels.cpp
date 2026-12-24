@@ -345,6 +345,33 @@ int main() {
             if (std::memcmp(sub_f.data() + o, full_f.data() + o, 4) != 0) return 54;
         }
     }
+    // ISSUE-3: Offscreen / degenerate clip_rects must still validate non-empty tapes and never modify rgba.
+    {
+        const kova_ui_rect_c_t offscreen{1000.f, 1000.f, 10.f, 10.f};
+        const kova_ui_rect_c_t degenerate{0.f, 0.f, 0.f, 0.f};
+        auto check_empty_clip = [&](const void* data, size_t len, const float* slots, size_t sc,
+                                    const kova_ui_rect_c_t& cr, bool clr, bool expect_ok) {
+            image.fill(0x5a);
+            const bool ok = kova_pal_render_tape_replay_rgba(image.data(), 64, 32, 256,
+                static_cast<const uint8_t*>(data), len, slots, sc, &cr, 1, clr);
+            return ok == expect_ok && std::all_of(image.begin(), image.end(), [](uint8_t b) { return b == 0x5a; });
+        };
+        if (!check_empty_clip(nullptr, 0, nullptr, 0, offscreen, true, true)) return 60;
+        if (!check_empty_clip(nullptr, 0, nullptr, 0, degenerate, false, true)) return 61;
+        if (!check_empty_clip(bitmap, sizeof(bitmap), nullptr, 0, offscreen, true, true)) return 62;
+        if (!check_empty_clip(bitmap, sizeof(bitmap), nullptr, 0, offscreen, false, true)) return 63;
+        std::vector<uint8_t> bad_op; append_u32(bad_op, 31u);
+        std::vector<uint8_t> unclosed_mask;
+        append_u32(unclosed_mask, 29u | (4u << 8));
+        append_u32(unclosed_mask, f(0.f)); append_u32(unclosed_mask, f(0.f)); append_u32(unclosed_mask, f(8.f)); append_u32(unclosed_mask, f(8.f));
+        for (const auto& cr : {offscreen, degenerate}) {
+            if (!check_empty_clip(bad_op.data(), bad_op.size(), nullptr, 0, cr, true, false)) return 64;
+            if (!check_empty_clip(bitmap, sizeof(bitmap) - 1, nullptr, 0, cr, false, false)) return 65;
+            if (!check_empty_clip(anim_slot2.data(), anim_slot2.size(), good_slot, 1, cr, true, false)) return 66;
+            if (!check_empty_clip(bad_txt_tape.data(), bad_txt_tape.size(), nullptr, 0, cr, false, false)) return 67;
+            if (!check_empty_clip(unclosed_mask.data(), unclosed_mask.size(), nullptr, 0, cr, true, false)) return 68;
+        }
+    }
     // FINDING-4: Glyph Atlas transparent cache hit consistency.
     {
         auto* atlas = kova_glyph_atlas_create(256, 256);
@@ -356,8 +383,16 @@ int main() {
         kova_glyph_atlas_get_stats(atlas, &st1);
         const size_t n2 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, txt, std::strlen(txt), g2, 16);
         kova_glyph_atlas_get_stats(atlas, &st2);
+        kova_shaped_glyph_c_t fb1[32]{}, fb2[32]{};
+        const char* fb_txt = "Atlas\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80";
+        const size_t fn1 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, fb_txt, std::strlen(fb_txt), fb1, 32);
+        kova_glyph_atlas_stats_c_t st3{}, st4{};
+        kova_glyph_atlas_get_stats(atlas, &st3);
+        const size_t fn2 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, fb_txt, std::strlen(fb_txt), fb2, 32);
+        kova_glyph_atlas_get_stats(atlas, &st4);
         kova_glyph_atlas_destroy(atlas);
         if (n1 == 0 || n1 != n2 || st2.cache_hits <= st1.cache_hits || std::memcmp(g1, g2, n1 * sizeof(g1[0])) != 0) return 56;
+        if (fn1 == 0 || fn1 != fn2 || st4.cache_hits <= st3.cache_hits || std::memcmp(fb1, fb2, fn1 * sizeof(fb1[0])) != 0) return 69;
     }
     // FINDING-5 (POSIX): Multi-thread atomic write race & long CRLF env_lines_utf8 in proc_exec_capture.
     {
@@ -388,6 +423,15 @@ int main() {
         const bool env_ok = (rc == 0 && out_buf && out_len == expected.size() && std::memcmp(out_buf, expected.data(), expected.size()) == 0);
         kova_pal_free(out_buf);
         if (!env_ok) return 58;
+        std::string many_env;
+        for (int i = 0; i < 24; ++i) many_env += "KOVA_GROW_" + std::to_string(i) + "=v" + std::to_string(i) + "\n";
+        many_env += "KOVA_GROW_0=overridden\r\n";
+        const char* argv2[] = {"/bin/sh", "-c", "printf \"%s:%s\" \"$KOVA_GROW_0\" \"$KOVA_GROW_23\"", nullptr};
+        out_buf = nullptr; out_len = 0;
+        const int32_t rc2 = kova_pal_proc_exec_capture(argv2, nullptr, many_env.c_str(), &out_buf, &out_len, nullptr, nullptr);
+        const bool grow_ok = (rc2 == 0 && out_buf && out_len == 14 && std::memcmp(out_buf, "overridden:v23", 14) == 0);
+        kova_pal_free(out_buf);
+        if (!grow_ok) return 70;
     }
 #endif
 #if defined(KOVA_UI_CANVAS_D2D)

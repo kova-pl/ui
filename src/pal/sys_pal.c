@@ -541,17 +541,18 @@ uint8_t** out_stdout, size_t* out_stdout_len, uint8_t** out_stderr, size_t* out_
 if (out_stdout_len) *out_stdout_len = 0; if (out_stderr) *out_stderr = NULL; if (out_stderr_len) *out_stderr_len = 0;
 if (!argv_utf8 || !argv_utf8[0]) return -1; int out_pipe[2], err_pipe[2]; if (pipe(out_pipe) != 0) return -1;
 if (pipe(err_pipe) != 0) { close(out_pipe[0]); close(out_pipe[1]); return -1; }
-char **cenv = NULL, **owned = NULL; size_t en = 0, ev_cap = 0, on = 0, ow_cap = 0;
+char **cenv = NULL, **owned = NULL; size_t en = 0, ev_cap = 0, on = 0, ow_cap = 0; bool env_ok = true;
 if (env_lines_utf8 && *env_lines_utf8) { char** cur_env = KOVA_ENVIRON;
 for (size_t i = 0; cur_env && cur_env[i]; ++i) ++en; ev_cap = en + 16; cenv = (char**)malloc(ev_cap * sizeof(char*));
-if (cenv && en) memcpy(cenv, cur_env, en * sizeof(char*)); for (const char* p = env_lines_utf8; cenv && *p;) {
+if (!cenv) env_ok = false; else { if (en) memcpy(cenv, cur_env, en * sizeof(char*)); for (const char* p = env_lines_utf8; env_ok && *p;) {
 const char* eol = strchr(p, '\n'); size_t l = eol ? (size_t)(eol - p) : strlen(p); while (l > 0 && p[l - 1] == '\r') --l;
 const char* eq = (const char*)memchr(p, '=', l); if (eq && eq > p) { size_t kl = (size_t)(eq - p); char* kv = (char*)malloc(l + 1);
-if (kv) { memcpy(kv, p, l); kv[l] = 0; if (on == ow_cap) { ow_cap = ow_cap ? ow_cap * 2 : 16; owned = (char**)realloc(owned, ow_cap * sizeof(char*)); } if (owned) owned[on++] = kv;
+if (!kv) { env_ok = false; break; } memcpy(kv, p, l); kv[l] = 0;
+if (on == ow_cap) { size_t nc = ow_cap ? ow_cap * 2 : 16; char** tmp = (char**)realloc(owned, nc * sizeof(char*)); if (!tmp) { free(kv); env_ok = false; break; } owned = tmp; ow_cap = nc; } owned[on++] = kv;
 size_t j = 0; for (; j < en; ++j) if (strncmp(cenv[j], p, kl) == 0 && cenv[j][kl] == '=') { cenv[j] = kv; break; }
-if (j == en) { if (en + 1 >= ev_cap) { ev_cap *= 2; cenv = (char**)realloc(cenv, ev_cap * sizeof(char*)); } if (cenv) cenv[en++] = kv; } } }
-if (!eol) break; p = eol + 1; } if (cenv) cenv[en] = NULL; }
-pid_t pid = fork(); if (pid < 0) { for (size_t i = 0; i < on; ++i) free(owned[i]); free(owned); free(cenv); close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]); return -1; }
+if (j == en) { if (en + 1 >= ev_cap) { size_t nc = ev_cap * 2; char** tmp = (char**)realloc(cenv, nc * sizeof(char*)); if (!tmp) { env_ok = false; break; } cenv = tmp; ev_cap = nc; } cenv[en++] = kv; } }
+if (!eol) break; p = eol + 1; } if (env_ok) cenv[en] = NULL; } }
+pid_t pid = env_ok ? fork() : -1; if (pid < 0) { for (size_t i = 0; i < on; ++i) free(owned[i]); free(owned); free(cenv); close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]); return -1; }
 if (pid == 0) { close(out_pipe[0]); close(err_pipe[0]); dup2(out_pipe[1], STDOUT_FILENO); dup2(err_pipe[1], STDERR_FILENO); close(out_pipe[1]); close(err_pipe[1]);
 if (cwd_utf8 && *cwd_utf8 && chdir(cwd_utf8) != 0) _Exit(127); if (cenv) KOVA_ENVIRON = cenv; execvp(argv_utf8[0], (char* const*)argv_utf8); _Exit(127); }
 for (size_t i = 0; i < on; ++i) free(owned[i]); free(owned); free(cenv); close(out_pipe[1]); close(err_pipe[1]); fcntl(out_pipe[0], F_SETFL, O_NONBLOCK); fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);

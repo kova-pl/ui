@@ -109,15 +109,17 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
             const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
             if (x1 > x0 && y1 > y0) { bx0 = std::min(bx0, x0); by0 = std::min(by0, y0); bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
                 if (std::floor(double(c.x)) != double(c.x) || std::floor(double(c.y)) != double(c.y) || std::floor(x_end) != x_end || std::floor(y_end) != y_end) all_int_clips = false; } }
-        if (bx1 <= bx0 || by1 <= by0) return true; }
-    const uint32_t sw = uint32_t(bx1 - bx0), sh = uint32_t(by1 - by0);
+    }
+    const bool empty_clip = (bx1 <= bx0 || by1 <= by0);
+    if (empty_clip && tape_len == 0) return true;
+    const uint32_t sw = empty_clip ? 1u : uint32_t(bx1 - bx0), sh = empty_clip ? 1u : uint32_t(by1 - by0);
     std::unique_ptr<uint8_t[]> pm(new (std::nothrow) uint8_t[size_t(sw) * sh * 4u]()); if (!pm) return false;
-    if (!clear_clips || !all_int_clips) premul_rgba(rgba + size_t(by0) * stride + size_t(bx0) * 4u, stride, pm.get(), sw, sh);
+    if (!empty_clip && (!clear_clips || !all_int_clips)) premul_rgba(rgba + size_t(by0) * stride + size_t(bx0) * 4u, stride, pm.get(), sw, sh);
     ScopedRef<CGColorSpaceRef, CGColorSpaceRelease> cs(CGColorSpaceCreateDeviceRGB()); if (!cs) return false;
     ScopedRef<CGContextRef, CGContextRelease> ctx(CGBitmapContextCreate(pm.get(), sw, sh, 8, size_t(sw) * 4u, cs.ref, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)); if (!ctx) return false;
-    CGContextTranslateCTM(ctx.ref, 0, sh); CGContextScaleCTM(ctx.ref, 1, -1); CGContextTranslateCTM(ctx.ref, -CGFloat(bx0), -CGFloat(by0));
-    if (clip_rects && clip_count > 0) { if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size()); else CGContextClipToRect(ctx.ref, CGRectZero); }
-    if (clear_clips && !all_int_clips) CGContextClearRect(ctx.ref, CGRectMake(bx0, by0, sw, sh));
+    CGContextTranslateCTM(ctx.ref, 0, sh); CGContextScaleCTM(ctx.ref, 1, -1); if (!empty_clip) CGContextTranslateCTM(ctx.ref, -CGFloat(bx0), -CGFloat(by0));
+    if (empty_clip) CGContextClipToRect(ctx.ref, CGRectZero); else if (clip_rects && clip_count > 0) { if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size()); else CGContextClipToRect(ctx.ref, CGRectZero); }
+    if (!empty_clip && clear_clips && !all_int_clips) CGContextClearRect(ctx.ref, CGRectMake(bx0, by0, sw, sh));
     ScopedRef<CGMutablePathRef, CGPathRelease> path(CGPathCreateMutable());
     if (!path) return false;
     State st; std::vector<State> stk; Paint* agrad = nullptr;
@@ -238,7 +240,7 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
         }
     }
     if (!masks.empty()) ok = false;
-    if (ok) { if (clip_rects && clip_count > 0) {
+    if (ok && !empty_clip) { if (clip_rects && clip_count > 0) {
             for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
                 if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
                 const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
