@@ -796,6 +796,9 @@ struct ModelSlot {
     min_seq: u64 = 0,
     cursor_seq: u64 = 0,
     max_seq: u64 = 0,
+    hist_head: i64 = -1,
+    hist_tail: i64 = -1,
+    hist_cursor: i64 = -1,
 }
 
 struct HistoryRecord {
@@ -806,11 +809,14 @@ struct HistoryRecord {
     revision: u64 = 0,
     payload: String = "",
     label: String = "",
+    prev: i64 = -1,
+    next: i64 = -1,
 }
 
 pub struct ModelStore {
     models: Vec[ModelSlot],
     history: Vec[HistoryRecord],
+    free_history: Vec[i64],
     default_max_undo_steps: i64 = 64,
     counters: ModelStoreStats,
 }
@@ -820,6 +826,7 @@ impl ModelStore {
         return ModelStore {
             models: Vec[ModelSlot].new(),
             history: Vec[HistoryRecord].new(),
+            free_history: Vec[i64].new(),
             default_max_undo_steps: 64,
             counters: ModelStoreStats {},
         }
@@ -832,6 +839,7 @@ impl ModelStore {
         return Ok(ModelStore {
             models: Vec[ModelSlot].new(),
             history: Vec[HistoryRecord].new(),
+            free_history: Vec[i64].new(),
             default_max_undo_steps: cap,
             counters: ModelStoreStats {},
         })
@@ -889,6 +897,20 @@ impl ModelStore {
             i += 1
         }
 
+        let target_idx = if slot_idx >= 0 { slot_idx } else { self.models.len() }
+        let handle = ModelHandle { index: builtin.lossy_to[u32](target_idx), generation: slot_gen }
+        let init_hist_idx = self.alloc_history_slot(HistoryRecord {
+            alive: true,
+            model_idx: handle.index,
+            model_gen: handle.generation,
+            seq: 0,
+            revision: 1,
+            payload: initial_payload,
+            label: "init",
+            prev: -1,
+            next: -1,
+        })
+
         let slot = ModelSlot {
             alive: true,
             generation: slot_gen,
@@ -903,16 +925,16 @@ impl ModelStore {
             min_seq: 0,
             cursor_seq: 0,
             max_seq: 0,
+            hist_head: init_hist_idx,
+            hist_tail: init_hist_idx,
+            hist_cursor: init_hist_idx,
         }
         if slot_idx >= 0 {
             let _ = self.models.set(slot_idx, slot)
         } else {
-            slot_idx = self.models.len()
             self.models.push(slot)
         }
 
-        let handle = ModelHandle { index: builtin.lossy_to[u32](slot_idx), generation: slot_gen }
-        self.push_history_record(handle.index, handle.generation, 0, 1, initial_payload, "init")
         self.counters.active_models += 1
         return Ok(handle)
     }
@@ -1005,9 +1027,16 @@ impl ModelStore {
             return Ok(slot.revision)
         }
 
-        // Discard any invalidated redo branch beyond the current cursor.
-        if slot.cursor_seq < slot.max_seq {
-            self.discard_history_after(handle.index, handle.generation, slot.cursor_seq)
+        // Discard any invalidated redo branch beyond the current cursor in O(k_redo).
+        if slot.hist_cursor >= 0 {
+            let mut cur_rec = self.history.index_get(slot.hist_cursor)
+            if cur_rec.next >= 0 {
+                let redo_start = cur_rec.next
+                cur_rec.next = -1
+                let _ = self.history.set(slot.hist_cursor, cur_rec)
+                self.free_history_chain(redo_start)
+                slot.hist_tail = slot.hist_cursor
+            }
         }
 
         let next_rev = slot.revision + 1
@@ -1018,11 +1047,42 @@ impl ModelStore {
         slot.cursor_seq = next_seq
         slot.max_seq = next_seq
 
-        self.push_history_record(handle.index, handle.generation, next_seq, next_rev, next_payload, label)
+        let prev_cursor = slot.hist_cursor
+        let new_hist_idx = self.alloc_history_slot(HistoryRecord {
+            alive: true,
+            model_idx: handle.index,
+            model_gen: handle.generation,
+            seq: next_seq,
+            revision: next_rev,
+            payload: next_payload,
+            label: label,
+            prev: prev_cursor,
+            next: -1,
+        })
+        if prev_cursor >= 0 {
+            let mut prev_rec = self.history.index_get(prev_cursor)
+            prev_rec.next = new_hist_idx
+            let _ = self.history.set(prev_cursor, prev_rec)
+        } else {
+            slot.hist_head = new_hist_idx
+        }
+        slot.hist_tail = new_hist_idx
+        slot.hist_cursor = new_hist_idx
 
         let cap_u64 = builtin.lossy_to[u64](slot.max_undo_steps)
         while slot.max_seq - slot.min_seq > cap_u64 {
-            self.discard_history_at(handle.index, handle.generation, slot.min_seq)
+            if slot.hist_head >= 0 {
+                let next_head = self.free_history_slot(slot.hist_head)
+                slot.hist_head = next_head
+                if next_head >= 0 {
+                    let mut nh = self.history.index_get(next_head)
+                    nh.prev = -1
+                    let _ = self.history.set(next_head, nh)
+                } else {
+                    slot.hist_tail = -1
+                    slot.hist_cursor = -1
+                }
+            }
             slot.min_seq += 1
             self.counters.evicted_history_entries += 1
         }
@@ -1040,18 +1100,23 @@ impl ModelStore {
     pub fn undo(mut self, mut rt: StateRuntime, handle: ModelHandle) -> Result[u64, ModelError] {
         let idx = self.resolve_index(handle)?
         let mut slot = self.models.index_get(idx)
-        if slot.cursor_seq <= slot.min_seq {
+        if slot.cursor_seq <= slot.min_seq || slot.hist_cursor < 0 {
             return Err(ModelError.NothingToUndo)
         }
 
-        let target_seq = slot.cursor_seq - 1
-        let rec = match self.find_history_record(handle.index, handle.generation, target_seq) {
-            Some(r) => r,
-            None => { return Err(ModelError.NothingToUndo) },
+        let cur_rec = self.history.index_get(slot.hist_cursor)
+        let prev_idx = cur_rec.prev
+        if prev_idx < 0 || prev_idx >= self.history.len() {
+            return Err(ModelError.NothingToUndo)
+        }
+        let rec = self.history.index_get(prev_idx)
+        if !rec.alive || rec.model_idx != handle.index || rec.model_gen != handle.generation {
+            return Err(ModelError.NothingToUndo)
         }
 
         let next_rev = slot.revision + 1
-        slot.cursor_seq = target_seq
+        slot.cursor_seq = slot.cursor_seq - 1
+        slot.hist_cursor = prev_idx
         slot.revision = next_rev
         slot.payload = rec.payload
         slot.last_label = rec.label
@@ -1068,18 +1133,23 @@ impl ModelStore {
     pub fn redo(mut self, mut rt: StateRuntime, handle: ModelHandle) -> Result[u64, ModelError] {
         let idx = self.resolve_index(handle)?
         let mut slot = self.models.index_get(idx)
-        if slot.cursor_seq >= slot.max_seq {
+        if slot.cursor_seq >= slot.max_seq || slot.hist_cursor < 0 {
             return Err(ModelError.NothingToRedo)
         }
 
-        let target_seq = slot.cursor_seq + 1
-        let rec = match self.find_history_record(handle.index, handle.generation, target_seq) {
-            Some(r) => r,
-            None => { return Err(ModelError.NothingToRedo) },
+        let cur_rec = self.history.index_get(slot.hist_cursor)
+        let next_idx = cur_rec.next
+        if next_idx < 0 || next_idx >= self.history.len() {
+            return Err(ModelError.NothingToRedo)
+        }
+        let rec = self.history.index_get(next_idx)
+        if !rec.alive || rec.model_idx != handle.index || rec.model_gen != handle.generation {
+            return Err(ModelError.NothingToRedo)
         }
 
         let next_rev = slot.revision + 1
-        slot.cursor_seq = target_seq
+        slot.cursor_seq = slot.cursor_seq + 1
+        slot.hist_cursor = next_idx
         slot.revision = next_rev
         slot.payload = rec.payload
         slot.last_label = rec.label
@@ -1097,13 +1167,17 @@ impl ModelStore {
         let idx = self.resolve_index(handle)?
         let mut slot = self.models.index_get(idx)
         let sig = slot.signal_id
+        let old_head = slot.hist_head
         slot.alive = false
         slot.generation += 1
         slot.payload = ""
         slot.type_tag = ""
         slot.model_key = ""
+        slot.hist_head = -1
+        slot.hist_tail = -1
+        slot.hist_cursor = -1
         let _ = self.models.set(idx, slot)
-        self.discard_all_history_for(handle.index, handle.generation)
+        self.free_history_chain(old_head)
         if self.counters.active_models > 0 {
             self.counters.active_models -= 1
         }
@@ -1165,12 +1239,25 @@ impl ModelStore {
                     slot.last_label = "hot_restore"
                     let sig = slot.signal_id
 
-                    self.discard_all_history_for(handle.index, handle.generation)
+                    self.free_history_chain(slot.hist_head)
+                    let init_hist_idx = self.alloc_history_slot(HistoryRecord {
+                        alive: true,
+                        model_idx: handle.index,
+                        model_gen: handle.generation,
+                        seq: 0,
+                        revision: next_rev,
+                        payload: entry.payload,
+                        label: "hot_restore",
+                        prev: -1,
+                        next: -1,
+                    })
                     slot.min_seq = 0
                     slot.cursor_seq = 0
                     slot.max_seq = 0
+                    slot.hist_head = init_hist_idx
+                    slot.hist_tail = init_hist_idx
+                    slot.hist_cursor = init_hist_idx
                     let _ = self.models.set(idx, slot)
-                    self.push_history_record(handle.index, handle.generation, 0, next_rev, entry.payload, "hot_restore")
 
                     if let Err(_) = rt.set_signal_u64(sig, next_rev) {
                         return Err(ModelError.SignalError)
@@ -1222,84 +1309,42 @@ impl ModelStore {
         return Ok(idx)
     }
 
-    fn push_history_record(
-        mut self,
-        model_idx: u32,
-        model_gen: u32,
-        seq: u64,
-        revision: u64,
-        payload: String,
-        label: String,
-    ) {
-        let rec = HistoryRecord {
-            alive: true,
-            model_idx: model_idx,
-            model_gen: model_gen,
-            seq: seq,
-            revision: revision,
-            payload: payload,
-            label: label,
-        }
-        let mut i: i64 = 0
-        while i < self.history.len() {
-            if !self.history.index_get(i).alive {
-                let _ = self.history.set(i, rec)
-                return
-            }
-            i += 1
-        }
-        self.history.push(rec)
-    }
-
-    fn find_history_record(self, model_idx: u32, model_gen: u32, seq: u64) -> Option[HistoryRecord] {
-        let mut i: i64 = 0
-        while i < self.history.len() {
-            let r = self.history.index_get(i)
-            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq == seq {
-                return Some(r)
-            }
-            i += 1
-        }
-        return None
-    }
-
-    fn discard_history_after(mut self, model_idx: u32, model_gen: u32, cursor_seq: u64) {
-        let mut i: i64 = 0
-        while i < self.history.len() {
-            let mut r = self.history.index_get(i)
-            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq > cursor_seq {
-                r.alive = false
-                r.payload = ""
-                let _ = self.history.set(i, r)
-            }
-            i += 1
+    fn alloc_history_slot(mut self, rec: HistoryRecord) -> i64 {
+        match self.free_history.pop() {
+            Some(idx) => {
+                let _ = self.history.set(idx, rec)
+                return idx
+            },
+            None => {
+                let idx = self.history.len()
+                self.history.push(rec)
+                return idx
+            },
         }
     }
 
-    fn discard_history_at(mut self, model_idx: u32, model_gen: u32, seq: u64) {
-        let mut i: i64 = 0
-        while i < self.history.len() {
-            let mut r = self.history.index_get(i)
-            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen && r.seq == seq {
-                r.alive = false
-                r.payload = ""
-                let _ = self.history.set(i, r)
-                return
-            }
-            i += 1
+    fn free_history_slot(mut self, rec_idx: i64) -> i64 {
+        if rec_idx < 0 || rec_idx >= self.history.len() {
+            return -1
         }
+        let mut r = self.history.index_get(rec_idx)
+        let next_idx = r.next
+        if r.alive {
+            r.alive = false
+            r.payload = ""
+            r.label = ""
+            r.prev = -1
+            r.next = -1
+            let _ = self.history.set(rec_idx, r)
+            self.free_history.push(rec_idx)
+        }
+        return next_idx
     }
 
-    fn discard_all_history_for(mut self, model_idx: u32, model_gen: u32) {
-        let mut i: i64 = 0
-        while i < self.history.len() {
-            let mut r = self.history.index_get(i)
-            if r.alive && r.model_idx == model_idx && r.model_gen == model_gen {
-                r.alive = false
-                r.payload = ""
-                let _ = self.history.set(i, r)
-            }
-            i += 1
+    fn free_history_chain(mut self, start_idx: i64) -> void {
+        let mut cur = start_idx
+        while cur >= 0 {
+            cur = self.free_history_slot(cur)
         }
     }
 }

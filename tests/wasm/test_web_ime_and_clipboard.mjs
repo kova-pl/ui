@@ -914,3 +914,168 @@ test('Web IME proxy syncs sequence with shared router across intervening keyup/p
         }
     }
 })
+
+test('Web IME keydown(Process/229) preserves post-commit guard for trailing beforeinput(insertText) without swallowing next char', async () => {
+    const srcMod = await import('../../web/runtime/kova-ui-ime.src.mjs')
+    const implementations = [
+        ['minified', { createWebImeProxy, RouterRejectReason }],
+        ['source', srcMod],
+    ]
+
+    for (const [label, mod] of implementations) {
+        const { win, doc, canvas } = createMockDomEnv()
+        const events = []
+        let clock = 5000
+        const proxy = mod.createWebImeProxy(canvas, {
+            window: win,
+            document: doc,
+            now: () => clock,
+            onEvent: ev => events.push(ev),
+        })
+
+        try {
+            proxy.focusTarget(101, true, { ime_candidate_anchor: { x: 10, y: 20, w: 2, h: 16 } })
+
+            // Case 1: compositionend("汉") -> keydown(Process, 229) -> beforeinput(insertText, "汉")
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'han' })
+            fire(proxy.textarea, 'compositionend', { data: '汉' })
+            assert.equal(proxy.router.state.committedUtf8, '汉', label)
+            const seqAfterCommit1 = proxy.router.state.lastCommitSeq
+
+            clock += 2
+            const procKey = fire(proxy.textarea, 'keydown', { key: 'Process', code: 'Space', keyCode: 229 })
+            assert.equal(procKey.defaultPrevented, true, label)
+            assert.equal(events.at(-1).type, 'keydown', label)
+            assert.equal(events.at(-1).suppressed, true, label)
+            assert.equal(events.at(-1).reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+            assert.equal(events.at(-1).seq, undefined, label)
+
+            clock += 2
+            const dupBefore1 = fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '汉' })
+            assert.equal(dupBefore1.defaultPrevented, true, label)
+            assert.equal(proxy.router.state.committedUtf8, '汉', label)
+            assert.equal(events.at(-1).type, 'beforeinput', label)
+            assert.equal(events.at(-1).suppressed, true, label)
+            assert.equal(events.at(-1).reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+            assert.equal(events.at(-1).seq, seqAfterCommit1 + 1, label)
+
+            // Case 2: compositionend("世界") -> keydown("界", 229) -> beforeinput(insertText, "世界") -> beforeinput(insertText, "!")
+            clock += 100
+            fire(proxy.textarea, 'compositionstart', { data: '' })
+            fire(proxy.textarea, 'compositionupdate', { data: 'shijie' })
+            fire(proxy.textarea, 'compositionend', { data: '世界' })
+            assert.equal(proxy.router.state.committedUtf8, '汉世界', label)
+
+            clock += 2
+            const trailingKey229 = fire(proxy.textarea, 'keydown', { key: '界', code: 'Enter', keyCode: 229 })
+            assert.equal(trailingKey229.defaultPrevented, true, label)
+            assert.equal(events.at(-1).suppressed, true, label)
+            assert.equal(events.at(-1).reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+
+            clock += 2
+            const dupBefore2 = fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '世界' })
+            assert.equal(dupBefore2.defaultPrevented, true, label)
+            assert.equal(proxy.router.state.committedUtf8, '汉世界', label)
+            assert.equal(events.at(-1).type, 'beforeinput', label)
+            assert.equal(events.at(-1).suppressed, true, label)
+            assert.equal(events.at(-1).reason, mod.RouterRejectReason.DuplicatePostCommitChar, label)
+
+            // Next genuine non-duplicate character immediately clears guard and commits cleanly
+            clock += 1
+            const nextChar = fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '!' })
+            assert.equal(nextChar.defaultPrevented, true, label)
+            assert.equal(proxy.router.state.committedUtf8, '汉世界!', label)
+            assert.equal(events.at(-1).type, 'textinput', label)
+            assert.equal(events.at(-1).text, '!', label)
+        } finally {
+            proxy.dispose()
+        }
+    }
+})
+
+test('Clipboard O(1) size precheck and async limit propagation reject oversized payloads without decoding or reading blobs', async () => {
+    // 1. Sync paste 4 MiB Base64 envelope with 1024-byte cap -> ExceedsLimit (-3) and 0 calls to atob
+    const hugeBase64 = 'A'.repeat(4 * 1024 * 1024)
+    const origAtob = globalThis.atob
+    let atobCalls = 0
+    globalThis.atob = (...args) => {
+        atobCalls += 1
+        return origAtob(...args)
+    }
+    try {
+        const fakeClipboardData = {
+            types: ['application/x-kova-transfer-v1', 'text/plain'],
+            getData(mime) {
+                if (mime === 'application/x-kova-transfer-v1') return hugeBase64
+                return 'fallback'
+            },
+        }
+        const t0 = performance.now()
+        const syncRes = readClipboardDataTransfer(fakeClipboardData, 1024)
+        const elapsedMs = performance.now() - t0
+        assert.equal(syncRes.ok, false)
+        assert.equal(syncRes.error, 'ExceedsLimit')
+        assert.equal(syncRes.code, TransferErrorCode.ExceedsLimit)
+        assert.equal(atobCalls, 0)
+        assert.ok(elapsedMs < 50, `expected O(1) rejection, took ${elapsedMs}ms`)
+    } finally {
+        globalThis.atob = origAtob
+    }
+
+    // 2. AsyncClipboardBridge with 20 MiB Blob (default 64 KiB cap) -> ExceedsLimit (-3) and 0 arrayBuffer() calls
+    let arrayBufferCalls = 0
+    const hugeBlob = {
+        size: 20 * 1024 * 1024,
+        async arrayBuffer() {
+            arrayBufferCalls += 1
+            return new ArrayBuffer(20 * 1024 * 1024)
+        },
+    }
+    const fakeItem = {
+        types: ['text/plain'],
+        async getType() { return hugeBlob },
+    }
+    const bridge = createAsyncClipboardBridge({
+        clipboard: { async read() { return [fakeItem] } },
+    })
+    const req = bridge.beginRead({ ownerToken: 7, generation: 1 })
+    assert.equal(req.ok, true)
+    await req.request.done
+    const poll = bridge.pollSnapshot(req.request.requestId, 7, 1)
+    assert.equal(poll.ok, false)
+    assert.equal(poll.error, 'ExceedsLimit')
+    assert.equal(poll.code, TransferErrorCode.ExceedsLimit)
+    assert.equal(arrayBufferCalls, 0)
+
+    // 3. AsyncClipboardBridge with 20 MiB webEnvelope Blob -> ExceedsLimit (-3) and 0 arrayBuffer() calls
+    const fakeEnvItem = {
+        types: ['web application/x-kova-transfer-v1'],
+        async getType() { return hugeBlob },
+    }
+    const envBridge = createAsyncClipboardBridge({
+        clipboard: { async read() { return [fakeEnvItem] } },
+    })
+    const envReq = envBridge.beginRead({ ownerToken: 8, generation: 1 })
+    assert.equal(envReq.ok, true)
+    await envReq.request.done
+    const envPoll = envBridge.pollSnapshot(envReq.request.requestId, 8, 1)
+    assert.equal(envPoll.ok, false)
+    assert.equal(envPoll.error, 'ExceedsLimit')
+    assert.equal(envPoll.code, TransferErrorCode.ExceedsLimit)
+    assert.equal(arrayBufferCalls, 0)
+
+    // 4. readText fallback exceeding limit -> ExceedsLimit (-3)
+    const fallbackBridge = createAsyncClipboardBridge({
+        clipboard: {
+            async readText() { return 'x'.repeat(DEFAULT_CLIPBOARD_LIMIT_BYTES + 1) },
+        },
+    })
+    const fbReq = fallbackBridge.beginRead({ ownerToken: 9, generation: 1 })
+    assert.equal(fbReq.ok, true)
+    await fbReq.request.done
+    const fbPoll = fallbackBridge.pollSnapshot(fbReq.request.requestId, 9, 1)
+    assert.equal(fbPoll.ok, false)
+    assert.equal(fbPoll.error, 'ExceedsLimit')
+    assert.equal(fbPoll.code, TransferErrorCode.ExceedsLimit)
+})

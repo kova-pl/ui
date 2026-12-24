@@ -1,6 +1,7 @@
 package tests.pure_kova.test_ui_state_v2
 
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
 import x.ui.{
     ComputedId,
     DepId,
@@ -524,6 +525,142 @@ fn test_model_store_hot_reload_snapshot_roundtrip() -> void {
         _ => false,
     }
     assert(is_bad)
+}
+
+@test("ModelStore intrusive history handles interleaved multi-model undo/redo, branching, zero-cap eviction, restore, and dispose")
+fn test_model_store_multi_model_interleaved_history_and_zero_cap() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+
+    let a = store.create_model_with_capacity(mut rt, "doc", "a", 1, "a0", 3) catch { assert(false); return }
+    let b = store.create_model_with_capacity(mut rt, "doc", "b", 1, "b0", 2) catch { assert(false); return }
+    let z = store.create_model_with_capacity(mut rt, "doc", "z", 1, "z0", 0) catch { assert(false); return }
+
+    // max_undo_steps == 0 boundary: every commit evicts the prior entry and undo is always empty.
+    let _ = store.commit_revision(mut rt, z, "z1", "e1") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, z, "z2", "e2") catch { assert(false); return }
+    assert_eq(store.get_payload(z) catch { "" }, "z2")
+    assert_eq(store.undo_depth(z), 0)
+    assert(!store.can_undo(z))
+    let z_undo = store.undo(mut rt, z)
+    let z_nothing = match z_undo {
+        Err(.NothingToUndo) => true,
+        _ => false,
+    }
+    assert(z_nothing)
+
+    // Interleaved commits across A (cap=3) and B (cap=2)
+    let _ = store.commit_revision(mut rt, a, "a1", "a_e1") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, b, "b1", "b_e1") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, a, "a2", "a_e2") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, b, "b2", "b_e2") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, a, "a3", "a_e3") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, b, "b3", "b_e3") catch { assert(false); return }
+    let _ = store.commit_revision(mut rt, a, "a4", "a_e4") catch { assert(false); return }
+    assert_eq(store.undo_depth(a), 3)
+    assert_eq(store.undo_depth(b), 2)
+
+    // Undo A twice (a4 -> a3 -> a2), undo B once (b3 -> b2)
+    let _ = store.undo(mut rt, a) catch { assert(false); return }
+    let _ = store.undo(mut rt, a) catch { assert(false); return }
+    let _ = store.undo(mut rt, b) catch { assert(false); return }
+    assert_eq(store.get_payload(a) catch { "" }, "a2")
+    assert_eq(store.get_payload(b) catch { "" }, "b2")
+    assert_eq(store.redo_depth(a), 2)
+    assert_eq(store.redo_depth(b), 1)
+
+    // Branch commit on A discards A's redo chain without perturbing B
+    let _ = store.commit_revision(mut rt, a, "a2_branch", "branch") catch { assert(false); return }
+    assert_eq(store.redo_depth(a), 0)
+    assert_eq(store.undo_depth(a), 2)
+    assert_eq(store.redo_depth(b), 1)
+    let _ = store.redo(mut rt, b) catch { assert(false); return }
+    assert_eq(store.get_payload(b) catch { "" }, "b3")
+
+    // Undo A down to a1 (a0 evicted)
+    let _ = store.undo(mut rt, a) catch { assert(false); return }
+    assert_eq(store.get_payload(a) catch { "" }, "a2")
+    let _ = store.undo(mut rt, a) catch { assert(false); return }
+    assert_eq(store.get_payload(a) catch { "" }, "a1")
+    assert(!store.can_undo(a))
+
+    // Hot restore resets history chain cleanly and accepts new revisions/undo
+    let snap = store.export_hot_snapshot()
+    let rep = store.restore_hot_snapshot(mut rt, move snap) catch { assert(false); return }
+    assert_eq(rep.restored_existing, 3)
+    assert_eq(store.undo_depth(a), 0)
+    let _ = store.commit_revision(mut rt, a, "a_post_restore", "post") catch { assert(false); return }
+    assert_eq(store.undo_depth(a), 1)
+    let _ = store.undo(mut rt, a) catch { assert(false); return }
+    assert_eq(store.get_payload(a) catch { "" }, "a1")
+
+    // Dispose all models
+    let _ = store.dispose_model(mut rt, a) catch { assert(false); return }
+    let _ = store.dispose_model(mut rt, b) catch { assert(false); return }
+    let _ = store.dispose_model(mut rt, z) catch { assert(false); return }
+    assert_eq(store.stats().active_models, 0)
+}
+
+@test("ModelStore reuses freed history slots across 200x64 create/dispose waves with zero cross-gen leaks")
+fn test_model_store_bulk_dispose_and_slot_reuse() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut wave1 = Vec[ModelHandle].new()
+
+    let mut i: i64 = 0
+    while i < 200 {
+        let h = store.create_model_with_capacity(
+            mut rt,
+            "bulk",
+            "w1_" + fmt_i64(i),
+            1,
+            "init",
+            64,
+        ) catch { assert(false); return }
+        let mut s: i64 = 0
+        while s < 64 {
+            let _ = store.commit_revision(mut rt, h, "v1_" + fmt_i64(s), "e") catch { assert(false); return }
+            s += 1
+        }
+        wave1.push(h)
+        i += 1
+    }
+    assert_eq(store.stats().active_models, 200)
+
+    i = 0
+    while i < 200 {
+        let _ = store.dispose_model(mut rt, wave1.index_get(i)) catch { assert(false); return }
+        i += 1
+    }
+    assert_eq(store.stats().active_models, 0)
+
+    // Wave 2 reuses disposed model slots & history pool slots cleanly
+    let mut last_h = wave1.index_get(0)
+    let mut j: i64 = 0
+    while j < 200 {
+        let h = store.create_model_with_capacity(
+            mut rt,
+            "bulk",
+            "w2_" + fmt_i64(j),
+            1,
+            "init2",
+            64,
+        ) catch { assert(false); return }
+        let mut s: i64 = 0
+        while s < 64 {
+            let _ = store.commit_revision(mut rt, h, "v2_" + fmt_i64(s), "e2") catch { assert(false); return }
+            s += 1
+        }
+        last_h = h
+        j += 1
+    }
+    assert_eq(store.stats().active_models, 200)
+    assert_eq(store.undo_depth(last_h), 64)
+    assert_eq(store.get_payload(last_h) catch { "" }, "v2_63")
+    let _ = store.undo(mut rt, last_h) catch { assert(false); return }
+    assert_eq(store.get_payload(last_h) catch { "" }, "v2_62")
+    let _ = store.redo(mut rt, last_h) catch { assert(false); return }
+    assert_eq(store.get_payload(last_h) catch { "" }, "v2_63")
 }
 
 // =============================================================================

@@ -578,13 +578,24 @@ export function createWebImeProxy(canvas, options = {}) {
             }
         }
         const keyText = typeof event.key === 'string' ? event.key : ''
-        if (
-            hasActivePostCommitGuard() &&
-            (event.keyCode === 229 || event.key === 'Process' || isPostCommitDuplicate(keyText))
-        ) {
-            event.preventDefault?.()
-            suppressDuplicatePostCommit('keydown', keyText, { key: event.key, code: event.code })
-            return
+        if (hasActivePostCommitGuard()) {
+            if (event.keyCode === 229 || event.key === 'Process') {
+                event.preventDefault?.()
+                onEvent({
+                    type: 'keydown',
+                    suppressed: true,
+                    reason: RouterRejectReason.DuplicatePostCommitChar,
+                    text: keyText,
+                    key: event.key,
+                    code: event.code,
+                })
+                return
+            }
+            if (isPostCommitDuplicate(keyText)) {
+                event.preventDefault?.()
+                suppressDuplicatePostCommit('keydown', keyText, { key: event.key, code: event.code })
+                return
+            }
         }
         onEvent({
             type: 'keydown',

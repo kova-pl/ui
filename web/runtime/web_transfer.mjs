@@ -199,21 +199,34 @@ export function createWebTransfer({
             await clipboard.write([new ClipboardItem(representations)]);
         },
 
-        async readClipboard() {
+        async readClipboard(limitBytes = maxBytes) {
+            const limit = Number.isFinite(limitBytes) && limitBytes > 0
+                ? Math.min(limitBytes, maxBytes)
+                : maxBytes;
             if (!clipboard?.read) {
-                if (clipboard?.readText) return [new Map([["text/plain", encoder.encode(await clipboard.readText())]])];
+                if (clipboard?.readText) {
+                    const text = await clipboard.readText();
+                    if (text.length > limit) throw new RangeError("Clipboard data is too large");
+                    const bytes = encoder.encode(text);
+                    if (bytes.length > limit) throw new RangeError("Clipboard data is too large");
+                    return [new Map([["text/plain", bytes]])];
+                }
                 throw new Error("Clipboard reads are unavailable");
             }
             const native = await clipboard.read();
             if (native.length > maxItems) throw new RangeError("Too many clipboard items");
             const items = [];
-            let remaining = maxBytes - 8;
+            let remaining = limit - 8;
             for (const item of native) {
                 if (item.types.includes(webEnvelope)) {
                     try {
                         const blob = await item.getType(webEnvelope);
-                        if (blob.size <= maxBytes) return decodeTransfer(new Uint8Array(await blob.arrayBuffer()));
-                    } catch { /* Try the standard representations. */ }
+                        if (blob.size > limit) throw new RangeError("Clipboard data is too large");
+                        return decodeTransfer(new Uint8Array(await blob.arrayBuffer()));
+                    } catch (err) {
+                        if (err instanceof RangeError) throw err;
+                        /* Try the standard representations. */
+                    }
                 }
                 const formats = new Map();
                 for (const type of item.types) {
@@ -321,6 +334,9 @@ export function readClipboardDataTransfer(clipboardData, maxLimitBytes = DEFAULT
     }
     const rawEnvelope = clipboardData.getData(envelope);
     if (rawEnvelope) {
+        if (rawEnvelope.length > Math.ceil(maxLimitBytes / 3) * 4 + 4) {
+            return {ok: false, error: "ExceedsLimit", code: TransferErrorCode.ExceedsLimit};
+        }
         try {
             const wire = fromBase64(rawEnvelope);
             if (wire.length > maxLimitBytes) {
@@ -337,6 +353,9 @@ export function readClipboardDataTransfer(clipboardData, maxLimitBytes = DEFAULT
         if (!supported(mime) || !mime.startsWith("text/") || formats.has(mime)) continue;
         const text = clipboardData.getData(mime);
         if (!text) continue;
+        if (text.length > maxLimitBytes - total) {
+            return {ok: false, error: "ExceedsLimit", code: TransferErrorCode.ExceedsLimit};
+        }
         const bytes = encoder.encode(text);
         total += bytes.length;
         if (total > maxLimitBytes) {
@@ -493,7 +512,7 @@ export function createAsyncClipboardBridge({
                 entry.promise = Promise.resolve();
             } else {
                 entry.promise = Promise.resolve().then(async () => {
-                    const items = await webTransfer.readClipboard();
+                    const items = await webTransfer.readClipboard(entry.maxBytes);
                     if (entry.state !== "Pending") return;
                     if (!items.length) {
                         entry.state = "Failed";
