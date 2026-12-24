@@ -31,11 +31,22 @@ export const WEB_DRAWN_CORE_MODULES = Object.freeze([
   'kova-ui-boot.mjs',
   'kova-ui-wasm-mem.mjs',
   'kova-ui-surface.mjs',
-  'kova-ui-text-pal.mjs',
-  'kova-ui-ime.mjs',
+  'kova-ui-shader.mjs',
 ]);
 
 export const WEB_DRAWN_LAZY_EXTENSIONS = Object.freeze({
+  textPal: Object.freeze({
+    id: 'textPal',
+    kind: 'esm',
+    defaultSpec: './kova-ui-text-pal.mjs',
+    firstPaintBlocking: false,
+  }),
+  ime: Object.freeze({
+    id: 'ime',
+    kind: 'esm',
+    defaultSpec: './kova-ui-ime.mjs',
+    firstPaintBlocking: false,
+  }),
   shader: Object.freeze({
     id: 'shader',
     kind: 'esm',

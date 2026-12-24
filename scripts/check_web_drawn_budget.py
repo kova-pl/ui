@@ -19,6 +19,8 @@ import re
 import shutil
 import sys
 import tempfile
+import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +41,17 @@ MAX_DEFAULT_FONT_BYTES = 0
 CORE_FIRST_PAINT_MODULES = (
     "kova-ui-wasm-mem.mjs",
     "kova-ui-surface.mjs",
+    "kova-ui-shader.mjs",
+)
+
+# Shipped with every bundle, loaded only when the corresponding feature is used.
+DEFAULT_LAZY_MODULES = (
     "kova-ui-text-pal.mjs",
     "kova-ui-ime.mjs",
+    "kova-ui-offscreen.mjs",
 )
 
 OPTIONAL_LAZY_MODULES = (
-    "kova-ui-shader.mjs",
     "kova-ui-a11y.mjs",
     "kova-ui-agent.mjs",
     "kova-ui-webmcp.mjs",
@@ -237,9 +244,12 @@ def pack_web_drawn_bundle(
         copied_core.append(mod)
 
     copied_lazy: list[str] = []
+    include_lazy += DEFAULT_LAZY_MODULES
     if "kova-ui-agent.mjs" in include_lazy and "kova-ui-webmcp.mjs" not in include_lazy:
         include_lazy += ("kova-ui-webmcp.mjs",)
-    for mod in include_lazy:
+    for mod in dict.fromkeys(include_lazy):
+        if mod in copied_core:
+            continue
         src = RUNTIME_DIR / mod
         if not src.is_file():
             raise FileNotFoundError(f"Missing optional lazy module: {src}")
@@ -387,6 +397,35 @@ def audit_bundle(
     html_bytes = index_path.read_bytes()
     html_text = html_bytes.decode("utf-8", errors="replace")
 
+    class ModuleEntries(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.roots: list[str] = []
+            self.inline: list[str] = []
+            self.module_script = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            values = dict(attrs)
+            if tag == "link" and "modulepreload" in (values.get("rel") or "").lower().split():
+                self.roots.append(values.get("href") or "")
+            if tag == "script" and (values.get("type") or "").lower() == "module":
+                if values.get("src"):
+                    self.roots.append(values["src"] or "")
+                else:
+                    self.module_script = True
+                    self.inline.append("")
+
+        def handle_data(self, data: str) -> None:
+            if self.module_script:
+                self.inline[-1] += data
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "script":
+                self.module_script = False
+
+    entries = ModuleEntries()
+    entries.feed(html_text)
+
     # 1. HTML shell checks (< 8 KiB, preload wasm, skeleton, 0 default font requests)
     if len(html_bytes) >= max_html_raw_bytes:
         errors.append(
@@ -401,7 +440,11 @@ def audit_bundle(
     if font_refs:
         errors.append(f"default index.html must make 0 font requests, found: {font_refs}")
 
-    for lazy_mod in OPTIONAL_LAZY_MODULES:
+    for mod in DEFAULT_LAZY_MODULES:
+        if not (bundle_dir / mod).is_file():
+            errors.append(f"missing default lazy runtime module in bundle: {mod}")
+
+    for lazy_mod in DEFAULT_LAZY_MODULES + OPTIONAL_LAZY_MODULES:
         if lazy_mod in html_text:
             errors.append(f"lazy extension '{lazy_mod}' must not be eagerly referenced in index.html")
 
@@ -482,21 +525,30 @@ def audit_bundle(
     js_raw_sum = 0
     js_br_sum = 0
     js_gz_sum = 0
-    if runtime_file.is_file():
-        r, b, g = record_item(runtime_file, "js_first_paint_glue", True)
-        js_raw_sum += r
-        js_br_sum += b
-        js_gz_sum += g
-
+    # Core modules are conservatively budgeted even when an HTML entry does not
+    # import them. Discover their complete static closure and actual HTML roots.
     for mod in CORE_FIRST_PAINT_MODULES:
+        if not (bundle_dir / mod).is_file():
+            errors.append(f"missing core first-paint runtime module in bundle: {mod}")
+    graph_input = {"directory": str(bundle_dir.resolve()), "roots": [runtime_name, *CORE_FIRST_PAINT_MODULES, *entries.roots], "inline": entries.inline}
+    try:
+        proc = subprocess.run(
+            ["node", "--no-warnings", "--experimental-vm-modules", str(REPO_ROOT / "scripts" / "web_drawn_import_graph.mjs")],
+            input=json.dumps(graph_input), text=True, capture_output=True, check=True,
+        )
+        graph = json.loads(proc.stdout)
+        errors.extend(graph["errors"])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        errors.append(f"could not inspect static module dependencies: {exc}")
+        graph = {"files": []}
+    first_paint_files = set(graph["files"])
+    for mod in graph["files"]:
         mp = bundle_dir / mod
         if mp.is_file():
             r, b, g = record_item(mp, "js_first_paint_glue", True)
             js_raw_sum += r
             js_br_sum += b
             js_gz_sum += g
-        else:
-            errors.append(f"missing core first-paint runtime module in bundle: {mod}")
 
     breakdown.append({
         "file": wasm_name,
@@ -510,9 +562,9 @@ def audit_bundle(
     # Optional lazy modules (deferred, non-blocking)
     deferred_br = 0
     deferred_gz = 0
-    for mod in OPTIONAL_LAZY_MODULES:
+    for mod in DEFAULT_LAZY_MODULES + OPTIONAL_LAZY_MODULES:
         mp = bundle_dir / mod
-        if mp.is_file():
+        if mp.is_file() and mod not in first_paint_files:
             _, b, g = record_item(mp, "lazy_deferred_extension", False)
             deferred_br += b
             deferred_gz += g

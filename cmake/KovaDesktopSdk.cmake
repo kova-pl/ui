@@ -11,6 +11,7 @@ else()
     return()
 endif()
 set_target_properties(${_desktop_host} PROPERTIES EXPORT_NAME Desktop)
+install(DIRECTORY include/kova DESTINATION include COMPONENT DesktopSDK)
 install(TARGETS ${_desktop_targets} ${_desktop_host} EXPORT KovaDesktopTargets
         ARCHIVE DESTINATION lib COMPONENT DesktopSDK)
 install(EXPORT KovaDesktopTargets NAMESPACE KovaUI::

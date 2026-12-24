@@ -5,7 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-void* kova_pal_calloc(size_t nmemb, size_t size); void  kova_pal_free(void* ptr); bool      kova_pal_tty_enter_raw(void);
+uint64_t kova_pal_thread_calloc_count(void); void* kova_pal_calloc(size_t nmemb, size_t size); void  kova_pal_free(void* ptr); bool      kova_pal_tty_enter_raw(void);
 void      kova_pal_tty_leave_raw(void); bool      kova_pal_tty_get_size(uint16_t* out_cols, uint16_t* out_rows);
 ptrdiff_t kova_pal_tty_read(uint8_t* dst, size_t max_len); ptrdiff_t kova_pal_tty_write(const uint8_t* src, size_t len);
 void* kova_pal_dynlib_open(const char* path_utf8); void* kova_pal_dynlib_symbol(void* handle, const char* symbol_name);

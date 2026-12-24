@@ -154,6 +154,17 @@ void test_hatch() {
     check(replacement.key() != key.key() && !HatchRegistry::with_view(key, [](auto) {}),
           "stale hatch resolved a replacement view");
 
+    auto transferred = std::make_unique<HatchRegistry>();
+    const auto transferred_key = transferred->publish<AppKitView>(raw);
+    const auto outstanding = kova_ui_hatch_acquire(transferred_key.key(), appkit);
+    check(outstanding != 0, "could not acquire before registry transfer");
+    std::thread teardown([owner = std::move(transferred)]() mutable { owner.reset(); });
+    teardown.join();
+    check(!kova_ui_hatch_resolve(outstanding, appkit) &&
+              !HatchRegistry::with_view(transferred_key, [](auto) {}),
+          "cross-thread teardown left a live registration or lease");
+    kova_ui_hatch_release(outstanding);
+
     Hatch<Gtk4View> destroyed;
     {
         HatchRegistry temporary;

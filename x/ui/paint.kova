@@ -1129,11 +1129,15 @@ impl PathBuilder {
     pub fn build(mut self, fill_rule: PathFillRule) -> Result[Path, PaintError] {
         if self.built { return Err(PaintError.AlreadyFinished) }
         self.built = true
-        let taken_tape = move self.tape
-        self.tape = Bytes.new()
         if self.failed {
+            self.tape = Bytes.new()
             return Err(PaintError.InvalidPath)
         }
+        let taken_tape = self.tape.evacuate() catch {
+            self.tape = Bytes.new()
+            return Err(PaintError.OutOfMemory)
+        }
+        self.tape = Bytes.new()
         let bounds = if self.bounds_empty {
             SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         } else {
@@ -1714,16 +1718,22 @@ impl Painter {
             return Err(PaintError.OutOfMemory)
         }
         let base = self.stack.len() - 10
-        let st = self.stack.as_slice()
-        self.ctm = Affine2D {
-            a: st[base], b: st[base + 1],
-            c: st[base + 2], d: st[base + 3],
-            tx: st[base + 4], ty: st[base + 5],
+        let (next_ctm, next_clip) = {
+            let st = self.stack.as_slice()
+            (
+                Affine2D {
+                    a: st[base], b: st[base + 1],
+                    c: st[base + 2], d: st[base + 3],
+                    tx: st[base + 4], ty: st[base + 5],
+                },
+                SurfaceRect {
+                    x: st[base + 6], y: st[base + 7],
+                    w: st[base + 8], h: st[base + 9],
+                },
+            )
         }
-        self.clip = SurfaceRect {
-            x: st[base + 6], y: st[base + 7],
-            w: st[base + 8], h: st[base + 9],
-        }
+        self.ctm = next_ctm
+        self.clip = next_clip
         self.stack.resize(base, 0.0) catch { return Err(PaintError.UnbalancedStack) }
         self.save_depth_val = self.save_depth_val - 1
         return Ok(void)
@@ -1800,11 +1810,10 @@ impl Painter {
     }
 
     @io
-    pub fn with_clip_rect(move self, rect: SurfaceRect, body: fn(Painter) -> Painter) -> Painter {
-        let mut me = move self
-        let base_depth = me.save_depth()
-        me.save()
-        if !me.is_finished() {
+    pub fn push_clip_rect(mut self, rect: SurfaceRect) -> u32 {
+        let base_depth = self.save_depth()
+        self.save()
+        if !self.is_finished() {
             let clamped_rect = sanitize_clip_rect(rect)
             let empty: [0]u64 = []
             let a4: [4]u64 = [
@@ -1813,18 +1822,30 @@ impl Painter {
             ]
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
-            let ok = tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+            let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
             if !ok {
-                me.mark_failed()
+                self.mark_failed()
             } else {
-                let world_clip = me.ctm.map_rect_bounds(clamped_rect)
-                me.clip = intersect_surface_rect(me.clip, world_clip)
+                let world_clip = self.ctm.map_rect_bounds(clamped_rect)
+                self.clip = intersect_surface_rect(self.clip, world_clip)
             }
         }
+        return base_depth
+    }
+
+    @io
+    pub fn pop_clip_rect(mut self, base_depth: u32) -> void {
+        self.restore_to_depth(base_depth)
+    }
+
+    @io
+    pub fn with_clip_rect(move self, rect: SurfaceRect, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let base_depth = me.push_clip_rect(rect)
         let mut after = body(move me)
-        after.restore_to_depth(base_depth)
+        after.pop_clip_rect(base_depth)
         return move after
     }
 
@@ -1852,14 +1873,13 @@ impl Painter {
     }
 
     @io
-    pub fn with_layer(move self, bounds: SurfaceRect, opacity: f32, blend: BlendMode, body: fn(Painter) -> Painter) -> Painter {
-        let mut me = move self
-        let base_depth = me.save_depth()
-        me.save()
-        let inner_depth = me.save_depth()
+    pub fn push_layer(mut self, bounds: SurfaceRect, opacity: f32, blend: BlendMode) -> (u32, u32, bool) {
+        let base_depth = self.save_depth()
+        self.save()
+        let inner_depth = self.save_depth()
         let clamped_alpha = pt_clamp(opacity, 0.0, 1.0)
         let mut pushed_mask = false
-        if !me.is_finished() {
+        if !self.is_finished() {
             let bw = pt_max(1.0, bounds.w)
             let bh = pt_max(1.0, bounds.h)
             let empty: [0]u64 = []
@@ -1882,32 +1902,44 @@ impl Painter {
                 encode_literal_word(1.0), encode_literal_word(clamped_alpha),
             ]
             let bflag = blend_mode_flag(blend)
-            let ok = tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
-                     tape_emit_op_flags(mut me.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
-                     tape_emit_op(mut me.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
-                     tape_emit_op(mut me.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
-                     tape_emit_op_flags(mut me.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op(mut me.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags(mut me.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+            let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
+                     tape_emit_op_flags(mut self.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
+                     tape_emit_op(mut self.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
+                     tape_emit_op(mut self.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
+                     tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                     tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
+                     tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
             if !ok {
-                me.mark_failed()
+                self.mark_failed()
             } else {
                 pushed_mask = true
-                me.layer_depth_val = me.layer_depth_val + 1
-                let world_clip = me.ctm.map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
-                me.clip = intersect_surface_rect(me.clip, world_clip)
+                self.layer_depth_val = self.layer_depth_val + 1
+                let world_clip = self.ctm.map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
+                self.clip = intersect_surface_rect(self.clip, world_clip)
             }
         }
-        let mut after = body(move me)
-        after.restore_to_depth(inner_depth)
-        if pushed_mask && !after.is_finished() {
+        return (base_depth, inner_depth, pushed_mask)
+    }
+
+    @io
+    pub fn pop_layer(mut self, base_depth: u32, inner_depth: u32, pushed_mask: bool) -> void {
+        self.restore_to_depth(inner_depth)
+        if pushed_mask && !self.is_finished() {
             let empty: [0]u64 = []
-            if tape_emit_op(mut after.tape, OP_POP_MASK, empty[0..0]).is_err() { after.mark_failed() }
-            if after.layer_depth_val > 0 { after.layer_depth_val = after.layer_depth_val - 1 }
+            if tape_emit_op(mut self.tape, OP_POP_MASK, empty[0..0]).is_err() { self.mark_failed() }
+            if self.layer_depth_val > 0 { self.layer_depth_val = self.layer_depth_val - 1 }
         }
-        after.restore_to_depth(base_depth)
+        self.restore_to_depth(base_depth)
+    }
+
+    @io
+    pub fn with_layer(move self, bounds: SurfaceRect, opacity: f32, blend: BlendMode, body: fn(Painter) -> Painter) -> Painter {
+        let mut me = move self
+        let (base_depth, inner_depth, pushed_mask) = me.push_layer(bounds, opacity, blend)
+        let mut after = body(move me)
+        after.pop_layer(base_depth, inner_depth, pushed_mask)
         return move after
     }
 
@@ -2233,15 +2265,27 @@ impl Painter {
             return Err(PaintError.UnbalancedStack)
         }
         self.finished = true
-        let taken_tape = move self.tape
-        self.tape = Bytes.new()
-        let taken_slots = move self.slots
-        self.slots = PinnedBuffer[f32].new()
-        let _old_stack = move self.stack
-        self.stack = PinnedBuffer[f32].new()
         if self.failed {
+            self.tape = Bytes.new()
+            self.slots = PinnedBuffer[f32].new()
+            self.stack = PinnedBuffer[f32].new()
             return Err(PaintError.OutOfMemory)
         }
+        let taken_tape = self.tape.evacuate() catch {
+            self.tape = Bytes.new()
+            self.slots = PinnedBuffer[f32].new()
+            self.stack = PinnedBuffer[f32].new()
+            return Err(PaintError.OutOfMemory)
+        }
+        self.tape = Bytes.new()
+        let mut taken_slots = PinnedBuffer[f32].with_capacity(self.slots.len())
+        taken_slots.extend_from_slice(self.slots.as_slice()) catch {
+            self.slots = PinnedBuffer[f32].new()
+            self.stack = PinnedBuffer[f32].new()
+            return Err(PaintError.OutOfMemory)
+        }
+        self.slots = PinnedBuffer[f32].new()
+        self.stack = PinnedBuffer[f32].new()
         let dmg = if self.dmg_empty {
             SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         } else {

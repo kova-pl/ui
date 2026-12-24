@@ -55,6 +55,107 @@ function runBudgetScript(args) {
   }
 }
 
+test('Python packager includes the surface shader dependency once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-python-deps-'));
+  try {
+    for (const requested of [[], ['kova-ui-shader.mjs', 'kova-ui-shader.mjs']]) {
+      execFileSync('python3', ['-c',
+        'from pathlib import Path; from scripts.check_web_drawn_budget import pack_web_drawn_bundle; import sys; pack_web_drawn_bundle(Path(sys.argv[1]), include_lazy=tuple(sys.argv[2:]))', dir, ...requested],
+        { cwd: REPO_ROOT });
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'web-drawn-manifest.json'), 'utf8'));
+      assert.equal(manifest.core_modules.filter(name => name === 'kova-ui-shader.mjs').length, 1);
+      assert.equal(manifest.lazy_modules.filter(name => name === 'kova-ui-offscreen.mjs').length, 1);
+      const surface = await import(pathToFileURL(path.join(dir, 'kova-ui-surface.mjs')).href);
+      assert.equal(typeof surface.createWebSurfaceManager, 'function');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('packed text PAL and IME load on demand and static imports count against the cap', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-lazy-'));
+  try {
+    const packed = runBudgetScript(['--pack-dir', dir, '--strict', '--json']);
+    assert.equal(packed.code, 0, packed.stderr);
+    const report = JSON.parse(packed.stdout);
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'web-drawn-manifest.json'), 'utf8'));
+    const boot = await import(pathToFileURL(path.join(dir, manifest.runtime)).href);
+    const loader = boot.createLazyExtensionLoader();
+    for (const [id, file, factory] of [
+      ['textPal', 'kova-ui-text-pal.mjs', 'createWebTextAndImagePal'],
+      ['ime', 'kova-ui-ime.mjs', 'createWebImeProxy'],
+    ]) {
+      assert.ok(manifest.lazy_modules.includes(file));
+      assert.ok(!boot.WEB_DRAWN_CORE_MODULES.includes(file));
+      assert.ok(report.breakdown.some(row => row.file === file && !row.first_paint));
+      assert.equal(loader.isLoaded(id), false);
+      assert.equal(typeof (await loader.load(id))[factory], 'function');
+      assert.equal(loader.isLoaded(id), true);
+    }
+
+    fs.appendFileSync(path.join(dir, 'kova-ui-surface.mjs'), '\nimport "./kova-ui-text-pal.mjs";\n');
+    const eager = runBudgetScript(['--bundle-dir', dir, '--strict', '--json']);
+    assert.notEqual(eager.code, 0);
+    const audited = JSON.parse(eager.stdout);
+    assert.ok(audited.breakdown.some(row => row.file === 'kova-ui-text-pal.mjs' && row.first_paint));
+    assert.ok(audited.totals.glue_gz_bytes > 35_840);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Kova packaging fails when the offscreen decoder is missing', (t) => {
+  const pal = path.join(REPO_ROOT, 'build/libkova_pal_sys.a');
+  if (!fs.existsSync(pal)) return t.skip('requires the native kova_pal_sys build');
+
+  // Run outside the checkout so find_runtime_asset cannot fall back to its decoder.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-missing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runtime = path.join(dir, 'web/runtime');
+  fs.mkdirSync(runtime, { recursive: true });
+  for (const name of fs.readdirSync(RUNTIME_DIR)) {
+    if (name.endsWith('.mjs') && name !== 'kova-ui-offscreen.mjs') {
+      fs.copyFileSync(path.join(RUNTIME_DIR, name), path.join(runtime, name));
+    }
+  }
+  fs.writeFileSync(path.join(dir, 'fake-kova'), String.raw`#!/bin/sh
+while [ "$#" -gt 1 ]; do shift; done
+printf '\000asm\001\000\000\000' > "$1"
+`, { mode: 0o755 });
+  const source = path.join(REPO_ROOT, 'tests/wasm/missing_decoder_probe.kova');
+  const probe = path.join(dir, 'probe');
+  execFileSync('kova', ['build', source, `--link-lib=${pal}`, '-o', probe], { cwd: REPO_ROOT });
+  execFileSync(probe, [], { cwd: dir });
+  assert.ok(!fs.existsSync(path.join(dir, 'out/web-drawn-manifest.json')));
+});
+
+test('offscreen decoder ships separately and rejects malformed RTP2 data', async () => {
+  const src = fs.readFileSync(path.join(RUNTIME_DIR, 'kova-ui-surface.src.mjs'), 'utf8');
+  assert.match(src, /import\('\.\/kova-ui-offscreen\.mjs'\)/);
+  const decoder = await import(pathToFileURL(path.join(RUNTIME_DIR, 'kova-ui-offscreen.mjs')).href);
+  assert.equal(decoder.decodeOffscreenRtp2(new Uint8Array([1, 2, 3])), null);
+  assert.deepEqual(decoder.decodeOffscreenRtp2(new Uint8Array([0x32, 0x50, 0x54, 0x52, 0, 0, 0, 0])), []);
+});
+
+test('budget records transitive static imports and rejects missing dependencies', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-graph-'));
+  try {
+    runBudgetScript(['--pack-dir', dir]);
+    const surface = path.join(dir, 'kova-ui-surface.mjs');
+    fs.appendFileSync(surface, '\nexport * from "./budget-extra.mjs";\n');
+    fs.writeFileSync(path.join(dir, 'budget-extra.mjs'), 'export const extra = 1;\n');
+    let report = JSON.parse(runBudgetScript(['--bundle-dir', dir, '--json']).stdout);
+    assert.ok(report.breakdown.some(row => row.file === 'budget-extra.mjs' && row.first_paint));
+    assert.ok(report.breakdown.some(row => row.file === 'kova-ui-shader.mjs' && row.first_paint));
+    fs.unlinkSync(path.join(dir, 'budget-extra.mjs'));
+    report = JSON.parse(runBudgetScript(['--bundle-dir', dir, '--json']).stdout);
+    assert.ok(report.errors.some(error => error.includes('budget-extra.mjs')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('web/runtime/package.json unifies all W0/W1/W2/W3 subpath exports and every module imports cleanly', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@kova-pl/ui-web-runtime');
@@ -411,6 +512,7 @@ test('default web-drawn bundle packs kova-ui-shader.mjs as a core dependency wit
 
   assert.ok(coreMods.includes('kova-ui-surface.mjs'), 'core_mods must include kova-ui-surface.mjs');
   assert.ok(coreMods.includes('kova-ui-shader.mjs'), 'core_mods must include kova-ui-shader.mjs');
+  assert.ok(coreMods.includes('kova-ui-offscreen.mjs'), 'the dynamic decoder must be packaged');
   assert.equal(new Set(coreMods).size, coreMods.length, 'core_mods must not contain duplicates');
   assert.equal(
     lazyMods.includes('kova-ui-shader.mjs'),

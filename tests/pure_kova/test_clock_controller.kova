@@ -8,71 +8,77 @@
 package tests.pure_kova.test_clock_controller
 
 import std.collections.{BoundedVec, Vec}
-import std.fmt.{fmt_i64}
 import std.process.{env_get}
 import std.sync.{Completion, Channel}
 import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
 import std.task.{TaskMgr}
 import std.text.{contains}
 import std.time.{Deadline, Instant}
-import x.pal.sys.{fs_mkdir_p, fs_read_text, fs_remove_all, fs_write_text, kova_pal_proc_pid}
-import x.tooling.fmt.{default_temp_parent, run_cmd, tl_path_join}
+import x.pal.sys.{fs_read_text}
+import x.tooling.fmt.{run_cmd, tl_path_join}
 import x.ui.clock.{ApprovalLease, SeekableClock, SystemFrameClock}
 import x.app.scope.{ChangeMeta, ChangeReason, ChangeSource, Controller, ControllerStore}
 
 fn test_seekable_clock() -> void {
     let clock = SeekableClock.create(100)
     defer clock.destroy()
-    let fired = BoundedVec[u64].with_capacity(16)
-    defer fired.destroy()
+    let fired = UnsafeCell[BoundedVec[u64]].new(BoundedVec[u64].with_capacity(16))
+    defer fired.get().destroy()
     let canceled = clock.schedule(2, || assert_msg(false, "canceled timer fired"))
     clock.cancel(canceled)
     let later_canceled = clock.schedule(50, || assert_msg(false, "timer canceled by callback fired"))
-    let _ = clock.schedule(25, || { assert(fired.push(clock.now_ms()).is_ok()) })
+    let _ = clock.schedule(25, || { let mut b = fired.get(); assert(b.push(clock.now_ms()).is_ok()); fired.set(b) })
+    // Keep callback captures alive until the clock has drained the nested timers.
+    let on_five: @no_suspend fn() -> void = || { let mut b = fired.get(); assert(b.push(clock.now_ms()).is_ok()); fired.set(b) }
+    let on_zero: @no_suspend fn() -> void = || { let mut b = fired.get(); assert(b.push(3).is_ok()); fired.set(b) }
     let _ = clock.schedule(10, || {
-        assert(fired.push(1).is_ok())
+        let mut b = fired.get()
+        assert(b.push(1).is_ok())
+        fired.set(b)
         clock.cancel(later_canceled)
-        let _ = clock.schedule(0, || { assert(fired.push(3).is_ok()) })
-        let _ = clock.schedule(5, || { assert(fired.push(clock.now_ms()).is_ok()) })
+        let _ = clock.schedule(0, on_zero)
+        let _ = clock.schedule(5, on_five)
     })
     let _ = clock.schedule(10, || {
         assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
-        assert(fired.push(2).is_ok())
+        let mut b = fired.get()
+        assert(b.push(2).is_ok())
+        fired.set(b)
     })
 
     let start = Instant.now()
     clock.advance(9)
-    assert_eq(fired.len(), 0)
+    assert_eq(fired.get().len(), 0)
     clock.advance(1)
-    assert_eq(fired.len(), 3)
-    assert_eq(fired.iter_get(0), builtin.lossy_to[u64](1))
-    assert_eq(fired.iter_get(1), builtin.lossy_to[u64](2))
-    assert_eq(fired.iter_get(2), builtin.lossy_to[u64](3))
+    assert_eq(fired.get().len(), 3)
+    assert_eq(fired.get().iter_get(0), builtin.lossy_to[u64](1))
+    assert_eq(fired.get().iter_get(1), builtin.lossy_to[u64](2))
+    assert_eq(fired.get().iter_get(2), builtin.lossy_to[u64](3))
     assert_eq(clock.settle(10), builtin.lossy_to[u64](10))
     assert_eq(clock.now_ms(), builtin.lossy_to[u64](120))
-    assert_eq(fired.iter_get(3), builtin.lossy_to[u64](115))
+    assert_eq(fired.get().iter_get(3), builtin.lossy_to[u64](115))
     assert(!clock.is_quiescent())
     assert_eq(clock.settle(100), builtin.lossy_to[u64](5))
-    assert_eq(fired.len(), 5)
-    assert_eq(fired.iter_get(4), builtin.lossy_to[u64](125))
+    assert_eq(fired.get().len(), 5)
+    assert_eq(fired.get().iter_get(4), builtin.lossy_to[u64](125))
     assert(clock.is_quiescent())
     assert_eq(clock.settle(100), builtin.lossy_to[u64](0))
     assert_msg(start.elapsed_ns() < 5000000000, "virtual clock operations took at least 5 s")
-}
-
-@no_suspend
-fn schedule_zero_chain(clock: SeekableClock, fired: UnsafeCell[u64]) -> void {
-    let _ = clock.schedule(0, || {
-        fired.set(fired.get() + 1)
-        schedule_zero_chain(clock, fired)
-    })
 }
 
 fn test_zero_delay_settle_is_bounded() -> void {
     let clock = SeekableClock.create(7)
     defer clock.destroy()
     let fired = UnsafeCell[u64].new(0)
-    schedule_zero_chain(clock, fired)
+    let next = UnsafeCell[Option[@no_suspend fn() -> void]].new(None)
+    let rearm: @no_suspend fn() -> void = || {
+        fired.set(fired.get() + 1)
+        if let Some(callback) = next.get() {
+            let _ = clock.schedule(0, callback)
+        }
+    }
+    next.set(Some(rearm))
+    let _ = clock.schedule(0, rearm)
 
     assert_eq(clock.settle(0), builtin.lossy_to[u64](0))
     assert_eq(clock.now_ms(), builtin.lossy_to[u64](7))
@@ -104,22 +110,24 @@ fn test_film_and_lease() -> void {
     let lease = ApprovalLease.start()
     assert(ApprovalLease.with_max_age(0).is_expired())
 
-    let samples = BoundedVec[u64].with_capacity(16)
-    defer samples.destroy()
-    let fired = BoundedVec[u64].with_capacity(8)
-    defer fired.destroy()
-    let _ = clock.schedule(6, || { assert(fired.push(clock.now_ms()).is_ok()) })
+    let samples = UnsafeCell[BoundedVec[u64]].new(BoundedVec[u64].with_capacity(16))
+    defer samples.get().destroy()
+    let fired = UnsafeCell[BoundedVec[u64]].new(BoundedVec[u64].with_capacity(8))
+    defer fired.get().destroy()
+    let _ = clock.schedule(6, || { let mut b = fired.get(); assert(b.push(clock.now_ms()).is_ok()); fired.set(b) })
     clock.film(10, 4, |relative: u64| {
         assert_eq(clock.now_ms(), 40 + relative)
-        assert_eq(fired.len(), if relative < 6 { 0 } else { 1 })
-        assert(samples.push(relative).is_ok())
+        assert_eq(fired.get().len(), if relative < 6 { 0 } else { 1 })
+        let mut s = samples.get()
+        assert(s.push(relative).is_ok())
+        samples.set(s)
     })
-    assert_eq(samples.len(), 4)
-    assert_eq(samples.iter_get(0), builtin.lossy_to[u64](0))
-    assert_eq(samples.iter_get(1), builtin.lossy_to[u64](4))
-    assert_eq(samples.iter_get(2), builtin.lossy_to[u64](8))
-    assert_eq(samples.iter_get(3), builtin.lossy_to[u64](10))
-    assert_eq(fired.iter_get(0), builtin.lossy_to[u64](46))
+    assert_eq(samples.get().len(), 4)
+    assert_eq(samples.get().iter_get(0), builtin.lossy_to[u64](0))
+    assert_eq(samples.get().iter_get(1), builtin.lossy_to[u64](4))
+    assert_eq(samples.get().iter_get(2), builtin.lossy_to[u64](8))
+    assert_eq(samples.get().iter_get(3), builtin.lossy_to[u64](10))
+    assert_eq(fired.get().iter_get(0), builtin.lossy_to[u64](46))
 
     clock.advance(300000)
     assert(!lease.is_expired())
@@ -133,14 +141,14 @@ fn test_film_and_lease() -> void {
 fn test_system_clock() -> void {
     let clock = SystemFrameClock.create(1000)
     defer clock.destroy()
-    let fired = BoundedVec[u64].with_capacity(8)
-    defer fired.destroy()
-    let _ = clock.schedule(10, || { assert(fired.push(clock.now_ms()).is_ok()) })
+    let fired = UnsafeCell[BoundedVec[u64]].new(BoundedVec[u64].with_capacity(8))
+    defer fired.get().destroy()
+    let _ = clock.schedule(10, || { let mut b = fired.get(); assert(b.push(clock.now_ms()).is_ok()); fired.set(b) })
     clock.on_frame(1009)
-    assert(fired.is_empty())
+    assert(fired.get().is_empty())
     clock.on_frame(1012)
-    assert_eq(fired.len(), 1)
-    assert_eq(fired.iter_get(0), builtin.lossy_to[u64](1012))
+    assert_eq(fired.get().len(), 1)
+    assert_eq(fired.get().iter_get(0), builtin.lossy_to[u64](1012))
     clock.on_frame(1000)
     assert_eq(clock.now_ms(), builtin.lossy_to[u64](1012))
 }
@@ -241,38 +249,38 @@ fn test_controller() -> void {
 
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
-    let delivered = BoundedVec[ChangeMeta].with_capacity(8)
-    defer delivered.destroy()
+    let delivered = UnsafeCell[BoundedVec[ChangeMeta]].new(BoundedVec[ChangeMeta].with_capacity(8))
+    defer delivered.get().destroy()
     let controller = Controller[i64].create(0, Some(validate_value),
-        Some(|_: i64, change: ChangeMeta| { assert(delivered.push(change).is_ok()) }))
+        Some(|_: i64, change: ChangeMeta| { let mut b = delivered.get(); assert(b.push(change).is_ok()); delivered.set(b) }))
     defer controller.destroy()
 
     let keyboard = ChangeSource.Keyboard
-    let agent = ChangeSource.Agent { turn_id: 987 }
+    let agent = ChangeSource.Agent(987)
     let rejected = ChangeMeta { source: keyboard, reason: ChangeReason.InputChange }
     match controller.apply_change(-1, rejected) {
         Ok(_) => assert_msg(false, "invalid value was accepted"),
         Err(message) => assert_eq(message, "value must be nonnegative"),
     }
     assert_eq(controller.value(), 0)
-    assert(delivered.is_empty())
+    assert(delivered.get().is_empty())
 
     apply_after_suspension(tasks, controller, keyboard, 1, false)
     assert_eq(controller.value(), 1)
-    assert_eq(delivered.len(), 1)
-    assert_eq(delivered.iter_get(0).reason, ChangeReason.ActionResolved)
-    assert(!delivered.iter_get(0).committed)
-    expect_source(delivered.iter_get(0).source, keyboard)
+    assert_eq(delivered.get().len(), 1)
+    assert_eq(delivered.get().iter_get(0).reason, ChangeReason.ActionResolved)
+    assert(!delivered.get().iter_get(0).committed)
+    expect_source(delivered.get().iter_get(0).source, keyboard)
 
     apply_after_suspension(tasks, controller, agent, 2, false)
     assert_eq(controller.value(), 2)
-    assert_eq(delivered.len(), 2)
-    assert(delivered.iter_get(1).committed)
-    expect_source(delivered.iter_get(1).source, agent)
+    assert_eq(delivered.get().len(), 2)
+    assert(delivered.get().iter_get(1).committed)
+    expect_source(delivered.get().iter_get(1).source, agent)
 
     apply_after_suspension(tasks, controller, agent, -1, true)
     assert_eq(controller.value(), 2)
-    assert_eq(delivered.len(), 2)
+    assert_eq(delivered.get().len(), 2)
 }
 
 fn test_contracts_and_negative_effect_gate() -> void {
@@ -285,16 +293,10 @@ fn test_contracts_and_negative_effect_gate() -> void {
                "controller.kova contract intact")
 
     if let Some(kova_bin) = env_get("KOVA_BIN") {
-        let scratch = tl_path_join(default_temp_parent(), "kova-clock-neg-" + fmt_i64(unsafe { kova_pal_proc_pid() }))
-        let _ = fs_mkdir_p(scratch)
-        defer { let _ = fs_remove_all(scratch) }
-        let neg_path = tl_path_join(scratch, "negative.kova")
-        let neg_src = "import x.app.scope\nfn impure(value: i64, change: ChangeMeta) -> Result[void, String] {\n    println(\"impure validator\")\n    return Ok(void)\n}\nfn main() {\n    let _ = Controller[i64].create(0, Some(impure), None)\n}\n"
-        assert_msg(fs_write_text(neg_path, neg_src, false), "write negative.kova")
-
+        // Resolve x.app.scope from the same workspace as the controller under test.
         let mut argv = Vec[String].new()
         argv.push("check")
-        argv.push({ let __cp = neg_path; __cp })
+        argv.push("tests/negative/controller_impure_validator.kova")
         let res = run_cmd(kova_bin, move argv, src_dir)
         assert_msg(res.code != 0 && contains(res.stderr + res.stdout, "E0729"),
                    "impure validator must fail effect check with E0729")

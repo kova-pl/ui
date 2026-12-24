@@ -167,16 +167,11 @@ function executeCanonicalWorkbenchScenario(profile) {
 
     // Exercise real W1 WebGPU SDF instance builder & Canvas2D fallback replay on browser profiles.
     if (profile.name !== 'native_kova_ui_sim') {
-      const sdfInstances = buildSdfInstancesFromTape(decodedOps, {
-        width: CANONICAL_VIEWPORT.width,
-        height: CANONICAL_VIEWPORT.height,
-      });
+      const { width, height, dpr } = CANONICAL_VIEWPORT;
+      const sdfInstances = buildSdfInstancesFromTape(decodedOps, width, height, dpr);
       assert.ok(sdfInstances.instances.length > 0, `${profile.name}:${phaseName} SDF instances non-empty`);
       const mockCtx = createMockCanvas2dRecorder();
-      replayTapeCanvas2d(mockCtx, decodedOps, {
-        width: CANONICAL_VIEWPORT.width,
-        height: CANONICAL_VIEWPORT.height,
-      });
+      replayTapeCanvas2d(mockCtx, decodedOps, width * dpr, height * dpr, dpr);
       assert.ok(mockCtx.ops.length > 10, `${profile.name}:${phaseName} Canvas2D replay non-empty`);
     }
 

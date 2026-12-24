@@ -81,9 +81,6 @@ add_test(NAME kova_pure_cdp_document_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_pure_cdp_focus_press_guard_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_focus_press_guard.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
-add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
-    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_hybrid_sdk_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${PROJECT_SOURCE_DIR}/examples/hybrid_chart/main.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -120,7 +117,6 @@ set_tests_properties(
     kova_pure_cdp_dev_host_tests
     kova_pure_cdp_document_tests
     kova_pure_cdp_focus_press_guard_tests
-    kova_pure_scene_core_tests
     kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
@@ -143,11 +139,42 @@ if(UNIX)
 endif()
 
 # Pure-Kova CLI Conformance & 120k-Row Workbench Frame-Budget Traces.
+set(KOVA_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.kova-cache/sim-case-results.json")
+set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
+
+add_test(NAME kova_ui_sim_settings_conformance COMMAND "${KOVA_UI_SIM_EXE}"
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --case-results "${KOVA_UI_SIM_CASE_RESULTS}")
+set_tests_properties(kova_ui_sim_settings_conformance PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_SETUP kova_ui_sim_case_results)
+
+add_test(NAME kova_ui_record_sim_evidence COMMAND "${KOVA_UI_EXE}" verify
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${KOVA_UI_SIM_EVIDENCE}"
+    --case-results "sim=${KOVA_UI_SIM_CASE_RESULTS}"
+    --record-host sim
+    --host-binary "sim=${KOVA_UI_SIM_EXE}"
+    --format=json)
+set_tests_properties(kova_ui_record_sim_evidence PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_REQUIRED kova_ui_sim_case_results
+    FIXTURES_SETUP kova_ui_sim_evidence
+    DEPENDS kova_ui_sim_settings_conformance)
+
 add_test(NAME kova_ui_verify_settings COMMAND "${KOVA_UI_EXE}" verify
     --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${KOVA_UI_SIM_EVIDENCE}"
+    --host-binary "sim=${KOVA_UI_SIM_EXE}"
+    --require-hosts sim
     --format=json)
 set_tests_properties(kova_ui_verify_settings PROPERTIES
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    TIMEOUT 30
+    FIXTURES_REQUIRED "kova_ui_sim_case_results;kova_ui_sim_evidence"
+    DEPENDS kova_ui_record_sim_evidence)
 
 foreach(scenario IN ITEMS data-table diff-view)
     add_test(NAME kova_ui_trace_${scenario}
@@ -218,7 +245,6 @@ add_test(NAME kova_agent_stream_4k_120hz_bench COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_example_agent_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${PROJECT_SOURCE_DIR}/examples/agent_workbench/main.kova" ${kova_ui_pal_link_args})
 set_tests_properties(
-    kova_ui_canvas_tests
     kova_surface_variable_list_tests
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
@@ -230,6 +256,14 @@ set_tests_properties(
     kova_example_agent_workbench
     PROPERTIES TIMEOUT 150 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>" ${kova_ui_pal_link_args})
+set_tests_properties(kova_pure_scene_core_tests PROPERTIES
+    TIMEOUT 180
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_ui_canvas COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.kova" ${kova_ui_pal_link_args})
@@ -328,7 +362,7 @@ set_tests_properties(kova_rich_surfaces_wave_a_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_rich_surfaces_wave_b_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_paragraph_shaper_and_rich_doc.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_paragraph_shaper_and_rich_doc.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_rich_surfaces_wave_b_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -340,7 +374,7 @@ set_tests_properties(kova_viewport_session_lifecycle_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_fulltext_ax_and_text_mapping_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fulltext_ax_and_text_mapping.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fulltext_ax_and_text_mapping.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_fulltext_ax_and_text_mapping_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -388,7 +422,7 @@ set_tests_properties(kova_incremental_render_oracle_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_dual_engine_sdk_consumer_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/desktop_sdk/notebook_dual_engine_consumer.kova")
+    "${PROJECT_SOURCE_DIR}/examples/desktop_sdk/notebook_dual_engine_consumer.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_dual_engine_sdk_consumer_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -436,7 +470,7 @@ set_tests_properties(kova_ui_kit_overlays_and_nav_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_dual_engine_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_dual_engine_core.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_dual_engine_core.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_dual_engine_core_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -448,13 +482,13 @@ set_tests_properties(kova_ui_kit_full_showcase_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_workbench_and_oracle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_workbench_and_oracle.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_workbench_and_oracle.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_workbench_and_oracle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_example_notebook_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/main.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/main.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_example_notebook_workbench_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

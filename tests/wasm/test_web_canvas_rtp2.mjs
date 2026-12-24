@@ -90,13 +90,13 @@ function createMockCanvas2d({withRoundRect = true} = {}) {
         lineWidth: this.lineWidth,
         font: this.font,
       })
-      calls.push(["save"])
+      calls.push(["save", this.globalAlpha])
     },
     restore() {
       const prev = stack.pop()
       assert.ok(prev, "restore called with empty save stack")
       Object.assign(this, prev)
-      calls.push(["restore"])
+      calls.push(["restore", this.globalAlpha])
     },
     beginPath() { calls.push(["beginPath"]) },
     rect(x, y, w, h) { calls.push(["rect", x, y, w, h]) },
@@ -194,12 +194,12 @@ test("Golden Fixture B executes all 9 opcodes on mock Canvas2D with exact Kova/C
   assert.equal(ctx.globalAlpha, 1)
 
   assert.deepEqual(calls, [
-    ["save"],
+    ["save", 1],
     ["beginPath"],
     ["roundRect", 10, 20, 320, 240, 8],
     ["clip"],
-    ["save"],
-    ["save"],
+    // Opacity uses a separate state stack so it can span clip and transform scopes.
+    ["save", 0.75],
     ["translate", 12.5, -4.25],
     ["scale", 2, 1.5],
     ["beginPath"],
@@ -209,9 +209,8 @@ test("Golden Fixture B executes all 9 opcodes on mock Canvas2D with exact Kova/C
     ["roundRect", 2, 3, 116, 42, 4],
     ["stroke", "rgba(245,158,11,0.8)", 2.5, 0.75],
     ["fillText", "Kova UI ✓", 16, 28, "rgba(250,250,250,1)", "14px sans-serif", 0.75],
-    ["restore"],
-    ["restore"],
-    ["restore"],
+    ["restore", 0.75],
+    ["restore", 1],
   ])
 
   // Fallback path without ctx.roundRect uses rect/fillRect/strokeRect

@@ -274,7 +274,7 @@ target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DI
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(NOT WIN32)
     find_package(PNG 1.6 REQUIRED)
-    target_link_libraries(kova_ui PRIVATE "$<BUILD_INTERFACE:PNG::PNG>" "$<INSTALL_INTERFACE:png>")
+    target_link_libraries(kova_ui PRIVATE PNG::PNG)
 endif()
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
@@ -292,6 +292,8 @@ if(_kova_canvas_backend STREQUAL "d2d")
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
         PRIVATE Threads::Threads d2d1 d3dcompiler dwrite windowscodecs ole32 user32 gdi32 dwmapi ${CMAKE_DL_LIBS})
 elseif(APPLE)
+    # Kova 0.5 emits packed pointer constants that chained fixups cannot encode.
+    target_link_options(kova_ui INTERFACE "LINKER:-no_fixup_chains")
     target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm src/pal/gpu_offscreen_metal.mm)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(src/pal/gpu_offscreen_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")

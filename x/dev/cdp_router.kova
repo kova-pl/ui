@@ -179,10 +179,28 @@ struct SessionRecord {
     flatten: bool,
 }
 
+// Router snapshots keep the callback binding by value. The owner must
+// still be live when the handler resolves its cell.
+pub struct CdpCallbackContext {
+    pub router: CdpRouter,
+    pub owner_id: u64,
+    pub addr: usize,
+}
+
+enum DomainHandler {
+    Function(fn(DevSession, CdpRouter, CdpDomainDispatchContext) -> CdpDomainHandlerResult),
+    Suite(CdpCallbackContext, fn(CdpCallbackContext, String, CdpDomainDispatchContext) -> CdpDomainHandlerResult),
+}
+
+enum DetachListener {
+    Function(fn(String, String) -> void),
+    Suite(CdpCallbackContext, fn(CdpCallbackContext, String, String) -> void),
+}
+
 struct DomainHandlerEntry {
     owner_id: u64,
     domain_prefix: String,
-    invoke: fn(DevSession, CdpRouter, CdpDomainDispatchContext) -> CdpDomainHandlerResult,
+    handler: DomainHandler,
 }
 
 struct DetachedSession {
@@ -192,7 +210,17 @@ struct DetachedSession {
 
 struct DetachListenerEntry {
     owner_id: u64,
-    on_detach: fn(String, String) -> void,
+    listener: DetachListener,
+}
+
+impl DetachListenerEntry {
+    @io
+    fn on_detach(self, sid: String, tid: String) -> void {
+        match self.listener {
+            .Function(f) => { f(sid, tid) },
+            .Suite(binding, f) => { f(binding, sid, tid) },
+        }
+    }
 }
 
 
@@ -332,7 +360,7 @@ fn format_target_info_for_window(
 // A listener can reenter the router. Finish the live table edits first,
 // then walk owned snapshots with no slice live across a callback.
 @io
-fn notify_listeners(move listeners: Vec[DetachListenerEntry], move pairs: Vec[DetachedSession]) -> void {
+fn notify_listeners(listeners: Vec[DetachListenerEntry], pairs: Vec[DetachedSession]) -> void {
     for p in 0..pairs.len() {
         let pair = pairs.index_get(p)
         for i in 0..listeners.len() {
@@ -407,15 +435,21 @@ impl CdpRouterCell {
     }
 
     fn remove_owned(mut self, index: i64, sid: String) -> void {
-        let mut client = self.clients.remove(index) ?? { return }
-        let next = remove_owned_session(client.owned_sessions.as_slice(), sid)
-        client.owned_sessions = move next
-        let restored = self.clients.insert_reserved(index, move client)
-        assert_msg(restored.is_ok(), "missing client slot")
+        if index < 0 || index >= self.clients.len() { return }
+        let next = remove_owned_session(self.clients.as_slice()[index].owned_sessions.as_slice(), sid)
+        let mut cs = self.clients.as_mut_slice()
+        cs[index].owned_sessions = move next
     }
 }
 
 impl CdpRouter {
+    /// Final teardown by the owner after all aliases and callbacks are retired.
+    @io
+    pub fn destroy(self) -> void {
+        let _state = self.take_state()
+        self.state.destroy()
+    }
+
     // Publish the updated state before invoking listeners or domain handlers
     // so a nested router operation sees all changes made so far.
     @io
@@ -470,7 +504,7 @@ impl CdpRouter {
         st.domain_handlers.push(DomainHandlerEntry {
             owner_id: owner_id,
             domain_prefix: domain_prefix,
-            invoke: handler,
+            handler: DomainHandler.Function(handler),
         })
         self.restore(move st)
     }
@@ -489,8 +523,27 @@ impl CdpRouter {
         let mut st = self.take_state()
         st.detach_listeners.push(DetachListenerEntry {
             owner_id: owner_id,
-            on_detach: listener,
+            listener: DetachListener.Function(listener),
         })
+        self.restore(move st)
+    }
+
+    @io
+    pub fn register_suite(
+        self, owner_id: u64, addr: usize, domains: []String,
+        dispatch: fn(CdpCallbackContext, String, CdpDomainDispatchContext) -> CdpDomainHandlerResult,
+        detached: fn(CdpCallbackContext, String, String) -> void,
+    ) -> void {
+        let binding = CdpCallbackContext { router: self, owner_id: owner_id, addr: addr }
+        let mut st = self.take_state()
+        st.detach_listeners.push(DetachListenerEntry {
+            owner_id: owner_id, listener: DetachListener.Suite(binding, detached),
+        })
+        for i in 0..domains.len() {
+            st.domain_handlers.push(DomainHandlerEntry {
+                owner_id: owner_id, domain_prefix: domains[i], handler: DomainHandler.Suite(binding, dispatch),
+            })
+        }
         self.restore(move st)
     }
 
@@ -500,28 +553,21 @@ impl CdpRouter {
             return
         }
         let mut st = self.take_state()
-        let _ = st.handler_owners.remove(owner_id)
-        let mut kept_handlers = Vec[DomainHandlerEntry].new()
-        let mut hi: i64 = 0
-        while hi < st.domain_handlers.len() {
-            let entry = st.domain_handlers.index_get(hi)
-            if entry.owner_id != owner_id {
-                kept_handlers.push(entry)
+        if let Some(move weak) = st.handler_owners.remove(owner_id) { weak.drop() }
+        let mut hi = st.domain_handlers.len()
+        while hi > 0 {
+            hi -= 1
+            if st.domain_handlers.index_get(hi).owner_id == owner_id {
+                let _ = st.domain_handlers.remove(hi)
             }
-            hi = hi + 1
         }
-        st.domain_handlers = move kept_handlers
-
-        let mut kept_listeners = Vec[DetachListenerEntry].new()
-        let mut li: i64 = 0
-        while li < st.detach_listeners.len() {
-            let entry = st.detach_listeners.index_get(li)
-            if entry.owner_id != owner_id {
-                kept_listeners.push(entry)
+        let mut li = st.detach_listeners.len()
+        while li > 0 {
+            li -= 1
+            if st.detach_listeners.index_get(li).owner_id == owner_id {
+                let _ = st.detach_listeners.remove(li)
             }
-            li = li + 1
         }
-        st.detach_listeners = move kept_listeners
         self.restore(move st)
     }
 
@@ -805,12 +851,12 @@ impl CdpRouter {
         {
             let ridx = st.find_client_idx(client_id)
             if ridx >= 0 {
-                let _ = st.clients.remove(ridx)
+                if let Some(move client) = st.clients.remove(ridx) { client.owned_sessions.drop() }
             }
         }
 
         self.restore(move st)
-        notify_listeners(move listeners, move detached_pairs)
+        notify_listeners(listeners, detached_pairs)
         return events
     }
 
@@ -898,7 +944,7 @@ impl CdpRouter {
         }
 
         self.restore(move st)
-        notify_listeners(move listeners, move detached_pairs)
+        notify_listeners(listeners, detached_pairs)
         return (closed, move events)
     }
 
@@ -945,19 +991,19 @@ impl CdpRouter {
                 let _ = st.retired_sessions.insert(st.sessions.index_get(si).cdp_session_id, true)
                 si = si + 1
             }
-            st.sessions = Vec[SessionRecord].new()
+            st.sessions.clear()
             let mut ci2: i64 = 0
             let n_cls2 = st.clients.len()
             while ci2 < n_cls2 {
                 let mut cs_mut = st.clients.as_mut_slice()
-                cs_mut[ci2].owned_sessions = Vec[String].new()
+                cs_mut[ci2].owned_sessions.clear()
                 cs_mut[ci2].default_session_id = ""
                 ci2 = ci2 + 1
             }
         }
 
         self.restore(move st)
-        notify_listeners(move listeners, move all_detached)
+        notify_listeners(listeners, all_detached)
         let st = self.take_state()
 
         match self.session.restart(new_config) {
@@ -1034,11 +1080,11 @@ impl CdpRouter {
         }
         {
             st.target_controllers.clear()
-            st.sessions = Vec[SessionRecord].new()
+            st.sessions.clear()
         }
 
         self.restore(move st)
-        notify_listeners(move listeners, move all_detached)
+        notify_listeners(listeners, all_detached)
         self.session.shutdown()
         return events
     }
@@ -1550,7 +1596,10 @@ impl CdpRouter {
                 while r >= 0 {
                     let entry = handlers_copy.index_get(r)
                     if entry.domain_prefix == domain {
-                        let mut dres = entry.invoke(self.session, self, ctx)
+                        let mut dres = match entry.handler {
+                            .Function(f) => f(self.session, self, ctx),
+                            .Suite(binding, f) => f(binding, domain, ctx),
+                        }
                         if dres.handled {
                             let reply_s = if dres.ok {
                                 format_rpc_result(id_raw, session_id, dres.result_json)

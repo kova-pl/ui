@@ -150,13 +150,13 @@ using HtmlView = std::integral_constant<NativeViewKind, NativeViewKind::Html>; c
 private: explicit Hatch(int64_t g) : generation_(g) {} int64_t generation_ = 0; friend class HatchRegistry; }; template <typename T> class HatchView { public: [[nodiscard]] uintptr_t raw() const noexcept;
 private: explicit HatchView(int64_t lease) : lease_(lease) {} int64_t lease_ = 0; friend class HatchRegistry; }; class HatchRegistry { public: HatchRegistry() = default; ~HatchRegistry() { clear(); }
 HatchRegistry(const HatchRegistry&) = delete; HatchRegistry& operator=(const HatchRegistry&) = delete; template <typename T> [[nodiscard]] Hatch<T> publish(uintptr_t sdk_view) { if (!sdk_view || owner_ != std::this_thread::get_id()) { return {}; }
-const int64_t g = kova_ui_hatch_publish(static_cast<uint64_t>(sdk_view), static_cast<uint32_t>(T::value)); if (g) { owned_.insert(g); thread_keys().insert(g); } return Hatch<T>(g); } template <typename T> bool revoke(Hatch<T> hatch) noexcept {
-if (owner_ != std::this_thread::get_id() || !owned_.erase(hatch.key())) { return false; } thread_keys().erase(hatch.key()); return kova_ui_hatch_revoke(hatch.key()); } void clear() noexcept {
-for (const int64_t g : owned_) { thread_keys().erase(g); (void)kova_ui_hatch_revoke(g); } owned_.clear(); } template <typename T, typename F> static bool with_view(Hatch<T> hatch, F&& visit) { if (!thread_keys().contains(hatch.key())) { return false; }
-const int64_t id = kova_ui_hatch_acquire(hatch.key(), static_cast<uint32_t>(T::value)); if (!id) { return false; } thread_leases().insert(id); struct Guard { int64_t id; ~Guard() { thread_leases().erase(id); kova_ui_hatch_release(id); } } guard{id};
-std::forward<F>(visit)(HatchView<T>(id)); return true; } private: static std::unordered_set<int64_t>& thread_keys() { thread_local std::unordered_set<int64_t> s; return s; }
-static std::unordered_set<int64_t>& thread_leases() { thread_local std::unordered_set<int64_t> s; return s; } const std::thread::id owner_ = std::this_thread::get_id(); std::unordered_set<int64_t> owned_; template <typename T> friend class HatchView;
-}; template <typename T> inline uintptr_t HatchView<T>::raw() const noexcept { if (!HatchRegistry::thread_leases().contains(lease_)) { return 0; }
+const int64_t g = kova_ui_hatch_publish(static_cast<uint64_t>(sdk_view), static_cast<uint32_t>(T::value)); if (g) { owned_.insert(g); } return Hatch<T>(g); } template <typename T> bool revoke(Hatch<T> hatch) noexcept {
+if (owner_ != std::this_thread::get_id() || !owned_.erase(hatch.key())) { return false; } return kova_ui_hatch_revoke(hatch.key()); } void clear() noexcept {
+for (const int64_t g : owned_) { (void)kova_ui_hatch_revoke(g); } owned_.clear(); } template <typename T, typename F> static bool with_view(Hatch<T> hatch, F&& visit) {
+const int64_t id = kova_ui_hatch_acquire(hatch.key(), static_cast<uint32_t>(T::value)); if (!id) { return false; } struct Guard { int64_t id; ~Guard() { kova_ui_hatch_release(id); } } guard{id};
+std::forward<F>(visit)(HatchView<T>(id)); return true; } private:
+const std::thread::id owner_ = std::this_thread::get_id(); std::unordered_set<int64_t> owned_;
+}; template <typename T> inline uintptr_t HatchView<T>::raw() const noexcept {
 return static_cast<uintptr_t>(kova_ui_hatch_resolve(lease_, static_cast<uint32_t>(T::value))); } } namespace kova::ui_host { struct HostRgba8 { uint8_t r, g, b, a; }; [[nodiscard]] constexpr HostRgba8 host_rgba8(uint32_t bits) noexcept {
 return {uint8_t((bits >> 24) & 0xff), uint8_t((bits >> 16) & 0xff), uint8_t((bits >> 8) & 0xff), uint8_t(bits & 0xff)}; } [[nodiscard]] inline std::string scene_read_json(const std::function<size_t(char*, size_t)>& fn) {
 const size_t n = fn(nullptr, 0); std::string out(n, '\0'); if (n > 0) { (void)fn(out.data(), n + 1); } return out; } }
