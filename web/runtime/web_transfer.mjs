@@ -219,13 +219,15 @@ export function createWebTransfer({
             let remaining = limit - 8;
             for (const item of native) {
                 if (item.types.includes(webEnvelope)) {
+                    let blob = null;
                     try {
-                        const blob = await item.getType(webEnvelope);
+                        blob = await item.getType(webEnvelope);
+                    } catch { /* Try the standard representations. */ }
+                    if (blob) {
                         if (blob.size > limit) throw new RangeError("Clipboard data is too large");
-                        return decodeTransfer(new Uint8Array(await blob.arrayBuffer()));
-                    } catch (err) {
-                        if (err instanceof RangeError) throw err;
-                        /* Try the standard representations. */
+                        try {
+                            return decodeTransfer(new Uint8Array(await blob.arrayBuffer()));
+                        } catch { /* Try the standard representations. */ }
                     }
                 }
                 const formats = new Map();

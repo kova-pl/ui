@@ -423,3 +423,22 @@ assert.equal(source.draggable, false);
     assert.equal(syncTextRes.error, "ExceedsLimit");
     assert.equal(syncTextRes.code, TransferErrorCode.ExceedsLimit);
 }
+
+// ISSUE-1 regression: truncated/corrupted KVT1 webEnvelope within limit falls back to standard MIME.
+{
+    const truncatedWire = encodeTransfer([new Map([["text/plain", fromText("inner")]])]).slice(0, -2);
+    const fallbackText = "fallback-plain-text";
+    const corruptedTransfer = createWebTransfer({
+        clipboard: {
+            async read() {
+                return [new ClipboardItem({
+                    [webEnvelope]: new Blob([truncatedWire], {type: "application/x-kova-transfer-v1"}),
+                    "text/plain": new Blob([fromText(fallbackText)], {type: "text/plain"}),
+                })];
+            },
+        },
+        ClipboardItem,
+    });
+    const res = await corruptedTransfer.readClipboard(65536);
+    assert.deepEqual(res, [new Map([["text/plain", fromText(fallbackText)]])]);
+}

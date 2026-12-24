@@ -1079,3 +1079,26 @@ test('Clipboard O(1) size precheck and async limit propagation reject oversized 
     assert.equal(fbPoll.error, 'ExceedsLimit')
     assert.equal(fbPoll.code, TransferErrorCode.ExceedsLimit)
 })
+
+test('AsyncClipboardBridge falls back to text/plain when within-limit KVT1 webEnvelope is truncated or corrupted', async () => {
+    const webEnvelope = 'web application/x-kova-transfer-v1'
+    const truncatedWire = encodeTransfer([new Map([['text/plain', enc('corrupted')]])]).slice(0, -2)
+    const fallbackItem = {
+        types: [webEnvelope, 'text/plain'],
+        async getType(type) {
+            if (type === webEnvelope) return new Blob([truncatedWire], { type: 'application/x-kova-transfer-v1' })
+            if (type === 'text/plain') return new Blob([enc('fallback-ok')], { type: 'text/plain' })
+            throw new Error(`unexpected mime: ${type}`)
+        },
+    }
+    const bridge = createAsyncClipboardBridge({
+        clipboard: { async read() { return [fallbackItem] } },
+    })
+    const req = bridge.beginRead({ ownerToken: 10, generation: 1 })
+    assert.equal(req.ok, true)
+    await req.request.done
+    const poll = bridge.pollSnapshot(req.request.requestId, 10, 1)
+    assert.equal(poll.ok, true)
+    assert.equal(poll.snapshot.mime, 'text/plain')
+    assert.equal(poll.snapshot.text, 'fallback-ok')
+})
