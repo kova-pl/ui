@@ -635,18 +635,18 @@ void appearance_watch_loop(std::shared_ptr<void> stop_event) noexcept {
                 break;
             }
             const uint32_t next = query_win32_appearance();
-            const uint32_t prev = g.last_appearance.exchange(next, std::memory_order_acq_rel);
-            if (prev != next) {
-                kova_appearance_callback_t cb = nullptr;
-                void* ud = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(g.watch_mu);
+            kova_appearance_callback_t cb = nullptr;
+            void* ud = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g.watch_mu);
+                if (g.stop_event == stop_event &&
+                    g.last_appearance.exchange(next, std::memory_order_acq_rel) != next) {
                     cb = g.appearance_cb;
                     ud = g.appearance_user_data;
                 }
-                if (cb != nullptr) {
-                    cb(next, ud);
-                }
+            }
+            if (cb != nullptr) {
+                cb(next, ud);
             }
         }
     } catch (...) {
