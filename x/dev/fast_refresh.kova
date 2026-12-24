@@ -903,7 +903,6 @@ struct LifecycleAdapterState {
     stale_rejections: u64,
     owners: Vec[OwnerRecord],
     tasks: Vec[AsyncTaskRecord],
-    receipts: Vec[LifecycleResetReceipt],
 }
 
 pub struct NativeUiLifecycleAdapter {
@@ -925,7 +924,6 @@ pub fn native_ui_lifecycle_adapter_new(
         stale_rejections: 0,
         owners: Vec[OwnerRecord].new(),
         tasks: Vec[AsyncTaskRecord].new(),
-        receipts: Vec[LifecycleResetReceipt].new(),
     })
     return NativeUiLifecycleAdapter { coordinator: coordinator, state_cell: move state_cell }
 }
@@ -999,12 +997,8 @@ impl NativeUiLifecycleAdapter {
     @io
     pub fn reconcile_owner_update(self, owner_id: u64, upd: UiUpdateDescriptor) -> LifecycleResetReceipt {
         let active_gen = self.coordinator.active_generation()
-        let index = self.state_cell.with_mut[i64](|mut st: LifecycleAdapterState| {
+        return self.state_cell.with_mut[LifecycleResetReceipt](|mut st: LifecycleAdapterState| {
             return st.reconcile_owner_update(active_gen, owner_id, upd)
-        }) catch { return missing_receipt(owner_id, "adapter_unavailable") }
-        if index < 0 { return missing_receipt(owner_id, "owner_not_found") }
-        return self.state_cell.with_ref[LifecycleResetReceipt](|st: LifecycleAdapterState| {
-            return st.receipts.index_get(index)
         }) catch { return missing_receipt(owner_id, "adapter_unavailable") }
     }
 
@@ -1048,6 +1042,18 @@ impl NativeUiLifecycleAdapter {
                 stale_async_rejections: st.stale_rejections,
             }
         }) catch { return UiResourceMetrics { live_owners: 0, in_flight_async_tasks: 0, queued_async_tasks: 0, total_cleanups_executed: 0, stale_async_rejections: 0 } }
+    }
+
+    pub fn retained_owner_slots(self) -> i64 {
+        return self.state_cell.with_ref[i64](|st: LifecycleAdapterState| {
+            return st.owners.len()
+        }) catch { return 0 }
+    }
+
+    pub fn retained_task_slots(self) -> i64 {
+        return self.state_cell.with_ref[i64](|st: LifecycleAdapterState| {
+            return st.tasks.len()
+        }) catch { return 0 }
     }
 }
 
@@ -1093,16 +1099,14 @@ impl LifecycleAdapterState {
     fn retire_owner_tasks(mut self, owner_id: u64, only_stale_epoch: bool, active_mount_epoch: u64) -> void {
         let mut k: i64 = 0
         while k < self.tasks.len() {
-            let mut t = self.tasks.index_get(k)
-            if !t.completed && t.owner_id == owner_id {
-                if !only_stale_epoch || t.target_mount_epoch != active_mount_epoch {
-                    t.completed = true
-                    t.queued = false
-                    let _ = self.tasks.set(k, t)
-                    self.total_cleanups = self.total_cleanups + 1
-                }
+            let t = self.tasks.index_get(k)
+            if !t.completed && t.owner_id == owner_id &&
+               (!only_stale_epoch || t.target_mount_epoch != active_mount_epoch) {
+                let _ = self.tasks.remove(k)
+                self.total_cleanups = self.total_cleanups + 1
+            } else {
+                k = k + 1
             }
-            k = k + 1
         }
     }
 
@@ -1117,19 +1121,19 @@ impl LifecycleAdapterState {
             let mut t = self.tasks.index_get(k)
             if !t.completed && t.queued {
                 if !self.is_task_owner_epoch_valid(t.owner_id, t.target_mount_epoch) {
-                    t.completed = true
-                    t.queued = false
-                    let _ = self.tasks.set(k, t)
+                    let _ = self.tasks.remove(k)
                     self.total_cleanups = self.total_cleanups + 1
                 } else if in_flight < self.budget.max_in_flight_tasks {
                     t.queued = false
                     let _ = self.tasks.set(k, t)
                     in_flight = in_flight + 1
+                    k = k + 1
                 } else {
                     break
                 }
+            } else {
+                k = k + 1
             }
-            k = k + 1
         }
     }
 
@@ -1167,9 +1171,7 @@ impl LifecycleAdapterState {
         if i < 0 {
             return false
         }
-        let mut o = self.owners.index_get(i)
-        o.alive = false
-        let _ = self.owners.set(i, o)
+        let _ = self.owners.remove(i)
         self.total_cleanups = self.total_cleanups + 1
         self.retire_owner_tasks(owner_id, false, 0)
         self.promote_queued_tasks()
@@ -1189,16 +1191,16 @@ impl LifecycleAdapterState {
     }
 
     @no_suspend
-    fn reconcile_owner_update(mut self, active_gen: u64, owner_id: u64, upd: UiUpdateDescriptor) -> i64 {
+    fn reconcile_owner_update(mut self, active_gen: u64, owner_id: u64, upd: UiUpdateDescriptor) -> LifecycleResetReceipt {
         let i = self.find_live_owner_index(owner_id)
         if i < 0 {
-            return -1
+            return missing_receipt(owner_id, "owner_not_found")
         }
         let mut o = self.owners.index_get(i)
         let prev_gen = o.generation
         let prev_ep = o.mount_epoch
         if !upd.metadata_known || !upd.abi_compatible {
-            let rec = LifecycleResetReceipt {
+            return LifecycleResetReceipt {
                 owner_id: owner_id,
                 stable_key: o.stable_key,
                 action: UiCompatibilityAction.RestartRequired,
@@ -1210,8 +1212,6 @@ impl LifecycleAdapterState {
                 initializer_reapplied: false,
                 reason: "abi_or_metadata_incompatible",
             }
-            self.receipts.push(rec)
-            return self.receipts.len() - 1
         }
         let o_key = o.stable_key
         if upd.explicit_reset || !upd.closure_capture_compatible ||
@@ -1227,7 +1227,7 @@ impl LifecycleAdapterState {
             let _ = self.owners.set(i, o)
             self.retire_owner_tasks(owner_id, true, new_ep)
             self.promote_queued_tasks()
-            let rec = LifecycleResetReceipt {
+            return LifecycleResetReceipt {
                 owner_id: owner_id,
                 stable_key: o_key,
                 action: UiCompatibilityAction.LocalOwnerReset,
@@ -1239,8 +1239,6 @@ impl LifecycleAdapterState {
                 initializer_reapplied: true,
                 reason: "local_owner_reset",
             }
-            self.receipts.push(rec)
-            return self.receipts.len() - 1
         }
         if o.initializer_fingerprint != upd.new_initializer_fingerprint {
             let new_ep = self.next_mount_epoch
@@ -1252,7 +1250,7 @@ impl LifecycleAdapterState {
             let _ = self.owners.set(i, o)
             self.retire_owner_tasks(owner_id, true, new_ep)
             self.promote_queued_tasks()
-            let rec = LifecycleResetReceipt {
+            return LifecycleResetReceipt {
                 owner_id: owner_id,
                 stable_key: o_key,
                 action: UiCompatibilityAction.InitializerReset,
@@ -1264,12 +1262,10 @@ impl LifecycleAdapterState {
                 initializer_reapplied: true,
                 reason: "initializer_changed",
             }
-            self.receipts.push(rec)
-            return self.receipts.len() - 1
         }
         o.generation = active_gen
         let _ = self.owners.set(i, o)
-        let rec = LifecycleResetReceipt {
+        return LifecycleResetReceipt {
             owner_id: owner_id,
             stable_key: o_key,
             action: UiCompatibilityAction.PreserveState,
@@ -1281,8 +1277,6 @@ impl LifecycleAdapterState {
             initializer_reapplied: false,
             reason: "preserved_in_place",
         }
-        self.receipts.push(rec)
-        return self.receipts.len() - 1
     }
 
     @no_suspend
@@ -1311,9 +1305,7 @@ impl LifecycleAdapterState {
         let t_issued_generation = t.issued_generation
         let t_expected_schema_fp = t.expected_schema_fp
         let t_expected_input_fp = t.expected_input_fp
-        t.completed = true
-        t.queued = false
-        let _ = self.tasks.set(ti, t)
+        let _ = self.tasks.remove(ti)
         self.total_cleanups = self.total_cleanups + 1
         self.promote_queued_tasks()
 
