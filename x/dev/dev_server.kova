@@ -110,9 +110,15 @@ fn parse_dev_cli_options(args: []String) -> Result[Option[DevCliOptions], i32] {
 }
 
 const REFRESH_SCAN_INTERVAL_NS: i64 = 100000000
+// Coarse filesystem mtime granularity window (ext4/tmpfs/NTFS/HFS+/FAT32).
+// A cached hash is only trusted to skip re-reading after it has been re-verified
+// unchanged strictly past this window since the mtime was first observed.
+const RACY_MTIME_WINDOW_NS: i64 = 2000000000
 
 struct CachedFileHash {
     mtime_ns: i64,
+    first_seen_ns: i64,
+    settled: bool,
     sha256: String,
 }
 
@@ -120,26 +126,38 @@ fn compute_workspace_fingerprint_cached(
     workspace: String,
     mut file_cache: HashMap[String, CachedFileHash],
 ) -> (String, i64) {
+    return compute_workspace_fingerprint_cached_at(workspace, mut file_cache, unsafe { kova_pal_monotonic_ns() })
+}
+
+fn compute_workspace_fingerprint_cached_at(
+    workspace: String,
+    mut file_cache: HashMap[String, CachedFileHash],
+    now_ns: i64,
+) -> (String, i64) {
     let files = collect_source_files(workspace)
     let b = sb_new()
     let mut rehashed: i64 = 0
-    let mut existing_hits: i64 = 0
+    let mut retained_entries: i64 = 0
     let mut i: i64 = 0
     while i < files.len() {
         let f = files.index_get(i)
         let mt = fs_mtime_ns(f)
         let mut digest = ""
         let mut cache_hit = false
-        let had_entry = file_cache.contains(f)
-        if had_entry {
-            existing_hits = existing_hits + 1
-            if mt > 0 {
-                if let Some(cached) = file_cache.get(f) {
-                    if cached.mtime_ns == mt {
-                        digest = cached.sha256
-                        cache_hit = true
-                    }
-                }
+        let mut had_entry = false
+        let mut prev_mtime: i64 = 0
+        let mut prev_first_seen: i64 = 0
+        let mut prev_sha256 = ""
+        if let Some(cached_view) = file_cache.get(f) {
+            let cached = cached_view[0]
+            had_entry = true
+            prev_mtime = cached.mtime_ns
+            prev_first_seen = cached.first_seen_ns
+            prev_sha256 = cached.sha256
+            if mt > 0 && prev_mtime == mt && cached.settled {
+                digest = prev_sha256
+                cache_hit = true
+                retained_entries = retained_entries + 1
             }
         }
         if !cache_hit {
@@ -148,7 +166,21 @@ fn compute_workspace_fingerprint_cached(
                 rehashed = rehashed + 1
             }
             if mt > 0 && digest != "" {
-                let _ = file_cache.insert(f, CachedFileHash { mtime_ns: mt, sha256: digest })
+                let mut next_first_seen = now_ns
+                let mut next_settled = false
+                if had_entry && prev_mtime == mt && prev_sha256 == digest {
+                    next_first_seen = prev_first_seen
+                    if now_ns >= prev_first_seen && (now_ns - prev_first_seen) >= RACY_MTIME_WINDOW_NS {
+                        next_settled = true
+                    }
+                }
+                let _ = file_cache.insert(f, CachedFileHash {
+                    mtime_ns: mt,
+                    first_seen_ns: next_first_seen,
+                    settled: next_settled,
+                    sha256: digest,
+                })
+                retained_entries = retained_entries + 1
             } else if had_entry {
                 let _ = file_cache.remove(f)
             }
@@ -161,7 +193,7 @@ fn compute_workspace_fingerprint_cached(
         sb_byte(b, 10)
         i = i + 1
     }
-    if existing_hits < file_cache.len() {
+    if retained_entries < file_cache.len() {
         let mut stale = Vec[String].new()
         let mut ci: i64 = 0
         while ci < file_cache.iter_len() {
@@ -353,7 +385,7 @@ impl Preview {
             return None
         }
         self.last_scan_ns = now_ns
-        let (fingerprint, rehashed) = compute_workspace_fingerprint_cached(workspace, mut self.file_cache)
+        let (fingerprint, rehashed) = compute_workspace_fingerprint_cached_at(workspace, mut self.file_cache, now_ns)
         self.last_rehashed_files = rehashed
         if fingerprint == self.fingerprint {
             return None
@@ -479,7 +511,7 @@ pub fn run_dev_with_compiler(
                     break
                 }
                 // An edit may arrive between polling and accepting a connection.
-                if let Some(notice) = preview.refresh(workspace, out_dir, compile_fn, false) {
+                if let Some(notice) = preview.refresh(workspace, out_dir, compile_fn, true) {
                     emit_refresh_notice(opts.agent_stream, notice)
                 }
                 handle_client_socket(cfd, preview.page, preview.css, preview.generation, boot_js, a11y_js, shader_js)
@@ -510,14 +542,28 @@ fn test_dev_server_refresh_and_incremental_cache() -> void {
     assert(fs_write_text(f_main, "fn main() -> void {}", false))
     assert(fs_write_text(f_helper, "fn helper() -> i64 { return 1 }", false))
 
+    // 1. Settled cache hits skip re-hashing once verified past the coarse-mtime window.
+    let mut settled_cache = HashMap[String, CachedFileHash].new()
+    let t0: i64 = 10000000000
+    let (sfp0, srehashed0) = compute_workspace_fingerprint_cached_at(ws, mut settled_cache, t0)
+    assert_eq(srehashed0, 2)
+    // Inside the racy-clean window, unchanged files are still re-hashed to guard against same-tick writes.
+    let (sfp1, srehashed1) = compute_workspace_fingerprint_cached_at(ws, mut settled_cache, t0 + 1000)
+    assert_eq(sfp1, sfp0)
+    assert_eq(srehashed1, 2)
+    // Verification scan past RACY_MTIME_WINDOW_NS settles both entries.
+    let (sfp2, srehashed2) = compute_workspace_fingerprint_cached_at(ws, mut settled_cache, t0 + RACY_MTIME_WINDOW_NS)
+    assert_eq(sfp2, sfp0)
+    assert_eq(srehashed2, 2)
+    // Subsequent scan hits settled cache with 0 files re-read / re-hashed.
+    let (sfp3, srehashed3) = compute_workspace_fingerprint_cached_at(ws, mut settled_cache, t0 + RACY_MTIME_WINDOW_NS + 1000)
+    assert_eq(sfp3, sfp0)
+    assert_eq(srehashed3, 0)
+
+    // 2. Rapid same-tick overwrites are never missed by Preview.refresh.
     let mut cache = HashMap[String, CachedFileHash].new()
     let (fp0, rehashed0) = compute_workspace_fingerprint_cached(ws, mut cache)
     assert_eq(rehashed0, 2)
-
-    // Unchanged workspace: 0 files re-read / re-hashed.
-    let (fp1, rehashed1) = compute_workspace_fingerprint_cached(ws, mut cache)
-    assert_eq(fp1, fp0)
-    assert_eq(rehashed1, 0)
 
     let mut preview = Preview {
         generation: 1,
@@ -530,22 +576,26 @@ fn test_dev_server_refresh_and_incremental_cache() -> void {
         last_rehashed_files: 0,
     }
 
-    // Break main.kova -> compile fails -> error notice is emitted and not swallowed.
+    // Break main.kova immediately (same coarse mtime tick) -> compile fails -> error notice emitted.
     assert(fs_write_text(f_main, "BROKEN_SYNTAX", false))
     let notice1 = preview.refresh(ws, out_dir, test_dev_server_mock_compile, true)
     assert(notice1 == Some("syntax error: BROKEN"))
     assert_eq(preview.generation, 1)
 
-    // Same broken fingerprint does not spam duplicate notices and rehashes 0 files.
+    // Same broken fingerprint does not spam duplicate notices.
     let notice2 = preview.refresh(ws, out_dir, test_dev_server_mock_compile, true)
     assert(notice2 == None)
-    assert_eq(preview.last_rehashed_files, 0)
 
-    // Fix main.kova -> generation increments and last_notice clears.
+    // Fix main.kova immediately (same coarse mtime tick) -> generation increments and last_notice clears.
     assert(fs_write_text(f_main, "fn main() -> void { let x = 1 }", false))
     let notice3 = preview.refresh(ws, out_dir, test_dev_server_mock_compile, true)
     assert(notice3 == None)
     assert_eq(preview.generation, 2)
     assert_eq(preview.last_notice, "")
-    assert(preview.last_rehashed_files <= 1)
+
+    // 3. Stale cache entries for deleted files are evicted cleanly.
+    let _ = fs_remove_all(f_helper)
+    let _ = compute_workspace_fingerprint_cached_at(ws, mut settled_cache, t0 + RACY_MTIME_WINDOW_NS + 2000)
+    assert_eq(settled_cache.len(), 1)
+    assert(!settled_cache.contains(f_helper))
 }
