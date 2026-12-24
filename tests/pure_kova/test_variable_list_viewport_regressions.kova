@@ -1,0 +1,236 @@
+//! Regression tests for FINDING-2 (VariableVirtualList O(1) key_index & ViewportSessionManager
+//! single-lock reconcile) and FINDING-3 (PinItemOffset upward wheel guard & detach threshold sanitization).
+
+package main
+
+import std.collections.{Vec}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.surfaces.types.{ScrollAnchorMode, ScrollAnchorModeF64}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.viewport_session.{ViewportSessionManager}
+
+@io
+fn assert_key_index_matches_first_occurrence(vlist: VariableVirtualList) -> void {
+    let n = vlist.len()
+    let mut i: i64 = 0
+    while i < n {
+        let k = vlist.item_key(i) ?? { assert_msg(false, "missing item_key"); return }
+        // Find first occurrence linearly as oracle
+        let mut first: i64 = -1
+        let mut j: i64 = 0
+        while j < n {
+            if let Some(kj) = vlist.item_key(j) {
+                if kj == k {
+                    first = j
+                    break
+                }
+            }
+            j += 1
+        }
+        let got = vlist.index_of_key(k) ?? { assert_msg(false, "index_of_key returned None"); return }
+        assert_eq(got, first)
+        i += 1
+    }
+}
+
+@io
+fn test_finding2_key_index_consistency_and_duplicates() -> void {
+    let vlist = VariableVirtualList.create(5, 20.0, 400.0, 100.0, 0.0, 16, ScrollAnchorMode.FreeScroll(0.0))
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // append_item with unique and duplicate keys (duplicate must keep first index)
+    let _ = vlist.append_item(100, 20.0)
+    assert_eq(vlist.index_of_key(100) ?? -1, 5)
+    let _ = vlist.append_item(100, 20.0) // duplicate at index 6
+    assert_eq(vlist.index_of_key(100) ?? -1, 5)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // set_item_key: overwrite index 5 to 200 -> index_of_key(100) must advance to 6
+    vlist.set_item_key(5, 200)
+    assert_eq(vlist.index_of_key(200) ?? -1, 5)
+    assert_eq(vlist.index_of_key(100) ?? -1, 6)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // insert_item_at index 0 with duplicate key 100 -> first occurrence becomes 0
+    let _ = vlist.insert_item_at(0, 100, 20.0)
+    assert_eq(vlist.index_of_key(100) ?? -1, 0)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // remove_by_key removes first occurrence (index 0) -> remaining 100 shifts to index 6
+    assert(vlist.remove_by_key(100))
+    assert_eq(vlist.index_of_key(100) ?? -1, 6)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // move_key_to shifts keys and preserves index consistency
+    assert(vlist.move_key_to(100, 1))
+    assert_eq(vlist.index_of_key(100) ?? -1, 1)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // prepend_items shifts all indices and keeps first occurrence for duplicates
+    let mut pre_keys = Vec[u64].new()
+    pre_keys.push(900)
+    pre_keys.push(100)
+    let mut pre_h = Vec[f32].new()
+    pre_h.push(20.0)
+    pre_h.push(20.0)
+    let _ = vlist.prepend_items(pre_keys.as_slice(), pre_h.as_slice())
+    assert_eq(vlist.index_of_key(900) ?? -1, 0)
+    assert_eq(vlist.index_of_key(100) ?? -1, 1)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // sync_keyed_items replaces keys with duplicates included
+    let mut sync_keys = Vec[u64].new()
+    sync_keys.push(10)
+    sync_keys.push(20)
+    sync_keys.push(10)
+    sync_keys.push(30)
+    vlist.sync_keyed_items(sync_keys.as_slice(), 25.0)
+    assert_eq(vlist.index_of_key(10) ?? -1, 0)
+    assert_eq(vlist.index_of_key(20) ?? -1, 1)
+    assert_eq(vlist.index_of_key(30) ?? -1, 3)
+    assert(vlist.index_of_key(900).is_none())
+    assert_key_index_matches_first_occurrence(vlist)
+
+    // resize_len shrink & grow
+    vlist.resize_len(2, 25.0)
+    assert(vlist.index_of_key(30).is_none())
+    assert_key_index_matches_first_occurrence(vlist)
+    vlist.resize_len(5, 25.0)
+    assert_key_index_matches_first_occurrence(vlist)
+
+    vlist.destroy()
+}
+
+@io
+fn test_finding2_viewport_reconcile_reorder_delete_prepend(mut write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert_msg(false, "doc_scope"); return }
+    let vlist = VariableVirtualList.create(20, 40.0, 400.0, 120.0, 0.0, 16, ScrollAnchorMode.FreeScroll(0.0))
+    let mgr = ViewportSessionManager.create(app, doc_scope, write, vlist, 4) catch {
+        assert_msg(false, "create mgr")
+        return
+    }
+
+    // Initial mount: vp_h=120 / item_h=40 -> win_bot=120 hits index 3, so [0, 4) -> keys 1, 2, 3, 4
+    let st0 = mgr.reconcile(write) catch { assert_msg(false, "reconcile 0"); return }
+    assert_eq(builtin.lossy_to[i64](st0.visible_or_overscan_count), 4)
+    assert(mgr.is_item_mounted(1))
+    assert(mgr.is_item_mounted(2))
+    assert(mgr.is_item_mounted(3))
+    assert(mgr.is_item_mounted(4))
+
+    // Delete key 2 -> must unmount key 2 and mount key 5
+    assert(vlist.remove_by_key(2))
+    let st1 = mgr.reconcile(write) catch { assert_msg(false, "reconcile 1"); return }
+    assert(!mgr.is_item_mounted(2))
+    assert(mgr.is_item_mounted(1))
+    assert(mgr.is_item_mounted(3))
+    assert(mgr.is_item_mounted(4))
+    assert(mgr.is_item_mounted(5))
+    assert_eq(builtin.lossy_to[i64](st1.unmounted_this_pass), 1)
+
+    // Reorder: move key 10 into index 0 -> key 10 mounts, key 5 falls off-screen and unmounts
+    assert(vlist.move_key_to(10, 0))
+    let _ = mgr.reconcile(write) catch { assert_msg(false, "reconcile 2"); return }
+    assert(mgr.is_item_mounted(10))
+    assert(mgr.is_item_mounted(1))
+    assert(mgr.is_item_mounted(3))
+    assert(mgr.is_item_mounted(4))
+    assert(!mgr.is_item_mounted(5))
+
+    // Prepend 2 items (keys 500, 501) in PinItemOffset -> visible items stay anchored and mounted
+    let mut pk = Vec[u64].new()
+    pk.push(500)
+    pk.push(501)
+    let mut ph = Vec[f32].new()
+    ph.push(40.0)
+    ph.push(40.0)
+    let _ = vlist.prepend_items(pk.as_slice(), ph.as_slice())
+    let _ = mgr.reconcile(write) catch { assert_msg(false, "reconcile 3"); return }
+    assert(mgr.is_item_mounted(10))
+    assert(mgr.is_item_mounted(1))
+    assert(mgr.is_item_mounted(3))
+
+    let _ = mgr.shutdown_views(write)
+    mgr.destroy()
+    vlist.destroy()
+    let _ = app.close(doc_scope)
+    let _ = app.retire(doc_scope)
+}
+
+@io
+fn test_finding3_upward_wheel_guard_and_detach_threshold_sanitization() -> void {
+    // (a) PinItemOffset 5px from bottom: scroll_by_wheel(-2.0) stays PinItemOffset and scroll_y decreases without snapping to bottom
+    // 100 items x 20px = 2000px, vp_h = 480px => max_sy = 1520.0, detach_th = 8.0
+    let v1 = VariableVirtualList.create(100, 20.0, 640.0, 480.0, 0.0, 32, ScrollAnchorMode.FollowBottom(8.0))
+    // Item 75 top_y = 1500.0 => PinItemOffset(key=76, intra=15.0) => scroll_y = 1515.0 (5px from bottom)
+    v1.set_anchor_mode(ScrollAnchorMode.PinItemOffset(76, 15.0))
+    assert(!v1.is_following_bottom())
+    assert(v1.scroll_y_f64() == 1515.0)
+
+    let sy_up = v1.scroll_by_wheel_f64(-2.0)
+    assert(sy_up == 1513.0)
+    assert(!v1.is_following_bottom())
+
+    // (d) Downward wheel (delta_y > 0) entering within detach_th re-attaches to FollowBottom
+    let sy_down = v1.scroll_by_wheel_f64(2.0)
+    assert(sy_down == 1520.0)
+    assert(v1.is_following_bottom())
+    v1.destroy()
+
+    // (b) Short-overflow list: total_h = 486.0, vp_h = 480.0 (max_sy = 6.0 <= detach_th = 8.0)
+    let v2 = VariableVirtualList.create(1, 486.0, 640.0, 480.0, 0.0, 8, ScrollAnchorMode.PinItemOffset(1, 6.0))
+    assert(!v2.is_following_bottom())
+    let sy_short = v2.scroll_by_wheel_f64(-10.0)
+    assert(sy_short == 0.0)
+    assert(!v2.is_following_bottom())
+    v2.destroy()
+
+    // (c) set_anchor_mode_f64 & set_anchor_mode sanitize NaN / -5.0 / +Inf to 8.0 so upward scroll detaches normally
+    let nan_f64: f64 = 0.0 / 0.0
+    let inf_f64: f64 = 1.0 / 0.0
+    let v3 = VariableVirtualList.create(100, 20.0, 640.0, 480.0, 0.0, 32, ScrollAnchorMode.FollowBottom(8.0))
+
+    v3.set_anchor_mode_f64(ScrollAnchorModeF64.FollowBottom(nan_f64))
+    match v3.anchor_mode() {
+        .FollowBottom(th) => { assert(th == 8.0) },
+        _ => { assert_msg(false, "expected FollowBottom(8.0) after NaN") },
+    }
+    let _ = v3.scroll_by_wheel_f64(-20.0)
+    assert(!v3.is_following_bottom())
+
+    v3.set_anchor_mode_f64(ScrollAnchorModeF64.FollowBottom(-5.0))
+    match v3.anchor_mode() {
+        .FollowBottom(th) => { assert(th == 8.0) },
+        _ => { assert_msg(false, "expected FollowBottom(8.0) after -5.0") },
+    }
+
+    v3.set_anchor_mode_f64(ScrollAnchorModeF64.FollowBottom(inf_f64))
+    match v3.anchor_mode() {
+        .FollowBottom(th) => { assert(th == 8.0) },
+        _ => { assert_msg(false, "expected FollowBottom(8.0) after +Inf") },
+    }
+
+    let nan_f32: f32 = builtin.lossy_to[f32](nan_f64)
+    v3.set_anchor_mode(ScrollAnchorMode.FollowBottom(nan_f32))
+    match v3.anchor_mode() {
+        .FollowBottom(th) => { assert(th == 8.0) },
+        _ => { assert_msg(false, "expected FollowBottom(8.0) after f32 NaN") },
+    }
+    v3.destroy()
+}
+
+fn main() -> void {
+    test_finding2_key_index_consistency_and_duplicates()
+    let app = AppScopes.create(64, 32) catch { assert_msg(false, "app"); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        test_finding2_viewport_reconcile_reorder_delete_prepend(write, app)
+    })
+    graph.destroy()
+    let _ = app.close(app.root())
+    let _ = app.retire(app.root())
+    app.destroy()
+    test_finding3_upward_wheel_guard_and_detach_threshold_sanitization()
+    println("test_variable_list_viewport_regressions PASS")
+}

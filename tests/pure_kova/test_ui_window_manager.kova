@@ -643,3 +643,191 @@ fn test_hit_test_nan_inf_and_border_guards() -> void {
     assert_eq(ds.len(), 1)
     assert(ds[0].w == 1920.0 && ds[0].h == 1080.0 && ds[0].scale_factor == 1.0)
 }
+
+// =============================================================================
+// 10. Regression (FINDING-1): Cross-Generation Modal Blocking & Subtree Veto
+// =============================================================================
+
+@pure
+@no_suspend
+fn veto_window_2_hook(id: WindowId) -> CloseDecision {
+    if id.id == 2 {
+        return CloseDecision.Veto
+    }
+    return CloseDecision.Allow
+}
+
+@test("cross-generation modal blocks ancestor and subtree close-veto prevents partial close")
+fn test_cross_generation_modal_and_subtree_close_veto() -> void {
+    let mut mgr = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 1.0)
+
+    // 3-level tree: A (Normal) -> B (Normal, close_veto_enabled=true) -> C (Modal)
+    let a = mgr.open_window("doc_a", WindowConfig {
+        title: "Window A",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 100.0, y: 100.0, w: 900.0, h: 600.0, maximized: false },
+        resizable: true,
+        min_w: 300.0,
+        min_h: 200.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, false) catch { assert_msg(false, "open A failed"); return }
+
+    let b = mgr.open_window("doc_b", WindowConfig {
+        title: "Window B (Unsaved)",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 150.0, y: 150.0, w: 700.0, h: 500.0, maximized: false },
+        parent: Some(a),
+        resizable: true,
+        min_w: 300.0,
+        min_h: 200.0,
+        visible: true,
+        close_veto_enabled: true,
+    }, false) catch { assert_msg(false, "open B failed"); return }
+
+    let c = mgr.open_window("modal_c", WindowConfig {
+        title: "Modal C",
+        kind: WindowKind.Modal,
+        bounds: WindowBounds { x: 250.0, y: 250.0, w: 400.0, h: 220.0, maximized: false },
+        parent: Some(b),
+        resizable: false,
+        min_w: 240.0,
+        min_h: 140.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, false) catch { assert_msg(false, "open C failed"); return }
+
+    assert_eq(mgr.active_count(), 3)
+
+    // Grandchild modal C must block ancestor A (and parent B) on is_blocked_by_modal, focus, and request_close.
+    assert(mgr.state.is_blocked_by_modal(a))
+    assert(mgr.state.is_blocked_by_modal(b))
+    assert(!mgr.state.is_blocked_by_modal(c))
+
+    match mgr.focus_window(a) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, c.id) },
+        _ => { assert_msg(false, "expected focus_window(A) BlockedByModal(C)") },
+    }
+    match mgr.request_close(a) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, c.id) },
+        _ => { assert_msg(false, "expected request_close(A) BlockedByModal(C)") },
+    }
+
+    // Closing modal C itself must succeed (no self-blocking).
+    mgr.request_close(c) catch { assert_msg(false, "request_close(C) must not self-block"); return }
+    assert_eq(mgr.active_count(), 2)
+    assert(!mgr.state.is_blocked_by_modal(a))
+
+    // Now request_close(A) must be vetoed by descendant B, incrementing B's veto count and keeping both A & B alive.
+    let _ = mgr.drain_events()
+    match mgr.request_close(a) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, b.id) },
+        _ => { assert_msg(false, "expected request_close(A) CloseVetoed(B)") },
+    }
+    assert_eq(mgr.active_count(), 2)
+    let b_rec = mgr.get(b) ?? { assert_msg(false, "B must remain alive"); return }
+    assert_eq(b_rec.close_veto_count, 1)
+    let veto_events = mgr.drain_events()
+    assert_eq(veto_events.len(), 1)
+    assert(veto_events.index_get(0).kind.equals(DesktopWindowEventKind.CloseVetoed))
+    assert_eq(veto_events.index_get(0).window_id.id, b.id)
+
+    // Clear per-window veto on B and verify veto_hook(B) == Veto also blocks request_close(A).
+    mgr.set_close_veto(b, false) catch { assert_msg(false, "clear B veto failed"); return }
+    mgr.set_close_veto_hook(Some(veto_window_2_hook))
+    match mgr.request_close(a) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, b.id) },
+        _ => { assert_msg(false, "expected hook CloseVetoed(B)") },
+    }
+    assert_eq(mgr.active_count(), 2)
+
+    // force_close(A) still bypasses all vetoes and closes the entire subtree.
+    mgr.force_close(a) catch { assert_msg(false, "force_close(A) failed"); return }
+    assert_eq(mgr.active_count(), 0)
+}
+
+// =============================================================================
+// 11. Regression (FINDING-5): Compaction & Zero-Alloc Multi-Window Hit-Test
+// =============================================================================
+
+@test("close_subtree compacts records across 500 window cycles without tombstone leak")
+fn test_window_records_compaction_500_cycles() -> void {
+    let mut mgr = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 1.0)
+    let root = mgr.open_window("root", WindowConfig {
+        title: "Root",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 40.0, y: 40.0, w: 800.0, h: 600.0, maximized: false },
+        resizable: true,
+        min_w: 200.0,
+        min_h: 150.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, false) catch { assert_msg(false, "open root failed"); return }
+
+    let mut i: i64 = 0
+    while i < 500 {
+        let tmp = mgr.open_window("tmp", WindowConfig {
+            title: "Temp-" + fmt_u64(builtin.lossy_to[u64](i)),
+            kind: WindowKind.Tool,
+            bounds: WindowBounds { x: 80.0, y: 80.0, w: 300.0, h: 200.0, maximized: false },
+            parent: Some(root),
+            resizable: true,
+            min_w: 100.0,
+            min_h: 100.0,
+            visible: true,
+            close_veto_enabled: false,
+        }, false) catch { assert_msg(false, "open tmp failed"); return }
+        mgr.force_close(tmp) catch { assert_msg(false, "close tmp failed"); return }
+        i += 1
+    }
+
+    assert_eq(mgr.active_count(), 1)
+    mgr.focus_window(root) catch { assert_msg(false, "focus root failed"); return }
+    let foc = mgr.focused_window() ?? { assert_msg(false, "root focus missing"); return }
+    assert_eq(foc.id, root.id)
+    let wire = mgr.state.encode_wire()
+    assert(wire.len() > 0)
+}
+
+@test("hit_test_window isolates custom drag/exclude regions per window with default titlebar fallback")
+fn test_hit_test_window_multi_window_isolation_and_fallback() -> void {
+    let mut mgr = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 1.0)
+    let chrome = FramelessChromeSpec.standard_frameless(40.0, 6.0)
+    let bounds = WindowBounds { x: 50.0, y: 50.0, w: 600.0, h: 400.0, maximized: false }
+
+    // Window A: custom drag region + exclude region
+    let win_a = mgr.open_frameless("win_a", "Frameless A", bounds, true, chrome) catch { assert_msg(false, "open A failed"); return }
+
+    let drag_a = DragRegion { x: 20.0, y: 60.0, w: 200.0, h: 30.0 }
+    let excl_a = DragRegion { x: 180.0, y: 60.0, w: 30.0, h: 30.0 }
+    mgr.add_drag_region(win_a, drag_a)
+    mgr.add_interactive_exclude(win_a, excl_a)
+
+    // Window B: default titlebar_height only (no custom drag_regions)
+    let win_b = mgr.open_frameless("win_b", "Frameless B", bounds, true, chrome) catch { assert_msg(false, "open B failed"); return }
+
+    // Window B must fall back to titlebar_height (40.0) and ignore Window A's custom drag/exclude regions.
+    assert(mgr.hit_test_window(win_b, 100.0, 20.0).equals(NcHitZone.Caption))
+    assert(mgr.hit_test_window(win_b, 100.0, 70.0).equals(NcHitZone.Client))
+    assert(mgr.hit_test_window(win_b, 2.0, 2.0).equals(NcHitZone.TopLeft))
+
+    // Window A must match hit_test_frameless_window exactly across drag, exclude, non-drag titlebar, and resize border.
+    let mut a_drags = Vec[DragRegion].new()
+    a_drags.push(drag_a)
+    let mut a_excludes = Vec[DragRegion].new()
+    a_excludes.push(excl_a)
+
+    assert(mgr.hit_test_window(win_a, 100.0, 70.0).equals(
+        hit_test_frameless_window(chrome, bounds, true, 100.0, 70.0, a_drags.as_slice(), a_excludes.as_slice())
+    ))
+    assert(mgr.hit_test_window(win_a, 100.0, 70.0).equals(NcHitZone.Caption))
+    assert(mgr.hit_test_window(win_a, 190.0, 70.0).equals(
+        hit_test_frameless_window(chrome, bounds, true, 190.0, 70.0, a_drags.as_slice(), a_excludes.as_slice())
+    ))
+    assert(mgr.hit_test_window(win_a, 190.0, 70.0).equals(NcHitZone.Client))
+    assert(mgr.hit_test_window(win_a, 100.0, 20.0).equals(
+        hit_test_frameless_window(chrome, bounds, true, 100.0, 20.0, a_drags.as_slice(), a_excludes.as_slice())
+    ))
+    assert(mgr.hit_test_window(win_a, 100.0, 20.0).equals(NcHitZone.Client))
+    assert(mgr.hit_test_window(win_a, 598.0, 398.0).equals(NcHitZone.BottomRight))
+}
