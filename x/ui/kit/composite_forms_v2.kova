@@ -2026,7 +2026,7 @@ impl FormValidator {
 
     /// Updates a field's value, cancels any stale in-flight async validation on
     /// this field and on the form via `ResourceTracker`, and immediately runs
-    /// synchronous field validation.
+    /// synchronous field validation in a single glitch-free batch.
     @io
     pub fn set_field_value(
         mut self,
@@ -2039,43 +2039,57 @@ impl FormValidator {
         if idx < 0 {
             return Err("unknown form field")
         }
-        let mut f = self.fields.index_get(idx)
-        f.value = value
-        f.touched = true
-        f.dirty = true
-        f.in_flight_async = false
-        f.async_error = ""
-        let res_id = f.resource_id
-        let _ = self.fields.set(idx, f)
-
+        let res_id = self.fields.index_get(idx).resource_id
         if let Err(e) = tracker.cancel(mut rt, res_id) {
             return Err(resource_err_msg(e))
         }
         if let Err(e) = tracker.cancel(mut rt, self.form_resource_id) {
             return Err(resource_err_msg(e))
         }
+
+        let mut f = self.fields.index_get(idx)
+        f.value = value
+        f.touched = true
+        f.dirty = true
+        f.in_flight_async = false
+        f.async_error = ""
+        let _ = self.fields.set(idx, f)
         self.form_async_error = ""
         self.form_validating = false
 
-        let field_ok = self.validate_field_sync(mut rt, field_name)?
-        if self.form_rules.len() > 0 && (self.form_validated_once || byte_len(self.form_sync_error) > 0 || self.all_fields_dirty()) {
-            self.recompute_form_rules_sync()
-            self.refresh_summary_signals(mut rt)?
+        let mut batch_err: Option[String] = None
+        let mut field_ok = false
+        let _ = rt.begin_batch()
+        match self.validate_field_at_index(mut rt, idx) {
+            Ok(ok) => { field_ok = ok },
+            Err(msg) => { batch_err = Some(msg) },
+        }
+        if batch_err.is_none() {
+            if self.form_rules.len() > 0 && (self.form_validated_once || byte_len(self.form_sync_error) > 0 || self.all_fields_dirty()) {
+                self.recompute_form_rules_sync()
+            }
+            if let Err(msg) = self.refresh_summary_signals(mut rt) {
+                batch_err = Some(msg)
+            }
+        }
+        let end_res = rt.end_batch()
+        if let Some(msg) = batch_err {
+            return Err(msg)
+        }
+        if let Err(e) = end_res {
+            return Err(state_err_msg(e))
         }
         return Ok(field_ok)
     }
 
     @io
-    pub fn validate_field_sync(
+    fn validate_field_at_index(
         mut self,
         mut rt: StateRuntime,
-        field_name: String,
+        idx: i64,
     ) -> Result[bool, String] {
-        let idx = self.find_field_index(field_name)
-        if idx < 0 {
-            return Err("unknown form field")
-        }
         let mut f = self.fields.index_get(idx)
+        let field_name = f.name
         let mut err_msg = ""
         let mut r: i64 = 0
         while r < self.field_rules.len() {
@@ -2103,22 +2117,70 @@ impl FormValidator {
         if let Err(e) = rt.set_signal_text(err_sig, combined) {
             return Err(state_err_msg(e))
         }
-        self.refresh_summary_signals(mut rt)?
         return Ok(byte_len(combined) == 0)
     }
 
     @io
+    pub fn validate_field_sync(
+        mut self,
+        mut rt: StateRuntime,
+        field_name: String,
+    ) -> Result[bool, String] {
+        let idx = self.find_field_index(field_name)
+        if idx < 0 {
+            return Err("unknown form field")
+        }
+        let mut batch_err: Option[String] = None
+        let mut field_ok = false
+        let _ = rt.begin_batch()
+        match self.validate_field_at_index(mut rt, idx) {
+            Ok(ok) => { field_ok = ok },
+            Err(msg) => { batch_err = Some(msg) },
+        }
+        if batch_err.is_none() {
+            if let Err(msg) = self.refresh_summary_signals(mut rt) {
+                batch_err = Some(msg)
+            }
+        }
+        let end_res = rt.end_batch()
+        if let Some(msg) = batch_err {
+            return Err(msg)
+        }
+        if let Err(e) = end_res {
+            return Err(state_err_msg(e))
+        }
+        return Ok(field_ok)
+    }
+
+    @io
     pub fn validate_form_sync(mut self, mut rt: StateRuntime) -> Result[bool, String] {
+        let mut batch_err: Option[String] = None
+        let _ = rt.begin_batch()
         let mut i: i64 = 0
         while i < self.fields.len() {
-            let fname = self.fields.index_get(i).name
-            let _ = self.validate_field_sync(mut rt, fname)?
+            if let Err(msg) = self.validate_field_at_index(mut rt, i) {
+                if batch_err.is_none() {
+                    batch_err = Some(msg)
+                }
+                break
+            }
             i += 1
         }
 
         self.form_validated_once = true
         self.recompute_form_rules_sync()
-        self.refresh_summary_signals(mut rt)?
+        if let Err(msg) = self.refresh_summary_signals(mut rt) {
+            if batch_err.is_none() {
+                batch_err = Some(msg)
+            }
+        }
+        let end_res = rt.end_batch()
+        if let Some(msg) = batch_err {
+            return Err(msg)
+        }
+        if let Err(e) = end_res {
+            return Err(state_err_msg(e))
+        }
         return Ok(self.is_form_valid())
     }
 
@@ -2398,9 +2460,23 @@ impl FormValidator {
     }
 
     fn refresh_summary_signals(mut self, mut rt: StateRuntime) -> Result[void, String] {
-        let valid = self.is_form_valid()
-        let validating = self.is_validating()
-        let errs = self.error_count()
+        let mut errs: i64 = 0
+        let mut validating = self.form_validating
+        let mut i: i64 = 0
+        while i < self.fields.len() {
+            let f = self.fields.index_get(i)
+            if byte_len(effective_field_error(f)) > 0 {
+                errs += 1
+            }
+            if !validating && (f.in_flight_async || f.status.equals(FormValidationStatus.Validating)) {
+                validating = true
+            }
+            i += 1
+        }
+        if byte_len(self.form_error()) > 0 {
+            errs += 1
+        }
+        let valid = errs == 0 && !validating
         if let Err(e) = rt.set_signal_bool(self.is_valid_sig, valid) {
             return Err(state_err_msg(e))
         }
