@@ -1,0 +1,262 @@
+//! Wave 1 (ui-w1-b) Pure-Kova layout engine bug-audit & regression test suite.
+//! Covers workspace mutability/reuse, CSS Grid/Flex spec boundaries, NaN/Inf
+//! defense, zero/negative available space, placement parser fixes, and
+//! FlatFlexTree incremental dirty-subtree partial reflow.
+
+package tests.pure_kova.test_ui_w1_b_layout_audit
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
+import x.ui.{BOUNDARY_RELAYOUT_RIGID, FlexDir, FlexWrap, Overflow, Style}
+import x.ui.layout.grid.grid_layout.{
+    Dimension, FlatFlexTree, FlexItem, FlexWorkspace, GridArea, GridItem,
+    GridPlacement, GridTemplate, GridWorkspace, LayoutError, LayoutRect,
+    TrackMaximum, TrackMinimum, TrackSize,
+}
+import x.ui.layout.grid.grid_style.{GridUnit, parse_grid_placement, parse_grid_tracks}
+
+fn f32_val(v: f64) -> f32 {
+    return builtin.lossy_to[f32](v)
+}
+
+fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a >= b { a - b } else { b - a }
+    return d <= eps
+}
+
+fn expect_rect(r: Option[LayoutRect], x: f64, y: f64, w: f64, h: f64, label: String) {
+    let rect = r ?? {
+        assert_msg(false, label + ": missing rect")
+        return
+    }
+    assert_msg(
+        approx_f64(rect.x, x, 1e-6) && approx_f64(rect.y, y, 1e-6) &&
+        approx_f64(rect.width, w, 1e-6) && approx_f64(rect.height, h, 1e-6),
+        f"{label}: rect mismatch got=({rect.x},{rect.y},{rect.width},{rect.height}) want=({x},{y},{w},{h})",
+    )
+}
+
+fn make_item(cs: i64, cspan: i64, rs: i64, rspan: i64, mw: f64, mh: f64) -> GridItem {
+    return GridItem {
+        placement: GridPlacement { col_start: cs, col_span: cspan, row_start: rs, row_span: rspan },
+        area: None,
+        min_width: mw,
+        min_height: mh,
+    }
+}
+
+@test("grid and flex workspace interior mutability and reuse")
+fn test_workspace_mutability_and_reuse() {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer { arena.destroy() }
+    with (mem: arena) {
+        let flex = FlexWorkspace.with_capacity(3)
+        defer { flex.destroy() }
+        let items: []FlexItem = [
+            FlexItem { basis: Dimension.Px(f32_val(20.0)), min_main: 0.0, cross_size: 10.0 },
+            FlexItem { basis: Dimension.Fr(f32_val(1.0)), min_main: 0.0, cross_size: 12.0 },
+            FlexItem { basis: Dimension.Fr(f32_val(3.0)), min_main: 0.0, cross_size: 8.0 },
+        ]
+        let bounds = LayoutRect { x: 5.0, y: 10.0, width: 120.0, height: 40.0 }
+        let style = Style { direction: FlexDir.Row, flex_wrap: FlexWrap.NoWrap, column_gap: 10, row_gap: 0, gap: 0 }
+        let used_before = arena.used()
+        let mut pass = 0
+        while pass < 32 {
+            flex.solve(items, bounds, style, 0) catch {
+                assert_msg(false, "flex solve failed")
+                return
+            }
+            // Available track space = 120 - 2*10 = 100; fixed 20 => 80 split 1:3 => 20, 60
+            expect_rect(flex.rect_at(0), 5.0, 10.0, 20.0, 10.0, "flex[0]")
+            expect_rect(flex.rect_at(1), 35.0, 10.0, 20.0, 12.0, "flex[1]")
+            expect_rect(flex.rect_at(2), 65.0, 10.0, 60.0, 8.0, "flex[2]")
+            pass += 1
+        }
+        assert_eq(arena.used(), used_before)
+    }
+}
+
+@test("css grid fr clamping, sub-1 fr, and minmax boundaries")
+fn test_grid_fr_and_minmax() {
+    let grid = GridWorkspace.with_capacity(4, 2, 4)
+    defer { grid.destroy() }
+
+    // 1. Sub-1.0 total fr factor: 0.25fr in 100px takes 25px (CSS Grid 11.7.1)
+    let mut cols1 = Vec[TrackSize].with_capacity(2)
+    cols1.push(Dimension.Fr(f32_val(0.25)))
+    cols1.push(Dimension.Px(f32_val(20.0)))
+    let mut rows1 = Vec[TrackSize].with_capacity(1)
+    rows1.push(Dimension.Px(f32_val(10.0)))
+    let mut tmpl1 = GridTemplate { cols: move cols1, rows: move rows1 }
+    let items1: []GridItem = [
+        make_item(1, 1, 1, 1, 0.0, 0.0),
+        make_item(2, 1, 1, 1, 0.0, 0.0),
+    ]
+    let style0 = Style { column_gap: 0, row_gap: 0, gap: 0 }
+    grid.solve(mut tmpl1, items1, LayoutRect { width: 100.0, height: 10.0 }, style0, 0) catch {
+        assert_msg(false, "sub-1 fr solve failed")
+        return
+    }
+    // space = 100 - 20 = 80; weight = 0.25 < 1.0 => unit = 80 / 1.0 = 80; 0.25 * 80 = 20
+    expect_rect(grid.rect_at(0), 0.0, 0.0, 20.0, 10.0, "sub-1 fr col0")
+    expect_rect(grid.rect_at(1), 20.0, 0.0, 20.0, 10.0, "sub-1 fr col1")
+
+    // 2. MinMax where max < min: minmax(50px, 20px) resolves to 50px
+    let mut cols2 = Vec[TrackSize].with_capacity(2)
+    cols2.push(Dimension.MinMax(TrackMinimum.Px(f32_val(50.0)), TrackMaximum.Px(f32_val(20.0))))
+    cols2.push(Dimension.MinMax(TrackMinimum.Auto, TrackMaximum.Px(f32_val(30.0))))
+    let mut rows2 = Vec[TrackSize].with_capacity(1)
+    rows2.push(Dimension.Px(f32_val(15.0)))
+    let mut tmpl2 = GridTemplate { cols: move cols2, rows: move rows2 }
+    let items2: []GridItem = [
+        make_item(1, 1, 1, 1, 10.0, 0.0),
+        make_item(2, 1, 1, 1, 80.0, 0.0),
+    ]
+    grid.solve(mut tmpl2, items2, LayoutRect { width: 200.0, height: 15.0 }, style0, 0) catch {
+        assert_msg(false, "minmax solve failed")
+        return
+    }
+    expect_rect(grid.rect_at(0), 0.0, 0.0, 50.0, 15.0, "minmax(50,20)")
+    expect_rect(grid.rect_at(1), 50.0, 0.0, 30.0, 15.0, "minmax(auto,30) capped")
+}
+
+@test("nan, inf, negative bounds, and zero/negative available space defense")
+fn test_nan_inf_and_zero_space() {
+    let grid = GridWorkspace.with_capacity(3, 2, 3)
+    defer { grid.destroy() }
+    let nan_f32 = builtin.bitcast[f32](builtin.lossy_to[u32](2143289344))
+    let inf_f32 = builtin.bitcast[f32](builtin.lossy_to[u32](2139095040))
+    let nan_f64 = nan_f32 as f64
+    let inf_f64 = inf_f32 as f64
+
+    let mut cols = Vec[TrackSize].with_capacity(2)
+    cols.push(Dimension.Fr(f32_val(1.0)))
+    cols.push(Dimension.Fr(f32_val(1.0)))
+    let mut rows = Vec[TrackSize].with_capacity(1)
+    rows.push(Dimension.Fr(f32_val(1.0)))
+    let mut tmpl = GridTemplate { cols: move cols, rows: move rows }
+    let items: []GridItem = [
+        make_item(1, 1, 1, 1, 0.0, 0.0),
+        make_item(2, 1, 1, 1, 0.0, 0.0),
+    ]
+
+    // NaN/Inf/negative bounds rejected
+    match grid.solve(mut tmpl, items, LayoutRect { width: nan_f64, height: 10.0 }, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for NaN width") },
+    }
+    match grid.solve(mut tmpl, items, LayoutRect { width: inf_f64, height: 10.0 }, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for Inf width") },
+    }
+    match grid.solve(mut tmpl, items, LayoutRect { width: -5.0, height: 10.0 }, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for negative width") },
+    }
+
+    // NaN/negative track dimension rejected
+    let mut bad_cols = Vec[TrackSize].with_capacity(1)
+    bad_cols.push(Dimension.Px(nan_f32))
+    let mut bad_rows = Vec[TrackSize].with_capacity(1)
+    bad_rows.push(Dimension.Px(f32_val(10.0)))
+    let mut bad_tmpl = GridTemplate { cols: move bad_cols, rows: move bad_rows }
+    let single: []GridItem = [make_item(1, 1, 1, 1, 0.0, 0.0)]
+    match grid.solve(mut bad_tmpl, single, LayoutRect { width: 100.0, height: 10.0 }, Style {}, 0) {
+        Err(.InvalidInput) => {},
+        _ => { assert_msg(false, "expected InvalidInput for NaN track") },
+    }
+
+    // Zero available space and gap exceeding available space -> non-negative 0px tracks
+    let big_gap = Style { column_gap: 50, row_gap: 50, gap: 50, overflow: Overflow.Visible }
+    grid.solve(mut tmpl, items, LayoutRect { width: 10.0, height: 0.0 }, big_gap, 0) catch {
+        assert_msg(false, "gap > available should still solve with 0-width fr tracks")
+        return
+    }
+    expect_rect(grid.rect_at(0), 0.0, 0.0, 0.0, 0.0, "zero-space col0")
+    let r_z1 = grid.rect_at(1) ?? { assert_msg(false, "missing zero-space col1"); return }
+    assert_msg(r_z1.width == 0.0 && r_z1.height == 0.0 && r_z1.x >= 0.0, "zero-space col1 non-negative")
+
+    // Extreme magnitude grow_tracks ULP convergence (must terminate immediately)
+    let mut big_cols = Vec[TrackSize].with_capacity(2)
+    big_cols.push(Dimension.MinMax(TrackMinimum.Px(f32_val(1.0e16)), TrackMaximum.Px(f32_val(1.0e16))))
+    big_cols.push(Dimension.Auto)
+    let mut big_rows = Vec[TrackSize].with_capacity(1)
+    big_rows.push(Dimension.Px(f32_val(10.0)))
+    let mut big_tmpl = GridTemplate { cols: move big_cols, rows: move big_rows }
+    let big_items: []GridItem = [make_item(1, 2, 1, 1, 1.0e16 + 100.0, 0.0)]
+    grid.solve(mut big_tmpl, big_items, LayoutRect { width: 2.0e16, height: 10.0 }, Style { column_gap: 0, row_gap: 0, gap: 0 }, 0) catch {
+        assert_msg(false, "large magnitude grow_tracks should terminate cleanly")
+        return
+    }
+    let r0 = grid.rect_at(0) ?? { assert_msg(false, "missing big rect"); return }
+    assert(r0.width >= 1.0e16)
+}
+
+@test("grid placement parser supports line/auto, auto/auto, and span/end")
+fn test_grid_placement_spec() {
+    let p1 = parse_grid_placement("2 / auto")
+    assert_msg(p1.ok && p1.placement.start == 2 && p1.placement.span == 1, "2 / auto")
+
+    let p2 = parse_grid_placement("auto / auto")
+    assert_msg(p2.ok && p2.placement.start == 0 && p2.placement.span == 1, "auto / auto")
+
+    let p3 = parse_grid_placement("span 2 / 5")
+    assert_msg(p3.ok && p3.placement.start == 3 && p3.placement.span == 2, "span 2 / 5")
+
+    let p4 = parse_grid_placement("span 3 / auto")
+    assert_msg(p4.ok && p4.placement.start == 0 && p4.placement.span == 3, "span 3 / auto")
+
+    let p5 = parse_grid_placement("span 5 / 3")
+    assert_msg(!p5.ok, "span 5 / 3 underflows 1-based line")
+
+    let p6 = parse_grid_placement("5 / 2")
+    assert_msg(p6.ok && p6.placement.start == 2 && p6.placement.span == 3, "5 / 2 swaps")
+}
+
+@test("flat flex tree incremental dirty subtree partial reflow")
+fn test_flat_flex_tree_dirty_reflow() {
+    let sections: i64 = 10
+    let per_sec: i64 = 10
+    let mut tree = FlatFlexTree.with_capacity(1 + sections + sections * per_sec)
+    let root = tree.add_node(-1, false, 0.0, Dimension.Auto, 0.0)
+    let mut target: i64 = -1
+    let mut sibling: i64 = -1
+    let mut other_leaf: i64 = -1
+    let mut s: i64 = 0
+    while s < sections {
+        let sec = tree.add_node(root, true, 0.0, Dimension.Px(f32_val(20.0)), 0.0)
+        let mut k: i64 = 0
+        while k < per_sec {
+            let dim = if k == 0 { Dimension.Px(f32_val(20.0)) } else { Dimension.Fr(f32_val(1.0)) }
+            let leaf = tree.add_node(sec, true, 0.0, dim, 0.0)
+            if s == 5 && k == 0 { target = leaf }
+            if s == 5 && k == 1 { sibling = leaf }
+            if s == 0 && k == 1 { other_leaf = leaf }
+            k += 1
+        }
+        s += 1
+    }
+
+    let bounds = LayoutRect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 }
+    tree.compute_layout(root, bounds) catch {
+        assert_msg(false, "initial flat tree layout failed")
+        return
+    }
+    assert_eq(tree.last_visited_nodes(), 111)
+    // (200 - 20) / 9 = 20.0
+    expect_rect(tree.rect_at(sibling), 20.0, 100.0, 20.0, 20.0, "initial sibling")
+    expect_rect(tree.rect_at(other_leaf), 20.0, 0.0, 20.0, 20.0, "initial other")
+
+    // Mutate only 1 leaf in section 5: 20px -> 110px => remaining 90 / 9 = 10px per sibling
+    tree.set_basis(target, Dimension.Px(f32_val(110.0)))
+    tree.compute_layout(root, bounds) catch {
+        assert_msg(false, "incremental dirty reflow failed")
+        return
+    }
+    // Visited only root + section 5 + its 10 children = 12 nodes (not 111!)
+    assert_eq(tree.last_visited_nodes(), 12)
+    expect_rect(tree.rect_at(target), 0.0, 100.0, 110.0, 20.0, "updated target")
+    expect_rect(tree.rect_at(sibling), 110.0, 100.0, 10.0, 20.0, "updated sibling")
+    // Clean section 0 remains intact
+    expect_rect(tree.rect_at(other_leaf), 20.0, 0.0, 20.0, 20.0, "clean section untouched")
+}
