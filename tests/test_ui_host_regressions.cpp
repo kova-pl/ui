@@ -31,7 +31,7 @@ OwnedBatch make_batch(const std::vector<KovaMountOp>& ops) {
 }
 KovaMountOp op_create(NodeId id, NodeId parent, PrimitiveKind prim = PrimitiveKind::View) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_CREATE_NODE; op.node_id = id; op.payload.create.primitive = static_cast<uint32_t>(prim); op.payload.create.placement = {parent, kNoNode}; return op; }
 KovaMountOp op_bounds(NodeId id, float x, float y, float w, float h, float bw = 0.0f) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_SET_BOUNDS; op.node_id = id; op.payload.bounds = {{x, y, w, h}, bw, 0}; return op; }
-KovaMountOp op_move(NodeId id, NodeId parent) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_MOVE_NODE; op.node_id = id; op.payload.move = {parent, kNoNode}; return op; }
+KovaMountOp op_move(NodeId id, NodeId parent, NodeId before = kNoNode) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_MOVE_NODE; op.node_id = id; op.payload.move = {parent, before}; return op; }
 KovaMountOp op_remove(NodeId id) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_REMOVE_NODE; op.node_id = id; return op; }
 KovaMountOp op_paint(NodeId id, uint32_t bg, uint32_t col, uint32_t bcol, float rad = 0.0f) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_SET_PAINT; op.node_id = id; op.payload.paint = {bg, col, bcol, 0, 0, rad}; return op; }
 KovaMountOp op_composite(NodeId id, float tx, float ty) { KovaMountOp op{}; op.opcode = KOVA_MOUNT_SET_COMPOSITE; op.node_id = id; op.payload.composite = {1, 0, 0, 1, tx, ty, 1, 0, 0}; return op; }
@@ -46,35 +46,38 @@ void test_finding1_same_batch_remove_and_move() {
         check(!gtk.contains(3) && !gtk.find_node(3).has_value(), "GTK4 zombie after SetBounds+RemoveNode");
         check(win.node(3) == nullptr, "Win32 zombie after SetBounds+RemoveNode");
     }
-    // (b) MoveNode(3->2) + RemoveNode(3) + RemoveNode(2)
+    // (b) Same-parent MoveNode(4 before 3 under 2) + RemoveNode(4) + RemoveNode(2)
     {
         Gtk4NativeHost gtk; Win32NativeHost win;
-        auto init = make_batch({op_create(1, kNoNode), op_create(2, 1), op_create(3, 1)});
+        auto init = make_batch({op_create(1, kNoNode), op_create(2, 1), op_create(3, 2), op_create(4, 2)});
         gtk.apply(init.view()); win.apply(init.view());
-        auto batch = make_batch({op_move(3, 2), op_remove(3), op_remove(2)});
+        auto batch = make_batch({op_move(4, 2, 3), op_remove(4), op_remove(2)});
         gtk.apply(batch.view()); win.apply(batch.view());
-        check(!gtk.contains(2) && !gtk.contains(3) && !gtk.find_node(2) && !gtk.find_node(3), "GTK4 zombie/crash");
-        check(win.node(2) == nullptr && win.node(3) == nullptr, "Win32 zombie after MoveNode+Remove(3,2)");
+        check(!gtk.contains(2) && !gtk.contains(3) && !gtk.contains(4) && !gtk.find_node(2) && !gtk.find_node(4), "GTK4 zombie/crash");
+        check(win.node(2) == nullptr && win.node(3) == nullptr && win.node(4) == nullptr, "Win32 zombie after MoveNode+Remove(4,2)");
     }
-    // (c) MoveNode(3->2) + MoveNode(3->4) + RemoveNode(2)
+    // (c) Same-parent MoveNode(3 before 2) + MoveNode(4 before 3) + RemoveNode(2)
     {
         Gtk4NativeHost gtk; Win32NativeHost win;
         auto init = make_batch({op_create(1, kNoNode), op_create(2, 1), op_create(3, 1), op_create(4, 1)});
         gtk.apply(init.view()); win.apply(init.view());
-        auto batch = make_batch({op_move(3, 2), op_move(3, 4), op_remove(2)});
+        auto batch = make_batch({op_move(3, 1, 2), op_move(4, 1, 3), op_remove(2)});
         gtk.apply(batch.view()); win.apply(batch.view());
-        check(gtk.contains(3) && !gtk.contains(2) && gtk.node(3).parent == 4, "GTK4 failed Move+Move+Remove");
-        check(win.node(3) && !win.node(2) && win.node(3)->parent == 4, "Win32 failed Move+Move+Remove");
+        const std::vector<NodeId> want{4, 3};
+        check(gtk.contains(3) && gtk.contains(4) && !gtk.contains(2) && gtk.children(1) == want, "GTK4 failed Move+Move+Remove");
+        check(win.node(3) && win.node(4) && !win.node(2) && win.node(3)->parent == 1 && win.node(4)->parent == 1, "Win32 failed Move+Move+Remove");
     }
 }
 #if defined(KOVA_HAVE_GTK4)
 std::shared_ptr<TextInputClient> make_client(std::function<void()> on_unmark, std::function<void()> on_replace) {
     auto c = std::make_shared<TextInputClient>();
+    auto marked = std::make_shared<bool>(true);
     c->replace_text = [fn = std::move(on_replace)](std::optional<Utf16Range>, std::u16string_view) { if (fn) fn(); };
-    c->set_marked_text = [fn = std::move(on_unmark)](std::optional<Utf16Range>, std::u16string_view, Utf16Range) { if (fn) fn(); };
-    c->unmark_text = c->insert_newline = c->delete_backward = c->delete_forward = []() {};
+    c->set_marked_text = [marked, fn = std::move(on_unmark)](std::optional<Utf16Range>, std::u16string_view t, Utf16Range) { if (fn) fn(); *marked = !t.empty(); };
+    c->unmark_text = [marked]() { *marked = false; };
+    c->insert_newline = c->delete_backward = c->delete_forward = []() {};
     c->selection = []() { return TextSelection{0, 0}; };
-    c->marked_range = []() -> std::optional<Utf16Range> { return Utf16Range{0, 1}; };
+    c->marked_range = [marked]() -> std::optional<Utf16Range> { return *marked ? std::optional<Utf16Range>(Utf16Range{0, 1}) : std::nullopt; };
     c->text_for_range = [](Utf16Range) { return std::u16string{}; };
     c->bounds_for_range = [](Utf16Range) -> std::optional<Rect> { return Rect{1, 2, 10, 12}; };
     c->character_index_at = [](TextPoint) -> std::optional<uint32_t> { return 0u; };
@@ -84,12 +87,12 @@ void test_finding2_3_6_gtk4_native() {
     Gtk4NativeHost host;
     if (!host.initialize_native()) return;
 
-    // FINDING-2: synchronous unbind + RemoveNode inside leave/cancel_composition and commit
+    // FINDING-2: synchronous unbind + RemoveNode inside leave/cancel_composition (no re-entrant double cancel) and commit
     host.apply(make_batch({
         op_create(1, kNoNode), op_create(2, 1, PrimitiveKind::Canvas), op_create(3, 1, PrimitiveKind::Canvas)}).view());
-    bool unbind_fired = false, commit_fired = false;
+    int unbind_calls = 0; bool commit_fired = false;
     check(host.bind_text_input(2, make_client([&]() {
-        unbind_fired = true; host.bind_text_input(2, nullptr); host.apply(make_batch({op_remove(2)}).view());
+        ++unbind_calls; host.bind_text_input(2, nullptr); host.apply(make_batch({op_remove(2)}).view());
     }, nullptr)), "bind_text_input(2) failed");
     GListModel* ctrls = gtk_widget_observe_controllers(host.native_widget(2));
     GtkEventControllerFocus* foc = nullptr;
@@ -101,7 +104,7 @@ void test_finding2_3_6_gtk4_native() {
     g_object_unref(ctrls);
     check(foc != nullptr, "focus controller missing");
     g_signal_emit_by_name(foc, "enter"); g_signal_emit_by_name(foc, "leave");
-    check(unbind_fired && !host.contains(2), "leave did not trigger synchronous unbind+remove");
+    check(unbind_calls == 1 && !host.contains(2), "leave did not trigger single non-reentrant unbind+remove");
 
     check(host.bind_text_input(3, make_client(nullptr, [&]() {
         commit_fired = true; host.bind_text_input(3, nullptr);
@@ -109,34 +112,34 @@ void test_finding2_3_6_gtk4_native() {
     g_signal_emit_by_name(host.native_input_context(3), "commit", "a");
     check(commit_fired, "commit callback did not fire");
 
-    // FINDING-3: cross-parent reparenting + composite transform preservation (first & non-first child)
+    // FINDING-3: same-parent MoveNode reorder + composite transform preservation (non-first & first child)
     host.apply(make_batch({
-        op_create(10, 1), op_create(11, 1), op_create(12, 10),
+        op_create(10, 1), op_create(12, 10), op_create(13, 10),
         op_bounds(12, 10, 20, 50, 30), op_composite(12, 17, 29)}).view());
-    host.apply(make_batch({op_move(12, 11)}).view());
+    host.apply(make_batch({op_move(12, 10)}).view());
     GtkWidget* c_mount = gtk_widget_get_parent(host.native_widget(12));
-    GtkWidget* b_surf = host.native_widget(11);
-    check(gtk_widget_get_parent(c_mount) == b_surf, "cross-parent move (first child) failed");
+    GtkWidget* s_mount = gtk_widget_get_parent(host.native_widget(13));
+    GtkWidget* p_surf = host.native_widget(10);
+    check(gtk_widget_get_parent(c_mount) == p_surf && gtk_widget_get_prev_sibling(c_mount) == s_mount, "same-parent move (non-first) failed");
     float dx = 0, dy = 0;
-    GskTransform* tf = gtk_fixed_get_child_transform(GTK_FIXED(b_surf), c_mount);
+    GskTransform* tf = gtk_fixed_get_child_transform(GTK_FIXED(p_surf), c_mount);
     check(tf != nullptr, "missing child transform after move");
     gsk_transform_to_translate(tf, &dx, &dy);
     check(std::fabs(dx - 27.0f) < 0.5f && std::fabs(dy - 49.0f) < 0.5f, "composite transform lost after move");
 
-    host.apply(make_batch({op_create(13, 11), op_move(12, 10)}).view());
-    host.apply(make_batch({op_move(12, 11)}).view());
-    check(gtk_widget_get_parent(c_mount) == b_surf, "cross-parent move (non-first child) failed");
-    tf = gtk_fixed_get_child_transform(GTK_FIXED(b_surf), c_mount);
+    host.apply(make_batch({op_move(12, 10, 13)}).view());
+    check(gtk_widget_get_parent(c_mount) == p_surf && gtk_widget_get_prev_sibling(c_mount) == nullptr, "same-parent move (first) failed");
+    tf = gtk_fixed_get_child_transform(GTK_FIXED(p_surf), c_mount);
     check(tf != nullptr, "missing child transform after 2nd move");
     gsk_transform_to_translate(tf, &dx, &dy);
     check(std::fabs(dx - 27.0f) < 0.5f && std::fabs(dy - 49.0f) < 0.5f, "composite transform lost after 2nd move");
-    // FINDING-3 (descendant of surface-less Canvas parent retains GskTransform across move)
-    host.apply(make_batch({op_create(20, 1), op_create(21, 1), op_create(22, 20, PrimitiveKind::Canvas),
+    // FINDING-3 (descendant of surface-less Canvas parent retains GskTransform across same-parent move)
+    host.apply(make_batch({op_create(20, 1), op_create(22, 20, PrimitiveKind::Canvas), op_create(23, 20),
         op_create(25, 22), op_bounds(25, 10, 20, 40, 30), op_composite(25, 17, 29)}).view());
-    host.apply(make_batch({op_move(22, 21)}).view());
+    host.apply(make_batch({op_move(22, 20)}).view());
     GtkWidget* d_mount = gtk_widget_get_parent(host.native_widget(25));
-    check(gtk_widget_get_parent(d_mount) == host.native_widget(21), "surface-less descendant reparent failed");
-    tf = gtk_fixed_get_child_transform(GTK_FIXED(host.native_widget(21)), d_mount);
+    check(gtk_widget_get_parent(d_mount) == host.native_widget(20), "surface-less descendant parent mismatch");
+    tf = gtk_fixed_get_child_transform(GTK_FIXED(host.native_widget(20)), d_mount);
     check(tf != nullptr, "missing descendant transform after move");
     gsk_transform_to_translate(tf, &dx, &dy);
     check(std::fabs(dx - 27.0f) < 0.5f && std::fabs(dy - 49.0f) < 0.5f, "descendant composite transform lost");
