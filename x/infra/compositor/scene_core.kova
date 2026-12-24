@@ -34,6 +34,9 @@ struct SceneStorage {
     cursors: PinnedBuffer[u32],
     scratch: PinnedBuffer[u64],
     ops: PinnedBuffer[RenderPassOpC],
+    traverse_stack: Vec[TraverseFrame],
+    order_scratch: Vec[u32],
+    non_overlay_scratch: Vec[u32],
 }
 
 // Exported entry points check for null. The host owns a live scene until
@@ -82,21 +85,16 @@ fn copy_scene_ids(ids: ScVec[u32], out_ids: usize, cap: u32) -> u32 {
 // Staged sparse overlay helpers for Phase 1 atomic validation
 // ---------------------------------------------------------------------------
 
-fn find_staged_idx(overlay: ScVec[StagedNode], id: u32) -> i64 {
-    let mut i: i64 = 0
-    while i < overlay.len() {
-        match overlay.get(i) {
-            Some(sn) => { if sn.id == id { return i } }
-            None => {}
-        }
-        i = i + 1
+fn find_staged_idx(staged_index: HashMap[u32, i64], id: u32) -> i64 {
+    match staged_index.get(id) {
+        Some(v) => { return v[0] }
+        None => { return -1 }
     }
-    return -1
 }
 
-fn staged_exists(st: SceneCoreRaw, overlay: ScVec[StagedNode], id: u32) -> bool {
+fn staged_exists(st: SceneCoreRaw, overlay: ScVec[StagedNode], staged_index: HashMap[u32, i64], id: u32) -> bool {
     if id == 0 { return false }
-    let idx = find_staged_idx(overlay, id)
+    let idx = find_staged_idx(staged_index, id)
     if idx >= 0 {
         match overlay.get(idx) {
             Some(sn) => { return !sn.removed }
@@ -106,8 +104,13 @@ fn staged_exists(st: SceneCoreRaw, overlay: ScVec[StagedNode], id: u32) -> bool 
     return map_lookup_slot(st, id) != 0
 }
 
-fn ensure_staged_node(st: SceneCoreRaw, overlay: ScVec[StagedNode], id: u32) -> (ScVec[StagedNode], i64) {
-    let idx = find_staged_idx(overlay, id)
+fn ensure_staged_node(
+    st: SceneCoreRaw,
+    overlay: ScVec[StagedNode],
+    mut staged_index: HashMap[u32, i64],
+    id: u32,
+) -> (ScVec[StagedNode], i64) {
+    let idx = find_staged_idx(staged_index, id)
     if idx >= 0 {
         return (overlay, idx)
     }
@@ -122,17 +125,23 @@ fn ensure_staged_node(st: SceneCoreRaw, overlay: ScVec[StagedNode], id: u32) -> 
     }
     let next_idx = overlay.len()
     overlay.push(sn)
+    staged_index.insert(id, next_idx)
     return (overlay, next_idx)
 }
 
 @io
-fn staged_mark_removed_subtree(st: SceneCoreRaw, mut overlay: ScVec[StagedNode], root_id: u32) -> ScVec[StagedNode] {
+fn staged_mark_removed_subtree(
+    st: SceneCoreRaw,
+    mut overlay: ScVec[StagedNode],
+    mut staged_index: HashMap[u32, i64],
+    root_id: u32,
+) -> ScVec[StagedNode] {
     let stack = ScVec[u32].new_in(overlay.pool())
     stack.push(root_id)
     while stack.len() > 0 {
         let cur = stack.pop() ?? 0
         if cur == 0 { continue }
-        let (ov2, idx) = ensure_staged_node(st, overlay, cur)
+        let (ov2, idx) = ensure_staged_node(st, overlay, mut staged_index, cur)
         overlay = ov2
         let mut sn = staged_at(overlay, idx)
         let kids = sn.children
@@ -149,11 +158,17 @@ fn staged_mark_removed_subtree(st: SceneCoreRaw, mut overlay: ScVec[StagedNode],
     return overlay
 }
 
-fn staged_is_ancestor(st: SceneCoreRaw, mut overlay: ScVec[StagedNode], ancestor: u32, mut cur: u32) -> (ScVec[StagedNode], bool) {
+fn staged_is_ancestor(
+    st: SceneCoreRaw,
+    mut overlay: ScVec[StagedNode],
+    mut staged_index: HashMap[u32, i64],
+    ancestor: u32,
+    mut cur: u32,
+) -> (ScVec[StagedNode], bool) {
     let mut steps: u32 = 0
     while cur != 0 && steps <= MAX_VIEW_DEPTH + 2 {
         if cur == ancestor { return (overlay, true) }
-        let (ov2, idx) = ensure_staged_node(st, overlay, cur)
+        let (ov2, idx) = ensure_staged_node(st, overlay, mut staged_index, cur)
         overlay = ov2
         let sn = staged_at(overlay, idx)
         cur = sn.parent
@@ -249,6 +264,14 @@ fn node_is_editing(st: SceneCoreRaw, n: HostSceneNode) -> bool {
 // Ordered children & RenderPass + 16x16 CSR spatial grid builder
 // ---------------------------------------------------------------------------
 
+fn node_paint_order(st: SceneCoreRaw, node_id: u32) -> u32 {
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let p = node_ptr_at(st.nodes, (slot - 1) as i64)
+    if builtin.addr(p) == 0 { return 0 }
+    return unsafe { (*p).paint_order }
+}
+
 fn ordered_children_ids(st: SceneCoreRaw, kids: ScVec[u32]) -> ScVec[u32] {
     let n = kids.len()
     if n <= 1 { return clone_vec_u32_in(kids, st.vec_pool_ptr) }
@@ -256,13 +279,9 @@ fn ordered_children_ids(st: SceneCoreRaw, kids: ScVec[u32]) -> ScVec[u32] {
     let mut i: i64 = 0
     while i < n {
         let cid = kids.get(i) ?? 0
-        let cslot = map_lookup_slot(st, cid)
-        if cslot != 0 {
-            let cn = node_at(st.nodes, (cslot - 1) as i64)
-            if cn.paint_order != 0 {
-                has_order = true
-                break
-            }
+        if node_paint_order(st, cid) != 0 {
+            has_order = true
+            break
         }
         i = i + 1
     }
@@ -272,13 +291,11 @@ fn ordered_children_ids(st: SceneCoreRaw, kids: ScVec[u32]) -> ScVec[u32] {
     let mut a: i64 = 1
     while a < n {
         let key_id = out.get(a) ?? 0
-        let key_slot = map_lookup_slot(st, key_id)
-        let key_ord = if key_slot != 0 { node_at(st.nodes, (key_slot - 1) as i64).paint_order } else { builtin.lossy_to[u32](0) }
+        let key_ord = node_paint_order(st, key_id)
         let mut b: i64 = a - 1
         while b >= 0 {
             let prev_id = out.get(b) ?? 0
-            let prev_slot = map_lookup_slot(st, prev_id)
-            let prev_ord = if prev_slot != 0 { node_at(st.nodes, (prev_slot - 1) as i64).paint_order } else { builtin.lossy_to[u32](0) }
+            let prev_ord = node_paint_order(st, prev_id)
             if prev_ord <= key_ord { break }
             let _ = out.set(b + 1, prev_id)
             b = b - 1
@@ -332,62 +349,68 @@ impl SceneStorage {
             opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
         }
 
-        // Explicit DFS stack pushing roots in reverse so pop visits in pre-order
-        let stack = ScVec[TraverseFrame].new_in(st.vec_pool_ptr)
+        // Explicit DFS stack reusing SceneStorage scratch buffers (zero per-frame heap allocs)
+        self.traverse_stack.clear()
         let mut ri: i64 = st.roots.len() - 1
         while ri >= 0 {
             let rid = st.roots.get(ri) ?? 0
             if rid != 0 {
-                stack.push(TraverseFrame { node_id: rid, origin: init_origin, clip: vp })
+                self.traverse_stack.push(TraverseFrame { node_id: rid, origin: init_origin, clip: vp })
             }
             ri = ri - 1
         }
 
-        while stack.len() > 0 {
-            let fr = (stack.pop() ?? TraverseFrame { node_id: 0, origin: init_origin, clip: vp })
+        while self.traverse_stack.len() > 0 {
+            let fr = (self.traverse_stack.pop() ?? TraverseFrame { node_id: 0, origin: init_origin, clip: vp })
             let slot = map_lookup_slot(st, fr.node_id)
             if slot == 0 { continue }
-            let node = node_at(st.nodes, (slot - 1) as i64)
-            let mut local = node.presented_comp
-            local.tx = local.tx + node.bounds.x
-            local.ty = local.ty + node.bounds.y
+            let np = node_ptr_at(st.nodes, (slot - 1) as i64)
+            if builtin.addr(np) == 0 { continue }
+            let mut local = unsafe { (*np).presented_comp }
+            let nbounds = unsafe { (*np).bounds }
+            local.tx = local.tx + nbounds.x
+            local.ty = local.ty + nbounds.y
             local.opacity = clamp_f32(local.opacity, 0.0, 1.0)
             let world = combine_composite(fr.origin, local)
-            let area = SceneRectC { x: 0.0, y: 0.0, w: node.bounds.w, h: node.bounds.h }
+            let area = SceneRectC { x: 0.0, y: 0.0, w: nbounds.w, h: nbounds.h }
             let rect = transform_rect(area, world)
             if !valid_rect_impl(rect) || world.opacity <= 0.0 || fr.clip.w <= 0.0 || fr.clip.h <= 0.0 {
                 continue
             }
             let vis = intersect_rect(fr.clip, rect)
             let is_vis: u8 = if vis.w > 0.0 && vis.h > 0.0 { 1 } else { 0 }
+            let node_id = unsafe { (*np).id }
+            let node_prim = unsafe { (*np).primitive }
 
             let op = RenderPassOpC {
-                node_id: node.id,
-                parent_id: node.parent,
-                primitive: node.primitive,
-                role: node.role,
-                repaint_layer: if node.repaint_layer { 1 } else { 0 },
+                node_id: node_id,
+                parent_id: unsafe { (*np).parent },
+                primitive: node_prim,
+                role: unsafe { (*np).role },
+                repaint_layer: if unsafe { (*np).repaint_layer } { 1 } else { 0 },
                 visible: is_vis,
-                border_width: node.border_width,
+                border_width: unsafe { (*np).border_width },
                 world_bounds: rect,
                 clip_rect: fr.clip,
                 local_bounds: area,
                 world_transform: world,
-                paint: node.paint,
-                font_token: node.font_token,
-                font_size: node.font_size,
-                text_len: node.text_len,
-                text_utf8: node.text_ptr,
-                spans: node.spans_ptr,
-                span_count: node.span_count,
+                paint: unsafe { (*np).paint },
+                font_token: unsafe { (*np).font_token },
+                font_size: unsafe { (*np).font_size },
+                text_len: unsafe { (*np).text_len },
+                text_utf8: unsafe { (*np).text_ptr },
+                spans: unsafe { (*np).spans_ptr },
+                span_count: unsafe { (*np).span_count },
                 pad0: 0,
             }
             self.ops.push(op)
-            st.pass_node_ids.push(node.id)
+            st.pass_node_ids.push(node_id)
             st.pass_ops_len = st.pass_ops_len + 1
 
-            let node_clips = clips_children(node.primitive)
-            if node.children.len() > 0 && (!node_clips || is_vis != 0) {
+            let kids = unsafe { (*np).children }
+            let nkids = kids.len()
+            let node_clips = clips_children(node_prim)
+            if nkids > 0 && (!node_clips || is_vis != 0) {
                 let child_clip = if node_clips { vis } else { fr.clip }
                 let scroll_comp = SceneCompositeC {
                     a: 1.0, b: 0.0, c: 0.0, d: 1.0,
@@ -395,37 +418,73 @@ impl SceneStorage {
                     opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
                 }
                 let scrolled = combine_composite(world, scroll_comp)
-                let ord = ordered_children_ids(st, node.children)
 
-                // Push overlays first onto LIFO stack so they run AFTER non-overlay siblings!
-                let mut ci: i64 = ord.len() - 1
+                // Check paint_order in-place without cloning when nkids <= 1 or all paint_order == 0
+                let mut has_order = false
+                if nkids > 1 {
+                    let mut oi: i64 = 0
+                    while oi < nkids {
+                        let cid = kids.get(oi) ?? 0
+                        if node_paint_order(st, cid) != 0 {
+                            has_order = true
+                            break
+                        }
+                        oi = oi + 1
+                    }
+                }
+                if has_order {
+                    self.order_scratch.clear()
+                    let mut oi: i64 = 0
+                    while oi < nkids {
+                        self.order_scratch.push(kids.get(oi) ?? 0)
+                        oi = oi + 1
+                    }
+                    // Stable insertion sort by paint_order
+                    let mut a: i64 = 1
+                    while a < nkids {
+                        let key_id = self.order_scratch[a]
+                        let key_ord = node_paint_order(st, key_id)
+                        let mut b: i64 = a - 1
+                        while b >= 0 {
+                            let prev_id = self.order_scratch[b]
+                            let prev_ord = node_paint_order(st, prev_id)
+                            if prev_ord <= key_ord { break }
+                            let _ = self.order_scratch.set(b + 1, prev_id)
+                            b = b - 1
+                        }
+                        let _ = self.order_scratch.set(b + 1, key_id)
+                        a = a + 1
+                    }
+                }
+
+                // Single reverse pass: push overlays directly onto LIFO stack (so they run AFTER non-overlay siblings)
+                // and collect non-overlays in non_overlay_scratch, then push non-overlays in order.
+                self.non_overlay_scratch.clear()
+                let mut ci: i64 = nkids - 1
                 while ci >= 0 {
-                    let cid = ord.get(ci) ?? 0
+                    let cid = if has_order { self.order_scratch[ci] } else { kids.get(ci) ?? 0 }
                     let cslot = map_lookup_slot(st, cid)
                     if cslot != 0 {
-                        let cn = node_at(st.nodes, (cslot - 1) as i64)
-                        if cn.primitive == PRIM_OVERLAY {
-                            stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                        let cp = node_ptr_at(st.nodes, (cslot - 1) as i64)
+                        if builtin.addr(cp) != 0 {
+                            if unsafe { (*cp).primitive } == PRIM_OVERLAY {
+                                self.traverse_stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                            } else {
+                                self.non_overlay_scratch.push(cid)
+                            }
                         }
                     }
                     ci = ci - 1
                 }
-                ci = ord.len() - 1
-                while ci >= 0 {
-                    let cid = ord.get(ci) ?? 0
-                    let cslot = map_lookup_slot(st, cid)
-                    if cslot != 0 {
-                        let cn = node_at(st.nodes, (cslot - 1) as i64)
-                        if cn.primitive != PRIM_OVERLAY {
-                            stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
-                        }
-                    }
-                    ci = ci - 1
+                let mut ni: i64 = 0
+                let nlen = self.non_overlay_scratch.len()
+                while ni < nlen {
+                    let cid = self.non_overlay_scratch[ni]
+                    self.traverse_stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                    ni = ni + 1
                 }
-                ord.free()
             }
         }
-        stack.free()
 
         st.pass_ops_ptr = self.ops.ptr_addr()
         st.pass_ops_cap = builtin.lossy_to[u32](self.ops.capacity())
@@ -640,6 +699,9 @@ pub fn kova_scene_create(flags: u32) -> usize {
             cursors: move cursors,
             scratch: move scratch,
             ops: PinnedBuffer[RenderPassOpC].new(),
+            traverse_stack: Vec[TraverseFrame].new(),
+            order_scratch: Vec[u32].new(),
+            non_overlay_scratch: Vec[u32].new(),
         }
     }
     return raw_ptr
@@ -668,6 +730,9 @@ impl SceneStorage {
             p += 1
         }
         self.ops.clear()
+        self.traverse_stack.clear()
+        self.order_scratch.clear()
+        self.non_overlay_scratch.clear()
         sc_pool_free_all(st.vec_pool_ptr)
         let vpool = st.vec_pool_ptr
         st.live_count = 0
@@ -725,6 +790,7 @@ pub fn kova_scene_dirty_tier_for_opcode(opcode: u8) -> i32 {
 @io
 fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize, op_count: u32, table_off: usize, staged_pool: usize) -> i32 {
     let mut overlay = ScVec[StagedNode].new_in(staged_pool)
+    let mut staged_index = HashMap[u32, i64].new()
     let mut staged_roots = clone_vec_u32_in(st.roots, staged_pool)
     let single_root = (st.flags & SCENE_FLAG_SINGLE_ROOT) != 0
 
@@ -736,7 +802,12 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
         if id == 0 { return SCENE_ERR_INVALID }
 
         if opcode == OP_CREATE_NODE {
-            if staged_exists(st, overlay, id) { return SCENE_ERR_INVALID }
+            let existing_idx = find_staged_idx(staged_index, id)
+            if existing_idx >= 0 {
+                if !staged_at(overlay, existing_idx).removed { return SCENE_ERR_INVALID }
+            } else if map_lookup_slot(st, id) != 0 {
+                return SCENE_ERR_INVALID
+            }
             let parent = read_le32(bytes, op_off.wrapping_add(8))
             let before = read_le32(bytes, op_off.wrapping_add(12))
             if id == parent { return SCENE_ERR_CYCLE }
@@ -768,9 +839,24 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
                 }
                 staged_roots = vec_insert_before_u32(staged_roots, id, before)
             } else {
-                if !staged_exists(st, overlay, parent) { return SCENE_ERR_NOT_FOUND }
-                let (ov2, pidx) = ensure_staged_node(st, overlay, parent)
-                overlay = ov2
+                let mut pidx = find_staged_idx(staged_index, parent)
+                if pidx >= 0 {
+                    if staged_at(overlay, pidx).removed { return SCENE_ERR_NOT_FOUND }
+                } else {
+                    let pslot = map_lookup_slot(st, parent)
+                    if pslot == 0 { return SCENE_ERR_NOT_FOUND }
+                    let pbase = node_at(st.nodes, (pslot - 1) as i64)
+                    let psn_init = StagedNode {
+                        id: parent,
+                        parent: pbase.parent,
+                        depth: pbase.depth,
+                        removed: false,
+                        children: clone_vec_u32_in(pbase.children, overlay.pool()),
+                    }
+                    pidx = overlay.len()
+                    overlay.push(psn_init)
+                    staged_index.insert(parent, pidx)
+                }
                 let mut psn = staged_at(overlay, pidx)
                 depth = psn.depth + 1
                 if depth > MAX_VIEW_DEPTH { return SCENE_ERR_DEPTH }
@@ -781,43 +867,44 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
                 let _ = overlay.set(pidx, psn)
             }
 
-            let existing_idx = find_staged_idx(overlay, id)
             let created_sn = StagedNode {
                 id: id, parent: parent, depth: depth, removed: false, children: ScVec[u32].new_in(staged_pool),
             }
             if existing_idx >= 0 {
                 let _ = overlay.set(existing_idx, created_sn)
             } else {
+                let new_idx = overlay.len()
                 overlay.push(created_sn)
+                staged_index.insert(id, new_idx)
             }
         } else if opcode == OP_REMOVE_NODE {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
-            let (ov2, idx) = ensure_staged_node(st, overlay, id)
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
+            let (ov2, idx) = ensure_staged_node(st, overlay, mut staged_index, id)
             overlay = ov2
             let sn = staged_at(overlay, idx)
             if sn.parent == 0 {
                 staged_roots = vec_remove_u32(staged_roots, id)
             } else {
-                let (ov3, pidx) = ensure_staged_node(st, overlay, sn.parent)
+                let (ov3, pidx) = ensure_staged_node(st, overlay, mut staged_index, sn.parent)
                 overlay = ov3
                 let mut psn = staged_at(overlay, pidx)
                 psn.children = vec_remove_u32(psn.children, id)
                 let _ = overlay.set(pidx, psn)
             }
-            overlay = staged_mark_removed_subtree(st, overlay, id)
+            overlay = staged_mark_removed_subtree(st, overlay, mut staged_index, id)
         } else if opcode == OP_MOVE_NODE {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let parent = read_le32(bytes, op_off.wrapping_add(8))
             let before = read_le32(bytes, op_off.wrapping_add(12))
             if parent == 0 || id == before || id == parent { return SCENE_ERR_INVALID }
-            let (ov2, idx) = ensure_staged_node(st, overlay, id)
+            let (ov2, idx) = ensure_staged_node(st, overlay, mut staged_index, id)
             overlay = ov2
             let sn = staged_at(overlay, idx)
             if sn.parent != parent { return SCENE_ERR_INVALID }
-            let (ov_cyc, is_cyc) = staged_is_ancestor(st, overlay, id, parent)
+            let (ov_cyc, is_cyc) = staged_is_ancestor(st, overlay, mut staged_index, id, parent)
             overlay = ov_cyc
             if is_cyc { return SCENE_ERR_CYCLE }
-            let (ov3, pidx) = ensure_staged_node(st, overlay, parent)
+            let (ov3, pidx) = ensure_staged_node(st, overlay, mut staged_index, parent)
             overlay = ov3
             let mut psn = staged_at(overlay, pidx)
             if before != 0 && !vec_contains_u32(psn.children, before) {
@@ -827,7 +914,7 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
             psn.children = vec_insert_before_u32(psn.children, id, before)
             let _ = overlay.set(pidx, psn)
         } else if opcode == OP_SET_COMPOSITE {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let c = SceneCompositeC {
                 a: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
                 b: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
@@ -841,11 +928,11 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
             }
             if !valid_composite_impl(c) { return SCENE_ERR_INVALID }
         } else if opcode == OP_SET_PAINT {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let radius = read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr)
             if !is_finite_f32(radius) || radius < 0.0 { return SCENE_ERR_INVALID }
         } else if opcode == OP_SET_BOUNDS {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let r = SceneRectC {
                 x: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
                 y: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
@@ -855,7 +942,7 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
             let bw = read_f32(bytes, op_off.wrapping_add(24), st.scratch_ptr)
             if !valid_rect_impl(r) || !is_finite_f32(bw) || bw < 0.0 { return SCENE_ERR_INVALID }
         } else if opcode == OP_SET_TEXT {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let t_end = read_le32(bytes, op_off.wrapping_add(8))
             let t_len = read_le32(bytes, op_off.wrapping_add(12))
             let fsize = read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr)
@@ -863,16 +950,16 @@ fn validate_mount_batch_phase1_inner(st: SceneCoreRaw, bytes: usize, len: usize,
                 return SCENE_ERR_INVALID
             }
         } else if opcode == OP_SET_REPAINT_LAYER {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let flag = read_le32(bytes, op_off.wrapping_add(8))
             if flag > 1 { return SCENE_ERR_INVALID }
         } else if opcode == OP_SET_NAME {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let n_end = read_le32(bytes, op_off.wrapping_add(8))
             let n_len = read_le32(bytes, op_off.wrapping_add(12))
             if !validate_string_slice(n_end, n_len, len, table_off) { return SCENE_ERR_INVALID }
         } else if opcode == OP_SET_TEXT_SPANS {
-            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            if !staged_exists(st, overlay, staged_index, id) { return SCENE_ERR_NOT_FOUND }
             let s_end = read_le32(bytes, op_off.wrapping_add(8))
             let s_cnt = read_le32(bytes, op_off.wrapping_add(12))
             if !validate_spans_slice(s_end, s_cnt, len, table_off) { return SCENE_ERR_INVALID }
