@@ -69,9 +69,9 @@ void emit_draw(cairo_t* cr, bool stroke, const Paint& pt, const Shadow4& sh, con
     if (bmp_pat && bmp_m) { cairo_matrix_t cur; cairo_get_matrix(cr, &cur);
         cairo_set_matrix(cr, bmp_m); cairo_set_source(cr, const_cast<cairo_pattern_t*>(bmp_pat)); cairo_set_matrix(cr, &cur);
     } else set_paint(cr, pt); do_op(); }
-void unpremul_to_rgba(const uint8_t* bgra, int src_stride, uint8_t* rgba, uint32_t dst_stride, int x0, int y0, int x1, int y1) {
-    for (int y = y0; y < y1; ++y) { const auto* srow = reinterpret_cast<const uint32_t*>(bgra + size_t(y) * src_stride);
-        uint8_t* drow = rgba + size_t(y) * dst_stride; for (int x = x0; x < x1; ++x) { const uint32_t px = srow[x], a = px >> 24;
+void unpremul_to_rgba(const uint8_t* bgra, int src_stride, uint8_t* rgba, uint32_t dst_stride, int x0, int y0, int x1, int y1, int bx0, int by0) {
+    for (int y = y0; y < y1; ++y) { const auto* srow = reinterpret_cast<const uint32_t*>(bgra + size_t(y - by0) * src_stride);
+        uint8_t* drow = rgba + size_t(y) * dst_stride; for (int x = x0; x < x1; ++x) { const uint32_t px = srow[x - bx0], a = px >> 24;
             uint8_t* d = drow + size_t(x) * 4u; if (a == 0) { d[0] = d[1] = d[2] = d[3] = 0; }
             else if (a == 255) { d[0] = (px >> 16) & 0xff; d[1] = (px >> 8) & 0xff; d[2] = px & 0xff; d[3] = 255; } else {
                 d[0] = uint8_t(std::min(255u, (((px >> 16) & 0xffu) * 255u + a / 2u) / a));
@@ -91,22 +91,29 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) try {
     if (!rgba || !width || !height || width > uint32_t(INT32_MAX) || height > uint32_t(INT32_MAX) || width > stride / 4u || (!tape_bytes && tape_len > 0) || (!anim_slots && slot_count > 0) || (!clip_rects && clip_count > 0)) return false;
-    ScopedRef<cairo_surface_t*, cairo_surface_destroy> surf(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(width), int(height)));
+    auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
+    int bx0 = 0, by0 = 0, bx1 = int(width), by1 = int(height); bool all_int_clips = true;
+    if (clip_rects && clip_count > 0) { bx0 = int(width); by0 = int(height); bx1 = 0; by1 = 0;
+        for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+            if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
+            const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
+            if (x1 > x0 && y1 > y0) { bx0 = std::min(bx0, x0); by0 = std::min(by0, y0); bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
+                if (std::floor(double(c.x)) != double(c.x) || std::floor(double(c.y)) != double(c.y) || std::floor(x_end) != x_end || std::floor(y_end) != y_end) all_int_clips = false; } }
+        if (bx1 <= bx0 || by1 <= by0) return true; }
+    const uint32_t sw = uint32_t(bx1 - bx0), sh = uint32_t(by1 - by0);
+    ScopedRef<cairo_surface_t*, cairo_surface_destroy> surf(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(sw), int(sh)));
     const int cstride = surf ? cairo_image_surface_get_stride(surf.ref) : 0; uint8_t* cdata = surf ? cairo_image_surface_get_data(surf.ref) : nullptr;
-    if (!surf || cairo_surface_status(surf.ref) != CAIRO_STATUS_SUCCESS || !cdata || cstride < 0 || uint32_t(cstride) < width * 4u) return false;
-    premul_from_rgba(rgba, stride, cdata, cstride, width, height); cairo_surface_mark_dirty(surf.ref);
+    if (!surf || cairo_surface_status(surf.ref) != CAIRO_STATUS_SUCCESS || !cdata || cstride < 0 || uint32_t(cstride) < sw * 4u) return false;
+    if (!clear_clips || !all_int_clips) { premul_from_rgba(rgba + size_t(by0) * stride + size_t(bx0) * 4u, stride, cdata, cstride, sw, sh); cairo_surface_mark_dirty(surf.ref); }
+    cairo_surface_set_device_offset(surf.ref, -double(bx0), -double(by0));
     ScopedRef<cairo_t*, cairo_destroy> cr(cairo_create(surf.ref));
     if (!cr || cairo_status(cr.ref) != CAIRO_STATUS_SUCCESS) return false;
     cairo_set_tolerance(cr.ref, 0.01);
     if (clip_rects && clip_count > 0) { cairo_new_path(cr.ref);
-        for (size_t i = 0; i < clip_count; ++i) {
-            const auto& c = clip_rects[i];
-            const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
-            if (c.w > 0 && c.h > 0 && std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(x_end) && std::isfinite(y_end))
-                cairo_rectangle(cr.ref, c.x, c.y, c.w, c.h);
-        }
+        for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+            if (c.w > 0 && c.h > 0 && std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(x_end) && std::isfinite(y_end)) cairo_rectangle(cr.ref, c.x, c.y, c.w, c.h); }
         cairo_clip(cr.ref); }
-    if (clear_clips) { cairo_save(cr.ref); cairo_set_operator(cr.ref, CAIRO_OPERATOR_CLEAR); cairo_paint(cr.ref); cairo_restore(cr.ref); }
+    if (clear_clips && !all_int_clips) { cairo_save(cr.ref); cairo_set_operator(cr.ref, CAIRO_OPERATOR_CLEAR); cairo_paint(cr.ref); cairo_restore(cr.ref); }
     ReplayState st; Cursor cur; cairo_get_matrix(cr.ref, &st.m); cairo_set_line_width(cr.ref, 1.0); std::vector<ReplayState> stack;
     struct MaskFrame { ReplayState saved; Paint pt; size_t depth; }; std::vector<MaskFrame> masks; Paint* active_grad = nullptr;
     constexpr uint8_t kArity[31] = {0,2,2,4,6,5,7,4,5,0,0,0,2,1,2,6,4,4,1,5,7,5,7,1,1,0,3,6,4,4,0};
@@ -258,15 +265,11 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             break; } default: ok = false; break; } }
     if (!masks.empty() || cairo_status(cr.ref) != CAIRO_STATUS_SUCCESS || cairo_surface_status(surf.ref) != CAIRO_STATUS_SUCCESS) ok = false;
     cairo_surface_flush(surf.ref); if (ok) { if (clip_rects && clip_count > 0) {
-            auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
-            for (size_t i = 0; i < clip_count; ++i) {
-                const auto& c = clip_rects[i];
-                const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+            for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
                 if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
-                const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height);
-                const int x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
-                if (x1 > x0 && y1 > y0) unpremul_to_rgba(cdata, cstride, rgba, stride, x0, y0, x1, y1); }
-        } else unpremul_to_rgba(cdata, cstride, rgba, stride, 0, 0, int(width), int(height)); }
+                const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
+                if (x1 > x0 && y1 > y0) unpremul_to_rgba(cdata, cstride, rgba, stride, x0, y0, x1, y1, bx0, by0); }
+        } else unpremul_to_rgba(cdata, cstride, rgba, stride, 0, 0, int(width), int(height), 0, 0); }
     return ok;
 } catch (...) { return false; }
 #endif

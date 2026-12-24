@@ -85,11 +85,11 @@ void premul_rgba(const uint8_t* src, uint32_t s_str, uint8_t* dst, uint32_t w, u
             const uint8_t* p = sr + x * 4u; const uint32_t a = p[3];
             dr[x * 4 + 0] = uint8_t((p[0] * a + 127u) / 255u); dr[x * 4 + 1] = uint8_t((p[1] * a + 127u) / 255u);
             dr[x * 4 + 2] = uint8_t((p[2] * a + 127u) / 255u); dr[x * 4 + 3] = uint8_t(a); } } }
-void unpremul_rgba(const uint8_t* src, uint8_t* dst, uint32_t d_str, uint32_t w, int x0, int y0, int x1, int y1) {
+void unpremul_rgba(const uint8_t* src, uint8_t* dst, uint32_t d_str, uint32_t w, int x0, int y0, int x1, int y1, int bx0, int by0) {
     for (int y = y0; y < y1; ++y) {
-        const uint8_t* sr = src + size_t(y) * w * 4u; uint8_t* dr = dst + size_t(y) * d_str;
+        const uint8_t* sr = src + size_t(y - by0) * w * 4u; uint8_t* dr = dst + size_t(y) * d_str;
         for (int x = x0; x < x1; ++x) {
-            const uint8_t* p = sr + x * 4u; const uint32_t a = p[3]; uint8_t* d = dr + x * 4u;
+            const uint8_t* p = sr + size_t(x - bx0) * 4u; const uint32_t a = p[3]; uint8_t* d = dr + x * 4u;
             if (a == 255) { std::memcpy(d, p, 4); continue; }
             d[3] = uint8_t(a);
             for (int c = 0; c < 3; ++c) d[c] = a ? uint8_t(std::min(255u, (p[c] * 255u + a / 2u) / a)) : 0;
@@ -99,26 +99,25 @@ void unpremul_rgba(const uint8_t* src, uint8_t* dst, uint32_t d_str, uint32_t w,
 bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
-    std::unique_ptr<uint8_t[]> pm(new (std::nothrow) uint8_t[size_t(width) * height * 4u]());
-    if (!pm) return false;
-    premul_rgba(rgba, stride, pm.get(), width, height);
-    ScopedRef<CGColorSpaceRef, CGColorSpaceRelease> cs(CGColorSpaceCreateDeviceRGB());
-    if (!cs) return false;
-    ScopedRef<CGContextRef, CGContextRelease> ctx(CGBitmapContextCreate(pm.get(), width, height, 8, size_t(width) * 4u, cs.ref, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
-    if (!ctx) return false;
-    CGContextTranslateCTM(ctx.ref, 0, height); CGContextScaleCTM(ctx.ref, 1, -1);
-    if (clip_rects && clip_count > 0) {
-        std::vector<CGRect> rs; rs.reserve(clip_count);
-        for (size_t i = 0; i < clip_count; ++i) {
-            const auto& c = clip_rects[i];
-            const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
-            if (c.w > 0 && c.h > 0 && std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(x_end) && std::isfinite(y_end))
-                rs.push_back(CGRectMake(c.x, c.y, c.w, c.h));
-        }
-        if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size());
-        else CGContextClipToRect(ctx.ref, CGRectZero);
-    }
-    if (clear_clips) CGContextClearRect(ctx.ref, CGRectMake(0, 0, width, height));
+    auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
+    int bx0 = 0, by0 = 0, bx1 = int(width), by1 = int(height); bool all_int_clips = true;
+    std::vector<CGRect> rs;
+    if (clip_rects && clip_count > 0) { bx0 = int(width); by0 = int(height); bx1 = 0; by1 = 0; rs.reserve(clip_count);
+        for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+            if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
+            rs.push_back(CGRectMake(c.x, c.y, c.w, c.h));
+            const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
+            if (x1 > x0 && y1 > y0) { bx0 = std::min(bx0, x0); by0 = std::min(by0, y0); bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
+                if (std::floor(double(c.x)) != double(c.x) || std::floor(double(c.y)) != double(c.y) || std::floor(x_end) != x_end || std::floor(y_end) != y_end) all_int_clips = false; } }
+        if (bx1 <= bx0 || by1 <= by0) return true; }
+    const uint32_t sw = uint32_t(bx1 - bx0), sh = uint32_t(by1 - by0);
+    std::unique_ptr<uint8_t[]> pm(new (std::nothrow) uint8_t[size_t(sw) * sh * 4u]()); if (!pm) return false;
+    if (!clear_clips || !all_int_clips) premul_rgba(rgba + size_t(by0) * stride + size_t(bx0) * 4u, stride, pm.get(), sw, sh);
+    ScopedRef<CGColorSpaceRef, CGColorSpaceRelease> cs(CGColorSpaceCreateDeviceRGB()); if (!cs) return false;
+    ScopedRef<CGContextRef, CGContextRelease> ctx(CGBitmapContextCreate(pm.get(), sw, sh, 8, size_t(sw) * 4u, cs.ref, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)); if (!ctx) return false;
+    CGContextTranslateCTM(ctx.ref, 0, sh); CGContextScaleCTM(ctx.ref, 1, -1); CGContextTranslateCTM(ctx.ref, -CGFloat(bx0), -CGFloat(by0));
+    if (clip_rects && clip_count > 0) { if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size()); else CGContextClipToRect(ctx.ref, CGRectZero); }
+    if (clear_clips && !all_int_clips) CGContextClearRect(ctx.ref, CGRectMake(bx0, by0, sw, sh));
     ScopedRef<CGMutablePathRef, CGPathRelease> path(CGPathCreateMutable());
     if (!path) return false;
     State st; std::vector<State> stk; Paint* agrad = nullptr;
@@ -239,19 +238,12 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
         }
     }
     if (!masks.empty()) ok = false;
-    if (ok) {
-        if (clip_rects && clip_count > 0) {
-            auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
-            for (size_t i = 0; i < clip_count; ++i) {
-                const auto& c = clip_rects[i];
-                const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
+    if (ok) { if (clip_rects && clip_count > 0) {
+            for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
                 if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
-                const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height);
-                const int x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
-                if (x1 > x0 && y1 > y0) unpremul_rgba(pm.get(), rgba, stride, width, x0, y0, x1, y1);
-            }
-        } else unpremul_rgba(pm.get(), rgba, stride, width, 0, 0, int(width), int(height));
-    }
+                const int x0 = clamp_i(std::floor(double(c.x)), width), y0 = clamp_i(std::floor(double(c.y)), height), x1 = clamp_i(std::ceil(x_end), width), y1 = clamp_i(std::ceil(y_end), height);
+                if (x1 > x0 && y1 > y0) unpremul_rgba(pm.get(), rgba, stride, sw, x0, y0, x1, y1, bx0, by0); }
+        } else unpremul_rgba(pm.get(), rgba, stride, sw, 0, 0, int(width), int(height), 0, 0); }
     return ok;
 }
 } // namespace
