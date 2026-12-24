@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -394,7 +395,7 @@ struct WinShellGlobals {
     std::mutex watch_mu;
     kova_appearance_callback_t appearance_cb = nullptr;
     void* appearance_user_data = nullptr;
-    HANDLE stop_event = nullptr;
+    std::shared_ptr<void> stop_event;
     std::thread watch_thread;
     std::atomic<uint32_t> last_appearance{KOVA_APPEARANCE_LIGHT};
 };
@@ -566,7 +567,7 @@ BOOL CALLBACK enum_monitors_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
     }
 }
 
-void appearance_watch_loop(HANDLE stop_event) noexcept {
+void appearance_watch_loop(std::shared_ptr<void> stop_event) noexcept {
     HKEY pers_key = nullptr;
     HKEY hc_key = nullptr;
     HANDLE pers_event = nullptr;
@@ -600,7 +601,7 @@ void appearance_watch_loop(HANDLE stop_event) noexcept {
             }
         }
 
-        HANDLE handles[3] = {stop_event, pers_event, hc_event};
+        HANDLE handles[3] = {static_cast<HANDLE>(stop_event.get()), pers_event, hc_event};
         DWORD handle_count = (hc_key != nullptr && hc_event != nullptr) ? 3u : 2u;
 
         bool arm_pers = true;
@@ -933,71 +934,58 @@ uint32_t kova_desktop_shell_get_appearance(void) {
 
 void kova_desktop_shell_stop_appearance_watch(void);
 
-int32_t kova_desktop_shell_start_appearance_watch(
-    kova_appearance_callback_t cb,
-    void* user_data) {
+int32_t kova_desktop_shell_start_appearance_watch(kova_appearance_callback_t cb, void* user_data) {
     try {
-        if (cb == nullptr) {
-            return KOVA_SHELL_ERR_INVALID_ARG;
-        }
+        if (cb == nullptr) return KOVA_SHELL_ERR_INVALID_ARG;
 #ifdef _WIN32
-        kova_desktop_shell_stop_appearance_watch();
         auto& g = globals();
-        std::lock_guard<std::mutex> lock(g.watch_mu);
-        HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (stop_ev == nullptr) {
-            return KOVA_SHELL_ERR_OS_FAILURE;
+        std::unique_lock<std::mutex> lock(g.watch_mu);
+        while (g.watch_thread.joinable()) {
+            auto old_ev = std::move(g.stop_event);
+            g.appearance_cb = nullptr; g.appearance_user_data = nullptr;
+            if (old_ev) SetEvent(static_cast<HANDLE>(old_ev.get()));
+            std::thread to_join = std::move(g.watch_thread);
+            lock.unlock();
+            if (to_join.get_id() == std::this_thread::get_id()) to_join.detach(); else to_join.join();
+            old_ev.reset();
+            lock.lock();
         }
-        g.appearance_cb = cb;
-        g.appearance_user_data = user_data;
-        g.stop_event = stop_ev;
+        HANDLE raw_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (raw_ev == nullptr) return KOVA_SHELL_ERR_OS_FAILURE;
+        std::shared_ptr<void> stop_ev(raw_ev, [](void* p) { CloseHandle(static_cast<HANDLE>(p)); });
+        g.appearance_cb = cb; g.appearance_user_data = user_data; g.stop_event = stop_ev;
         g.last_appearance.store(query_win32_appearance(), std::memory_order_release);
         try {
             g.watch_thread = std::thread(&appearance_watch_loop, stop_ev);
         } catch (...) {
-            g.appearance_cb = nullptr;
-            g.appearance_user_data = nullptr;
-            g.stop_event = nullptr;
-            CloseHandle(stop_ev);
+            g.appearance_cb = nullptr; g.appearance_user_data = nullptr; g.stop_event.reset();
             return KOVA_SHELL_ERR_OS_FAILURE;
         }
         return KOVA_SHELL_OK;
 #else
-        (void)user_data;
-        return KOVA_SHELL_ERR_UNSUPPORTED;
+        (void)user_data; return KOVA_SHELL_ERR_UNSUPPORTED;
 #endif
-    } catch (...) {
-        return KOVA_SHELL_ERR_OS_FAILURE;
-    }
+    } catch (...) { return KOVA_SHELL_ERR_OS_FAILURE; }
 }
 
 void kova_desktop_shell_stop_appearance_watch(void) {
     try {
 #ifdef _WIN32
         auto& g = globals();
-        HANDLE stop_ev = nullptr;
+        std::shared_ptr<void> stop_ev;
         std::thread to_join;
         {
             std::lock_guard<std::mutex> lock(g.watch_mu);
-            stop_ev = g.stop_event;
-            g.stop_event = nullptr;
-            g.appearance_cb = nullptr;
-            g.appearance_user_data = nullptr;
-            if (stop_ev != nullptr) {
-                SetEvent(stop_ev);
-            }
+            stop_ev = std::move(g.stop_event);
+            g.appearance_cb = nullptr; g.appearance_user_data = nullptr;
+            if (stop_ev) SetEvent(static_cast<HANDLE>(stop_ev.get()));
             to_join = std::move(g.watch_thread);
         }
         if (to_join.joinable()) {
-            to_join.join();
-        }
-        if (stop_ev != nullptr) {
-            CloseHandle(stop_ev);
+            if (to_join.get_id() == std::this_thread::get_id()) to_join.detach(); else to_join.join();
         }
 #endif
-    } catch (...) {
-        // Swallow exceptions at C ABI boundary.
-    }
+    } catch (...) {}
 }
 
 } // extern "C"

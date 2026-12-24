@@ -49,6 +49,13 @@ if(APPLE)
     target_compile_options(kova_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_macos)
 endif()
+kova_ui_test(kova_ui_host_regression_tests test_ui_host_regressions.cpp kova_ui_host_gtk4 kova_ui_host_win32 Threads::Threads)
+set_tests_properties(kova_ui_host_regression_tests PROPERTIES TIMEOUT 30)
+if(APPLE)
+    set_source_files_properties(test_ui_host_regressions.cpp PROPERTIES LANGUAGE OBJCXX)
+    target_compile_options(kova_ui_host_regression_tests PRIVATE -fobjc-arc)
+    target_link_libraries(kova_ui_host_regression_tests PRIVATE kova_apple_common)
+endif()
 
 # Pure-Kova Comprehensive Unit, CLI, Clock/Controller & Packaging Test Suites (zero yyjson / zero C++ KovaClient).
 add_test(NAME kova_handoff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
