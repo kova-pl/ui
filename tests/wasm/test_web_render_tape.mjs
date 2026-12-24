@@ -4000,3 +4000,80 @@ test('executeRtp2Tape balances root ctx stack across interleaved PushTransform/P
   assert.ok(Math.abs(pxC(20, 5)[0] - 128) <= 1, `rect must be at single-transformed x=15..25, got ${pxC(20, 5)}`)
   assert.deepEqual(pxC(35, 5), [0, 0, 0, 0], `must not double-transform to x=30..40, got ${pxC(35, 5)}`)
 })
+
+test('web_pal_image_decode_async enforces Honesty Gate, supports URL fetch, and consumes failed tickets on poll', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const url = 'https://example.com/photo.png'
+  const urlBytes = new TextEncoder().encode(url)
+  new Uint8Array(mem.buffer, 16, urlBytes.length).set(urlBytes)
+  new Uint8Array(mem.buffer, 128, 8).set([137, 80, 78, 71, 13, 10, 26, 10])
+
+  // (a) Missing createImageBitmap returns WEB_PAL_ERR_UNSUPPORTED (-5)
+  const mgrNoBmp = createWebSurfaceManager({ env: { Blob: class {} }, memory: mem, prewarm: false })
+  assert.equal(mgrNoBmp.webPalImports.web_pal_image_decode_async(128, 8, 0), -5)
+  assert.equal(mgrNoBmp.webPalImports.web_pal_image_poll(1, 256, 12), -4)
+  mgrNoBmp.dispose()
+
+  // (b) isUrl=1 without env.fetch returns WEB_PAL_ERR_UNSUPPORTED (-5)
+  const mgrNoFetch = createWebSurfaceManager({
+    env: { Blob: class {}, createImageBitmap: async () => ({ width: 10, height: 10, close() {} }) },
+    memory: mem,
+    prewarm: false,
+  })
+  assert.equal(mgrNoFetch.webPalImports.web_pal_image_decode_async(16, urlBytes.length, 1), -5)
+  assert.equal(mgrNoFetch.webPalImports.web_pal_image_poll(1, 256, 12), -4)
+  mgrNoFetch.dispose()
+
+  // (c) isUrl=1 with env.fetch + createImageBitmap resolves PENDING -> OK with real dimensions
+  const fetchedUrls = []
+  const bmpDeferred = createDeferred()
+  const mgrUrl = createWebSurfaceManager({
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      fetch: async (u) => {
+        fetchedUrls.push(u)
+        return { ok: true, blob: async () => ({ mockBlob: true }) }
+      },
+      createImageBitmap: () => bmpDeferred.promise,
+    },
+    memory: mem,
+    prewarm: false,
+  })
+  const tOk = mgrUrl.webPalImports.web_pal_image_decode_async(16, urlBytes.length, 1)
+  assert.ok(tOk > 0)
+  assert.equal(mgrUrl.webPalImports.web_pal_image_poll(tOk, 256, 12), -1)
+  bmpDeferred.resolve({ width: 320, height: 180, close() {} })
+  await flushMicrotasks()
+  await flushMicrotasks()
+  assert.deepEqual(fetchedUrls, [url])
+  assert.equal(mgrUrl.webPalImports.web_pal_image_poll(tOk, 256, 12), 0)
+  const dv = new DataView(mem.buffer, 256, 12)
+  assert.equal(dv.getUint32(0, true), 320)
+  assert.equal(dv.getUint32(4, true), 180)
+  assert.equal(dv.getUint32(8, true), tOk)
+  mgrUrl.dispose()
+
+  // (d) fetch 404 / reject: first poll returns -2 and consumes ticket; second poll returns -4
+  let callIdx = 0
+  const mgrFail = createWebSurfaceManager({
+    env: {
+      Blob: class {},
+      fetch: async () => {
+        if (callIdx++ === 0) return { ok: false, status: 404, blob: async () => ({}) }
+        throw new Error('network error')
+      },
+      createImageBitmap: async () => ({ width: 1, height: 1, close() {} }),
+    },
+    memory: mem,
+    prewarm: false,
+  })
+  const t404 = mgrFail.webPalImports.web_pal_image_decode_async(16, urlBytes.length, 1)
+  const tRej = mgrFail.webPalImports.web_pal_image_decode_async(16, urlBytes.length, 1)
+  await flushMicrotasks()
+  await flushMicrotasks()
+  assert.equal(mgrFail.webPalImports.web_pal_image_poll(t404, 256, 12), -2)
+  assert.equal(mgrFail.webPalImports.web_pal_image_poll(t404, 256, 12), -4)
+  assert.equal(mgrFail.webPalImports.web_pal_image_poll(tRej, 256, 12), -2)
+  assert.equal(mgrFail.webPalImports.web_pal_image_poll(tRej, 256, 12), -4)
+  mgrFail.dispose()
+})

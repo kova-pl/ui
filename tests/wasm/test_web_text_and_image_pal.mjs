@@ -17,6 +17,7 @@ import {
   createDualGlyphAtlas,
   createFontInstanceRegistry,
   createHostCanvasSurface,
+  createWebImageBridge,
   createWebTextAndImagePal,
   segmentGraphemes,
   shapeParagraphHost,
@@ -29,6 +30,7 @@ import {
   WEB_PAL_ERR_STALE_HANDLE,
   WEB_PAL_OK,
   WEB_PAL_PENDING,
+  createWasmMemoryBridge,
 } from '../../web/runtime/kova-ui-wasm-mem.mjs'
 
 function makeMockCanvasEnv({ withOffscreen = true, customAscent = null, customDescent = null } = {}) {
@@ -1805,4 +1807,78 @@ test('shapeParagraphHost preserves exact UTF-16 offsets for empty lines in both 
     assert.equal(line0EndCaret.rect.x, hardBreakEnd.lines[0].width, label)
     assert.equal(line0EndCaret.baseline, hardBreakEnd.lines[0].baseline, label)
   }
+})
+
+test('createWebImageBridge bounds failed tickets, consumes errors on poll, supports cancelTicket, and isolates destroy(imageId)', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1 })
+  const mem = createWasmMemoryBridge(memory)
+  new Uint8Array(memory.buffer, 16, 12).set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+
+  // (a) 100 failed decodes without polling stay bounded at <= 64
+  const failBridge = createWebImageBridge(mem, {
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      createImageBitmap: async () => { throw new Error('corrupt image') },
+    },
+  })
+  const failedTickets = []
+  for (let i = 0; i < 100; i++) {
+    failedTickets.push(failBridge.decodeAsync(16, 12, 0))
+  }
+  await Promise.all(failedTickets.map((t) => failBridge.getTicketPromise(t)))
+  assert.ok(failBridge.activeTicketCount <= 64, `expected <= 64, got ${failBridge.activeTicketCount}`)
+
+  // (b) Failed ticket poll consumes error on first poll (-2), second poll returns -4, activeTicketCount reaches 0
+  const lastTicket = failedTickets[failedTickets.length - 1]
+  assert.equal(failBridge.poll(lastTicket, 64, 16), WEB_PAL_ERR_INVALID_ARG)
+  assert.equal(failBridge.poll(lastTicket, 64, 16), WEB_PAL_ERR_STALE_HANDLE)
+  for (const t of failedTickets) failBridge.poll(t, 64, 16)
+  assert.equal(failBridge.activeTicketCount, 0)
+
+  // (c) cancelTicket on Pending ticket closes late bitmap, keeps activeHandleCount === 0, poll returns -4
+  let resolvePending
+  const pendingPromise = new Promise((r) => { resolvePending = r })
+  const cancelBridge = createWebImageBridge(mem, {
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      createImageBitmap: () => pendingPromise,
+    },
+  })
+  const tPending = cancelBridge.decodeAsync(16, 12, 0)
+  const pendingRef = cancelBridge.getTicketPromise(tPending)
+  assert.equal(cancelBridge.cancelTicket(tPending), WEB_PAL_OK)
+  assert.equal(cancelBridge.poll(tPending, 64, 16), WEB_PAL_ERR_STALE_HANDLE)
+  const lateBmp = { width: 64, height: 32, closed: 0, close() { this.closed++ } }
+  resolvePending(lateBmp)
+  await pendingRef
+  assert.equal(lateBmp.closed, 1)
+  assert.equal(cancelBridge.activeHandleCount, 0)
+  assert.equal(cancelBridge.poll(tPending, 64, 16), WEB_PAL_ERR_STALE_HANDLE)
+
+  // (d) Duplicate destroy(imageId) strictly returns -4 and never kills another Pending ticket sharing numeric ID
+  let resolveSecond
+  const secondPromise = new Promise((r) => { resolveSecond = r })
+  let callNum = 0
+  const isoBridge = createWebImageBridge(mem, {
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      createImageBitmap: () => {
+        if (callNum++ === 0) return Promise.resolve({ width: 16, height: 16, close() {} })
+        return secondPromise
+      },
+    },
+  })
+  const t1 = isoBridge.decodeAsync(16, 12, 0)
+  await isoBridge.getTicketPromise(t1)
+  assert.equal(isoBridge.poll(t1, 64, 16), WEB_PAL_OK)
+  const imageId1 = new DataView(memory.buffer, 64, 16).getUint32(8, true)
+  const t2 = isoBridge.decodeAsync(16, 12, 0) // pending ticket 2
+  assert.equal(isoBridge.destroy(imageId1), WEB_PAL_OK)
+  assert.equal(isoBridge.destroy(imageId1), WEB_PAL_ERR_STALE_HANDLE)
+  // Calling destroy(t2) (not a valid imageId yet) must return STALE_HANDLE and leave pending t2 alive
+  assert.equal(isoBridge.destroy(t2), WEB_PAL_ERR_STALE_HANDLE)
+  assert.equal(isoBridge.poll(t2, 64, 16), WEB_PAL_PENDING)
+  resolveSecond({ width: 24, height: 24, close() {} })
+  await isoBridge.getTicketPromise(t2)
+  assert.equal(isoBridge.poll(t2, 64, 16), WEB_PAL_OK)
 })

@@ -1351,6 +1351,10 @@ export function createWebImageBridge(memBridge, options = {}) {
   const env = options.env ?? globalThis
   const gpuQueue = options.gpuQueue ?? null
   const createGpuTexture = options.createGpuTexture ?? null
+  const maxFailedTickets =
+    Number.isInteger(options.maxFailedTickets) && options.maxFailedTickets > 0
+      ? options.maxFailedTickets
+      : 64
   const tickets = new Map()
   const handles = new Map()
   const ticketByImageId = new Map()
@@ -1358,6 +1362,21 @@ export function createWebImageBridge(memBridge, options = {}) {
   let nextImageId = 1
   let generationCounter = 1
   let rgbaLinearMemoryCopyBytes = 0
+
+  function pruneFailedTickets() {
+    let failed = 0
+    for (const rec of tickets.values()) {
+      if (rec.state === ImageDecodeState.Failed) failed++
+    }
+    if (failed <= maxFailedTickets) return
+    for (const [k, rec] of tickets.entries()) {
+      if (failed <= maxFailedTickets) break
+      if (rec.state === ImageDecodeState.Failed) {
+        tickets.delete(k)
+        failed--
+      }
+    }
+  }
 
   function sniffMime(bytes, urlHint = '') {
     if (bytes && bytes.length >= 12) {
@@ -1455,8 +1474,10 @@ export function createWebImageBridge(memBridge, options = {}) {
         return rec
       })
       .catch(() => {
+        if (rec.state === ImageDecodeState.Destroyed) return rec
         rec.state = ImageDecodeState.Failed
         rec.errorCode = WEB_PAL_ERR_INVALID_ARG
+        pruneFailedTickets()
         return rec
       })
 
@@ -1467,7 +1488,11 @@ export function createWebImageBridge(memBridge, options = {}) {
     const rec = tickets.get(imageTicket)
     if (!rec || rec.state === ImageDecodeState.Destroyed) return WEB_PAL_ERR_STALE_HANDLE
     if (rec.state === ImageDecodeState.Pending) return WEB_PAL_PENDING
-    if (rec.state !== ImageDecodeState.Ready) return rec.errorCode
+    if (rec.state !== ImageDecodeState.Ready) {
+      const code = rec.errorCode
+      tickets.delete(imageTicket)
+      return code
+    }
     if (!Number.isInteger(outMetaCap) || outMetaCap < PAL_IMAGE_META_BYTES) return WEB_PAL_ERR_OUT_OF_BOUNDS
     const writeLen = outMetaCap >= 16 ? 16 : PAL_IMAGE_META_BYTES
     const slice = memBridge.validateSlice(outMetaPtr, writeLen)
@@ -1503,6 +1528,15 @@ export function createWebImageBridge(memBridge, options = {}) {
     return h && h.state === ImageDecodeState.Ready ? h : null
   }
 
+  function cancelTicket(ticket) {
+    const rec = tickets.get(ticket)
+    if (!rec) return WEB_PAL_ERR_STALE_HANDLE
+    if (rec.state === ImageDecodeState.Ready) return destroy(rec.imageId)
+    rec.state = ImageDecodeState.Destroyed
+    tickets.delete(ticket)
+    return WEB_PAL_OK
+  }
+
   function getTicketPromise(ticket) {
     return tickets.get(ticket)?.promise ?? null
   }
@@ -1511,6 +1545,7 @@ export function createWebImageBridge(memBridge, options = {}) {
     decodeAsync,
     poll,
     destroy,
+    cancelTicket,
     getHandle,
     getTicketPromise,
     get rgbaLinearMemoryCopyBytes() {
