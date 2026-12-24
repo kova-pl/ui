@@ -259,26 +259,92 @@ impl ListKey for String {
     fn to_ui_key(self) -> UiKey { return UiKey.Text(self) }
 }
 
+trait ListRowEntry: NoDrop {
+    @no_suspend
+    fn split(self) -> (UiKey, UiNode, Option[dyn ListRowEntry])
+}
+
+struct MaterializedListRow {
+    key: UiKey,
+    node: UiNode,
+    rest: Option[dyn ListRowEntry],
+}
+
+impl ListRowEntry for MaterializedListRow {
+    @no_suspend
+    fn split(self) -> (UiKey, UiNode, Option[dyn ListRowEntry]) {
+        return (self.key, self.node, self.rest)
+    }
+}
+
+@pure
+@no_suspend
+fn prepend_list_row(key: UiKey, node: UiNode, rest: Option[dyn ListRowEntry]) -> Option[dyn ListRowEntry] {
+    let entry: dyn ListRowEntry = MaterializedListRow { key: key, node: node, rest: rest }
+    return Some(entry)
+}
+
 pub struct UiList {
     pub binding: RxBinding,
     pub len: i64,
     pub row_height: i32,
     pub overscan: i32,
-    key_at_index: fn(i64) -> UiKey,
-    render_at_index: fn(i64) -> UiNode,
+    materialized: Option[dyn ListRowEntry] = None,
+    key_at_index: Option[fn(i64) -> UiKey] = None,
+    render_at_index: Option[fn(i64) -> UiNode] = None,
 }
 
 impl UiList {
     @io
     pub fn key_at(self, index: i64) -> UiKey {
         assert(index >= 0 && index < self.len)
-        return self.key_at_index(index)
+        if let Some(head) = self.materialized {
+            let mut cur: Option[dyn ListRowEntry] = Some(head)
+            let mut i: i64 = 0
+            while i <= index {
+                match cur {
+                    Some(entry) => {
+                        let (k, _, rest) = entry.split()
+                        if i == index { return k }
+                        cur = rest
+                    },
+                    None => { break },
+                }
+                i += 1
+            }
+            assert(false)
+        }
+        if let Some(f) = self.key_at_index {
+            return f(index)
+        }
+        assert(false)
+        return UiKey.Signed(0)
     }
 
     @io
     pub fn row_at(self, index: i64) -> UiNode {
         assert(index >= 0 && index < self.len)
-        return self.render_at_index(index)
+        if let Some(head) = self.materialized {
+            let mut cur: Option[dyn ListRowEntry] = Some(head)
+            let mut i: i64 = 0
+            while i <= index {
+                match cur {
+                    Some(entry) => {
+                        let (_, node, rest) = entry.split()
+                        if i == index { return node }
+                        cur = rest
+                    },
+                    None => { break },
+                }
+                i += 1
+            }
+            assert(false)
+        }
+        if let Some(f) = self.render_at_index {
+            return f(index)
+        }
+        assert(false)
+        return UiNode { kind: PrimitiveKind.View }
     }
 }
 
@@ -309,13 +375,36 @@ fn list_rows[T, K: ListKey](items: Rx[ListItems[T]], key: @no_suspend fn(T) -> K
         }
         i += 1
     }
+    if row_height <= 0 {
+        // Materialize finite Each rows while caller closures and item getters
+        // are still live on the stack, storing them by value behind a trait object.
+        let mut head: Option[dyn ListRowEntry] = None
+        let mut rev: i64 = snapshot.len
+        while rev > 0 {
+            rev -= 1
+            let item = item_at(rev)
+            let ui_key = key(item).to_ui_key()
+            let row_node = render(item)
+            head = prepend_list_row(ui_key, row_node, head)
+        }
+        return UiList {
+            binding: items.binding,
+            len: snapshot.len,
+            row_height: row_height,
+            overscan: overscan,
+            materialized: head,
+            key_at_index: None,
+            render_at_index: None,
+        }
+    }
     return UiList {
         binding: items.binding,
         len: snapshot.len,
         row_height: row_height,
         overscan: overscan,
-        key_at_index: |index: i64| key(item_at(index)).to_ui_key(),
-        render_at_index: |index: i64| render(item_at(index)),
+        materialized: None,
+        key_at_index: Some(|index: i64| key(item_at(index)).to_ui_key()),
+        render_at_index: Some(|index: i64| render(item_at(index))),
     }
 }
 
@@ -761,8 +850,10 @@ struct QueueEnds {
 
 // Contexts share graph-owned storage on one engine thread. Operations
 // take the collection exclusively and restore it before any dispatch.
+// Store the arena-owned cell address as a scalar usize so this non-owning
+// handle remains Copy even when `C` is a `@unique` collection.
 struct CollectionCell[C] {
-    ptr: *mut CollectionValue[C],
+    addr: usize,
     busy: UnsafeCell[bool],
 }
 
@@ -788,11 +879,11 @@ impl[C] CollectionCell[C] {
         let busy = with (mem: arena) { UnsafeCell[bool].new(true) }
         let slot = ArenaRef[CollectionValue[C]].new(arena) ?? {
             assert(false)
-            return CollectionCell[C] { busy: busy, ptr: unsafe { ptr.from_addr[*mut CollectionValue[C]](0) } }
+            return CollectionCell[C] { busy: busy, addr: 0 }
         }
         let cell = CollectionCell[C] {
             busy: busy,
-            ptr: unsafe { ptr.from_addr[*mut CollectionValue[C]](slot.address()) },
+            addr: slot.address(),
         }
         cell.put(move value)
         return cell
@@ -802,20 +893,23 @@ impl[C] CollectionCell[C] {
     fn borrow(self) -> CollectionLease[C] {
         assert(!self.busy.get())
         self.busy.set(true)
-        let CollectionValue { items: move value } = unsafe { *self.ptr }
+        let p = unsafe { ptr.from_addr[*mut CollectionValue[C]](self.addr) }
+        let CollectionValue { items: move value } = unsafe { *p }
         return CollectionLease[C] { cell: self, items: move value }
     }
 
     @no_suspend
     fn put(self, move items: C) -> void {
-        unsafe { *self.ptr = CollectionValue[C] { items: move items } }
+        let p = unsafe { ptr.from_addr[*mut CollectionValue[C]](self.addr) }
+        unsafe { *p = CollectionValue[C] { items: move items } }
         self.busy.set(false)
     }
 
     fn destroy(self) -> void {
         assert(!self.busy.get())
         self.busy.set(true)
-        unsafe { builtin.drop_in_place[CollectionValue[C]](*self.ptr) }
+        let p = unsafe { ptr.from_addr[*mut CollectionValue[C]](self.addr) }
+        unsafe { builtin.drop_in_place[CollectionValue[C]](*p) }
     }
 }
 
