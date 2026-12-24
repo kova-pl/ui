@@ -1088,16 +1088,16 @@ struct NodeHeader {
     next_owned: i32 = -1,
     prev_owned: i32 = -1,
     sub_count: u32 = 0,
-    auto_gc: bool = false,
+    auto_gc: u8 = 0,
     value_type: ValueType,
     computation: SlotKey = SlotKey { index: -1, generation: 0 },
-    checking: bool = false,
+    checking: u8 = 0,
     tracking_edge: i32 = -1,
     lost_entry: i32 = -1,
     dirty_entry: i32 = -1,
     binding: SlotKey = SlotKey { index: -1, generation: 0 },
     request_generation: u64 = 0,
-    request_open: bool = false,
+    request_open: u8 = 0,
     pending_completion: SlotKey = SlotKey { index: -1, generation: 0 },
 }
 
@@ -1112,8 +1112,9 @@ struct StateSelectorBucket {
 
 struct Computation[T] {
     compute: Option[@no_suspend fn(TrackCtx, i64) -> T] = None,
-    apply: Option[@no_suspend fn(WriteCtx, T, i64) -> void] = None,
-    write: Option[fn(BindingSlot, T, i64) -> void] = None,
+    apply: Option[fn(WriteCtx, T, i64) -> void] = None,
+    write: Option[@no_suspend fn(BindingSlot, T, i64) -> void] = None,
+    write_suspending: Option[fn(BindingSlot, T, i64) -> void] = None,
     ctx: i64,
 }
 
@@ -1243,7 +1244,10 @@ impl[T] MapCell[T] {
     @no_suspend
     fn get(self, key: SlotKey) -> Option[T] {
         let lease = self.storage.borrow()
-        return lease.items.snapshot_at(key)
+        if let Some(view) = lease.items.get(key) {
+            return Some(view[0])
+        }
+        return None
     }
 
     @no_suspend
@@ -1781,7 +1785,7 @@ impl GraphStorage {
         while !self.gc_candidates.is_empty() {
             let Some(key) = self.gc_candidates.pop() else { break }
             let Some(node) = self.nodes.get(key) else { continue }
-            if node.kind == NODE_SIGNAL && node.auto_gc && node.sub_count == 0 && node.state != DISPOSED {
+            if node.kind == NODE_SIGNAL && node.auto_gc != 0 && node.sub_count == 0 && node.state != DISPOSED {
                 let idx = link_index(key)
                 self.unlink_from_owner(idx, node)
                 let _ = self.dispose_node(idx)
@@ -2152,16 +2156,16 @@ impl GraphStorage {
             next_owned: NO_LINK,
             prev_owned: NO_LINK,
             sub_count: 0,
-            auto_gc: false,
+            auto_gc: 0,
             value_type: ValueType.Bool,
             computation: SlotKey { index: -1, generation: 0 },
-            checking: false,
+            checking: 0,
             tracking_edge: NO_LINK,
             lost_entry: NO_LINK,
             dirty_entry: NO_LINK,
             binding: SlotKey { index: -1, generation: 0 },
             request_generation: 0,
-            request_open: false,
+            request_open: 0,
             pending_completion: SlotKey { index: -1, generation: 0 },
         })
         let index = link_index(key)
@@ -2350,6 +2354,32 @@ impl GraphStorage {
         }
     }
 
+    @no_suspend
+    fn try_apply_binding_sync(self, node: NodeHeader) -> bool {
+        if node.kind != NODE_BINDING { return false }
+        return match node.value_type {
+            .Int => self.try_apply_binding_value_sync(node, self.i64_slab, self.i64_computations),
+            .Float => self.try_apply_binding_value_sync(node, self.f64_slab, self.f64_computations),
+            .Bool => self.try_apply_binding_value_sync(node, self.bool_slab, self.bool_computations),
+            .Str => self.try_apply_binding_value_sync(node, self.str_slab, self.str_computations),
+        }
+    }
+
+    @no_suspend
+    fn try_apply_binding_value_sync[T](
+        self,
+        node: NodeHeader,
+        slab: MapCell[T],
+        computations: MapCell[Computation[T]],
+    ) -> bool {
+        let op = computations.get(node.computation) ?? { return true }
+        let write = op.write ?? { return false }
+        let value = slab.get(node.value_slot) ?? { return true }
+        let binding = self.bindings.get(node.binding) ?? { return true }
+        write(binding, value, op.ctx)
+        return true
+    }
+
     fn apply_leaf(self, node: NodeHeader) -> void {
         match node.value_type {
             .Int => self.apply_value(node, self.i64_slab, self.i64_computations),
@@ -2372,8 +2402,11 @@ impl GraphStorage {
             apply(WriteCtx { graph: self }, value, op.ctx)
         } else {
             let binding = self.bindings.get(node.binding) ?? { return }
-            let write = op.write ?? { return }
-            write(binding, value, op.ctx)
+            if let Some(write) = op.write {
+                write(binding, value, op.ctx)
+            } else if let Some(write) = op.write_suspending {
+                write(binding, value, op.ctx)
+            }
         }
     }
 
@@ -2426,7 +2459,11 @@ impl GraphStorage {
         while index < self.ready.len() {
             let key = self.ready.index_get(index)
             match self.nodes.get(key) {
-                Some(node) => self.apply_leaf(node),
+                Some(node) => {
+                    if !self.try_apply_binding_sync(node) {
+                        self.apply_leaf(node)
+                    }
+                },
                 None => {},
             }
             index += 1
@@ -2455,7 +2492,7 @@ impl GraphStorage {
         self.cancel_completion(node)
         node.pending_completion = SlotKey { index: -1, generation: 0 }
         node.request_generation = generation
-        node.request_open = true
+        node.request_open = 1
         let _ = self.nodes.set(key, node)
         return Some(AsyncSignal {
             signal: signal,
@@ -2471,7 +2508,7 @@ impl GraphStorage {
             request.signal.idx,
             request.signal.generation,
         )) ?? { return None }
-        if node.kind != NODE_SIGNAL || !node.request_open || node.request_generation != request.generation {
+        if node.kind != NODE_SIGNAL || node.request_open == 0 || node.request_generation != request.generation {
             return None
         }
         if node.owner_idx != request.owner.idx { return None }
@@ -2533,7 +2570,7 @@ impl GraphStorage {
             match self.open_request(request) {
                 Some(open) => {
                     let mut node = open
-                    node.request_open = false
+                    node.request_open = 0
                     node.pending_completion = SlotKey { index: -1, generation: 0 }
                     self.save_node(builtin.lossy_to[i32](request.signal.idx), node)
                     match completion.value {
@@ -3026,7 +3063,7 @@ impl WriteCtx {
     @io
     pub fn create_effect(
         mut self, compute: @no_suspend fn(TrackCtx, i64) -> i64,
-        apply: @no_suspend fn(WriteCtx, i64, i64) -> void, ctx: i64,
+        apply: fn(WriteCtx, i64, i64) -> void, ctx: i64,
     ) -> EffectHandle {
         return self.graph.register_effect(
             self.graph.i64_slab, ValueType.Int, 0, self.graph.i64_computations,
@@ -3036,9 +3073,21 @@ impl WriteCtx {
 
     @no_suspend
     @io
-    pub fn bind_i64(
+    pub fn bind_i64_suspending(
         mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
         write: fn(BindingSlot, i64, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier, self.graph.i64_slab, ValueType.Int, 0,
+            self.graph.i64_computations, Computation[i64] { write_suspending: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend
+    @io
+    pub fn bind_i64(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: @no_suspend fn(BindingSlot, i64, i64) -> void, ctx: i64,
     ) -> Option[BindingHandle] {
         return self.graph.register_binding(
             source, target, prop_id, dirty_tier,
@@ -3087,7 +3136,7 @@ impl WriteCtx {
     @io
     pub fn create_effect_f64(
         mut self, compute: @no_suspend fn(TrackCtx, i64) -> f64,
-        apply: @no_suspend fn(WriteCtx, f64, i64) -> void, ctx: i64,
+        apply: fn(WriteCtx, f64, i64) -> void, ctx: i64,
     ) -> EffectHandle {
         return self.graph.register_effect(
             self.graph.f64_slab, ValueType.Float, 0.0, self.graph.f64_computations,
@@ -3097,9 +3146,21 @@ impl WriteCtx {
 
     @no_suspend
     @io
-    pub fn bind_f64(
+    pub fn bind_f64_suspending(
         mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
         write: fn(BindingSlot, f64, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier, self.graph.f64_slab, ValueType.Float, 0.0,
+            self.graph.f64_computations, Computation[f64] { write_suspending: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend
+    @io
+    pub fn bind_f64(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: @no_suspend fn(BindingSlot, f64, i64) -> void, ctx: i64,
     ) -> Option[BindingHandle] {
         return self.graph.register_binding(
             source, target, prop_id, dirty_tier,
@@ -3148,7 +3209,7 @@ impl WriteCtx {
     @io
     pub fn create_effect_bool(
         mut self, compute: @no_suspend fn(TrackCtx, i64) -> bool,
-        apply: @no_suspend fn(WriteCtx, bool, i64) -> void, ctx: i64,
+        apply: fn(WriteCtx, bool, i64) -> void, ctx: i64,
     ) -> EffectHandle {
         return self.graph.register_effect(
             self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
@@ -3165,9 +3226,21 @@ impl WriteCtx {
 
     @no_suspend
     @io
-    pub fn bind_bool(
+    pub fn bind_bool_suspending(
         mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
         write: fn(BindingSlot, bool, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier, self.graph.bool_slab, ValueType.Bool, false,
+            self.graph.bool_computations, Computation[bool] { write_suspending: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend
+    @io
+    pub fn bind_bool(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: @no_suspend fn(BindingSlot, bool, i64) -> void, ctx: i64,
     ) -> Option[BindingHandle] {
         return self.graph.register_binding(
             source, target, prop_id, dirty_tier,
@@ -3216,7 +3289,7 @@ impl WriteCtx {
     @io
     pub fn create_effect_str(
         mut self, compute: @no_suspend fn(TrackCtx, i64) -> String,
-        apply: @no_suspend fn(WriteCtx, String, i64) -> void, ctx: i64,
+        apply: fn(WriteCtx, String, i64) -> void, ctx: i64,
     ) -> EffectHandle {
         return self.graph.register_effect(
             self.graph.str_slab, ValueType.Str, "", self.graph.str_computations,
@@ -3226,9 +3299,21 @@ impl WriteCtx {
 
     @no_suspend
     @io
-    pub fn bind_str(
+    pub fn bind_str_suspending(
         mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
         write: fn(BindingSlot, String, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier, self.graph.str_slab, ValueType.Str, "",
+            self.graph.str_computations, Computation[String] { write_suspending: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend
+    @io
+    pub fn bind_str(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: @no_suspend fn(BindingSlot, String, i64) -> void, ctx: i64,
     ) -> Option[BindingHandle] {
         return self.graph.register_binding(
             source, target, prop_id, dirty_tier,

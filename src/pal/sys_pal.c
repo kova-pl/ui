@@ -419,7 +419,7 @@ if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &g_saved_termios) != 0) ret
 raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON); raw.c_oflag &= (tcflag_t)~(OPOST); raw.c_cflag |= (tcflag_t)(CS8);
 raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG); raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 1;
 if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false; g_tty_saved = true; return true; } void kova_pal_tty_leave_raw(void) {
-if (g_tty_saved) { (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_termios); g_tty_saved = false; } }
+if (g_tty_saved) { (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios); (void)tcflush(STDIN_FILENO, TCIFLUSH); g_tty_saved = false; } }
 bool kova_pal_tty_get_size(uint16_t* out_cols, uint16_t* out_rows) { struct winsize ws;
 if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) return false; if (out_cols) *out_cols = ws.ws_col;
 if (out_rows) *out_rows = ws.ws_row; return true; }

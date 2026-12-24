@@ -6,7 +6,7 @@
 package x.ui.surfaces.rich_doc_surface
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize, UnsafeCell}
 import std.text.{byte_len}
 import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
@@ -85,6 +85,75 @@ struct RichDocumentSurfaceInner {
 pub struct RichDocumentSurface {
     arena: ArenaMgr,
     raw_ptr: *mut RichDocumentSurfaceInner,
+    alive: UnsafeCell[bool],
+}
+
+@no_alloc
+@no_suspend
+fn rds_empty_ax_badge() -> VirtualAxBadge {
+    return VirtualAxBadge {
+        virtual_id: 0,
+        role_code: 0,
+        stable_key: "",
+        label: "",
+        value: "",
+        local_bounds: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    }
+}
+
+fn rds_empty_ax_node() -> VirtualAccessNode {
+    return VirtualAccessNode {
+        stable_key: "",
+        role: Role.None,
+        bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    }
+}
+
+fn rds_build_ax_list_items(
+    move nodes: Vec[VirtualAccessNode],
+    empty_ax: VirtualAccessNode,
+) -> ListItems[VirtualAccessNode] {
+    let total = nodes.len()
+    if total <= 0 {
+        return ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    }
+    let mut chunk_start = ((total - 1) / 8) * 8
+    let mut acc = ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    while chunk_start >= 0 {
+        let rem = total - chunk_start
+        let chunk_n: i64 = if rem > 8 { 8 } else { rem }
+        let mut chunk: [8]VirtualAccessNode = [
+            empty_ax, empty_ax, empty_ax, empty_ax,
+            empty_ax, empty_ax, empty_ax, empty_ax,
+        ]
+        let mut i: i64 = 0
+        while i < chunk_n {
+            chunk[i] = nodes.index_get(chunk_start + i)
+            i = i + 1
+        }
+        let prev = acc
+        if prev.len == 0 {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < chunk_n { return chunk[idx] }
+                    return empty_ax
+                },
+            }
+        } else {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n + prev.len,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < 8 { return chunk[idx] }
+                    if idx >= 8 { return (prev.at)(idx - 8) }
+                    return empty_ax
+                },
+            }
+        }
+        if chunk_start == 0 { break }
+        chunk_start = chunk_start - 8
+    }
+    return acc
 }
 
 struct BlockBoxGeometry {
@@ -499,7 +568,10 @@ impl RichDocumentSurfaceInner {
         theme: SurfaceThemeTokens,) -> Result[(PaintRecording, RichDocFrameOutput), PaintError] {
         let mut painter = Painter.create(self.fs.index_get(0), self.fs.index_get(1))?
         let out = self.paint_window_slice(mut painter, bs, window, theme)
-        let rec = painter.finish()?
+        let rec = painter.finish() catch err {
+            painter.destroy()
+            return Err(err)
+        }
         let _ = self.us.set(2, builtin.lossy_to[u64](rec.tape_len()))
         return Ok((move rec, move out))
     }
@@ -553,38 +625,8 @@ impl RichDocumentSurfaceInner {
 
     fn canvas_props(mut self, outer_self: RichDocumentSurface) -> CanvasProps {
         let surf = outer_self
-        let n = self.last_ax.len()
         return CanvasProps {
-            virtual_accessibility: Some(|| {
-                return ListItems[VirtualAccessNode] {
-                    len: n,
-                    at: |idx: i64| {
-                        let b = surf.last_ax_at(idx)
-                        let role = if b.role_code == RDS_ROLE_HEADING {
-                            Role.Heading
-                        } else if b.role_code == RDS_ROLE_LINK {
-                            Role.Link
-                        } else if b.role_code == RDS_ROLE_GROUP {
-                            Role.Group
-                        } else {
-                            Role.Text
-                        }
-                        return VirtualAccessNode {
-                            stable_key: b.stable_key,
-                            role: role,
-                            label: b.label,
-                            value: b.value,
-                            clickable: b.clickable,
-                            bounds_in_surface: AccessibilityBounds {
-                                x: b.local_bounds.x,
-                                y: b.local_bounds.y,
-                                w: b.local_bounds.w,
-                                h: b.local_bounds.h,
-                            },
-                        }
-                    },
-                }
-            }),
+            virtual_accessibility: Some(|| surf.ax_list_items_snapshot()),
         }
     }
 
@@ -644,21 +686,89 @@ fn append_block_texts(mut texts: Vec[String], bs: []RichDocBlock) {
 }
 
 impl RichDocumentSurface {
+    @no_suspend
+    fn is_live(self) -> bool {
+        return self.alive.get() && builtin.addr(self.raw_ptr) != 0
+    }
+
+    fn ax_list_items_snapshot(self) -> ListItems[VirtualAccessNode] {
+        let empty_ax = rds_empty_ax_node()
+        if !self.is_live() {
+            return ListItems[VirtualAccessNode] {
+                len: 0,
+                at: |_| empty_ax,
+            }
+        }
+        let total_raw = unsafe { (*self.raw_ptr).last_ax.len() }
+        let total: i64 = if total_raw > RDS_MAX_VIRTUAL_AX {
+            RDS_MAX_VIRTUAL_AX
+        } else if total_raw < 0 {
+            0
+        } else {
+            total_raw
+        }
+        if total == 0 {
+            return ListItems[VirtualAccessNode] {
+                len: 0,
+                at: |_| empty_ax,
+            }
+        }
+        let mut nodes = Vec[VirtualAccessNode].with_capacity(total)
+        let mut i: i64 = 0
+        while i < total {
+            let b = unsafe { (*self.raw_ptr).last_ax.index_get(i) }
+            let role = if b.role_code == RDS_ROLE_HEADING {
+                Role.Heading
+            } else if b.role_code == RDS_ROLE_LINK {
+                Role.Link
+            } else if b.role_code == RDS_ROLE_GROUP {
+                Role.Group
+            } else {
+                Role.Text
+            }
+            nodes.push(VirtualAccessNode {
+                stable_key: b.stable_key,
+                role: role,
+                label: b.label,
+                value: b.value,
+                clickable: b.clickable,
+                bounds_in_surface: AccessibilityBounds {
+                    x: b.local_bounds.x,
+                    y: b.local_bounds.y,
+                    w: b.local_bounds.w,
+                    h: b.local_bounds.h,
+                },
+            })
+            i = i + 1
+        }
+        return rds_build_ax_list_items(move nodes, empty_ax)
+    }
+
     @io
     pub fn create(width_px: f32, viewport_canvas_height_px: i32, backend: PureTextBackend) -> RichDocumentSurface {
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[RichDocumentSurfaceInner]() + 4096)))
         let r = ArenaRef[RichDocumentSurfaceInner].new(arena) ?? {
             assert(false)
-            return RichDocumentSurface { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](0) } }
+            return RichDocumentSurface {
+                arena: arena,
+                raw_ptr: unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](0) },
+                alive: UnsafeCell[bool].new(false),
+            }
         }
         let p = unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](r.address()) }
         let init_val = RichDocumentSurfaceInner.create_inner(width_px, viewport_canvas_height_px, backend)
         unsafe { *p = move init_val }
-        return RichDocumentSurface { arena: arena, raw_ptr: p }
+        return RichDocumentSurface {
+            arena: arena,
+            raw_ptr: p,
+            alive: UnsafeCell[bool].new(true),
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
+        if !self.alive.get() { return }
+        self.alive.set(false)
         let p = self.raw_ptr
         if builtin.addr(p) != 0 {
             if unsafe { (*p).try_begin_destroy() } {
@@ -776,15 +886,22 @@ impl RichDocumentSurface {
     }
 
     pub fn canvas_props(self) -> CanvasProps {
-        return unsafe { (*self.raw_ptr).canvas_props(self) }
+        let surf = self
+        return CanvasProps {
+            virtual_accessibility: Some(|| surf.ax_list_items_snapshot()),
+        }
     }
 
     pub fn last_ax_count(self) -> i64 {
+        if !self.is_live() { return 0 }
         return unsafe { (*self.raw_ptr).last_ax.len() }
     }
 
     @no_suspend
     pub fn last_ax_at(self, idx: i64) -> VirtualAxBadge {
+        if !self.is_live() { return rds_empty_ax_badge() }
+        let n = unsafe { (*self.raw_ptr).last_ax.len() }
+        if idx < 0 || idx >= n { return rds_empty_ax_badge() }
         return unsafe { (*self.raw_ptr).last_ax.index_get(idx) }
     }
 

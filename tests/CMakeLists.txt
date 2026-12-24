@@ -331,7 +331,7 @@ set_tests_properties(kova_rich_surfaces_wave_a_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_rich_surfaces_wave_b_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_paragraph_shaper_and_rich_doc.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_paragraph_shaper_and_rich_doc.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_rich_surfaces_wave_b_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -343,7 +343,7 @@ set_tests_properties(kova_viewport_session_lifecycle_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_fulltext_ax_and_text_mapping_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fulltext_ax_and_text_mapping.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fulltext_ax_and_text_mapping.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_fulltext_ax_and_text_mapping_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -391,7 +391,7 @@ set_tests_properties(kova_incremental_render_oracle_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_dual_engine_sdk_consumer_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/desktop_sdk/notebook_dual_engine_consumer.kova")
+    "${PROJECT_SOURCE_DIR}/examples/desktop_sdk/notebook_dual_engine_consumer.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_dual_engine_sdk_consumer_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -439,7 +439,7 @@ set_tests_properties(kova_ui_kit_overlays_and_nav_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_dual_engine_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_dual_engine_core.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_dual_engine_core.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_dual_engine_core_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -451,13 +451,13 @@ set_tests_properties(kova_ui_kit_full_showcase_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_notebook_workbench_and_oracle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_workbench_and_oracle.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/test_notebook_workbench_and_oracle.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_notebook_workbench_and_oracle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_example_notebook_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/main.kova")
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/main.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_example_notebook_workbench_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
