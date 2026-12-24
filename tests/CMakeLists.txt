@@ -18,8 +18,10 @@ set_target_properties(kova_os_caps_abi_tests PROPERTIES C_STANDARD 11 LINKER_LAN
 add_test(NAME kova_os_caps_abi_tests COMMAND kova_os_caps_abi_tests)
 
 kova_ui_test(kova_ime_a11y_host_contract_tests ime_a11y/test_ime_a11y_host_contract.cpp
-    kova_ui kova_ui_host_win32 kova_ui_host_gtk4 $<TARGET_NAME_IF_EXISTS:kova_apple_common>)
-target_link_options(kova_ime_a11y_host_contract_tests PRIVATE "$<$<PLATFORM_ID:Darwin>:LINKER:-dead_strip>")
+    kova_ui_host_win32 kova_ui_host_gtk4 $<TARGET_NAME_IF_EXISTS:kova_apple_common> kova_ui)
+target_link_options(kova_ime_a11y_host_contract_tests PRIVATE
+    "$<$<PLATFORM_ID:Darwin>:LINKER:-dead_strip>"
+    "$<$<AND:$<BOOL:${UNIX}>,$<NOT:$<BOOL:${APPLE}>>>:LINKER:--gc-sections>")
 
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_gpu_batch_tests gpu_batch_tests.cpp kova_ui)
