@@ -1,0 +1,1220 @@
+//! Regression tests for parent-owner cascade invalidation and cleanup of
+//! `Collection[K, V]` and `Selection[K]` (PR-05):
+//! 1. `Collection.create_under` cascades invalidation on parent owner dispose:
+//!    - contextless queries (`len`, `is_empty`, `contains`, `ordered_keys`, `key_at`, `item`,
+//!      `index_of`, `resolve`, `fields_of`) return empty results;
+//!    - cached selection, child signals, selector, and item owners are invalidated;
+//!    - repeated `destroy(write)` calls after cascade are idempotent (no double-drop);
+//!    - sibling owners and their collections remain unaffected.
+//! 2. `Selection.create_under` cascades invalidation on parent owner dispose:
+//!    - `registered_count`, `token_for`, and cached selection queries return empty results;
+//!    - underlying signal/selector/owner are invalidated;
+//!    - repeated `destroy(write)` calls after cascade are idempotent (no double-drop);
+//!    - sibling owners and their selections remain unaffected.
+//! 3. Explicit `destroy(write)` followed by repeated `destroy(write)` and later parent owner
+//!    dispose does not double-drop inner state.
+//! 4. Grandparent owner cascade and ambient-owner `create(write)` cascade both clean up cleanly.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.ui.{
+    BindingSlot,
+    OwnerHandle,
+    ReadCtx,
+    ReactiveGraph,
+    SignalHandle,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.collection.{Collection, ItemHandle}
+import x.ui.selection.{Selection}
+
+struct RowFields {
+    pub value: SignalHandle,
+}
+
+
+fn check_collection_tracked_memo(
+    mut wm: WriteCtx,
+    col_a: Collection[i64, RowFields],
+    col_b: Collection[i64, RowFields],
+) -> void {
+    let col_a_box = UnsafeCell[Collection[i64, RowFields]].new(col_a)
+    let col_b_box = UnsafeCell[Collection[i64, RowFields]].new(col_b)
+    let tracked_selected_a = UnsafeCell[i64].new(-99)
+    let tracked_rev_a = UnsafeCell[i64].new(-99)
+    let tracked_is_sel_a = UnsafeCell[bool].new(true)
+    let memo = wm.create_memo(|t: TrackCtx, _ctx: i64| -> i64 {
+        let ca = col_a_box.get()
+        let cb = col_b_box.get()
+        tracked_selected_a.set(ca.selected_key(t) ?? -1)
+        tracked_rev_a.set(ca.order_revision(t) ?? -1)
+        tracked_is_sel_a.set(ca.is_selected(t, 10))
+        return cb.selected_key(t) ?? -1
+    }, 0)
+    assert_eq(wm.refresh_memo(memo) ?? -1, 30)
+    assert_eq(tracked_selected_a.get(), -1)
+    assert_eq(tracked_rev_a.get(), -1)
+    assert(!tracked_is_sel_a.get())
+}
+
+fn verify_collection_tracked_views(
+    w: WriteCtx,
+    col_a: Collection[i64, RowFields],
+    col_b: Collection[i64, RowFields],
+    parent_b: OwnerHandle,
+) -> void {
+    let mut wm = w
+    check_collection_tracked_memo(wm, col_a, col_b)
+    assert(wm.dispose_owner(parent_b))
+    assert_eq(col_b.len(), 0)
+    assert(col_b.ordered_keys().is_none())
+    col_b.destroy(wm)
+}
+
+fn check_selection_tracked_memo(
+    mut wm: WriteCtx,
+    sel_a: Selection[i64],
+    sel_b: Selection[i64],
+) -> void {
+    let sel_a_box = UnsafeCell[Selection[i64]].new(sel_a)
+    let sel_b_box = UnsafeCell[Selection[i64]].new(sel_b)
+    let tracked_a = UnsafeCell[i64].new(-99)
+    let tracked_is_a = UnsafeCell[bool].new(true)
+    let memo = wm.create_memo(|t: TrackCtx, _ctx: i64| -> i64 {
+        let sa = sel_a_box.get()
+        let sb = sel_b_box.get()
+        tracked_a.set(sa.selected_key(t) ?? -1)
+        tracked_is_a.set(sa.is_selected(t, 101))
+        return sb.selected_key(t) ?? -1
+    }, 0)
+    assert_eq(wm.refresh_memo(memo) ?? -1, 201)
+    assert_eq(tracked_a.get(), -1)
+    assert(!tracked_is_a.get())
+}
+
+fn verify_selection_tracked_views(
+    w: WriteCtx,
+    sel_a: Selection[i64],
+    sel_b: Selection[i64],
+    parent_b: OwnerHandle,
+) -> void {
+    let mut wm = w
+    check_selection_tracked_memo(wm, sel_a, sel_b)
+    assert(wm.dispose_owner(parent_b))
+    assert_eq(sel_b.registered_count(), 0)
+    assert(sel_b.token_for(201).is_none())
+    sel_b.destroy(wm)
+}
+
+fn verify_collection_owner_cascade_and_sibling_isolation() -> void {
+    let mut graph = ReactiveGraph.create()
+    let col_a_cell = UnsafeCell[Option[Collection[i64, RowFields]]].new(None)
+    let col_b_cell = UnsafeCell[Option[Collection[i64, RowFields]]].new(None)
+    let handle_a1_cell = UnsafeCell[Option[ItemHandle[i64]]].new(None)
+    let item_sig_a1_cell = UnsafeCell[Option[SignalHandle]].new(None)
+    let item_owner_a1_cell = UnsafeCell[Option[OwnerHandle]].new(None)
+    let item_sig_b1_cell = UnsafeCell[Option[SignalHandle]].new(None)
+    let parent_a_cell = UnsafeCell[Option[OwnerHandle]].new(None)
+    let parent_b_cell = UnsafeCell[Option[OwnerHandle]].new(None)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev = wm.current_owner()
+        let root = wm.push_owner()
+        let parent_a = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        let parent_b = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        wm.restore_owner(prev)
+
+        parent_a_cell.set(Some(parent_a))
+        parent_b_cell.set(Some(parent_b))
+
+        let col_a = Collection[i64, RowFields].create_under(wm, parent_a) ?? {
+            assert(false)
+            return
+        }
+        let col_b = Collection[i64, RowFields].create_under(wm, parent_b) ?? {
+            assert(false)
+            return
+        }
+
+        let item_a1 = col_a.insert(wm, 10, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(100) }
+        }) ?? {
+            assert(false)
+            return
+        }
+        let _ = col_a.insert(wm, 20, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(200) }
+        }) ?? {
+            assert(false)
+            return
+        }
+        assert(col_a.select(wm, Some(10)))
+
+        let item_b1 = col_b.insert(wm, 10, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(300) }
+        }) ?? {
+            assert(false)
+            return
+        }
+        let _ = col_b.insert(wm, 30, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(400) }
+        }) ?? {
+            assert(false)
+            return
+        }
+        assert(col_b.select(wm, Some(30)))
+
+        assert(col_a.is_live(wm))
+        assert_eq(col_a.len(), 2)
+        assert(!col_a.is_empty())
+        assert(col_a.contains(10))
+        assert(col_a.contains(20))
+        assert(col_a.ordered_keys().is_some())
+        assert_eq(col_a.peek_selected_write(wm) ?? -1, 10)
+        assert(item_a1.handle().is_live(wm))
+        assert(wm.owner_is_live(item_a1.owner()))
+        assert_eq(wm.peek_i64(item_a1.fields.value) ?? -1, 100)
+
+        col_a_cell.set(Some(col_a))
+        col_b_cell.set(Some(col_b))
+        handle_a1_cell.set(Some(item_a1.handle()))
+        item_sig_a1_cell.set(Some(item_a1.fields.value))
+        item_owner_a1_cell.set(Some(item_a1.owner()))
+        item_sig_b1_cell.set(Some(item_b1.fields.value))
+
+        // Dispose parent_a: must cascade invalidation & cleanup to col_a, not col_b.
+        assert(wm.dispose_owner(parent_a))
+
+        // col_a must be dead and all contextless & contextual queries must return empty.
+        assert(!col_a.is_live(wm))
+        assert(!wm.owner_is_live(col_a.owner()))
+        assert(!wm.owner_is_live(item_a1.owner()))
+        assert(!item_a1.handle().is_live(wm))
+        assert(wm.peek_i64(col_a.selection_signal()).is_none())
+        assert(wm.peek_i64(item_a1.fields.value).is_none())
+
+        assert_eq(col_a.len(), 0)
+        assert(col_a.is_empty())
+        assert(!col_a.contains(10))
+        assert(!col_a.contains(20))
+        assert(col_a.ordered_keys().is_none())
+        assert(col_a.key_at(0).is_none())
+        assert(col_a.index_of(10).is_none())
+        assert(col_a.item(10).is_none())
+        assert(col_a.item_at(0).is_none())
+        assert(col_a.resolve(item_a1.handle()).is_none())
+        assert(col_a.fields_of(10).is_none())
+        assert(col_a.peek_selected_write(wm).is_none())
+        assert(col_a.selected_rx(wm, 10).is_none())
+
+        // Post-cascade mutations must fail cleanly without touching freed inner state.
+        assert(col_a.insert(wm, 99, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(999) }
+        }).is_none())
+        assert(!col_a.select(wm, Some(10)))
+        assert(!col_a.remove(wm, 10))
+        assert_eq(col_a.clear(wm), 0)
+
+        // Explicit destroy after parent cascade must be idempotent (no double-drop).
+        col_a.destroy(wm)
+        col_a.destroy(wm)
+
+        // Sibling col_b under parent_b must remain completely live and intact.
+        assert(col_b.is_live(wm))
+        assert(wm.owner_is_live(parent_b))
+        assert(wm.owner_is_live(col_b.owner()))
+        assert_eq(col_b.len(), 2)
+        assert(col_b.contains(10))
+        assert(col_b.contains(30))
+        let keys_b = col_b.ordered_keys() ?? {
+            assert(false)
+            return
+        }
+        assert_eq(keys_b.len(), 2)
+        assert_eq(keys_b.index_get(0), 10)
+        assert_eq(keys_b.index_get(1), 30)
+        assert_eq(col_b.peek_selected_write(wm) ?? -1, 30)
+        assert_eq(wm.peek_i64(item_b1.fields.value) ?? -1, 300)
+    })
+
+    // Verify ReadCtx and TrackCtx views also report empty for col_a and live for col_b.
+    let col_a = col_a_cell.get() ?? {
+        assert(false)
+        return
+    }
+    let col_b = col_b_cell.get() ?? {
+        assert(false)
+        return
+    }
+    graph.with_read(|r: ReadCtx| {
+        assert(col_a.peek_selected_key(r).is_none())
+        assert_eq(col_b.peek_selected_key(r) ?? -1, 30)
+    })
+    let parent_b = parent_b_cell.get() ?? {
+        assert(false)
+        return
+    }
+    graph.with_write(|w: WriteCtx| { verify_collection_tracked_views(w, col_a, col_b, parent_b) })
+
+    graph.destroy()
+}
+
+fn verify_selection_owner_cascade_and_sibling_isolation() -> void {
+    let mut graph = ReactiveGraph.create()
+    let sel_a_cell = UnsafeCell[Option[Selection[i64]]].new(None)
+    let sel_b_cell = UnsafeCell[Option[Selection[i64]]].new(None)
+    let parent_b_cell = UnsafeCell[Option[OwnerHandle]].new(None)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev = wm.current_owner()
+        let root = wm.push_owner()
+        let parent_a = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        let parent_b = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        wm.restore_owner(prev)
+        parent_b_cell.set(Some(parent_b))
+
+        let sel_a = Selection[i64].create_under(wm, parent_a) ?? {
+            assert(false)
+            return
+        }
+        let sel_b = Selection[i64].create_under(wm, parent_b) ?? {
+            assert(false)
+            return
+        }
+
+        assert(sel_a.select(wm, Some(101)))
+        assert(sel_a.selected_rx(wm, 102).is_some())
+        assert_eq(sel_a.registered_count(), 2)
+        assert(sel_a.token_for(101).is_some())
+        assert(sel_a.token_for(102).is_some())
+        assert_eq(sel_a.peek_selected_write(wm) ?? -1, 101)
+        assert(sel_a.peek_is_selected_write(wm, 101))
+
+        assert(sel_b.select(wm, Some(201)))
+        assert(sel_b.selected_rx(wm, 202).is_some())
+        assert_eq(sel_b.registered_count(), 2)
+        assert(sel_b.token_for(201).is_some())
+
+        sel_a_cell.set(Some(sel_a))
+        sel_b_cell.set(Some(sel_b))
+
+        // Dispose parent_a: sel_a must invalidate and free inner HashMaps.
+        assert(wm.dispose_owner(parent_a))
+
+        assert(!sel_a.is_live(wm))
+        assert(!wm.owner_is_live(sel_a.owner()))
+        assert(wm.peek_i64(sel_a.signal_handle()).is_none())
+        assert_eq(sel_a.registered_count(), 0)
+        assert(sel_a.token_for(101).is_none())
+        assert(sel_a.token_for(102).is_none())
+        assert(sel_a.peek_selected_write(wm).is_none())
+        assert(!sel_a.peek_is_selected_write(wm, 101))
+        assert(sel_a.selected_rx(wm, 101).is_none())
+
+        // Post-cascade mutations must fail cleanly.
+        assert(!sel_a.select(wm, Some(101)))
+        assert(!sel_a.toggle(wm, 101))
+        assert(!sel_a.retire_key(wm, 101))
+        assert(!sel_a.reset_keys(wm))
+        assert(!sel_a.clear(wm))
+
+        // Explicit destroy after parent cascade must be idempotent (no double-drop).
+        sel_a.destroy(wm)
+        sel_a.destroy(wm)
+
+        // Sibling sel_b under parent_b must remain live and intact.
+        assert(sel_b.is_live(wm))
+        assert_eq(sel_b.registered_count(), 2)
+        assert(sel_b.token_for(201).is_some())
+        assert(sel_b.token_for(202).is_some())
+        assert_eq(sel_b.peek_selected_write(wm) ?? -1, 201)
+    })
+
+    let sel_a = sel_a_cell.get() ?? {
+        assert(false)
+        return
+    }
+    let sel_b = sel_b_cell.get() ?? {
+        assert(false)
+        return
+    }
+    graph.with_read(|r: ReadCtx| {
+        assert(sel_a.peek_selected(r).is_none())
+        assert(!sel_a.peek_is_selected(r, 101))
+        assert(sel_a.selected_rx_read(r, 101).is_none())
+        assert_eq(sel_b.peek_selected(r) ?? -1, 201)
+        assert(sel_b.peek_is_selected(r, 201))
+    })
+    let parent_b = parent_b_cell.get() ?? {
+        assert(false)
+        return
+    }
+    graph.with_write(|w: WriteCtx| { verify_selection_tracked_views(w, sel_a, sel_b, parent_b) })
+
+    graph.destroy()
+}
+
+fn verify_explicit_destroy_before_parent_dispose_is_idempotent() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev = wm.current_owner()
+        let parent = wm.push_owner()
+        wm.restore_owner(prev)
+
+        let col = Collection[i64, RowFields].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+        let sel = Selection[i64].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+
+        let _ = col.insert(wm, 7, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(70) }
+        }) ?? {
+            assert(false)
+            return
+        }
+        assert(col.select(wm, Some(7)))
+        assert(sel.select(wm, Some(7)))
+
+        // Destroy explicitly twice before parent owner is disposed.
+        col.destroy(wm)
+        col.destroy(wm)
+        sel.destroy(wm)
+        sel.destroy(wm)
+
+        assert_eq(col.len(), 0)
+        assert(!col.contains(7))
+        assert(col.ordered_keys().is_none())
+        assert_eq(sel.registered_count(), 0)
+        assert(sel.token_for(7).is_none())
+        assert(wm.owner_is_live(parent))
+
+        // Disposing parent afterwards must succeed cleanly with no double-drop.
+        assert(wm.dispose_owner(parent))
+        assert(!wm.owner_is_live(parent))
+
+        // Additional destroy calls remain no-ops.
+        col.destroy(wm)
+        sel.destroy(wm)
+    })
+
+    graph.destroy()
+}
+
+fn verify_grandparent_and_ambient_owner_cascade() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let prev = wm.current_owner()
+        let grandparent = wm.push_owner()
+        let parent = wm.push_owner_under(grandparent) ?? {
+            assert(false)
+            return
+        }
+
+        // Ambient-owner `create` while `parent` is current owner.
+        let ambient_col = Collection[i64, RowFields].create(wm)
+        let ambient_sel = Selection[i64].create(wm)
+        wm.restore_owner(prev)
+
+        let under_col = Collection[i64, RowFields].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+        let under_sel = Selection[i64].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+
+        let _ = ambient_col.insert(wm, 1, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(1) }
+        })
+        let _ = under_col.insert(wm, 2, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(2) }
+        })
+        assert(ambient_sel.select(wm, Some(1)))
+        assert(under_sel.select(wm, Some(2)))
+
+        // Disposing grandparent must cascade through parent to all 4 objects.
+        assert(wm.dispose_owner(grandparent))
+
+        assert_eq(ambient_col.len(), 0)
+        assert(ambient_col.ordered_keys().is_none())
+        assert_eq(under_col.len(), 0)
+        assert(under_col.ordered_keys().is_none())
+        assert_eq(ambient_sel.registered_count(), 0)
+        assert(ambient_sel.token_for(1).is_none())
+        assert_eq(under_sel.registered_count(), 0)
+        assert(under_sel.token_for(2).is_none())
+
+        ambient_col.destroy(wm)
+        under_col.destroy(wm)
+        ambient_sel.destroy(wm)
+        under_sel.destroy(wm)
+    })
+
+    graph.destroy()
+}
+
+fn clobber_stack_frames(depth: i64) -> i64 {
+    let a = depth * 3 + 1
+    let b = a * 5 + 2
+    let c = b * 7 + 3
+    if depth > 0 { return clobber_stack_frames(depth - 1) + c }
+    return c
+}
+
+fn verify_child_arena_destroy_and_reuse_no_uaf() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let parent = wm.push_owner()
+
+        let col_cell: UnsafeCell[Option[Collection[i64, RowFields]]] = UnsafeCell[Option[Collection[i64, RowFields]]].new(None)
+        let sel_cell: UnsafeCell[Option[Selection[i64]]] = UnsafeCell[Option[Selection[i64]]].new(None)
+
+        // Create Collection and Selection inside a short-lived child arena under a long-lived parent owner.
+        let child_arena = ArenaMgr.new(ByteSize.b(65536))
+        with (mem: child_arena) {
+            let col = Collection[i64, RowFields].create_under(wm, parent) ?? {
+                assert(false)
+                return
+            }
+            let _ = col.insert(wm, 10, |iw: WriteCtx| -> RowFields {
+                let mut im = iw
+                return RowFields { value: im.create_i64(100) }
+            })
+            assert(col.select(wm, Some(10)))
+            col_cell.set(Some(col))
+
+            let sel = Selection[i64].create_under(wm, parent) ?? {
+                assert(false)
+                return
+            }
+            assert(sel.select(wm, Some(101)))
+            sel_cell.set(Some(sel))
+        }
+        // Destroy child_arena before parent owner is disposed.
+        child_arena.destroy()
+
+        // Reuse freed arena memory with unrelated sentinel values and clobber stack frames.
+        let reuse_arena = ArenaMgr.new(ByteSize.b(65536))
+        let s1 = with (mem: reuse_arena) { UnsafeCell[i64].new(7777777) }
+        let s2 = with (mem: reuse_arena) { UnsafeCell[i64].new(8888888) }
+        let s3 = with (mem: reuse_arena) { UnsafeCell[i64].new(9999999) }
+        let _ = clobber_stack_frames(32)
+
+        let col = col_cell.get() ?? {
+            assert(false)
+            reuse_arena.destroy()
+            return
+        }
+        let sel = sel_cell.get() ?? {
+            assert(false)
+            reuse_arena.destroy()
+            return
+        }
+
+        assert_eq(col.len(), 1)
+        assert(col.contains(10))
+        assert_eq(sel.registered_count(), 1)
+        assert(sel.token_for(101).is_some())
+
+        // Cascading dispose must invalidate both objects without corrupting reuse_arena memory.
+        assert(wm.dispose_owner(parent))
+
+        assert_eq(s1.get(), 7777777)
+        assert_eq(s2.get(), 8888888)
+        assert_eq(s3.get(), 9999999)
+
+        assert(!col.is_live(wm))
+        assert_eq(col.len(), 0)
+        assert(!col.contains(10))
+        assert(col.ordered_keys().is_none())
+        assert(col.peek_selected_write(wm).is_none())
+
+        assert(!sel.is_live(wm))
+        assert_eq(sel.registered_count(), 0)
+        assert(sel.token_for(101).is_none())
+        assert(sel.peek_selected_write(wm).is_none())
+
+        col.destroy(wm)
+        sel.destroy(wm)
+        reuse_arena.destroy()
+    })
+
+    graph.destroy()
+}
+
+fn verify_whole_graph_destroy_invalidates_and_cleans_up() -> void {
+    let mut graph = ReactiveGraph.create()
+    let col_cell: UnsafeCell[Option[Collection[i64, RowFields]]] = UnsafeCell[Option[Collection[i64, RowFields]]].new(None)
+    let sel_cell: UnsafeCell[Option[Selection[i64]]] = UnsafeCell[Option[Selection[i64]]].new(None)
+    let saved_write: UnsafeCell[Option[WriteCtx]] = UnsafeCell[Option[WriteCtx]].new(None)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        saved_write.set(Some(wm))
+        let parent = wm.push_owner()
+        let col = Collection[i64, RowFields].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+        let sel = Selection[i64].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+        let _ = col.insert(wm, 42, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(420) }
+        })
+        assert(col.select(wm, Some(42)))
+        assert(sel.select(wm, Some(84)))
+
+        assert_eq(col.len(), 1)
+        assert(col.contains(42))
+        assert_eq(sel.registered_count(), 1)
+        assert(sel.token_for(84).is_some())
+
+        col_cell.set(Some(col))
+        sel_cell.set(Some(sel))
+    })
+
+    // Destroy the entire graph directly without calling dispose_owner.
+    graph.destroy()
+
+    let col = col_cell.get() ?? {
+        assert(false)
+        return
+    }
+    let sel = sel_cell.get() ?? {
+        assert(false)
+        return
+    }
+
+    // Contextless queries must safely short-circuit via GraphLiveness and return empty results.
+    assert_eq(col.len(), 0)
+    assert(col.is_empty())
+    assert(!col.contains(42))
+    assert(col.ordered_keys().is_none())
+    assert(col.key_at(0).is_none())
+    assert(col.item(42).is_none())
+
+    assert_eq(sel.registered_count(), 0)
+    assert(sel.token_for(84).is_none())
+
+    // Subsequent destroy(wm) with a stale WriteCtx must remain an idempotent no-op.
+    if let Some(stale_wm) = saved_write.get() {
+        col.destroy(stale_wm)
+        sel.destroy(stale_wm)
+    }
+}
+
+fn verify_non_inline_string_keys_owner_cascade() -> void {
+    let mut graph = ReactiveGraph.create()
+    let key_a = "collection-non-inline-long-key-alpha-000001"
+    let key_b = "collection-non-inline-long-key-beta-000002"
+    let sel_key = "selection-non-inline-long-key-gamma-000003"
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let parent = wm.push_owner()
+        let col = Collection[String, RowFields].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+        let sel = Selection[String].create_under(wm, parent) ?? {
+            assert(false)
+            return
+        }
+
+        let _ = col.insert(wm, key_a, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(11) }
+        })
+        let _ = col.insert(wm, key_b, |iw: WriteCtx| -> RowFields {
+            let mut im = iw
+            return RowFields { value: im.create_i64(22) }
+        })
+        assert(col.select(wm, Some(key_a)))
+        assert(sel.select(wm, Some(sel_key)))
+
+        assert_eq(col.len(), 2)
+        assert(col.contains(key_a))
+        assert(col.contains(key_b))
+        assert_eq(col.peek_selected_write(wm) ?? "", key_a)
+        assert_eq(sel.registered_count(), 1)
+        assert(sel.token_for(sel_key).is_some())
+        assert_eq(sel.peek_selected_write(wm) ?? "", sel_key)
+
+        // Parent owner cascade must invalidate non-inline String-keyed stores cleanly.
+        assert(wm.dispose_owner(parent))
+
+        assert(!col.is_live(wm))
+        assert_eq(col.len(), 0)
+        assert(!col.contains(key_a))
+        assert(!col.contains(key_b))
+        assert(col.ordered_keys().is_none())
+        assert(col.peek_selected_write(wm).is_none())
+
+        assert(!sel.is_live(wm))
+        assert_eq(sel.registered_count(), 0)
+        assert(sel.token_for(sel_key).is_none())
+        assert(sel.peek_selected_write(wm).is_none())
+
+        col.destroy(wm)
+        sel.destroy(wm)
+    })
+
+    graph.destroy()
+}
+
+fn verify_set_owner_cleanup_guards() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let owner = wm.push_owner()
+        let first_hits = UnsafeCell[i64].new(0)
+        let second_hits = UnsafeCell[i64].new(0)
+
+        // First registration succeeds; duplicate registration is rejected without overwriting.
+        assert(wm.set_owner_cleanup[UnsafeCell[i64]](owner, first_hits, |c: UnsafeCell[i64]| {
+            c.set(c.get() + 1)
+        }))
+        assert(!wm.set_owner_cleanup[UnsafeCell[i64]](owner, second_hits, |c: UnsafeCell[i64]| {
+            c.set(c.get() + 1)
+        }))
+
+        // Registration during compute phase must be rejected.
+        let compute_target = wm.push_owner()
+        let compute_registered = UnsafeCell[bool].new(true)
+        let memo = wm.create_memo(|_t: TrackCtx, _ctx: i64| -> i64 {
+            let mut wm_copy = w
+            let ok = wm_copy.set_owner_cleanup[UnsafeCell[i64]](compute_target, second_hits, |c: UnsafeCell[i64]| {
+                c.set(c.get() + 1)
+            })
+            compute_registered.set(ok)
+            return 1
+        }, 0)
+        assert_eq(wm.refresh_memo(memo) ?? -1, 1)
+        assert(!compute_registered.get())
+
+        assert(wm.dispose_owner(owner))
+        assert_eq(first_hits.get(), 1)
+        assert_eq(second_hits.get(), 0)
+
+        // Registration on a disposed owner must be rejected.
+        assert(!wm.set_owner_cleanup[UnsafeCell[i64]](owner, second_hits, |c: UnsafeCell[i64]| {
+            c.set(c.get() + 1)
+        }))
+    })
+
+    graph.destroy()
+}
+
+struct ReentrantDisposeState {
+    write: WriteCtx,
+    target_parent: OwnerHandle,
+    reuse_parent: Option[OwnerHandle],
+    disposed_parent_ok: UnsafeCell[bool],
+    reused_owner: UnsafeCell[Option[OwnerHandle]],
+    order_counter: UnsafeCell[i64],
+    order_slot: UnsafeCell[i64],
+}
+
+struct OrderRecordState {
+    order_counter: UnsafeCell[i64],
+    order_slot: UnsafeCell[i64],
+}
+
+struct DestroyGuardState {
+    write: WriteCtx,
+    parent: OwnerHandle,
+    order_counter: UnsafeCell[i64],
+    order_slot: UnsafeCell[i64],
+    cleanup_rejected: UnsafeCell[bool],
+    push_under_rejected: UnsafeCell[bool],
+    dispose_rejected: UnsafeCell[bool],
+    payload_rejected: UnsafeCell[bool],
+    box_rejected: UnsafeCell[bool],
+    graph_live_false: UnsafeCell[bool],
+}
+
+fn verify_reentrant_child_dispose_owner_parent_no_crash() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+
+        // Case 1: 2-level root -> child; child's on_dispose tries dispose_owner(root)
+        // and creates a fresh owner reusing root's slot index. Neither must crash or
+        // corrupt the freshly created owner.
+        let order_counter = UnsafeCell[i64].new(0)
+        let child_order = UnsafeCell[i64].new(0)
+        let root_order = UnsafeCell[i64].new(0)
+        let disposed_parent_ok = UnsafeCell[bool].new(true)
+        let reused_owner = UnsafeCell[Option[OwnerHandle]].new(None)
+        let unrelated_anchor = wm.push_owner()
+        wm.pop_owner()
+
+        let root = wm.push_owner()
+        let child = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        wm.pop_owner()
+        wm.pop_owner()
+
+        let child_state = ReentrantDisposeState {
+            write: w,
+            target_parent: root,
+            reuse_parent: Some(unrelated_anchor),
+            disposed_parent_ok: disposed_parent_ok,
+            reused_owner: reused_owner,
+            order_counter: order_counter,
+            order_slot: child_order,
+        }
+        assert(wm.set_owner_cleanup[ReentrantDisposeState](child, child_state, |s: ReentrantDisposeState| {
+            let n = s.order_counter.get() + 1
+            s.order_counter.set(n)
+            s.order_slot.set(n)
+            let mut gw = s.write
+            // root was already removed before cleanups run, so this returns false safely.
+            s.disposed_parent_ok.set(gw.dispose_owner(s.target_parent))
+            if let Some(anchor) = s.reuse_parent {
+                s.reused_owner.set(gw.push_owner_under(anchor))
+            }
+        }))
+        let root_state = OrderRecordState {
+            order_counter: order_counter,
+            order_slot: root_order,
+        }
+        assert(wm.set_owner_cleanup[OrderRecordState](root, root_state, |s: OrderRecordState| {
+            let n = s.order_counter.get() + 1
+            s.order_counter.set(n)
+            s.order_slot.set(n)
+        }))
+
+        assert(wm.dispose_owner(root))
+        assert(!disposed_parent_ok.get())
+        assert_eq(child_order.get(), 1)
+        assert_eq(root_order.get(), 2)
+        let fresh = reused_owner.get() ?? {
+            assert(false)
+            return
+        }
+        assert(wm.owner_is_live(fresh))
+        assert(wm.dispose_owner(unrelated_anchor))
+        assert(!wm.owner_is_live(fresh))
+
+        // Case 2: 3-level gp -> mid -> leaf; during dispose_owner(mid), leaf's
+        // on_dispose re-entrantly disposes gp (ancestor outside mid's subtree).
+        let c2_counter = UnsafeCell[i64].new(0)
+        let leaf_ord = UnsafeCell[i64].new(0)
+        let mid_ord = UnsafeCell[i64].new(0)
+        let gp_ord = UnsafeCell[i64].new(0)
+        let gp_disposed_by_leaf = UnsafeCell[bool].new(false)
+        let unused_reuse = UnsafeCell[Option[OwnerHandle]].new(None)
+
+        let gp = wm.push_owner()
+        let mid = wm.push_owner_under(gp) ?? {
+            assert(false)
+            return
+        }
+        let leaf = wm.push_owner_under(mid) ?? {
+            assert(false)
+            return
+        }
+        wm.pop_owner()
+        wm.pop_owner()
+        wm.pop_owner()
+
+        assert(wm.set_owner_cleanup[ReentrantDisposeState](
+            leaf,
+            ReentrantDisposeState {
+                write: w,
+                target_parent: gp,
+                reuse_parent: None,
+                disposed_parent_ok: gp_disposed_by_leaf,
+                reused_owner: unused_reuse,
+                order_counter: c2_counter,
+                order_slot: leaf_ord,
+            },
+            |s: ReentrantDisposeState| {
+                let n = s.order_counter.get() + 1
+                s.order_counter.set(n)
+                s.order_slot.set(n)
+                let mut gw = s.write
+                s.disposed_parent_ok.set(gw.dispose_owner(s.target_parent))
+            },
+        ))
+        assert(wm.set_owner_cleanup[OrderRecordState](
+            mid,
+            OrderRecordState { order_counter: c2_counter, order_slot: mid_ord },
+            |s: OrderRecordState| {
+                let n = s.order_counter.get() + 1
+                s.order_counter.set(n)
+                s.order_slot.set(n)
+            },
+        ))
+        assert(wm.set_owner_cleanup[OrderRecordState](
+            gp,
+            OrderRecordState { order_counter: c2_counter, order_slot: gp_ord },
+            |s: OrderRecordState| {
+                let n = s.order_counter.get() + 1
+                s.order_counter.set(n)
+                s.order_slot.set(n)
+            },
+        ))
+
+        assert(wm.dispose_owner(mid))
+        assert(gp_disposed_by_leaf.get())
+        assert(!wm.owner_is_live(gp))
+        assert(!wm.owner_is_live(mid))
+        assert(!wm.owner_is_live(leaf))
+        assert_eq(leaf_ord.get(), 1)
+        assert_eq(gp_ord.get(), 2)
+        assert_eq(mid_ord.get(), 3)
+    })
+
+    graph.destroy()
+}
+
+fn verify_high_churn_create_destroy_no_arena_exhaustion() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let mut early_col_opt: Option[Collection[i64, RowFields]] = None
+        let mut early_sel_opt: Option[Selection[i64]] = None
+        // Exceed the old 64 KiB bump-arena ~319-cycle limit by a wide margin.
+        let mut i: i64 = 0
+        while i < 500 {
+            let scope = wm.push_owner()
+            wm.pop_owner()
+
+            let col = Collection[i64, RowFields].create_under(wm, scope) ?? {
+                assert_msg(false, "Collection.create_under must not exhaust graph arena")
+                return
+            }
+            let _ = col.insert(wm, i, |iw: WriteCtx| -> RowFields {
+                let mut g = iw
+                return RowFields { value: g.create_i64(i) }
+            })
+            assert(col.select(wm, Some(i)))
+            assert_eq(col.len(), 1)
+            assert_eq(col.peek_selected_write(wm) ?? -1, i)
+
+            let sel = Selection[i64].create_under(wm, scope) ?? {
+                assert_msg(false, "Selection.create_under must not exhaust graph arena")
+                return
+            }
+            assert(sel.select(wm, Some(i + 1000)))
+            assert_eq(sel.peek_selected_write(wm) ?? -1, i + 1000)
+
+            if i == 0 {
+                early_col_opt = Some(col)
+                early_sel_opt = Some(sel)
+            }
+
+            if (i % 2) == 0 {
+                col.destroy(wm)
+                sel.destroy(wm)
+                assert(wm.dispose_owner(scope))
+            } else {
+                // Cascade path: parent dispose tears down both Collection and Selection.
+                assert(wm.dispose_owner(scope))
+            }
+            assert(!col.is_live(wm))
+            assert(!sel.is_live(wm))
+            assert_eq(col.len(), 0)
+            i += 1
+        }
+
+        // Verify early stale handles remain dead after 500 cycles of owner-slot reuse.
+        if let Some(stale_col) = early_col_opt {
+            assert(!stale_col.is_live(wm))
+            assert_eq(stale_col.len(), 0)
+            assert(stale_col.peek_selected_write(wm).is_none())
+            stale_col.destroy(wm)
+        } else {
+            assert(false)
+        }
+        if let Some(stale_sel) = early_sel_opt {
+            assert(!stale_sel.is_live(wm))
+            assert_eq(stale_sel.registered_count(), 0)
+            assert(stale_sel.peek_selected_write(wm).is_none())
+            stale_sel.destroy(wm)
+        } else {
+            assert(false)
+        }
+    })
+
+    graph.destroy()
+}
+
+fn verify_graph_destroy_postorder_and_mutation_guards() -> void {
+    let mut graph = ReactiveGraph.create()
+    let order_counter = UnsafeCell[i64].new(0)
+    let leaf_order = UnsafeCell[i64].new(0)
+    let mid_order = UnsafeCell[i64].new(0)
+    let root_order = UnsafeCell[i64].new(0)
+    let cleanup_rejected = UnsafeCell[bool].new(false)
+    let push_under_rejected = UnsafeCell[bool].new(false)
+    let dispose_rejected = UnsafeCell[bool].new(false)
+    let payload_rejected = UnsafeCell[bool].new(false)
+    let box_rejected = UnsafeCell[bool].new(false)
+    let graph_live_false = UnsafeCell[bool].new(false)
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let root = wm.push_owner()
+        let mid = wm.push_owner_under(root) ?? {
+            assert(false)
+            return
+        }
+        let leaf = wm.push_owner_under(mid) ?? {
+            assert(false)
+            return
+        }
+        wm.pop_owner()
+        wm.pop_owner()
+        wm.pop_owner()
+
+        let guard_state = DestroyGuardState {
+            write: w,
+            parent: root,
+            order_counter: order_counter,
+            order_slot: leaf_order,
+            cleanup_rejected: cleanup_rejected,
+            push_under_rejected: push_under_rejected,
+            dispose_rejected: dispose_rejected,
+            payload_rejected: payload_rejected,
+            box_rejected: box_rejected,
+            graph_live_false: graph_live_false,
+        }
+        assert(wm.set_owner_cleanup[DestroyGuardState](leaf, guard_state, |s: DestroyGuardState| {
+            let n = s.order_counter.get() + 1
+            s.order_counter.set(n)
+            s.order_slot.set(n)
+            let mut gw = s.write
+            s.graph_live_false.set(!gw.graph_is_live())
+            s.cleanup_rejected.set(!gw.set_owner_cleanup[i64](s.parent, 0, |_x: i64| {}))
+            s.push_under_rejected.set(gw.push_owner_under(s.parent).is_none())
+            s.dispose_rejected.set(!gw.dispose_owner(s.parent))
+            s.payload_rejected.set(!gw.set_owner_payload(s.parent, 99))
+            s.box_rejected.set(gw.alloc_owner_box[i64](1).is_none())
+        }))
+        assert(wm.set_owner_cleanup[OrderRecordState](
+            mid,
+            OrderRecordState { order_counter: order_counter, order_slot: mid_order },
+            |s: OrderRecordState| {
+                let n = s.order_counter.get() + 1
+                s.order_counter.set(n)
+                s.order_slot.set(n)
+            },
+        ))
+        assert(wm.set_owner_cleanup[OrderRecordState](
+            root,
+            OrderRecordState { order_counter: order_counter, order_slot: root_order },
+            |s: OrderRecordState| {
+                let n = s.order_counter.get() + 1
+                s.order_counter.set(n)
+                s.order_slot.set(n)
+            },
+        ))
+    })
+
+    // Destroying the graph must drain remaining owners in postorder (leaf -> mid -> root)
+    // while rejecting any re-entrant owner mutations during destroy.
+    graph.destroy()
+
+    assert_eq(leaf_order.get(), 1)
+    assert_eq(mid_order.get(), 2)
+    assert_eq(root_order.get(), 3)
+    assert(graph_live_false.get())
+    assert(cleanup_rejected.get())
+    assert(push_under_rejected.get())
+    assert(dispose_rejected.get())
+    assert(payload_rejected.get())
+    assert(box_rejected.get())
+}
+
+fn verify_bind_selected_round_trip() -> void {
+    let mut graph = ReactiveGraph.create()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let scope = wm.push_owner()
+        wm.pop_owner()
+
+        let col = Collection[i64, RowFields].create_under(wm, scope) ?? {
+            assert(false)
+            return
+        }
+        let _ = col.insert(wm, 10, |iw: WriteCtx| -> RowFields {
+            let mut g = iw
+            return RowFields { value: g.create_i64(100) }
+        })
+        let _ = col.insert(wm, 20, |iw: WriteCtx| -> RowFields {
+            let mut g = iw
+            return RowFields { value: g.create_i64(200) }
+        })
+
+        let col_hits = UnsafeCell[i64].new(0)
+        let col_last_val = UnsafeCell[bool].new(false)
+        let col_last_node = UnsafeCell[u32].new(0)
+        let col_last_prop = UnsafeCell[u32].new(0)
+        let col_last_tier = UnsafeCell[u8].new(0)
+        let col_last_ctx = UnsafeCell[i64].new(0)
+
+        let col_binding = col.bind_selected(
+            wm,
+            10,
+            42,
+            7,
+            2,
+            |slot: BindingSlot, v: bool, ctx: i64| -> void {
+                col_hits.set(col_hits.get() + 1)
+                col_last_val.set(v)
+                col_last_node.set(slot.target_ui_node)
+                col_last_prop.set(slot.prop_id)
+                col_last_tier.set(slot.dirty_tier)
+                col_last_ctx.set(ctx)
+            },
+            789,
+        )
+        assert(col_binding.is_some())
+
+        assert(col.select(wm, Some(10)))
+        let _ = wm.flush_dirty_bindings()
+        assert(col_hits.get() >= 1)
+        assert(col_last_val.get())
+        assert_eq(col_last_node.get(), 42)
+        assert_eq(col_last_prop.get(), 7)
+        assert_eq(col_last_tier.get(), 2)
+        assert_eq(col_last_ctx.get(), 789)
+
+        let hits_after_select = col_hits.get()
+        assert(col.select(wm, Some(20)))
+        let _ = wm.flush_dirty_bindings()
+        assert_eq(col_hits.get(), hits_after_select + 1)
+        assert(!col_last_val.get())
+        assert_eq(col_last_node.get(), 42)
+        assert_eq(col_last_prop.get(), 7)
+        assert_eq(col_last_tier.get(), 2)
+        assert_eq(col_last_ctx.get(), 789)
+
+        let sel = Selection[i64].create_under(wm, scope) ?? {
+            assert(false)
+            return
+        }
+        let sel_hits = UnsafeCell[i64].new(0)
+        let sel_last_val = UnsafeCell[bool].new(false)
+        let sel_last_node = UnsafeCell[u32].new(0)
+        let sel_last_prop = UnsafeCell[u32].new(0)
+        let sel_last_tier = UnsafeCell[u8].new(0)
+        let sel_last_ctx = UnsafeCell[i64].new(0)
+
+        let sel_binding = sel.bind_selected(
+            wm,
+            55,
+            88,
+            11,
+            3,
+            |slot: BindingSlot, v: bool, ctx: i64| -> void {
+                sel_hits.set(sel_hits.get() + 1)
+                sel_last_val.set(v)
+                sel_last_node.set(slot.target_ui_node)
+                sel_last_prop.set(slot.prop_id)
+                sel_last_tier.set(slot.dirty_tier)
+                sel_last_ctx.set(ctx)
+            },
+            456,
+        )
+        assert(sel_binding.is_some())
+
+        assert(sel.select(wm, Some(55)))
+        let _ = wm.flush_dirty_bindings()
+        assert(sel_hits.get() >= 1)
+        assert(sel_last_val.get())
+        assert_eq(sel_last_node.get(), 88)
+        assert_eq(sel_last_prop.get(), 11)
+        assert_eq(sel_last_tier.get(), 3)
+        assert_eq(sel_last_ctx.get(), 456)
+
+        let sel_hits_after = sel_hits.get()
+        assert(sel.clear(wm))
+        let _ = wm.flush_dirty_bindings()
+        assert_eq(sel_hits.get(), sel_hits_after + 1)
+        assert(!sel_last_val.get())
+        assert_eq(sel_last_node.get(), 88)
+        assert_eq(sel_last_prop.get(), 11)
+        assert_eq(sel_last_tier.get(), 3)
+        assert_eq(sel_last_ctx.get(), 456)
+
+        // Disposing parent owner tears down both Collection/Selection and their bindings.
+        assert(wm.dispose_owner(scope))
+        assert(!col.is_live(wm))
+        assert(!sel.is_live(wm))
+    })
+
+    graph.destroy()
+}
+
+fn run_all() -> void {
+    verify_collection_owner_cascade_and_sibling_isolation()
+    verify_selection_owner_cascade_and_sibling_isolation()
+    verify_explicit_destroy_before_parent_dispose_is_idempotent()
+    verify_grandparent_and_ambient_owner_cascade()
+    verify_child_arena_destroy_and_reuse_no_uaf()
+    verify_whole_graph_destroy_invalidates_and_cleans_up()
+    verify_non_inline_string_keys_owner_cascade()
+    verify_set_owner_cleanup_guards()
+    verify_reentrant_child_dispose_owner_parent_no_crash()
+    verify_high_churn_create_destroy_no_arena_exhaustion()
+    verify_graph_destroy_postorder_and_mutation_guards()
+    verify_bind_selected_round_trip()
+}
+
+fn main() -> void {
+    run_all()
+}
+
+@test("collection and selection owner cascade suite")
+fn test_collection_selection_owner_cascade_suite() -> void {
+    run_all()
+}
