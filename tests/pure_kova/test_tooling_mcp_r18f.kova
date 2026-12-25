@@ -1,0 +1,251 @@
+//! Regression tests for `x.tooling.mcp` (R18-F PR-05):
+//! - Flushing a buffered final JSON-RPC frame on EOF without a trailing newline
+//! - Releasing the frame StringBuffer and returning a JSON-RPC -32600 error + exit code 2 on oversized frames
+//! - Rejecting invalid request IDs (`null`, boolean, array, object) with -32600 and `"id":null`
+//! - Saturating `dev.refresh` timing arithmetic (`edit_us = 9223372036854775807`) so `total_us` never wraps negative
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
+import x.tooling.mcp.{
+    McpTestOutcome, clamp_nonneg_i64, compute_refresh_total_us,
+    saturating_add_nonneg_i64, serve_view_input_with_limit,
+}
+import x.view_backend.view_hir.{parse_json_doc}
+
+const FIXTURE_VIEW: String = "conformance/fixtures/settings_page.view.json"
+const MAX_I64: i64 = 9223372036854775807
+const DEFAULT_MAX_FRAME: i64 = 4194304
+
+fn split_nonempty_lines(s: String) -> Vec[String] {
+    let mut lines = Vec[String].new()
+    let len = byte_len(s)
+    let mut cur = sb_new()
+    let mut i: i64 = 0
+    while i < len {
+        let c = byte_at(s, i)
+        if c == 10 {
+            let line = sb_finish(cur)
+            if line != "" {
+                lines.push(line)
+            }
+            cur = sb_new()
+        } else {
+            sb_byte(cur, builtin.lossy_to[u8](c))
+        }
+        i += 1
+    }
+    let tail = sb_finish(cur)
+    if tail != "" {
+        lines.push(tail)
+    }
+    return lines
+}
+
+fn repeat_char(ch: u8, n: i64) -> String {
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        sb_byte(b, ch)
+        i += 1
+    }
+    return sb_finish(b)
+}
+
+@io
+fn run_session(input: String, max_frame_bytes: i64) -> McpTestOutcome {
+    let res = serve_view_input_with_limit(FIXTURE_VIEW, input, max_frame_bytes)
+    match res {
+        Ok(outcome) => { return outcome },
+        Err(msg) => {
+            assert_msg(false, "serve_view_input_with_limit failed: " + msg)
+            return McpTestOutcome { exit_code: -1, stdout: "" }
+        },
+    }
+}
+
+fn assert_invalid_request_null_id(line: String, label: String) -> void {
+    let doc = parse_json_doc(line) catch {
+        assert_msg(false, label + ": response is not valid JSON: " + line)
+        return
+    }
+    let root = doc.root
+    assert_msg(doc.is_object(root), label + ": response root must be object")
+    let rid = doc.at(root, "id")
+    assert_msg(doc.present(rid), label + ": response must have id field")
+    assert_msg(doc.is_null(rid), label + ": response id must be JSON null")
+    let err = doc.at(root, "error")
+    assert_msg(doc.is_object(err), label + ": response must have error object")
+    assert_eq(doc.i64_opt(doc.at(err, "code")) ?? 0, -32600)
+}
+
+@test("tooling MCP flushes buffered final frame on EOF without trailing newline")
+@io
+fn test_eof_without_trailing_newline() -> void {
+    // Single frame with no trailing '\n' must still be processed before exiting 0.
+    let single = run_session("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", DEFAULT_MAX_FRAME)
+    assert_eq(single.exit_code, 0)
+    let lines1 = split_nonempty_lines(single.stdout)
+    assert_eq(lines1.len(), 1)
+    let d1 = parse_json_doc(lines1.index_get(0)) catch {
+        assert_msg(false, "single EOF frame response parse failed")
+        return
+    }
+    assert_eq(d1.i64_opt(d1.at(d1.root, "id")) ?? -1, 1)
+    assert_msg(d1.is_object(d1.at(d1.root, "result")), "single EOF ping must return result object")
+
+    // Multi-frame stream where the last frame has no trailing '\n' must emit both responses.
+    let multi_in = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"b\",\"method\":\"ping\"}"
+    let multi = run_session(multi_in, DEFAULT_MAX_FRAME)
+    assert_eq(multi.exit_code, 0)
+    let lines2 = split_nonempty_lines(multi.stdout)
+    assert_eq(lines2.len(), 2)
+    let da = parse_json_doc(lines2.index_get(0)) catch {
+        assert_msg(false, "multi EOF first response parse failed")
+        return
+    }
+    let db = parse_json_doc(lines2.index_get(1)) catch {
+        assert_msg(false, "multi EOF second response parse failed")
+        return
+    }
+    assert_eq(da.text(da.at(da.root, "id")), "a")
+    assert_eq(db.text(db.at(db.root, "id")), "b")
+
+    // Empty EOF stream exits cleanly with no output.
+    let empty = run_session("", DEFAULT_MAX_FRAME)
+    assert_eq(empty.exit_code, 0)
+    assert_eq(empty.stdout, "")
+}
+
+@test("tooling MCP releases builder and returns -32600 + exit 2 on oversized frame")
+@io
+fn test_oversized_frame_releases_builder_and_errors() -> void {
+    // Exact boundary frame succeeds.
+    let exact_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+    let exact_len = byte_len(exact_req)
+    let ok_res = run_session(exact_req, exact_len)
+    assert_eq(ok_res.exit_code, 0)
+    let ok_lines = split_nonempty_lines(ok_res.stdout)
+    assert_eq(ok_lines.len(), 1)
+
+    // 1 byte over limit returns exit code 2 and explicit JSON-RPC -32600 with id:null.
+    let over_small = run_session(exact_req, exact_len - 1)
+    assert_eq(over_small.exit_code, 2)
+    let err_lines = split_nonempty_lines(over_small.stdout)
+    assert_eq(err_lines.len(), 1)
+    assert_invalid_request_null_id(err_lines.index_get(0), "oversized small limit")
+
+    // Exceeding the 4 MiB default frame cap also returns exit code 2 and JSON-RPC -32600.
+    let huge_line = repeat_char(97, DEFAULT_MAX_FRAME + 1)
+    let over_default = run_session(huge_line, DEFAULT_MAX_FRAME)
+    assert_eq(over_default.exit_code, 2)
+    let huge_lines = split_nonempty_lines(over_default.stdout)
+    assert_eq(huge_lines.len(), 1)
+    assert_invalid_request_null_id(huge_lines.index_get(0), "oversized 4MiB default limit")
+}
+
+@test("tooling MCP rejects id:null, bool, array, and object with -32600 and id:null")
+@io
+fn test_invalid_request_ids_return_32600_null() -> void {
+    let b = sb_new()
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"ping\"}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"ping\"}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":{\"k\":1},\"method\":\"ping\"}\n")
+    // Notification (no id) must produce no reply.
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    // Valid trailing request without newline confirms the server remains healthy.
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}")
+    let input = sb_finish(b)
+
+    let out = run_session(input, DEFAULT_MAX_FRAME)
+    assert_eq(out.exit_code, 0)
+    let lines = split_nonempty_lines(out.stdout)
+    // 5 invalid-id errors + 0 for notification + 1 valid ping = 6 lines.
+    assert_eq(lines.len(), 6)
+
+    assert_invalid_request_null_id(lines.index_get(0), "id:null")
+    assert_invalid_request_null_id(lines.index_get(1), "id:true")
+    assert_invalid_request_null_id(lines.index_get(2), "id:false")
+    assert_invalid_request_null_id(lines.index_get(3), "id:array")
+    assert_invalid_request_null_id(lines.index_get(4), "id:object")
+
+    let last = parse_json_doc(lines.index_get(5)) catch {
+        assert_msg(false, "valid ping after invalid ids failed to parse")
+        return
+    }
+    assert_eq(last.i64_opt(last.at(last.root, "id")) ?? -1, 99)
+    assert_msg(last.is_object(last.at(last.root, "result")), "valid ping after invalid ids must succeed")
+}
+
+@test("tooling MCP saturates dev.refresh timings for edit_us = 9223372036854775807")
+@io
+fn test_refresh_timing_saturation_and_overflow_safety() -> void {
+    // Pure helper saturation checks.
+    assert_eq(clamp_nonneg_i64(-1), 0)
+    assert_eq(clamp_nonneg_i64(0), 0)
+    assert_eq(clamp_nonneg_i64(MAX_I64), MAX_I64)
+    assert_eq(saturating_add_nonneg_i64(MAX_I64, 1), MAX_I64)
+    assert_eq(saturating_add_nonneg_i64(MAX_I64 - 5, 10), MAX_I64)
+    assert_eq(saturating_add_nonneg_i64(-100, 42), 42)
+    assert_eq(compute_refresh_total_us(MAX_I64, 10, 1, 1, 1, 1), MAX_I64)
+    assert_eq(compute_refresh_total_us(-500, 10, 2, 3, 4, 5), 24)
+    assert_eq(compute_refresh_total_us(150, 10, 2, 3, 4, 5), 174)
+
+    // End-to-end dev.refresh with edit_us = 9223372036854775807 and negative edit_us.
+    let req_max = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":9223372036854775807,\"include_screenshot\":false}}}\n"
+    let req_neg = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":-500,\"include_screenshot\":false}}}"
+    let out = run_session(req_max + req_neg, DEFAULT_MAX_FRAME)
+    assert_eq(out.exit_code, 0)
+    let lines = split_nonempty_lines(out.stdout)
+    assert_eq(lines.len(), 2)
+
+    // Verify edit_us = i64::MAX saturates total_us to i64::MAX without wrapping negative.
+    let rpc1 = parse_json_doc(lines.index_get(0)) catch {
+        assert_msg(false, "dev.refresh max edit_us RPC parse failed")
+        return
+    }
+    let res1 = rpc1.at(rpc1.root, "result")
+    assert_msg(!rpc1.flag(rpc1.at(res1, "isError")), "dev.refresh max edit_us should not error")
+    let content1 = rpc1.at(res1, "content")
+    let payload1_str = rpc1.text(rpc1.at(rpc1.arr_at(content1, 0), "text"))
+    let payload1 = parse_json_doc(payload1_str) catch {
+        assert_msg(false, "dev.refresh max edit_us payload parse failed")
+        return
+    }
+    let timings1 = payload1.at(payload1.root, "timings_us")
+    let edit1 = payload1.i64_opt(payload1.at(timings1, "edit_us")) ?? -1
+    let total1 = payload1.i64_opt(payload1.at(timings1, "total_us")) ?? -1
+    assert_eq(edit1, MAX_I64)
+    assert_eq(total1, MAX_I64)
+    assert_msg(total1 >= 0, "total_us must never wrap negative")
+    assert_msg(!payload1.flag(payload1.at(timings1, "falsification_triggered")), "untrusted edit_us must not trigger falsification")
+
+    // Verify negative edit_us is clamped to 0 and total_us stays positive.
+    let rpc2 = parse_json_doc(lines.index_get(1)) catch {
+        assert_msg(false, "dev.refresh neg edit_us RPC parse failed")
+        return
+    }
+    let res2 = rpc2.at(rpc2.root, "result")
+    assert_msg(!rpc2.flag(rpc2.at(res2, "isError")), "dev.refresh neg edit_us should not error")
+    let content2 = rpc2.at(res2, "content")
+    let payload2_str = rpc2.text(rpc2.at(rpc2.arr_at(content2, 0), "text"))
+    let payload2 = parse_json_doc(payload2_str) catch {
+        assert_msg(false, "dev.refresh neg edit_us payload parse failed")
+        return
+    }
+    let timings2 = payload2.at(payload2.root, "timings_us")
+    let edit2 = payload2.i64_opt(payload2.at(timings2, "edit_us")) ?? -1
+    let total2 = payload2.i64_opt(payload2.at(timings2, "total_us")) ?? -1
+    assert_eq(edit2, 0)
+    assert_msg(total2 > 0, "total_us must remain positive when edit_us is clamped to 0")
+}
+
+@io
+fn main() -> void {
+    test_eof_without_trailing_newline()
+    test_oversized_frame_releases_builder_and_errors()
+    test_invalid_request_ids_return_32600_null()
+    test_refresh_timing_saturation_and_overflow_safety()
+    println("test_tooling_mcp_r18f: PASS")
+}
