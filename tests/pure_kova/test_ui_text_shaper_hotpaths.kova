@@ -1,0 +1,338 @@
+package test_ui_text_shaper_hotpaths
+
+import std.collections.{Vec}
+import x.ui.{
+    FontInstance,
+    FontSpec,
+    ResolvedFontTier,
+    inspect_grapheme,
+    segment_graphemes,
+}
+import x.ui.text_shaper.{
+    ComplexScriptPolicy,
+    ShapedGlyphCluster,
+    ShapedRun,
+    TextDirection,
+    TextShaper,
+    caret_x_in_shaped_runs,
+    classify_text_fast_path,
+    destroy_shaped_runs,
+    hit_test_shaped_runs_ltr,
+    requires_complex_or_bidi_shaping,
+}
+
+fn make_zero_bytes(n: i64) -> Vec[u8] {
+    let mut v = Vec[u8].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        v.push(0)
+        i += 1
+    }
+    return v
+}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { -v } else { v }
+}
+
+fn make_custom_fallbacks() -> Vec[String] {
+    let mut fb = Vec[String].new()
+    fb.push("PingFang SC")
+    fb.push("Noto Color Emoji")
+    fb.push("Symbols Nerd Font Mono")
+    return fb
+}
+
+fn build_mixed_unicode_line() -> String {
+    // ASCII + CJK + Emoji ZWJ family + Flags + Keycap + ASCII+combining accent + CRLF + PUA (U+E000)
+    return "Hi 中文👨‍👩‍👧‍👦🇺🇸🇨🇳1️⃣é\r\n!"
+}
+
+@io
+fn assert_shaper_matches_reference(font: FontInstance, text: String) -> void {
+    let shaper = TextShaper.create_default(font)
+    let runs = shaper.shape_line(text)
+    assert(runs.len() == 1)
+    let rs = runs.as_slice()
+
+    // Compute exact reference via segment_graphemes + inspect_grapheme + font.measure_cluster
+    let segs = segment_graphemes(text)
+    let mut ref_starts = Vec[u32].new()
+    let mut ref_ends = Vec[u32].new()
+    let mut ref_scalars = Vec[u32].new()
+    let mut ref_advs = Vec[f32].new()
+    let mut ref_cols = Vec[u16].new()
+    let mut ref_tiers = Vec[ResolvedFontTier].new()
+
+    let mut rel_byte: u32 = 0
+    let mut ref_total_adv: f32 = 0.0
+    let mut ref_dom_tier = ResolvedFontTier.Primary
+    let mut ref_dom_fam = font.primary_family()
+    let mut si: i64 = 0
+    while si < segs.len() {
+        let cl_str = segs.index_get(si)
+        let cl_len = builtin.lossy_to[u32](cl_str.len())
+        let info = inspect_grapheme(cl_str)
+        if info.first_scalar != 10 && info.first_scalar != 13 {
+            let rm = font.measure_cluster(cl_str, |a| {
+                if a.is_emoji_presentation || a.is_east_asian_wide { 2 } else { 1 }
+            })
+            if rm.tier != ResolvedFontTier.Primary && ref_dom_tier == ResolvedFontTier.Primary {
+                ref_dom_tier = rm.tier
+                ref_dom_fam = rm.resolved_family
+            }
+            ref_starts.push(rel_byte)
+            ref_ends.push(rel_byte + cl_len)
+            ref_scalars.push(info.first_scalar)
+            ref_advs.push(rm.advance_px)
+            ref_cols.push(builtin.lossy_to[u16](rm.cell_columns))
+            ref_tiers.push(rm.tier)
+            ref_total_adv = ref_total_adv + rm.advance_px
+        }
+        rel_byte = rel_byte + cl_len
+        si += 1
+    }
+
+    assert(rs[0].clusters.len() == ref_starts.len())
+    assert(abs_f32(rs[0].advance_px - ref_total_adv) < 0.0001)
+    assert(rs[0].resolved_family == ref_dom_fam)
+    assert(rs[0].tier == ref_dom_tier)
+
+    let mut ci: i64 = 0
+    while ci < rs[0].clusters.len() {
+        let cl = rs[0].clusters.index_get(ci)
+        assert(cl.byte_start == ref_starts.index_get(ci))
+        assert(cl.byte_end == ref_ends.index_get(ci))
+        assert(cl.first_scalar == ref_scalars.index_get(ci))
+        assert(abs_f32(cl.advance_px - ref_advs.index_get(ci)) < 0.0001)
+        assert(cl.cell_columns == ref_cols.index_get(ci))
+        assert(cl.tier == ref_tiers.index_get(ci))
+        ci += 1
+    }
+
+    destroy_shaped_runs(move runs)
+    shaper.destroy()
+}
+
+@test("FINDING-4: streaming UAX #29 matches reference across monospace, proportional, custom fallbacks, and empty font")
+fn test_streaming_unicode_equivalence() {
+    let text = build_mixed_unicode_line()
+
+    // 1. Monospace font
+    let mono = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: Vec[String].new(),
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: true,
+    })
+    assert_shaper_matches_reference(mono, text)
+    mono.destroy()
+
+    // 2. Proportional font
+    let prop = FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: Vec[String].new(),
+        size_pt: 16.0,
+        dpi_scale: 1.5,
+        monospace: false,
+    })
+    assert_shaper_matches_reference(prop, text)
+    prop.destroy()
+
+    // 3. Custom fallbacks (PingFang SC / Noto Color Emoji / Symbols Nerd Font Mono)
+    let custom = FontInstance.create(FontSpec {
+        primary_family: "Fira Code",
+        fallbacks: make_custom_fallbacks(),
+        size_pt: 15.0,
+        dpi_scale: 2.0,
+        monospace: true,
+    })
+    assert_shaper_matches_reference(custom, text)
+    // Explicitly verify PUA U+E000 resolves to SymbolFallback with custom family
+    let sh_pua = TextShaper.create_default(custom)
+    let pua_runs = sh_pua.shape_line("")
+    assert(pua_runs.len() == 1)
+    let pua_s = pua_runs.as_slice()
+    assert(pua_s[0].tier == ResolvedFontTier.SymbolFallback)
+    assert(pua_s[0].resolved_family == "Symbols Nerd Font Mono")
+    assert(pua_s[0].clusters.len() == 1)
+    assert(pua_s[0].clusters.index_get(0).first_scalar == 0xE000)
+    destroy_shaped_runs(move pua_runs)
+    sh_pua.destroy()
+    custom.destroy()
+
+    // 4. Empty/null FontInstance
+    let zf = make_zero_bytes(builtin.size_of[FontInstance]())
+    let empty_font = unsafe { *ptr.from_addr[*const FontInstance](builtin.addr(zf.as_slice().as_ptr())) }
+    assert_shaper_matches_reference(empty_font, text)
+}
+
+@test("FINDING-5: hit_test rejects NaN/right overflow and excludes trailing CRLF; caret_x handles RTL and mixed runs")
+fn test_hit_test_and_rtl_caret() {
+    let font = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: Vec[String].new(),
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: true,
+    })
+    let shaper = TextShaper.create_default(font)
+    let runs = shaper.shape_line("ab\r\n")
+    assert(runs.len() == 1)
+    let total_w = runs.as_slice()[0].advance_px
+    assert(total_w > 0.0)
+
+    let nan_v: f32 = 0.0 / 0.0
+    assert(hit_test_shaped_runs_ltr(runs.as_slice(), nan_v, false) == None)
+    assert(hit_test_shaped_runs_ltr(runs.as_slice(), nan_v, true) == None)
+    assert(hit_test_shaped_runs_ltr(runs.as_slice(), 9999.0, false) == None)
+    assert((hit_test_shaped_runs_ltr(runs.as_slice(), 9999.0, true) ?? 99) == 2)
+    assert((hit_test_shaped_runs_ltr(runs.as_slice(), total_w, false) ?? 99) == 2)
+    assert(hit_test_shaped_runs_ltr(runs.as_slice(), -1.0, false) == None)
+    assert((hit_test_shaped_runs_ltr(runs.as_slice(), -1.0, true) ?? 99) == 0)
+
+    destroy_shaped_runs(move runs)
+    shaper.destroy()
+    font.destroy()
+
+    // 3-cluster RTL run (total width 30px, visual order [4..6), [2..4), [0..2))
+    let mut rtl_clusters = Vec[ShapedGlyphCluster].new()
+    rtl_clusters.push(ShapedGlyphCluster {
+        byte_start: 4, byte_end: 6, first_scalar: 0x0627, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    rtl_clusters.push(ShapedGlyphCluster {
+        byte_start: 2, byte_end: 4, first_scalar: 0x0628, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    rtl_clusters.push(ShapedGlyphCluster {
+        byte_start: 0, byte_end: 2, first_scalar: 0x0629, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    let mut rtl_runs = Vec[ShapedRun].new()
+    rtl_runs.push(ShapedRun {
+        byte_start: 0, byte_end: 6, direction: TextDirection.Rtl,
+        font_cache_key: 1, resolved_family: "Arabic", tier: ResolvedFontTier.Primary,
+        advance_px: 30.0, line_height_px: 16.0, baseline_px: 12.0,
+        clusters: move rtl_clusters,
+    })
+    assert(abs_f32(caret_x_in_shaped_runs(rtl_runs.as_slice(), 0) - 30.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(rtl_runs.as_slice(), 2) - 20.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(rtl_runs.as_slice(), 4) - 10.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(rtl_runs.as_slice(), 6) - 0.0) < 0.001)
+    destroy_shaped_runs(move rtl_runs)
+
+    // Mixed LTR [0..3) (30px) + RTL [3..9) (30px)
+    let mut ltr_cls = Vec[ShapedGlyphCluster].new()
+    ltr_cls.push(ShapedGlyphCluster {
+        byte_start: 0, byte_end: 1, first_scalar: 97, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Ltr,
+    })
+    ltr_cls.push(ShapedGlyphCluster {
+        byte_start: 1, byte_end: 2, first_scalar: 98, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Ltr,
+    })
+    ltr_cls.push(ShapedGlyphCluster {
+        byte_start: 2, byte_end: 3, first_scalar: 32, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Ltr,
+    })
+    let mut rtl_cls2 = Vec[ShapedGlyphCluster].new()
+    rtl_cls2.push(ShapedGlyphCluster {
+        byte_start: 7, byte_end: 9, first_scalar: 0x0627, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    rtl_cls2.push(ShapedGlyphCluster {
+        byte_start: 5, byte_end: 7, first_scalar: 0x0628, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    rtl_cls2.push(ShapedGlyphCluster {
+        byte_start: 3, byte_end: 5, first_scalar: 0x0629, advance_px: 10.0,
+        cell_columns: 1, tier: ResolvedFontTier.Primary, direction: TextDirection.Rtl,
+    })
+    let mut mixed = Vec[ShapedRun].new()
+    mixed.push(ShapedRun {
+        byte_start: 0, byte_end: 3, direction: TextDirection.Ltr,
+        font_cache_key: 1, resolved_family: "Mono", tier: ResolvedFontTier.Primary,
+        advance_px: 30.0, line_height_px: 16.0, baseline_px: 12.0,
+        clusters: move ltr_cls,
+    })
+    mixed.push(ShapedRun {
+        byte_start: 3, byte_end: 9, direction: TextDirection.Rtl,
+        font_cache_key: 1, resolved_family: "Arabic", tier: ResolvedFontTier.Primary,
+        advance_px: 30.0, line_height_px: 16.0, baseline_px: 12.0,
+        clusters: move rtl_cls2,
+    })
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 0) - 0.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 2) - 20.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 3) - 60.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 5) - 50.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 7) - 40.0) < 0.001)
+    assert(abs_f32(caret_x_in_shaped_runs(mixed.as_slice(), 9) - 30.0) < 0.001)
+    destroy_shaped_runs(move mixed)
+}
+
+@test("FINDING-6: BOM is not complex, complex probe preserves ascii_only=false, prefix split works, and null TextShaper is safe")
+fn test_bom_prefix_split_and_null_shaper() {
+    assert(!requires_complex_or_bidi_shaping(0xfeff))
+    assert(requires_complex_or_bidi_shaping(0xfefc))
+
+    // Real UTF-8 BOM (U+FEFF = 0xEF 0xBB 0xBF) + ASCII / CJK
+    let bom_ascii = "﻿hello world"
+    let p_bom_ascii = classify_text_fast_path(bom_ascii)
+    assert(p_bom_ascii.is_fast_path_ltr)
+    assert(p_bom_ascii.first_complex_byte == -1)
+    assert(!p_bom_ascii.ascii_only)
+
+    let bom_cjk = "﻿中文测试"
+    let p_bom_cjk = classify_text_fast_path(bom_cjk)
+    assert(p_bom_cjk.is_fast_path_ltr)
+    assert(p_bom_cjk.first_complex_byte == -1)
+    assert(p_bom_cjk.has_cjk_or_emoji)
+
+    // Mixed "abc مرحبا": public classify_text_fast_path must keep ascii_only == false
+    let mixed = "abc مرحبا"
+    let p_mixed = classify_text_fast_path(mixed)
+    assert(!p_mixed.is_fast_path_ltr)
+    assert(!p_mixed.ascii_only)
+    assert(p_mixed.first_complex_byte == 4)
+
+    let font = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: Vec[String].new(),
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: true,
+    })
+    let gm = font.grid_metrics()
+    let shaper = TextShaper.create_default(font)
+    let runs = shaper.shape_line(mixed)
+    assert(runs.len() == 2)
+    let rs = runs.as_slice()
+    assert(rs[0].byte_start == 0)
+    assert(rs[0].byte_end == 4)
+    assert(rs[0].clusters.len() == 4)
+    assert(rs[0].clusters.index_get(0).byte_start == 0 && rs[0].clusters.index_get(0).byte_end == 1)
+    assert(rs[0].clusters.index_get(3).byte_start == 3 && rs[0].clusters.index_get(3).byte_end == 4)
+    assert(abs_f32(rs[0].advance_px - gm.cell_w_px * 4.0) < 0.001)
+    assert(rs[1].byte_start == 4)
+    assert(rs[1].byte_end == builtin.lossy_to[u32](mixed.len()))
+    assert(rs[1].degraded_complex_fallback)
+    assert(rs[1].clusters.len() == 5)
+    assert(rs[1].clusters.index_get(0).byte_start == 4)
+    assert(rs[1].clusters.index_get(4).byte_end == builtin.lossy_to[u32](mixed.len()))
+    destroy_shaped_runs(move runs)
+    shaper.destroy()
+    font.destroy()
+
+    // Zero-initialized / null-pointer TextShaper must return safe defaults without dereference
+    let zs = make_zero_bytes(builtin.size_of[TextShaper]())
+    let null_shaper = unsafe { *ptr.from_addr[*const TextShaper](builtin.addr(zs.as_slice().as_ptr())) }
+    assert(null_shaper.policy() == ComplexScriptPolicy.CoreFastPathOnly)
+    assert(null_shaper.fast_path_calls() == 0)
+    assert(null_shaper.slow_path_calls() == 0)
+    assert(null_shaper.degraded_complex_runs() == 0)
+    let empty_runs = null_shaper.shape_line("abc")
+    assert(empty_runs.len() == 0)
+    destroy_shaped_runs(move empty_runs)
+}

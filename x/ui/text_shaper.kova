@@ -9,14 +9,21 @@ package x.ui.text_shaper
 
 import std.collections.{Vec}
 import std.mem.{PoolMgr}
-import x.infra.text.unicode_grapheme.{decode_utf8_at_bytes}
+import x.infra.text.unicode_grapheme.{
+    GCB_OTHER,
+    GCB_PREPEND,
+    Uax29State,
+    classify_gcb,
+    decode_utf8_at_bytes,
+    is_east_asian_wide,
+    is_extended_pictographic,
+    step_uax29,
+}
 import x.ui.effects.{io}
 import x.ui.{
     FontCacheKey,
     FontInstance,
     ResolvedFontTier,
-    inspect_grapheme,
-    segment_graphemes,
 }
 
 pub enum TextDirection {
@@ -112,19 +119,16 @@ pub fn requires_complex_or_bidi_shaping(cp: u32) -> bool {
     if cp == 0x061c || cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) {
         return true
     }
-    // Hebrew & Arabic Presentation Forms
-    if (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) { return true }
+    // Hebrew & Arabic Presentation Forms (Arabic Presentation Forms-B ends at U+FEFC; U+FEFF is BOM/ZWNBSP)
+    if (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfefc) { return true }
     // Supplementary RTL scripts (Cypriot, Imperial Aramaic, Phoenician, Adlam, Arabic Math)
     if (cp >= 0x10800 && cp <= 0x10fff) || (cp >= 0x1e800 && cp <= 0x1eeff) { return true }
     return false
 }
 
-/// Zero-allocation `O(N)` fast-path classifier (`KOV-1611`):
-/// ASCII, Latin/Cyrillic/Greek, CJK (`Han`/`Kana`/`Hangul`), and Emoji stay on the zero-dependency
-/// Core Fast Path; Arabic/Hebrew/Indic/BiDi controls trigger the pluggable slow-path boundary.
 @no_alloc
 @no_suspend
-pub fn classify_text_fast_path(text: String) -> TextFastPathProbe {
+fn classify_text_fast_path_with_prefix_ascii(text: String) -> (TextFastPathProbe, bool) {
     let bytes = text.as_bytes()
     let n = bytes.len()
     let mut i: i64 = 0
@@ -136,33 +140,50 @@ pub fn classify_text_fast_path(text: String) -> TextFastPathProbe {
             i = i + 1
             continue
         }
+        let prefix_ascii = ascii_only
         ascii_only = false
         // Strict UTF-8 validation: malformed bytes decode to U+FFFD and advance by 1 without swallowing following ASCII
         let (cp, adv) = decode_utf8_at_bytes(bytes, i)
         if adv <= 0 { break }
         if requires_complex_or_bidi_shaping(cp) {
-            return TextFastPathProbe {
-                complexity: ScriptComplexity.ComplexOrBidi,
-                is_fast_path_ltr: false,
-                ascii_only: false,
-                has_cjk_or_emoji: has_cjk_or_emoji,
-                first_complex_byte: i,
-                first_complex_scalar: cp,
-            }
+            return (
+                TextFastPathProbe {
+                    complexity: ScriptComplexity.ComplexOrBidi,
+                    is_fast_path_ltr: false,
+                    ascii_only: false,
+                    has_cjk_or_emoji: has_cjk_or_emoji,
+                    first_complex_byte: i,
+                    first_complex_scalar: cp,
+                },
+                prefix_ascii,
+            )
         }
         if cp >= 0x1100 {
             has_cjk_or_emoji = true
         }
         i = i + adv
     }
-    return TextFastPathProbe {
-        complexity: ScriptComplexity.FastPathLtr,
-        is_fast_path_ltr: true,
-        ascii_only: ascii_only,
-        has_cjk_or_emoji: has_cjk_or_emoji,
-        first_complex_byte: -1,
-        first_complex_scalar: 0,
-    }
+    return (
+        TextFastPathProbe {
+            complexity: ScriptComplexity.FastPathLtr,
+            is_fast_path_ltr: true,
+            ascii_only: ascii_only,
+            has_cjk_or_emoji: has_cjk_or_emoji,
+            first_complex_byte: -1,
+            first_complex_scalar: 0,
+        },
+        ascii_only,
+    )
+}
+
+/// Zero-allocation `O(N)` fast-path classifier (`KOV-1611`):
+/// ASCII, Latin/Cyrillic/Greek, CJK (`Han`/`Kana`/`Hangul`), and Emoji stay on the zero-dependency
+/// Core Fast Path; Arabic/Hebrew/Indic/BiDi controls trigger the pluggable slow-path boundary.
+@no_alloc
+@no_suspend
+pub fn classify_text_fast_path(text: String) -> TextFastPathProbe {
+    let (probe, _) = classify_text_fast_path_with_prefix_ascii(text)
+    return probe
 }
 
 struct TextShaperCounters {
@@ -182,6 +203,13 @@ impl TextShaperInner {
     fn record_fast(mut self) -> void { self.counters.fast_path_calls += 1 }
     fn record_slow(mut self) -> void { self.counters.slow_path_calls += 1 }
     fn record_degraded(mut self) -> void { self.counters.degraded_complex_runs += 1 }
+}
+
+struct CachedTierMetrics {
+    init: bool = false,
+    advance_px: f32 = 0.0,
+    cell_columns: u16 = 0,
+    tier: ResolvedFontTier = ResolvedFontTier.Primary,
 }
 
 pub struct TextShaper {
@@ -212,6 +240,10 @@ impl TextShaper {
         }
         let pool = PoolMgr.new(builtin.size_of[TextShaperInner](), 1)
         let slot = pool.alloc_slot()
+        if slot == 0 {
+            let null_p = unsafe { ptr.from_addr[*mut TextShaperInner](0) }
+            return TextShaper { pool: pool, ptr: null_p }
+        }
         let p = unsafe { ptr.from_addr[*mut TextShaperInner](builtin.lossy_to[usize](slot)) }
         unsafe {
             *p = TextShaperInner {
@@ -231,32 +263,58 @@ impl TextShaper {
     }
 
     pub fn policy(self) -> ComplexScriptPolicy {
+        if builtin.addr(self.ptr) == 0 { return ComplexScriptPolicy.CoreFastPathOnly }
         return unsafe { (*self.ptr).counters.policy }
     }
 
     pub fn fast_path_calls(self) -> u64 {
+        if builtin.addr(self.ptr) == 0 { return 0 }
         return unsafe { (*self.ptr).counters.fast_path_calls }
     }
 
     pub fn slow_path_calls(self) -> u64 {
+        if builtin.addr(self.ptr) == 0 { return 0 }
         return unsafe { (*self.ptr).counters.slow_path_calls }
     }
 
     pub fn degraded_complex_runs(self) -> u64 {
+        if builtin.addr(self.ptr) == 0 { return 0 }
         return unsafe { (*self.ptr).counters.degraded_complex_runs }
+    }
+
+    @io
+    fn probe_tier(font: FontInstance, probe_cluster: String) -> (CachedTierMetrics, String) {
+        let run_m = font.measure_cluster(probe_cluster, |a| {
+            if a.is_emoji_presentation || a.is_east_asian_wide { 2 } else { 1 }
+        })
+        return (
+            CachedTierMetrics {
+                init: true,
+                advance_px: run_m.advance_px,
+                cell_columns: builtin.lossy_to[u16](run_m.cell_columns),
+                tier: run_m.tier,
+            },
+            run_m.resolved_family,
+        )
     }
 
     @io
     fn shape_fast_ltr_span(
         font: FontInstance,
-        span_text: String,
-        base_byte_offset: u32,
+        text: String,
+        span_start: i64,
+        span_end: i64,
         ascii_only: bool,
         degraded_complex: bool,
     ) -> ShapedRun {
         let gm = font.grid_metrics()
-        let bytes = span_text.as_bytes()
+        let all_bytes = text.as_bytes()
+        let total_len = all_bytes.len()
+        let s_start = if span_start < 0 { 0 } else if span_start > total_len { total_len } else { span_start }
+        let s_end = if span_end < s_start { s_start } else if span_end > total_len { total_len } else { span_end }
+        let bytes = all_bytes[s_start..s_end]
         let n = bytes.len()
+        let base_byte_offset = builtin.lossy_to[u32](s_start)
         if ascii_only {
             let mut clusters = Vec[ShapedGlyphCluster].with_capacity(n)
             let mut i: i64 = 0
@@ -295,41 +353,261 @@ impl TextShaper {
             }
         }
 
-        let mut clusters = Vec[ShapedGlyphCluster].new()
-        // Unicode fast path: UAX #29 grapheme segmentation + East Asian Wide / Emoji tier resolution
-        let segs = segment_graphemes(span_text)
-        let mut rel_byte: u32 = 0
+        // Unicode fast path: single-pass streaming UAX #29 segmentation on []u8
+        // with per-line lazy Tier metric caching (at most 4 font.measure_cluster probes per line).
+        let est = if n <= 64 { n } else { (n + 1) / 2 }
+        let mut clusters = Vec[ShapedGlyphCluster].with_capacity(est)
         let mut total_adv: f32 = 0.0
         let mut dominant_tier = ResolvedFontTier.Primary
         let mut dominant_family = font.primary_family()
-        let mut si: i64 = 0
-        while si < segs.len() {
-            let cl_str = segs.index_get(si)
-            let cl_len = builtin.lossy_to[u32](cl_str.len())
-            let info = inspect_grapheme(cl_str)
-            if info.first_scalar != 10 && info.first_scalar != 13 {
-                let run_m = font.measure_cluster(cl_str, |a| {
-                    if a.is_emoji_presentation || a.is_east_asian_wide { 2 } else { 1 }
-                })
-                if run_m.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
-                    dominant_tier = run_m.tier
-                    dominant_family = run_m.resolved_family
+
+        let mut tier_primary = CachedTierMetrics {}
+        let mut tier_cjk = CachedTierMetrics {}
+        let mut tier_emoji = CachedTierMetrics {}
+        let mut tier_symbol = CachedTierMetrics {}
+
+        let mut uax = Uax29State {}
+        let mut in_cluster = false
+        let mut cl_start: i64 = 0
+        let mut cl_first_cp: u32 = 0
+        let mut cl_has_zwj = false
+        let mut cl_has_vs16 = false
+        let mut cl_has_vs15 = false
+        let mut cl_any_ep = false
+
+        let mut i: i64 = 0
+        while i < n {
+            let b0 = bytes[i]
+            // Printable ASCII inline fast branch: safe when not preceded by Prepend and not followed by non-ASCII
+            if b0 >= 0x20 && b0 < 0x7f && uax.prev_gcb != GCB_PREPEND && (i + 1 >= n || bytes[i + 1] < 0x80) {
+                if in_cluster {
+                    if cl_first_cp != 10 && cl_first_cp != 13 {
+                        let is_emoji = !cl_has_vs15 && (cl_has_vs16 || cl_has_zwj || cl_any_ep)
+                        let m = if is_emoji {
+                            if !tier_emoji.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "😀")
+                                tier_emoji = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_emoji
+                        } else if is_east_asian_wide(cl_first_cp) {
+                            if !tier_cjk.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "中")
+                                tier_cjk = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_cjk
+                        } else if cl_first_cp >= 0xE000 && cl_first_cp <= 0xF8FF {
+                            if !tier_symbol.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "")
+                                tier_symbol = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_symbol
+                        } else {
+                            if !tier_primary.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "a")
+                                tier_primary = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_primary
+                        }
+                        clusters.push(ShapedGlyphCluster {
+                            byte_start: base_byte_offset + builtin.lossy_to[u32](cl_start),
+                            byte_end: base_byte_offset + builtin.lossy_to[u32](i),
+                            first_scalar: cl_first_cp,
+                            advance_px: m.advance_px,
+                            cell_columns: m.cell_columns,
+                            tier: m.tier,
+                            direction: TextDirection.Ltr,
+                            is_contextual_shaped: false,
+                        })
+                        total_adv = total_adv + m.advance_px
+                    }
+                    in_cluster = false
                 }
+                if !tier_primary.init {
+                    let (pm, pfam) = TextShaper.probe_tier(font, "a")
+                    tier_primary = pm
+                    if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                        dominant_tier = pm.tier
+                        dominant_family = pfam
+                    }
+                }
+                let b_u32 = base_byte_offset + builtin.lossy_to[u32](i)
                 clusters.push(ShapedGlyphCluster {
-                    byte_start: base_byte_offset + rel_byte,
-                    byte_end: base_byte_offset + rel_byte + cl_len,
-                    first_scalar: info.first_scalar,
-                    advance_px: run_m.advance_px,
-                    cell_columns: builtin.lossy_to[u16](run_m.cell_columns),
-                    tier: run_m.tier,
+                    byte_start: b_u32,
+                    byte_end: b_u32 + 1,
+                    first_scalar: builtin.lossy_to[u32](b0),
+                    advance_px: tier_primary.advance_px,
+                    cell_columns: tier_primary.cell_columns,
+                    tier: tier_primary.tier,
                     direction: TextDirection.Ltr,
                     is_contextual_shaped: false,
                 })
-                total_adv = total_adv + run_m.advance_px
+                total_adv = total_adv + tier_primary.advance_px
+                uax = Uax29State { prev_gcb: GCB_OTHER, ep_streak: false, after_ep_zwj: false, ri_odd: false }
+                i = i + 1
+                continue
             }
-            rel_byte = rel_byte + cl_len
-            si = si + 1
+
+            let (cp, adv) = decode_utf8_at_bytes(bytes, i)
+            if adv <= 0 { break }
+            let gcb = classify_gcb(cp)
+            let (is_break, next_uax) = step_uax29(uax, gcb)
+            uax = next_uax
+
+            if is_break {
+                if in_cluster {
+                    if cl_first_cp != 10 && cl_first_cp != 13 {
+                        let is_emoji = !cl_has_vs15 && (cl_has_vs16 || cl_has_zwj || cl_any_ep)
+                        let m = if is_emoji {
+                            if !tier_emoji.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "😀")
+                                tier_emoji = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_emoji
+                        } else if is_east_asian_wide(cl_first_cp) {
+                            if !tier_cjk.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "中")
+                                tier_cjk = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_cjk
+                        } else if cl_first_cp >= 0xE000 && cl_first_cp <= 0xF8FF {
+                            if !tier_symbol.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "")
+                                tier_symbol = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_symbol
+                        } else {
+                            if !tier_primary.init {
+                                let (pm, pfam) = TextShaper.probe_tier(font, "a")
+                                tier_primary = pm
+                                if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                                    dominant_tier = pm.tier
+                                    dominant_family = pfam
+                                }
+                            }
+                            tier_primary
+                        }
+                        clusters.push(ShapedGlyphCluster {
+                            byte_start: base_byte_offset + builtin.lossy_to[u32](cl_start),
+                            byte_end: base_byte_offset + builtin.lossy_to[u32](i),
+                            first_scalar: cl_first_cp,
+                            advance_px: m.advance_px,
+                            cell_columns: m.cell_columns,
+                            tier: m.tier,
+                            direction: TextDirection.Ltr,
+                            is_contextual_shaped: false,
+                        })
+                        total_adv = total_adv + m.advance_px
+                    }
+                }
+                in_cluster = true
+                cl_start = i
+                cl_first_cp = cp
+                cl_has_zwj = cp == 0x200D
+                cl_has_vs16 = cp == 0xFE0F || cp == 0x20E3
+                cl_has_vs15 = cp == 0xFE0E
+                cl_any_ep = is_extended_pictographic(cp) || (cp >= 0x1F1E6 && cp <= 0x1F1FF)
+            } else {
+                if !in_cluster {
+                    in_cluster = true
+                    cl_start = i
+                    cl_first_cp = cp
+                    cl_has_zwj = false
+                    cl_has_vs16 = false
+                    cl_has_vs15 = false
+                    cl_any_ep = false
+                }
+                if cp == 0x200D { cl_has_zwj = true }
+                if cp == 0xFE0F || cp == 0x20E3 { cl_has_vs16 = true }
+                if cp == 0xFE0E { cl_has_vs15 = true }
+                if is_extended_pictographic(cp) || (cp >= 0x1F1E6 && cp <= 0x1F1FF) { cl_any_ep = true }
+            }
+            i = i + adv
         }
+
+        if in_cluster && cl_first_cp != 10 && cl_first_cp != 13 {
+            let is_emoji = !cl_has_vs15 && (cl_has_vs16 || cl_has_zwj || cl_any_ep)
+            let m = if is_emoji {
+                if !tier_emoji.init {
+                    let (pm, pfam) = TextShaper.probe_tier(font, "😀")
+                    tier_emoji = pm
+                    if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                        dominant_tier = pm.tier
+                        dominant_family = pfam
+                    }
+                }
+                tier_emoji
+            } else if is_east_asian_wide(cl_first_cp) {
+                if !tier_cjk.init {
+                    let (pm, pfam) = TextShaper.probe_tier(font, "中")
+                    tier_cjk = pm
+                    if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                        dominant_tier = pm.tier
+                        dominant_family = pfam
+                    }
+                }
+                tier_cjk
+            } else if cl_first_cp >= 0xE000 && cl_first_cp <= 0xF8FF {
+                if !tier_symbol.init {
+                    let (pm, pfam) = TextShaper.probe_tier(font, "")
+                    tier_symbol = pm
+                    if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                        dominant_tier = pm.tier
+                        dominant_family = pfam
+                    }
+                }
+                tier_symbol
+            } else {
+                if !tier_primary.init {
+                    let (pm, pfam) = TextShaper.probe_tier(font, "a")
+                    tier_primary = pm
+                    if pm.tier != ResolvedFontTier.Primary && dominant_tier == ResolvedFontTier.Primary {
+                        dominant_tier = pm.tier
+                        dominant_family = pfam
+                    }
+                }
+                tier_primary
+            }
+            clusters.push(ShapedGlyphCluster {
+                byte_start: base_byte_offset + builtin.lossy_to[u32](cl_start),
+                byte_end: base_byte_offset + builtin.lossy_to[u32](n),
+                first_scalar: cl_first_cp,
+                advance_px: m.advance_px,
+                cell_columns: m.cell_columns,
+                tier: m.tier,
+                direction: TextDirection.Ltr,
+                is_contextual_shaped: false,
+            })
+            total_adv = total_adv + m.advance_px
+        }
+
         return ShapedRun {
             byte_start: base_byte_offset,
             byte_end: base_byte_offset + builtin.lossy_to[u32](n),
@@ -355,21 +633,20 @@ impl TextShaper {
     @io
     pub fn shape_line(self, text: String) -> Vec[ShapedRun] {
         let mut out = Vec[ShapedRun].new()
+        if builtin.addr(self.ptr) == 0 { return move out }
         let st = unsafe { (*self.ptr).counters }
         let n = text.len()
-        let probe = classify_text_fast_path(text)
+        let (probe, prefix_ascii_only) = classify_text_fast_path_with_prefix_ascii(text)
         if probe.is_fast_path_ltr {
             unsafe { (*self.ptr).record_fast() }
-            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, probe.ascii_only, false))
-            return out
+            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, n, probe.ascii_only, false))
+            return move out
         }
 
         // Partition into leading fast-path LTR prefix (if any) + complex/BiDi span
         let prefix_end = probe.first_complex_byte
         if prefix_end > 0 {
-            let prefix_str = text[0..prefix_end] + ""
-            let p_probe = classify_text_fast_path(prefix_str)
-            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, prefix_str, 0, p_probe.ascii_only, false))
+            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, prefix_end, prefix_ascii_only, false))
         }
 
         let complex_start_u32 = builtin.lossy_to[u32](if prefix_end > 0 { prefix_end } else { 0 })
@@ -391,14 +668,14 @@ impl TextShaper {
         // Safe zero-crash UAX #29 degraded cluster fallback when no slow-path provider is attached
         unsafe { (*self.ptr).record_degraded() }
         let tail_start = builtin.to[i64](complex_start_u32)
-        let tail_str = text[tail_start..n] + ""
-        out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, tail_str, complex_start_u32, false, true))
+        out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, tail_start, n, false, true))
         return move out
     }
 }
 
 /// Midpoint-affinity LTR byte hit-testing across `ShapedRun`s (cluster-half snapping).
 pub fn hit_test_shaped_runs_ltr(runs: []ShapedRun, x_px: f32, allow_overflow: bool) -> Option[u32] {
+    if x_px != x_px { return None }
     let z: f32 = 0.0
     if runs.len() == 0 { return Some(0) }
     if x_px < z {
@@ -409,13 +686,15 @@ pub fn hit_test_shaped_runs_ltr(runs: []ShapedRun, x_px: f32, allow_overflow: bo
     }
     let half: f32 = 0.5
     let mut pen_x: f32 = 0.0
-    let mut last_byte: u32 = 0
+    let mut last_byte: u32 = runs[0].byte_start
+    let mut has_cluster = false
     let mut ri: i64 = 0
     while ri < runs.len() {
-        last_byte = runs[ri].byte_end
         let mut ci: i64 = 0
         while ci < runs[ri].clusters.len() {
             let cl = runs[ri].clusters.index_get(ci)
+            has_cluster = true
+            last_byte = cl.byte_end
             if x_px < pen_x + cl.advance_px {
                 let rel = x_px - pen_x
                 return Some(if rel < cl.advance_px * half { cl.byte_start } else { cl.byte_end })
@@ -425,7 +704,10 @@ pub fn hit_test_shaped_runs_ltr(runs: []ShapedRun, x_px: f32, allow_overflow: bo
         }
         ri = ri + 1
     }
-    return Some(last_byte)
+    if x_px > pen_x && !allow_overflow {
+        return None
+    }
+    return Some(if has_cluster { last_byte } else { runs[0].byte_start })
 }
 
 /// Computes visual caret X offset in pixels for `target_byte` across `ShapedRun`s.
@@ -433,17 +715,47 @@ pub fn caret_x_in_shaped_runs(runs: []ShapedRun, target_byte: u32) -> f32 {
     let mut pen_x: f32 = 0.0
     let mut ri: i64 = 0
     while ri < runs.len() {
-        let mut ci: i64 = 0
-        while ci < runs[ri].clusters.len() {
-            let cl = runs[ri].clusters.index_get(ci)
-            if target_byte <= cl.byte_start {
-                return pen_x
+        let is_rtl = match runs[ri].direction {
+            .Rtl => true,
+            .Ltr => false,
+        }
+        if is_rtl {
+            let run_start = runs[ri].byte_start
+            let run_end = runs[ri].byte_end
+            let in_run = target_byte >= run_start && target_byte <= run_end
+            let mut has_end_match = false
+            let mut end_match_x: f32 = pen_x
+            let mut ci: i64 = 0
+            while ci < runs[ri].clusters.len() {
+                let cl = runs[ri].clusters.index_get(ci)
+                if in_run {
+                    if target_byte >= cl.byte_start && target_byte < cl.byte_end {
+                        return pen_x + cl.advance_px
+                    }
+                    if target_byte == cl.byte_end {
+                        has_end_match = true
+                        end_match_x = pen_x
+                    }
+                }
+                pen_x = pen_x + cl.advance_px
+                ci = ci + 1
             }
-            if target_byte < cl.byte_end {
-                return pen_x
+            if has_end_match {
+                return end_match_x
             }
-            pen_x = pen_x + cl.advance_px
-            ci = ci + 1
+        } else {
+            let mut ci: i64 = 0
+            while ci < runs[ri].clusters.len() {
+                let cl = runs[ri].clusters.index_get(ci)
+                if target_byte <= cl.byte_start {
+                    return pen_x
+                }
+                if target_byte < cl.byte_end {
+                    return pen_x
+                }
+                pen_x = pen_x + cl.advance_px
+                ci = ci + 1
+            }
         }
         ri = ri + 1
     }
