@@ -8,12 +8,12 @@
 #include <vector>
 
 namespace {
-struct MetalVertex { float x, y; uint32_t rgba; };
+struct MetalVertex { float x, y; uint32_t rgba; }; static_assert(sizeof(MetalVertex) == 12);
 
 static const char* kova_gpu_shader = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
-struct Vertex { float2 pos; uint rgba; };
+struct Vertex { packed_float2 pos; uint rgba; };
 struct Out { float4 position [[position]]; float4 color; };
 vertex Out kova_vs(uint id [[vertex_id]], device const Vertex* vertices [[buffer(0)]],
     constant float2& viewport [[buffer(1)]]) {
@@ -44,10 +44,10 @@ extern "C" bool kova_pal_gpu_offscreen_probe(void) { return MTLCreateSystemDefau
 extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) { return 3; }
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
-    uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
-    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
-    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride / 4u < width) return false;
-    if (clip_count != 0 || !clear_clips) return false;
+    uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t slot_count,
+    const kova_ui_rect_c_t*, size_t clip_count, bool clear_clips) { @autoreleasepool {
+    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || width > 16384u || height > 16384u || stride / 4u < width || height > SIZE_MAX / stride) return false;
+    if (slot_count != 0 || clip_count != 0 || !clear_clips) return false;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return false;
 
@@ -108,4 +108,4 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
 
     [texture getBytes:rgba bytesPerRow:stride fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
     return true;
-}
+}}

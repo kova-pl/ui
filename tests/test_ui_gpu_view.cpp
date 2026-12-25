@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <semaphore>
 #include <thread>
@@ -286,6 +287,10 @@ void test_gpu_offscreen_replay() {
                   nullptr, 0, true, "zero width must be rejected");
     expect_reject(sentinel.data(), 1, 0, 4, empty_tape.data(), empty_tape.size(),
                   nullptr, 0, true, "zero height must be rejected");
+    expect_reject(sentinel.data(), 16385, 1, 65540, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "width above 16384 must be rejected");
+    expect_reject(sentinel.data(), 1, 16385, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "height above 16384 must be rejected");
     expect_reject(nullptr, 2, 2, 8, empty_tape.data(), empty_tape.size(),
                   nullptr, 0, true, "null output buffer must be rejected");
     expect_reject(sentinel.data(), 2, 2, 8, nullptr, empty_tape.size(),
@@ -297,6 +302,17 @@ void test_gpu_offscreen_replay() {
                   &clip, 1, true, "non-empty clip list must be rejected");
     expect_reject(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
                   nullptr, 0, false, "clear_clips=false must be rejected");
+    const float anim_slot = 1.0f;
+    sentinel.fill(0x5a);
+    check(!kova_pal_gpu_offscreen_replay_rgba(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                                              &anim_slot, 1, nullptr, 0, true) &&
+              std::all_of(sentinel.begin(), sentinel.end(), [](uint8_t b) { return b == 0x5a; }),
+          "non-zero anim slot_count must be rejected");
+    sentinel.fill(0x5a);
+    check(!kova_pal_gpu_offscreen_replay_rgba(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                                              nullptr, 1, nullptr, 0, true) &&
+              std::all_of(sentinel.begin(), sentinel.end(), [](uint8_t b) { return b == 0x5a; }),
+          "null anim_slots with non-zero slot_count must be rejected");
     expect_reject(sentinel.data(), 2, 2, 8, bad_magic_tape.data(), bad_magic_tape.size(),
                   nullptr, 0, true, "invalid RTP2 magic must be rejected");
     expect_reject(sentinel.data(), 2, 2, 8, truncated_tape.data(), truncated_tape.size(),
@@ -325,6 +341,62 @@ void test_gpu_offscreen_replay() {
             const size_t row = guard + static_cast<size_t>(y) * stride;
             for (uint32_t x = 0; x < width * 4u; ++x) {
                 check(guarded[row + x] == 0x00, "empty valid RTP2 tape did not clear pixels to zero");
+            }
+            for (uint32_t x = width * 4u; x < stride; ++x) {
+                check(guarded[row + x] == 0x5a, "empty valid RTP2 tape overwrote row padding");
+            }
+        }
+
+        // Non-empty valid FillRect RTP2 tape: magic 0x52545032u, op_count=1, opcode=3, radius=0.0f.
+        std::vector<uint8_t> rect_tape;
+        const auto push_u32 = [&](uint32_t v) {
+            rect_tape.push_back(static_cast<uint8_t>(v & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        };
+        const auto push_f32 = [&](float f) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            push_u32(bits);
+        };
+        push_u32(0x52545032u); // magic
+        push_u32(1u);          // op_count
+        push_u32(3u);          // FillRect opcode
+        push_f32(1.0f);        // x
+        push_f32(1.0f);        // y
+        push_f32(2.0f);        // w
+        push_f32(1.0f);        // h
+        push_u32(0x112233ffu); // rgba (R=0x11, G=0x22, B=0x33, A=0xff)
+        push_f32(0.0f);        // radius
+
+        std::fill(guarded.begin(), guarded.end(), 0x5a);
+        const bool rect_ok = kova_pal_gpu_offscreen_replay_rgba(
+            guarded.data() + guard, width, height, stride,
+            rect_tape.data(), rect_tape.size(), nullptr, 0, nullptr, 0, true);
+        check(rect_ok, "FillRect RTP2 tape must succeed on native GPU offscreen backend");
+        for (size_t i = 0; i < guard; ++i) {
+            check(guarded[i] == 0x5a, "FillRect replay wrote before output buffer");
+            check(guarded[guard + surface_bytes + i] == 0x5a,
+                  "FillRect replay wrote past stride * height");
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            const size_t row = guard + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < width; ++x) {
+                const size_t px = row + static_cast<size_t>(x) * 4u;
+                const bool inside = (y == 1 && (x == 1 || x == 2));
+                if (inside) {
+                    check(guarded[px] == 0x11 && guarded[px + 1] == 0x22 &&
+                              guarded[px + 2] == 0x33 && guarded[px + 3] == 0xff,
+                          "FillRect interior pixel RGBA did not match expected color");
+                } else {
+                    check(guarded[px] == 0x00 && guarded[px + 1] == 0x00 &&
+                              guarded[px + 2] == 0x00 && guarded[px + 3] == 0x00,
+                          "FillRect exterior pixel was not cleared to zero");
+                }
+            }
+            for (uint32_t x = width * 4u; x < stride; ++x) {
+                check(guarded[row + x] == 0x5a, "FillRect replay overwrote row padding");
             }
         }
     } else {

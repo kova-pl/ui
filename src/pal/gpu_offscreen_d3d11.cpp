@@ -80,10 +80,10 @@ extern "C" bool kova_pal_gpu_offscreen_probe(void) {
 extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) { ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context; uint32_t driver_kind = 0; create_device(device, context, &driver_kind); return driver_kind; }
 
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
-    uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
-    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
-    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride / 4u < width) return false;
-    if (clip_count != 0 || !clear_clips) return false;
+    uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t slot_count,
+    const kova_ui_rect_c_t*, size_t clip_count, bool clear_clips) {
+    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || width > 16384u || height > 16384u || stride / 4u < width || height > SIZE_MAX / stride) return false;
+    if (slot_count != 0 || clip_count != 0 || !clear_clips) return false;
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     if (!create_device(device, context, nullptr)) return false;
 
