@@ -9,7 +9,7 @@
 //!    `compile_submission()` full prompt expansion (zero `WaveformStrip` coupling).
 
 import std.fmt.{fmt_i64}
-import std.text.{contains}
+import std.text.{byte_len, contains}
 import x.ui.agent_views.composer.{AgentPromptComposer}
 import x.ui.agent_views.patch_card.{HunkDecision, StreamingPatchCard}
 import x.ui.agent_views.timeline.{AgentTimeline, AgentTurnKind}
@@ -288,9 +288,134 @@ fn test_composer_detects_same_length_external_surface_desync() -> void {
     assert_msg(!contains(sub.expanded_prompt, "keep.kova"), "desynced composer must not emit stale removed mention")
 }
 
+fn test_offscreen_streaming_and_jump_to_bottom_height_sync() -> void {
+    let theme = SurfaceThemeTokens {}
+    let tl = AgentTimeline.create(760.0, 400.0, 24, PureTextBackend.Deterministic)
+    defer tl.destroy()
+
+    let (top_idx, _top_mv) = tl.push_assistant_markdown_turn(301, theme)
+    let _ = tl.stream_tokens_to_turn(top_idx, "Initial paragraph.\n\n", theme)
+    let mut i: i64 = 0
+    while i < 12 {
+        let _ = tl.push_card_turn(builtin.lossy_to[u64](310 + i), AgentTurnKind.ToolPatchCard, 100.0)
+        i = i + 1
+    }
+    let (tail_idx, _tail_mv) = tl.push_assistant_markdown_turn(399, theme)
+    let h_tail_0 = tl.stream_tokens_to_turn(tail_idx, "Tail line 1.\n\n", theme)
+    assert_msg(tl.is_following_bottom(), "starts in FollowBottom")
+
+    // FollowBottom tail turn MUST still update height immediately while streaming.
+    let h_tail_1 = tl.stream_tokens_to_turn(tail_idx, "Tail line 2.\n\nTail line 3.\n\nTail line 4.\n\n", theme)
+    assert_msg(h_tail_1 > h_tail_0, "FollowBottom tail turn must grow immediately")
+
+    // Detach FollowBottom by scrolling far up toward the top so tail_idx is strictly off-screen.
+    let _ = tl.on_wheel(-1400.0)
+    assert_msg(!tl.is_following_bottom(), "detached from FollowBottom")
+    let total_before_offscreen = tl.total_height()
+    let sy_before_offscreen = tl.scroll_y()
+
+    // Stream many paragraphs to the now off-screen tail turn -> skipped render, no height churn yet.
+    let h_off = tl.stream_tokens_to_turn(
+        tail_idx,
+        "Offscreen para A.\n\nOffscreen para B.\n\nOffscreen para C.\n\nOffscreen para D.\n\nOffscreen para E.\n\n",
+        theme,
+    )
+    assert_msg(abs_f32(h_off - h_tail_1) < 0.01, "off-screen stream returns cached height without full render")
+    assert_msg(abs_f32(tl.total_height() - total_before_offscreen) < 0.01, "total height stable while off-screen")
+    assert_msg(abs_f32(tl.scroll_y() - sy_before_offscreen) < 0.01, "scroll_y pinned while off-screen")
+
+    // Clicking jump_to_bottom() MUST re-attach FollowBottom and sync the dirty tail turn's real height.
+    tl.jump_to_bottom()
+    assert_msg(tl.is_following_bottom(), "jump_to_bottom re-attaches FollowBottom")
+    assert_msg(tl.total_height() > total_before_offscreen + 20.0, "jump_to_bottom syncs dirty tail turn real height")
+}
+
+fn assert_patch_cards_equal(a: StreamingPatchCard, b: StreamingPatchCard) -> void {
+    assert_eq(a.hunk_count(), b.hunk_count())
+    assert_eq(a.row_count(), b.row_count())
+    let n = a.row_count()
+    let mut i: i64 = 0
+    while i < n {
+        let Some(ia) = a.row_line_info(i) else {
+            assert_msg(false, "missing row_line_info in a")
+            return
+        }
+        let Some(ib) = b.row_line_info(i) else {
+            assert_msg(false, "missing row_line_info in b")
+            return
+        }
+        assert_eq(ia.row_index, ib.row_index)
+        assert_eq(ia.old_line_no, ib.old_line_no)
+        assert_eq(ia.new_line_no, ib.new_line_no)
+        let ta = a.row_text(i) ?? ""
+        let tb = b.row_text(i) ?? ""
+        assert_eq(ta, tb)
+        i = i + 1
+    }
+}
+
+fn test_streaming_patch_card_chunk_invariance_and_large_line() -> void {
+    let diff = "--- a/f.txt\r\n+++ b/f.txt\r\n@@ -1,3 +1,4 @@\r\n ctx1\r\n-old1\r\n+new1\r\n+new2\r\n@@ -10,2 +11,2 @@\r\n-old_tail\r\n+new_tail_no_eol"
+    let whole = StreamingPatchCard.create("f.txt", 96, 24, DiffMode.Unified)
+    defer whole.destroy()
+    whole.append_diff_chunk(diff)
+    whole.seal()
+
+    // 1-byte chunk streaming
+    let by1 = StreamingPatchCard.create("f.txt", 96, 24, DiffMode.Unified)
+    defer by1.destroy()
+    let n = byte_len(diff)
+    let mut i: i64 = 0
+    while i < n {
+        by1.append_diff_chunk(diff[i..i + 1] + "")
+        i = i + 1
+    }
+    by1.seal()
+    assert_patch_cards_equal(whole, by1)
+
+    // 16-byte chunk streaming
+    let by16 = StreamingPatchCard.create("f.txt", 96, 24, DiffMode.Unified)
+    defer by16.destroy()
+    i = 0
+    while i < n {
+        let end = if i + 16 > n { n } else { i + 16 }
+        by16.append_diff_chunk(diff[i..end] + "")
+        i = end
+    }
+    by16.seal()
+    assert_patch_cards_equal(whole, by16)
+
+    // Stress: 1000x16B (16 KB) and 4000x16B (64 KB) no-newline single-line diff
+    let big16 = StreamingPatchCard.create("big16.json", 96, 24, DiffMode.Unified)
+    defer big16.destroy()
+    big16.append_diff_chunk("@@ -1,1 +1,1 @@\n+")
+    let mut k: i64 = 0
+    while k < 1000 {
+        big16.append_diff_chunk("0123456789abcdef")
+        k = k + 1
+    }
+    big16.seal()
+    assert_eq(big16.row_count(), 2)
+    assert_eq(byte_len(big16.row_text(1) ?? ""), 16000)
+
+    let big64 = StreamingPatchCard.create("big64.json", 96, 24, DiffMode.Unified)
+    defer big64.destroy()
+    big64.append_diff_chunk("@@ -1,1 +1,1 @@\n+")
+    k = 0
+    while k < 4000 {
+        big64.append_diff_chunk("0123456789abcdef")
+        k = k + 1
+    }
+    big64.seal()
+    assert_eq(big64.row_count(), 2)
+    assert_eq(byte_len(big64.row_text(1) ?? ""), 64000)
+}
+
 fn main() -> void {
     test_agent_timeline_anchor_and_projection()
+    test_offscreen_streaming_and_jump_to_bottom_height_sync()
     test_streaming_patch_card()
+    test_streaming_patch_card_chunk_invariance_and_large_line()
     test_agent_prompt_composer()
     test_composer_selection_edit_removes_file_mention()
     test_composer_selection_accept_ghost_removes_slash_command()

@@ -4,8 +4,9 @@
 
 package x.ui.agent_views.patch_card
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.shared_handle.{LocalHandle}
+import std.mem.{PoolMgr}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
 import x.ui.surfaces.diff_surface.{DiffSurface, DiffSurfaceRow, DiffWordSpan}
@@ -163,6 +164,16 @@ fn spc_parse_hunk_header(clean: String) -> ParsedHunkStart {
     }
 }
 
+fn spc_bytes_to_clean_line(buf: Bytes) -> String {
+    if buf.len() <= 0 { return "" }
+    let s = buf.to_str() catch { "" }
+    let n = byte_len(s)
+    if n > 0 && byte_at(s, n - 1) == 13 {
+        return spc_slice_str(s, 0, n - 1)
+    }
+    return s
+}
+
 fn spc_slice_str(s: String, start: i64, end: i64) -> String {
     let n = byte_len(s)
     let lo = if start < 0 { 0 } else if start > n { n } else { start }
@@ -218,12 +229,13 @@ fn spc_single_span(text: String, changed: bool) -> Vec[DiffWordSpan] {
 }
 
 struct PatchState {
+    alive: bool = true,
     diff_surface: DiffSurface,
     rows: Vec[DiffSurfaceRow],
     hunk_ids: Vec[u64],
     hunk_headers: Vec[String],
     hunk_decisions: Vec[u8],
-    pending: String = "",
+    pending: Bytes,
     mode: DiffMode,
     next_id: u64 = 1001,
     old_line: i64 = 1,
@@ -236,118 +248,161 @@ struct PatchState {
 
 pub struct StreamingPatchCard {
     path: String,
-    state: LocalHandle[PatchState],
+    pool: PoolMgr,
+    ptr: *mut PatchState,
 }
 
 impl StreamingPatchCard {
     @io
     pub fn create(file_path: String, cols: u32, rows: u32, mode: DiffMode) -> StreamingPatchCard {
-        let state = PatchState {
-            diff_surface: DiffSurface.create(cols, rows, 5, 13.0, 1.0),
-            rows: Vec[DiffSurfaceRow].new(),
-            hunk_ids: Vec[u64].new(),
-            hunk_headers: Vec[String].new(),
-            hunk_decisions: Vec[u8].new(),
-            mode: mode,
+        let pool = PoolMgr.new(builtin.size_of[PatchState](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut PatchState](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = PatchState {
+                alive: true,
+                diff_surface: DiffSurface.create(cols, rows, 5, 13.0, 1.0),
+                rows: Vec[DiffSurfaceRow].new(),
+                hunk_ids: Vec[u64].new(),
+                hunk_headers: Vec[String].new(),
+                hunk_decisions: Vec[u8].new(),
+                pending: Bytes.try_with_capacity(256) catch { Bytes.new() },
+                mode: mode,
+            }
         }
-        return StreamingPatchCard { path: file_path, state: LocalHandle[PatchState].new(move state) }
+        return StreamingPatchCard { path: file_path, pool: pool, ptr: p }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if self.state.is_closed() { return }
-        self.state.with_ref[void](|state: PatchState| {
-            state.diff_surface.destroy()
-        }) catch { assert(false) }
-        self.state.close() catch { assert(false) }
+        if builtin.addr(self.ptr) != 0 {
+            if unsafe { (*self.ptr).alive } {
+                unsafe {
+                    (*self.ptr).alive = false
+                    (*self.ptr).diff_surface.destroy()
+                    builtin.drop_in_place[PatchState](*self.ptr)
+                }
+            }
+        }
+        unsafe { self.pool.destroy() }
     }
 
     pub fn file_path(self) -> String { return self.path }
 
     pub fn hunk_count(self) -> i64 {
-        return self.state.with_ref[i64](|state: PatchState| { return state.hunk_ids.len() }) catch { 0 }
+        if builtin.addr(self.ptr) == 0 { return 0 }
+        return unsafe {
+            if !(*self.ptr).alive { return 0 }
+            (*self.ptr).hunk_ids.len()
+        }
     }
 
     pub fn row_count(self) -> i64 {
-        return self.state.with_ref[i64](|state: PatchState| { return state.rows.len() }) catch { 0 }
+        if builtin.addr(self.ptr) == 0 { return 0 }
+        return unsafe {
+            if !(*self.ptr).alive { return 0 }
+            (*self.ptr).rows.len()
+        }
     }
 
     pub fn row_line_info(self, row_idx: i64) -> Option[PatchRowLineInfo] {
-        return self.state.with_mut[Option[PatchRowLineInfo]](|mut state: PatchState| {
-            return state.row_line_info(row_idx)
-        }) catch { None }
+        if builtin.addr(self.ptr) == 0 { return None }
+        return unsafe {
+            if !(*self.ptr).alive { return None }
+            (*self.ptr).row_line_info(row_idx)
+        }
     }
 
     pub fn row_text(self, row_idx: i64) -> Option[String] {
-        return self.state.with_mut[Option[String]](|mut state: PatchState| {
-            return state.row_text(row_idx)
-        }) catch { None }
+        if builtin.addr(self.ptr) == 0 { return None }
+        return unsafe {
+            if !(*self.ptr).alive { return None }
+            (*self.ptr).row_text(row_idx)
+        }
     }
 
     pub fn cell_h_px(self) -> u32 {
-        return self.state.with_ref[u32](|state: PatchState| { return state.diff_surface.cell_h_px() }) catch { 0 }
+        if builtin.addr(self.ptr) == 0 { return 0 }
+        return unsafe {
+            if !(*self.ptr).alive { return 0 }
+            (*self.ptr).diff_surface.cell_h_px()
+        }
     }
 
-    /// Streams arbitrary unified-diff text chunks into the patch card.
+    /// Streams arbitrary unified-diff text chunks into the patch card in amortized O(L) time.
     @io
     pub fn append_diff_chunk(self, chunk: String) -> void {
-        let prev = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
-        let combined = prev + chunk
-        let n = byte_len(combined)
-        let mut seg_start: i64 = 0
-        let mut i: i64 = 0
-        while i < n {
-            if byte_at(combined, i) == 10 {
-                let ln = spc_slice_str(combined, seg_start, i)
-                self.ingest_line(ln)
-                seg_start = i + 1
+        if builtin.addr(self.ptr) == 0 { return }
+        let chunk_bytes = chunk.as_bytes()
+        let chunk_len = chunk_bytes.len()
+        if chunk_len <= 0 { return }
+        unsafe {
+            if !(*self.ptr).alive { return }
+            let mut seg_start: i64 = 0
+            let mut i: i64 = 0
+            while i < chunk_len {
+                if chunk_bytes[i] == 10 {
+                    if seg_start == 0 && (*self.ptr).pending.len() > 0 {
+                        if i > 0 {
+                            (*self.ptr).pending.append_bytes(chunk_bytes[0..i]) catch {}
+                        }
+                        let clean = spc_bytes_to_clean_line((*self.ptr).pending)
+                        (*self.ptr).pending.clear()
+                        (*self.ptr).append_line(clean)
+                    } else {
+                        let end = if i > seg_start && chunk_bytes[i - 1] == 13 { i - 1 } else { i }
+                        let clean = spc_slice_str(chunk, seg_start, end)
+                        (*self.ptr).append_line(clean)
+                    }
+                    seg_start = i + 1
+                }
+                i = i + 1
             }
-            i = i + 1
+            if seg_start < chunk_len {
+                (*self.ptr).pending.append_bytes(chunk_bytes[seg_start..chunk_len]) catch {}
+            }
         }
-        let rest = spc_slice_str(combined, seg_start, n)
-        self.state.with_mut[void](|mut state: PatchState| {
-            state.pending = rest
-        }) catch {}
     }
 
     @io
     pub fn seal(self) -> void {
-        let tail = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
-        if byte_len(tail) > 0 {
-            self.state.with_mut[void](|mut state: PatchState| {
-                state.pending = ""
-            }) catch {}
-            self.ingest_line(tail)
+        if builtin.addr(self.ptr) == 0 { return }
+        unsafe {
+            if !(*self.ptr).alive { return }
+            if (*self.ptr).pending.len() > 0 {
+                let clean = spc_bytes_to_clean_line((*self.ptr).pending)
+                (*self.ptr).pending.clear()
+                (*self.ptr).append_line(clean)
+            }
         }
     }
 
     pub fn decide_hunk(self, hunk_id: u64, decision: HunkDecision) -> bool {
-        return self.state.with_mut[bool](|mut state: PatchState| {
-            return state.decide_hunk(hunk_id, decision)
-        }) catch { false }
+        if builtin.addr(self.ptr) == 0 { return false }
+        return unsafe {
+            if !(*self.ptr).alive { return false }
+            (*self.ptr).decide_hunk(hunk_id, decision)
+        }
     }
 
     pub fn hunk_decision(self, hunk_id: u64) -> HunkDecision {
-        return self.state.with_mut[HunkDecision](|mut state: PatchState| {
-            return state.hunk_decision(hunk_id)
-        }) catch { HunkDecision.Pending }
+        if builtin.addr(self.ptr) == 0 { return HunkDecision.Pending }
+        return unsafe {
+            if !(*self.ptr).alive { return HunkDecision.Pending }
+            (*self.ptr).hunk_decision(hunk_id)
+        }
     }
 
     @io
     pub fn render(self, theme: SurfaceThemeTokens) -> Vec[PatchHunkStatus] {
-        return self.state.with_mut[Vec[PatchHunkStatus]](|mut state: PatchState| {
-            return state.render(theme)
-        }) catch { Vec[PatchHunkStatus].new() }
+        if builtin.addr(self.ptr) == 0 { return Vec[PatchHunkStatus].new() }
+        return unsafe {
+            if !(*self.ptr).alive { return Vec[PatchHunkStatus].new() }
+            (*self.ptr).render(theme)
+        }
     }
 
-    fn ingest_line(self, line: String) -> void {
-        let n = byte_len(line)
-        let clean = if n > 0 && byte_at(line, n - 1) == 13 { spc_slice_str(line, 0, n - 1) } else { line }
 
-        self.state.with_mut[void](|mut state: PatchState| {
-            state.append_line(clean)
-        }) catch { assert(false) }
-    }
 }
 
 impl PatchState {
