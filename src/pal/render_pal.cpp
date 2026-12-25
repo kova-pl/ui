@@ -83,9 +83,9 @@ if (!std::isfinite(v) || v <= 0.0f) return 0u;
 const double scaled = static_cast<double>(v) * 64.0 + 0.5;
 if (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint32_t>::max())) return std::numeric_limits<uint32_t>::max();
 return static_cast<uint32_t>(scaled); }
-inline bool is_finite_rect(kova_ui_rect_c_t r) noexcept {
-return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.w) && std::isfinite(r.h) &&
-std::isfinite(r.x + r.w) && std::isfinite(r.y + r.h); }
+inline bool is_finite_rect(kova_ui_rect_c_t r) noexcept { return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.w) && std::isfinite(r.h) && std::isfinite(r.x + r.w) && std::isfinite(r.y + r.h); }
+inline bool checked_rgba_dims(uint32_t w, uint32_t h, size_t& pixels, size_t& bytes) noexcept { constexpr uint32_t kMax = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (w == 0 || h == 0 || w > kMax || h > kMax) return false; const size_t sw = w, sh = h; if (sw > std::numeric_limits<size_t>::max() / sh) return false; pixels = sw * sh; if (pixels > std::numeric_limits<size_t>::max() / 4u) return false; bytes = pixels * 4u; return true; }
+inline int clamp_dim_i(double v, uint32_t lim) noexcept { return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(lim))); } inline bool clip_to_int_bounds(kova_ui_rect_c_t c, uint32_t w, uint32_t h, int& x0, int& y0, int& x1, int& y1) noexcept { if (!(c.w > 0.0f && c.h > 0.0f) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.w) || !std::isfinite(c.h)) return false; const double xe = static_cast<double>(c.x) + c.w, ye = static_cast<double>(c.y) + c.h; if (!std::isfinite(xe) || !std::isfinite(ye)) return false; x0 = clamp_dim_i(std::floor(static_cast<double>(c.x)), w); y0 = clamp_dim_i(std::floor(static_cast<double>(c.y)), h); x1 = clamp_dim_i(std::ceil(xe), w); y1 = clamp_dim_i(std::ceil(ye), h); return x1 > x0 && y1 > y0; }
 inline bool compute_backing_pixel_dim(float logical_extent, float dpi_scale, uint32_t& out_px) noexcept {
 if (!std::isfinite(logical_extent) || !std::isfinite(dpi_scale) ||
 logical_extent <= 0.0f || dpi_scale <= 0.0f || dpi_scale > 8.0f) return false;
@@ -607,7 +607,7 @@ if (font->descs[s]) pango_font_description_free(font->descs[s]); } if (font->pan
 float* out_baseline_px) { if (!font) return; if (out_cell_w_px) *out_cell_w_px = font->cell_w_px;
 if (out_cell_h_px) *out_cell_h_px = font->cell_h_px; if (out_baseline_px) *out_baseline_px = font->baseline_px; }
 kova_pal_surface_t* kova_pal_surface_wrap_rgba(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes) {
-if (!rgba_pixels || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return nullptr; auto* s = new kova_pal_surface();
+constexpr uint32_t kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (!rgba_pixels || width_px == 0 || height_px == 0 || width_px > kMaxDim || height_px > kMaxDim || width_px > stride_bytes / 4u) return nullptr; auto* s = new kova_pal_surface();
 s->rgba = rgba_pixels; s->width = width_px; s->height = height_px; s->stride = stride_bytes; return s; }
 void kova_pal_surface_destroy(kova_pal_surface_t* surface) { delete surface; } static void apply_linear_scroll_memmove(uint8_t* rgba_pixels, uint32_t height_px, uint32_t stride_bytes,
 uint32_t band_y0, uint32_t band_y1, int32_t delta_rows, uint32_t cell_h_px) {
@@ -621,7 +621,7 @@ std::memmove(rgba_pixels + static_cast<size_t>(band_y0 + shift_px) * stride_byte
 rgba_pixels + static_cast<size_t>(band_y0) * stride_bytes, move_bytes); } }
 static bool draw_mono_grid_impl(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const RingRowMap& ring) {
-if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return false;
+constexpr uint32_t kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || width_px > kMaxDim || height_px > kMaxDim || width_px > stride_bytes / 4u) return false;
 const float cell_w = (batch->cell_w_px > 0.0f) ? batch->cell_w_px : font->cell_w_px;
 const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
 const float baseline = (batch->baseline_px > 0.0f) ? batch->baseline_px : font->baseline_px; const float pad = batch->padding_px;
@@ -705,7 +705,7 @@ for (uint32_t i = 0; i < l2_count; ++i) draw_one_span(batch->bg_spans[l2_stack[i
 for (uint32_t idx : l2_heap) draw_one_span(batch->bg_spans[idx]); return true; }
 bool kova_pal_draw_mono_grid_rgba_scroll(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll) {
-if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return false;
+constexpr uint32_t kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || width_px > kMaxDim || height_px > kMaxDim || width_px > stride_bytes / 4u) return false;
 const bool is_full = batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0;
 if (!is_full && scroll && scroll->scroll_delta_rows != 0 && batch->rows > 0) {
 const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
@@ -1192,22 +1192,22 @@ for (uint32_t col = 0; col < g.atlas_w; ++col) { const int px = gx0 + static_cas
 if (px >= 0 && px < static_cast<int>(rec->width) && arow[col] > 0) {
 blend_pixel_fast(drow + static_cast<size_t>(px) * 4u, color, arow[col]); } } } pen_x += g.x_advance; } return true; }
 bool kova_composite_surface_slots_rgba(const kova_gpu_device_t* dev, uint32_t viewport_w, uint32_t viewport_h, kova_ui_rgba_c_t backdrop,
-uint8_t* out_rgba, size_t buf_len) { if (!dev || dev->lost || !out_rgba || viewport_w == 0 || viewport_h == 0) return false;
-if (buf_len < static_cast<size_t>(viewport_w) * viewport_h * 4u) return false; std::fill_n(reinterpret_cast<uint32_t*>(out_rgba),
-static_cast<size_t>(viewport_w) * viewport_h, pack_rgba_native(backdrop)); for (const auto& [_, slot] : dev->surface_slots) {
+uint8_t* out_rgba, size_t buf_len) { size_t pixels = 0, byte_len = 0;
+if (!dev || dev->lost || !out_rgba || !checked_rgba_dims(viewport_w, viewport_h, pixels, byte_len) || buf_len < byte_len) return false;
+std::fill_n(reinterpret_cast<uint32_t*>(out_rgba), pixels, pack_rgba_native(backdrop)); for (const auto& [_, slot] : dev->surface_slots) {
 if (!slot.alive || !std::isfinite(slot.opacity) || slot.opacity <= 0.0f || slot.opacity > 1.0f ||
 !is_finite_rect(slot.logical_bounds) || !is_finite_rect(slot.scissor_clip) ||
 slot.logical_bounds.w <= 0.0f || slot.logical_bounds.h <= 0.0f) continue;
 const auto* tex = lookup_texture_const(dev, slot.texture); if (!tex) continue;
-const float cx0 = std::max({0.0f, slot.logical_bounds.x, slot.scissor_clip.x});
-const float cy0 = std::max({0.0f, slot.logical_bounds.y, slot.scissor_clip.y});
-const float cx1 = std::min({static_cast<float>(viewport_w), slot.logical_bounds.x + slot.logical_bounds.w,
-slot.scissor_clip.x + slot.scissor_clip.w});
-const float cy1 = std::min({static_cast<float>(viewport_h), slot.logical_bounds.y + slot.logical_bounds.h,
-slot.scissor_clip.y + slot.scissor_clip.h}); if (cx1 <= cx0 || cy1 <= cy0) continue;
-const int ix0 = static_cast<int>(std::floor(cx0)), iy0 = static_cast<int>(std::floor(cy0));
-const int ix1 = std::min(static_cast<int>(viewport_w), static_cast<int>(std::ceil(cx1)));
-const int iy1 = std::min(static_cast<int>(viewport_h), static_cast<int>(std::ceil(cy1)));
+const double cx0 = std::max({0.0, static_cast<double>(slot.logical_bounds.x), static_cast<double>(slot.scissor_clip.x)});
+const double cy0 = std::max({0.0, static_cast<double>(slot.logical_bounds.y), static_cast<double>(slot.scissor_clip.y)});
+const double cx1 = std::min({static_cast<double>(viewport_w), static_cast<double>(slot.logical_bounds.x) + slot.logical_bounds.w,
+static_cast<double>(slot.scissor_clip.x) + slot.scissor_clip.w});
+const double cy1 = std::min({static_cast<double>(viewport_h), static_cast<double>(slot.logical_bounds.y) + slot.logical_bounds.h,
+static_cast<double>(slot.scissor_clip.y) + slot.scissor_clip.h}); if (cx1 <= cx0 || cy1 <= cy0) continue;
+const int ix0 = clamp_dim_i(std::floor(cx0), viewport_w), iy0 = clamp_dim_i(std::floor(cy0), viewport_h);
+const int ix1 = clamp_dim_i(std::ceil(cx1), viewport_w), iy1 = clamp_dim_i(std::ceil(cy1), viewport_h);
+if (ix1 <= ix0 || iy1 <= iy0) continue;
 const uint32_t op255 = static_cast<uint32_t>(std::clamp(slot.opacity, 0.0f, 1.0f) * 255.0f + 0.5f); RingRowMap tex_ring{};
 if (tex->ring_active && tex->ring_origin_y != 0 && tex->ring_band_y0 < tex->ring_band_y1 && tex->ring_band_y1 <= tex->height) {
 tex_ring.origin_y = tex->ring_origin_y; tex_ring.band_y0 = tex->ring_band_y0;
@@ -1220,8 +1220,8 @@ if (u_x < 0.0f || u_x >= 1.0f) continue; const uint32_t sx = std::min(tex->width
 const uint8_t* sp = tex->rgba.data() + (static_cast<size_t>(phys_sy) * tex->width + sx) * 4u;
 blend_pixel_fast(out_rgba + (static_cast<size_t>(py) * viewport_w + px) * 4u, {sp[0], sp[1], sp[2], sp[3]}, op255); } } } return true; }
 size_t kova_composite_surface_slots_png(const kova_gpu_device_t* dev, uint32_t viewport_w, uint32_t viewport_h, kova_ui_rgba_c_t backdrop,
-uint8_t* out_png, size_t buf_cap) { if (!dev || viewport_w == 0 || viewport_h == 0) return 0;
-std::vector<uint8_t> rgba(static_cast<size_t>(viewport_w) * viewport_h * 4u);
+uint8_t* out_png, size_t buf_cap) { size_t pixels = 0, byte_len = 0; if (!dev || dev->lost || !checked_rgba_dims(viewport_w, viewport_h, pixels, byte_len)) return 0;
+std::vector<uint8_t> rgba(byte_len);
 if (!kova_composite_surface_slots_rgba(dev, viewport_w, viewport_h, backdrop, rgba.data(), rgba.size())) return 0;
 const auto png = encode_rgba_to_png(rgba.data(), viewport_w, viewport_h);
 if (out_png && buf_cap >= png.size() && !png.empty()) std::memcpy(out_png, png.data(), png.size()); return png.size(); }
@@ -1273,23 +1273,23 @@ return true;
 const auto* rec = lookup_texture_const(dev, tex); return rec && rec->ring_active && rec->ring_origin_y != 0; }
 bool kova_pal_render_tape_submit_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
-const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) { auto* rec = lookup_texture(dev, tex);
-if (!rec || (!tape_bytes && tape_len > 0)) return false; const uint32_t w = rec->width, h = rec->height, stride = w * 4u;
+const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) { auto* rec = lookup_texture(dev, tex); size_t pixels = 0, total_bytes = 0;
+if (!rec || (!tape_bytes && tape_len > 0) || (!anim_slots && slot_count > 0) || (!clip_rects && clip_count > 0) ||
+!checked_rgba_dims(rec->width, rec->height, pixels, total_bytes) || rec->width > std::numeric_limits<uint32_t>::max() / 4u || rec->rgba.size() < total_bytes) return false;
+const uint32_t w = rec->width, h = rec->height, stride = w * 4u;
 if (!rec->ring_active || rec->ring_origin_y == 0 || rec->ring_band_y0 >= rec->ring_band_y1 || rec->ring_band_y1 > h) {
 return kova_pal_render_tape_replay_rgba(rec->rgba.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, clip_rects, clip_count, clear_clips);
 } RingRowMap ring{rec->ring_origin_y, rec->ring_band_y0, rec->ring_band_y1, rec->ring_band_y1 - rec->ring_band_y0, true};
-kova_ui_rect_c_t full_clip{0.f, 0.f, float(w), float(h)};
-const kova_ui_rect_c_t* clips = (clip_rects && clip_count > 0) ? clip_rects : &full_clip;
-const size_t nclips = (clip_rects && clip_count > 0) ? clip_count : 1u; std::vector<uint8_t> scratch(size_t(h) * stride, 0);
-if (!clear_clips) { for (size_t i = 0; i < nclips; ++i) {
-int y0 = std::max(0, int(std::floor(clips[i].y))), y1 = std::min(int(h), int(std::ceil(clips[i].y + clips[i].h))); for (int y = y0; y < y1; ++y)
-std::memcpy(scratch.data() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } }
-if (!kova_pal_render_tape_replay_rgba(scratch.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, clips, nclips, clear_clips))
+std::vector<uint8_t> scratch(total_bytes, 0);
+if (!clear_clips) { if (clip_count == 0) { for (int y = 0; y < int(h); ++y)
+std::memcpy(scratch.data() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } else { for (size_t i = 0; i < clip_count; ++i) {
+int x0 = 0, y0 = 0, x1 = 0, y1 = 0; if (!clip_to_int_bounds(clip_rects[i], w, h, x0, y0, x1, y1)) continue; for (int y = y0; y < y1; ++y)
+std::memcpy(scratch.data() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } } }
+if (!kova_pal_render_tape_replay_rgba(scratch.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, clip_rects, clip_count, clear_clips))
 return false; const int b0 = int(ring.band_y0), b1 = int(ring.band_y1), seam = b0 + int(ring.band_h - (ring.origin_y % ring.band_h));
-const int bands[4][2] = {{0, b0}, {b0, seam}, {seam, b1}, {b1, int(h)}}; for (size_t i = 0; i < nclips; ++i) {
-int x0 = std::max(0, int(std::floor(clips[i].x))), x1 = std::min(int(w), int(std::ceil(clips[i].x + clips[i].w)));
-int cy0 = std::max(0, int(std::floor(clips[i].y))), cy1 = std::min(int(h), int(std::ceil(clips[i].y + clips[i].h)));
-if (x1 <= x0 || cy1 <= cy0) continue; for (const auto& bd : bands) {
+const int bands[4][2] = {{0, b0}, {b0, seam}, {seam, b1}, {b1, int(h)}};
+auto copy_back = [&](int x0, int cy0, int x1, int cy1) { if (x1 <= x0 || cy1 <= cy0) return; for (const auto& bd : bands) {
 int ry0 = std::max(cy0, bd[0]), ry1 = std::min(cy1, bd[1]); for (int y = ry0; y < ry1; ++y)
-std::memcpy(rec->rgba.data() + size_t(ring.phys_y(y)) * stride + size_t(x0) * 4u,
-scratch.data() + size_t(y) * stride + size_t(x0) * 4u, size_t(x1 - x0) * 4u); } } return true; } } // extern "C"
+std::memcpy(rec->rgba.data() + size_t(ring.phys_y(y)) * stride + size_t(x0) * 4u, scratch.data() + size_t(y) * stride + size_t(x0) * 4u, size_t(x1 - x0) * 4u); } };
+if (clip_count == 0) { copy_back(0, 0, int(w), int(h)); } else { for (size_t i = 0; i < clip_count; ++i) {
+int x0 = 0, cy0 = 0, x1 = 0, cy1 = 0; if (clip_to_int_bounds(clip_rects[i], w, h, x0, cy0, x1, cy1)) copy_back(x0, cy0, x1, cy1); } } return true; } } // extern "C"

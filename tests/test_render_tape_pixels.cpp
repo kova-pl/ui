@@ -53,9 +53,147 @@ static int test_triangle_outside_texture_bounds() {
     return above ? 0 : 2;
 }
 
+static int test_composite_surface_slots_bounds() {
+    auto* device = kova_gpu_device_create_for_host(reinterpret_cast<kova_ui_host_t*>(2));
+    if (!device) return 50;
+    const kova_ui_rgba_c_t backdrop{11, 22, 33, 255};
+    std::array<uint8_t, 64> out{};
+    const auto expect_reject = [&](uint32_t w, uint32_t h, size_t buf_len) {
+        out.fill(0x5a);
+        return !kova_composite_surface_slots_rgba(device, w, h, backdrop, out.data(), buf_len) &&
+               std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0x5a; });
+    };
+    bool ok = expect_reject(0x80000000u, 0x80000000u, out.size()) &&
+              expect_reject(0x40000001u, 0x40000001u, out.size()) &&
+              expect_reject(0xffffffffu, 0xffffffffu, out.size()) &&
+              expect_reject(0x80000000u, 1u, std::numeric_limits<size_t>::max()) &&
+              expect_reject(1u, 0x80000001u, std::numeric_limits<size_t>::max()) &&
+              expect_reject(4u, 4u, 63u) &&
+              kova_composite_surface_slots_png(device, 0x80000000u, 0x80000000u, backdrop, out.data(), out.size()) == 0 &&
+              kova_composite_surface_slots_png(device, 0x80000000u, 1u, backdrop, out.data(), out.size()) == 0;
+    out.fill(0);
+    ok = ok && kova_composite_surface_slots_rgba(device, 4u, 4u, backdrop, out.data(), out.size()) &&
+         out[0] == 11 && out[1] == 22 && out[2] == 33 && out[3] == 255;
+    kova_gpu_device_destroy(device);
+    return ok ? 0 : 51;
+}
+
+static int test_ring_submit_clip_validation_and_parity() {
+    auto* device = kova_gpu_device_create_for_host(reinterpret_cast<kova_ui_host_t*>(3));
+    if (!device) return 52;
+    auto* font = kova_pal_mono_font_create("monospace", 12.0f, 1.0f);
+    if (!font) { kova_gpu_device_destroy(device); return 53; }
+    kova_gpu_texture_handle_c_t linear_tex{}, ring_tex{};
+    const uint32_t kW = 32, kH = 32;
+    const bool created = kova_gpu_texture_create(device, kW, kH, &linear_tex) &&
+                         kova_gpu_texture_create(device, kW, kH, &ring_tex);
+    if (!created) {
+        if (linear_tex.width) kova_gpu_texture_release(device, linear_tex);
+        if (ring_tex.width) kova_gpu_texture_release(device, ring_tex);
+        kova_pal_mono_font_destroy(font);
+        kova_gpu_device_destroy(device);
+        return 54;
+    }
+    const kova_ui_rgba_c_t bg{10, 20, 30, 255};
+    auto reset_pair = [&]() -> bool {
+        if (!kova_gpu_clear_texture(device, linear_tex, bg) || !kova_gpu_clear_texture(device, ring_tex, bg)) return false;
+        uint64_t dirty_word = 0;
+        kova_mono_grid_batch_c_t batch{};
+        batch.rows = 8; batch.cols = 4; batch.cell_w_px = 8.0f; batch.cell_h_px = 4.0f;
+        batch.dirty_row_bitset = &dirty_word; batch.dirty_bitset_words = 1; batch.full_clear = false;
+        kova_mono_grid_scroll_c_t scroll{2, 0, 8, 0};
+        return kova_pal_draw_mono_grid_to_texture_scroll(device, ring_tex, font, &batch, &scroll) &&
+               kova_pal_texture_is_ring_active(device, ring_tex) &&
+               !kova_pal_texture_is_ring_active(device, linear_tex);
+    };
+    auto read_tex = [&](kova_gpu_texture_handle_c_t tex) {
+        std::vector<uint8_t> buf(kW * kH * 4u, 0);
+        kova_gpu_texture_readback_rgba(device, tex, buf.data(), buf.size());
+        return buf;
+    };
+    const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
+    uint32_t red_tape[]{28u | (4u << 8), 0u, 0u, f(32.0f), f(32.0f), 1u, 1u, 0xff0000ffu};
+    const auto* tape_ptr = reinterpret_cast<const uint8_t*>(red_tape);
+    const size_t tape_len = sizeof(red_tape);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float flt_max = std::numeric_limits<float>::max();
+
+    int fail = 0;
+    // 1. Null clip_rects with clip_count > 0 must fail on both linear and ring without modifying pixels.
+    if (!reset_pair()) fail = 55;
+    if (!fail) {
+        const auto before = read_tex(ring_tex);
+        if (kova_pal_render_tape_submit_to_texture(device, linear_tex, tape_ptr, tape_len, nullptr, 0, nullptr, 1, true) ||
+            kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, nullptr, 1, true) ||
+            kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, nullptr, 2, false) ||
+            read_tex(linear_tex) != before || read_tex(ring_tex) != before) fail = 56;
+    }
+    // 2. All-invalid clips (NaN, Inf, negative/zero extent, overflowing bounds) must skip cleanly with parity.
+    if (!fail && reset_pair()) {
+        const auto before = read_tex(linear_tex);
+        const kova_ui_rect_c_t bad_clips[]{
+            {qnan, 0.f, 4.f, 4.f},
+            {0.f, qnan, 4.f, 4.f},
+            {0.f, 0.f, pinf, 4.f},
+            {0.f, 0.f, 4.f, ninf},
+            {ninf, 0.f, 4.f, 4.f},
+            {2.f, 2.f, -4.f, 4.f},
+            {2.f, 2.f, 4.f, 0.f},
+            {flt_max, 0.f, flt_max, 4.f},
+        };
+        const bool ok_l = kova_pal_render_tape_submit_to_texture(device, linear_tex, tape_ptr, tape_len, nullptr, 0, bad_clips, 8, true);
+        const bool ok_r = kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, bad_clips, 8, true);
+        if (ok_l != ok_r || !ok_r || read_tex(linear_tex) != before || read_tex(ring_tex) != before) fail = 57;
+    } else if (!fail) fail = 57;
+    // 3. Mixed invalid + clamped out-of-bounds + seam-crossing valid clips must match between ring and non-ring.
+    if (!fail && reset_pair()) {
+        const kova_ui_rect_c_t mixed_clips[]{
+            {qnan, 0.f, 8.f, 8.f},
+            {0.f, 0.f, pinf, 8.f},
+            {4.f, 20.f, 10.f, 8.f},
+            {-100.f, 4.f, 104.f, 6.f},
+        };
+        const bool ok_l = kova_pal_render_tape_submit_to_texture(device, linear_tex, tape_ptr, tape_len, nullptr, 0, mixed_clips, 4, false);
+        const bool ok_r = kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, mixed_clips, 4, false);
+        const auto px_l = read_tex(linear_tex), px_r = read_tex(ring_tex);
+        const size_t inside_seam = (24u * kW + 6u) * 4u;
+        const size_t inside_left = (6u * kW + 1u) * 4u;
+        const size_t outside = (20u * kW + 20u) * 4u;
+        if (!ok_l || !ok_r || px_l != px_r ||
+            px_r[inside_seam] != 255 || px_r[inside_seam + 1] != 0 ||
+            px_r[inside_left] != 255 || px_r[inside_left + 1] != 0 ||
+            px_r[outside] != 10 || px_r[outside + 1] != 20 || px_r[outside + 2] != 30) fail = 58;
+    } else if (!fail) fail = 58;
+    // 4. Huge finite clip covering the texture must clamp safely before int cast and match non-ring.
+    if (!fail && reset_pair()) {
+        const kova_ui_rect_c_t huge_clip{-1e20f, -1e20f, 2e20f, 2e20f};
+        const bool ok_l = kova_pal_render_tape_submit_to_texture(device, linear_tex, tape_ptr, tape_len, nullptr, 0, &huge_clip, 1, true);
+        const bool ok_r = kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, &huge_clip, 1, true);
+        const auto px_l = read_tex(linear_tex), px_r = read_tex(ring_tex);
+        if (!ok_l || !ok_r || px_l != px_r || px_r[0] != 255 || px_r[1] != 0 || px_r[(kW * kH - 1u) * 4u] != 255) fail = 59;
+    } else if (!fail) fail = 59;
+    // 5. Full-frame submit (clip_rects == nullptr, clip_count == 0) must match between ring and non-ring.
+    if (!fail && reset_pair()) {
+        const bool ok_l = kova_pal_render_tape_submit_to_texture(device, linear_tex, tape_ptr, tape_len, nullptr, 0, nullptr, 0, true);
+        const bool ok_r = kova_pal_render_tape_submit_to_texture(device, ring_tex, tape_ptr, tape_len, nullptr, 0, nullptr, 0, true);
+        const auto px_l = read_tex(linear_tex), px_r = read_tex(ring_tex);
+        if (!ok_l || !ok_r || px_l != px_r || px_r[0] != 255 || px_r[(kW * kH - 1u) * 4u] != 255) fail = 60;
+    } else if (!fail) fail = 60;
+
+    kova_gpu_texture_release(device, linear_tex);
+    kova_gpu_texture_release(device, ring_tex);
+    kova_pal_mono_font_destroy(font);
+    kova_gpu_device_destroy(device);
+    return fail;
+}
+
 int main() {
     if (const int result = test_triangle_with_unrepresentable_coordinates()) return result;
     if (const int result = test_triangle_outside_texture_bounds()) return result;
+    if (const int result = test_composite_surface_slots_bounds()) return result;
+    if (const int result = test_ring_submit_clip_validation_and_parity()) return result;
     const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
     uint32_t bitmap[]{28 | 4 << 8,0,0,f(8),f(8),1,1,0xff0000ff};
     Reader reader{reinterpret_cast<const uint8_t*>(bitmap),sizeof(bitmap)};
