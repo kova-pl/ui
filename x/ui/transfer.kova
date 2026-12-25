@@ -114,6 +114,7 @@ struct AsyncClipboardMeta {
 
 struct AsyncClipboardInner {
     entries: SlotMap[AsyncClipboardEntry],
+    key_order: Vec[SlotKey],
     meta: AsyncClipboardMeta,
 }
 
@@ -127,6 +128,61 @@ impl AsyncClipboardInner {
 
     fn set_meta(mut self, m: AsyncClipboardMeta) -> void {
         self.meta = m
+    }
+
+    fn remove_key_order(mut self, target: SlotKey) -> void {
+        let mut i: i64 = 0
+        while i < self.key_order.len() {
+            if self.key_order.as_slice()[i].eq(target) {
+                let _ = self.key_order.remove(i)
+                return
+            }
+            i += 1
+        }
+    }
+
+    fn evict_oldest_terminal(mut self) -> bool {
+        let mut i: i64 = 0
+        while i < self.key_order.len() {
+            let k = self.key_order.as_slice()[i]
+            if let Some(s) = self.entries.get(k) {
+                if s[0].state != AsyncClipboardState.Pending {
+                    let _ = self.entries.remove(k)
+                    let _ = self.key_order.remove(i)
+                    return true
+                }
+                i += 1
+            } else {
+                let _ = self.key_order.remove(i)
+            }
+        }
+        return false
+    }
+
+    fn insert_entry(mut self, entry: AsyncClipboardEntry) -> Result[SlotKey, TransferError] {
+        if let Ok(key) = self.entries.insert_reserved(entry) {
+            self.key_order.push(key)
+            return Ok(key)
+        }
+        if !self.evict_oldest_terminal() {
+            return Err(TransferError.OutOfMemory)
+        }
+        let key = self.entries.insert_reserved(entry) catch {
+            return Err(TransferError.OutOfMemory)
+        }
+        self.key_order.push(key)
+        return Ok(key)
+    }
+
+    fn release_entry(mut self, key: SlotKey, request_id: u64) -> bool {
+        if let Some(entry) = self.get_entry(key) {
+            if entry.request_id == request_id {
+                let _ = self.entries.remove(key)
+                self.remove_key_order(key)
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -150,6 +206,7 @@ impl AsyncClipboardService {
         unsafe {
             *p = AsyncClipboardInner {
                 entries: SlotMap[AsyncClipboardEntry].with_capacity(64),
+                key_order: Vec[SlotKey].with_capacity(64),
                 meta: AsyncClipboardMeta {
                     mode: mode,
                     native_available: native_available,
@@ -162,6 +219,13 @@ impl AsyncClipboardService {
 
     fn get_entry(self, key: SlotKey) -> Option[AsyncClipboardEntry] {
         return unsafe { (*self.ptr).get_entry(key) }
+    }
+
+    fn fail_entry(self, key: SlotKey, mut entry: AsyncClipboardEntry, err: TransferError) -> TransferError {
+        entry.state = AsyncClipboardState.Failed
+        entry.error = Some(err)
+        let _ = unsafe { (*self.ptr).entries.set(key, entry) }
+        return err
     }
 
     pub fn mode(self) -> ClipboardBackendMode {
@@ -222,14 +286,12 @@ impl AsyncClipboardService {
         m.next_id += 1
         unsafe { (*self.ptr).set_meta(m) }
         let key = unsafe {
-            (*self.ptr).entries.insert_reserved(AsyncClipboardEntry {
+            (*self.ptr).insert_entry(AsyncClipboardEntry {
                 request_id: req_id,
                 spec: spec,
                 state: AsyncClipboardState.Pending,
             })
-        } catch {
-            return Err(TransferError.OutOfMemory)
-        }
+        }?
         return Ok(AsyncClipboardRequest {
             key: key,
             request_id: req_id,
@@ -283,29 +345,20 @@ impl AsyncClipboardService {
         }
         let len = payload.len()
         if len == 0 {
-            entry.state = AsyncClipboardState.Failed
-            entry.error = Some(TransferError.Empty)
-            let _ = unsafe { (*self.ptr).entries.set(req.key, entry) }
-            return Err(TransferError.Empty)
+            return Err(self.fail_entry(req.key, entry, TransferError.Empty))
         }
         if mime != entry.spec.mime {
-            entry.state = AsyncClipboardState.Failed
-            entry.error = Some(TransferError.InvalidData)
-            let _ = unsafe { (*self.ptr).entries.set(req.key, entry) }
-            return Err(TransferError.InvalidData)
+            return Err(self.fail_entry(req.key, entry, TransferError.InvalidData))
         }
         if len > entry.spec.max_bytes {
-            entry.state = AsyncClipboardState.Failed
-            entry.error = Some(TransferError.ExceedsLimit)
-            let _ = unsafe { (*self.ptr).entries.set(req.key, entry) }
-            return Err(TransferError.ExceedsLimit)
+            return Err(self.fail_entry(req.key, entry, TransferError.ExceedsLimit))
         }
         // Materialize an owned immutable copy so future mutations never alter this snapshot.
         let owned_copy = Bytes.from_str(payload) catch {
-            return Err(TransferError.OutOfMemory)
+            return Err(self.fail_entry(req.key, entry, TransferError.OutOfMemory))
         }
         let snap_text = owned_copy.to_str() catch {
-            return Err(TransferError.InvalidData)
+            return Err(self.fail_entry(req.key, entry, TransferError.InvalidData))
         }
         entry.state = AsyncClipboardState.Ready
         entry.snapshot = Some(ClipboardSnapshot {
@@ -370,13 +423,7 @@ impl AsyncClipboardService {
 
     @io
     pub fn release_request(self, req: AsyncClipboardRequest) -> bool {
-        if let Some(entry) = self.get_entry(req.key) {
-            if entry.request_id == req.request_id {
-                let _ = unsafe { (*self.ptr).entries.remove(req.key) }
-                return true
-            }
-        }
-        return false
+        return unsafe { (*self.ptr).release_entry(req.key, req.request_id) }
     }
 
     @io
@@ -556,9 +603,41 @@ pub struct Transfer {
     endpoint: usize,
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn validate_transfer_endpoint(endpoint: usize) -> Result[void, TransferError] {
+    if endpoint == 0 { return Err(TransferError.Unavailable) }
+    return Ok(void)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn validate_transfer_ticket(ticket: usize) -> Result[void, TransferError] {
+    if ticket == 0 { return Err(TransferError.Unavailable) }
+    return Ok(void)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn classify_clipboard_read_poll_status(length: i64, max_bytes: i64) -> Result[Option[i64], TransferError] {
+    if length == -1 { return Ok(None) }
+    if length == -2 || length == 0 { return Err(TransferError.Empty) }
+    if length == -3 { return Err(TransferError.ExceedsLimit) }
+    if length == -4 { return Err(TransferError.Unavailable) }
+    if length == -5 { return Err(TransferError.PermissionDenied) }
+    if length == -6 { return Err(TransferError.Cancelled) }
+    if length < 0 { return Err(TransferError.Host) }
+    if length > max_bytes || length > MAX_TRANSFER_BYTES { return Err(TransferError.ExceedsLimit) }
+    return Ok(Some(length))
+}
+
 impl Transfer {
     @io
     pub fn write_clipboard(self, data: TransferData) -> Result[ClipboardWrite, TransferError] {
+        validate_transfer_endpoint(self.endpoint)?
         let mut buffer = Bytes.new()
         data.encode_into(mut buffer)?
         let len = buffer.len()
@@ -569,6 +648,7 @@ impl Transfer {
 
     @io
     pub fn read_clipboard(self) -> Result[ClipboardRead, TransferError] {
+        validate_transfer_endpoint(self.endpoint)?
         let ticket = unsafe { kova_transfer_read(self.endpoint) }
         if ticket == 0 { return Err(TransferError.Unavailable) }
         return Ok(ClipboardRead { ticket: ticket, max_bytes: MAX_TRANSFER_BYTES })
@@ -576,6 +656,7 @@ impl Transfer {
 
     @io
     pub fn read_clipboard_bounded(self, max_bytes: i64) -> Result[ClipboardRead, TransferError] {
+        validate_transfer_endpoint(self.endpoint)?
         if max_bytes <= 0 || max_bytes > MAX_TRANSFER_BYTES {
             return Err(TransferError.InvalidData)
         }
@@ -590,9 +671,16 @@ pub struct ClipboardWrite {
 }
 
 impl ClipboardWrite {
+    fn take_ticket(mut self) -> usize {
+        let ticket = self.ticket
+        self.ticket = 0
+        return ticket
+    }
+
     // True when complete, false while the host is awaiting an async clipboard write.
     @io
     pub fn poll(self) -> Result[bool, TransferError] {
+        validate_transfer_ticket(self.ticket)?
         let status = unsafe { kova_transfer_poll(self.ticket) }
         if status == -1 { return Ok(false) }
         if status == -4 { return Err(TransferError.Unavailable) }
@@ -603,7 +691,11 @@ impl ClipboardWrite {
     }
 
     @io
-    pub fn destroy(self) -> void { unsafe { kova_transfer_destroy(self.ticket) } }
+    pub fn destroy(mut self) -> void {
+        let ticket = self.take_ticket()
+        if ticket == 0 { return }
+        unsafe { kova_transfer_destroy(ticket) }
+    }
 }
 
 pub struct ClipboardRead {
@@ -612,18 +704,21 @@ pub struct ClipboardRead {
 }
 
 impl ClipboardRead {
+    fn take_ticket(mut self) -> usize {
+        let ticket = self.ticket
+        self.ticket = 0
+        return ticket
+    }
+
     // A read may need to wait for another UI process. Poll from a later UI frame.
     @io
     pub fn poll(self) -> Result[Option[TransferData], TransferError] {
-        let length = unsafe { kova_transfer_poll(self.ticket) }
-        if length == -1 { return Ok(None) }
-        if length == -2 || length == 0 { return Err(TransferError.Empty) }
-        if length == -3 { return Err(TransferError.ExceedsLimit) }
-        if length == -4 { return Err(TransferError.Unavailable) }
-        if length == -5 { return Err(TransferError.PermissionDenied) }
-        if length == -6 { return Err(TransferError.Cancelled) }
-        if length < 0 || length > MAX_TRANSFER_BYTES { return Err(TransferError.Host) }
-        if length > self.max_bytes { return Err(TransferError.ExceedsLimit) }
+        validate_transfer_ticket(self.ticket)?
+        let raw_length = unsafe { kova_transfer_poll(self.ticket) }
+        let length = match classify_clipboard_read_poll_status(raw_length, self.max_bytes)? {
+            Some(n) => n,
+            None => { return Ok(None) },
+        }
         let mut buffer = Bytes.try_with_capacity(length) catch { return Err(TransferError.OutOfMemory) }
         if unsafe { kova_transfer_copy(self.ticket, buffer.as_mut_ptr(), builtin.lossy_to[usize](length)) } == 0 {
             return Err(TransferError.Host)
@@ -634,7 +729,11 @@ impl ClipboardRead {
 
     // Destroy the ticket once after all polls, even when a read is pending.
     @io
-    pub fn destroy(self) -> void { unsafe { kova_transfer_destroy(self.ticket) } }
+    pub fn destroy(mut self) -> void {
+        let ticket = self.take_ticket()
+        if ticket == 0 { return }
+        unsafe { kova_transfer_destroy(ticket) }
+    }
 }
 
 extern "C" fn kova_transfer_write(endpoint: usize, data: *mut u8, size: usize) -> usize
@@ -926,4 +1025,166 @@ fn test_kvt1_rejects_truncated_payload_and_trailing_data() -> void {
     let mut trailing = test_build_single_format_envelope("KVT1", 1, MIME_TEXT, "done")
     trailing.push_byte(0) catch { assert(false); return }
     test_assert_invalid(move trailing)
+}
+
+@test("complete_async transitions to Failed on invalid UTF-8 payload")
+@io
+fn test_complete_async_invalid_utf8_transitions_to_failed() -> void {
+    let svc = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc.destroy()
+    let req = svc.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 101,
+        generation: 1,
+    }) catch { assert(false); return }
+    let bad_utf8 = "中文"[0..1]
+    match svc.complete_async(req, MIME_TEXT, bad_utf8) {
+        Err(err) => { assert(err == TransferError.InvalidData) },
+        Ok(_) => { assert(false) },
+    }
+    match svc.poll_snapshot(req, 101, 1) {
+        Err(err) => { assert(err == TransferError.InvalidData) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+@test("async clipboard lazily evicts terminal slots FIFO and preserves pending backpressure")
+@io
+fn test_async_clipboard_64_slot_lazy_eviction_and_pending_backpressure() -> void {
+    // 1. 64 terminal entries (Ready / Failed / Cancelled) without release_request -> 65th succeeds and evicts oldest.
+    let svc = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc.destroy()
+    let first_req = svc.begin_web_clipboard_read(1, 1, MIME_TEXT, 0) catch { assert(false); return }
+    assert(svc.complete_async(first_req, MIME_TEXT, "slot-0").is_ok())
+    let mut i: i64 = 1
+    while i < 64 {
+        let r = svc.begin_web_clipboard_read(1, 1, MIME_TEXT, 0) catch { assert(false); return }
+        let rem = i % 3
+        if rem == 0 {
+            assert(svc.complete_async(r, MIME_TEXT, "ready").is_ok())
+        } else if rem == 1 {
+            assert(svc.fail_async(r, TransferError.Empty).is_err())
+        } else {
+            assert(svc.cancel(r))
+        }
+        i += 1
+    }
+    let req65 = svc.begin_web_clipboard_read(1, 1, MIME_TEXT, 0) catch { assert(false); return }
+    assert(svc.complete_async(req65, MIME_TEXT, "slot-65").is_ok())
+    match svc.poll_snapshot(first_req, 1, 1) {
+        Err(err) => { assert(err == TransferError.StaleOwner) },
+        Ok(_) => { assert(false) },
+    }
+    let snap65 = (svc.poll_snapshot(req65, 1, 1) catch { assert(false); return }) ?? { assert(false); return }
+    assert(snap65.text == "slot-65")
+
+    // 2. 64 Pending entries -> 65th must fail with OutOfMemory and no Pending entry is evicted.
+    let pending_svc = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer pending_svc.destroy()
+    let mut pending_reqs = Vec[AsyncClipboardRequest].with_capacity(64)
+    let mut j: i64 = 0
+    while j < 64 {
+        let pr = pending_svc.begin_read(ClipboardReadSpec {
+            mime: MIME_TEXT,
+            max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+            owner_token: 7,
+            generation: 1,
+        }) catch { assert(false); return }
+        pending_reqs.push(pr)
+        j += 1
+    }
+    match pending_svc.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 7,
+        generation: 1,
+    }) {
+        Err(err) => { assert(err == TransferError.OutOfMemory) },
+        Ok(_) => { assert(false) },
+    }
+    let mut k: i64 = 0
+    while k < 64 {
+        let pr = pending_reqs.as_slice()[k]
+        let p = pending_svc.poll_snapshot(pr, 7, 1) catch { assert(false); return }
+        assert(p.is_none())
+        k += 1
+    }
+}
+
+@test("transfer rejects null endpoint and guards zero/destroyed tickets")
+fn test_transfer_null_endpoint_and_ticket_reentrancy_guards() -> void {
+    let empty_transfer = Transfer { endpoint: 0 }
+    match validate_transfer_endpoint(empty_transfer.endpoint) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+    let live_transfer = Transfer { endpoint: 1 }
+    assert(validate_transfer_endpoint(live_transfer.endpoint).is_ok())
+
+    let mut cw_zero = ClipboardWrite { ticket: 0 }
+    match validate_transfer_ticket(cw_zero.ticket) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+    assert(cw_zero.take_ticket() == 0)
+
+    let mut cw_live = ClipboardWrite { ticket: 42 }
+    assert(validate_transfer_ticket(cw_live.ticket).is_ok())
+    assert(cw_live.take_ticket() == 42)
+    assert(cw_live.ticket == 0)
+    assert(cw_live.take_ticket() == 0)
+    match validate_transfer_ticket(cw_live.ticket) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+
+    let mut cr_zero = ClipboardRead { ticket: 0, max_bytes: 65536 }
+    match validate_transfer_ticket(cr_zero.ticket) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+    assert(cr_zero.take_ticket() == 0)
+
+    let mut cr_live = ClipboardRead { ticket: 77, max_bytes: 65536 }
+    assert(validate_transfer_ticket(cr_live.ticket).is_ok())
+    assert(cr_live.take_ticket() == 77)
+    assert(cr_live.ticket == 0)
+    assert(cr_live.take_ticket() == 0)
+    match validate_transfer_ticket(cr_live.ticket) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+@test("clipboard read poll status classifies oversize as ExceedsLimit before Host")
+fn test_clipboard_read_poll_status_classification() -> void {
+    // Oversize > MAX_TRANSFER_BYTES returns ExceedsLimit for both 65536 and MAX_TRANSFER_BYTES caps.
+    match classify_clipboard_read_poll_status(MAX_TRANSFER_BYTES + 1, 65536) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+    match classify_clipboard_read_poll_status(MAX_TRANSFER_BYTES + 1, MAX_TRANSFER_BYTES) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+    // Exceeds per-call cap <= MAX_TRANSFER_BYTES also returns ExceedsLimit.
+    match classify_clipboard_read_poll_status(65537, 65536) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+    // Negative unknown host error codes return Host.
+    match classify_clipboard_read_poll_status(-9, 65536) {
+        Err(err) => { assert(err == TransferError.Host) },
+        Ok(_) => { assert(false) },
+    }
+    match classify_clipboard_read_poll_status(-99, MAX_TRANSFER_BYTES) {
+        Err(err) => { assert(err == TransferError.Host) },
+        Ok(_) => { assert(false) },
+    }
+    // Pending and valid lengths.
+    let pending = classify_clipboard_read_poll_status(-1, 65536) catch { assert(false); return }
+    assert(pending.is_none())
+    let ok_len = (classify_clipboard_read_poll_status(65536, 65536) catch { assert(false); return }) ?? { assert(false); return }
+    assert(ok_len == 65536)
 }
