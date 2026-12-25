@@ -19,6 +19,14 @@ pub struct AtlasUvRect {
     pub h: u32,
     pub bearing_x: i32 = 0,
     pub bearing_y: i32 = 0,
+    pub generation: u64 = 0,
+}
+
+pub struct AtlasFreeRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
 }
 
 pub struct GlyphAtlasEntry {
@@ -57,7 +65,10 @@ pub struct ShelfGlyphAtlas {
     pub cache_hits: u64 = 0,
     pub cache_misses: u64 = 0,
     pub upload_epoch: u64 = 0,
+    pub generation: u64 = 1,
+    pub has_evicted_slack: bool = false,
     pub entries: Vec[GlyphAtlasEntry],
+    pub free_rects: Vec[AtlasFreeRect],
 }
 
 @pure
@@ -94,19 +105,75 @@ impl ShelfGlyphAtlas {
             cache_hits: 0,
             cache_misses: 0,
             upload_epoch: 0,
+            generation: 1,
+            has_evicted_slack: false,
             entries: Vec[GlyphAtlasEntry].with_capacity(64),
+            free_rects: Vec[AtlasFreeRect].with_capacity(16),
         })
     }
 
     pub fn destroy(move self) -> void {
-        let ShelfGlyphAtlas { entries: move entries, .. } = move self
+        let ShelfGlyphAtlas { entries: move entries, free_rects: move free_rects, .. } = move self
         entries.drop()
+        free_rects.drop()
     }
 
-    // Compact the existing storage. Surviving glyphs keep their UVs and
-    // order, and invalidation needs no extra allocation. Reclaim shelf
-    // coordinates once the last glyph is removed.
-    fn remove_font(mut self, font_id: u32) -> u32 {
+    pub fn is_uv_valid(self, uv: AtlasUvRect) -> bool {
+        return uv.generation == self.generation
+    }
+
+    fn coalesce_free_rects(mut self) -> void {
+        let mut any_merged = true
+        while any_merged {
+            any_merged = false
+            let mut i: i64 = 0
+            while i < self.free_rects.len() {
+                let mut a = self.free_rects.index_get(i)
+                let mut j: i64 = i + 1
+                while j < self.free_rects.len() {
+                    let b = self.free_rects.index_get(j)
+                    let mut combined = AtlasFreeRect { x: 0, y: 0, w: 0, h: 0 }
+                    let mut can_merge = false
+                    if a.y == b.y && a.h == b.h {
+                        if a.x + a.w == b.x {
+                            combined = AtlasFreeRect { x: a.x, y: a.y, w: a.w + b.w, h: a.h }
+                            can_merge = true
+                        } else if b.x + b.w == a.x {
+                            combined = AtlasFreeRect { x: b.x, y: b.y, w: a.w + b.w, h: a.h }
+                            can_merge = true
+                        }
+                    } else if a.x == b.x && a.w == b.w {
+                        if a.y + a.h == b.y {
+                            combined = AtlasFreeRect { x: a.x, y: a.y, w: a.w, h: a.h + b.h }
+                            can_merge = true
+                        } else if b.y + b.h == a.y {
+                            combined = AtlasFreeRect { x: b.x, y: b.y, w: a.w, h: a.h + b.h }
+                            can_merge = true
+                        }
+                    }
+                    if can_merge {
+                        a = combined
+                        let _ = self.free_rects.set(i, a)
+                        let last_idx = self.free_rects.len() - 1
+                        if j != last_idx {
+                            let last = self.free_rects.index_get(last_idx)
+                            let _ = self.free_rects.set(j, last)
+                        }
+                        let _ = self.free_rects.pop()
+                        any_merged = true
+                    } else {
+                        j = j + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    // Compact surviving entries and immediately reclaim freed glyph regions into
+    // `free_rects` (with coalescing) even when sibling fonts remain. When the last
+    // glyph is evicted, reset the shelf cursors and advance atlas generation.
+    pub fn remove_font(mut self, font_id: u32) -> u32 {
         let original = self.entries.len()
         let mut kept: i64 = 0
         for i in 0..original {
@@ -114,16 +181,214 @@ impl ShelfGlyphAtlas {
             if entry.key.font_id != font_id {
                 if kept != i { let _ = self.entries.set(kept, entry) }
                 kept += 1
+            } else {
+                let fw = entry.uv.w + self.gutter_px
+                let fh = entry.uv.h + self.gutter_px
+                if fw > 0 && fh > 0 {
+                    self.free_rects.push(AtlasFreeRect {
+                        x: entry.uv.x,
+                        y: entry.uv.y,
+                        w: fw,
+                        h: fh,
+                    })
+                }
             }
         }
         while self.entries.len() > kept { let _ = self.entries.pop() }
         let removed = builtin.lossy_to[u32](original - kept)
-        if removed > 0 && kept == 0 {
-            self.cursor_x = self.gutter_px
-            self.cursor_y = self.gutter_px
-            self.shelf_height = 0
+        if removed > 0 {
+            self.upload_epoch = self.upload_epoch + 1
+            if kept == 0 {
+                while !self.free_rects.is_empty() { let _ = self.free_rects.pop() }
+                self.cursor_x = self.gutter_px
+                self.cursor_y = self.gutter_px
+                self.shelf_height = 0
+                self.has_evicted_slack = false
+                self.generation = self.generation + 1
+            } else {
+                self.has_evicted_slack = true
+                self.coalesce_free_rects()
+            }
         }
         return removed
+    }
+
+    fn try_repack_and_insert(
+        mut self,
+        key: GlyphCacheKey,
+        glyph_w: u32,
+        glyph_h: u32,
+        bearing_x: i32,
+        bearing_y: i32,
+    ) -> Result[AtlasUvRect, GlyphAtlasError] {
+        let n = self.entries.len()
+        let total = n + 1
+        let mut order = Vec[i64].with_capacity(total)
+        let mut packed_x = Vec[u32].with_capacity(total)
+        let mut packed_y = Vec[u32].with_capacity(total)
+        let mut idx: i64 = 0
+        while idx < total {
+            order.push(idx)
+            packed_x.push(0)
+            packed_y.push(0)
+            idx = idx + 1
+        }
+
+        // Insertion sort by height descending, then width descending, to minimize
+        // wasted vertical shelf height during defragmentation.
+        let mut s: i64 = 1
+        while s < total {
+            let cur_idx = order.index_get(s)
+            let mut cur_w = glyph_w
+            let mut cur_h = glyph_h
+            if cur_idx < n {
+                let e = self.entries.index_get(cur_idx)
+                cur_w = e.uv.w
+                cur_h = e.uv.h
+            }
+            let mut pos = s
+            while pos > 0 {
+                let prev_idx = order.index_get(pos - 1)
+                let mut prev_w = glyph_w
+                let mut prev_h = glyph_h
+                if prev_idx < n {
+                    let e = self.entries.index_get(prev_idx)
+                    prev_w = e.uv.w
+                    prev_h = e.uv.h
+                }
+                let should_shift = cur_h > prev_h || (cur_h == prev_h && cur_w > prev_w)
+                if should_shift {
+                    let _ = order.set(pos, prev_idx)
+                    pos = pos - 1
+                } else {
+                    break
+                }
+            }
+            let _ = order.set(pos, cur_idx)
+            s = s + 1
+        }
+
+        let width = self.width as u64
+        let height = self.height as u64
+        let gutter = self.gutter_px as u64
+        let mut shelf_x = Vec[u64].with_capacity(8)
+        let mut shelf_y = Vec[u64].with_capacity(8)
+        let mut shelf_h = Vec[u64].with_capacity(8)
+        let mut next_shelf_y: u64 = gutter
+        let mut k: i64 = 0
+        while k < total {
+            let item_idx = order.index_get(k)
+            let mut iw: u64 = glyph_w as u64
+            let mut ih: u64 = glyph_h as u64
+            if item_idx < n {
+                let e = self.entries.index_get(item_idx)
+                iw = e.uv.w as u64
+                ih = e.uv.h as u64
+            }
+            let ipw = iw + gutter
+            let iph = ih + gutter
+
+            // First-Fit Decreasing Height (FFDH): backfill into the earliest open shelf
+            // that has enough remaining horizontal space (height is non-increasing).
+            let mut target_si: i64 = -1
+            let mut si: i64 = 0
+            while si < shelf_x.len() {
+                let sx = shelf_x.index_get(si)
+                let sh = shelf_h.index_get(si)
+                if sx + ipw <= width && iph <= sh {
+                    target_si = si
+                    break
+                }
+                si = si + 1
+            }
+
+            if target_si >= 0 {
+                let px = shelf_x.index_get(target_si)
+                let py = shelf_y.index_get(target_si)
+                let _ = packed_x.set(item_idx, builtin.lossy_to[u32](px))
+                let _ = packed_y.set(item_idx, builtin.lossy_to[u32](py))
+                let _ = shelf_x.set(target_si, px + ipw)
+            } else {
+                if gutter + ipw > width || next_shelf_y + iph > height {
+                    order.drop()
+                    packed_x.drop()
+                    packed_y.drop()
+                    shelf_x.drop()
+                    shelf_y.drop()
+                    shelf_h.drop()
+                    return Err(GlyphAtlasError.AtlasFull)
+                }
+                let _ = packed_x.set(item_idx, builtin.lossy_to[u32](gutter))
+                let _ = packed_y.set(item_idx, builtin.lossy_to[u32](next_shelf_y))
+                shelf_x.push(gutter + ipw)
+                shelf_y.push(next_shelf_y)
+                shelf_h.push(iph)
+                next_shelf_y = next_shelf_y + iph
+            }
+            k = k + 1
+        }
+
+        self.generation = self.generation + 1
+        let mut ei: i64 = 0
+        while ei < n {
+            let e = self.entries.index_get(ei)
+            let updated_uv = AtlasUvRect {
+                x: packed_x.index_get(ei),
+                y: packed_y.index_get(ei),
+                w: e.uv.w,
+                h: e.uv.h,
+                bearing_x: e.uv.bearing_x,
+                bearing_y: e.uv.bearing_y,
+                generation: self.generation,
+            }
+            let _ = self.entries.set(ei, GlyphAtlasEntry { key: e.key, uv: updated_uv })
+            ei = ei + 1
+        }
+
+        let new_uv = AtlasUvRect {
+            x: packed_x.index_get(n),
+            y: packed_y.index_get(n),
+            w: glyph_w,
+            h: glyph_h,
+            bearing_x: bearing_x,
+            bearing_y: bearing_y,
+            generation: self.generation,
+        }
+        while !self.free_rects.is_empty() { let _ = self.free_rects.pop() }
+        let num_shelves = shelf_x.len()
+        let mut ui: i64 = 0
+        while ui + 1 < num_shelves {
+            let sx = shelf_x.index_get(ui)
+            let sy = shelf_y.index_get(ui)
+            let sh = shelf_h.index_get(ui)
+            if width > sx && (width - sx) > gutter && sh > 0 {
+                self.free_rects.push(AtlasFreeRect {
+                    x: builtin.lossy_to[u32](sx),
+                    y: builtin.lossy_to[u32](sy),
+                    w: builtin.lossy_to[u32](width - sx),
+                    h: builtin.lossy_to[u32](sh),
+                })
+            }
+            ui = ui + 1
+        }
+        if !self.free_rects.is_empty() {
+            self.coalesce_free_rects()
+        }
+        let last_si = num_shelves - 1
+        self.cursor_x = builtin.lossy_to[u32](shelf_x.index_get(last_si))
+        self.cursor_y = builtin.lossy_to[u32](shelf_y.index_get(last_si))
+        self.shelf_height = builtin.lossy_to[u32](shelf_h.index_get(last_si))
+        self.has_evicted_slack = false
+        self.cache_misses = self.cache_misses + 1
+        self.upload_epoch = self.upload_epoch + 1
+        self.entries.push(GlyphAtlasEntry { key: key, uv: new_uv })
+        order.drop()
+        packed_x.drop()
+        packed_y.drop()
+        shelf_x.drop()
+        shelf_y.drop()
+        shelf_h.drop()
+        return Ok(new_uv)
     }
 
     @io
@@ -154,6 +419,106 @@ impl ShelfGlyphAtlas {
             return Err(GlyphAtlasError.GlyphExceedsAtlasBounds)
         }
 
+        // 1. Prefer reclaiming space from previously invalidated glyph regions.
+        let mut best_idx: i64 = -1
+        let mut best_waste: u64 = 0
+        let mut best_y: u32 = 0
+        let mut best_x: u32 = 0
+        let mut fi: i64 = 0
+        while fi < self.free_rects.len() {
+            let r = self.free_rects.index_get(fi)
+            let rw = r.w as u64
+            let rh = r.h as u64
+            if rw >= padded_w && rh >= padded_h {
+                let waste = (rw * rh) - (padded_w * padded_h)
+                let better = best_idx < 0 ||
+                    waste < best_waste ||
+                    (waste == best_waste && (r.y < best_y || (r.y == best_y && r.x < best_x)))
+                if better {
+                    best_idx = fi
+                    best_waste = waste
+                    best_y = r.y
+                    best_x = r.x
+                }
+            }
+            fi = fi + 1
+        }
+
+        if best_idx >= 0 {
+            let chosen = self.free_rects.index_get(best_idx)
+            let last_idx = self.free_rects.len() - 1
+            if best_idx != last_idx {
+                let last = self.free_rects.index_get(last_idx)
+                let _ = self.free_rects.set(best_idx, last)
+            }
+            let _ = self.free_rects.pop()
+
+            let pw32 = builtin.lossy_to[u32](padded_w)
+            let ph32 = builtin.lossy_to[u32](padded_h)
+            let rem_w = chosen.w - pw32
+            let rem_h = chosen.h - ph32
+            let horiz_area = (chosen.w as u64) * (rem_h as u64)
+            let vert_area = (rem_w as u64) * (chosen.h as u64)
+            let mut pushed_rem = false
+            if horiz_area >= vert_area {
+                if rem_w > 0 && ph32 > 0 {
+                    self.free_rects.push(AtlasFreeRect {
+                        x: chosen.x + pw32,
+                        y: chosen.y,
+                        w: rem_w,
+                        h: ph32,
+                    })
+                    pushed_rem = true
+                }
+                if chosen.w > 0 && rem_h > 0 {
+                    self.free_rects.push(AtlasFreeRect {
+                        x: chosen.x,
+                        y: chosen.y + ph32,
+                        w: chosen.w,
+                        h: rem_h,
+                    })
+                    pushed_rem = true
+                }
+            } else {
+                if rem_w > 0 && chosen.h > 0 {
+                    self.free_rects.push(AtlasFreeRect {
+                        x: chosen.x + pw32,
+                        y: chosen.y,
+                        w: rem_w,
+                        h: chosen.h,
+                    })
+                    pushed_rem = true
+                }
+                if pw32 > 0 && rem_h > 0 {
+                    self.free_rects.push(AtlasFreeRect {
+                        x: chosen.x,
+                        y: chosen.y + ph32,
+                        w: pw32,
+                        h: rem_h,
+                    })
+                    pushed_rem = true
+                }
+            }
+            if pushed_rem {
+                self.coalesce_free_rects()
+            }
+
+            let uv = AtlasUvRect {
+                x: chosen.x,
+                y: chosen.y,
+                w: glyph_w,
+                h: glyph_h,
+                bearing_x: bearing_x,
+                bearing_y: bearing_y,
+                generation: self.generation,
+            }
+            self.cache_misses = self.cache_misses + 1
+            self.upload_epoch = self.upload_epoch + 1
+            self.entries.push(GlyphAtlasEntry { key: key, uv: uv })
+            return Ok(uv)
+        }
+
+        // 2. Otherwise allocate from the active shelf cursor.
         let mut next_x = self.cursor_x as u64
         let mut next_y = self.cursor_y as u64
         let mut next_shelf_h = self.shelf_height as u64
@@ -163,6 +528,11 @@ impl ShelfGlyphAtlas {
             next_shelf_h = 0
         }
         if next_y + padded_h > height {
+            // 3. Fragmented free space exists: defragment/repack surviving entries and
+            // advance atlas generation so stale survivor UVs are invalidated.
+            if !self.free_rects.is_empty() || self.has_evicted_slack {
+                return self.try_repack_and_insert(key, glyph_w, glyph_h, bearing_x, bearing_y)
+            }
             return Err(GlyphAtlasError.AtlasFull)
         }
 
@@ -173,6 +543,7 @@ impl ShelfGlyphAtlas {
             h: glyph_h,
             bearing_x: bearing_x,
             bearing_y: bearing_y,
+            generation: self.generation,
         }
         next_x = next_x + padded_w
         if padded_h > next_shelf_h {
@@ -263,8 +634,12 @@ impl DualShelfGlyphAtlas {
         let color = self.rgba8_color_emoji.remove_font(target_font_id)
         let removed = gray + color
         if removed > 0 {
-            self.r8_grayscale.upload_epoch = self.r8_grayscale.upload_epoch + 1
-            self.rgba8_color_emoji.upload_epoch = self.rgba8_color_emoji.upload_epoch + 1
+            if gray == 0 {
+                self.r8_grayscale.upload_epoch = self.r8_grayscale.upload_epoch + 1
+            }
+            if color == 0 {
+                self.rgba8_color_emoji.upload_epoch = self.rgba8_color_emoji.upload_epoch + 1
+            }
         }
         return removed
     }
