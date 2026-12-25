@@ -8,6 +8,7 @@
 //! 4. Giant 24,000px single item is sliced into bounded sub-chunks per frame via `plan_oversized_item_chunks`.
 package main
 
+import std.mem.{UnsafeCell}
 import x.app.scope.{AppScopes, ScopeKind}
 import x.ui.{OwnerHandle, ReactiveGraph, TrackCtx, WriteCtx}
 import x.ui.surfaces.types.{ScrollAnchorMode}
@@ -19,6 +20,7 @@ import x.ui.surfaces.viewport_session.{
     HOLD_POINTER_CAPTURE,
     InteractionSessionKind,
     ViewportSessionError,
+    ViewportReconcileStats,
     ViewportSessionManager,
     plan_oversized_item_chunks,
 }
@@ -294,6 +296,20 @@ fn is_scope_failure(res: Result[ViewportSessionManager, ViewportSessionError]) -
     }
 }
 
+fn is_inactive_void(res: Result[void, ViewportSessionError]) -> bool {
+    return match res {
+        Err(ViewportSessionError.Inactive) => true,
+        _ => false,
+    }
+}
+
+fn is_inactive_reconcile(res: Result[ViewportReconcileStats, ViewportSessionError]) -> bool {
+    return match res {
+        Err(ViewportSessionError.Inactive) => true,
+        _ => false,
+    }
+}
+
 @io
 fn exercise_offscreen_hold_budget(mut write: WriteCtx, app: AppScopes) -> void {
     let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
@@ -347,10 +363,58 @@ fn exercise_offscreen_hold_budget(mut write: WriteCtx, app: AppScopes) -> void {
     assert_msg(mgr.begin_interaction(write, 4152, InteractionSessionKind.DragSelection).is_ok(), "VP_BUDGET_16")
     assert_msg(mgr.is_item_mounted(4152), "VP_BUDGET_17")
 
-    // Cleanup + idempotent double destroy
+    // Scroll-between-reconciles regression A:
+    // Release current offscreen holds, reconcile at top, hold 2 visible items (4001, 4002),
+    // then scroll far down BEFORE reconcile so 4001 & 4002 become offscreen.
+    // Requesting a new offscreen item (4155) or an unheld scrolled-out item (4000) MUST fail
+    // with RetentionBudgetExceeded, while stacking a hold on already-held 4001 succeeds.
+    assert_msg(mgr.end_interaction(write, 4150, InteractionSessionKind.ImeComposition), "VP_BUDGET_S0")
+    assert_msg(mgr.end_interaction(write, 4150, InteractionSessionKind.KeyboardFocus), "VP_BUDGET_S1")
+    assert_msg(mgr.end_interaction(write, 4152, InteractionSessionKind.DragSelection), "VP_BUDGET_S2")
+    let st_top = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(st_top.retained_offscreen_count == 0, "VP_BUDGET_S3")
+    assert_msg(mgr.begin_interaction(write, 4001, InteractionSessionKind.ImeComposition).is_ok(), "VP_BUDGET_S4")
+    assert_msg(mgr.begin_interaction(write, 4002, InteractionSessionKind.PointerCapture).is_ok(), "VP_BUDGET_S5")
+
+    let _ = vlist.scroll_by_wheel(6000.0)
+    let over_after_scroll = mgr.begin_interaction(write, 4155, InteractionSessionKind.DragSelection)
+    assert_msg(is_budget_exceeded(over_after_scroll), "VP_BUDGET_S6")
+    assert_msg(!mgr.is_item_mounted(4155), "VP_BUDGET_S7")
+    let unheld_scrolled_out = mgr.begin_interaction(write, 4000, InteractionSessionKind.KeyboardFocus)
+    assert_msg(is_budget_exceeded(unheld_scrolled_out), "VP_BUDGET_S8")
+    assert_msg(mgr.begin_interaction(write, 4001, InteractionSessionKind.KeyboardFocus).is_ok(), "VP_BUDGET_S9")
+
+    // Scroll-between-reconciles regression B:
+    // Scroll back to top and reconcile so 4001/4002 are visible again, release them, then hold
+    // 2 offscreen items at y=6000 (4100, 4101). Scroll down so 4100 & 4101 enter the viewport
+    // BEFORE reconcile: requesting a new offscreen item (4165) MUST succeed, and ending the
+    // hold on now-visible 4100 MUST NOT unmount it.
+    let _ = vlist.scroll_by_wheel(-6000.0)
+    let _ = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(mgr.end_interaction(write, 4001, InteractionSessionKind.ImeComposition), "VP_BUDGET_S10")
+    assert_msg(mgr.end_interaction(write, 4001, InteractionSessionKind.KeyboardFocus), "VP_BUDGET_S11")
+    assert_msg(mgr.end_interaction(write, 4002, InteractionSessionKind.PointerCapture), "VP_BUDGET_S12")
+    assert_msg(mgr.begin_interaction(write, 4100, InteractionSessionKind.ImeComposition).is_ok(), "VP_BUDGET_S13")
+    assert_msg(mgr.begin_interaction(write, 4101, InteractionSessionKind.PointerCapture).is_ok(), "VP_BUDGET_S14")
+
+    let _ = vlist.scroll_by_wheel(6000.0)
+    assert_msg(mgr.begin_interaction(write, 4165, InteractionSessionKind.DragSelection).is_ok(), "VP_BUDGET_S15")
+    assert_msg(mgr.is_item_mounted(4165), "VP_BUDGET_S16")
+    assert_msg(mgr.end_interaction(write, 4100, InteractionSessionKind.ImeComposition), "VP_BUDGET_S17")
+    assert_msg(mgr.is_item_mounted(4100), "VP_BUDGET_S18")
+
+    // Reset scroll back to top for zero-budget check below
+    let _ = vlist.scroll_by_wheel(-6000.0)
+
+    // Cleanup + idempotent double destroy + post-destroy safe degradation
     assert_msg(mgr.shutdown_views(write).is_ok(), "VP_BUDGET_18")
     mgr.destroy()
     mgr.destroy()
+    assert_msg(!mgr.is_live(), "VP_BUDGET_D0")
+    assert_msg(mgr.mounted_count() == 0, "VP_BUDGET_D1")
+    assert_msg(is_inactive_void(mgr.begin_interaction(write, 4150, InteractionSessionKind.KeyboardFocus)), "VP_BUDGET_D2")
+    assert_msg(is_inactive_reconcile(mgr.reconcile(write)), "VP_BUDGET_D3")
+    assert_msg(!mgr.end_interaction(write, 4150, InteractionSessionKind.KeyboardFocus), "VP_BUDGET_D4")
 
     // Zero budget rejects the very first offscreen hold
     let mgr_zero = ViewportSessionManager.create(app, doc_scope, write, vlist, 0) catch { assert(false); return }
@@ -399,6 +463,9 @@ fn exercise_create_failure_rollback(mut write: WriteCtx) -> void {
     assert_msg(write.active_owners() == owners_before, "VP_RB_7")
     ok_mgr.destroy()
     ok_mgr.destroy()
+    assert_msg(!ok_mgr.is_live(), "VP_RB_D0")
+    assert_msg(ok_mgr.mounted_count() == 0, "VP_RB_D1")
+    assert_msg(is_inactive_reconcile(ok_mgr.reconcile(write)), "VP_RB_D2")
 
     // Case 2: Closed doc_scope fails cleanly without leaking owners or clobbering caller owner
     assert_msg(tight_app.close(doc_scope), "VP_RB_8")
@@ -430,16 +497,39 @@ fn exercise_create_failure_rollback(mut write: WriteCtx) -> void {
     assert_msg(write.current_owner().is_none(), "VP_RB_23")
 }
 
+@io
+fn exercise_stale_write_ctx(stale_write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist = VariableVirtualList.create(
+        16,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        8,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    let stale_res = ViewportSessionManager.create(app, doc_scope, stale_write, vlist, 2)
+    assert_msg(is_scope_failure(stale_res), "VP_STALE_0")
+    vlist.destroy()
+    assert_msg(app.close(doc_scope), "VP_STALE_1")
+    assert_msg(app.retire(doc_scope).is_ok(), "VP_STALE_2")
+}
+
 fn main() -> void {
+    let retained = UnsafeCell[Option[WriteCtx]].new(None)
     let app = AppScopes.create(64, 32) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| {
+        retained.set(Some(write))
         exercise_viewport_sessions(write, app)
         exercise_caller_owner_restoration(write, app)
         exercise_offscreen_hold_budget(write, app)
         exercise_create_failure_rollback(write)
     })
     graph.destroy()
+    let Some(stale_write) = retained.get() else { assert(false); return }
+    exercise_stale_write_ctx(stale_write, app)
     assert_msg(app.close(app.root()), "VP_L143")
     assert_msg(app.retire(app.root()).is_ok(), "VP_L144")
     app.destroy()
