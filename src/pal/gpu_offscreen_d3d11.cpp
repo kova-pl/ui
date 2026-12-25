@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -32,8 +33,7 @@ bool create_device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& co
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
         D3D11_SDK_VERSION, &device, nullptr, &context);
     if (SUCCEEDED(hr) && device && context) { if (driver_kind) *driver_kind = 1; return true; }
-    device.Reset();
-    context.Reset();
+    device.Reset(); context.Reset();
     hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1,
         D3D11_SDK_VERSION, &device, nullptr, &context);
     if (SUCCEEDED(hr) && device && context && driver_kind) *driver_kind = 2;
@@ -73,8 +73,7 @@ float4 main(PSIn input) : SV_TARGET { return input.color; }
 }
 
 extern "C" bool kova_pal_gpu_offscreen_probe(void) {
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     return create_device(device, context, nullptr);
 }
 
@@ -83,24 +82,21 @@ extern "C" uint32_t kova_pal_gpu_offscreen_driver_kind(void) { ComPtr<ID3D11Devi
 extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height,
     uint32_t stride, const uint8_t* tape_bytes, size_t tape_len, const float*, size_t,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
-    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride < width * 4u) return false;
+    if (!rgba || !tape_bytes || tape_len == 0 || width == 0 || height == 0 || stride / 4u < width) return false;
     if (clip_count != 0 || !clear_clips) return false;
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     if (!create_device(device, context, nullptr)) return false;
 
     std::vector<KovaGpuTapeRect> rects;
-    if (!kova_gpu_decode_tape(tape_bytes, tape_len, rects)) return false;
     std::vector<D3dVertex> vertices;
-    if (!build_vertices(rects, vertices)) return false;
+    if (!kova_gpu_decode_tape(tape_bytes, tape_len, rects) || !build_vertices(rects, vertices)) return false;
 
     ComPtr<ID3DBlob> vs_blob, ps_blob, errors;
     if (FAILED(D3DCompile(kova_vs_source, strlen(kova_vs_source), nullptr, nullptr, nullptr,
             "main", "vs_5_0", 0, 0, &vs_blob, &errors)) ||
         FAILED(D3DCompile(kova_ps_source, strlen(kova_ps_source), nullptr, nullptr, nullptr,
             "main", "ps_5_0", 0, 0, &ps_blob, &errors))) return false;
-    ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps;
     if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs)) ||
         FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps))) return false;
     const D3D11_INPUT_ELEMENT_DESC layout[] = {
@@ -114,17 +110,18 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
     desc.Width = width; desc.Height = height; desc.MipLevels = 1; desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-    ComPtr<ID3D11Texture2D> gpu_texture;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &gpu_texture))) return false;
-    ComPtr<ID3D11RenderTargetView> target;
-    if (FAILED(device->CreateRenderTargetView(gpu_texture.Get(), nullptr, &target))) return false;
+    ComPtr<ID3D11Texture2D> gpu_texture; ComPtr<ID3D11RenderTargetView> target;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &gpu_texture)) ||
+        FAILED(device->CreateRenderTargetView(gpu_texture.Get(), nullptr, &target))) return false;
 
-    D3D11_BUFFER_DESC vertex_desc{};
-    vertex_desc.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(D3dVertex));
-    vertex_desc.Usage = D3D11_USAGE_DEFAULT; vertex_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA vertex_data{vertices.data(), 0, 0};
     ComPtr<ID3D11Buffer> vertex_buffer;
-    if (vertex_desc.ByteWidth > 0 && FAILED(device->CreateBuffer(&vertex_desc, &vertex_data, &vertex_buffer))) return false;
+    if (!vertices.empty()) {
+        if (vertices.size() > static_cast<size_t>(std::numeric_limits<UINT>::max()) / sizeof(D3dVertex)) return false;
+        D3D11_BUFFER_DESC vertex_desc{static_cast<UINT>(vertices.size() * sizeof(D3dVertex)),
+            D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+        D3D11_SUBRESOURCE_DATA vertex_data{vertices.data(), 0, 0};
+        if (FAILED(device->CreateBuffer(&vertex_desc, &vertex_data, &vertex_buffer))) return false;
+    }
     D3D11_BUFFER_DESC viewport_desc{sizeof(float) * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     const float viewport[4] = {static_cast<float>(width), static_cast<float>(height), 0.0f, 0.0f};
     D3D11_SUBRESOURCE_DATA viewport_data{viewport, 0, 0};
@@ -134,16 +131,14 @@ extern "C" bool kova_pal_gpu_offscreen_replay_rgba(uint8_t* rgba, uint32_t width
     const float clear[4] = {0, 0, 0, 0};
     context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
     context->ClearRenderTargetView(target.Get(), clear);
-    context->VSSetShader(vs.Get(), nullptr, 0);
-    context->PSSetShader(ps.Get(), nullptr, 0);
-    context->VSSetConstantBuffers(0, 1, viewport_buffer.GetAddressOf());
-    context->IASetInputLayout(input_layout.Get());
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    const D3D11_VIEWPORT viewport_state{
-        0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f,
-    };
-    context->RSSetViewports(1, &viewport_state);
     if (!vertices.empty()) {
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(ps.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, viewport_buffer.GetAddressOf());
+        context->IASetInputLayout(input_layout.Get());
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D11_VIEWPORT viewport_state{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        context->RSSetViewports(1, &viewport_state);
         const UINT stride_bytes = sizeof(D3dVertex), offset = 0;
         context->IASetVertexBuffers(0, 1, vertex_buffer.GetAddressOf(), &stride_bytes, &offset);
         context->Draw(static_cast<UINT>(vertices.size()), 0);
