@@ -2,13 +2,15 @@
 //! observers track the order revision, row observers track their own leaves,
 //! and selection bindings use the graph's sparse Selector buckets.
 //!
-//! Row storage is allocated in the creating reactive graph arena and accessed
-//! only through validated ReadCtx, TrackCtx, and WriteCtx owner handles.
+//! Row storage is allocated in a per-instance arena reclaimed on destroy or
+//! owner disposal and accessed only through validated ReadCtx, TrackCtx, and
+//! WriteCtx owner handles.
 
 package x.ui.store
 
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{HashKey, HashMap, Vec}
-import std.mem.{ArenaRef}
+import std.mem.{ArenaMgr, ArenaRef}
 import x.ui.{OwnerHandle, ReadCtx, Rx, SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx}
 import x.ui.effects.{io}
 
@@ -24,10 +26,26 @@ struct OrderedKey[K] {
     token: i64,
 }
 
+@unique
+struct StoreVecDropWitness {
+    counter_addr: u64,
+}
+
+impl Drop for StoreVecDropWitness {
+    fn drop(move self) -> void {
+        if self.counter_addr == 0 { return }
+        let counter_ptr = unsafe { ptr.from_addr[*mut i64](builtin.to[usize](self.counter_addr)) }
+        unsafe {
+            *counter_ptr = *counter_ptr + 1
+        }
+    }
+}
+
 struct StoreVecInner[K, T] {
     rows: HashMap[K, StoreRow[T]],
     order: Vec[OrderedKey[K]],
     next_token: i64,
+    witness: StoreVecDropWitness,
 }
 
 struct StoreVecState[K, T] {
@@ -38,9 +56,24 @@ struct StoreVecReclaim {
     liveness: SignalHandle,
     owner: OwnerHandle,
     reclaim_owner: OwnerHandle,
+    state_arena: ArenaMgr,
     state_addr: u64,
-    reclaim_count: i64,
     drop_fn: fn(u64) -> void,
+}
+
+fn reclaim_state[K: HashKey, T](addr: u64) -> void {
+    let state_ptr = unsafe { ptr.from_addr[*mut StoreVecState[K, T]](builtin.to[usize](addr)) }
+    let st = unsafe { *state_ptr }
+    let StoreVecState { inner: inner } = move st
+    let StoreVecInner { rows: mut rows, order: mut order, next_token: _, witness: _witness } = move inner
+    while let Some(ok) = order.pop() {
+        if let Some(entry) = rows.remove(ok.key) {
+            let StoreRow { fields: _fields, owner: _, token: _, index: _ } = move entry
+        }
+        let OrderedKey { key: _k, token: _ } = move ok
+    }
+    order.clear()
+    rows.clear()
 }
 
 fn reclaim_slot(reclaim_addr: u64) -> void {
@@ -49,16 +82,17 @@ fn reclaim_slot(reclaim_addr: u64) -> void {
     let state_addr = unsafe { (*reclaim_ptr).state_addr }
     if state_addr == 0 { return }
     let drop_fn = unsafe { (*reclaim_ptr).drop_fn }
+    let state_arena = unsafe { (*reclaim_ptr).state_arena }
     unsafe {
         (*reclaim_ptr).state_addr = 0
-        (*reclaim_ptr).reclaim_count = (*reclaim_ptr).reclaim_count + 1
     }
     drop_fn(state_addr)
+    state_arena.destroy()
 }
 
 @no_suspend
 fn store_vec_reclaim_compute(track: TrackCtx, ctx: i64) -> i64 {
-    if ctx == 0 { return 1 }
+    if ctx == 0 || !track.graph_is_live() { return 1 }
     let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](builtin.lossy_to[u64](ctx))) }
     let liveness = unsafe { (*reclaim_ptr).liveness }
     let live = track.get_bool(liveness) ?? false
@@ -67,18 +101,20 @@ fn store_vec_reclaim_compute(track: TrackCtx, ctx: i64) -> i64 {
 
 fn store_vec_reclaim_apply(write: WriteCtx, dead: i64, ctx: i64) -> void {
     if dead == 0 || ctx == 0 { return }
+    let mut graph = write
+    if !graph.graph_is_live() { return }
     let reclaim_addr = builtin.lossy_to[u64](ctx)
     let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](reclaim_addr)) }
     let owner = unsafe { (*reclaim_ptr).owner }
     let reclaim_owner = unsafe { (*reclaim_ptr).reclaim_owner }
-    let mut graph = write
+    if !graph.owner_is_live(reclaim_owner) { return }
+    if (graph.owner_payload(reclaim_owner) ?? 0) != reclaim_addr { return }
     if graph.owner_is_live(owner) {
         let _ = graph.set_owner_payload(owner, 0)
     }
+    let _ = graph.set_owner_payload(reclaim_owner, 0)
+    let _ = graph.dispose_owner(reclaim_owner)
     reclaim_slot(reclaim_addr)
-    if graph.owner_is_live(reclaim_owner) {
-        let _ = graph.dispose_owner(reclaim_owner)
-    }
 }
 
 @thread_bound
@@ -87,7 +123,6 @@ pub struct StoreVec[K, T] {
     liveness: SignalHandle,
     owner: OwnerHandle,
     reclaim_owner: OwnerHandle,
-    reclaim_addr: u64,
     revision: SignalHandle,
     selected: SignalHandle,
     selector: SelectorHandle,
@@ -179,7 +214,9 @@ impl[K: HashKey, T] StoreVecInner[K, T] {
         if order_idx < 0 || order_idx >= self.order.len() { return None }
         if self.order.index_get(order_idx).token != existing.token { return None }
         let token = self.alloc_token() ?? { return None }
-        let _ = self.rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: token, index: order_idx })
+        if let Some(prev) = self.rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: token, index: order_idx }) {
+            let StoreRow { fields: _fields, owner: _, token: _, index: _ } = move prev
+        }
         let _ = self.order.set(order_idx, OrderedKey[K] { key: key, token: token })
         return Some((existing.owner, existing.token, token))
     }
@@ -208,27 +245,28 @@ impl[K: HashKey, T] StoreVecInner[K, T] {
 
     fn remove_key(mut self, key: K) -> Option[(OwnerHandle, i64)] {
         let entry = self.rows.remove(key) ?? { return None }
-        let order_idx = entry.index
+        let StoreRow { fields: _fields, owner: row_owner, token: row_token, index: order_idx } = move entry
         let count = self.order.len()
         if order_idx >= 0 && order_idx < count {
-            let _ = self.order.remove(order_idx)
+            if let Some(ok) = self.order.remove(order_idx) {
+                let OrderedKey { key: _k, token: _ } = move ok
+            }
             if order_idx < self.order.len() {
                 self.sync_indices_from(order_idx)
             }
         }
-        return Some((entry.owner, entry.token))
+        return Some((row_owner, row_token))
     }
 
     fn drain_all_owners(mut self) -> Vec[OwnerHandle] {
         let count = self.order.len()
         let mut out = Vec[OwnerHandle].with_capacity(count)
-        let mut i: i64 = 0
-        while i < count {
-            let k = self.order.index_get(i).key
-            if let Some(entry) = self.rows.remove(k) {
-                out.push(entry.owner)
+        while let Some(ok) = self.order.pop() {
+            if let Some(entry) = self.rows.remove(ok.key) {
+                let StoreRow { fields: _fields, owner: row_owner, token: _, index: _ } = move entry
+                out.push(row_owner)
             }
-            i += 1
+            let OrderedKey { key: _k, token: _ } = move ok
         }
         self.rows.clear()
         self.order.clear()
@@ -244,7 +282,6 @@ impl[K: HashKey, T] StoreVec[K, T] {
             liveness: SignalHandle { idx: 0, generation: 0 },
             owner: OwnerHandle { idx: 0, generation: 0 },
             reclaim_owner: OwnerHandle { idx: 0, generation: 0 },
-            reclaim_addr: 0,
             revision: SignalHandle { idx: 0, generation: 0 },
             selected: SignalHandle { idx: 0, generation: 0 },
             selector: SelectorHandle { idx: 0, generation: 0 },
@@ -261,6 +298,15 @@ impl[K: HashKey, T] StoreVec[K, T] {
         if !(read.peek_bool(self.liveness) ?? false) { return false }
         let address = read.owner_payload(self.owner) ?? { return false }
         return address != 0
+    }
+
+    @io
+    @no_suspend
+    fn track_live(self, track: TrackCtx) -> bool {
+        if !track.graph_is_live() { return false }
+        if track.graph_instance() != self.graph_instance { return false }
+        if !(track.get_bool(self.liveness) ?? false) { return false }
+        return (track.owner_payload(self.owner) ?? 0) != 0
     }
 
     @io
@@ -351,56 +397,67 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let revision = graph.create_i64(0)
         let liveness = graph.create_bool(true)
         let selector = graph.create_selector(selected)
-        let state = StoreVecState[K, T] {
-            inner: StoreVecInner[K, T] {
-                rows: HashMap[K, StoreRow[T]].new(),
-                order: Vec[OrderedKey[K]].new(),
-                next_token: 1,
-            },
-        }
+        let arena_bytes = builtin.size_of[StoreVecState[K, T]]() + builtin.size_of[StoreVecReclaim]() + 512
+        let state_arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](arena_bytes)))
         let slot_opt: Option[ArenaRef[StoreVecState[K, T]]] = if fault_stage == 1 {
             None
         } else {
-            ArenaRef[StoreVecState[K, T]].new(graph.graph_arena())
+            ArenaRef[StoreVecState[K, T]].new(state_arena)
         }
         let slot = slot_opt ?? {
+            state_arena.destroy()
             let _ = graph.dispose_owner(owner)
             return None
         }
         let reclaim_opt: Option[ArenaRef[StoreVecReclaim]] = if fault_stage == 2 {
             None
         } else {
-            ArenaRef[StoreVecReclaim].new(graph.graph_arena())
+            ArenaRef[StoreVecReclaim].new(state_arena)
         }
         let reclaim_slot = reclaim_opt ?? {
+            state_arena.destroy()
             let _ = graph.dispose_owner(owner)
             return None
         }
         let address = builtin.to[u64](slot.address())
         let reclaim_addr = builtin.to[u64](reclaim_slot.address())
-        if !graph.set_owner_payload(owner, address) {
+        if address == 0 || reclaim_addr == 0 || !graph.set_owner_payload(owner, address) {
+            state_arena.destroy()
             let _ = graph.dispose_owner(owner)
             return None
         }
         graph.restore_owner(None)
         let reclaim_owner = graph.push_owner()
+        if !graph.set_owner_payload(reclaim_owner, reclaim_addr) {
+            state_arena.destroy()
+            let _ = graph.dispose_owner(reclaim_owner)
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
+        let state = StoreVecState[K, T] {
+            inner: StoreVecInner[K, T] {
+                rows: HashMap[K, StoreRow[T]].new(),
+                order: Vec[OrderedKey[K]].new(),
+                next_token: 1,
+                witness: StoreVecDropWitness { counter_addr: 0 },
+            },
+        }
         unsafe {
             *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state
             *ptr.from_addr[*mut StoreVecReclaim](reclaim_slot.address()) = StoreVecReclaim {
                 liveness: liveness,
                 owner: owner,
                 reclaim_owner: reclaim_owner,
+                state_arena: state_arena,
                 state_addr: address,
-                reclaim_count: 0,
                 drop_fn: |addr: u64| {
-                    let state_ptr = unsafe { ptr.from_addr[*mut StoreVecState[K, T]](builtin.to[usize](addr)) }
-                    unsafe { builtin.drop_in_place[StoreVecState[K, T]](*state_ptr) }
+                    reclaim_state[K, T](addr)
                 },
             }
         }
         let _ = graph.create_effect(
-            |track: TrackCtx, ctx: i64| store_vec_reclaim_compute(track, ctx),
-            |w: WriteCtx, dead: i64, ctx: i64| store_vec_reclaim_apply(w, dead, ctx),
+            store_vec_reclaim_compute,
+            store_vec_reclaim_apply,
             builtin.lossy_to[i64](reclaim_addr),
         )
         return Some(StoreVec[K, T] {
@@ -408,13 +465,13 @@ impl[K: HashKey, T] StoreVec[K, T] {
             liveness: liveness,
             owner: owner,
             reclaim_owner: reclaim_owner,
-            reclaim_addr: reclaim_addr,
             revision: revision,
             selected: selected,
             selector: selector,
         })
     }
 
+    @doc(hidden)
     @io
     pub fn create_with_fault(write: WriteCtx, fault_stage: i64) -> StoreVec[K, T] {
         let mut graph = write
@@ -432,6 +489,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
         return StoreVec[K, T].create_with_fault(write, 0)
     }
 
+    @doc(hidden)
     @io
     pub fn create_under_with_fault(write: WriteCtx, parent: OwnerHandle, fault_stage: i64) -> Option[StoreVec[K, T]] {
         let mut graph = write
@@ -455,13 +513,17 @@ impl[K: HashKey, T] StoreVec[K, T] {
         return self.accepts(write)
     }
 
+    @doc(hidden)
+    @io
     @no_suspend
-    pub fn backing_reclaim_count(self, write: WriteCtx) -> i64 {
-        if !write.graph_is_live() || write.graph_instance() != self.graph_instance || self.reclaim_addr == 0 {
-            return 0
+    pub fn attach_reclaim_counter(self, write: WriteCtx, counter_addr: u64) -> bool {
+        if !self.accepts(write) { return false }
+        let address = write.owner_payload(self.owner) ?? { return false }
+        if address == 0 { return false }
+        unsafe {
+            (*self.state_ptr(address)).inner.witness.counter_addr = counter_addr
         }
-        let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](self.reclaim_addr)) }
-        return unsafe { (*reclaim_ptr).reclaim_count }
+        return true
     }
 
     @no_suspend
@@ -484,24 +546,28 @@ impl[K: HashKey, T] StoreVec[K, T] {
         if !graph.graph_is_live() || graph.graph_instance() != self.graph_instance { return }
         assert(!graph.is_in_compute_phase())
         let owner_live = graph.owner_is_live(self.owner)
+        let reclaim_live = graph.owner_is_live(self.reclaim_owner)
+        if !owner_live && !reclaim_live { return }
+        let reclaim_addr = if reclaim_live { graph.owner_payload(self.reclaim_owner) ?? 0 } else { 0 }
         if owner_live {
             let _ = graph.set_bool(self.liveness, false)
             let _ = graph.set_owner_payload(self.owner, 0)
         }
-        reclaim_slot(self.reclaim_addr)
+        if reclaim_live {
+            let _ = graph.set_owner_payload(self.reclaim_owner, 0)
+            let _ = graph.dispose_owner(self.reclaim_owner)
+        }
         if owner_live {
             let _ = graph.dispose_owner(self.owner)
         }
-        if graph.owner_is_live(self.reclaim_owner) {
-            let _ = graph.dispose_owner(self.reclaim_owner)
-        }
+        reclaim_slot(reclaim_addr)
     }
 
     // Track this only when reading the list's membership or order.
     @io
     @no_suspend
     pub fn order_revision(self, track: TrackCtx) -> Option[i64] {
-        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return None }
+        if !self.track_live(track) { return None }
         return track.get_i64(self.revision)
     }
 
@@ -577,6 +643,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
+        if !graph.graph_is_live() { return None }
         graph.restore_owner(previous)
         if !self.accepts(graph) || !graph.owner_is_live(owner) {
             if graph.owner_is_live(owner) { let _ = graph.dispose_owner(owner) }
@@ -615,6 +682,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
+        if !graph.graph_is_live() { return None }
         graph.restore_owner(previous)
         if !self.accepts(graph) || !graph.owner_is_live(owner) {
             if graph.owner_is_live(owner) { let _ = graph.dispose_owner(owner) }
@@ -701,7 +769,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     @no_suspend
     pub fn selected_key(self, track: TrackCtx) -> Option[K] {
-        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return None }
+        if !self.track_live(track) { return None }
         let token = track.get_i64(self.selected) ?? { return None }
         return self.key_for_token_track(track, token)
     }
@@ -717,7 +785,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     @no_suspend
     pub fn peek_selected_key_read(self, read: ReadCtx) -> Option[K] {
-        if read.graph_instance() != self.graph_instance || !(read.peek_bool(self.liveness) ?? false) { return None }
+        if !self.live(read) { return None }
         let token = read.peek_i64(self.selected) ?? { return None }
         return self.key_for_token_read(read, token)
     }
@@ -725,7 +793,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     @no_suspend
     pub fn is_selected(self, track: TrackCtx, key: K) -> bool {
-        if track.graph_instance() != self.graph_instance || !(track.get_bool(self.liveness) ?? false) { return false }
+        if !self.track_live(track) { return false }
         let selected = track.get_i64(self.selected) ?? { return false }
         let cur = self.key_for_token_track(track, selected) ?? { return false }
         return cur == key
@@ -743,7 +811,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     @io
     pub fn selected_rx_read(self, read: ReadCtx, key: K) -> Option[Rx[bool]] {
-        if read.graph_instance() != self.graph_instance || !(read.peek_bool(self.liveness) ?? false) { return None }
+        if !self.live(read) { return None }
         let selected = read.peek_i64(self.selected) ?? { return None }
         let row_val = self.lookup_row_read(read, key) ?? { return None }
         let entry_token = row_val.token
