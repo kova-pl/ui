@@ -746,14 +746,11 @@ fn fnv_string(h: u64, s: String) -> u64 {
 }
 
 fn write_u32_le(mut scratch: FrameScratch, offset: i64, v: u32) -> bool {
-    if !scratch.write_byte(offset, builtin.truncate[u8](v & 255)) { return false }
-    if !scratch.write_byte(offset + 1, builtin.truncate[u8]((v >> 8) & 255)) { return false }
-    if !scratch.write_byte(offset + 2, builtin.truncate[u8]((v >> 16) & 255)) { return false }
-    return scratch.write_byte(offset + 3, builtin.truncate[u8]((v >> 24) & 255))
+    return scratch.write_u32_le(offset, v)
 }
 
 fn write_f32_le(mut scratch: FrameScratch, offset: i64, v: f32) -> bool {
-    return write_u32_le(mut scratch, offset, canonical_f32_bits(v))
+    return scratch.write_u32_le(offset, canonical_f32_bits(v))
 }
 
 fn op_encoded_bytes(op: RenderOp) -> i64 {
@@ -832,6 +829,7 @@ pub struct RenderTape {
     finalized: bool = false,
     cached_digest: u64 = 0,
     recorded_scratch_bytes: i64 = 0,
+    pending_scratch_bytes: i64 = 8,
 }
 
 impl RenderTape {
@@ -853,6 +851,7 @@ impl RenderTape {
         self.finalized = false
         self.cached_digest = 0
         self.recorded_scratch_bytes = 0
+        self.pending_scratch_bytes = 8
     }
 
     pub fn push_clip(mut self, clip: PaintClip) -> Result[void, RenderTapeError] {
@@ -864,6 +863,7 @@ impl RenderTape {
         }
         self.ops.push(RenderOp.PushClip(clip))
         self.clip_depth += 1
+        self.pending_scratch_bytes += 24
         return Ok(void)
     }
 
@@ -872,6 +872,7 @@ impl RenderTape {
         if self.clip_depth <= 0 { return Err(RenderTapeError.ClipStackUnderflow) }
         self.ops.push(RenderOp.PopClip)
         self.clip_depth -= 1
+        self.pending_scratch_bytes += 4
         return Ok(void)
     }
 
@@ -883,6 +884,7 @@ impl RenderTape {
             return Err(RenderTapeError.NonFiniteGeometry)
         }
         self.ops.push(RenderOp.FillRect(rect))
+        self.pending_scratch_bytes += 28
         return Ok(void)
     }
 
@@ -895,6 +897,7 @@ impl RenderTape {
             return Err(RenderTapeError.NonFiniteGeometry)
         }
         self.ops.push(RenderOp.StrokeRect(border))
+        self.pending_scratch_bytes += 32
         return Ok(void)
     }
 
@@ -903,7 +906,9 @@ impl RenderTape {
         if !tape_finite_f32(run.x) || !tape_finite_f32(run.y) || !tape_finite_f32(run.font_size) || run.font_size < 0.0 {
             return Err(RenderTapeError.NonFiniteGeometry)
         }
+        let tlen = byte_len(run.text)
         self.ops.push(RenderOp.DrawTextRun(run))
+        self.pending_scratch_bytes += 24 + tlen
         return Ok(void)
     }
 
@@ -918,6 +923,7 @@ impl RenderTape {
         }
         self.ops.push(RenderOp.PushOpacity(layer))
         self.opacity_depth += 1
+        self.pending_scratch_bytes += 8
         return Ok(void)
     }
 
@@ -926,6 +932,7 @@ impl RenderTape {
         if self.opacity_depth <= 0 { return Err(RenderTapeError.OpacityStackUnderflow) }
         self.ops.push(RenderOp.PopOpacity)
         self.opacity_depth -= 1
+        self.pending_scratch_bytes += 4
         return Ok(void)
     }
 
@@ -946,6 +953,7 @@ impl RenderTape {
         }
         self.ops.push(RenderOp.PushTransform(layer))
         self.transform_depth += 1
+        self.pending_scratch_bytes += 20
         return Ok(void)
     }
 
@@ -954,6 +962,7 @@ impl RenderTape {
         if self.transform_depth <= 0 { return Err(RenderTapeError.TransformStackUnderflow) }
         self.ops.push(RenderOp.PopTransform)
         self.transform_depth -= 1
+        self.pending_scratch_bytes += 4
         return Ok(void)
     }
 
@@ -976,9 +985,9 @@ impl RenderTape {
         if self.finalized || self.ops.len() != saved_len + 1 { return false }
         let popped = self.ops.pop() ?? { return false }
         match popped {
-            .PushClip(_) => { self.clip_depth -= 1 },
-            .PushOpacity(_) => { self.opacity_depth -= 1 },
-            .PushTransform(_) => { self.transform_depth -= 1 },
+            .PushClip(_) => { self.clip_depth -= 1; self.pending_scratch_bytes -= 24 },
+            .PushOpacity(_) => { self.opacity_depth -= 1; self.pending_scratch_bytes -= 8 },
+            .PushTransform(_) => { self.transform_depth -= 1; self.pending_scratch_bytes -= 20 },
             _ => {
                 self.ops.push(popped)
                 return false
@@ -1007,103 +1016,178 @@ impl RenderTape {
         return Ok(void)
     }
 
-    // Serializes the flat command stream into FrameScratch for backend submission.
-    pub fn record_into_scratch(mut self, mut scratch: FrameScratch) -> Result[i64, RenderTapeError] {
+    // Serializes the flat command stream into FrameScratch and optionally hashes in one pass.
+    fn record_and_hash_internal(mut self, mut scratch: FrameScratch, compute_hash: bool) -> Result[(i64, u64), RenderTapeError] {
         let n = self.ops.len()
-        let mut total_bytes: i64 = 8
-        let mut i: i64 = 0
-        while i < n {
-            total_bytes += op_encoded_bytes(self.ops.index_get(i))
-            i += 1
-        }
+        let total_bytes = self.pending_scratch_bytes
         let base = scratch.alloc_bytes(total_bytes, 8) ?? {
             return Err(RenderTapeError.ScratchAllocationFailed)
         }
-        if !write_u32_le(mut scratch, base, 0x52545032) {
+        if !scratch.pad_to(base) {
             return Err(RenderTapeError.ScratchAllocationFailed)
         }
-        if !write_u32_le(mut scratch, base + 4, builtin.lossy_to[u32](n)) {
+        if !scratch.write_u32_le(base, 0x52545032) {
             return Err(RenderTapeError.ScratchAllocationFailed)
         }
+        let n_u32 = builtin.lossy_to[u32](n)
+        if !scratch.write_u32_le(base + 4, n_u32) {
+            return Err(RenderTapeError.ScratchAllocationFailed)
+        }
+        let mut h: u64 = if compute_hash { fnv_u32(FNV1A_OFFSET_BASIS, n_u32) } else { 0 }
         let mut cur: i64 = base + 8
-        i = 0
+        let mut i: i64 = 0
         while i < n {
             let op = self.ops.index_get(i)
             match op {
                 .PushClip(c) => {
-                    let _ = write_u32_le(mut scratch, cur, 1)
-                    let _ = write_f32_le(mut scratch, cur + 4, c.x)
-                    let _ = write_f32_le(mut scratch, cur + 8, c.y)
-                    let _ = write_f32_le(mut scratch, cur + 12, c.width)
-                    let _ = write_f32_le(mut scratch, cur + 16, c.height)
-                    let _ = write_f32_le(mut scratch, cur + 20, c.corner_radius)
+                    let bx = canonical_f32_bits(c.x)
+                    let by = canonical_f32_bits(c.y)
+                    let bw = canonical_f32_bits(c.width)
+                    let bh = canonical_f32_bits(c.height)
+                    let br = canonical_f32_bits(c.corner_radius)
+                    let _ = scratch.write_u32_le(cur, 1)
+                    let _ = scratch.write_u32_le(cur + 4, bx)
+                    let _ = scratch.write_u32_le(cur + 8, by)
+                    let _ = scratch.write_u32_le(cur + 12, bw)
+                    let _ = scratch.write_u32_le(cur + 16, bh)
+                    let _ = scratch.write_u32_le(cur + 20, br)
+                    if compute_hash {
+                        h = fnv_u8(h, 1)
+                        h = fnv_u32(h, bx)
+                        h = fnv_u32(h, by)
+                        h = fnv_u32(h, bw)
+                        h = fnv_u32(h, bh)
+                        h = fnv_u32(h, br)
+                    }
                     cur += 24
                 },
                 .PopClip => {
-                    let _ = write_u32_le(mut scratch, cur, 2)
+                    let _ = scratch.write_u32_le(cur, 2)
+                    if compute_hash { h = fnv_u8(h, 2) }
                     cur += 4
                 },
                 .FillRect(r) => {
-                    let _ = write_u32_le(mut scratch, cur, 3)
-                    let _ = write_f32_le(mut scratch, cur + 4, r.x)
-                    let _ = write_f32_le(mut scratch, cur + 8, r.y)
-                    let _ = write_f32_le(mut scratch, cur + 12, r.width)
-                    let _ = write_f32_le(mut scratch, cur + 16, r.height)
-                    let _ = write_u32_le(mut scratch, cur + 20, r.color_rgba)
-                    let _ = write_f32_le(mut scratch, cur + 24, r.corner_radius)
+                    let bx = canonical_f32_bits(r.x)
+                    let by = canonical_f32_bits(r.y)
+                    let bw = canonical_f32_bits(r.width)
+                    let bh = canonical_f32_bits(r.height)
+                    let br = canonical_f32_bits(r.corner_radius)
+                    let _ = scratch.write_u32_le(cur, 3)
+                    let _ = scratch.write_u32_le(cur + 4, bx)
+                    let _ = scratch.write_u32_le(cur + 8, by)
+                    let _ = scratch.write_u32_le(cur + 12, bw)
+                    let _ = scratch.write_u32_le(cur + 16, bh)
+                    let _ = scratch.write_u32_le(cur + 20, r.color_rgba)
+                    let _ = scratch.write_u32_le(cur + 24, br)
+                    if compute_hash {
+                        h = fnv_u8(h, 3)
+                        h = fnv_u32(h, bx)
+                        h = fnv_u32(h, by)
+                        h = fnv_u32(h, bw)
+                        h = fnv_u32(h, bh)
+                        h = fnv_u32(h, r.color_rgba)
+                        h = fnv_u32(h, br)
+                    }
                     cur += 28
                 },
                 .StrokeRect(b) => {
-                    let _ = write_u32_le(mut scratch, cur, 4)
-                    let _ = write_f32_le(mut scratch, cur + 4, b.x)
-                    let _ = write_f32_le(mut scratch, cur + 8, b.y)
-                    let _ = write_f32_le(mut scratch, cur + 12, b.width)
-                    let _ = write_f32_le(mut scratch, cur + 16, b.height)
-                    let _ = write_u32_le(mut scratch, cur + 20, b.color_rgba)
-                    let _ = write_f32_le(mut scratch, cur + 24, b.stroke_width)
-                    let _ = write_f32_le(mut scratch, cur + 28, b.corner_radius)
+                    let bx = canonical_f32_bits(b.x)
+                    let by = canonical_f32_bits(b.y)
+                    let bw = canonical_f32_bits(b.width)
+                    let bh = canonical_f32_bits(b.height)
+                    let bs = canonical_f32_bits(b.stroke_width)
+                    let br = canonical_f32_bits(b.corner_radius)
+                    let _ = scratch.write_u32_le(cur, 4)
+                    let _ = scratch.write_u32_le(cur + 4, bx)
+                    let _ = scratch.write_u32_le(cur + 8, by)
+                    let _ = scratch.write_u32_le(cur + 12, bw)
+                    let _ = scratch.write_u32_le(cur + 16, bh)
+                    let _ = scratch.write_u32_le(cur + 20, b.color_rgba)
+                    let _ = scratch.write_u32_le(cur + 24, bs)
+                    let _ = scratch.write_u32_le(cur + 28, br)
+                    if compute_hash {
+                        h = fnv_u8(h, 4)
+                        h = fnv_u32(h, bx)
+                        h = fnv_u32(h, by)
+                        h = fnv_u32(h, bw)
+                        h = fnv_u32(h, bh)
+                        h = fnv_u32(h, b.color_rgba)
+                        h = fnv_u32(h, bs)
+                        h = fnv_u32(h, br)
+                    }
                     cur += 32
                 },
                 .DrawTextRun(t) => {
                     let tlen = byte_len(t.text)
-                    let _ = write_u32_le(mut scratch, cur, 5)
-                    let _ = write_f32_le(mut scratch, cur + 4, t.x)
-                    let _ = write_f32_le(mut scratch, cur + 8, t.y)
-                    let _ = write_u32_le(mut scratch, cur + 12, t.color_rgba)
-                    let _ = write_f32_le(mut scratch, cur + 16, t.font_size)
-                    let _ = write_u32_le(mut scratch, cur + 20, builtin.lossy_to[u32](tlen))
-                    let mut j: i64 = 0
-                    while j < tlen {
-                        let _ = scratch.write_byte(cur + 24 + j, builtin.truncate[u8](byte_at(t.text, j)))
-                        j += 1
+                    let bx = canonical_f32_bits(t.x)
+                    let by = canonical_f32_bits(t.y)
+                    let bf = canonical_f32_bits(t.font_size)
+                    let _ = scratch.write_u32_le(cur, 5)
+                    let _ = scratch.write_u32_le(cur + 4, bx)
+                    let _ = scratch.write_u32_le(cur + 8, by)
+                    let _ = scratch.write_u32_le(cur + 12, t.color_rgba)
+                    let _ = scratch.write_u32_le(cur + 16, bf)
+                    let _ = scratch.write_u32_le(cur + 20, builtin.lossy_to[u32](tlen))
+                    let _ = scratch.write_string_bytes(cur + 24, t.text)
+                    if compute_hash {
+                        h = fnv_u8(h, 5)
+                        h = fnv_u32(h, bx)
+                        h = fnv_u32(h, by)
+                        h = fnv_u32(h, t.color_rgba)
+                        h = fnv_u32(h, bf)
+                        h = fnv_string(h, t.text)
                     }
                     cur += 24 + tlen
                 },
                 .PushOpacity(l) => {
-                    let _ = write_u32_le(mut scratch, cur, 6)
-                    let _ = write_f32_le(mut scratch, cur + 4, l.opacity)
+                    let bo = canonical_f32_bits(l.opacity)
+                    let _ = scratch.write_u32_le(cur, 6)
+                    let _ = scratch.write_u32_le(cur + 4, bo)
+                    if compute_hash {
+                        h = fnv_u8(h, 6)
+                        h = fnv_u32(h, bo)
+                    }
                     cur += 8
                 },
                 .PopOpacity => {
-                    let _ = write_u32_le(mut scratch, cur, 7)
+                    let _ = scratch.write_u32_le(cur, 7)
+                    if compute_hash { h = fnv_u8(h, 7) }
                     cur += 4
                 },
                 .PushTransform(l) => {
-                    let _ = write_u32_le(mut scratch, cur, 8)
-                    let _ = write_f32_le(mut scratch, cur + 4, l.translate_x)
-                    let _ = write_f32_le(mut scratch, cur + 8, l.translate_y)
-                    let _ = write_f32_le(mut scratch, cur + 12, l.scale_x)
-                    let _ = write_f32_le(mut scratch, cur + 16, l.scale_y)
+                    let btx = canonical_f32_bits(l.translate_x)
+                    let bty = canonical_f32_bits(l.translate_y)
+                    let bsx = canonical_f32_bits(l.scale_x)
+                    let bsy = canonical_f32_bits(l.scale_y)
+                    let _ = scratch.write_u32_le(cur, 8)
+                    let _ = scratch.write_u32_le(cur + 4, btx)
+                    let _ = scratch.write_u32_le(cur + 8, bty)
+                    let _ = scratch.write_u32_le(cur + 12, bsx)
+                    let _ = scratch.write_u32_le(cur + 16, bsy)
+                    if compute_hash {
+                        h = fnv_u8(h, 8)
+                        h = fnv_u32(h, btx)
+                        h = fnv_u32(h, bty)
+                        h = fnv_u32(h, bsx)
+                        h = fnv_u32(h, bsy)
+                    }
                     cur += 20
                 },
                 .PopTransform => {
-                    let _ = write_u32_le(mut scratch, cur, 9)
+                    let _ = scratch.write_u32_le(cur, 9)
+                    if compute_hash { h = fnv_u8(h, 9) }
                     cur += 4
                 },
             }
             i += 1
         }
         self.recorded_scratch_bytes = total_bytes
+        return Ok((total_bytes, h))
+    }
+
+    // Serializes the flat command stream into FrameScratch for backend submission.
+    pub fn record_into_scratch(mut self, mut scratch: FrameScratch) -> Result[i64, RenderTapeError] {
+        let (total_bytes, _) = self.record_and_hash_internal(mut scratch, false)?
         return Ok(total_bytes)
     }
 
@@ -1119,8 +1203,7 @@ impl RenderTape {
     pub fn finalize_with_scratch(mut self, mut scratch: FrameScratch) -> Result[u64, RenderTapeError] {
         if self.finalized { return Ok(self.cached_digest) }
         self.validate_balanced()?
-        let _ = self.record_into_scratch(mut scratch)?
-        let d = self.digest()
+        let (_, d) = self.record_and_hash_internal(mut scratch, true)?
         self.cached_digest = d
         self.finalized = true
         return Ok(d)

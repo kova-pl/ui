@@ -1,0 +1,235 @@
+//! Regression tests for Wave 1 ui-w1-d audit:
+//! - hit_test OP_CLIP + SAVE/RESTORE + singular transform Bézier
+//! - damage mid-path transform start-point preservation + band coalescing
+//! - SumTree Fenwick catastrophic-cancellation / drift guard + O(N) replace_all_heights
+//! - SceneGraph freelist slot reuse + incremental commit_frame
+//! - FrameScratch residual-byte cleanup + fused RenderTape finalize_with_scratch digest parity
+
+package test_ui_w1_d_regressions
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.compositor.scene_core.{SceneGraph, SceneNode, NodePaintStyle, DIRTY_PAINT}
+import x.infra.render.damage.{
+    compute_initial_tape_damage_slice,
+    compute_tape_damage_rects_slice,
+    compute_damage_area_px,
+}
+import x.infra.render.frame_arena.{FrameScratch, FrameScratchConfig}
+import x.infra.render.hit_test.{tape_is_point_in_path_slice, tape_is_point_in_stroke_slice}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_CLIP,
+    OP_CUBIC_TO,
+    OP_FILL,
+    OP_MOVE_TO,
+    OP_QUAD_TO,
+    OP_RECT,
+    OP_RESTORE,
+    OP_SAVE,
+    OP_SCALE,
+    OP_STROKE_WIDTH,
+    OP_TRANSLATE,
+    PaintClip,
+    PaintRect,
+    PaintTextRun,
+    RenderTape,
+    TapeRect,
+    encode_literal_word,
+    tape_emit_op,
+}
+import x.infra.layout.contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.surfaces.sum_tree.{SumTree}
+
+@io
+fn must_emit(mut buf: Bytes, op: u32, args: []u64) {
+    tape_emit_op(mut buf, op, args) catch { assert(false); return }
+}
+
+@test("hit_test enforces OP_CLIP and SAVE/RESTORE clip stack")
+@io
+fn test_hit_test_clip_enforcement() {
+    let empty_a: [0]u64 = []
+    let empty_s: [0]f32 = []
+    let clip_r: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(50.0), encode_literal_word(50.0),
+    ]
+    let full_r: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(100.0), encode_literal_word(100.0),
+    ]
+    let sw: [1]u64 = [encode_literal_word(8.0)]
+
+    let mut tape = Bytes.try_with_capacity(128) catch { assert(false); return }
+    must_emit(mut tape, OP_SAVE, empty_a[0..0])
+    must_emit(mut tape, OP_BEGIN_PATH, empty_a[0..0])
+    must_emit(mut tape, OP_RECT, clip_r[0..4])
+    must_emit(mut tape, OP_CLIP, empty_a[0..0])
+    must_emit(mut tape, OP_BEGIN_PATH, empty_a[0..0])
+    must_emit(mut tape, OP_RECT, full_r[0..4])
+    must_emit(mut tape, OP_STROKE_WIDTH, sw[0..1])
+
+    // Inside clip (0..50, 0..50) -> hits; outside clip (75, 75) -> must NOT hit!
+    assert_msg(tape_is_point_in_path_slice(tape.as_slice(), 25.0, 25.0, false, empty_s[0..0]), "inside clip hits")
+    assert_msg(!tape_is_point_in_path_slice(tape.as_slice(), 75.0, 75.0, false, empty_s[0..0]), "outside clip misses path")
+    assert_msg(!tape_is_point_in_stroke_slice(tape.as_slice(), 100.0, 75.0, empty_s[0..0]), "outside clip misses stroke")
+
+    // After OP_RESTORE, clip is popped so (75, 75) hits again.
+    must_emit(mut tape, OP_RESTORE, empty_a[0..0])
+    assert_msg(tape_is_point_in_path_slice(tape.as_slice(), 75.0, 75.0, false, empty_s[0..0]), "restored clip allows hit")
+}
+
+@test("hit_test handles singular transform on quad/cubic without dropping segments")
+@io
+fn test_hit_test_singular_transform_curve() {
+    let empty_a: [0]u64 = []
+    let empty_s: [0]f32 = []
+    let m0: [2]u64 = [encode_literal_word(0.0), encode_literal_word(0.0)]
+    let sc0: [2]u64 = [encode_literal_word(0.0), encode_literal_word(1.0)]
+    let q0: [4]u64 = [
+        encode_literal_word(50.0), encode_literal_word(25.0),
+        encode_literal_word(100.0), encode_literal_word(50.0),
+    ]
+    let sw: [1]u64 = [encode_literal_word(4.0)]
+
+    let mut tape = Bytes.try_with_capacity(128) catch { assert(false); return }
+    must_emit(mut tape, OP_BEGIN_PATH, empty_a[0..0])
+    must_emit(mut tape, OP_MOVE_TO, m0[0..2])
+    must_emit(mut tape, OP_SCALE, sc0[0..2])
+    must_emit(mut tape, OP_QUAD_TO, q0[0..4])
+    must_emit(mut tape, OP_STROKE_WIDTH, sw[0..1])
+    // Projected onto x=0, y in [0, 50]: midpoint (0, 25) must hit stroke!
+    assert_msg(tape_is_point_in_stroke_slice(tape.as_slice(), 0.0, 25.0, empty_s[0..0]), "singular quad still hits stroke")
+}
+
+@test("damage preserves world start point across mid-path transform")
+@io
+fn test_damage_mid_path_transform_world_start() {
+    let empty_a: [0]u64 = []
+    let empty_s: [0]f32 = []
+    let m0: [2]u64 = [encode_literal_word(10.0), encode_literal_word(10.0)]
+    let tr: [2]u64 = [encode_literal_word(100.0), encode_literal_word(0.0)]
+    let q0: [4]u64 = [
+        encode_literal_word(20.0), encode_literal_word(40.0),
+        encode_literal_word(50.0), encode_literal_word(10.0),
+    ]
+    let fill0: [1]u64 = [encode_literal_word(0.0)]
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 }
+
+    let mut tape = Bytes.try_with_capacity(128) catch { assert(false); return }
+    must_emit(mut tape, OP_BEGIN_PATH, empty_a[0..0])
+    must_emit(mut tape, OP_MOVE_TO, m0[0..2])
+    must_emit(mut tape, OP_TRANSLATE, tr[0..2])
+    must_emit(mut tape, OP_QUAD_TO, q0[0..4])
+    must_emit(mut tape, OP_FILL, fill0[0..1])
+
+    let rects = compute_initial_tape_damage_slice(tape.as_slice(), empty_s[0..0], vp) catch {
+        assert(false); return
+    }
+    assert(rects.len() == 1)
+    let r = rects.index_get(0)
+    // Start point was (10, 10) in world space BEFORE translate(100, 0), so damage x must cover <= 10!
+    assert_msg(r.x <= 10.0, "damage must cover world start x=10")
+    assert_msg(r.x + r.w >= 150.0, "damage must cover world end x=150")
+}
+
+@test("SumTree prevents f64 catastrophic cancellation and supports O(N) replace_all_heights")
+@io
+fn test_sum_tree_precision_guard() {
+    let tree = SumTree.create(4, 10.0)
+    defer tree.destroy()
+    // Catastrophic cancellation repro: spike item 0 to 1e18 then restore to 10.0.
+    // Without guard, bit[2] and bit[4] lose neighbor heights (10.0) and collapse to 0.0!
+    let _ = tree.set_height(0, 1.0e18)
+    let _ = tree.set_height(0, 10.0)
+    assert_msg(tree.total_height_f64() == 40.0, "total_height_f64 must stay exact 40.0 after spike")
+    assert_msg(tree.prefix_y_f64(2) == 20.0, "prefix_y_f64(2) must stay exact 20.0 after spike")
+    assert_msg(tree.prefix_y_f64(4) == 40.0, "prefix_y_f64(4) must stay exact 40.0 after spike")
+
+    let mut next_h = Vec[f32].new()
+    next_h.push(12.5)
+    next_h.push(25.0)
+    next_h.push(37.5)
+    tree.replace_all_heights(next_h.as_slice())
+    assert_eq(tree.len(), 3)
+    assert_eq(tree.total_height(), 75.0)
+    let (idx, top) = tree.find_index_at_y_f64(40.0)
+    assert_eq(idx, 2)
+    assert_msg(top == 37.5, "find_index_at_y_f64 after replace_all_heights")
+}
+
+@test("SceneGraph reuses removed node slots and commits sparse dirty subtrees")
+@io
+fn test_scene_graph_freelist_and_sparse_commit() {
+    let mut scene = SceneGraph.new()
+    let mut boxes = LayoutSnapshot.new()
+    assert(scene.insert_node(SceneNode.new(1, 0)))
+    assert(boxes.push(LayoutBoxC { node_id: 1, parent_id: 0, x: 0.0, y: 0.0, width: 400.0, height: 400.0, flags: 1 }))
+
+    // 50 mount/unmount cycles of 5 nodes must reuse slots (storage_len stays <= 6, not 251!)
+    let mut cycle: i64 = 0
+    while cycle < 50 {
+        let mut k: u64 = 2
+        while k <= 6 {
+            let mut n = SceneNode.new(k, 1)
+            n.style = NodePaintStyle { text: "transient popup label" }
+            assert(scene.insert_node(n))
+            k += 1
+        }
+        assert_eq(scene.node_count(), 6)
+        k = 2
+        while k <= 6 {
+            assert(scene.remove_node(k))
+            k += 1
+        }
+        assert_eq(scene.node_count(), 1)
+        cycle += 1
+    }
+    assert_msg(scene.storage_len() <= 6, "SceneGraph must recycle freed slots without unbounded growth")
+
+    // Verify incremental commit_frame clears dirty flags and records prev_bounds
+    assert(scene.insert_node(SceneNode.new(2, 1)))
+    assert(boxes.push(LayoutBoxC { node_id: 2, parent_id: 1, x: 10.0, y: 20.0, width: 50.0, height: 30.0, flags: 1 }))
+    scene.commit_frame(mut boxes)
+    assert(scene.compute_damage_rect(mut boxes).is_empty())
+    assert(scene.mark_dirty(2, DIRTY_PAINT))
+    let d = scene.compute_damage_rect(mut boxes)
+    assert_msg(!d.is_empty() && d.x == 10.0 && d.y == 20.0 && d.width == 50.0 && d.height == 30.0, "dirty damage exact")
+    scene.commit_frame(mut boxes)
+    assert(scene.compute_damage_rect(mut boxes).is_empty())
+}
+
+@test("FrameScratch clears residual bytes and fused RenderTape digest matches finalize")
+@io
+fn test_scratch_and_fused_tape_digest() {
+    let mut scratch = FrameScratch.new(FrameScratchConfig { min_retain_bytes: 256 })
+    defer scratch.destroy()
+    scratch.begin_frame()
+    let mut t1 = RenderTape.new()
+    let mut t2 = RenderTape.new()
+    let clip = PaintClip { x: 0.0, y: 0.0, width: 100.0, height: 100.0, corner_radius: 4.0 }
+    let rect = PaintRect { x: 10.0, y: 12.0, width: 40.0, height: 20.0, color_rgba: 0x112233ff, corner_radius: 2.0 }
+    let text = PaintTextRun { x: 14.0, y: 18.0, color_rgba: 0xffffffff, font_size: 14.0, text: "hello kova" }
+    assert(t1.push_clip(clip).is_ok())
+    assert(t1.fill_rect(rect).is_ok())
+    assert(t1.draw_text_run(text).is_ok())
+    assert(t1.pop_clip().is_ok())
+
+    assert(t2.push_clip(clip).is_ok())
+    assert(t2.fill_rect(rect).is_ok())
+    assert(t2.draw_text_run(text).is_ok())
+    assert(t2.pop_clip().is_ok())
+
+    let d1 = t1.finalize_with_scratch(mut scratch) catch { assert(false); 0 }
+    let d2 = t2.finalize() catch { assert(false); 0 }
+    assert_eq(d1, d2)
+    scratch.end_frame()
+
+    // Residual bytes from previous frame must not be readable after end_frame + begin_frame
+    scratch.begin_frame()
+    let off = scratch.alloc_bytes(64, 8) ?? -1
+    assert_eq(off, 0)
+    assert(scratch.read_byte(0).is_none())
+    scratch.end_frame()
+}
