@@ -15,8 +15,8 @@ import x.app.mcp.handle.{HandleError, HandleRegistry}
 import x.app.mcp.http.{HttpMcpConfig, evaluate_http_request}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
 import x.app.mcp.protocol.{handle_modern_request}
-import x.app.mcp.registry.{AppMcpHost, tool_output_payload_bytes}
-import x.app.mcp.stdio.{StdioCancelTracker, process_stdio_line_modern}
+import x.app.mcp.registry.{AppMcpHost, DEFAULT_MAX_AUDIT_EVENTS, tool_output_payload_bytes}
+import x.app.mcp.stdio.{StdioCancelTracker, process_stdio_line_legacy, process_stdio_line_modern}
 import x.app.mcp.types.{
     ApprovalDecision, AuditEvent, CallBudget, CallContext, CancelFlag, EffectKind,
     MCP_ERR_APPROVAL_REQUIRED, MCP_ERR_CANCELLED, MCP_ERR_DEADLINE_EXCEEDED,
@@ -1135,25 +1135,168 @@ fn test_utf8_escape_and_text_budget() -> void {
     assert((json_get_bool(text_reply.json_body, "result.structuredContent.ok") catch { None }) ?? false)
 }
 
+fn test_stdio_throughput_cancel_and_bounded_audit_ring() -> void {
+    // FINDING-1: >= 100 modern requests + >= 50 notifications/cancelled + >= 100 legacy requests
+    // in one process without MemManager budget exceeded trap.
+    let svc = MiniCoreService.create()
+    let mut host = build_test_host(svc)
+    let mut reader = make_reader("reader-stdio")
+    let mut tracker = StdioCancelTracker.create()
+
+    let mut i: i64 = 0
+    while i < 100 {
+        let req = if i % 3 == 0 {
+            "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(i + 1) + ",\"method\":\"ping\",\"params\":{}}"
+        } else if i % 3 == 1 {
+            "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(i + 1) + ",\"method\":\"tools/list\",\"params\":{}}"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(i + 1) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+        }
+        let Some(reply) = process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, req) else {
+            assert_msg(false, "expected modern stdio reply")
+            return
+        }
+        assert(!reply.is_protocol_error)
+        i += 1
+    }
+
+    let mut c: i64 = 0
+    while c < 50 {
+        let cid = fmt_i64(1000 + c)
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" + cid + ",\"reason\":\"stdio_test_cancel\"}}"
+        assert(process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, notif) == None)
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":" + cid + ",\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+        let Some(cr) = process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, call) else {
+            assert_msg(false, "expected cancelled stdio reply")
+            return
+        }
+        assert(contains(cr.json_body, "cancelled"))
+        c += 1
+    }
+    assert_eq(tracker.len(), 0)
+
+    // RFC 8259 JSON-escaped slash (`\/` and `\u002f`) must not be bypassed by fast-path guard.
+    let esc_modern_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/cancelled\",\"params\":{\"requestId\":1901,\"reason\":\"escaped_slash_modern\"}}"
+    assert(process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, esc_modern_notif) == None)
+    assert_eq(tracker.len(), 1)
+    let esc_modern_call = "{\"jsonrpc\":\"2.0\",\"id\":1901,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+    let Some(esc_modern_reply) = process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, esc_modern_call) else {
+        assert_msg(false, "expected cancelled modern reply for escaped slash")
+        return
+    }
+    assert(contains(esc_modern_reply.json_body, "cancelled"))
+    assert_eq(tracker.len(), 0)
+
+    let uni_modern_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\u002fcancelled\",\"params\":{\"requestId\":1902,\"reason\":\"unicode_slash_modern\"}}"
+    assert(process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, uni_modern_notif) == None)
+    assert_eq(tracker.len(), 1)
+    let uni_modern_call = "{\"jsonrpc\":\"2.0\",\"id\":1902,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+    let Some(uni_modern_reply) = process_stdio_line_modern[MiniCoreService](mut host, mut reader, mut tracker, uni_modern_call) else {
+        assert_msg(false, "expected cancelled modern reply for unicode escape")
+        return
+    }
+    assert(contains(uni_modern_reply.json_body, "cancelled"))
+    assert_eq(tracker.len(), 0)
+
+    let mut adapter = LegacyMcpAdapter[MiniCoreService].create(move host)
+    let mut l: i64 = 0
+    while l < 100 {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(2000 + l) + ",\"method\":\"ping\",\"params\":{}}"
+        let Some(lr) = process_stdio_line_legacy[MiniCoreService](mut adapter, mut reader, mut tracker, req) else {
+            assert_msg(false, "expected legacy stdio reply")
+            return
+        }
+        assert(!lr.is_protocol_error)
+        l += 1
+    }
+
+    // Legacy stdio must also intercept RFC 8259 escaped `notifications\/cancelled` when tracker is empty.
+    let legacy_init = "{\"jsonrpc\":\"2.0\",\"id\":2900,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"clientInfo\":{\"name\":\"legacy-test\",\"version\":\"1.0\"}}}"
+    let Some(legacy_init_reply) = process_stdio_line_legacy[MiniCoreService](mut adapter, mut reader, mut tracker, legacy_init) else {
+        assert_msg(false, "expected legacy initialize reply")
+        return
+    }
+    assert(!legacy_init_reply.is_protocol_error)
+    assert_eq(tracker.len(), 0)
+    let esc_legacy_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/cancelled\",\"params\":{\"requestId\":2901,\"reason\":\"escaped_slash_legacy\"}}"
+    assert(process_stdio_line_legacy[MiniCoreService](mut adapter, mut reader, mut tracker, esc_legacy_notif) == None)
+    assert_eq(tracker.len(), 1)
+    let esc_legacy_call = "{\"jsonrpc\":\"2.0\",\"id\":2901,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+    let Some(esc_legacy_reply) = process_stdio_line_legacy[MiniCoreService](mut adapter, mut reader, mut tracker, esc_legacy_call) else {
+        assert_msg(false, "expected cancelled legacy reply for escaped slash")
+        return
+    }
+    assert(contains(esc_legacy_reply.json_body, "cancelled"))
+    assert_eq(tracker.len(), 0)
+
+    // FINDING-6: O(1) bounded audit ring buffer + max_audit_events == 0 hook safety.
+    assert_eq(DEFAULT_MAX_AUDIT_EVENTS, 1024)
+    let audit_svc = MiniCoreService.create()
+    let mut ring_host = build_test_host(audit_svc)
+    ring_host.set_max_audit_events(4)
+    let mut a: i64 = 0
+    while a < 10 {
+        let req = if a % 2 == 0 {
+            "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(a + 1) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(a + 1) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"mutation.apply\",\"arguments\":{}}}"
+        }
+        let _ = process_stdio_line_modern[MiniCoreService](mut ring_host, mut reader, mut tracker, req)
+        a += 1
+    }
+    assert_eq(ring_host.audit_count(), 4)
+    assert_eq(ring_host.audit_evicted_count(), 6)
+    assert_eq(audit_svc.audit_hook_count(), 10)
+    let Some(oldest) = ring_host.audit_at(0) else {
+        assert_msg(false, "expected oldest retained audit event")
+        return
+    }
+    let Some(newest) = ring_host.audit_at(3) else {
+        assert_msg(false, "expected newest retained audit event")
+        return
+    }
+    assert_eq(oldest.request_id, "7")
+    assert_eq(newest.request_id, "10")
+
+    let zero_svc = MiniCoreService.create()
+    let mut zero_host = build_test_host(zero_svc)
+    zero_host.set_max_audit_events(0)
+    let mut z: i64 = 0
+    while z < 5 {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(z + 1) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}"
+        let _ = process_stdio_line_modern[MiniCoreService](mut zero_host, mut reader, mut tracker, req)
+        z += 1
+    }
+    assert_eq(zero_host.audit_count(), 0)
+    assert_eq(zero_host.audit_evicted_count(), 5)
+    assert_eq(zero_svc.audit_hook_count(), 5)
+}
+
 fn main() -> void {
     test_discover_allowlist_sorting_and_native_coexistence()
-    println("  [1/7] discover/allowlist/sorting/native: PASS")
+    println("  [1/8] discover/allowlist/sorting/native: PASS")
     test_write_hook_anti_self_approval_and_business_errors()
-    println("  [2/7] write-hook/anti-self-approval/business-errors: PASS")
+    println("  [2/8] write-hook/anti-self-approval/business-errors: PASS")
     test_opaque_handle_security()
-    println("  [3/7] opaque-handle-security: PASS")
+    println("  [3/8] opaque-handle-security: PASS")
     test_deadline_budget_and_cancellation()
-    println("  [4/7] deadline/budget/cancellation: PASS")
+    println("  [4/8] deadline/budget/cancellation: PASS")
     test_http_security_gates_and_sse()
-    println("  [5/7] http-security-gates/sse: PASS")
+    println("  [5/8] http-security-gates/sse: PASS")
     test_legacy_adapter_isolation()
-    println("  [6/7] legacy-adapter-isolation: PASS")
+    println("  [6/8] legacy-adapter-isolation: PASS")
     // Isolate the JSON allocations from the UTF-8 budget sweep from earlier suites.
     let memory = ArenaMgr.new(ByteSize.b(134217728))
     defer memory.destroy()
     with (mem: memory) {
         test_utf8_escape_and_text_budget()
     }
-    println("  [7/7] utf8-escape-and-text-budget: PASS")
-    println("test_app_mcp_host: ALL 7 SUITES PASSED")
+    println("  [7/8] utf8-escape-and-text-budget: PASS")
+    let stdio_mem = ArenaMgr.new(ByteSize.b(16777216))
+    defer stdio_mem.destroy()
+    with (mem: stdio_mem) {
+        test_stdio_throughput_cancel_and_bounded_audit_ring()
+    }
+    println("  [8/8] stdio-throughput-cancel-and-bounded-audit-ring: PASS")
+    println("test_app_mcp_host: ALL 8 SUITES PASSED")
 }
