@@ -166,6 +166,137 @@ int main() {
     CHECK(wrapped.line_count > 1 && wrapped.path_spans(true) == 1);
     CHECK(Shape("A\n").line_count == 2 && Shape("").line_count == 1);
 
+    // Deterministic inline box UTF-8 byte offset -> UTF-16 code-unit index tests.
+    {
+        auto shape_det = [](const char* text, const Box* boxes, size_t box_count,
+                            kova_pal_shaped_paragraph_c_t& out) {
+            const size_t len = std::strlen(text);
+            const Span style{0, static_cast<uint32_t>(len), 0, 16.f, 400, 0};
+            return kova_pal_shape_paragraph(
+                reinterpret_cast<const uint8_t*>(text), len,
+                reinterpret_cast<const uint8_t*>(&style), 1,
+                reinterpret_cast<const uint8_t*>(boxes), box_count,
+                500.f, 1u, &out);
+        };
+
+        // 1. Chinese ("中文", 6 UTF-8 bytes, 2 UTF-16 units) with mid and end inline boxes.
+        {
+            const Box cjk_boxes[] = {{3, 10.f, 12.f, 2.f}, {6, 8.f, 12.f, 2.f}};
+            kova_pal_shaped_paragraph_c_t out{};
+            CHECK(shape_det("中文", cjk_boxes, 2, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 2);
+            CHECK(out.cell_count == 4 && out.box_count == 2);
+            CHECK(out.cells[0].utf16_start == 0 && out.cells[0].utf16_end == 1);
+            CHECK(out.cells[1].utf16_start == 1 && out.cells[1].utf16_end == 1);
+            CHECK(out.cells[2].utf16_start == 1 && out.cells[2].utf16_end == 2);
+            CHECK(out.cells[3].utf16_start == 2 && out.cells[3].utf16_end == 2);
+            CHECK(std::abs(out.boxes[0].x - 16.f) < 0.01f && std::abs(out.boxes[0].w - 10.f) < 0.01f &&
+                  std::abs(out.boxes[0].h - 14.f) < 0.01f);
+            CHECK(std::abs(out.boxes[1].x - 42.f) < 0.01f && std::abs(out.boxes[1].w - 8.f) < 0.01f &&
+                  std::abs(out.boxes[1].h - 14.f) < 0.01f);
+            CHECK(std::abs(out.bounds_w - 50.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+        }
+
+        // 2. Emoji surrogate pair ("😀A", 5 UTF-8 bytes, 3 UTF-16 units) with boxes after emoji and at end.
+        {
+            const Box emoji_boxes[] = {{4, 10.f, 12.f, 2.f}, {5, 6.f, 12.f, 2.f}};
+            kova_pal_shaped_paragraph_c_t out{};
+            CHECK(shape_det("😀A", emoji_boxes, 2, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 3);
+            CHECK(out.cell_count == 4 && out.box_count == 2);
+            CHECK(out.cells[0].utf16_start == 0 && out.cells[0].utf16_end == 2);
+            CHECK(out.cells[1].utf16_start == 2 && out.cells[1].utf16_end == 2);
+            CHECK(out.cells[2].utf16_start == 2 && out.cells[2].utf16_end == 3);
+            CHECK(out.cells[3].utf16_start == 3 && out.cells[3].utf16_end == 3);
+            CHECK(std::abs(out.boxes[0].x - 16.f) < 0.01f && std::abs(out.boxes[0].w - 10.f) < 0.01f);
+            CHECK(std::abs(out.boxes[1].x - 34.f) < 0.01f && std::abs(out.boxes[1].w - 6.f) < 0.01f);
+            CHECK(std::abs(out.bounds_w - 40.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+        }
+
+        // 3. Mixed ASCII, Chinese, and Emoji ("A中😀B", 9 UTF-8 bytes, 5 UTF-16 units).
+        {
+            const Box mixed_boxes[] = {{4, 10.f, 12.f, 2.f}, {8, 7.f, 12.f, 2.f}};
+            kova_pal_shaped_paragraph_c_t out{};
+            CHECK(shape_det("A中😀B", mixed_boxes, 2, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 5);
+            CHECK(out.cell_count == 6 && out.box_count == 2);
+            CHECK(out.cells[0].utf16_start == 0 && out.cells[0].utf16_end == 1);
+            CHECK(out.cells[1].utf16_start == 1 && out.cells[1].utf16_end == 2);
+            CHECK(out.cells[2].utf16_start == 2 && out.cells[2].utf16_end == 2);
+            CHECK(out.cells[3].utf16_start == 2 && out.cells[3].utf16_end == 4);
+            CHECK(out.cells[4].utf16_start == 4 && out.cells[4].utf16_end == 4);
+            CHECK(out.cells[5].utf16_start == 4 && out.cells[5].utf16_end == 5);
+            CHECK(std::abs(out.boxes[0].x - 24.f) < 0.01f && std::abs(out.boxes[0].w - 10.f) < 0.01f);
+            CHECK(std::abs(out.boxes[1].x - 50.f) < 0.01f && std::abs(out.boxes[1].w - 7.f) < 0.01f);
+            CHECK(std::abs(out.bounds_w - 65.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+        }
+
+        // 4. Deterministic counterpart of mixed "中😀MM" with box at UTF-8 offset 8 -> UTF-16 index 4.
+        {
+            const Box det_box{8, 9.f, 12.f, 2.f};
+            kova_pal_shaped_paragraph_c_t out{};
+            CHECK(shape_det("中😀MM", &det_box, 1, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 5);
+            CHECK(out.cell_count == 5 && out.box_count == 1);
+            CHECK(out.cells[1].utf16_start == 1 && out.cells[1].utf16_end == 3);
+            CHECK(out.cells[3].utf16_start == 4 && out.cells[3].utf16_end == 4);
+            CHECK(out.cells[4].utf16_start == 4 && out.cells[4].utf16_end == 5);
+            CHECK(std::abs(out.boxes[0].x - 40.f) < 0.01f && std::abs(out.boxes[0].w - 9.f) < 0.01f);
+            CHECK(std::abs(out.bounds_w - 57.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+        }
+
+        // 5. Consecutive inline boxes at the same non-ASCII UTF-8 offset and empty string offset == 0.
+        {
+            const Box same_off[] = {{4, 10.f, 12.f, 2.f}, {4, 6.f, 12.f, 2.f}};
+            kova_pal_shaped_paragraph_c_t out{};
+            CHECK(shape_det("😀A", same_off, 2, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 3);
+            CHECK(out.cell_count == 4 && out.box_count == 2);
+            CHECK(out.cells[1].utf16_start == 2 && out.cells[1].utf16_end == 2);
+            CHECK(out.cells[2].utf16_start == 2 && out.cells[2].utf16_end == 2);
+            CHECK(out.cells[3].utf16_start == 2 && out.cells[3].utf16_end == 3);
+            CHECK(std::abs(out.boxes[0].x - 16.f) < 0.01f && std::abs(out.boxes[1].x - 26.f) < 0.01f);
+            CHECK(std::abs(out.bounds_w - 40.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+
+            const Box empty_box{0, 10.f, 12.f, 2.f};
+            CHECK(shape_det("", &empty_box, 1, out));
+            CHECK(out.line_count == 1 && out.lines[0].utf16_start == 0 && out.lines[0].utf16_end == 0);
+            CHECK(out.cell_count == 1 && out.box_count == 1);
+            CHECK(out.cells[0].utf16_start == 0 && out.cells[0].utf16_end == 0);
+            CHECK(std::abs(out.boxes[0].x) < 0.01f && std::abs(out.boxes[0].w - 10.f) < 0.01f &&
+                  std::abs(out.bounds_w - 10.f) < 0.01f);
+            kova_pal_shaped_paragraph_free(&out);
+        }
+
+#if defined(_WIN32) || defined(__APPLE__)
+        // 6. Reject mid-UTF-8, mid-surrogate, out-of-range, and unsorted box offsets.
+        {
+            kova_pal_shaped_paragraph_c_t out{};
+            for (uint32_t bad_off : {1u, 2u, 4u, 7u}) {
+                const Box bad{bad_off, 10.f, 12.f, 2.f};
+                poison_shaped(out);
+                CHECK(!shape_det("中文", &bad, 1, out));
+                check_zeroed_and_free(out);
+            }
+            for (uint32_t bad_off : {1u, 2u, 3u, 6u}) {
+                const Box bad{bad_off, 10.f, 12.f, 2.f};
+                poison_shaped(out);
+                CHECK(!shape_det("😀A", &bad, 1, out));
+                check_zeroed_and_free(out);
+            }
+            const Box unsorted[] = {{4, 10.f, 12.f, 2.f}, {1, 10.f, 12.f, 2.f}};
+            poison_shaped(out);
+            CHECK(!shape_det("A中B", unsorted, 2, out));
+            check_zeroed_and_free(out);
+        }
+#endif
+    }
+
     // Input validation, font creation failure, and per-array OOM injection tests.
     {
         ScopedFaultReset fault_reset;
