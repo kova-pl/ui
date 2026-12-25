@@ -14,6 +14,7 @@ import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import x.app.scope.{AppScopes, ScopeError, ScopeId, ScopeKind, ScopePhase, WorkTicket}
 import x.ui.{OwnerHandle, WriteCtx}
 import x.ui.effects.{io}
+import x.ui.math_util.{is_finite_f32}
 import x.ui.surfaces.types.{ViewportWindowY}
 import x.ui.surfaces.variable_list.{VariableVirtualList}
 
@@ -82,6 +83,20 @@ pub struct OversizedItemChunkPlan {
     pub budget_clamped: bool,
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ceil_div_u32(num: f64, den: f64) -> u32 {
+    let q = num / den
+    if !(q > 0.0) { return 0 }
+    if q >= 4294967295.0 { return 0xffffffff }
+    let base = builtin.lossy_to[u32](q)
+    if builtin.to[f64](base) * den < num {
+        return if base == 0xffffffff { 0xffffffff } else { base + 1 }
+    }
+    return base
+}
+
 /// Computes bounded intra-item sub-chunks for an oversized single item (e.g. a 24,000px code block
 /// or giant table) by intersecting `vlist.child_viewport_window(item_index)` with `chunk_height_px`
 /// slices and clamping to `max_chunks_per_frame`.
@@ -91,11 +106,11 @@ pub fn plan_oversized_item_chunks(
     chunk_height_px: f32,
     max_chunks_per_frame: u32,
 ) -> Result[OversizedItemChunkPlan, ViewportSessionError] {
-    if chunk_height_px <= 1.0 || max_chunks_per_frame == 0 {
+    if !is_finite_f32(chunk_height_px) || chunk_height_px <= 1.0 || max_chunks_per_frame == 0 {
         return Err(ViewportSessionError.InvalidChunkConfig)
     }
     let item_h = vlist.item_height(item_index)
-    if item_h <= 0.0 {
+    if !is_finite_f32(item_h) || item_h <= 0.0 {
         return Ok(OversizedItemChunkPlan {
             item_index: item_index,
             item_height_px: 0.0,
@@ -108,15 +123,45 @@ pub fn plan_oversized_item_chunks(
             budget_clamped: false,
         })
     }
-    let total_f = (item_h + chunk_height_px - 0.001) / chunk_height_px
+    let item_h_64 = builtin.to[f64](item_h)
+    let chunk_h_64 = builtin.to[f64](chunk_height_px)
     let one_u32: u32 = 1
-    let raw_total = builtin.lossy_to[u32](total_f)
+    let max_u32_f64: f64 = 4294967295.0
+    let raw_total = ceil_div_u32(item_h_64, chunk_h_64)
     let total_chunks = if raw_total == 0 { one_u32 } else { raw_total }
 
     let cwin: ViewportWindowY = vlist.child_viewport_window(item_index)
-    let exp_top = cwin.expanded_top()
-    let exp_bot = if cwin.expanded_bottom() < item_h { cwin.expanded_bottom() } else { item_h }
-    if exp_bot <= 0.0 || exp_top >= item_h || exp_bot <= exp_top {
+    if !is_finite_f32(cwin.top_y) || !is_finite_f32(cwin.bottom_y) {
+        return Ok(OversizedItemChunkPlan {
+            item_index: item_index,
+            item_height_px: item_h,
+            chunk_height_px: chunk_height_px,
+            total_chunks: total_chunks,
+            active_chunk_start: 0,
+            active_chunk_end: 0,
+            local_y_start: 0.0,
+            local_y_end: 0.0,
+            budget_clamped: false,
+        })
+    }
+    let top_64 = builtin.to[f64](cwin.top_y)
+    let bot_64 = builtin.to[f64](cwin.bottom_y)
+    let mut exp_top_64: f64 = 0.0
+    let mut exp_bot_64: f64 = item_h_64
+    if is_finite_f32(cwin.overscan_px) {
+        let ov_64 = if cwin.overscan_px > 0.0 { builtin.to[f64](cwin.overscan_px) } else { 0.0 }
+        let raw_top = top_64 - ov_64
+        let raw_bot = bot_64 + ov_64
+        exp_top_64 = if raw_top > 0.0 { raw_top } else { 0.0 }
+        exp_bot_64 = if raw_bot < item_h_64 { raw_bot } else { item_h_64 }
+    } else if cwin.overscan_px > 0.0 {
+        exp_top_64 = 0.0
+        exp_bot_64 = item_h_64
+    } else {
+        exp_top_64 = if top_64 > 0.0 { top_64 } else { 0.0 }
+        exp_bot_64 = if bot_64 < item_h_64 { bot_64 } else { item_h_64 }
+    }
+    if exp_bot_64 <= 0.0 || exp_top_64 >= item_h_64 || exp_bot_64 <= exp_top_64 {
         return Ok(OversizedItemChunkPlan {
             item_index: item_index,
             item_height_px: item_h,
@@ -130,11 +175,18 @@ pub fn plan_oversized_item_chunks(
         })
     }
 
-    let mut c_start = builtin.lossy_to[u32](exp_top / chunk_height_px)
+    let c_start_f = exp_top_64 / chunk_h_64
+    let mut c_start: u32 = if c_start_f >= max_u32_f64 {
+        total_chunks - one_u32
+    } else if c_start_f <= 0.0 {
+        0
+    } else {
+        builtin.lossy_to[u32](c_start_f)
+    }
     if c_start >= total_chunks {
         c_start = total_chunks - one_u32
     }
-    let mut c_end = builtin.lossy_to[u32]((exp_bot + chunk_height_px - 0.001) / chunk_height_px)
+    let mut c_end = ceil_div_u32(exp_bot_64, chunk_h_64)
     if c_end <= c_start {
         c_end = c_start + one_u32
     }
@@ -147,9 +199,10 @@ pub fn plan_oversized_item_chunks(
         c_end = c_start + max_chunks_per_frame
         clamped = true
     }
-    let y0 = builtin.lossy_to[f32](c_start) * chunk_height_px
-    let y1_raw = builtin.lossy_to[f32](c_end) * chunk_height_px
-    let y1 = if y1_raw < item_h { y1_raw } else { item_h }
+    let y0_raw = builtin.lossy_to[f32](builtin.to[f64](c_start) * chunk_h_64)
+    let y0 = if is_finite_f32(y0_raw) && y0_raw < item_h { y0_raw } else { item_h }
+    let y1_raw = builtin.lossy_to[f32](builtin.to[f64](c_end) * chunk_h_64)
+    let y1 = if is_finite_f32(y1_raw) && y1_raw < item_h { y1_raw } else { item_h }
 
     return Ok(OversizedItemChunkPlan {
         item_index: item_index,
@@ -422,10 +475,36 @@ impl ViewportSessionManagerInner {
         let in_vp = idx >= rng.first_index && idx < rng.end_index
         let max_ret = builtin.lossy_to[i64](self.us.index_get(0))
 
-        // Count existing offscreen retained holds if this item would add a new offscreen hold
+        // Count live offscreen retained mounts before admitting a new offscreen retention slot.
         let existing_pos = self.find_mounted_pos(item_key)
-        if !in_vp && max_ret == 0 {
-            return Err(ViewportSessionError.RetentionBudgetExceeded)
+        if !in_vp {
+            if max_ret == 0 {
+                return Err(ViewportSessionError.RetentionBudgetExceeded)
+            }
+            let needs_offscreen_slot = existing_pos < 0 || self.mounted.index_get(existing_pos).hold_mask == HOLD_NONE
+            if needs_offscreen_slot {
+                let mut other_offscreen_cnt: i64 = 0
+                let mut j: i64 = 0
+                while j < self.mounted.len() {
+                    if j != existing_pos {
+                        let mj = self.mounted.index_get(j)
+                        if mj.hold_mask != HOLD_NONE {
+                            let mj_in_vp = if let Some(mj_idx) = self.vlist.index_of_key(mj.item_key) {
+                                mj_idx >= rng.first_index && mj_idx < rng.end_index
+                            } else {
+                                false
+                            }
+                            if !mj_in_vp {
+                                other_offscreen_cnt = other_offscreen_cnt + 1
+                            }
+                        }
+                    }
+                    j = j + 1
+                }
+                if other_offscreen_cnt >= max_ret {
+                    return Err(ViewportSessionError.RetentionBudgetExceeded)
+                }
+            }
         }
         let pos = if existing_pos >= 0 {
             existing_pos
@@ -435,6 +514,7 @@ impl ViewportSessionManagerInner {
         let stamp = self.us.index_get(2)
         let _ = self.us.set(2, stamp + 1)
         let mut m = self.mounted.index_get(pos)
+        m.item_index = idx
         m.hold_mask = m.hold_mask | interaction_hold_bit(kind)
         m.hold_stamp = stamp
         m.in_viewport_or_overscan = in_vp
