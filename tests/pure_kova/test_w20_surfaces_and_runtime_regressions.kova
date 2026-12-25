@@ -8,14 +8,23 @@ import std.fmt.{fmt_i64}
 import std.time.{Instant}
 import x.ui.math_util.{is_finite_f32}
 import x.ui.paint.{Painter}
-import x.ui.paragraph_shaper.{PureTextBackend}
+import x.ui.paragraph_shaper.{
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    PureParagraphCacheTier,
+    PureTextBackend,
+}
 import x.ui.runtime.event_router.{ChordKeymapRouter, KeyStroke, KeymapMatch}
 import x.ui.runtime.overlay_portal.{OverlayLayer, OverlayPortalStack, OverlayRect, OverlaySpec}
 import x.ui.surfaces.diff_surface.{DiffSurface, DiffSurfaceRow, DiffWordSpan}
-import x.ui.surfaces.rich_doc_model.{RichDocBlock}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
 import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
 import x.ui.surfaces.rich_input_surface.{RichInputSurface}
 import x.ui.surfaces.types.{
+    InlineEmbedKind,
+    InlineEmbedSpec,
     ScrollAnchorMode,
     SurfaceRect,
     SurfaceSelectionPoint,
@@ -150,9 +159,26 @@ fn test_finding1_rich_doc_lifecycle_and_cross_copy_uaf() -> void {
     doc.destroy()
     doc.destroy()
 
-    // Cross-copy calls must all return safe defaults without UAF.
+    // Cross-copy calls must all return safe defaults without UAF or null deref.
     let dead_cache = copy.cache()
     assert_eq(dead_cache.retained_cap(), 0)
+    assert_eq(dead_cache.retained_len(), 0)
+    assert_eq(dead_cache.retained_hits(), 0)
+    assert_eq(dead_cache.retained_misses(), 0)
+    assert_eq(dead_cache.retained_evictions(), 0)
+    assert_eq(dead_cache.transient_shapes(), 0)
+    assert_eq(dead_cache.transient_hits(), 0)
+    assert(dead_cache.shape_tiered(
+        PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+        "dead",
+        Vec[ParaTextSpan].new(),
+        Vec[ParaInlineBoxSpec].new(),
+        320.0,
+        ParaStrutMetrics {},
+    ).is_err())
+    assert_eq(dead_cache.shaper().fast_path_calls(), 0)
+    dead_cache.shaper().destroy()
+    dead_cache.destroy()
     assert_eq(copy.width_px(), 0.0)
     assert_eq(copy.viewport_height_px(), 0.0)
     assert_eq(copy.total_height_px(), 0.0)
@@ -466,8 +492,93 @@ fn test_finding6_rich_doc_2100_blocks_zero_lru_thrash_and_invalidation() -> void
     let mut short_doc = Vec[RichDocBlock].new()
     short_doc.push(RichDocBlock.paragraph(9001, "Short replacement doc", 14.0, true, 1))
     let fr_short = surf.render_window_slice(short_doc.as_slice(), win, theme)
+    let h_font14 = fr_short.total_height_px
     assert_eq(fr_short.drawn_block_count, 1)
     assert_eq(fr_short.culled_block_count, 0)
-    assert_msg(fr_short.total_height_px < 100.0, "switching to shorter doc slice must reset total_height_px")
+    assert_msg(h_font14 < 100.0, "switching to shorter doc slice must reset total_height_px")
     fr_short.destroy()
+
+    // Font-size change (14.0 -> 32.0) with same block_id/revision/text must invalidate cache.
+    match short_doc.replace(0, RichDocBlock.paragraph(9001, "Short replacement doc", 32.0, true, 1)) { Ok(_) => {}, Err(_) => {} }
+    let fr_font32 = surf.render_window_slice(short_doc.as_slice(), win, theme)
+    assert_msg(fr_font32.total_height_px > h_font14, "font_size 14.0 -> 32.0 must invalidate layout cache")
+    fr_font32.destroy()
+
+    // Same-count embed geometry change with identical block_id/revision/content_hash/text must invalidate cache.
+    let mut em_small = Vec[InlineEmbedSpec].new()
+    em_small.push(InlineEmbedSpec {
+        embed_id: 1,
+        byte_offset: 5,
+        kind: InlineEmbedKind.CitationPill,
+        label: "[1]",
+        width: 40.0,
+        ascent: 13.0,
+        descent: 3.0,
+    })
+    let mut blk_em_small = RichDocBlock.paragraph(9002, "Hello world", 14.0, true, 1)
+    blk_em_small.embeds = move em_small
+    let mut embed_doc = Vec[RichDocBlock].new()
+    embed_doc.push(move blk_em_small)
+    let fr_em_small = surf.render_window_slice(embed_doc.as_slice(), win, theme)
+    let h_em_small = fr_em_small.total_height_px
+    fr_em_small.destroy()
+
+    let mut em_tall = Vec[InlineEmbedSpec].new()
+    em_tall.push(InlineEmbedSpec {
+        embed_id: 1,
+        byte_offset: 5,
+        kind: InlineEmbedKind.CitationPill,
+        label: "[1]",
+        width: 120.0,
+        ascent: 44.0,
+        descent: 12.0,
+    })
+    let mut blk_em_tall = RichDocBlock.paragraph(9002, "Hello world", 14.0, true, 1)
+    blk_em_tall.embeds = move em_tall
+    match embed_doc.replace(0, move blk_em_tall) { Ok(_) => {}, Err(_) => {} }
+    let fr_em_tall = surf.render_window_slice(embed_doc.as_slice(), win, theme)
+    assert_msg(fr_em_tall.total_height_px > h_em_small, "embed geometry change with same count must invalidate layout cache")
+    fr_em_tall.destroy()
+
+    // Equal-length text replacement on manually constructed immutable block with content_hash == 0 must invalidate cache.
+    let mut sp_raw1 = Vec[ParaTextSpan].new()
+    sp_raw1.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: 14 },
+        font_token: 0,
+        font_size: 14.0,
+    })
+    let mut raw_doc = Vec[RichDocBlock].new()
+    raw_doc.push(RichDocBlock {
+        block_id: 9003,
+        kind: RichBlockKind.Paragraph,
+        text: "aaaa bbbb cccc",
+        spans: move sp_raw1,
+        embeds: Vec[InlineEmbedSpec].new(),
+        immutable: true,
+        revision: 1,
+        content_hash: 0,
+    })
+    let fr_raw1 = surf.render_window_slice(raw_doc.as_slice(), win, theme)
+    let h_raw1 = fr_raw1.total_height_px
+    fr_raw1.destroy()
+
+    let mut sp_raw2 = Vec[ParaTextSpan].new()
+    sp_raw2.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: 14 },
+        font_token: 0,
+        font_size: 14.0,
+    })
+    match raw_doc.replace(0, RichDocBlock {
+        block_id: 9003,
+        kind: RichBlockKind.Paragraph,
+        text: "aaaa\nbbbb\ncccc",
+        spans: move sp_raw2,
+        embeds: Vec[InlineEmbedSpec].new(),
+        immutable: true,
+        revision: 1,
+        content_hash: 0,
+    }) { Ok(_) => {}, Err(_) => {} }
+    let fr_raw2 = surf.render_window_slice(raw_doc.as_slice(), win, theme)
+    assert_msg(fr_raw2.total_height_px > h_raw1, "equal-length text swap with content_hash == 0 must invalidate layout cache")
+    fr_raw2.destroy()
 }
