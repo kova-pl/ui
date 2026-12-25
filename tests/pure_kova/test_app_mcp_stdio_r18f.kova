@@ -1,0 +1,509 @@
+//! Unit tests for PR-06 (ui-r18-f):
+//! - Preserving `.TooLong`, `.IoError`, and `.Eof` distinctly in stdio MCP loops
+//! - 4 MiB boundary enforcement, draining oversized frames to newline, emitting `-32600`,
+//!   and never disguising oversized input or I/O errors as exit code 0
+//! - Bounded per-frame scratch arena sizing `clamp(len * 4, 64 KiB, 16 MiB)` (no 64 MiB trap)
+//!   with lifetime covering `ParsedRpcRequest` dispatch and full reset after each frame
+//! - Single-parse dispatch path for `notifications/cancelled` (including RFC 8259 escapes)
+//!   and `ping` across Modern and Legacy modes.
+package tests.pure_kova.test_app_mcp_stdio_r18f
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{json_get_i64, json_get_string}
+import std.text.{byte_len}
+import x.app.mcp.handle.{HandleRegistry}
+import x.app.mcp.legacy.{LegacyMcpAdapter}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.stdio.{
+    MAX_STDIO_LINE_BYTES, STDIO_EXIT_FRAME_TOO_LONG, STDIO_EXIT_IO_ERROR, STDIO_EXIT_OK,
+    STDIO_SCRATCH_MAX_BYTES, STDIO_SCRATCH_MIN_BYTES, StdioCancelTracker, StdioLineReadResult,
+    StdioLineReadStatus, StdioLoopAction, StdioScratchArena, dispatch_legacy_parsed_request,
+    dispatch_modern_parsed_request, drain_stdio_line_from_str, process_stdio_line_legacy,
+    process_stdio_line_legacy_with_scratch, process_stdio_line_modern,
+    process_stdio_line_modern_with_scratch, read_stdio_line_from_str,
+    stdio_scratch_budget_for_line, step_stdio_read_result_legacy, step_stdio_read_result_modern,
+}
+import x.app.mcp.types.{
+    CallBudget, CallContext, CancelFlag, EffectKind, MCP_ERR_CANCELLED,
+    MCP_ERR_INVALID_REQUEST, MCP_ERR_PARSE, McpError, Principal, ToolOutput, ToolSpec,
+    TrustOrigin,
+}
+
+struct R18fSvc {
+    tag: i64,
+}
+
+fn handler_ok(_svc: R18fSvc, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    return Ok(ToolOutput.ok("application/json", "{\"ok\":true}", "ok", 1))
+}
+
+@io
+fn build_host() -> AppMcpHost[R18fSvc] {
+    let mut host = AppMcpHost[R18fSvc].create("stdio-r18f-test", "1.0.0", R18fSvc { tag: 1 }, CallBudget.defaults()) catch err {
+        assert_msg(false, "AppMcpHost.create failed: " + err.message)
+        AppMcpHost[R18fSvc].with_handles("stdio-r18f-test", "1.0.0", R18fSvc { tag: 1 }, CallBudget.defaults(), HandleRegistry.with_secret(1, "unreachable"))
+    }
+    host.register_allowed_tool(ToolSpec {
+        namespace: "demo",
+        name: "ping",
+        description: "Minimal read tool for stdio R18-F tests",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_ok)
+    return host
+}
+
+fn make_principal(subject: String) -> Principal {
+    let mut scopes = Vec[String].new()
+    scopes.push("app.read")
+    return Principal.create(subject, "kova-app-mcp", move scopes, TrustOrigin.StdioCredentials)
+}
+
+fn repeat_ascii(ch: u8, count: i64) -> String {
+    let mut b = Bytes.with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        b.push_byte(ch) catch { assert_msg(false, "repeat_ascii push_byte failed"); return "" }
+        i += 1
+    }
+    return b.to_str() catch { "" }
+}
+
+fn assert_status_ok(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .Ok => {},
+        _ => assert_msg(false, "expected Ok: " + label),
+    }
+}
+
+fn assert_status_too_long(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .TooLong => {},
+        _ => assert_msg(false, "expected TooLong: " + label),
+    }
+}
+
+fn assert_status_eof(status: StdioLineReadStatus, label: String) -> void {
+    match status {
+        .Eof => {},
+        _ => assert_msg(false, "expected Eof: " + label),
+    }
+}
+
+fn assert_action_continue(action: StdioLoopAction, label: String) -> void {
+    match action {
+        .Continue => {},
+        _ => assert_msg(false, "expected Continue: " + label),
+    }
+}
+
+fn assert_action_exit_ok(action: StdioLoopAction, label: String) -> void {
+    match action {
+        .ExitOk => {},
+        _ => assert_msg(false, "expected ExitOk: " + label),
+    }
+}
+
+fn assert_action_exit_too_long(action: StdioLoopAction, label: String) -> void {
+    match action {
+        .ExitFrameTooLong => {},
+        _ => assert_msg(false, "expected ExitFrameTooLong: " + label),
+    }
+}
+
+fn assert_action_exit_io_error(action: StdioLoopAction, label: String) -> void {
+    match action {
+        .ExitIoError => {},
+        _ => assert_msg(false, "expected ExitIoError: " + label),
+    }
+}
+
+@test("stdio 4 MiB exact boundary and over-limit drain alignment")
+fn test_4mib_exact_and_over_boundary() -> void {
+    assert_eq(MAX_STDIO_LINE_BYTES, 4194304)
+    assert_eq(STDIO_SCRATCH_MIN_BYTES, 65536)
+    assert_eq(STDIO_SCRATCH_MAX_BYTES, 16777216)
+    assert_eq(stdio_scratch_budget_for_line(0), STDIO_SCRATCH_MIN_BYTES)
+    assert_eq(stdio_scratch_budget_for_line(128), STDIO_SCRATCH_MIN_BYTES)
+    assert_eq(stdio_scratch_budget_for_line(262144), 1048576)
+    assert_eq(stdio_scratch_budget_for_line(MAX_STDIO_LINE_BYTES), STDIO_SCRATCH_MAX_BYTES)
+    assert_eq(stdio_scratch_budget_for_line(MAX_STDIO_LINE_BYTES * 8), STDIO_SCRATCH_MAX_BYTES)
+    assert_eq(STDIO_EXIT_OK, 0)
+    assert(STDIO_EXIT_FRAME_TOO_LONG != 0)
+    assert(STDIO_EXIT_IO_ERROR != 0)
+    assert(STDIO_EXIT_FRAME_TOO_LONG != STDIO_EXIT_IO_ERROR)
+
+    // 1. Exact 4 MiB LF-terminated frame: 4194303 payload + 1 LF = 4194304 -> Ok.
+    let exact_lf_stream = repeat_ascii(97, MAX_STDIO_LINE_BYTES - 1) + "\n"
+    let r_exact_lf = read_stdio_line_from_str(exact_lf_stream, 0, MAX_STDIO_LINE_BYTES)
+    assert_status_ok(r_exact_lf.status, "4mib_exact_lf")
+    assert_eq(r_exact_lf.bytes_read, MAX_STDIO_LINE_BYTES)
+    assert_eq(byte_len(r_exact_lf.line), MAX_STDIO_LINE_BYTES - 1)
+
+    // 2. 4 MiB + 1 byte LF-terminated frame: 4194304 payload + 1 LF = 4194305 -> TooLong.
+    //    The triggering byte is LF itself; draining MUST NOT swallow the next frame.
+    let next_ping = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n"
+    let over_lf_at_boundary = repeat_ascii(98, MAX_STDIO_LINE_BYTES) + "\n" + next_ping
+    let r_over_lf = read_stdio_line_from_str(over_lf_at_boundary, 0, MAX_STDIO_LINE_BYTES)
+    assert_status_too_long(r_over_lf.status, "4mib_over_lf_at_boundary")
+    assert_eq(r_over_lf.bytes_read, MAX_STDIO_LINE_BYTES + 1)
+    let after_lf_drain = drain_stdio_line_from_str(over_lf_at_boundary, r_over_lf.next_offset)
+    assert_eq(after_lf_drain, MAX_STDIO_LINE_BYTES + 1)
+    let r_next = read_stdio_line_from_str(over_lf_at_boundary, after_lf_drain, MAX_STDIO_LINE_BYTES)
+    assert_status_ok(r_next.status, "next_after_4mib_lf_boundary")
+    assert_eq(r_next.line, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}")
+
+    // 3. Exact 4 MiB CRLF-terminated frame: 4194302 payload + 2 CRLF = 4194304 -> Ok.
+    let exact_crlf_stream = repeat_ascii(99, MAX_STDIO_LINE_BYTES - 2) + "\r\n"
+    let r_exact_crlf = read_stdio_line_from_str(exact_crlf_stream, 0, MAX_STDIO_LINE_BYTES)
+    assert_status_ok(r_exact_crlf.status, "4mib_exact_crlf")
+    assert_eq(r_exact_crlf.bytes_read, MAX_STDIO_LINE_BYTES)
+    assert_eq(byte_len(r_exact_crlf.line), MAX_STDIO_LINE_BYTES - 2)
+
+    // 4. 4 MiB + 16 bytes oversized frame followed by LF and valid frame:
+    //    draining skips remaining payload + LF and aligns cleanly on the next frame.
+    let over_mid_stream = repeat_ascii(100, MAX_STDIO_LINE_BYTES + 16) + "\n" + next_ping
+    let r_over_mid = read_stdio_line_from_str(over_mid_stream, 0, MAX_STDIO_LINE_BYTES)
+    assert_status_too_long(r_over_mid.status, "4mib_over_mid")
+    assert_eq(r_over_mid.bytes_read, MAX_STDIO_LINE_BYTES + 1)
+    let after_mid_drain = drain_stdio_line_from_str(over_mid_stream, r_over_mid.next_offset)
+    assert_eq(after_mid_drain, MAX_STDIO_LINE_BYTES + 17)
+    let r_after_mid = read_stdio_line_from_str(over_mid_stream, after_mid_drain, MAX_STDIO_LINE_BYTES)
+    assert_status_ok(r_after_mid.status, "next_after_4mib_mid_drain")
+    assert_eq(r_after_mid.line, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}")
+}
+
+@test("oversized frame drains to newline, emits -32600, and exits non-zero in modern and legacy")
+@io
+fn test_oversized_drain_32600_and_nonzero_exit_modern_and_legacy() -> void {
+    // Modern mode: oversized frame -> drained -> -32600 reply -> next ping succeeds -> EOF exits FrameTooLong (not 0).
+    let mut host = build_host()
+    let mut principal = make_principal("alice")
+    let mut tracker = StdioCancelTracker.create()
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
+    assert_eq(scratch.limit_bytes(), STDIO_SCRATCH_MAX_BYTES)
+    assert_eq(scratch.active_limit_bytes(), 0)
+
+    let stream = "0123456789abcdef\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n"
+    let r1 = read_stdio_line_from_str(stream, 0, 8)
+    assert_status_too_long(r1.status, "modern_small_over")
+    let next_off = drain_stdio_line_from_str(stream, r1.next_offset)
+
+    // Start from had_frame_error = false; .TooLong must latch it to true automatically.
+    let mut had_err = false
+    let s1 = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, r1, had_err)
+    assert_action_continue(s1.action, "modern_too_long_continue")
+    assert_eq(s1.parse_count, 0)
+    assert(s1.had_frame_error)
+    had_err = s1.had_frame_error
+    let Some(rep1) = s1.reply else { assert_msg(false, "expected -32600 reply on TooLong"); return }
+    assert(rep1.is_protocol_error)
+    assert_eq(rep1.error_kind, "invalidRequest")
+    assert_eq((json_get_i64(rep1.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_INVALID_REQUEST)
+
+    // Subsequent valid ping frame after draining is cleanly parsed once and preserves had_frame_error = true.
+    let r2 = read_stdio_line_from_str(stream, next_off, 4096)
+    assert_status_ok(r2.status, "modern_ping_after_drain")
+    let s2 = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, r2, had_err)
+    assert_action_continue(s2.action, "modern_ping_continue")
+    assert_eq(s2.parse_count, 1)
+    assert(s2.had_frame_error)
+    had_err = s2.had_frame_error
+    assert_eq(scratch.used_bytes(), 0)
+    assert_eq(scratch.active_limit_bytes(), 0)
+    let Some(rep2) = s2.reply else { assert_msg(false, "expected ping reply after drain"); return }
+    assert(!rep2.is_protocol_error)
+    assert_eq((json_get_i64(rep2.json_body, "id") catch { None }) ?? 0, 7)
+
+    // EOF after an oversized frame MUST NOT return ExitOk (0); it must return ExitFrameTooLong.
+    let r3 = read_stdio_line_from_str(stream, r2.next_offset, 4096)
+    assert_status_eof(r3.status, "modern_eof_after_drain")
+    let s3 = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, r3, had_err)
+    assert_action_exit_too_long(s3.action, "modern_eof_with_frame_error")
+    assert(s3.had_frame_error)
+    assert(s3.reply.is_none())
+
+    // Clean EOF without prior frame error returns ExitOk.
+    let s_clean = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, r3, false)
+    assert_action_exit_ok(s_clean.action, "modern_clean_eof")
+    assert(s_clean.reply.is_none())
+
+    // Direct process_stdio_line_modern with > 4 MiB line also returns -32600 instead of silently dropping.
+    let direct_over = repeat_ascii(120, MAX_STDIO_LINE_BYTES + 1)
+    let direct_rep = process_stdio_line_modern[R18fSvc](mut host, mut principal, mut tracker, direct_over)
+    let Some(drep) = direct_rep else { assert_msg(false, "expected direct modern -32600"); return }
+    assert(drep.is_protocol_error)
+    assert_eq((json_get_i64(drep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_INVALID_REQUEST)
+
+    // .Ok with > 4 MiB line starting from false must also latch had_frame_error = true -> EOF exits FrameTooLong.
+    let ok_over_res = StdioLineReadResult {
+        status: StdioLineReadStatus.Ok,
+        line: direct_over,
+        bytes_read: byte_len(direct_over),
+        next_offset: 0,
+    }
+    let s_ok_over = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, ok_over_res, false)
+    assert_action_continue(s_ok_over.action, "modern_ok_over_continue")
+    assert_eq(s_ok_over.parse_count, 0)
+    assert(s_ok_over.had_frame_error)
+    let s_ok_over_eof = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, r3, s_ok_over.had_frame_error)
+    assert_action_exit_too_long(s_ok_over_eof.action, "modern_ok_over_eof")
+
+    // Legacy mode: identical .TooLong -> -32600 -> next ping -> ExitFrameTooLong behavior.
+    let lhost = build_host()
+    let mut adapter = LegacyMcpAdapter[R18fSvc].create(move lhost)
+    let mut lprincipal = make_principal("bob")
+    let mut ltracker = StdioCancelTracker.create()
+
+    let mut l_had_err = false
+    let ls1 = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, r1, l_had_err)
+    assert_action_continue(ls1.action, "legacy_too_long_continue")
+    assert_eq(ls1.parse_count, 0)
+    assert(ls1.had_frame_error)
+    l_had_err = ls1.had_frame_error
+    let Some(lrep1) = ls1.reply else { assert_msg(false, "expected legacy -32600 reply"); return }
+    assert_eq((json_get_i64(lrep1.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_INVALID_REQUEST)
+
+    let ls2 = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, r2, l_had_err)
+    assert_action_continue(ls2.action, "legacy_ping_continue")
+    assert_eq(ls2.parse_count, 1)
+    assert(ls2.had_frame_error)
+    l_had_err = ls2.had_frame_error
+    assert_eq(scratch.used_bytes(), 0)
+    assert_eq(scratch.active_limit_bytes(), 0)
+    let Some(lrep2) = ls2.reply else { assert_msg(false, "expected legacy ping reply"); return }
+    assert(!lrep2.is_protocol_error)
+    assert_eq((json_get_i64(lrep2.json_body, "id") catch { None }) ?? 0, 7)
+
+    let ls3 = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, r3, l_had_err)
+    assert_action_exit_too_long(ls3.action, "legacy_eof_with_frame_error")
+    assert(ls3.had_frame_error)
+
+    let ls_ok_over = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, ok_over_res, false)
+    assert_action_continue(ls_ok_over.action, "legacy_ok_over_continue")
+    assert(ls_ok_over.had_frame_error)
+    let ls_ok_over_eof = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, r3, ls_ok_over.had_frame_error)
+    assert_action_exit_too_long(ls_ok_over_eof.action, "legacy_ok_over_eof")
+
+    let ls_clean = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, r3, false)
+    assert_action_exit_ok(ls_clean.action, "legacy_clean_eof")
+
+    let direct_legacy_rep = process_stdio_line_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, direct_over)
+    let Some(dlrep) = direct_legacy_rep else { assert_msg(false, "expected direct legacy -32600"); return }
+    assert_eq((json_get_i64(dlrep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_INVALID_REQUEST)
+}
+
+@test("I/O error is preserved distinctly from EOF and TooLong in modern and legacy")
+@io
+fn test_io_error_distinct_from_eof_and_too_long() -> void {
+    let mut host = build_host()
+    let mut principal = make_principal("alice")
+    let mut tracker = StdioCancelTracker.create()
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
+
+    let io_err = StdioLineReadResult {
+        status: StdioLineReadStatus.IoError,
+        line: "",
+        bytes_read: 12,
+        next_offset: 0,
+    }
+
+    // Modern: IoError exits immediately with ExitIoError and emits nothing to stdout.
+    let ms = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, io_err, false)
+    assert_action_exit_io_error(ms.action, "modern_io_error")
+    assert(ms.reply.is_none())
+    assert_eq(ms.parse_count, 0)
+
+    // Legacy: IoError exits immediately with ExitIoError and emits nothing to stdout.
+    let lhost = build_host()
+    let mut adapter = LegacyMcpAdapter[R18fSvc].create(move lhost)
+    let mut lprincipal = make_principal("bob")
+    let mut ltracker = StdioCancelTracker.create()
+    let ls = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, io_err, false)
+    assert_action_exit_io_error(ls.action, "legacy_io_error")
+    assert(ls.reply.is_none())
+    assert_eq(ls.parse_count, 0)
+}
+
+@test("single-parse cancel notification, ping dispatch, and bounded resettable scratch arena")
+@io
+fn test_single_parse_cancel_ping_and_scratch_arena_reuse() -> void {
+    let mut host = build_host()
+    let mut principal = make_principal("alice")
+    let mut tracker = StdioCancelTracker.create()
+    let scratch = StdioScratchArena.create()
+    defer scratch.destroy()
+
+    // 1. Direct single-parse + bounded scratch lifetime verification with non-SSO (>23B) id and escaped method:
+    //    parse into bounded scratch (64 KiB for short line) -> used_bytes > 0 -> dispatch ParsedRpcRequest
+    //    -> reset -> used_bytes == 0 & active_limit_bytes == 0 -> reply remains valid after scratch reset!
+    let long_ping_id = "req-ping-non-sso-0123456789abcdef-modern"
+    let ping_line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + long_ping_id + "\",\"method\":\"ping\"}"
+    let escaped_ping_line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + long_ping_id + "\",\"method\":\"pi\\u006eg\"}"
+    let parsed_ping = scratch.parse_rpc(escaped_ping_line) catch err {
+        assert_msg(false, "parse_rpc failed: " + err.message)
+        return
+    }
+    assert_eq(scratch.active_limit_bytes(), STDIO_SCRATCH_MIN_BYTES)
+    assert_msg(scratch.used_bytes() > 0, "scratch.used_bytes() must be > 0 after arena-backed parse")
+    let cflag = CancelFlag.create()
+    defer cflag.destroy()
+    let direct_ping_reply = dispatch_modern_parsed_request[R18fSvc](mut host, mut principal, parsed_ping, cflag)
+    scratch.reset()
+    assert_eq(scratch.used_bytes(), 0)
+    assert_eq(scratch.active_limit_bytes(), 0)
+    assert(direct_ping_reply.has_response)
+    assert(!direct_ping_reply.is_protocol_error)
+    assert_eq((json_get_string(direct_ping_reply.json_body, "id") catch { None }) ?? "", long_ping_id)
+
+    // 2. Single-parse path through step_stdio_read_result_modern with non-SSO (>23B) requestId, reason, and params.
+    let long_cancel_id = "req-cancel-non-sso-id-0123456789abcdef"
+    let long_cancel_reason = "user-aborted-long-non-sso-cancel-reason-0123456789"
+    let cancel_line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"" + long_cancel_id + "\",\"reason\":\"" + long_cancel_reason + "\"}}"
+    let cancel_res = StdioLineReadResult { status: StdioLineReadStatus.Ok, line: cancel_line, bytes_read: byte_len(cancel_line), next_offset: 0 }
+    let cancel_step = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, cancel_res, false)
+    assert_action_continue(cancel_step.action, "modern_cancel_step")
+    assert_eq(cancel_step.parse_count, 1)
+    assert(cancel_step.reply.is_none())
+    assert_eq(scratch.used_bytes(), 0)
+    assert_eq(tracker.len(), 1)
+
+    // RFC 8259 escaped cancel method (`\/` and `\u002f`) is intercepted in a single parse even when tracker is non-empty.
+    let esc_cancel_id = "req-esc-cancel-0123456789abcdef"
+    let esc_cancel_line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\u002fcancelled\",\"params\":{\"requestId\":\"" + esc_cancel_id + "\",\"reason\":\"escaped\"}}"
+    let esc_cancel_res = StdioLineReadResult { status: StdioLineReadStatus.Ok, line: esc_cancel_line, bytes_read: byte_len(esc_cancel_line), next_offset: 0 }
+    let esc_cancel_step = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, esc_cancel_res, false)
+    assert_action_continue(esc_cancel_step.action, "modern_esc_cancel_step")
+    assert_eq(esc_cancel_step.parse_count, 1)
+    assert(esc_cancel_step.reply.is_none())
+    assert_eq(tracker.len(), 2)
+
+    // Normal ping succeeds via single-parse path even while tracker.len() > 0 (no duplicate parse!) and does not consume unrelated cancel ids.
+    let ping_res = StdioLineReadResult { status: StdioLineReadStatus.Ok, line: ping_line, bytes_read: byte_len(ping_line), next_offset: 0 }
+    let ping_step = step_stdio_read_result_modern[R18fSvc](mut host, mut principal, mut tracker, scratch, ping_res, false)
+    assert_action_continue(ping_step.action, "modern_ping_step")
+    assert_eq(ping_step.parse_count, 1)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(prep) = ping_step.reply else { assert_msg(false, "expected ping reply"); return }
+    assert(!prep.is_protocol_error)
+    assert_eq((json_get_string(prep.json_body, "id") catch { None }) ?? "", long_ping_id)
+    assert_eq(tracker.len(), 2)
+
+    // Consume escaped cancel id.
+    let esc_call_line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + esc_cancel_id + "\",\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{}}}"
+    let esc_call_opt = process_stdio_line_modern_with_scratch[R18fSvc](mut host, mut principal, mut tracker, scratch, esc_call_line)
+    let Some(esc_rep) = esc_call_opt else { assert_msg(false, "expected escaped cancelled reply"); return }
+    assert(esc_rep.is_protocol_error)
+    assert_eq((json_get_i64(esc_rep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_CANCELLED)
+    assert_eq(tracker.len(), 1)
+
+    // Uncancelled normal tools/call with >23B request id and >23B arguments verifies synchronous ToolHandler
+    // execution (no stackless ABI crash) and audit log integrity after scratch.reset().
+    let long_ok_id = "req-ok-tool-call-non-sso-id-0123456789abcdef"
+    let ok_call_line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + long_ok_id + "\",\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{\"payload\":\"non-sso-argument-payload-exceeding-23-bytes-0123456789\"}}}"
+    let ok_call_opt = process_stdio_line_modern_with_scratch[R18fSvc](mut host, mut principal, mut tracker, scratch, ok_call_line)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(ok_rep) = ok_call_opt else { assert_msg(false, "expected modern ok tools/call reply"); return }
+    assert(!ok_rep.is_protocol_error)
+    assert_eq((json_get_string(ok_rep.json_body, "id") catch { None }) ?? "", long_ok_id)
+    assert(host.audit_count() >= 1)
+    let Some(modern_audit) = host.audit_at(host.audit_count() - 1) else { assert_msg(false, "expected modern audit event"); return }
+    assert_eq(modern_audit.request_id, "\"" + long_ok_id + "\"")
+    assert_eq(modern_audit.tool_name, "demo.ping")
+    assert_eq(modern_audit.outcome, "ok")
+
+    // Cancelled tool call consumes the retained non-SSO cancel (which survived scratch.reset())!
+    let call_cancelled = "{\"jsonrpc\":\"2.0\",\"id\":\"" + long_cancel_id + "\",\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{\"note\":\"non-sso-cancelled-call-arguments-0123456789\"}}}"
+    let cancelled_opt = process_stdio_line_modern_with_scratch[R18fSvc](mut host, mut principal, mut tracker, scratch, call_cancelled)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(crep) = cancelled_opt else { assert_msg(false, "expected cancelled reply"); return }
+    assert(crep.is_protocol_error)
+    assert_eq((json_get_string(crep.json_body, "id") catch { None }) ?? "", long_cancel_id)
+    assert_eq((json_get_i64(crep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_CANCELLED)
+    assert_eq((json_get_string(crep.json_body, "error.message") catch { None }) ?? "", "request cancelled: " + long_cancel_reason)
+    assert_eq(tracker.len(), 0)
+
+    // Malformed JSON still returns -32700 parseError and resets scratch cleanly.
+    let bad_opt = process_stdio_line_modern_with_scratch[R18fSvc](mut host, mut principal, mut tracker, scratch, "{not valid json")
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(brep) = bad_opt else { assert_msg(false, "expected parse error reply"); return }
+    assert(brep.is_protocol_error)
+    assert_eq((json_get_i64(brep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_PARSE)
+    assert_eq(brep.error_kind, "parseError")
+
+    // 3. Legacy mode: single-parse dispatch for ping, initialize, uncancelled tools/call, and cancel notification with same reused scratch.
+    let lhost = build_host()
+    let mut adapter = LegacyMcpAdapter[R18fSvc].create(move lhost)
+    let mut lprincipal = make_principal("bob")
+    let mut ltracker = StdioCancelTracker.create()
+
+    let l_parsed_ping = scratch.parse_rpc(escaped_ping_line) catch err {
+        assert_msg(false, "legacy parse_rpc failed: " + err.message)
+        return
+    }
+    assert_eq(scratch.active_limit_bytes(), STDIO_SCRATCH_MIN_BYTES)
+    assert_msg(scratch.used_bytes() > 0, "legacy scratch.used_bytes() must be > 0 after arena-backed parse")
+    let lcflag = CancelFlag.create()
+    defer lcflag.destroy()
+    let l_direct_ping = dispatch_legacy_parsed_request[R18fSvc](mut adapter, mut lprincipal, l_parsed_ping, ping_line, lcflag)
+    scratch.reset()
+    assert_eq(scratch.used_bytes(), 0)
+    assert_eq(scratch.active_limit_bytes(), 0)
+    assert(l_direct_ping.has_response)
+    assert(!l_direct_ping.is_protocol_error)
+    assert_eq((json_get_string(l_direct_ping.json_body, "id") catch { None }) ?? "", long_ping_id)
+
+    let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"r18f\"}}}"
+    let init_opt = process_stdio_line_legacy_with_scratch[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, init_line)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(init_rep) = init_opt else { assert_msg(false, "expected legacy init reply"); return }
+    assert(!init_rep.is_protocol_error)
+    assert_eq((json_get_string(init_rep.json_body, "result.protocolVersion") catch { None }) ?? "", "2025-06-18")
+
+    // Legacy uncancelled normal tools/call with >23B request id and >23B arguments.
+    let legacy_ok_id = "req-ok-tool-call-non-sso-id-0123456789abcdef-legacy"
+    let legacy_ok_line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + legacy_ok_id + "\",\"method\":\"tools/call\",\"params\":{\"name\":\"demo.ping\",\"arguments\":{\"payload\":\"legacy-non-sso-argument-payload-0123456789abcdef\"}}}"
+    let l_ok_opt = process_stdio_line_legacy_with_scratch[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, legacy_ok_line)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(l_ok_rep) = l_ok_opt else { assert_msg(false, "expected legacy ok tools/call reply"); return }
+    assert(!l_ok_rep.is_protocol_error)
+    assert_eq((json_get_string(l_ok_rep.json_body, "id") catch { None }) ?? "", legacy_ok_id)
+    assert(adapter.host.audit_count() >= 1)
+    let Some(legacy_audit) = adapter.host.audit_at(adapter.host.audit_count() - 1) else { assert_msg(false, "expected legacy audit event"); return }
+    assert_eq(legacy_audit.request_id, "\"" + legacy_ok_id + "\"")
+    assert_eq(legacy_audit.tool_name, "demo.ping")
+    assert_eq(legacy_audit.outcome, "ok")
+
+    let l_cancel_step = step_stdio_read_result_legacy[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, cancel_res, false)
+    assert_action_continue(l_cancel_step.action, "legacy_cancel_step")
+    assert_eq(l_cancel_step.parse_count, 1)
+    assert(l_cancel_step.reply.is_none())
+    assert_eq(scratch.used_bytes(), 0)
+
+    let l_cancelled_opt = process_stdio_line_legacy_with_scratch[R18fSvc](mut adapter, mut lprincipal, mut ltracker, scratch, call_cancelled)
+    assert_eq(scratch.used_bytes(), 0)
+    let Some(lcrep) = l_cancelled_opt else { assert_msg(false, "expected legacy cancelled reply"); return }
+    assert(lcrep.is_protocol_error)
+    assert_eq((json_get_string(lcrep.json_body, "id") catch { None }) ?? "", long_cancel_id)
+    assert_eq((json_get_i64(lcrep.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_CANCELLED)
+    assert_eq((json_get_string(lcrep.json_body, "error.message") catch { None }) ?? "", "request cancelled: " + long_cancel_reason)
+    assert_eq(ltracker.len(), 0)
+}
+
+fn main() -> void {
+    test_4mib_exact_and_over_boundary()
+    println("  [1/4] 4mib-exact-and-over-boundary: PASS")
+    test_oversized_drain_32600_and_nonzero_exit_modern_and_legacy()
+    println("  [2/4] oversized-drain-32600-and-nonzero-exit: PASS")
+    test_io_error_distinct_from_eof_and_too_long()
+    println("  [3/4] io-error-distinct-from-eof-and-too-long: PASS")
+    test_single_parse_cancel_ping_and_scratch_arena_reuse()
+    println("  [4/4] single-parse-cancel-ping-and-scratch-arena-reuse: PASS")
+    println("test_app_mcp_stdio_r18f: ALL 4 SUITES PASSED")
+}

@@ -1,0 +1,484 @@
+//! Pure-Kova regression suite for PR-05 (`viewport_session` offscreen retention budget & chunk validation):
+//! 1. `plan_oversized_item_chunks` rejects NaN, +/-Inf, `<= 1.0` chunk height, and `max_chunks_per_frame == 0`,
+//!    and produces finite coordinates and counts for valid inputs (including extreme finite chunk heights);
+//! 2. `begin_interaction` enforces `max_retained_offscreen` before creating a new offscreen mount,
+//!    returning `RetentionBudgetExceeded` without leaking `OwnerHandle`, `ScopeId`, or mount records;
+//! 3. Refreshing or adding interactions on an already-mounted offscreen item never double-counts;
+//! 4. Visible/overscan items are not blocked by `max_retained_offscreen` (including `max_retained_offscreen == 0`);
+//! 5. `reconcile` eviction remains intact as the final defense when visible held items scroll off-screen.
+package main
+
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.surfaces.types.{ScrollAnchorMode}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.viewport_session.{
+    HOLD_DRAG_SELECTION,
+    HOLD_IME_COMPOSITION,
+    HOLD_KEYBOARD_FOCUS,
+    HOLD_POINTER_CAPTURE,
+    InteractionSessionKind,
+    ViewportSessionError,
+    ViewportSessionManager,
+    plan_oversized_item_chunks,
+}
+
+fn is_invalid_chunk_config(err: ViewportSessionError) -> bool {
+    return match err {
+        .InvalidChunkConfig => true,
+        _ => false,
+    }
+}
+
+fn is_retention_budget_exceeded(err: ViewportSessionError) -> bool {
+    return match err {
+        .RetentionBudgetExceeded => true,
+        _ => false,
+    }
+}
+
+fn view_root_children(app: AppScopes, mgr: ViewportSessionManager) -> i64 {
+    if let Some(snap) = app.snapshot(mgr.view_root_scope()) {
+        return snap.children
+    }
+    return -1
+}
+
+fn test_chunk_input_validation() -> void {
+    let vlist = VariableVirtualList.create(
+        10,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let _ = vlist.update_item_height(0, 24000.0)
+
+    let nan_bits: u32 = 0x7fc00000
+    let pos_inf_bits: u32 = 0x7f800000
+    let neg_inf_bits: u32 = 0xff800000
+    let nan_f32: f32 = builtin.bitcast[f32](nan_bits)
+    let pos_inf_f32: f32 = builtin.bitcast[f32](pos_inf_bits)
+    let neg_inf_f32: f32 = builtin.bitcast[f32](neg_inf_bits)
+
+    // Non-finite chunk heights must be rejected with InvalidChunkConfig.
+    match plan_oversized_item_chunks(vlist, 0, nan_f32, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_NAN_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_NAN_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, pos_inf_f32, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_POS_INF_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_POS_INF_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, neg_inf_f32, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_NEG_INF_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_NEG_INF_ERR_KIND"),
+    }
+
+    // Chunk heights <= 1.0 and max_chunks_per_frame == 0 must be rejected.
+    match plan_oversized_item_chunks(vlist, 0, 1.0, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_ONE_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_ONE_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, 0.5, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_HALF_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_HALF_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, 0.0, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_ZERO_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_ZERO_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, -64.0, 4) {
+        Ok(_) => assert_msg(false, "CHUNK_NEG_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_NEG_ERR_KIND"),
+    }
+    match plan_oversized_item_chunks(vlist, 0, 64.0, 0) {
+        Ok(_) => assert_msg(false, "CHUNK_MAX_ZERO_MUST_ERR"),
+        Err(e) => assert_msg(is_invalid_chunk_config(e), "CHUNK_MAX_ZERO_ERR_KIND"),
+    }
+
+    // Valid near-boundary height (> 1.0) produces finite coordinates and valid bounds.
+    let plan_small = plan_oversized_item_chunks(vlist, 0, 1.5, 8) catch {
+        assert_msg(false, "CHUNK_SMALL_VALID")
+        vlist.destroy()
+        return
+    }
+    assert_msg(is_finite_f32(plan_small.item_height_px), "CHUNK_SMALL_FIN_H")
+    assert_msg(is_finite_f32(plan_small.chunk_height_px), "CHUNK_SMALL_FIN_CH")
+    assert_msg(is_finite_f32(plan_small.local_y_start), "CHUNK_SMALL_FIN_Y0")
+    assert_msg(is_finite_f32(plan_small.local_y_end), "CHUNK_SMALL_FIN_Y1")
+    assert_msg(plan_small.total_chunks > 0, "CHUNK_SMALL_TOTAL")
+    assert_msg(plan_small.active_chunk_end - plan_small.active_chunk_start == 8, "CHUNK_SMALL_CLAMPED_LEN")
+    assert_msg(plan_small.budget_clamped, "CHUNK_SMALL_CLAMPED")
+    assert_msg(plan_small.local_y_start >= 0.0 && plan_small.local_y_start <= plan_small.local_y_end, "CHUNK_SMALL_ORDER")
+    assert_msg(plan_small.local_y_end <= plan_small.item_height_px, "CHUNK_SMALL_CAP")
+
+    // Extreme finite chunk height must still produce finite coordinates and counts.
+    let huge_chunk: f32 = 3.0e38
+    let plan_huge = plan_oversized_item_chunks(vlist, 0, huge_chunk, 4) catch {
+        assert_msg(false, "CHUNK_HUGE_VALID")
+        vlist.destroy()
+        return
+    }
+    assert_msg(is_finite_f32(plan_huge.local_y_start), "CHUNK_HUGE_FIN_Y0")
+    assert_msg(is_finite_f32(plan_huge.local_y_end), "CHUNK_HUGE_FIN_Y1")
+    assert_msg(plan_huge.total_chunks == 1, "CHUNK_HUGE_TOTAL")
+    assert_msg(plan_huge.active_chunk_start == 0 && plan_huge.active_chunk_end == 1, "CHUNK_HUGE_ACTIVE")
+    assert_msg(plan_huge.local_y_start == 0.0 && plan_huge.local_y_end == 24000.0, "CHUNK_HUGE_BOUNDS")
+
+    // Fractional remainder smaller than 0.001 must still round up to 2 chunks (no -0.001 truncation).
+    let frac_h: f32 = 64.0005
+    let _ = vlist.update_item_height(0, frac_h)
+    let plan_frac = plan_oversized_item_chunks(vlist, 0, 64.0, 4) catch {
+        assert_msg(false, "CHUNK_FRAC_VALID")
+        vlist.destroy()
+        return
+    }
+    assert_msg(plan_frac.total_chunks == 2, "CHUNK_FRAC_TOTAL")
+    assert_msg(plan_frac.active_chunk_start == 0 && plan_frac.active_chunk_end == 2, "CHUNK_FRAC_ACTIVE")
+    assert_msg(!plan_frac.budget_clamped, "CHUNK_FRAC_NOT_CLAMPED")
+    assert_msg(plan_frac.local_y_start == 0.0 && plan_frac.local_y_end == frac_h, "CHUNK_FRAC_BOUNDS")
+
+    // Exact huge equality (`item_h == chunk_height_px == 3.0e38`) must yield 1 chunk (not 2).
+    let _ = vlist.update_item_height(0, huge_chunk)
+    let plan_eq_huge = plan_oversized_item_chunks(vlist, 0, huge_chunk, 1) catch {
+        assert_msg(false, "CHUNK_EQ_HUGE_VALID")
+        vlist.destroy()
+        return
+    }
+    assert_msg(plan_eq_huge.total_chunks == 1, "CHUNK_EQ_HUGE_TOTAL")
+    assert_msg(plan_eq_huge.active_chunk_start == 0 && plan_eq_huge.active_chunk_end == 1, "CHUNK_EQ_HUGE_ACTIVE")
+    assert_msg(!plan_eq_huge.budget_clamped, "CHUNK_EQ_HUGE_NOT_CLAMPED")
+    assert_msg(is_finite_f32(plan_eq_huge.local_y_start) && is_finite_f32(plan_eq_huge.local_y_end), "CHUNK_EQ_HUGE_FIN")
+    assert_msg(plan_eq_huge.local_y_start == 0.0 && plan_eq_huge.local_y_end == huge_chunk, "CHUNK_EQ_HUGE_BOUNDS")
+
+    vlist.destroy()
+
+    // f32 `bottom_y + overscan_px` overflow must saturate in f64 instead of emptying visible chunks.
+    let vlist_ov = VariableVirtualList.create(
+        2,
+        60.0,
+        2.0e38,
+        2.0e38,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let _ = vlist_ov.update_item_height(0, huge_chunk)
+    let plan_ov = plan_oversized_item_chunks(vlist_ov, 0, huge_chunk, 1) catch {
+        assert_msg(false, "CHUNK_OV_VALID")
+        vlist_ov.destroy()
+        return
+    }
+    assert_msg(plan_ov.total_chunks == 1, "CHUNK_OV_TOTAL")
+    assert_msg(plan_ov.active_chunk_start == 0 && plan_ov.active_chunk_end == 1, "CHUNK_OV_ACTIVE")
+    assert_msg(!plan_ov.budget_clamped, "CHUNK_OV_NOT_CLAMPED")
+    assert_msg(plan_ov.local_y_start == 0.0 && plan_ov.local_y_end == huge_chunk, "CHUNK_OV_BOUNDS")
+    vlist_ov.destroy()
+}
+
+@io
+fn test_offscreen_budget_enforcement(mut write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist = VariableVirtualList.create(
+        200,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let mut i: i64 = 0
+    while i < 200 {
+        vlist.set_item_key(i, builtin.lossy_to[u64](1000 + i))
+        i = i + 1
+    }
+
+    let mgr = ViewportSessionManager.create(app, doc_scope, write, vlist, 2) catch { assert(false); return }
+    let st0 = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(st0.visible_or_overscan_count > 0, "BUDGET_INIT_VIS")
+    assert_msg(st0.retained_offscreen_count == 0, "BUDGET_INIT_OFF")
+
+    // Mount two off-screen items up to max_retained_offscreen = 2.
+    assert_msg(mgr.begin_interaction(write, 1100, InteractionSessionKind.ImeComposition).is_ok(), "BUDGET_OFF_1")
+    assert_msg(mgr.begin_interaction(write, 1101, InteractionSessionKind.PointerCapture).is_ok(), "BUDGET_OFF_2")
+    assert_msg(mgr.is_item_mounted(1100) && mgr.is_item_mounted(1101), "BUDGET_OFF_BOTH_MOUNTED")
+
+    let gen_1100 = mgr.item_mount_generation(1100) ?? 0
+    let owners_at_cap = write.active_owners()
+    let mounted_at_cap = mgr.mounted_count()
+    let total_mounts_at_cap = mgr.total_mounts()
+    let children_at_cap = view_root_children(app, mgr)
+
+    // Refreshing an existing interaction or adding another kind on an already-mounted off-screen item
+    // must NOT double-count or fail at the budget cap.
+    assert_msg(mgr.begin_interaction(write, 1100, InteractionSessionKind.KeyboardFocus).is_ok(), "BUDGET_REFRESH_ADD_KIND")
+    assert_msg(mgr.begin_interaction(write, 1100, InteractionSessionKind.ImeComposition).is_ok(), "BUDGET_REFRESH_SAME_KIND")
+    assert_msg(mgr.item_hold_mask(1100) == (HOLD_IME_COMPOSITION | HOLD_KEYBOARD_FOCUS), "BUDGET_REFRESH_MASK")
+    assert_msg((mgr.item_mount_generation(1100) ?? 0) == gen_1100, "BUDGET_REFRESH_GEN")
+    assert_msg(mgr.mounted_count() == mounted_at_cap, "BUDGET_REFRESH_MOUNTED")
+    assert_msg(mgr.total_mounts() == total_mounts_at_cap, "BUDGET_REFRESH_TOTAL_MOUNTS")
+    assert_msg(write.active_owners() == owners_at_cap, "BUDGET_REFRESH_OWNERS")
+    assert_msg(view_root_children(app, mgr) == children_at_cap, "BUDGET_REFRESH_SCOPES")
+
+    // Visible/overscan items must remain unaffected even when off-screen budget is full.
+    assert_msg(mgr.begin_interaction(write, 1001, InteractionSessionKind.KeyboardFocus).is_ok(), "BUDGET_VIS_ALLOWED")
+    assert_msg((mgr.item_hold_mask(1001) & HOLD_KEYBOARD_FOCUS) != 0, "BUDGET_VIS_MASK")
+
+    // A 3rd distinct off-screen item must fail with RetentionBudgetExceeded and leak nothing.
+    let owners_before_err = write.active_owners()
+    let mounted_before_err = mgr.mounted_count()
+    let total_mounts_before_err = mgr.total_mounts()
+    let draining_before_err = mgr.draining_scope_count()
+    let children_before_err = view_root_children(app, mgr)
+    match mgr.begin_interaction(write, 1102, InteractionSessionKind.DragSelection) {
+        Ok(_) => assert_msg(false, "BUDGET_OFF_3_MUST_ERR"),
+        Err(e) => assert_msg(is_retention_budget_exceeded(e), "BUDGET_OFF_3_ERR_KIND"),
+    }
+    assert_msg(!mgr.is_item_mounted(1102), "BUDGET_ERR_NOT_MOUNTED")
+    assert_msg(mgr.item_owner(1102).is_none(), "BUDGET_ERR_NO_OWNER")
+    assert_msg(mgr.mounted_count() == mounted_before_err, "BUDGET_ERR_MOUNTED_UNCHANGED")
+    assert_msg(mgr.total_mounts() == total_mounts_before_err, "BUDGET_ERR_TOTAL_MOUNTS_UNCHANGED")
+    assert_msg(write.active_owners() == owners_before_err, "BUDGET_ERR_NO_OWNER_LEAK")
+    assert_msg(mgr.draining_scope_count() == draining_before_err, "BUDGET_ERR_NO_DRAINING_SCOPE")
+    assert_msg(view_root_children(app, mgr) == children_before_err, "BUDGET_ERR_NO_SCOPE_LEAK")
+
+    // Releasing one off-screen item frees a slot so 1102 can now mount.
+    assert_msg(mgr.end_interaction(write, 1101, InteractionSessionKind.PointerCapture), "BUDGET_RELEASE_1101")
+    assert_msg(!mgr.is_item_mounted(1101), "BUDGET_1101_UNMOUNTED")
+    assert_msg(mgr.begin_interaction(write, 1102, InteractionSessionKind.DragSelection).is_ok(), "BUDGET_OFF_3_AFTER_RELEASE")
+    assert_msg(mgr.is_item_mounted(1102), "BUDGET_1102_MOUNTED")
+    assert_msg(mgr.item_hold_mask(1102) == HOLD_DRAG_SELECTION, "BUDGET_1102_MASK")
+
+    // Clean up off-screen holds and verify reconcile eviction still acts as final defense when
+    // visible held items scroll off-screen together.
+    assert_msg(mgr.end_interaction(write, 1100, InteractionSessionKind.ImeComposition), "BUDGET_END_1100_IME")
+    assert_msg(mgr.end_interaction(write, 1100, InteractionSessionKind.KeyboardFocus), "BUDGET_END_1100_FOCUS")
+    assert_msg(mgr.end_interaction(write, 1102, InteractionSessionKind.DragSelection), "BUDGET_END_1102_DRAG")
+    assert_msg(mgr.end_interaction(write, 1001, InteractionSessionKind.KeyboardFocus), "BUDGET_END_1001_FOCUS")
+
+    // Hold 3 visible items (allowed because they are visible), then scroll far away so reconcile evicts 1.
+    assert_msg(mgr.begin_interaction(write, 1002, InteractionSessionKind.ImeComposition).is_ok(), "BUDGET_EVICT_VIS_1")
+    assert_msg(mgr.begin_interaction(write, 1003, InteractionSessionKind.KeyboardFocus).is_ok(), "BUDGET_EVICT_VIS_2")
+    assert_msg(mgr.begin_interaction(write, 1004, InteractionSessionKind.DragSelection).is_ok(), "BUDGET_EVICT_VIS_3")
+    let _ = vlist.scroll_by_wheel(6000.0)
+    let st_evict = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(st_evict.retained_offscreen_count == 2, "BUDGET_RECONCILE_CAP")
+    assert_msg(st_evict.evicted_holds_this_pass == 1, "BUDGET_RECONCILE_EVICTED")
+    assert_msg(mgr.is_item_mounted(1002) && !mgr.is_item_mounted(1003) && mgr.is_item_mounted(1004), "BUDGET_RECONCILE_VICTIM")
+
+    assert_msg(mgr.shutdown_views(write).is_ok(), "BUDGET_SHUTDOWN")
+    mgr.destroy()
+    vlist.destroy()
+    assert_msg(app.close(doc_scope), "BUDGET_CLOSE_DOC")
+    assert_msg(app.retire(doc_scope).is_ok(), "BUDGET_RETIRE_DOC")
+}
+
+@io
+fn test_zero_offscreen_budget_and_visible_unmounted(mut write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist = VariableVirtualList.create(
+        100,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let mut i: i64 = 0
+    while i < 100 {
+        vlist.set_item_key(i, builtin.lossy_to[u64](2000 + i))
+        i = i + 1
+    }
+
+    let mgr = ViewportSessionManager.create(app, doc_scope, write, vlist, 0) catch { assert(false); return }
+
+    // Visible/overscan item can mount via begin_interaction even with max_retained_offscreen == 0.
+    assert_msg(mgr.begin_interaction(write, 2000, InteractionSessionKind.PointerCapture).is_ok(), "ZERO_VIS_OK")
+    assert_msg(mgr.is_item_mounted(2000), "ZERO_VIS_MOUNTED")
+    assert_msg(mgr.item_hold_mask(2000) == HOLD_POINTER_CAPTURE, "ZERO_VIS_MASK")
+
+    // Off-screen item must be rejected with zero leaks.
+    let owners_before = write.active_owners()
+    let mounted_before = mgr.mounted_count()
+    let total_mounts_before = mgr.total_mounts()
+    let children_before = view_root_children(app, mgr)
+    match mgr.begin_interaction(write, 2080, InteractionSessionKind.ImeComposition) {
+        Ok(_) => assert_msg(false, "ZERO_OFF_MUST_ERR"),
+        Err(e) => assert_msg(is_retention_budget_exceeded(e), "ZERO_OFF_ERR_KIND"),
+    }
+    assert_msg(!mgr.is_item_mounted(2080), "ZERO_OFF_NOT_MOUNTED")
+    assert_msg(mgr.item_owner(2080).is_none(), "ZERO_OFF_NO_OWNER")
+    assert_msg(mgr.mounted_count() == mounted_before, "ZERO_OFF_MOUNTED_UNCHANGED")
+    assert_msg(mgr.total_mounts() == total_mounts_before, "ZERO_OFF_TOTAL_MOUNTS_UNCHANGED")
+    assert_msg(write.active_owners() == owners_before, "ZERO_OFF_NO_OWNER_LEAK")
+    assert_msg(view_root_children(app, mgr) == children_before, "ZERO_OFF_NO_SCOPE_LEAK")
+
+    // Even if visible item 2000 scrolls off-screen before reconcile, refreshing it as off-screen
+    // must not violate max_retained_offscreen == 0.
+    let _ = vlist.scroll_by_wheel(3000.0)
+    match mgr.begin_interaction(write, 2000, InteractionSessionKind.KeyboardFocus) {
+        Ok(_) => assert_msg(false, "ZERO_TRANSITION_OFF_MUST_ERR"),
+        Err(e) => assert_msg(is_retention_budget_exceeded(e), "ZERO_TRANSITION_OFF_ERR_KIND"),
+    }
+    assert_msg(mgr.item_hold_mask(2000) == HOLD_POINTER_CAPTURE, "ZERO_TRANSITION_MASK_UNCHANGED")
+
+    assert_msg(mgr.shutdown_views(write).is_ok(), "ZERO_SHUTDOWN")
+    mgr.destroy()
+    vlist.destroy()
+    assert_msg(app.close(doc_scope), "ZERO_CLOSE_DOC")
+    assert_msg(app.retire(doc_scope).is_ok(), "ZERO_RETIRE_DOC")
+}
+
+@io
+fn test_scroll_before_reconcile_budget_coherence(mut write: WriteCtx, app: AppScopes) -> void {
+    // Subcase 1: Held visible items scroll off-screen before reconcile -> must count toward live budget.
+    let doc1 = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist1 = VariableVirtualList.create(
+        200,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    let mut i: i64 = 0
+    while i < 200 {
+        vlist1.set_item_key(i, builtin.lossy_to[u64](3000 + i))
+        i = i + 1
+    }
+    let mgr1 = ViewportSessionManager.create(app, doc1, write, vlist1, 2) catch { assert(false); return }
+    let _ = mgr1.reconcile(write) catch { assert(false); return }
+    assert_msg(mgr1.begin_interaction(write, 3000, InteractionSessionKind.ImeComposition).is_ok(), "SCROLL_HOLD_1")
+    assert_msg(mgr1.begin_interaction(write, 3001, InteractionSessionKind.PointerCapture).is_ok(), "SCROLL_HOLD_2")
+    let _ = vlist1.scroll_by_wheel(6000.0)
+
+    let owners_b1 = write.active_owners()
+    let mounted_b1 = mgr1.mounted_count()
+    let total_b1 = mgr1.total_mounts()
+    let children_b1 = view_root_children(app, mgr1)
+    match mgr1.begin_interaction(write, 3150, InteractionSessionKind.DragSelection) {
+        Ok(_) => assert_msg(false, "SCROLL_BREACH_MUST_ERR"),
+        Err(e) => assert_msg(is_retention_budget_exceeded(e), "SCROLL_BREACH_ERR_KIND"),
+    }
+    assert_msg(!mgr1.is_item_mounted(3150), "SCROLL_BREACH_NOT_MOUNTED")
+    assert_msg(mgr1.mounted_count() == mounted_b1, "SCROLL_BREACH_MOUNTED_UNCHANGED")
+    assert_msg(mgr1.total_mounts() == total_b1, "SCROLL_BREACH_TOTAL_UNCHANGED")
+    assert_msg(write.active_owners() == owners_b1, "SCROLL_BREACH_NO_OWNER_LEAK")
+    assert_msg(view_root_children(app, mgr1) == children_b1, "SCROLL_BREACH_NO_SCOPE_LEAK")
+
+    // Mounted transient item (hold_mask == 0) that scrolled off-screen before reconcile also cannot bypass cap.
+    match mgr1.begin_interaction(write, 3002, InteractionSessionKind.KeyboardFocus) {
+        Ok(_) => assert_msg(false, "SCROLL_TRANSIENT_MUST_ERR"),
+        Err(e) => assert_msg(is_retention_budget_exceeded(e), "SCROLL_TRANSIENT_ERR_KIND"),
+    }
+    assert_msg(mgr1.item_hold_mask(3002) == 0, "SCROLL_TRANSIENT_MASK_UNCHANGED")
+
+    assert_msg(mgr1.shutdown_views(write).is_ok(), "SCROLL1_SHUTDOWN")
+    mgr1.destroy()
+    vlist1.destroy()
+    assert_msg(app.close(doc1), "SCROLL1_CLOSE")
+    assert_msg(app.retire(doc1).is_ok(), "SCROLL1_RETIRE")
+
+    // Subcase 2: Off-screen retained item scrolls INTO viewport before reconcile -> frees off-screen slot.
+    let doc2 = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist2 = VariableVirtualList.create(
+        200,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    i = 0
+    while i < 200 {
+        vlist2.set_item_key(i, builtin.lossy_to[u64](4000 + i))
+        i = i + 1
+    }
+    let mgr2 = ViewportSessionManager.create(app, doc2, write, vlist2, 1) catch { assert(false); return }
+    let _ = mgr2.reconcile(write) catch { assert(false); return }
+    assert_msg(mgr2.begin_interaction(write, 4100, InteractionSessionKind.KeyboardFocus).is_ok(), "SCROLL_IN_OFF_1")
+    // Scroll item 4100 (index 100, y = 6000.0) into the live visible range without calling reconcile.
+    let _ = vlist2.scroll_by_wheel(6000.0)
+    assert_msg(mgr2.begin_interaction(write, 4180, InteractionSessionKind.DragSelection).is_ok(), "SCROLL_IN_NEW_OFF_OK")
+    assert_msg(mgr2.is_item_mounted(4180), "SCROLL_IN_4180_MOUNTED")
+
+    assert_msg(mgr2.shutdown_views(write).is_ok(), "SCROLL2_SHUTDOWN")
+    mgr2.destroy()
+    vlist2.destroy()
+    assert_msg(app.close(doc2), "SCROLL2_CLOSE")
+    assert_msg(app.retire(doc2).is_ok(), "SCROLL2_RETIRE")
+
+    // Subcase 3: Already-held visible item scrolls off-screen before reconcile and refreshes itself.
+    let doc3 = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let vlist3 = VariableVirtualList.create(
+        200,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll(0.0),
+    )
+    i = 0
+    while i < 200 {
+        vlist3.set_item_key(i, builtin.lossy_to[u64](5000 + i))
+        i = i + 1
+    }
+    let mgr3 = ViewportSessionManager.create(app, doc3, write, vlist3, 1) catch { assert(false); return }
+    let _ = mgr3.reconcile(write) catch { assert(false); return }
+    assert_msg(mgr3.begin_interaction(write, 5100, InteractionSessionKind.KeyboardFocus).is_ok(), "SCROLL_SELF_OFF_1")
+    assert_msg(mgr3.begin_interaction(write, 5000, InteractionSessionKind.ImeComposition).is_ok(), "SCROLL_SELF_VIS_1")
+    let _ = vlist3.scroll_by_wheel(3000.0)
+    let mounted_b3 = mgr3.mounted_count()
+    let total_b3 = mgr3.total_mounts()
+    assert_msg(mgr3.begin_interaction(write, 5000, InteractionSessionKind.ImeComposition).is_ok(), "SCROLL_SELF_REFRESH_OK")
+    assert_msg(mgr3.mounted_count() == mounted_b3, "SCROLL_SELF_MOUNTED_UNCHANGED")
+    assert_msg(mgr3.total_mounts() == total_b3, "SCROLL_SELF_TOTAL_UNCHANGED")
+
+    assert_msg(mgr3.shutdown_views(write).is_ok(), "SCROLL3_SHUTDOWN")
+    mgr3.destroy()
+    vlist3.destroy()
+    assert_msg(app.close(doc3), "SCROLL3_CLOSE")
+    assert_msg(app.retire(doc3).is_ok(), "SCROLL3_RETIRE")
+}
+
+@io
+fn run_all() -> void {
+    test_chunk_input_validation()
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        test_offscreen_budget_enforcement(write, app)
+        test_zero_offscreen_budget_and_visible_unmounted(write, app)
+        test_scroll_before_reconcile_budget_coherence(write, app)
+    })
+    graph.destroy()
+    assert_msg(app.close(app.root()), "ROOT_CLOSE")
+    assert_msg(app.retire(app.root()).is_ok(), "ROOT_RETIRE")
+    app.destroy()
+    println("test_r19_e_viewport_budget PASS")
+}
+
+@io
+fn main() -> void {
+    run_all()
+}
+
+@test("viewport chunk input validation rejects NaN, Inf, and <= 1.0 heights")
+fn test_viewport_chunk_validation_case() -> void {
+    test_chunk_input_validation()
+}
+
+@test("viewport begin_interaction enforces offscreen retention budget without leaks")
+@io
+fn test_viewport_offscreen_budget_case() -> void {
+    run_all()
+}
