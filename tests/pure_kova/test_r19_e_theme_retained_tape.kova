@@ -1,0 +1,411 @@
+//! Regression suite for PR-01 (`r19-e`): Theme-aware retained recording baking.
+//!
+//! Verifies that:
+//! 1. `RetainedRecordingArena.compose_shared_surface_tape_for_theme(..., palette)` resolves
+//!    semantic `ColorToken` ops for ALL composed subtrees against the active `ThemePalette`
+//!    (`Light` vs `Dark`) without re-committing or re-recording, producing distinct token RGBA;
+//! 2. Unthemed `RetainedRecordingArena.compose_shared_surface_tape(...)` remains compatible and
+//!    defaults explicitly to `ThemePalette.Light`;
+//! 3. Live `PaintSlot` fast mutations and damage bounds continue to work identically alongside
+//!    theme-aware baking;
+//! 4. `DrawnComponentStore.bake_retained_tape_for_theme_into` and
+//!    `DrawnComponentInstance.bake_retained_tape_for_theme_into` resolve the same retained
+//!    `PaintRecording` against `Light` vs `Dark` palettes without re-running `paint_stage`,
+//!    while preserving unthemed `Light` defaults and tape ownership.
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.infra.render.tape.{
+    OP_FILL_COLOR,
+    tape_read_u32_slice,
+}
+import x.ui.{
+    ColorToken,
+    ReactiveGraph,
+    SurfaceRect,
+    ThemePalette,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_PAINT,
+    DrawnComponentInstance,
+    DrawnComponentSpec,
+    DrawnComponentStore,
+    DrawnStage,
+    ViewportSizingMode,
+}
+import x.ui.hybrid.{Extent}
+import x.ui.paint.{
+    Paint,
+    Painter,
+    rgba8_to_channels,
+}
+import x.ui.retained_recording.{
+    RetainedRecordingArena,
+    SubtreePlacement,
+}
+import x.ui.theme.{ThemeContext}
+
+struct ThemeCardProps {
+    pub width: i32 = 240,
+    pub height: i32 = 120,
+}
+
+struct ThemeCardDomain {
+    pub tag: u64 = 0,
+}
+
+struct ThemeCardLayout {
+    pub w: i32 = 240,
+    pub h: i32 = 120,
+}
+
+fn approx_eq(a: f32, b: f32) -> bool {
+    let d = a - b
+    return d > -0.002 && d < 0.002
+}
+
+fn rgba_matches(r: f32, g: f32, b: f32, a: f32, expected_rgba8: u32) -> bool {
+    let (er, eg, eb, ea) = rgba8_to_channels(expected_rgba8)
+    return approx_eq(r, er) && approx_eq(g, eg) && approx_eq(b, eb) && approx_eq(a, ea)
+}
+
+/// Extracts up to the first 3 `OP_FILL_COLOR` RGBA tuples and checks that no symbolic
+/// `anim_mask` or unresolved token flags remain in the baked tape.
+fn collect_fill_colors(tape: []u8) -> (u32, u32, [3][4]f32) {
+    let n = tape.len()
+    let mut pos: i64 = 0
+    let mut count: u32 = 0
+    let mut anim_masks_seen: u32 = 0
+    let mut colors: [3][4]f32 = [
+        [-1.0, -1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0, -1.0],
+    ]
+    while pos + 4 <= n {
+        let hdr = tape_read_u32_slice(tape, pos) catch { break }
+        let opcode = hdr & 255
+        let argc = (hdr >> 8) & 255
+        let anim_mask = (hdr >> 16) & 255
+        pos = pos + 4
+        if anim_mask != 0 {
+            anim_masks_seen = anim_masks_seen + 1
+        }
+        if opcode == OP_FILL_COLOR && argc == 4 && pos + 16 <= n {
+            if count < 3 {
+                let idx = builtin.to[i64](count)
+                let wr = tape_read_u32_slice(tape, pos) catch { 0 }
+                let wg = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+                let wb = tape_read_u32_slice(tape, pos + 8) catch { 0 }
+                let wa = tape_read_u32_slice(tape, pos + 12) catch { 0 }
+                colors[idx][0] = builtin.bitcast[f32](wr)
+                colors[idx][1] = builtin.bitcast[f32](wg)
+                colors[idx][2] = builtin.bitcast[f32](wb)
+                colors[idx][3] = builtin.bitcast[f32](wa)
+            }
+            count = count + 1
+        }
+        pos = pos + builtin.to[i64](argc) * 4
+        if opcode == 26 && pos + 8 <= n {
+            let tlen = tape_read_u32_slice(tape, pos) catch { 0 }
+            let flen = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            pos = pos + 8 + builtin.to[i64](tlen) + builtin.to[i64](flen)
+        } else if opcode == 28 && pos + 8 <= n {
+            let bw = tape_read_u32_slice(tape, pos) catch { 0 }
+            let bh = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            pos = pos + 8 + builtin.to[i64](bw) * builtin.to[i64](bh) * 4
+        }
+    }
+    return (count, anim_masks_seen, colors)
+}
+
+fn verify_arena_theme_composition() -> void {
+    let arena = RetainedRecordingArena.create()
+    let light_theme = ThemeContext.with_palette(ThemePalette.Light)
+    let dark_theme = ThemeContext.with_palette(ThemePalette.Dark)
+    let light_surface = light_theme.resolve_token(ColorToken.Surface)
+    let dark_surface = dark_theme.resolve_token(ColorToken.Surface)
+    let light_fg = light_theme.resolve_token(ColorToken.FgPrimary)
+    let dark_fg = dark_theme.resolve_token(ColorToken.FgPrimary)
+    assert_msg(light_surface != dark_surface, "R19E_DISTINCT_SURFACE_TOKEN")
+    assert_msg(light_fg != dark_fg, "R19E_DISTINCT_FG_TOKEN")
+
+    // Parent subtree (key = 100): painted with semantic ColorToken.Surface
+    let mut p_root = Painter.create(640.0, 480.0) catch { assert(false); return }
+    p_root.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 }, Paint.fill_token(ColorToken.Surface))
+    let rec_root = p_root.finish() catch { assert(false); return }
+    assert_msg(arena.commit_subtree(100, move rec_root) == 1, "R19E_ARENA_ROOT_COMMIT")
+
+    // Child subtree (key = 200): painted with semantic ColorToken.FgPrimary + animated RGBA slot
+    let mut p_child = Painter.create(200.0, 80.0) catch { assert(false); return }
+    let (sr, sg, sb, sa) = p_child.alloc_rgba_slots(0x38bdf8ff) catch { assert(false); return }
+    p_child.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 200.0, h: 80.0 }, Paint.fill_token(ColorToken.FgPrimary))
+    p_child.draw_rect_slot_rgba(SurfaceRect { x: 8.0, y: 8.0, w: 4.0, h: 20.0 }, sr, sg, sb, sa)
+    let rec_child = p_child.finish() catch { assert(false); return }
+    assert_msg(arena.commit_subtree(200, move rec_child) == 1, "R19E_ARENA_CHILD_COMMIT")
+
+    let v_rgba = arena.bind_rgba_slot(
+        200,
+        sr,
+        sg,
+        sb,
+        sa,
+        SurfaceRect { x: 8.0, y: 8.0, w: 4.0, h: 20.0 },
+    ) catch { assert(false); return }
+    let dmg = arena.mutate_rgba_slot(v_rgba, 0x22c55e80) catch { assert(false); return }
+    assert_msg(dmg.x == 8.0 && dmg.w == 4.0 && dmg.h == 20.0, "R19E_ARENA_SLOT_DMG")
+
+    let placements: [2]SubtreePlacement = [
+        SubtreePlacement { subtree_key: 100, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+        SubtreePlacement {
+            subtree_key: 200,
+            offset_x: 24.0,
+            offset_y: 32.0,
+            clip_rect: Some(SurfaceRect { x: 24.0, y: 32.0, w: 200.0, h: 80.0 }),
+        },
+    ]
+
+    let mut light_tape = arena.compose_shared_surface_tape_for_theme(placements[0..2], ThemePalette.Light) catch {
+        assert(false)
+        return
+    }
+    let mut dark_tape = arena.compose_shared_surface_tape_for_theme(placements[0..2], ThemePalette.Dark) catch {
+        assert(false)
+        return
+    }
+    let mut default_tape = arena.compose_shared_surface_tape(placements[0..2]) catch {
+        assert(false)
+        return
+    }
+
+    // Zero re-commits: same retained recordings baked under both palettes.
+    assert_msg(arena.stats().total_commits == 2, "R19E_ARENA_NO_RECOMMIT")
+    assert_msg(arena.stats().shared_surface_compositions == 3, "R19E_ARENA_COMPOSE_COUNT_3")
+
+    let (lc, l_anim, l_cols) = collect_fill_colors(light_tape.as_slice())
+    let (dc, d_anim, d_cols) = collect_fill_colors(dark_tape.as_slice())
+    let (defc, def_anim, def_cols) = collect_fill_colors(default_tape.as_slice())
+    assert_msg(lc == 3 && dc == 3 && defc == 3, "R19E_ARENA_THREE_FILLS")
+    assert_msg(l_anim == 0 && d_anim == 0 && def_anim == 0, "R19E_ARENA_ALL_SLOTS_RESOLVED")
+
+    // Parent subtree (index 0) and child subtree (index 1) MUST both follow the requested palette.
+    assert_msg(rgba_matches(l_cols[0][0], l_cols[0][1], l_cols[0][2], l_cols[0][3], light_surface), "R19E_ARENA_LIGHT_ROOT")
+    assert_msg(rgba_matches(l_cols[1][0], l_cols[1][1], l_cols[1][2], l_cols[1][3], light_fg), "R19E_ARENA_LIGHT_CHILD")
+    assert_msg(rgba_matches(d_cols[0][0], d_cols[0][1], d_cols[0][2], d_cols[0][3], dark_surface), "R19E_ARENA_DARK_ROOT")
+    assert_msg(rgba_matches(d_cols[1][0], d_cols[1][1], d_cols[1][2], d_cols[1][3], dark_fg), "R19E_ARENA_DARK_CHILD")
+
+    // Light and Dark token RGBA must differ for both subtrees (Dark never falls back to Light).
+    assert_msg(!rgba_matches(d_cols[0][0], d_cols[0][1], d_cols[0][2], d_cols[0][3], light_surface), "R19E_ARENA_DARK_ROOT_DIFFERS")
+    assert_msg(!rgba_matches(d_cols[1][0], d_cols[1][1], d_cols[1][2], d_cols[1][3], light_fg), "R19E_ARENA_DARK_CHILD_DIFFERS")
+
+    // Unthemed compose_shared_surface_tape keeps Light default.
+    assert_msg(rgba_matches(def_cols[0][0], def_cols[0][1], def_cols[0][2], def_cols[0][3], light_surface), "R19E_ARENA_DEFAULT_LIGHT_ROOT")
+    assert_msg(rgba_matches(def_cols[1][0], def_cols[1][1], def_cols[1][2], def_cols[1][3], light_fg), "R19E_ARENA_DEFAULT_LIGHT_CHILD")
+
+    // Animated RGBA slot (index 2) retains its mutated live value under both Light and Dark palettes.
+    assert_msg(rgba_matches(l_cols[2][0], l_cols[2][1], l_cols[2][2], l_cols[2][3], 0x22c55e80), "R19E_ARENA_SLOT_LIGHT")
+    assert_msg(rgba_matches(d_cols[2][0], d_cols[2][1], d_cols[2][2], d_cols[2][3], 0x22c55e80), "R19E_ARENA_SLOT_DARK")
+
+    // Missing subtree still fails cleanly on themed compose.
+    let missing_pl: [1]SubtreePlacement = [
+        SubtreePlacement { subtree_key: 999, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    assert_msg(arena.compose_shared_surface_tape_for_theme(missing_pl[0..1], ThemePalette.Dark).is_err(), "R19E_ARENA_MISSING_ERR")
+
+    light_tape.drop()
+    dark_tape.drop()
+    default_tape.drop()
+    arena.destroy()
+}
+
+fn build_theme_card_spec() -> DrawnComponentSpec[ThemeCardProps, ThemeCardDomain, ThemeCardLayout] {
+    return DrawnComponentSpec[ThemeCardProps, ThemeCardDomain, ThemeCardLayout] {
+        sizing_mode: ViewportSizingMode.FixedExternalViewport,
+        init_domain: |_p: ThemeCardProps| ThemeCardDomain { tag: 1 },
+        init_layout_cache: || ThemeCardLayout { w: 240, h: 120 },
+        on_props_updated: |_old: ThemeCardProps, _new: ThemeCardProps, dom: ThemeCardDomain| (dom, DRAWN_DIRTY_PAINT),
+        measure_external: |stage: DrawnStage, p: ThemeCardProps, _dom: ThemeCardDomain, _limit: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(Extent { width: p.width, height: p.height }))
+        },
+        layout_internal: |stage: DrawnStage, _p: ThemeCardProps, _dom: ThemeCardDomain, bounds: Extent, _prev: ThemeCardLayout| {
+            let deps = stage.record()
+            return (move deps, Ok(ThemeCardLayout { w: bounds.width, h: bounds.height }))
+        },
+        paint_stage: |stage: DrawnStage, _p: ThemeCardProps, _dom: ThemeCardDomain, lc: ThemeCardLayout, _ext: Extent, mut painter: Painter| {
+            let deps = stage.record()
+            painter.draw_rect(
+                SurfaceRect { x: 0.0, y: 0.0, w: builtin.lossy_to[f32](lc.w), h: builtin.lossy_to[f32](lc.h) },
+                Paint.fill_token(ColorToken.SurfaceCard),
+            )
+            painter.draw_rect(
+                SurfaceRect { x: 12.0, y: 12.0, w: 60.0, h: 16.0 },
+                Paint.fill_token(ColorToken.FgPrimary),
+            )
+            return (move deps, Ok(move painter))
+        },
+        project_semantics: |stage: DrawnStage, _p: ThemeCardProps, _dom: ThemeCardDomain, _lc: ThemeCardLayout, _ext: Extent| {
+            let deps = stage.record()
+            let nodes = Vec[VirtualAccessNode].new()
+            return (move deps, Ok(move nodes))
+        },
+        compute_ime_geometry: |stage: DrawnStage, _p: ThemeCardProps, _dom: ThemeCardDomain, _lc: ThemeCardLayout, _ext: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }))
+        },
+        on_unmount: None,
+    }
+}
+
+fn verify_drawn_component_store_and_instance_theme_bake(mut write: WriteCtx, app: AppScopes) -> void {
+    let page_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let owners_baseline = write.active_owners()
+
+    let light_theme = ThemeContext.with_palette(ThemePalette.Light)
+    let dark_theme = ThemeContext.with_palette(ThemePalette.Dark)
+    let light_card = light_theme.resolve_token(ColorToken.SurfaceCard)
+    let dark_card = dark_theme.resolve_token(ColorToken.SurfaceCard)
+    let light_fg = light_theme.resolve_token(ColorToken.FgPrimary)
+    let dark_fg = dark_theme.resolve_token(ColorToken.FgPrimary)
+    assert_msg(light_card != dark_card, "R19E_DISTINCT_CARD_TOKEN")
+
+    // 1. DrawnComponentStore themed & unthemed bake
+    let mut store = DrawnComponentStore[ThemeCardProps, ThemeCardDomain, ThemeCardLayout].new()
+    let id = store.mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("r19e-store-card"),
+        1,
+        ThemeCardProps { width: 240, height: 120 },
+        build_theme_card_spec(),
+    ) catch { assert(false); return }
+
+    let _ = store.begin_frame_barrier(id, write, 1) catch { assert(false); return }
+    let ext = store.run_measure(id, write, Extent { width: 240, height: 120 }) catch { assert(false); return }
+    assert_msg(store.run_place_and_internal_layout(id, write, ext).is_ok(), "R19E_STORE_PLACE")
+    let tape_len = store.run_paint(id, write) catch { assert(false); return }
+    assert_msg(tape_len > 0, "R19E_STORE_PAINT_OK")
+    let st_before = store.stats(id) ?? { assert(false); return }
+    assert_msg(st_before.paint_runs == 1, "R19E_STORE_PAINT_RUNS_1")
+
+    let mut store_light = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut store_dark = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut store_default = Bytes.try_with_capacity(256) catch { assert(false); return }
+
+    assert_msg(
+        store.bake_retained_tape_for_theme_into(id, mut store_light, 0.0, 0.0, None, ThemePalette.Light).is_ok(),
+        "R19E_STORE_BAKE_LIGHT",
+    )
+    assert_msg(
+        store.bake_retained_tape_for_theme_into(id, mut store_dark, 0.0, 0.0, None, ThemePalette.Dark).is_ok(),
+        "R19E_STORE_BAKE_DARK",
+    )
+    assert_msg(
+        store.bake_retained_tape_into(id, mut store_default, 0.0, 0.0, None).is_ok(),
+        "R19E_STORE_BAKE_DEFAULT",
+    )
+
+    // paint_stage must NOT have re-run; retained recording ownership must stay intact.
+    let st_after = store.stats(id) ?? { assert(false); return }
+    assert_msg(st_after.paint_runs == 1 && st_after.retained_tape_bytes == tape_len, "R19E_STORE_ZERO_REPAINT_AND_OWNERSHIP")
+
+    let (slc, _, sl_cols) = collect_fill_colors(store_light.as_slice())
+    let (sdc, _, sd_cols) = collect_fill_colors(store_dark.as_slice())
+    let (sdefc, _, sdef_cols) = collect_fill_colors(store_default.as_slice())
+    assert_msg(slc == 2 && sdc == 2 && sdefc == 2, "R19E_STORE_TWO_FILLS")
+    assert_msg(rgba_matches(sl_cols[0][0], sl_cols[0][1], sl_cols[0][2], sl_cols[0][3], light_card), "R19E_STORE_LIGHT_CARD")
+    assert_msg(rgba_matches(sl_cols[1][0], sl_cols[1][1], sl_cols[1][2], sl_cols[1][3], light_fg), "R19E_STORE_LIGHT_FG")
+    assert_msg(rgba_matches(sd_cols[0][0], sd_cols[0][1], sd_cols[0][2], sd_cols[0][3], dark_card), "R19E_STORE_DARK_CARD")
+    assert_msg(rgba_matches(sd_cols[1][0], sd_cols[1][1], sd_cols[1][2], sd_cols[1][3], dark_fg), "R19E_STORE_DARK_FG")
+    assert_msg(!rgba_matches(sd_cols[0][0], sd_cols[0][1], sd_cols[0][2], sd_cols[0][3], light_card), "R19E_STORE_DARK_DIFFERS")
+    assert_msg(rgba_matches(sdef_cols[0][0], sdef_cols[0][1], sdef_cols[0][2], sdef_cols[0][3], light_card), "R19E_STORE_DEFAULT_LIGHT")
+
+    store_light.drop()
+    store_dark.drop()
+    store_default.drop()
+
+    assert_msg(store.unmount(id, write).is_ok(), "R19E_STORE_UNMOUNT")
+    let mut after_unmount = Bytes.try_with_capacity(64) catch { assert(false); return }
+    assert_msg(
+        store.bake_retained_tape_for_theme_into(id, mut after_unmount, 0.0, 0.0, None, ThemePalette.Dark).is_err(),
+        "R19E_STORE_UNMOUNTED_ERR",
+    )
+    after_unmount.drop()
+    store.destroy()
+
+    // 2. DrawnComponentInstance facade themed & unthemed bake
+    let mut inst = DrawnComponentInstance[ThemeCardProps, ThemeCardDomain, ThemeCardLayout].mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("r19e-inst-card"),
+        1,
+        ThemeCardProps { width: 240, height: 120 },
+        build_theme_card_spec(),
+    ) catch { assert(false); return }
+
+    let _ = inst.begin_frame_barrier(write, 1) catch { assert(false); return }
+    let inst_ext = inst.run_measure(write, Extent { width: 240, height: 120 }) catch { assert(false); return }
+    assert_msg(inst.run_place_and_internal_layout(write, inst_ext).is_ok(), "R19E_INST_PLACE")
+    let inst_tape_len = inst.run_paint(write) catch { assert(false); return }
+    assert_msg(inst_tape_len > 0 && inst.stats().paint_runs == 1, "R19E_INST_PAINT_1")
+
+    let mut inst_light = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut inst_dark = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut inst_default = Bytes.try_with_capacity(256) catch { assert(false); return }
+
+    assert_msg(
+        inst.bake_retained_tape_for_theme_into(mut inst_light, 4.0, 8.0, None, ThemePalette.Light).is_ok(),
+        "R19E_INST_BAKE_LIGHT",
+    )
+    assert_msg(
+        inst.bake_retained_tape_for_theme_into(mut inst_dark, 4.0, 8.0, None, ThemePalette.Dark).is_ok(),
+        "R19E_INST_BAKE_DARK",
+    )
+    assert_msg(
+        inst.bake_retained_tape_into(mut inst_default, 4.0, 8.0, None).is_ok(),
+        "R19E_INST_BAKE_DEFAULT",
+    )
+    assert_msg(inst.stats().paint_runs == 1, "R19E_INST_ZERO_REPAINT")
+
+    let (ilc, _, il_cols) = collect_fill_colors(inst_light.as_slice())
+    let (idc, _, id_cols) = collect_fill_colors(inst_dark.as_slice())
+    let (idefc, _, idef_cols) = collect_fill_colors(inst_default.as_slice())
+    assert_msg(ilc == 2 && idc == 2 && idefc == 2, "R19E_INST_TWO_FILLS")
+    assert_msg(rgba_matches(il_cols[0][0], il_cols[0][1], il_cols[0][2], il_cols[0][3], light_card), "R19E_INST_LIGHT_CARD")
+    assert_msg(rgba_matches(id_cols[0][0], id_cols[0][1], id_cols[0][2], id_cols[0][3], dark_card), "R19E_INST_DARK_CARD")
+    assert_msg(rgba_matches(id_cols[1][0], id_cols[1][1], id_cols[1][2], id_cols[1][3], dark_fg), "R19E_INST_DARK_FG")
+    assert_msg(!rgba_matches(id_cols[0][0], id_cols[0][1], id_cols[0][2], id_cols[0][3], light_card), "R19E_INST_DARK_DIFFERS")
+    assert_msg(rgba_matches(idef_cols[0][0], idef_cols[0][1], idef_cols[0][2], idef_cols[0][3], light_card), "R19E_INST_DEFAULT_LIGHT")
+
+    inst_light.drop()
+    inst_dark.drop()
+    inst_default.drop()
+
+    assert_msg(inst.unmount(write).is_ok(), "R19E_INST_UNMOUNT")
+    inst.destroy()
+
+    assert_msg(write.active_owners() == owners_baseline, "R19E_ZERO_OWNER_LEAK")
+    assert_msg(app.close(page_scope), "R19E_CLOSE_PAGE")
+    assert_msg(app.retire(page_scope).is_ok(), "R19E_RETIRE_PAGE")
+}
+
+fn main() -> void {
+    verify_arena_theme_composition()
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| {
+        verify_drawn_component_store_and_instance_theme_bake(w, app)
+    })
+    graph.destroy()
+    assert_msg(app.close(app.root()), "R19E_CLOSE_ROOT")
+    assert_msg(app.retire(app.root()).is_ok(), "R19E_RETIRE_ROOT")
+    app.destroy()
+    println("r19_e_theme_retained_tape PASS (PR-01)")
+}
