@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#ifdef _WIN32
+#include <thread>
+#endif
 
 extern "C" {
 struct kova_raw_win32_display_c_t {
@@ -39,6 +42,8 @@ size_t kova_desktop_shell_test_normalize_displays(
     size_t raw_count,
     kova_display_metrics_c_t* out_displays,
     size_t capacity);
+int32_t kova_desktop_shell_start_appearance_watch(void (*cb)(uint32_t, void*), void* user_data);
+void kova_desktop_shell_stop_appearance_watch(void);
 }
 
 namespace {
@@ -91,5 +96,11 @@ void test_invalid_work_area_falls_back_to_monitor() {
 int main() {
     test_primary_one_x_secondary_two_x();
     test_invalid_work_area_falls_back_to_monitor();
+#ifdef _WIN32
+    auto noop = +[](uint32_t, void*) { kova_desktop_shell_stop_appearance_watch(); };
+    std::thread t1([&]() { for (int i = 0; i < 100; ++i) { kova_desktop_shell_start_appearance_watch(noop, nullptr); kova_desktop_shell_stop_appearance_watch(); } });
+    std::thread t2([&]() { for (int i = 0; i < 100; ++i) { kova_desktop_shell_start_appearance_watch(noop, nullptr); kova_desktop_shell_stop_appearance_watch(); } });
+    t1.join(); t2.join(); kova_desktop_shell_stop_appearance_watch();
+#endif
     return 0;
 }

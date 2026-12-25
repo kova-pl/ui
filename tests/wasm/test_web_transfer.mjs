@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
     bindDragSource, bindDropTarget, createTransferImports, createWebTransfer,
-    decodeTransfer, DropPhase, encodeTransfer,
+    decodeTransfer, DropPhase, encodeTransfer, readClipboardDataTransfer, TransferErrorCode,
 } from "../../web/runtime/web_transfer.mjs";
 
 const fromText = text => new TextEncoder().encode(text);
@@ -382,4 +382,63 @@ assert.equal(source.draggable, false);
     assert.deepEqual(dropEvents[1].items, [new Map([["image/jpeg", Uint8Array.of(255, 216, 0)]])]);
     assert.equal(errors.length, 0);
     unbind();
+}
+
+// FINDING-3: O(1) size prechecks in readClipboardDataTransfer and createWebTransfer.readClipboard(limitBytes).
+{
+    let blobReads = 0;
+    const oversizedBlob = {
+        size: 16 * 1024 * 1024,
+        async arrayBuffer() {
+            blobReads += 1;
+            return new ArrayBuffer(16 * 1024 * 1024);
+        },
+    };
+    const boundedTransfer = createWebTransfer({
+        clipboard: {
+            async read() {
+                return [{
+                    types: ["text/plain"],
+                    async getType() { return oversizedBlob; },
+                }];
+            },
+        },
+    });
+    await assert.rejects(() => boundedTransfer.readClipboard(4096), RangeError);
+    assert.equal(blobReads, 0);
+
+    const readTextTransfer = createWebTransfer({
+        clipboard: {
+            async readText() { return "a".repeat(5000); },
+        },
+    });
+    await assert.rejects(() => readTextTransfer.readClipboard(4096), RangeError);
+
+    const oversizedTextData = {
+        types: ["text/plain"],
+        getData(mime) { return mime === "text/plain" ? "z".repeat(2048) : ""; },
+    };
+    const syncTextRes = readClipboardDataTransfer(oversizedTextData, 1024);
+    assert.equal(syncTextRes.ok, false);
+    assert.equal(syncTextRes.error, "ExceedsLimit");
+    assert.equal(syncTextRes.code, TransferErrorCode.ExceedsLimit);
+}
+
+// ISSUE-1 regression: truncated/corrupted KVT1 webEnvelope within limit falls back to standard MIME.
+{
+    const truncatedWire = encodeTransfer([new Map([["text/plain", fromText("inner")]])]).slice(0, -2);
+    const fallbackText = "fallback-plain-text";
+    const corruptedTransfer = createWebTransfer({
+        clipboard: {
+            async read() {
+                return [new ClipboardItem({
+                    [webEnvelope]: new Blob([truncatedWire], {type: "application/x-kova-transfer-v1"}),
+                    "text/plain": new Blob([fromText(fallbackText)], {type: "text/plain"}),
+                })];
+            },
+        },
+        ClipboardItem,
+    });
+    const res = await corruptedTransfer.readClipboard(65536);
+    assert.deepEqual(res, [new Map([["text/plain", fromText(fallbackText)]])]);
 }

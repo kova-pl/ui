@@ -12,7 +12,7 @@
 package x.ui.store.snapshot_signal
 
 import std.bytes.bytesize.{ByteSize}
-import std.collections.{Vec}
+import std.collections.{Deque, Vec}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import x.ui.{
     OwnerHandle,
@@ -178,7 +178,7 @@ struct SnapshotSignalState[S] {
 }
 
 struct SnapshotSignalInner[D] {
-    ring: Vec[DeltaEnvelope[D]],
+    ring: Deque[DeltaEnvelope[D]],
     consumers: Vec[SnapshotConsumerSlot],
 }
 
@@ -351,7 +351,7 @@ impl[S, D] SnapshotSignal[S, D] {
             })
         }
         let inner = SnapshotInnerCell[D].new(arena, SnapshotSignalInner[D] {
-            ring: Vec[DeltaEnvelope[D]].new(),
+            ring: Deque[DeltaEnvelope[D]].new(),
             consumers: Vec[SnapshotConsumerSlot].new(),
         })
         return SnapshotSignal[S, D] {
@@ -616,8 +616,8 @@ impl[D] SnapshotSignalInner[D] {
         }
         let r_len = self.ring.len()
         let cur_ep = state.current_epoch
-        let oldest = if r_len > 0 {
-            self.ring.index_get(0).from_epoch
+        let oldest = if let Some(front_view) = self.ring.front() {
+            front_view[0].from_epoch
         } else {
             cur_ep
         }
@@ -699,7 +699,7 @@ impl[D] SnapshotSignalInner[D] {
             st.last_jumbo_epoch = next_epoch
             st.last_evict_was_bytes = true
         } else {
-            self.ring.push(DeltaEnvelope[D] {
+            self.ring.push_back(DeltaEnvelope[D] {
                 from_epoch: prev_epoch,
                 to_epoch: next_epoch,
                 approx_bytes: approx_bytes,
@@ -710,7 +710,7 @@ impl[D] SnapshotSignalInner[D] {
             let max_cnt = builtin.to[i64](st.max_deltas)
             while self.ring.len() > max_cnt || st.buffered_bytes > max_b {
                 let over_bytes = st.buffered_bytes > max_b
-                if let Some(evicted) = self.ring.remove(0) {
+                if let Some(evicted) = self.ring.pop_front() {
                     let ev_b = builtin.to[u64](evicted.approx_bytes)
                     st.buffered_bytes = if st.buffered_bytes >= ev_b { st.buffered_bytes - ev_b } else { 0 }
                     st.last_evict_was_bytes = over_bytes
@@ -767,7 +767,13 @@ impl[D] SnapshotSignalInner[D] {
 
         let r_len = self.ring.len()
         let evict_bytes = state.last_evict_was_bytes
-        if r_len == 0 || self.ring.index_get(0).from_epoch > prev_seen {
+        let mut oldest_from: u64 = 0
+        let mut has_front = false
+        if let Some(front_view) = self.ring.front() {
+            oldest_from = front_view[0].from_epoch
+            has_front = true
+        }
+        if r_len == 0 || !has_front || oldest_from > prev_seen {
             let reason = if evict_bytes {
                 FullResetReason.ByteBudgetOverflow
             } else {
@@ -781,22 +787,41 @@ impl[D] SnapshotSignalInner[D] {
             })
         }
 
-        // 4. Locate exact contiguous chain `prev_seen -> ... -> live_epoch`
+        // 4. O(1) offset jump into the contiguous chain `prev_seen -> ... -> live_epoch`
+        let offset_u64 = prev_seen - oldest_from
+        if offset_u64 >= builtin.to[u64](r_len) {
+            let reason = if evict_bytes {
+                FullResetReason.ByteBudgetOverflow
+            } else {
+                FullResetReason.CountRingOverflow
+            }
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+                reason: reason,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
+            })
+        }
+
         let mut deltas = Vec[DeltaEnvelope[D]].new()
         let mut expected_from = prev_seen
         let mut bytes_acc: u64 = 0
-        let mut ri: i64 = 0
+        let mut ri: i64 = builtin.lossy_to[i64](offset_u64)
         while ri < r_len {
-            let env = self.ring.index_get(ri)
-            if env.from_epoch == expected_from {
-                let approx_b = env.approx_bytes
-                let to_ep = env.to_epoch
-                deltas.push(env)
-                bytes_acc = bytes_acc + builtin.to[u64](approx_b)
-                expected_from = to_ep
-                if expected_from == live_epoch {
-                    break
-                }
+            let Some(env_view) = self.ring.get(ri) else {
+                break
+            }
+            let env = env_view[0]
+            if env.from_epoch != expected_from {
+                break
+            }
+            let approx_b = env.approx_bytes
+            let to_ep = env.to_epoch
+            deltas.push(env)
+            bytes_acc = bytes_acc + builtin.to[u64](approx_b)
+            expected_from = to_ep
+            if expected_from == live_epoch {
+                break
             }
             ri = ri + 1
         }

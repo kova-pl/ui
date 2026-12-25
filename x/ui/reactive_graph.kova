@@ -40,7 +40,9 @@ impl ReactiveEq for i64 {
 
 impl ReactiveEq for f64 {
     @no_suspend
-    fn reactive_equal(self, other: f64) -> bool { return self == other }
+    fn reactive_equal(self, other: f64) -> bool {
+        return builtin.bitcast[u64](self) == builtin.bitcast[u64](other)
+    }
 }
 
 impl ReactiveEq for bool {
@@ -341,16 +343,30 @@ impl GraphStorage {
         self.save_node(index, src)
     }
 
-    // Nested pulls restore the outer compute's per-source read markers.
+    // Nested pulls restore the outer compute's per-source read markers and
+    // reverse the prepended dep list into FIFO read order so conditional
+    // branches check guard dependencies before guarded branches.
     @no_suspend
     fn finish_tracking(self, index: i32, previous: i32) -> void {
-        let mut edge_index = self.node_at(index).first_dep_edge
+        let orig_head = self.node_at(index).first_dep_edge
+        let mut edge_index = orig_head
+        let mut new_head = NO_LINK
         while edge_index != NO_LINK {
-            let edge = self.edge_at(edge_index)
+            let mut edge = self.edge_at(edge_index)
+            let old_next = edge.next_dep
             let mut src = self.node_at(edge.src_node)
             src.tracking_edge = edge.prev_tracking
             self.save_node(edge.src_node, src)
-            edge_index = edge.next_dep
+            edge.prev_dep = old_next
+            edge.next_dep = new_head
+            self.save_edge(edge_index, edge)
+            new_head = edge_index
+            edge_index = old_next
+        }
+        if new_head != orig_head {
+            let mut dst = self.node_at(index)
+            dst.first_dep_edge = new_head
+            self.save_node(index, dst)
         }
         let mut state = self.state.get()
         state.tracking = previous
@@ -735,6 +751,7 @@ struct ComputedSlot {
     generation: u32 = 1,
     revision: u64 = 0,
     dirty: bool = true,
+    queued: bool = false,
     deps_changed: bool = false,
     initialized: bool = false,
     recompute_count: u64 = 0,
@@ -751,6 +768,7 @@ struct EffectSlot {
     alive: bool = false,
     generation: u32 = 1,
     dirty: bool = false,
+    queued: bool = false,
     deps_changed: bool = false,
     run_count: u64 = 0,
     last_run_epoch: u64 = 0,
@@ -811,9 +829,23 @@ pub struct StateRuntime {
     free_scopes: Vec[i64],
     free_edges: Vec[i64],
     scope_members: Vec[ScopeMember],
+    free_scope_members: Vec[i64],
     flush_log: Vec[EffectId],
+    dirty_computeds: Vec[i64],
+    dirty_computeds_len: i64 = 0,
+    dirty_effects: Vec[i64],
+    dirty_effects_len: i64 = 0,
+    bfs_q: Vec[i64],
+    subset_stamp: Vec[u32],
+    visit_stamp: u32 = 0,
+    indegree: Vec[i64],
+    topo_ready: Vec[i64],
+    topo_subset: Vec[i64],
+    topo_subset_len: i64 = 0,
+    eval_args: Vec[StateValue],
     batch_depth: u32 = 0,
     pending_flush: bool = false,
+    flushing: bool = false,
     counters: StateGraphStats,
 }
 
@@ -857,7 +889,20 @@ impl StateRuntime {
             free_scopes: Vec[i64].new(),
             free_edges: Vec[i64].new(),
             scope_members: Vec[ScopeMember].new(),
+            free_scope_members: Vec[i64].new(),
             flush_log: Vec[EffectId].new(),
+            dirty_computeds: Vec[i64].new(),
+            dirty_computeds_len: 0,
+            dirty_effects: Vec[i64].new(),
+            dirty_effects_len: 0,
+            bfs_q: Vec[i64].new(),
+            subset_stamp: Vec[u32].new(),
+            visit_stamp: 0,
+            indegree: Vec[i64].new(),
+            topo_ready: Vec[i64].new(),
+            topo_subset: Vec[i64].new(),
+            topo_subset_len: 0,
+            eval_args: Vec[StateValue].new(),
             counters: StateGraphStats {},
         }
     }
@@ -1048,6 +1093,7 @@ impl StateRuntime {
             generation: slot_gen,
             revision: 0,
             dirty: true,
+            queued: true,
             initialized: false,
             recompute_count: 0,
             last_eval_epoch: 0,
@@ -1058,10 +1104,22 @@ impl StateRuntime {
             first_in_edge: -1,
             in_edge_count: 0,
         }
+        let mut was_queued = false
         if slot_idx < self.computeds.len() {
+            was_queued = self.computeds.index_get(slot_idx).queued
             let _ = self.computeds.set(slot_idx, new_slot)
         } else {
             self.computeds.push(new_slot)
+            self.subset_stamp.push(0)
+            self.indegree.push(0)
+            self.bfs_q.push(0)
+            self.topo_subset.push(0)
+            self.topo_ready.push(0)
+            self.dirty_computeds.push(0)
+        }
+        if !was_queued {
+            let _ = self.dirty_computeds.set(self.dirty_computeds_len, slot_idx)
+            self.dirty_computeds_len += 1
         }
         self.counters.active_computeds += 1
 
@@ -1094,9 +1152,15 @@ impl StateRuntime {
         }
 
         let mut slot = self.computeds.index_get(idx)
+        let was_queued = slot.queued
         slot.dirty = true
+        slot.queued = true
         slot.deps_changed = true
         let _ = self.computeds.set(idx, slot)
+        if !was_queued {
+            let _ = self.dirty_computeds.set(self.dirty_computeds_len, idx)
+            self.dirty_computeds_len += 1
+        }
         let _ = self.mark_dependents_dirty(STATE_NODE_COMPUTED, id.index, id.generation)
         if self.batch_depth == 0 {
             let _ = self.flush_internal()?
@@ -1117,9 +1181,15 @@ impl StateRuntime {
         self.add_edge_unchecked(dep, STATE_NODE_COMPUTED, id.index, id.generation, next_pos)
 
         let mut slot = self.computeds.index_get(idx)
+        let was_queued = slot.queued
         slot.dirty = true
+        slot.queued = true
         slot.deps_changed = true
         let _ = self.computeds.set(idx, slot)
+        if !was_queued {
+            let _ = self.dirty_computeds.set(self.dirty_computeds_len, idx)
+            self.dirty_computeds_len += 1
+        }
         let _ = self.mark_dependents_dirty(STATE_NODE_COMPUTED, id.index, id.generation)
         if self.batch_depth == 0 {
             let _ = self.flush_internal()?
@@ -1216,6 +1286,7 @@ impl StateRuntime {
             alive: true,
             generation: slot_gen,
             dirty: true,
+            queued: true,
             run_count: 0,
             last_run_epoch: 0,
             has_callback: has_cb,
@@ -1223,10 +1294,17 @@ impl StateRuntime {
             first_in_edge: -1,
             in_edge_count: 0,
         }
+        let mut was_queued = false
         if slot_idx < self.effects.len() {
+            was_queued = self.effects.index_get(slot_idx).queued
             let _ = self.effects.set(slot_idx, new_slot)
         } else {
             self.effects.push(new_slot)
+            self.dirty_effects.push(0)
+        }
+        if !was_queued {
+            let _ = self.dirty_effects.set(self.dirty_effects_len, slot_idx)
+            self.dirty_effects_len += 1
         }
         self.counters.active_effects += 1
 
@@ -1479,16 +1557,34 @@ impl StateRuntime {
 
     fn add_edge_unchecked(mut self, src: DepId, dst_kind: u8, dst_idx: u32, dst_gen: u32, arg_pos: i64) {
         let mut edge_idx = self.edges.len()
-        if let Some(free_idx) = self.free_edges.pop() {
+        let reused = if let Some(free_idx) = self.free_edges.pop() {
             edge_idx = free_idx
+            true
+        } else {
+            false
         }
-        let out_head = self.source_first_out_edge(src)
-        let in_head = self.dest_first_in_edge(dst_kind, dst_idx, dst_gen)
+        let sk = dep_kind(src)
+        let si_u32 = dep_index(src)
+        let sg = dep_generation(src)
+        let si = builtin.to[i64](si_u32)
+        let di = builtin.to[i64](dst_idx)
+
+        let out_head = if sk == STATE_NODE_SIGNAL {
+            self.signals.as_slice()[si].first_out_edge
+        } else {
+            self.computeds.as_slice()[si].first_out_edge
+        }
+        let in_head = if dst_kind == STATE_NODE_COMPUTED {
+            self.computeds.as_slice()[di].first_in_edge
+        } else {
+            self.effects.as_slice()[di].first_in_edge
+        }
+
         let edge = DepEdge {
             alive: true,
-            src_kind: dep_kind(src),
-            src_idx: dep_index(src),
-            src_gen: dep_generation(src),
+            src_kind: sk,
+            src_idx: si_u32,
+            src_gen: sg,
             dst_kind: dst_kind,
             dst_idx: dst_idx,
             dst_gen: dst_gen,
@@ -1499,25 +1595,39 @@ impl StateRuntime {
             next_in_edge: in_head,
             prev_in_edge: -1,
         }
-        if edge_idx < self.edges.len() {
-            let _ = self.edges.set(edge_idx, edge)
+        if reused {
+            let mut edges = self.edges.as_mut_slice()
+            edges[edge_idx] = edge
         } else {
             self.edges.push(edge)
         }
-        if out_head >= 0 {
-            let mut old = self.edges.index_get(out_head)
-            old.prev_out_edge = edge_idx
-            let _ = self.edges.set(out_head, old)
+        {
+            let mut edges = self.edges.as_mut_slice()
+            if out_head >= 0 {
+                edges[out_head].prev_out_edge = edge_idx
+            }
+            if in_head >= 0 {
+                edges[in_head].prev_in_edge = edge_idx
+            }
         }
-        self.set_source_first_out_edge(src, edge_idx)
-        self.increment_source_out_edge_count(src)
-        if in_head >= 0 {
-            let mut old = self.edges.index_get(in_head)
-            old.prev_in_edge = edge_idx
-            let _ = self.edges.set(in_head, old)
+        if sk == STATE_NODE_SIGNAL {
+            let mut sigs = self.signals.as_mut_slice()
+            sigs[si].first_out_edge = edge_idx
+            sigs[si].out_edge_count += 1
+        } else {
+            let mut comps = self.computeds.as_mut_slice()
+            comps[si].first_out_edge = edge_idx
+            comps[si].out_edge_count += 1
         }
-        self.set_dest_first_in_edge(dst_kind, dst_idx, dst_gen, edge_idx)
-        self.increment_dest_in_edge_count(dst_kind, dst_idx, dst_gen)
+        if dst_kind == STATE_NODE_COMPUTED {
+            let mut comps = self.computeds.as_mut_slice()
+            comps[di].first_in_edge = edge_idx
+            comps[di].in_edge_count += 1
+        } else {
+            let mut effs = self.effects.as_mut_slice()
+            effs[di].first_in_edge = edge_idx
+            effs[di].in_edge_count += 1
+        }
     }
 
     fn count_dest_edges(self, dst_kind: u8, dst_idx: u32, dst_gen: u32) -> i64 {
@@ -1753,41 +1863,72 @@ impl StateRuntime {
     }
 
     fn unlink_edge(mut self, edge_idx: i64) {
-        let edge = self.edges.index_get(edge_idx)
-        if !edge.alive { return }
-        if edge.prev_out_edge >= 0 {
-            let mut prev = self.edges.index_get(edge.prev_out_edge)
-            prev.next_out_edge = edge.next_out_edge
-            let _ = self.edges.set(edge.prev_out_edge, prev)
-        } else {
-            self.set_source_first_out_edge_by_parts(edge.src_kind, edge.src_idx, edge.src_gen, edge.next_out_edge)
+        let mut sk: u8 = 0
+        let mut si: i64 = 0
+        let mut dk: u8 = 0
+        let mut di: i64 = 0
+        let mut po: i64 = -1
+        let mut no: i64 = -1
+        let mut pi: i64 = -1
+        let mut ni: i64 = -1
+        {
+            let mut edges = self.edges.as_mut_slice()
+            if !edges[edge_idx].alive { return }
+            sk = edges[edge_idx].src_kind
+            si = builtin.to[i64](edges[edge_idx].src_idx)
+            dk = edges[edge_idx].dst_kind
+            di = builtin.to[i64](edges[edge_idx].dst_idx)
+            po = edges[edge_idx].prev_out_edge
+            no = edges[edge_idx].next_out_edge
+            pi = edges[edge_idx].prev_in_edge
+            ni = edges[edge_idx].next_in_edge
+
+            if po >= 0 {
+                edges[po].next_out_edge = no
+            }
+            if no >= 0 {
+                edges[no].prev_out_edge = po
+            }
+            if pi >= 0 {
+                edges[pi].next_in_edge = ni
+            }
+            if ni >= 0 {
+                edges[ni].prev_in_edge = pi
+            }
+            edges[edge_idx].alive = false
+            edges[edge_idx].next_out_edge = -1
+            edges[edge_idx].prev_out_edge = -1
+            edges[edge_idx].next_in_edge = -1
+            edges[edge_idx].prev_in_edge = -1
         }
-        if edge.next_out_edge >= 0 {
-            let mut next = self.edges.index_get(edge.next_out_edge)
-            next.prev_out_edge = edge.prev_out_edge
-            let _ = self.edges.set(edge.next_out_edge, next)
+
+        if sk == STATE_NODE_SIGNAL {
+            let mut sigs = self.signals.as_mut_slice()
+            if si >= 0 && si < sigs.len() {
+                if po < 0 { sigs[si].first_out_edge = no }
+                if sigs[si].out_edge_count > 0 { sigs[si].out_edge_count -= 1 }
+            }
+        } else if sk == STATE_NODE_COMPUTED {
+            let mut comps = self.computeds.as_mut_slice()
+            if si >= 0 && si < comps.len() {
+                if po < 0 { comps[si].first_out_edge = no }
+                if comps[si].out_edge_count > 0 { comps[si].out_edge_count -= 1 }
+            }
         }
-        self.decrement_source_out_edge_count(edge.src_kind, edge.src_idx, edge.src_gen)
-        if edge.prev_in_edge >= 0 {
-            let mut prev = self.edges.index_get(edge.prev_in_edge)
-            prev.next_in_edge = edge.next_in_edge
-            let _ = self.edges.set(edge.prev_in_edge, prev)
-        } else {
-            self.set_dest_first_in_edge(edge.dst_kind, edge.dst_idx, edge.dst_gen, edge.next_in_edge)
+
+        if dk == STATE_NODE_COMPUTED {
+            let mut comps = self.computeds.as_mut_slice()
+            if di >= 0 && di < comps.len() {
+                if pi < 0 { comps[di].first_in_edge = ni }
+                if comps[di].in_edge_count > 0 { comps[di].in_edge_count -= 1 }
+            }
+        } else if dk == STATE_NODE_EFFECT {
+            let mut effs = self.effects.as_mut_slice()
+            if di >= 0 && di < effs.len() {
+                if pi < 0 { effs[di].first_in_edge = ni }
+                if effs[di].in_edge_count > 0 { effs[di].in_edge_count -= 1 }
+            }
         }
-        if edge.next_in_edge >= 0 {
-            let mut next = self.edges.index_get(edge.next_in_edge)
-            next.prev_in_edge = edge.prev_in_edge
-            let _ = self.edges.set(edge.next_in_edge, next)
-        }
-        self.decrement_dest_in_edge_count(edge.dst_kind, edge.dst_idx, edge.dst_gen)
-        let mut dead = edge
-        dead.alive = false
-        dead.next_out_edge = -1
-        dead.prev_out_edge = -1
-        dead.next_in_edge = -1
-        dead.prev_in_edge = -1
-        let _ = self.edges.set(edge_idx, dead)
         self.free_edges.push(edge_idx)
     }
 
@@ -1800,24 +1941,22 @@ impl StateRuntime {
             node_idx: node_idx,
             node_gen: node_gen,
         }
-        let mut i: i64 = 0
-        while i < self.scope_members.len() {
-            if !self.scope_members.index_get(i).alive {
-                let _ = self.scope_members.set(i, item)
-                return
-            }
-            i += 1
+        if let Some(free_idx) = self.free_scope_members.pop() {
+            let _ = self.scope_members.set(free_idx, item)
+            return
         }
         self.scope_members.push(item)
     }
 
     fn unlink_scope_member(mut self, node_kind: u8, node_idx: u32, node_gen: u32) {
         let mut i: i64 = 0
-        while i < self.scope_members.len() {
+        let len = self.scope_members.len()
+        while i < len {
             let mut m = self.scope_members.index_get(i)
             if m.alive && m.node_kind == node_kind && m.node_idx == node_idx && m.node_gen == node_gen {
                 m.alive = false
                 let _ = self.scope_members.set(i, m)
+                self.free_scope_members.push(i)
             }
             i += 1
         }
@@ -1834,6 +1973,7 @@ impl StateRuntime {
                 let n_gen = m.node_gen
                 m.alive = false
                 let _ = self.scope_members.set(i, m)
+                self.free_scope_members.push(i)
                 indices.push(n_idx)
                 gens.push(n_gen)
             }
@@ -1854,8 +1994,27 @@ impl StateRuntime {
         }
     }
 
+    fn next_visit_stamp(mut self) -> u32 {
+        let next = self.visit_stamp.wrapping_add(1)
+        if next == 0 {
+            let mut i: i64 = 0
+            let len = self.subset_stamp.len()
+            {
+                let mut st = self.subset_stamp.as_mut_slice()
+                while i < len {
+                    st[i] = 0
+                    i += 1
+                }
+            }
+            self.visit_stamp = 1
+            return 1
+        }
+        self.visit_stamp = next
+        return next
+    }
+
     /// Checks whether adding edge `dep -> target` creates a cycle in the computed graph.
-    fn would_create_cycle(self, target: ComputedId, dep: DepId) -> bool {
+    fn would_create_cycle(mut self, target: ComputedId, dep: DepId) -> bool {
         let mut start_cid = ComputedId { index: 0, generation: 0 }
         match dep {
             .Signal(_) => { return false },
@@ -1864,43 +2023,38 @@ impl StateRuntime {
         if start_cid.index == target.index && start_cid.generation == target.generation {
             return true
         }
-        // BFS upstream from `start_cid` to see if `target` is already an ancestor of `start_cid`.
         let n = self.computeds.len()
-        let mut visited = Vec[u8].with_capacity(n)
-        let mut init: i64 = 0
-        while init < n {
-            visited.push(0)
-            init += 1
-        }
-        let mut queue = Vec[u32].new()
         let start_i = builtin.to[i64](start_cid.index)
         if start_i < 0 || start_i >= n {
             return false
         }
-        let _ = visited.set(start_i, 1)
-        queue.push(start_cid.index)
+        let stamp = self.next_visit_stamp()
+        self.subset_stamp.as_mut_slice()[start_i] = stamp
+        self.bfs_q.as_mut_slice()[0] = start_i
+        let mut q_len: i64 = 1
 
         let mut head: i64 = 0
-        while head < queue.len() {
-            let cur_idx = queue.index_get(head)
+        while head < q_len {
+            let cur_i = self.bfs_q.as_slice()[head]
             head += 1
-            let cur_slot = self.computeds.index_get(builtin.to[i64](cur_idx))
-            if !cur_slot.alive {
+            if !self.computeds.as_slice()[cur_i].alive {
                 continue
             }
-            let mut e_i = cur_slot.first_in_edge
+            let mut e_i = self.computeds.as_slice()[cur_i].first_in_edge
             while e_i >= 0 {
-                let e = self.edges.index_get(e_i)
-                let next_e = e.next_in_edge
-                if e.alive {
-                    if e.src_kind == STATE_NODE_COMPUTED {
-                        if e.src_idx == target.index && e.src_gen == target.generation {
-                            return true
-                        }
-                        let next_i = builtin.to[i64](e.src_idx)
-                        if next_i >= 0 && next_i < n && visited.index_get(next_i) == 0 {
-                            let _ = visited.set(next_i, 1)
-                            queue.push(e.src_idx)
+                let next_e = self.edges.as_slice()[e_i].next_in_edge
+                if self.edges.as_slice()[e_i].alive && self.edges.as_slice()[e_i].src_kind == STATE_NODE_COMPUTED {
+                    let src_idx = self.edges.as_slice()[e_i].src_idx
+                    let src_gen = self.edges.as_slice()[e_i].src_gen
+                    if src_idx == target.index && src_gen == target.generation {
+                        return true
+                    }
+                    let next_i = builtin.to[i64](src_idx)
+                    if next_i >= 0 && next_i < n && self.subset_stamp.as_slice()[next_i] != stamp {
+                        if self.computeds.as_slice()[next_i].alive && self.computeds.as_slice()[next_i].generation == src_gen {
+                            self.subset_stamp.as_mut_slice()[next_i] = stamp
+                            self.bfs_q.as_mut_slice()[q_len] = next_i
+                            q_len += 1
                         }
                     }
                 }
@@ -1910,61 +2064,148 @@ impl StateRuntime {
         return false
     }
 
-    /// Transitively marks downstream computeds and effects dirty via BFS.
+    /// Transitively marks downstream computeds and effects dirty via zero-alloc BFS.
     /// Returns `true` if any live downstream computed or effect was dirtied.
     fn mark_dependents_dirty(mut self, root_kind: u8, root_idx: u32, root_gen: u32) -> bool {
         let mut dirtied = false
-        let mut q_kind = Vec[u8].new()
-        let mut q_idx = Vec[u32].new()
-        let mut q_gen = Vec[u32].new()
-        q_kind.push(root_kind)
-        q_idx.push(root_idx)
-        q_gen.push(root_gen)
+        let comp_len = self.computeds.len()
+        let eff_len = self.effects.len()
+        // First walk the root node's outgoing edges directly.
+        let mut e_i = self.source_first_out_edge_by_parts(root_kind, root_idx, root_gen)
+        let mut dc_len = self.dirty_computeds_len
+        let mut de_len = self.dirty_effects_len
+        let mut bfs_len: i64 = 0
 
-        let mut head: i64 = 0
-        while head < q_idx.len() {
-            let sk = q_kind.index_get(head)
-            let si = q_idx.index_get(head)
-            let sg = q_gen.index_get(head)
-            head += 1
-
-            let mut e_i = self.source_first_out_edge_by_parts(sk, si, sg)
-            while e_i >= 0 {
-                let e = self.edges.index_get(e_i)
-                let next_e = e.next_out_edge
-                if e.alive {
-                    if e.dst_kind == STATE_NODE_COMPUTED {
-                        let c_i = builtin.to[i64](e.dst_idx)
-                        if c_i >= 0 && c_i < self.computeds.len() {
-                            let mut c = self.computeds.index_get(c_i)
-                            if c.alive && c.generation == e.dst_gen {
+        while e_i >= 0 {
+            let next_e = self.edges.as_slice()[e_i].next_out_edge
+            if self.edges.as_slice()[e_i].alive {
+                let dk = self.edges.as_slice()[e_i].dst_kind
+                let d_idx = self.edges.as_slice()[e_i].dst_idx
+                let d_gen = self.edges.as_slice()[e_i].dst_gen
+                if dk == STATE_NODE_EFFECT {
+                    let f_i = builtin.to[i64](d_idx)
+                    if f_i >= 0 && f_i < eff_len {
+                        let mut push_eff = false
+                        {
+                            let mut effs = self.effects.as_mut_slice()
+                            if effs[f_i].alive && effs[f_i].generation == d_gen {
                                 dirtied = true
-                                if !c.dirty {
-                                    c.dirty = true
-                                    let _ = self.computeds.set(c_i, c)
-                                    q_kind.push(STATE_NODE_COMPUTED)
-                                    q_idx.push(e.dst_idx)
-                                    q_gen.push(e.dst_gen)
+                                if !effs[f_i].dirty {
+                                    effs[f_i].dirty = true
+                                    if !effs[f_i].queued {
+                                        effs[f_i].queued = true
+                                        push_eff = true
+                                    }
                                 }
                             }
                         }
-                    } else if e.dst_kind == STATE_NODE_EFFECT {
-                        let f_i = builtin.to[i64](e.dst_idx)
-                        if f_i >= 0 && f_i < self.effects.len() {
-                            let mut eff = self.effects.index_get(f_i)
-                            if eff.alive && eff.generation == e.dst_gen {
+                        if push_eff {
+                            self.dirty_effects.as_mut_slice()[de_len] = f_i
+                            de_len += 1
+                        }
+                    }
+                } else if dk == STATE_NODE_COMPUTED {
+                    let c_i = builtin.to[i64](d_idx)
+                    if c_i >= 0 && c_i < comp_len {
+                        let mut newly_dirty = false
+                        let mut push_comp = false
+                        {
+                            let mut comps = self.computeds.as_mut_slice()
+                            if comps[c_i].alive && comps[c_i].generation == d_gen {
                                 dirtied = true
-                                if !eff.dirty {
-                                    eff.dirty = true
-                                    let _ = self.effects.set(f_i, eff)
+                                if !comps[c_i].dirty {
+                                    comps[c_i].dirty = true
+                                    newly_dirty = true
+                                    if !comps[c_i].queued {
+                                        comps[c_i].queued = true
+                                        push_comp = true
+                                    }
                                 }
+                            }
+                        }
+                        if push_comp {
+                            self.dirty_computeds.as_mut_slice()[dc_len] = c_i
+                            dc_len += 1
+                        }
+                        if newly_dirty {
+                            self.bfs_q.as_mut_slice()[bfs_len] = c_i
+                            bfs_len += 1
+                        }
+                    }
+                }
+            }
+            e_i = next_e
+        }
+
+        // BFS over newly dirtied computed nodes.
+        let mut head: i64 = 0
+        while head < bfs_len {
+            let si = self.bfs_q.as_slice()[head]
+            head += 1
+            let mut ce_i = self.computeds.as_slice()[si].first_out_edge
+            while ce_i >= 0 {
+                let next_e = self.edges.as_slice()[ce_i].next_out_edge
+                if self.edges.as_slice()[ce_i].alive {
+                    let dk = self.edges.as_slice()[ce_i].dst_kind
+                    let d_idx = self.edges.as_slice()[ce_i].dst_idx
+                    let d_gen = self.edges.as_slice()[ce_i].dst_gen
+                    if dk == STATE_NODE_COMPUTED {
+                        let c_i = builtin.to[i64](d_idx)
+                        if c_i >= 0 && c_i < comp_len {
+                            let mut newly_dirty = false
+                            let mut push_comp = false
+                            {
+                                let mut comps = self.computeds.as_mut_slice()
+                                if comps[c_i].alive && comps[c_i].generation == d_gen {
+                                    dirtied = true
+                                    if !comps[c_i].dirty {
+                                        comps[c_i].dirty = true
+                                        newly_dirty = true
+                                        if !comps[c_i].queued {
+                                            comps[c_i].queued = true
+                                            push_comp = true
+                                        }
+                                    }
+                                }
+                            }
+                            if push_comp {
+                                self.dirty_computeds.as_mut_slice()[dc_len] = c_i
+                                dc_len += 1
+                            }
+                            if newly_dirty {
+                                self.bfs_q.as_mut_slice()[bfs_len] = c_i
+                                bfs_len += 1
+                            }
+                        }
+                    } else if dk == STATE_NODE_EFFECT {
+                        let f_i = builtin.to[i64](d_idx)
+                        if f_i >= 0 && f_i < eff_len {
+                            let mut push_eff = false
+                            {
+                                let mut effs = self.effects.as_mut_slice()
+                                if effs[f_i].alive && effs[f_i].generation == d_gen {
+                                    dirtied = true
+                                    if !effs[f_i].dirty {
+                                        effs[f_i].dirty = true
+                                        if !effs[f_i].queued {
+                                            effs[f_i].queued = true
+                                            push_eff = true
+                                        }
+                                    }
+                                }
+                            }
+                            if push_eff {
+                                self.dirty_effects.as_mut_slice()[de_len] = f_i
+                                de_len += 1
                             }
                         }
                     }
                 }
-                e_i = next_e
+                ce_i = next_e
             }
         }
+        self.dirty_computeds_len = dc_len
+        self.dirty_effects_len = de_len
         return dirtied
     }
 
@@ -1972,169 +2213,256 @@ impl StateRuntime {
     /// order using Kahn's algorithm so diamond nodes evaluate at most once.
     fn evaluate_computed_subgraph(mut self, target: ComputedId) -> Result[void, StateError] {
         let n = self.computeds.len()
-        let mut in_subset = Vec[u8].with_capacity(n)
-        let mut init: i64 = 0
-        while init < n {
-            in_subset.push(0)
-            init += 1
-        }
-
+        let stamp = self.next_visit_stamp()
         let target_i = builtin.to[i64](target.index)
-        let mut stack = Vec[u32].new()
-        let _ = in_subset.set(target_i, 1)
-        stack.push(target.index)
+        self.subset_stamp.as_mut_slice()[target_i] = stamp
+        self.indegree.as_mut_slice()[target_i] = 0
+        self.topo_subset.as_mut_slice()[0] = target_i
+        let mut sub_len: i64 = 1
 
         // Discover all dirty (or uninitialized) computed ancestors of `target`.
         let mut pos: i64 = 0
-        while pos < stack.len() {
-            let cur_idx = stack.index_get(pos)
+        while pos < sub_len {
+            let cur_i = self.topo_subset.as_slice()[pos]
             pos += 1
-            let cur = self.computeds.index_get(builtin.to[i64](cur_idx))
-            if !cur.alive {
+            if !self.computeds.as_slice()[cur_i].alive {
                 continue
             }
-            let mut e_i = cur.first_in_edge
+            let mut e_i = self.computeds.as_slice()[cur_i].first_in_edge
             while e_i >= 0 {
-                let e = self.edges.index_get(e_i)
-                let next_e = e.next_in_edge
-                if e.alive {
-                    if e.src_kind == STATE_NODE_COMPUTED {
-                        let s_i = builtin.to[i64](e.src_idx)
-                        if s_i >= 0 && s_i < n && in_subset.index_get(s_i) == 0 {
-                            let up = self.computeds.index_get(s_i)
-                            if up.alive && up.generation == e.src_gen && (up.dirty || !up.initialized) {
-                                let _ = in_subset.set(s_i, 1)
-                                stack.push(e.src_idx)
-                            }
+                let next_e = self.edges.as_slice()[e_i].next_in_edge
+                if self.edges.as_slice()[e_i].alive && self.edges.as_slice()[e_i].src_kind == STATE_NODE_COMPUTED {
+                    let s_i = builtin.to[i64](self.edges.as_slice()[e_i].src_idx)
+                    let src_gen = self.edges.as_slice()[e_i].src_gen
+                    if s_i >= 0 && s_i < n && self.subset_stamp.as_slice()[s_i] != stamp {
+                        if self.computeds.as_slice()[s_i].alive && self.computeds.as_slice()[s_i].generation == src_gen && (self.computeds.as_slice()[s_i].dirty || !self.computeds.as_slice()[s_i].initialized) {
+                            self.subset_stamp.as_mut_slice()[s_i] = stamp
+                            self.indegree.as_mut_slice()[s_i] = 0
+                            self.topo_subset.as_mut_slice()[sub_len] = s_i
+                            sub_len += 1
                         }
                     }
                 }
                 e_i = next_e
             }
         }
-
-        return self.topo_evaluate_subset(in_subset.as_slice())
+        self.topo_subset_len = sub_len
+        return self.topo_evaluate_stamped(stamp)
     }
 
     /// Evaluates all currently dirty computeds in strict topological order, then
     /// runs dirty effects whose dependency revisions changed.
     fn flush_internal(mut self) -> Result[u64, StateError] {
-        let n = self.computeds.len()
-        let mut in_subset = Vec[u8].with_capacity(n)
-        let mut any_dirty_computed = false
-        let mut i: i64 = 0
-        while i < n {
-            let c = self.computeds.index_get(i)
-            if c.alive && (c.dirty || !c.initialized) {
-                in_subset.push(1)
-                any_dirty_computed = true
-            } else {
-                in_subset.push(0)
+        if self.flushing {
+            self.pending_flush = true
+            return Ok(0)
+        }
+        self.flushing = true
+
+        let mut total_flushed: u64 = 0
+        let mut any_work = false
+
+        let dc_len = self.dirty_computeds_len
+        if dc_len > 0 {
+            let stamp = self.next_visit_stamp()
+            let comp_len = self.computeds.len()
+            let mut sub_len: i64 = 0
+            let mut i: i64 = 0
+            while i < dc_len {
+                let ci = self.dirty_computeds.as_slice()[i]
+                if ci >= 0 && ci < comp_len {
+                    let mut should_eval = false
+                    {
+                        let mut comps = self.computeds.as_mut_slice()
+                        comps[ci].queued = false
+                        should_eval = comps[ci].alive && (comps[ci].dirty || !comps[ci].initialized)
+                    }
+                    if should_eval && self.subset_stamp.as_slice()[ci] != stamp {
+                        self.subset_stamp.as_mut_slice()[ci] = stamp
+                        self.indegree.as_mut_slice()[ci] = 0
+                        self.topo_subset.as_mut_slice()[sub_len] = ci
+                        sub_len += 1
+                    }
+                }
+                i += 1
             }
-            i += 1
-        }
-
-        if any_dirty_computed {
-            self.topo_evaluate_subset(in_subset.as_slice())?
-        }
-
-        let mut flushed_effects: u64 = 0
-        let mut f_i: i64 = 0
-        while f_i < self.effects.len() {
-            let eff = self.effects.index_get(f_i)
-            if eff.alive && eff.dirty {
-                let eid = EffectId { index: builtin.lossy_to[u32](f_i), generation: eff.generation }
-                let did_run = self.maybe_run_effect(f_i, eid)
-                if did_run {
-                    flushed_effects += 1
+            self.dirty_computeds_len = 0
+            self.topo_subset_len = sub_len
+            if sub_len > 0 {
+                any_work = true
+                if let Err(err) = self.topo_evaluate_stamped(stamp) {
+                    self.flushing = false
+                    return Err(err)
                 }
             }
-            f_i += 1
         }
 
-        if any_dirty_computed || flushed_effects > 0 {
-            self.counters.flush_waves += 1
-        }
-        return Ok(flushed_effects)
-    }
-
-    /// Kahn's topological sort and evaluation over `subset[i] == 1` computed slots.
-    fn topo_evaluate_subset(mut self, subset: []u8) -> Result[void, StateError] {
-        let n = subset.len()
-        let mut indegree = Vec[i64].with_capacity(n)
-        let mut init: i64 = 0
-        let mut subset_count: i64 = 0
-        while init < n {
-            indegree.push(0)
-            if subset[init] != 0 {
-                subset_count += 1
-            }
-            init += 1
-        }
-
-        if subset_count == 0 {
-            return Ok(void)
-        }
-
-        // Compute in-degrees restricted to `subset` from each destination's list.
-        let mut di: i64 = 0
-        while di < n {
-            if subset[di] != 0 {
-                let d_slot = self.computeds.index_get(di)
-                let mut e_i = d_slot.first_in_edge
-                while e_i >= 0 {
-                    let e = self.edges.index_get(e_i)
-                    if e.alive && e.src_kind == STATE_NODE_COMPUTED {
-                        let si = builtin.to[i64](e.src_idx)
-                        if si >= 0 && si < n && subset[si] != 0 {
-                            let s_slot = self.computeds.index_get(si)
-                            if s_slot.alive && s_slot.generation == e.src_gen {
-                                let _ = indegree.set(di, indegree.index_get(di) + 1)
+        let de_len = self.dirty_effects_len
+        if de_len > 0 {
+            self.flush_log.reserve(builtin.lossy_to[usize](de_len))
+            let eff_len = self.effects.len()
+            let sig_len = self.signals.len()
+            let comp_len = self.computeds.len()
+            let cur_epoch = self.counters.epoch
+            let mut i: i64 = 0
+            while i < de_len {
+                let fi = self.dirty_effects.as_slice()[i]
+                if fi >= 0 && fi < eff_len {
+                    let mut is_live_dirty = false
+                    let mut has_cb = false
+                    let mut f_gen: u32 = 0
+                    let mut any_changed = false
+                    let mut e_i: i64 = -1
+                    {
+                        let mut effs = self.effects.as_mut_slice()
+                        effs[fi].queued = false
+                        if effs[fi].alive && effs[fi].dirty {
+                            is_live_dirty = true
+                            has_cb = effs[fi].has_callback
+                            f_gen = effs[fi].generation
+                            if !has_cb {
+                                any_changed = effs[fi].run_count == 0 || effs[fi].deps_changed
+                                e_i = effs[fi].first_in_edge
                             }
                         }
                     }
-                    e_i = e.next_in_edge
+                    if is_live_dirty {
+                        if !has_cb {
+                            while e_i >= 0 {
+                                let next_e = self.edges.as_slice()[e_i].next_in_edge
+                                if self.edges.as_slice()[e_i].alive {
+                                    let sk = self.edges.as_slice()[e_i].src_kind
+                                    let si = builtin.to[i64](self.edges.as_slice()[e_i].src_idx)
+                                    let sg = self.edges.as_slice()[e_i].src_gen
+                                    let mut cur_rev: u64 = 0
+                                    if sk == STATE_NODE_SIGNAL {
+                                        if si >= 0 && si < sig_len && self.signals.as_slice()[si].alive && self.signals.as_slice()[si].generation == sg {
+                                            cur_rev = self.signals.as_slice()[si].revision
+                                        }
+                                    } else if sk == STATE_NODE_COMPUTED {
+                                        if si >= 0 && si < comp_len && self.computeds.as_slice()[si].alive && self.computeds.as_slice()[si].generation == sg {
+                                            cur_rev = self.computeds.as_slice()[si].revision
+                                        }
+                                    }
+                                    if cur_rev != self.edges.as_slice()[e_i].seen_rev {
+                                        any_changed = true
+                                        self.edges.as_mut_slice()[e_i].seen_rev = cur_rev
+                                    }
+                                }
+                                e_i = next_e
+                            }
+                            {
+                                let mut effs = self.effects.as_mut_slice()
+                                effs[fi].dirty = false
+                                if any_changed {
+                                    effs[fi].deps_changed = false
+                                    effs[fi].run_count += 1
+                                    effs[fi].last_run_epoch = cur_epoch
+                                }
+                            }
+                            if any_changed {
+                                total_flushed += 1
+                                self.flush_log.push(EffectId {
+                                    index: builtin.lossy_to[u32](fi),
+                                    generation: f_gen,
+                                })
+                            }
+                        } else {
+                            let eid = EffectId {
+                                index: builtin.lossy_to[u32](fi),
+                                generation: f_gen,
+                            }
+                            if self.maybe_run_effect(fi, eid) {
+                                total_flushed += 1
+                            }
+                        }
+                    }
                 }
+                i += 1
             }
-            di += 1
+            self.counters.effect_flushes += total_flushed
+            self.dirty_effects_len = 0
         }
 
-        let mut ready = Vec[i64].new()
+        if any_work || total_flushed > 0 {
+            self.counters.flush_waves += 1
+        }
+        self.flushing = false
+        return Ok(total_flushed)
+    }
+
+    /// Kahn's topological sort and evaluation over `self.topo_subset` marked with `stamp`.
+    fn topo_evaluate_stamped(mut self, stamp: u32) -> Result[void, StateError] {
+        let subset_count = self.topo_subset_len
+        if subset_count == 0 {
+            return Ok(void)
+        }
+        if subset_count == 1 {
+            let only_ci = self.topo_subset.index_get(0)
+            self.eval_single_computed(only_ci)
+            return Ok(void)
+        }
+
+        let n = self.computeds.len()
+        // Compute in-degrees restricted to `topo_subset` in O(dirty_edges).
+        let mut si_idx: i64 = 0
+        while si_idx < subset_count {
+            let di = self.topo_subset.as_slice()[si_idx]
+            let mut deg: i64 = 0
+            {
+                let st = self.subset_stamp.as_slice()
+                let comps_ro = self.computeds.as_slice()
+                let edges_ro = self.edges.as_slice()
+                let mut e_i = comps_ro[di].first_in_edge
+                while e_i >= 0 {
+                    if edges_ro[e_i].alive && edges_ro[e_i].src_kind == STATE_NODE_COMPUTED {
+                        let src_i = builtin.to[i64](edges_ro[e_i].src_idx)
+                        if src_i >= 0 && src_i < n && st[src_i] == stamp {
+                            if comps_ro[src_i].alive && comps_ro[src_i].generation == edges_ro[e_i].src_gen {
+                                deg += 1
+                            }
+                        }
+                    }
+                    e_i = edges_ro[e_i].next_in_edge
+                }
+            }
+            self.indegree.as_mut_slice()[di] = deg
+            si_idx += 1
+        }
+
+        let mut ready_len: i64 = 0
         let mut r: i64 = 0
-        while r < n {
-            if subset[r] != 0 && indegree.index_get(r) == 0 {
-                let node_idx: i64 = r
-                ready.push(node_idx)
+        while r < subset_count {
+            let ci = self.topo_subset.as_slice()[r]
+            if self.indegree.as_slice()[ci] == 0 {
+                self.topo_ready.as_mut_slice()[ready_len] = ci
+                ready_len += 1
             }
             r += 1
         }
 
         let mut processed: i64 = 0
         let mut head: i64 = 0
-        while head < ready.len() {
-            let ci = ready.index_get(head)
+        while head < ready_len {
+            let ci = self.topo_ready.as_slice()[head]
             head += 1
             processed += 1
 
             self.eval_single_computed(ci)
 
-            let c_slot = self.computeds.index_get(ci)
-            let c_idx_u32 = builtin.lossy_to[u32](ci)
-            let mut k = c_slot.first_out_edge
+            let mut k = self.computeds.as_slice()[ci].first_out_edge
             while k >= 0 {
-                let e = self.edges.index_get(k)
-                let next_k = e.next_out_edge
-                if e.alive && e.dst_kind == STATE_NODE_COMPUTED {
-                    let di = builtin.to[i64](e.dst_idx)
-                    if di >= 0 && di < n && subset[di] != 0 {
-                        let d_slot = self.computeds.index_get(di)
-                        if d_slot.alive && d_slot.generation == e.dst_gen {
-                            let next_deg = indegree.index_get(di) - 1
-                            let deg_val: i64 = next_deg
-                            let _ = indegree.set(di, deg_val)
+                let next_k = self.edges.as_slice()[k].next_out_edge
+                if self.edges.as_slice()[k].alive && self.edges.as_slice()[k].dst_kind == STATE_NODE_COMPUTED {
+                    let di = builtin.to[i64](self.edges.as_slice()[k].dst_idx)
+                    let dst_gen = self.edges.as_slice()[k].dst_gen
+                    if di >= 0 && di < n && self.subset_stamp.as_slice()[di] == stamp {
+                        if self.computeds.as_slice()[di].alive && self.computeds.as_slice()[di].generation == dst_gen {
+                            let next_deg = self.indegree.as_slice()[di] - 1
+                            self.indegree.as_mut_slice()[di] = next_deg
                             if next_deg == 0 {
-                                let ready_di: i64 = di
-                                ready.push(ready_di)
+                                self.topo_ready.as_mut_slice()[ready_len] = di
+                                ready_len += 1
                             }
                         }
                     }
@@ -2151,136 +2479,171 @@ impl StateRuntime {
     }
 
     fn eval_single_computed(mut self, ci: i64) {
-        let mut slot = self.computeds.index_get(ci)
-        if !slot.alive {
-            return
+        let mut arg_count: i64 = 0
+        let mut any_changed = false
+        let mut first_in_edge: i64 = -1
+        {
+            let comps = self.computeds.as_slice()
+            if !comps[ci].alive {
+                return
+            }
+            arg_count = comps[ci].in_edge_count
+            any_changed = !comps[ci].initialized || comps[ci].deps_changed
+            first_in_edge = comps[ci].first_in_edge
         }
-        let cid_idx = builtin.lossy_to[u32](ci)
-        let cid_gen = slot.generation
 
-        // Gather ordered argument edges and check whether any dep revision changed.
-        let arg_count = self.count_dest_edges(STATE_NODE_COMPUTED, cid_idx, cid_gen)
-        let mut any_changed = !slot.initialized || slot.deps_changed
-        let mut args = Vec[StateValue].with_capacity(arg_count)
+        // Reuse scratch eval_args buffer (zero heap allocations on hot path).
+        self.eval_args.clear()
         let mut pos: i64 = 0
         while pos < arg_count {
-            args.push(StateValue.Empty)
+            self.eval_args.push(StateValue.Empty)
             pos += 1
         }
-        let mut e_i = slot.first_in_edge
+
+        let sig_len = self.signals.len()
+        let comp_len = self.computeds.len()
+        let mut e_i = first_in_edge
         while e_i >= 0 {
-            let e = self.edges.index_get(e_i)
-            if e.alive {
-                let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                if cur_rev != e.seen_rev { any_changed = true }
-                let _ = args.set(e.arg_pos, self.source_value(e.src_kind, e.src_idx, e.src_gen))
+            let next_e = self.edges.as_slice()[e_i].next_in_edge
+            if self.edges.as_slice()[e_i].alive {
+                let sk = self.edges.as_slice()[e_i].src_kind
+                let si = builtin.to[i64](self.edges.as_slice()[e_i].src_idx)
+                let sg = self.edges.as_slice()[e_i].src_gen
+                let arg_pos = self.edges.as_slice()[e_i].arg_pos
+                let mut cur_rev: u64 = 0
+                let mut val = StateValue.Empty
+                if sk == STATE_NODE_SIGNAL {
+                    if si >= 0 && si < sig_len && self.signals.as_slice()[si].alive && self.signals.as_slice()[si].generation == sg {
+                        cur_rev = self.signals.as_slice()[si].revision
+                        val = self.signals.as_slice()[si].value
+                    }
+                } else if sk == STATE_NODE_COMPUTED {
+                    if si >= 0 && si < comp_len && self.computeds.as_slice()[si].alive && self.computeds.as_slice()[si].generation == sg {
+                        cur_rev = self.computeds.as_slice()[si].revision
+                        val = self.computeds.as_slice()[si].value
+                    }
+                }
+                if cur_rev != self.edges.as_slice()[e_i].seen_rev {
+                    any_changed = true
+                    self.edges.as_mut_slice()[e_i].seen_rev = cur_rev
+                }
+                self.eval_args.as_mut_slice()[arg_pos] = val
             }
-            e_i = e.next_in_edge
+            e_i = next_e
         }
 
         if !any_changed {
-            slot.dirty = false
-            let _ = self.computeds.set(ci, slot)
+            self.computeds.as_mut_slice()[ci].dirty = false
             return
         }
 
-        // Update seen_rev on all incoming edges before invoking evaluator.
-        let mut u_i = slot.first_in_edge
-        while u_i >= 0 {
-            let mut e = self.edges.index_get(u_i)
-            e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-            let next_u = e.next_in_edge
-            let _ = self.edges.set(u_i, e)
-            u_i = next_u
+        let eval_fn = self.computeds.as_slice()[ci].eval
+        let next_val = eval_fn(self.eval_args.as_slice())
+
+        let cur_epoch = self.counters.epoch
+        {
+            let mut comps = self.computeds.as_mut_slice()
+            comps[ci].dirty = false
+            comps[ci].deps_changed = false
+            comps[ci].recompute_count += 1
+            comps[ci].last_eval_epoch = cur_epoch
+
+            if !comps[ci].initialized || !comps[ci].value.equals(next_val) {
+                comps[ci].value = next_val
+                comps[ci].revision += 1
+                comps[ci].initialized = true
+            }
         }
-
-        let eval_fn = slot.eval
-        let next_val = eval_fn(args.as_slice())
-
-        slot.dirty = false
-        slot.deps_changed = false
-        slot.recompute_count += 1
-        slot.last_eval_epoch = self.counters.epoch
         self.counters.computed_recomputes += 1
-
-        if !slot.initialized || !slot.value.equals(next_val) {
-            slot.value = next_val
-            slot.revision += 1
-            slot.initialized = true
-        }
-        let _ = self.computeds.set(ci, slot)
     }
 
     fn maybe_run_effect(mut self, fi: i64, eid: EffectId) -> bool {
-        let mut slot = self.effects.index_get(fi)
-        if !slot.alive || slot.generation != eid.generation {
-            return false
+        let mut arg_count: i64 = 0
+        let mut any_changed = false
+        let mut first_in_edge: i64 = -1
+        {
+            let effs = self.effects.as_slice()
+            if !effs[fi].alive || effs[fi].generation != eid.generation {
+                return false
+            }
+            arg_count = effs[fi].in_edge_count
+            any_changed = effs[fi].run_count == 0 || effs[fi].deps_changed
+            first_in_edge = effs[fi].first_in_edge
         }
 
-        let arg_count = self.count_dest_edges(STATE_NODE_EFFECT, eid.index, eid.generation)
-        let mut any_changed = slot.run_count == 0 || slot.deps_changed
-        let mut args = Vec[StateValue].with_capacity(arg_count)
+        self.eval_args.clear()
         let mut pos: i64 = 0
         while pos < arg_count {
-            args.push(StateValue.Empty)
+            self.eval_args.push(StateValue.Empty)
             pos += 1
         }
-        let mut e_i = slot.first_in_edge
+
+        let sig_len = self.signals.len()
+        let comp_len = self.computeds.len()
+        let mut e_i = first_in_edge
         while e_i >= 0 {
-            let e = self.edges.index_get(e_i)
-            if e.alive {
-                let cur_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-                if cur_rev != e.seen_rev { any_changed = true }
-                let _ = args.set(e.arg_pos, self.source_value(e.src_kind, e.src_idx, e.src_gen))
+            let next_e = self.edges.as_slice()[e_i].next_in_edge
+            if self.edges.as_slice()[e_i].alive {
+                let sk = self.edges.as_slice()[e_i].src_kind
+                let si = builtin.to[i64](self.edges.as_slice()[e_i].src_idx)
+                let sg = self.edges.as_slice()[e_i].src_gen
+                let arg_pos = self.edges.as_slice()[e_i].arg_pos
+                let mut cur_rev: u64 = 0
+                let mut val = StateValue.Empty
+                if sk == STATE_NODE_SIGNAL {
+                    if si >= 0 && si < sig_len && self.signals.as_slice()[si].alive && self.signals.as_slice()[si].generation == sg {
+                        cur_rev = self.signals.as_slice()[si].revision
+                        val = self.signals.as_slice()[si].value
+                    }
+                } else if sk == STATE_NODE_COMPUTED {
+                    if si >= 0 && si < comp_len && self.computeds.as_slice()[si].alive && self.computeds.as_slice()[si].generation == sg {
+                        cur_rev = self.computeds.as_slice()[si].revision
+                        val = self.computeds.as_slice()[si].value
+                    }
+                }
+                if cur_rev != self.edges.as_slice()[e_i].seen_rev {
+                    any_changed = true
+                    self.edges.as_mut_slice()[e_i].seen_rev = cur_rev
+                }
+                self.eval_args.as_mut_slice()[arg_pos] = val
             }
-            e_i = e.next_in_edge
+            e_i = next_e
         }
 
         if !any_changed {
-            slot.dirty = false
-            let _ = self.effects.set(fi, slot)
+            self.effects.as_mut_slice()[fi].dirty = false
             return false
         }
 
-        let mut u_i = slot.first_in_edge
-        while u_i >= 0 {
-            let mut e = self.edges.index_get(u_i)
-            e.seen_rev = self.source_revision(e.src_kind, e.src_idx, e.src_gen)
-            let next_u = e.next_in_edge
-            let _ = self.edges.set(u_i, e)
-            u_i = next_u
+        let cur_epoch = self.counters.epoch
+        let cb_fn = {
+            let mut effs = self.effects.as_mut_slice()
+            effs[fi].dirty = false
+            effs[fi].deps_changed = false
+            effs[fi].run_count += 1
+            effs[fi].last_run_epoch = cur_epoch
+            effs[fi].callback
         }
 
-        slot.dirty = false
-        slot.deps_changed = false
-        slot.run_count += 1
-        slot.last_run_epoch = self.counters.epoch
-        let has_cb = slot.has_callback
-        let cb_fn = slot.callback
-        let _ = self.effects.set(fi, slot)
-
-        self.counters.effect_flushes += 1
         self.flush_log.push(EffectId { index: eid.index, generation: eid.generation })
-        if has_cb {
-            cb_fn(EffectId { index: eid.index, generation: eid.generation }, self.counters.epoch, args.as_slice())
-        }
+        cb_fn(EffectId { index: eid.index, generation: eid.generation }, cur_epoch, self.eval_args.as_slice())
         return true
     }
 
     fn source_revision(self, src_kind: u8, src_idx: u32, src_gen: u32) -> u64 {
         let idx = builtin.to[i64](src_idx)
         if src_kind == STATE_NODE_SIGNAL {
-            if idx >= 0 && idx < self.signals.len() {
-                let s = self.signals.index_get(idx)
-                if s.alive && s.generation == src_gen {
-                    return s.revision
+            let sigs = self.signals.as_slice()
+            if idx >= 0 && idx < sigs.len() {
+                if sigs[idx].alive && sigs[idx].generation == src_gen {
+                    return sigs[idx].revision
                 }
             }
         } else if src_kind == STATE_NODE_COMPUTED {
-            if idx >= 0 && idx < self.computeds.len() {
-                let c = self.computeds.index_get(idx)
-                if c.alive && c.generation == src_gen {
-                    return c.revision
+            let comps = self.computeds.as_slice()
+            if idx >= 0 && idx < comps.len() {
+                if comps[idx].alive && comps[idx].generation == src_gen {
+                    return comps[idx].revision
                 }
             }
         }
@@ -2290,17 +2653,17 @@ impl StateRuntime {
     fn source_value(self, src_kind: u8, src_idx: u32, src_gen: u32) -> StateValue {
         let idx = builtin.to[i64](src_idx)
         if src_kind == STATE_NODE_SIGNAL {
-            if idx >= 0 && idx < self.signals.len() {
-                let s = self.signals.index_get(idx)
-                if s.alive && s.generation == src_gen {
-                    return s.value
+            let sigs = self.signals.as_slice()
+            if idx >= 0 && idx < sigs.len() {
+                if sigs[idx].alive && sigs[idx].generation == src_gen {
+                    return sigs[idx].value
                 }
             }
         } else if src_kind == STATE_NODE_COMPUTED {
-            if idx >= 0 && idx < self.computeds.len() {
-                let c = self.computeds.index_get(idx)
-                if c.alive && c.generation == src_gen {
-                    return c.value
+            let comps = self.computeds.as_slice()
+            if idx >= 0 && idx < comps.len() {
+                if comps[idx].alive && comps[idx].generation == src_gen {
+                    return comps[idx].value
                 }
             }
         }

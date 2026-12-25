@@ -84,3 +84,47 @@ test('PR3 WebGPU readback strips the 256-byte row alignment', async () => {
   const rgba = await readbackWebGpuTextureRgba(device, {}, 1, 2)
   assert.deepEqual([...rgba], [1, 2, 3, 4, 5, 6, 7, 8])
 })
+
+test('packInstancesToFloat32 reuses scratch Float32Array bit-equivalently and returns exact subarray', () => {
+  const instances = [
+    {
+      rect: [1, 2, 100, 40],
+      clip: [0, 0, 800, 600],
+      color0: [1, 0.5, 0.25, 1],
+      color1: [0.1, 0.2, 0.3, 0.4],
+      params: [4, 2, 1, 0],
+      uvRect: [0, 0, 0.5, 0.5],
+      gradVec: [0, 0, 1, 1],
+      extra: [0, 1, 2, 4],
+      radii: [1, 2, 3, 4],
+    },
+    {
+      rect: [10, 20, 50, 30],
+      clip: [5, 5, 400, 300],
+      color0: [0, 1, 0, 1],
+      color1: [0, 0, 0, 0],
+      params: [0, 0, 0, 0],
+      uvRect: [0, 0, 1, 1],
+      gradVec: [0, 0, 0, 0],
+      extra: [0, 1, 0, 0],
+    },
+  ]
+  const fresh = packInstancesToFloat32(instances)
+  const scratch = new Float32Array(128)
+  const reused = packInstancesToFloat32(instances, scratch)
+
+  assert.equal(reused.buffer, scratch.buffer, 'must reuse scratch ArrayBuffer without reallocating')
+  assert.equal(reused.length, instances.length * SDF_INSTANCE_FLOATS)
+  assert.equal(reused.byteLength, instances.length * SDF_INSTANCE_BYTES)
+  assert.deepEqual(
+    new Uint32Array(reused.buffer, reused.byteOffset, reused.length),
+    new Uint32Array(fresh.buffer, fresh.byteOffset, fresh.length),
+    'scratch-backed packing must be bit-for-bit identical to fresh packing',
+  )
+
+  // Undersized target falls back to fresh allocation without throwing
+  const tooSmall = new Float32Array(8)
+  const fallback = packInstancesToFloat32(instances, tooSmall)
+  assert.notEqual(fallback.buffer, tooSmall.buffer)
+  assert.equal(fallback.length, instances.length * SDF_INSTANCE_FLOATS)
+})

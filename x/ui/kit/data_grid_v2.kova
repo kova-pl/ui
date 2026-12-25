@@ -20,7 +20,7 @@ package x.ui.kit.data_grid_v2
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{Buf}
-import std.text.{byte_at, byte_len, contains, to_lower, trim_ascii}
+import std.text.{byte_at, byte_len, to_lower, trim_ascii}
 import x.ui.math_util.{clamp_f32, is_finite_f32, is_finite_f64}
 import x.ui.{
     AsyncClipboardService,
@@ -33,7 +33,7 @@ import x.ui.{
 }
 import x.ui.effects.{io}
 import x.ui.kit.v2_components.{KitThemeTokens, dark_kit_theme}
-import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+import x.infra.layout.contract.{LayoutBoxC, LayoutSnapshot}
 import x.ui.runtime.event_router.{EventDispatchStep, EventRouter, UiEventKind}
 import x.infra.compositor.scene_core.{NodePaintStyle, SceneGraph, SceneNode}
 import x.ui.surfaces.types.{
@@ -195,20 +195,92 @@ fn pin_code(pin: ColumnPin) -> u8 {
 }
 
 /// Deterministic lexicographical byte comparison returning `< 0`, `0`, or `> 0`.
+@pure
+@no_alloc
+@no_suspend
 fn cmp_str_lex(a: String, b: String) -> i64 {
-    let la = byte_len(a)
-    let lb = byte_len(b)
+    let la = a.len()
+    let lb = b.len()
     let n = if la < lb { la } else { lb }
     let mut i: i64 = 0
     while i < n {
-        let ba = byte_at(a, i)
-        let bb = byte_at(b, i)
+        let ba = builtin.lossy_to[i64](a[i])
+        let bb = builtin.lossy_to[i64](b[i])
         if ba != bb {
             return ba - bb
         }
         i += 1
     }
     return la - lb
+}
+
+/// Packs up to the first 8 bytes of `s` big-endian into a `u64` (zero-padded on the right)
+/// and reports whether any of those bytes was NUL (`0`). When a column has no NUL bytes,
+/// `pa != pb` guarantees `pa < pb <=> cmp_str_lex(a, b) < 0` in a single u64 comparison.
+@pure
+@no_alloc
+@no_suspend
+fn pack_str_prefix_u64(s: String) -> (u64, bool) {
+    let n = s.len()
+    let lim = if n < 8 { n } else { 8 }
+    if lim == 0 {
+        return (0, false)
+    }
+    let mut acc: u64 = 0
+    let mut has_nul = false
+    let mut i: i64 = 0
+    while i < lim {
+        let b = s[i]
+        if b == 0 { has_nul = true }
+        acc = (acc << 8) | builtin.lossy_to[u64](b)
+        i += 1
+    }
+    let rem = 8 - lim
+    if rem > 0 {
+        acc = acc << builtin.lossy_to[u64](rem * 8)
+    }
+    return (acc, has_nul)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower` is pre-lowercased.
+@pure
+@no_alloc
+@no_suspend
+fn contains_ignore_ascii_case(haystack: String, needle_lower: String) -> bool {
+    let nl = needle_lower.len()
+    if nl <= 0 {
+        return true
+    }
+    let hl = haystack.len()
+    if hl < nl {
+        return false
+    }
+    let first = needle_lower[0]
+    let limit = hl - nl
+    let mut i: i64 = 0
+    while i <= limit {
+        if ascii_lower_u8(haystack[i]) == first {
+            let mut j: i64 = 1
+            while j < nl && ascii_lower_u8(haystack[i + j]) == needle_lower[j] {
+                j += 1
+            }
+            if j == nl {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
 }
 
 /// Returns whether a CSV cell value requires RFC 4180 double-quoting.
@@ -526,8 +598,23 @@ impl KitDataGridV2 {
     /// Scrolls using full `f64` vertical precision for ultra-large datasets.
     @io
     pub fn scroll_to_f64(mut self, scroll_x: f32, scroll_y: f64) -> void {
+        let safe_x: f32 = if is_finite_f32(scroll_x) {
+            if scroll_x < 0.0 { 0.0 } else { scroll_x }
+        } else {
+            if is_finite_f32(self.grid.viewport.scroll_x) && self.grid.viewport.scroll_x >= 0.0 {
+                self.grid.viewport.scroll_x
+            } else {
+                0.0
+            }
+        }
+        let safe_y = if is_finite_f64(scroll_y) {
+            if scroll_y < 0.0 { 0.0 } else { scroll_y }
+        } else {
+            let cur_y = self.grid.scroll_y_precise()
+            if is_finite_f64(cur_y) && cur_y >= 0.0 { cur_y } else { 0.0 }
+        }
         let total = self.effective_row_count()
-        self.grid.scroll_to_f64(scroll_x, scroll_y, total)
+        self.grid.scroll_to_f64(safe_x, safe_y, total)
         if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
             self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(self.grid.scroll_y_precise()))
         }
@@ -579,12 +666,14 @@ impl KitDataGridV2 {
     pub fn compute_visible_window(self) -> GridWindow2D {
         let total = self.effective_row_count()
         let use_vlist = !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total
-        let scroll_y = if use_vlist { self.vlist.scroll_y_f64() } else { self.grid.scroll_y_precise() }
-        let total_height = if use_vlist {
+        let raw_scroll_y = if use_vlist { self.vlist.scroll_y_f64() } else { self.grid.scroll_y_precise() }
+        let scroll_y = if is_finite_f64(raw_scroll_y) && raw_scroll_y >= 0.0 { raw_scroll_y } else { 0.0 }
+        let raw_total_h = if use_vlist {
             self.vlist.total_height_f64()
         } else {
             builtin.lossy_to[f64](total) * builtin.lossy_to[f64](self.grid.viewport.row_height_px)
         }
+        let total_height = if is_finite_f64(raw_total_h) && raw_total_h >= 0.0 { raw_total_h } else { 0.0 }
         let mut win = self.grid.compute_window_2d_precise(
             total,
             scroll_y,
@@ -669,6 +758,24 @@ impl KitDataGridV2 {
         return self.set_column_pin(col_index, ColumnPin.None)
     }
 
+    fn clear_active_drag_captures(mut self, mut router: EventRouter) -> void {
+        if self.resize_drag.active {
+            let old_pid = self.resize_drag.pointer_id
+            let old_handle = self.resize_drag.handle_node_id
+            self.resize_drag = ColumnResizeDragState {}
+            if router.captured_node(old_pid) == Some(old_handle) {
+                let _ = router.release_capture(old_pid)
+            }
+        }
+        if self.cell_drag.active {
+            let old_pid = self.cell_drag.pointer_id
+            self.cell_drag = CellDragSelectionState {}
+            if router.captured_node(old_pid) == Some(self.root_node_id) {
+                let _ = router.release_capture(old_pid)
+            }
+        }
+    }
+
     /// Starts a column-width drag resize by acquiring Pointer Capture on the column's
     /// divider handle node through M0 `EventRouter`.
     pub fn begin_column_resize(
@@ -681,6 +788,10 @@ impl KitDataGridV2 {
         if col_index < 0 || col_index >= self.grid.columns.len() {
             return Err(DataDenseError.OutOfBounds)
         }
+        if !is_finite_f32(start_x) {
+            return Err(DataDenseError.InvalidConfig)
+        }
+        self.clear_active_drag_captures(mut router)
         let handle_id = self.resize_handle_node_id(col_index)
         let col = self.grid.columns.index_get(col_index)
         let _ = router.set_capture(pointer_id, handle_id)
@@ -706,7 +817,8 @@ impl KitDataGridV2 {
         pointer_x: f32,
         pointer_y: f32,
     ) -> Result[f32, DataDenseError] {
-        if !self.resize_drag.active || self.resize_drag.pointer_id != pointer_id {
+        if !self.resize_drag.active || self.resize_drag.pointer_id != pointer_id ||
+            !is_finite_f32(pointer_x) || !is_finite_f32(pointer_y) {
             return Err(DataDenseError.InvalidConfig)
         }
         let plan = router.dispatch_pointer(
@@ -721,6 +833,13 @@ impl KitDataGridV2 {
             None => false,
         }
         if !target_matches {
+            let col_idx = self.resize_drag.col_index
+            if col_idx >= 0 && col_idx < self.grid.columns.len() {
+                let mut col = self.grid.columns.index_get(col_idx)
+                col.width_px = self.resize_drag.initial_width_px
+                let _ = self.grid.columns.set(col_idx, col)
+            }
+            self.resize_drag = ColumnResizeDragState {}
             return Err(DataDenseError.Cancelled)
         }
         let col_idx = self.resize_drag.col_index
@@ -742,8 +861,12 @@ impl KitDataGridV2 {
         if !self.resize_drag.active || self.resize_drag.pointer_id != pointer_id {
             return None
         }
+        let old_handle = self.resize_drag.handle_node_id
         self.resize_drag = ColumnResizeDragState {}
-        return router.release_capture(pointer_id)
+        if router.captured_node(pointer_id) == Some(old_handle) {
+            return router.release_capture(pointer_id)
+        }
+        return None
     }
 
     /// Cancels an active column resize drag, restoring the initial column width and releasing capture.
@@ -761,8 +884,12 @@ impl KitDataGridV2 {
             col.width_px = self.resize_drag.initial_width_px
             let _ = self.grid.columns.set(col_idx, col)
         }
+        let old_handle = self.resize_drag.handle_node_id
         self.resize_drag = ColumnResizeDragState {}
-        return router.release_capture(pointer_id)
+        if router.captured_node(pointer_id) == Some(old_handle) {
+            return router.release_capture(pointer_id)
+        }
+        return None
     }
 
     // =========================================================================
@@ -900,72 +1027,169 @@ impl KitDataGridV2 {
         self.filter_specs.clear()
     }
 
-    fn row_matches_filters(self, mut store: DataWindowStore, row_index: i64) -> bool {
-        let fn_count = self.filter_specs.len()
-        let mut fi: i64 = 0
-        while fi < fn_count {
-            let spec = self.filter_specs.index_get(fi)
-            let needle = to_lower(spec.query)
-            if needle.len() > 0 {
-                let val = store.read_cell_direct(row_index, spec.col_index) ?? ""
-                if !contains(to_lower(val), needle) {
-                    return false
-                }
-            }
-            fi += 1
-        }
-        return true
-    }
-
-    fn compare_rows(self, mut store: DataWindowStore, row_a: i64, row_b: i64) -> i64 {
-        let sn = self.sort_specs.len()
+    fn compare_extracted_slots(
+        self,
+        slot_a: i64,
+        slot_b: i64,
+        rows: []i64,
+        flat_keys: []String,
+        flat_prefix: []u64,
+        col_no_nul: []bool,
+        n: i64,
+        sort_dirs: []u8,
+        sn: i64,
+    ) -> i64 {
         let mut si: i64 = 0
         while si < sn {
-            let spec = self.sort_specs.index_get(si)
-            let va = store.read_cell_direct(row_a, spec.col_index) ?? ""
-            let vb = store.read_cell_direct(row_b, spec.col_index) ?? ""
-            let cmp = cmp_str_lex(va, vb)
-            if cmp != 0 {
-                return match spec.direction {
-                    .Asc => cmp,
-                    .Desc => 0 - cmp,
-                    .None => 0,
+            let base = si * n
+            let idx_a = base + slot_a
+            let idx_b = base + slot_b
+            let mut cmp: i64 = 0
+            if col_no_nul[si] {
+                let pa = flat_prefix[idx_a]
+                let pb = flat_prefix[idx_b]
+                if pa < pb {
+                    cmp = -1
+                } else if pa > pb {
+                    cmp = 1
+                } else {
+                    let ka = flat_keys[idx_a]
+                    let kb = flat_keys[idx_b]
+                    if ka.len() > 8 || kb.len() > 8 {
+                        cmp = cmp_str_lex(ka, kb)
+                    }
                 }
+            } else {
+                cmp = cmp_str_lex(flat_keys[idx_a], flat_keys[idx_b])
+            }
+            if cmp != 0 {
+                let d = sort_dirs[si]
+                if d == 1 { return cmp }
+                if d == 2 { return 0 - cmp }
             }
             si += 1
         }
-        return row_a - row_b
+        return rows[slot_a] - rows[slot_b]
     }
 
     /// Computes filtered and multi-column stably sorted row indices over `candidate_rows`
-    /// using an iterative O(N log N) bottom-up merge sort.
+    /// using pre-lowercased zero-allocation filtering, Schwartzian dense sort-key extraction
+    /// (O(N) store reads instead of O(N log N)), insertion-sort base runs, and ping-pong
+    /// bottom-up stable merge sort.
     pub fn compute_view_row_indices(
         self,
         mut store: DataWindowStore,
         candidate_rows: []i64,
     ) -> Vec[i64] {
-        let mut out = Vec[i64].with_capacity(candidate_rows.len())
+        let cand_len = candidate_rows.len()
+        let mut out = Vec[i64].with_capacity(if cand_len > 0 { cand_len } else { 1 })
+
+        // Precompute lowercased filter needles once (eliminates O(N * F) heap allocations).
+        let fn_count = self.filter_specs.len()
+        let mut f_cols = Vec[i64].with_capacity(if fn_count > 0 { fn_count } else { 1 })
+        let mut f_needles = Vec[String].with_capacity(if fn_count > 0 { fn_count } else { 1 })
+        let mut fi: i64 = 0
+        while fi < fn_count {
+            let spec = self.filter_specs.index_get(fi)
+            let needle = to_lower(spec.query)
+            if needle.len() > 0 {
+                f_cols.push(spec.col_index)
+                f_needles.push(needle)
+            }
+            fi += 1
+        }
+        let active_filters = f_cols.len()
+        let f_cols_s = f_cols.as_slice()
+        let f_needles_s = f_needles.as_slice()
+        let max_row_bound = self.total_logical_rows
+
         let mut i: i64 = 0
-        while i < candidate_rows.len() {
+        while i < cand_len {
             let r = candidate_rows[i]
-            if self.row_matches_filters(mut store, r) {
-                out.push(r)
+            if r >= 0 && r < max_row_bound {
+                let mut ok = true
+                let mut fk: i64 = 0
+                while fk < active_filters {
+                    let val = store.read_cell_direct(r, f_cols_s[fk]) ?? ""
+                    if !contains_ignore_ascii_case(val, f_needles_s[fk]) {
+                        ok = false
+                        break
+                    }
+                    fk += 1
+                }
+                if ok {
+                    out.push(r)
+                }
             }
             i += 1
         }
+
         let n = out.len()
-        if n <= 1 || self.sort_specs.len() == 0 {
+        let sn = self.sort_specs.len()
+        if n <= 1 || sn == 0 {
             return move out
         }
 
-        // Bottom-up iterative stable merge sort.
-        let mut scratch = Vec[i64].with_capacity(n)
+        // Extract sort column directions, dense key arrays, and 8-byte big-endian u64 prefixes ONCE.
+        let mut sort_dirs = Vec[u8].with_capacity(sn)
+        let mut col_no_nul = Vec[bool].with_capacity(sn)
+        let mut flat_keys = Vec[String].with_capacity(n * sn)
+        let mut flat_prefix = Vec[u64].with_capacity(n * sn)
+        let out_s = out.as_slice()
+        let mut si: i64 = 0
+        while si < sn {
+            let spec = self.sort_specs.index_get(si)
+            sort_dirs.push(spec.direction.code())
+            let col_idx = spec.col_index
+            let mut any_nul = false
+            let mut ri: i64 = 0
+            while ri < n {
+                let val = store.read_cell_direct(out_s[ri], col_idx) ?? ""
+                let (pref, hn) = pack_str_prefix_u64(val)
+                if hn { any_nul = true }
+                flat_prefix.push(pref)
+                flat_keys.push(val)
+                ri += 1
+            }
+            col_no_nul.push(!any_nul)
+            si += 1
+        }
+        let keys_s = flat_keys.as_slice()
+        let pref_s = flat_prefix.as_slice()
+        let no_nul_s = col_no_nul.as_slice()
+        let dirs_s = sort_dirs.as_slice()
+
+        // Sort slot indices `0..n` using insertion-sort base runs + ping-pong merge sort.
+        let mut buf_a = Vec[i64].with_capacity(n)
+        let mut buf_b = Vec[i64].with_capacity(n)
         i = 0
         while i < n {
-            scratch.push(0)
+            buf_a.push(i)
+            buf_b.push(0)
             i += 1
         }
-        let mut width: i64 = 1
+
+        let run_size: i64 = 16
+        let mut run_start: i64 = 0
+        while run_start < n {
+            let run_end = if run_start + run_size < n { run_start + run_size } else { n }
+            let mut p = run_start + 1
+            while p < run_end {
+                let cur_slot = buf_a.index_get(p)
+                let mut q = p - 1
+                while q >= run_start &&
+                    self.compare_extracted_slots(buf_a.index_get(q), cur_slot, out_s, keys_s, pref_s, no_nul_s, n, dirs_s, sn) > 0 {
+                    let _ = buf_a.set(q + 1, buf_a.index_get(q))
+                    q -= 1
+                }
+                let _ = buf_a.set(q + 1, cur_slot)
+                p += 1
+            }
+            run_start += run_size
+        }
+
+        let mut src_is_a = true
+        let mut width: i64 = run_size
         while width < n {
             let mut left: i64 = 0
             while left < n {
@@ -974,38 +1198,73 @@ impl KitDataGridV2 {
                 let mut l = left
                 let mut r = mid
                 let mut k = left
-                while l < mid && r < right {
-                    let row_l = out.index_get(l)
-                    let row_r = out.index_get(r)
-                    if self.compare_rows(mut store, row_l, row_r) <= 0 {
-                        let _ = scratch.set(k, row_l)
-                        l += 1
-                    } else {
-                        let _ = scratch.set(k, row_r)
-                        r += 1
+                if src_is_a {
+                    while l < mid && r < right {
+                        let sl = buf_a.index_get(l)
+                        let sr = buf_a.index_get(r)
+                        if self.compare_extracted_slots(sl, sr, out_s, keys_s, pref_s, no_nul_s, n, dirs_s, sn) <= 0 {
+                            let _ = buf_b.set(k, sl)
+                            l += 1
+                        } else {
+                            let _ = buf_b.set(k, sr)
+                            r += 1
+                        }
+                        k += 1
                     }
-                    k += 1
-                }
-                while l < mid {
-                    let _ = scratch.set(k, out.index_get(l))
-                    l += 1
-                    k += 1
-                }
-                while r < right {
-                    let _ = scratch.set(k, out.index_get(r))
-                    r += 1
-                    k += 1
-                }
-                let mut cp = left
-                while cp < right {
-                    let _ = out.set(cp, scratch.index_get(cp))
-                    cp += 1
+                    while l < mid {
+                        let _ = buf_b.set(k, buf_a.index_get(l))
+                        l += 1
+                        k += 1
+                    }
+                    while r < right {
+                        let _ = buf_b.set(k, buf_a.index_get(r))
+                        r += 1
+                        k += 1
+                    }
+                } else {
+                    while l < mid && r < right {
+                        let sl = buf_b.index_get(l)
+                        let sr = buf_b.index_get(r)
+                        if self.compare_extracted_slots(sl, sr, out_s, keys_s, pref_s, no_nul_s, n, dirs_s, sn) <= 0 {
+                            let _ = buf_a.set(k, sl)
+                            l += 1
+                        } else {
+                            let _ = buf_a.set(k, sr)
+                            r += 1
+                        }
+                        k += 1
+                    }
+                    while l < mid {
+                        let _ = buf_a.set(k, buf_b.index_get(l))
+                        l += 1
+                        k += 1
+                    }
+                    while r < right {
+                        let _ = buf_a.set(k, buf_b.index_get(r))
+                        r += 1
+                        k += 1
+                    }
                 }
                 left += width * 2
             }
+            src_is_a = !src_is_a
             width *= 2
         }
-        return move out
+
+        let mut sorted_rows = Vec[i64].with_capacity(n)
+        i = 0
+        if src_is_a {
+            while i < n {
+                sorted_rows.push(out_s[buf_a.index_get(i)])
+                i += 1
+            }
+        } else {
+            while i < n {
+                sorted_rows.push(out_s[buf_b.index_get(i)])
+                i += 1
+            }
+        }
+        return move sorted_rows
     }
 
     @io
@@ -1259,6 +1518,7 @@ impl KitDataGridV2 {
     ) -> Result[void, DataDenseError] {
         self.edit_cancelled_out_of_bounds = false
         self.grid.select_cell(row, col, self.effective_row_count())?
+        self.clear_active_drag_captures(mut router)
         let _ = router.set_capture(pointer_id, self.root_node_id)
         self.cell_drag = CellDragSelectionState {
             active: true,
@@ -1284,6 +1544,7 @@ impl KitDataGridV2 {
             None => false,
         }
         if !cap_ok {
+            self.cell_drag = CellDragSelectionState {}
             return Err(DataDenseError.Cancelled)
         }
         return self.grid.extend_selection_to(row, col, self.effective_row_count())
@@ -1299,7 +1560,26 @@ impl KitDataGridV2 {
             return None
         }
         self.cell_drag = CellDragSelectionState {}
-        return router.release_capture(pointer_id)
+        if router.captured_node(pointer_id) == Some(self.root_node_id) {
+            return router.release_capture(pointer_id)
+        }
+        return None
+    }
+
+    /// Cancels an active rectangular cell drag selection and releases pointer capture.
+    pub fn cancel_cell_drag_selection(
+        mut self,
+        mut router: EventRouter,
+        pointer_id: u32,
+    ) -> Option[EventDispatchStep] {
+        if !self.cell_drag.active || self.cell_drag.pointer_id != pointer_id {
+            return None
+        }
+        self.cell_drag = CellDragSelectionState {}
+        if router.captured_node(pointer_id) == Some(self.root_node_id) {
+            return router.release_capture(pointer_id)
+        }
+        return None
     }
 
     /// Exports the active rectangular selection as TSV, respecting `max_bytes` and view projection.

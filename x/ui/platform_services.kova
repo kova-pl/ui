@@ -640,6 +640,10 @@ impl WindowManagerState {
         return count
     }
 
+    pub fn stored_record_count(self) -> i64 {
+        return self.records.len()
+    }
+
     pub fn focused_window(self) -> Option[WindowId] {
         if !self.focused_id.is_valid() {
             return None
@@ -674,19 +678,45 @@ impl WindowManagerState {
         return out
     }
 
-    pub fn active_modal_child(self, parent_id: WindowId) -> Option[WindowId] {
-        if !parent_id.is_valid() { return None }
-        let mut i: i64 = 0
-        while i < self.records.len() {
-            let rec = self.records.index_get(i)
-            if rec.alive && rec.kind.equals(WindowKind.Modal) {
-                if let Some(pid) = rec.parent {
-                    if pid.id == parent_id.id {
-                        return Some(rec.id)
+    fn collect_subtree_ids(self, root_id: WindowId) -> Vec[WindowId] {
+        let mut out = Vec[WindowId].new()
+        if !root_id.is_valid() || self.find_alive_index(root_id) < 0 {
+            return out
+        }
+        out.push(root_id)
+        let mut scan: i64 = 0
+        while scan < out.len() {
+            let cur = out.index_get(scan)
+            let mut i: i64 = 0
+            while i < self.records.len() {
+                let rec = self.records.index_get(i)
+                if rec.alive {
+                    if let Some(pid) = rec.parent {
+                        if pid.id == cur.id && !contains_window_id(out.as_slice(), rec.id) {
+                            out.push(rec.id)
+                        }
                     }
                 }
+                i += 1
             }
-            i += 1
+            scan += 1
+        }
+        return out
+    }
+
+    pub fn active_modal_child(self, parent_id: WindowId) -> Option[WindowId] {
+        if !parent_id.is_valid() { return None }
+        let subtree = self.collect_subtree_ids(parent_id)
+        // Start at index 1 to skip `parent_id` itself (prevents a modal window from self-blocking).
+        // BFS level order ensures direct modal children take precedence over grandchild modals.
+        let mut k: i64 = 1
+        while k < subtree.len() {
+            let cid = subtree.index_get(k)
+            let idx = self.find_alive_index(cid)
+            if idx >= 0 && self.records.index_get(idx).kind.equals(WindowKind.Modal) {
+                return Some(cid)
+            }
+            k += 1
         }
         return None
     }
@@ -810,27 +840,36 @@ impl WindowManagerState {
         return adjusted
     }
 
-    /// Requests graceful close of `id`. Fails if blocked by an active modal child
-    /// or vetoed by either the per-window veto flag or the registered close-veto hook.
+    /// Requests graceful close of `id`. Fails if blocked by an active modal descendant
+    /// or vetoed by any window in `id`'s subtree via per-window veto flag or close-veto hook.
     pub fn request_close(mut self, id: WindowId) -> Result[void, WindowManagerError] {
         let idx = self.find_alive_index(id)
         if idx < 0 { return Err(WindowManagerError.NotFound) }
         if let Some(modal_id) = self.active_modal_child(id) {
             return Err(WindowManagerError.BlockedByModal(modal_id))
         }
-        let mut rec = self.records.index_get(idx)
-        let hook_veto = if self.has_veto_hook {
-            match (self.veto_hook)(id) {
-                .Veto => true,
-                .Allow => false,
+        let subtree = self.collect_subtree_ids(id)
+        let mut k: i64 = 0
+        while k < subtree.len() {
+            let cid = subtree.index_get(k)
+            let cidx = self.find_alive_index(cid)
+            if cidx >= 0 {
+                let mut rec = self.records.index_get(cidx)
+                let hook_veto = if self.has_veto_hook {
+                    match (self.veto_hook)(cid) {
+                        .Veto => true,
+                        .Allow => false,
+                    }
+                } else {
+                    false
+                }
+                if rec.close_veto_enabled || hook_veto {
+                    rec.close_veto_count += 1
+                    let _ = self.records.set(cidx, rec)
+                    return Err(WindowManagerError.CloseVetoed(cid))
+                }
             }
-        } else {
-            false
-        }
-        if rec.close_veto_enabled || hook_veto {
-            rec.close_veto_count += 1
-            let _ = self.records.set(idx, rec)
-            return Err(WindowManagerError.CloseVetoed(id))
+            k += 1
         }
         return self.close_subtree(id)
     }
@@ -852,27 +891,7 @@ impl WindowManagerState {
             None
         }
 
-        // Collect root and all alive descendants iteratively, reusing `to_close`
-        // as the visited set so abnormal parent links can never expand the queue unboundedly.
-        let mut to_close = Vec[WindowId].new()
-        to_close.push(root_id)
-        let mut scan: i64 = 0
-        while scan < to_close.len() {
-            let cur = to_close.index_get(scan)
-            let mut i: i64 = 0
-            while i < self.records.len() {
-                let rec = self.records.index_get(i)
-                if rec.alive {
-                    if let Some(pid) = rec.parent {
-                        if pid.id == cur.id && !contains_window_id(to_close.as_slice(), rec.id) {
-                            to_close.push(rec.id)
-                        }
-                    }
-                }
-                i += 1
-            }
-            scan += 1
-        }
+        let to_close = self.collect_subtree_ids(root_id)
 
         let mut c: i64 = 0
         while c < to_close.len() {
@@ -889,6 +908,18 @@ impl WindowManagerState {
             }
             c += 1
         }
+
+        // Order-preserving compaction: reclaim closed WindowRecord/title tombstones.
+        let mut compacted = Vec[WindowRecord].with_capacity(self.records.len())
+        let mut ri: i64 = 0
+        while ri < self.records.len() {
+            let rec = self.records.index_get(ri)
+            if rec.alive {
+                compacted.push(rec)
+            }
+            ri += 1
+        }
+        self.records = move compacted
 
         // Restore focus to parent if alive and unblocked.
         if !self.focused_id.is_valid() {

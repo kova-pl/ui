@@ -6,6 +6,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <limits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -73,6 +75,33 @@ void test_shape_paragraph_input_validation() {
         check(kova_pal_shape_paragraph(txt, 3, nullptr, 0, nullptr, 0, 100.f, det, &out), "valid utf8 with zero spans/boxes");
         check(out.line_count >= 1u, "valid shaped paragraph has line");
         kova_pal_shaped_paragraph_free(&out);
+    }
+    // FINDING-2: Non-finite or negative inline box dimensions must return false without UB.
+    struct BoxLE { uint32_t off; float w, asc, desc; };
+    const float bad_vals[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(), -1.f};
+    for (float bv : bad_vals) {
+        const BoxLE cases[3] = {{1, bv, 8.f, 2.f}, {1, 8.f, bv, 2.f}, {1, 8.f, 8.f, bv}};
+        for (const auto& b : cases) for (uint32_t det : {0u, 1u})
+            check(!kova_pal_shape_paragraph(txt, 3, nullptr, 0, reinterpret_cast<const uint8_t*>(&b), 1, 100.f, det, &out), "reject invalid box");
+    }
+    // FINDING-2: Short-lived threads must release TLS Pango/Cairo resources cleanly (0 bytes leaked under LSan).
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) workers.emplace_back([&] {
+        kova_pal_shaped_paragraph_c_t tout{};
+        check(kova_pal_shape_paragraph(txt, 3, nullptr, 0, nullptr, 0, 100.f, 0, &tout), "thread shape");
+        kova_pal_shaped_paragraph_free(&tout);
+        float tw = 0.f, tasc = 0.f, tdesc = 0.f;
+        check(kova_pal_measure_canvas_text(txt, 3, nullptr, 0, 14.f, 0, &tw, &tasc, &tdesc), "thread measure");
+    });
+    for (auto& w : workers) w.join();
+    // FINDING-3: Invalid UTF-8 family name must not crash, and non-BMP glyph atlas shaping must resolve.
+    if (auto* bad_f = kova_pal_mono_font_create("\xff\xfe", 14.0f, 1.0f)) kova_pal_mono_font_destroy(bad_f);
+    if (auto* atlas = kova_glyph_atlas_create(256, 256)) {
+        kova_shaped_glyph_c_t g[4]{};
+        const size_t n = kova_glyph_atlas_shape_run(atlas, "Helvetica", 14.0f, 1.0f, "\xF0\x9F\x9A\x80", 4, g, 4);
+        check(n >= 1u && g[0].glyph_id != 0u, "non-BMP glyph atlas shape");
+        kova_glyph_atlas_destroy(atlas);
     }
 #if !defined(_WIN32) && !defined(__APPLE__)
     float mw = 0.f, masc = 0.f, mdesc = 0.f;

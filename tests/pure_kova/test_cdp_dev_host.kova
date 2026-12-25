@@ -19,6 +19,7 @@ import x.dev.cdp_router.{
 import x.dev.dev_session.{
     DevSession, HostBackendKind, default_launch_config, dev_session_new,
 }
+import x.dev.hot_reload_state.{HotReloadVault, VAULT_FORMAT, decode_vault}
 import x.dev.fast_refresh.{
     ArtifactContract, AsyncDeliveryStatus, DevHostState, FastRefreshPath, InstanceKey,
     KviewSourceMap, KviewSourceMapEntry, LifecycleBudgetStatus, MigrationError, RefreshStatus,
@@ -1255,6 +1256,350 @@ fn tcdh_test_ws_fragmentation_and_limits() -> void {
     rawbuf_free(f11f)
 }
 
+fn tcdh_test_screencast_detach_reclaims_streams() -> void {
+    let root = make_scratch_dir("kova_tcdh_sc_")
+    defer { let _ = fs_remove_all(root) }
+    let session = dev_session_new("wt_cdp_sc_01", root, "PureKovaScreencastApp", HostBackendKind.Gtk4)
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_sc_01"
+    cfg.worktree_root = root
+    cfg.application_run_id = "run_cdp_sc_0001"
+    cfg.source_revision = "rev_sc_001"
+    cfg.build_identity = "bld_sc_001"
+    cfg.endpoint_port = 19224
+    cfg.endpoint_bind_verified = true
+    cfg.pid = 5152
+    cfg.start_time_ns = 2000000001
+    cfg.run_token = "tok_cdp_sc_01"
+    cfg.profile_dir = root + "/.profile/run_cdp_sc_0001"
+
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(e) => { tcdh_assert(false, "screencast session.launch failed: " + e) },
+    }
+    let router = cdp_router_new(session)
+    let main_tid = session.live_windows().index_get(0).target_id
+    let suite = install_all_cdp_handlers(session, router)
+
+    // 1. 50 cycles of attach -> Page.startScreencast -> detach must leave 0 active and 0 retained streams.
+    let mut i: i64 = 0
+    while i < 50 {
+        let (cid, sid, err) = router.connect_page_client(main_tid, "controller")
+        tcdh_assert(err == "" && cid > 0 && byte_len(sid) > 0, "connected page client for screencast cycle")
+        let start_reply = tcdh_send_rpc(router, cid, i + 1, sid, "Page.startScreencast", "{}")
+        tcdh_assert(!str_contains(start_reply, "\"error\""), "Page.startScreencast succeeded")
+        let _ = router.disconnect_client(cid)
+        i = i + 1
+    }
+    tcdh_assert(suite.active_screencast_count() == 0, "active_screencast_count is 0 after 50 detach cycles")
+    tcdh_assert(suite.screencast_stream_count() == 0, "screencast_stream_count is 0 after 50 detach cycles")
+
+    // 2. While attached, Page.stopScreencast keeps metrics queryable via KovaDev.getScreencastMetrics.
+    let (cid_keep, sid_keep, err_keep) = router.connect_page_client(main_tid, "controller")
+    tcdh_assert(err_keep == "" && cid_keep > 0, "connected page client for stopScreencast metrics check")
+    let _ = tcdh_send_rpc(router, cid_keep, 1001, sid_keep, "Page.startScreencast", "{}")
+    let _ = tcdh_send_rpc(router, cid_keep, 1002, sid_keep, "Page.stopScreencast", "{}")
+    let metrics_reply = tcdh_send_rpc(router, cid_keep, 1003, sid_keep, "KovaDev.getScreencastMetrics", "{}")
+    tcdh_assert(!str_contains(metrics_reply, "\"error\""), "KovaDev.getScreencastMetrics succeeds after stopScreencast")
+    tcdh_assert(suite.active_screencast_count() == 0 && suite.screencast_stream_count() == 1,
+        "stopped attached stream remains inactive and queryable until detach")
+    let _ = router.disconnect_client(cid_keep)
+    tcdh_assert(suite.screencast_stream_count() == 0, "stream reclaimed upon detach")
+    suite.shutdown()
+}
+
+fn tcdh_test_w9_stage3_regressions() -> void {
+    let root = make_scratch_dir("")
+    defer { let _ = fs_remove_all(root) }
+    let session = dev_session_new("wt_w9_s3", root, "W9Stage3App", HostBackendKind.Gtk4)
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_w9_s3"
+    cfg.worktree_root = root
+    cfg.application_run_id = "run_w9_s3_0001"
+    cfg.source_revision = "rev_w9_001"
+    cfg.build_identity = "bld_w9_001"
+    cfg.endpoint_port = 19234
+    cfg.endpoint_bind_verified = true
+    cfg.pid = 5151
+    cfg.start_time_ns = 1000000000
+    cfg.run_token = "tok_w9_01"
+    cfg.profile_dir = root + "/.profile/run_w9_s3_0001"
+
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(e) => { tcdh_assert(false, "w9 session.launch failed: " + e); return },
+    }
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+    let mut main_tid = session.live_windows().index_get(0).target_id
+
+    let (c1, _) = router.connect_browser_client("run_w9_s3_0001")
+    let (c2, _) = router.connect_browser_client("run_w9_s3_0001")
+    let (obs_c, _) = router.connect_browser_client("run_w9_s3_0001")
+
+    let a1 = tcdh_send_rpc(router, c1, 1, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\",\"role\":\"controller\"}")
+    let d1 = match jdoc_parse(a1) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "w9 parse a1"); return } }
+    let s1 = d1.str_val(d1.at(d1.at(d1.root, "result"), "sessionId"))
+
+    let a2 = tcdh_send_rpc(router, c2, 2, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\"}")
+    let d2 = match jdoc_parse(a2) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "w9 parse a2"); return } }
+    let s2 = d2.str_val(d2.at(d2.at(d2.root, "result"), "sessionId"))
+
+    let ao = tcdh_send_rpc(router, obs_c, 3, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\"}")
+    let dobs = match jdoc_parse(ao) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "w9 parse ao"); return } }
+    let sobs = dobs.str_val(dobs.at(dobs.at(dobs.root, "result"), "sessionId"))
+
+    // --- FINDING-1: screenshot scale/dimension/NaN bounds ---
+    let mut c_overflow = default_capture_clip()
+    c_overflow.has_clip = true
+    c_overflow.x = 0.0
+    c_overflow.y = 0.0
+    c_overflow.width = 1.0
+    c_overflow.height = 1.0
+    c_overflow.scale = 2147483648.0
+    let f_ov = suite.capture_target_frame(main_tid, s1, c_overflow)
+    tcdh_assert(!f_ov.ok, "FINDING-1: clip.scale=2147483648 rejected without overflow")
+
+    let mut c_huge_dsf = default_capture_clip()
+    c_huge_dsf.device_scale_factor = 1000.0
+    let f_dsf = suite.capture_target_frame(main_tid, s1, c_huge_dsf)
+    tcdh_assert(!f_dsf.ok, "FINDING-1: deviceScaleFactor=1000.0 rejected")
+
+    let mut c_nan = default_capture_clip()
+    c_nan.device_scale_factor = 0.0 / 0.0
+    let f_nan = suite.capture_target_frame(main_tid, s1, c_nan)
+    tcdh_assert(!f_nan.ok, "FINDING-1: NaN deviceScaleFactor rejected")
+
+    let mut c_2x = default_capture_clip()
+    c_2x.device_scale_factor = 2.0
+    let f_2x = suite.capture_target_frame(main_tid, s1, c_2x)
+    tcdh_assert(f_2x.ok && f_2x.encoded_width == 1440 && f_2x.encoded_height == 1040,
+        "FINDING-1: legal 2x screenshot succeeds")
+
+    // --- FINDING-4: static screencast pump x100 skips PNG encode & preserves receipt ---
+    let sc_start = tcdh_send_rpc(router, c1, 10, s1, "Page.startScreencast", "{\"format\":\"png\",\"everyNthFrame\":1}")
+    tcdh_assert(!str_contains(sc_start, "\"error\""), "FINDING-4: startScreencast ok")
+    let rec_before = tcdh_send_rpc(router, c1, 11, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    let mut pi: i64 = 0
+    let mut emitted_static: i64 = 0
+    while pi < 100 {
+        let evs = suite.pump_all_active_streams()
+        emitted_static = emitted_static + evs.len()
+        pi = pi + 1
+    }
+    tcdh_assert(emitted_static == 0, "FINDING-4: 100 static pumps emit 0 frames")
+    let rec_after = tcdh_send_rpc(router, c1, 11, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    tcdh_assert(rec_before == rec_after, "FINDING-4: unchanged static pumps preserve last_capture_receipt")
+    let _ = tcdh_send_rpc(router, c1, 13, s1, "Page.stopScreencast", "{}")
+
+    // --- ISSUE-1: everyNthFrame=2 skip & maxUnackedFrames=1 backpressure preserve valid 64-char png_sha256 receipt ---
+    let sc_nth = tcdh_send_rpc(router, c1, 14, s1, "Page.startScreencast",
+        "{\"format\":\"png\",\"everyNthFrame\":2,\"maxUnackedFrames\":4}")
+    tcdh_assert(!str_contains(sc_nth, "\"error\""), "ISSUE-1: startScreencast(everyNthFrame=2) ok")
+    let m_nth_before = tcdh_send_rpc(router, c1, 16, s1, "KovaDev.getScreencastMetrics", "{}")
+    let m_nth_d0 = match jdoc_parse(m_nth_before) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse m_nth_before"); return } }
+    let skips_before_nth = m_nth_d0.i64_or(m_nth_d0.at(m_nth_d0.at(m_nth_d0.root, "result"), "unchangedSkips"), -1)
+
+    // Trigger a real visual change so changed == true and everyNthFrame skips it.
+    let _ = tcdh_send_rpc(router, c1, 17, s1, "KovaDev.applyIncrementalRefresh",
+        "{\"sourceRevision\":\"rev_w9_nth\",\"buildIdentity\":\"bld_w9_nth\",\"editCategory\":\"copy\",\"prependedBannerText\":\"NthFrame Banner\"}")
+    let rec_nth_before = tcdh_send_rpc(router, c1, 15, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    let rec_nth_doc0 = match jdoc_parse(rec_nth_before) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse rec_nth_before"); return } }
+    let nth_sha_before = rec_nth_doc0.str_val(rec_nth_doc0.at(rec_nth_doc0.at(rec_nth_doc0.root, "result"), "content_sha256"))
+    tcdh_assert(str_contains(rec_nth_before, "\"ok\":true") && nth_sha_before.len() == 64,
+        "ISSUE-1: pre-pump everyNthFrame=2 receipt has ok=true and 64-char png_sha256")
+    let evs_nth = suite.pump_all_active_streams()
+    tcdh_assert(evs_nth.len() == 0, "ISSUE-1: everyNthFrame=2 skips first changed frame")
+    let m_nth_after = tcdh_send_rpc(router, c1, 18, s1, "KovaDev.getScreencastMetrics", "{}")
+    let m_nth_d1 = match jdoc_parse(m_nth_after) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse m_nth_after"); return } }
+    let skips_after_nth = m_nth_d1.i64_or(m_nth_d1.at(m_nth_d1.at(m_nth_d1.root, "result"), "unchangedSkips"), -1)
+    tcdh_assert(skips_after_nth == skips_before_nth,
+        "ISSUE-1: everyNthFrame=2 skip hit changed path (unchangedSkips unchanged)")
+    let rec_nth_after = tcdh_send_rpc(router, c1, 15, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    let rec_nth_doc1 = match jdoc_parse(rec_nth_after) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse rec_nth_after"); return } }
+    let nth_sha_after = rec_nth_doc1.str_val(rec_nth_doc1.at(rec_nth_doc1.at(rec_nth_doc1.root, "result"), "content_sha256"))
+    tcdh_assert(rec_nth_after == rec_nth_before && nth_sha_after.len() == 64 && nth_sha_after == nth_sha_before,
+        "ISSUE-1: everyNthFrame=2 skip preserves prior valid 64-char png_sha256 receipt")
+    let _ = tcdh_send_rpc(router, c1, 19, s1, "Page.stopScreencast", "{}")
+
+    // Backpressure coalescing with maxUnackedFrames=1 (initial frame stays unacked)
+    let sc_bp = tcdh_send_rpc(router, c1, 114, s1, "Page.startScreencast",
+        "{\"format\":\"png\",\"everyNthFrame\":1,\"maxUnackedFrames\":1}")
+    tcdh_assert(!str_contains(sc_bp, "\"error\""), "ISSUE-1: startScreencast(maxUnackedFrames=1) ok")
+    let _ = tcdh_send_rpc(router, c1, 116, s1, "KovaDev.applyIncrementalRefresh",
+        "{\"sourceRevision\":\"rev_w9_bp\",\"buildIdentity\":\"bld_w9_bp\",\"editCategory\":\"copy\",\"prependedBannerText\":\"Backpressure Banner\"}")
+    let rec_bp_before = tcdh_send_rpc(router, c1, 115, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    let rec_bp_doc0 = match jdoc_parse(rec_bp_before) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse rec_bp_before"); return } }
+    let bp_sha_before = rec_bp_doc0.str_val(rec_bp_doc0.at(rec_bp_doc0.at(rec_bp_doc0.root, "result"), "content_sha256"))
+    tcdh_assert(str_contains(rec_bp_before, "\"ok\":true") && bp_sha_before.len() == 64,
+        "ISSUE-1: pre-pump maxUnackedFrames=1 receipt has ok=true and 64-char png_sha256")
+    let evs_bp = suite.pump_all_active_streams()
+    tcdh_assert(evs_bp.len() == 0, "ISSUE-1: maxUnackedFrames=1 coalesces changed frame under backpressure")
+    let m_bp_after = tcdh_send_rpc(router, c1, 117, s1, "KovaDev.getScreencastMetrics", "{}")
+    tcdh_assert(
+        str_contains(m_bp_after, "\"coalescedDirtyPending\":true") &&
+        str_contains(m_bp_after, "\"backpressureCoalesced\":1"),
+        "ISSUE-1: maxUnackedFrames=1 hit backpressure coalescing branch",
+    )
+    let rec_bp_after = tcdh_send_rpc(router, c1, 115, s1, "KovaDev.getLastCaptureReceipt", "{}")
+    let rec_bp_doc1 = match jdoc_parse(rec_bp_after) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "ISSUE-1: parse rec_bp_after"); return } }
+    let bp_sha_after = rec_bp_doc1.str_val(rec_bp_doc1.at(rec_bp_doc1.at(rec_bp_doc1.root, "result"), "content_sha256"))
+    tcdh_assert(rec_bp_after == rec_bp_before && bp_sha_after.len() == 64 && bp_sha_after == bp_sha_before,
+        "ISSUE-1: backpressure coalescing preserves prior valid 64-char png_sha256 receipt")
+    let _ = tcdh_send_rpc(router, c1, 118, s1, "Page.stopScreencast", "{}")
+
+    // --- FINDING-5: single code_epoch bump, honest captureUs, bounded eb_batches ---
+    let mut unit = new_view_hir_unit()
+    unit.view_id = 1
+    unit.module = "app.w9"
+    unit.fn_name = "W9View"
+    unit.target_abi_id = builtin.truncate[u32]((1 << 16) | builtin.size_of[usize]())
+    let mut vnodes = Vec[ViewNode].new()
+    vnodes.push(new_view_node(0, PRIM_VIEW))
+    unit.templates.push(ViewTemplate { template_id: 0, nodes: move vnodes })
+    let vjson = unit.serialize_json() catch err { tcdh_assert(false, "w9 serialize: " + err); return }
+    let vsha = sha256_hex_str(vjson)
+    let vpath = root + "/w9_batch.view.json"
+    let _ = publish_view_hir(vpath, vjson) catch err { tcdh_assert(false, "w9 publish: " + err); return }
+
+    let epoch_before = session.code_epoch()
+    let _ = tcdh_send_rpc(router, c1, 20, s1, "KovaDev.submitEditBatch",
+        "{\"batchId\":\"w9_b1\",\"declaredFiles\":[\"app/a.kova\"],\"inlineFiles\":[{\"relativePath\":\"app/a.kova\",\"content\":\"fn a() {}\"}],\"isCheckpoint\":true}")
+    let _ = tcdh_send_rpc(router, c1, 21, s1, "KovaDev.completeEditBatchArtifact",
+        "{\"batchSeq\":1,\"compileOk\":true,\"compileMs\":2.0,\"writableOutputPath\":" +
+        json_quote(vpath) + ",\"artifactSha256\":" + json_quote(vsha) + "}")
+    let lres = tcdh_send_rpc(router, c1, 22, s1, "KovaDev.loadReadyEditBatches", "{\"composeFrame\":true}")
+    tcdh_assert(str_contains(lres, "\"loadedCount\":1") && str_contains(lres, "\"frameRefreshed\":true"),
+        "FINDING-5: loadReadyEditBatches composed frame")
+    tcdh_assert(session.code_epoch() == epoch_before + 1,
+        "FINDING-5: single loadReadyEditBatches bumps code_epoch by exactly +1")
+    let tr_res = tcdh_send_rpc(router, c1, 23, s1, "KovaDev.getEditBatchBuildTrace", "{}")
+    let tr_doc = match jdoc_parse(tr_res) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "parse trace"); return } }
+    let tr_arr = tr_doc.items(tr_doc.at(tr_doc.at(tr_doc.root, "result"), "trace"))
+    let mut loaded_ep: i64 = -1
+    let mut composed_ep: i64 = -1
+    let mut composed_cap_us: i64 = -1
+    let mut composed_lay_us: i64 = -1
+    let mut composed_pnt_us: i64 = -1
+    let mut ti: i64 = 0
+    while ti < tr_arr.len() {
+        let item = tr_arr.index_get(ti)
+        let stg = tr_doc.str_val(tr_doc.at(item, "stage"))
+        if stg == "artifact_loaded" { loaded_ep = tr_doc.i64_or(tr_doc.at(item, "loadedCodeEpoch"), -1) }
+        if stg == "frame_composed" {
+            composed_ep = tr_doc.i64_or(tr_doc.at(item, "loadedCodeEpoch"), -1)
+            let tim = tr_doc.at(item, "timingsUs")
+            composed_cap_us = tr_doc.i64_or(tr_doc.at(tim, "captureUs"), -1)
+            composed_lay_us = tr_doc.i64_or(tr_doc.at(tim, "layoutUs"), -1)
+            composed_pnt_us = tr_doc.i64_or(tr_doc.at(tim, "paintUs"), -1)
+        }
+        ti = ti + 1
+    }
+    tcdh_assert(
+        composed_cap_us > 0 && composed_lay_us == 0 && composed_pnt_us == 0,
+        "FINDING-5: real captureUs > 0 and layoutUs/paintUs == 0 on frame_composed",
+    )
+    tcdh_assert(loaded_ep > 0 && loaded_ep == composed_ep,
+        "FINDING-5: artifact_loaded and frame_composed loadedCodeEpoch match")
+
+    // Submit > 64 batches and complete/reject them to verify eb_batches is bounded
+    let mut bi: i64 = 2
+    while bi <= 70 {
+        let _ = tcdh_send_rpc(router, c1, 200 + bi, s1, "KovaDev.submitEditBatch",
+            "{\"batchId\":\"w9_b" + i64_to_str(bi) + "\",\"declaredFiles\":[\"app/a.kova\"],\"inlineFiles\":[{\"relativePath\":\"app/a.kova\",\"content\":\"fn a() {}\"}]}")
+        let _ = tcdh_send_rpc(router, c1, 300 + bi, s1, "KovaDev.completeEditBatchArtifact",
+            "{\"batchSeq\":" + i64_to_str(bi) + ",\"compileOk\":false,\"compileMs\":1.0}")
+        bi = bi + 1
+    }
+    tcdh_assert(suite.eb_batches_count() <= 64, "FINDING-5: eb_batches stays bounded by max_trace_history")
+
+    // --- FINDING-3: permit promotion on client_disconnect & disconnect_client, ledger guards ---
+    let _ = tcdh_send_rpc(router, c1, 30, s1, "KovaDev.configureResourceBudget",
+        "{\"maxInFlightRequests\":1,\"maxQueueDepth\":4,\"maxEncodeConcurrency\":1}")
+    let p1 = tcdh_send_rpc(router, c1, 31, s1, "KovaDev.admitBudgetWork", "{\"allowQueue\":true}")
+    tcdh_assert(str_contains(p1, "\"admitted_full_rate\""), "FINDING-3: S1 admitted")
+    let p2 = tcdh_send_rpc(router, c2, 32, s2, "KovaDev.admitBudgetWork", "{\"allowQueue\":true}")
+    tcdh_assert(str_contains(p2, "\"queued_with_backpressure\""), "FINDING-3: S2 queued behind S1")
+    let _ = tcdh_send_rpc(router, c1, 33, s1, "KovaDev.reapResources", "{\"trigger\":\"client_disconnect\"}")
+    let l_after_reap = tcdh_send_rpc(router, c2, 34, s2, "KovaDev.getResourceLedger", "{}")
+    tcdh_assert(
+        str_contains(l_after_reap, "\"inFlightRequests\":1") &&
+        str_contains(l_after_reap, "\"queuedRequests\":0"),
+        "FINDING-3: reapResources(client_disconnect) promotes queued S2 permit",
+    )
+
+    // Now S2 holds the slot; queue S1 again, then disconnect_client(c2)
+    let p3 = tcdh_send_rpc(router, c1, 35, s1, "KovaDev.admitBudgetWork", "{\"allowQueue\":true}")
+    tcdh_assert(str_contains(p3, "\"queued_with_backpressure\""), "FINDING-3: S1 queued behind S2")
+    let _ = router.disconnect_client(c2)
+    let l_after_disc = tcdh_send_rpc(router, c1, 36, s1, "KovaDev.getResourceLedger", "{}")
+    tcdh_assert(
+        str_contains(l_after_disc, "\"inFlightRequests\":1") &&
+        str_contains(l_after_disc, "\"queuedRequests\":0"),
+        "FINDING-3: router.disconnect_client promotes queued S1 permit",
+    )
+
+    // appendJsonlPath observer & path-escape rejection
+    let obs_flush = tcdh_send_rpc(router, obs_c, 37, sobs, "KovaDev.getResourceLedger",
+        "{\"appendJsonlPath\":" + json_quote(root + "/obs_ledger.jsonl") + "}")
+    tcdh_assert(str_contains(obs_flush, "OBSERVER_READ_ONLY"),
+        "FINDING-3: observer rejected from getResourceLedger(appendJsonlPath)")
+    let esc_flush = tcdh_send_rpc(router, c1, 38, s1, "KovaDev.getResourceLedger",
+        "{\"appendJsonlPath\":\"/tmp/outside_w9_worktree_ledger.jsonl\"}")
+    tcdh_assert(str_contains(esc_flush, "INVALID_REQUEST"),
+        "FINDING-3: out-of-worktree appendJsonlPath rejected")
+
+    // --- FINDING-2 & FINDING-3: texture_history & reserved_evidence_bytes reclamation ---
+    tcdh_assert(suite.reserve_evidence_bytes(4096), "FINDING-3: reserve_evidence_bytes succeeds")
+    let f_pre = suite.capture_target_frame(main_tid, s1, default_capture_clip())
+    tcdh_assert(f_pre.ok && suite.texture_history_count() == 1, "FINDING-2: texture_history_count == 1 after capture")
+    let cr_res = tcdh_send_rpc(router, c1, 40, s1, "KovaDev.cleanRestart", "{}")
+    tcdh_assert(str_contains(cr_res, "\"ok\":true"), "FINDING-2: cleanRestart succeeded")
+    tcdh_assert(suite.texture_history_count() == 0, "FINDING-2: texture_history_count == 0 after cleanRestart")
+
+    main_tid = session.live_windows().index_get(0).target_id
+    let a1b = tcdh_send_rpc(router, c1, 41, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\",\"role\":\"controller\"}")
+    let d1b = match jdoc_parse(a1b) { Ok(move d) => d, Err(_) => { tcdh_assert(false, "parse a1b"); return } }
+    let s1b = d1b.str_val(d1b.at(d1b.at(d1b.root, "result"), "sessionId"))
+    let f_post = suite.capture_target_frame(main_tid, s1b, default_capture_clip())
+    tcdh_assert(f_post.ok && suite.texture_history_count() == 1, "FINDING-2: texture_history_count == 1 after post-restart capture")
+
+    let _ = tcdh_send_rpc(router, c1, 42, s1b, "KovaDev.reapResources", "{\"trigger\":\"app_crash\"}")
+    tcdh_assert(suite.texture_history_count() == 0, "FINDING-2: texture_history_count == 0 after reapResources(app_crash)")
+    let l_after_crash = tcdh_send_rpc(router, c1, 43, s1b, "KovaDev.getResourceLedger", "{}")
+    tcdh_assert(str_contains(l_after_crash, "\"reservedEvidenceBytes\":0"),
+        "FINDING-3: reserved_evidence_bytes reset to 0 after process-level reapResources")
+
+    // --- FINDING-6: non-@io HotReloadVault.destroy() & contains() loop ---
+    let mut hi: i64 = 0
+    while hi < 64 {
+        let mut v = HotReloadVault.new()
+        let _ = v.begin_reload(1)
+        tcdh_assert(!v.contains("k1"), "FINDING-6: fresh vault does not contain k1")
+        tcdh_assert(v.preserve("k1", 42, "payload"), "FINDING-6: preserve k1")
+        tcdh_assert(v.contains("k1"), "FINDING-6: vault contains k1")
+        let wire = v.encode_vault()
+        v.destroy()
+        let decoded = match move decode_vault(wire) {
+            Ok(move dv) => move dv,
+            Err(_) => { tcdh_assert(false, "FINDING-6: decode_vault failed"); return },
+        }
+        tcdh_assert(decoded.contains("k1"), "FINDING-6: decoded vault contains k1")
+        decoded.destroy()
+        hi = hi + 1
+    }
+
+    let _ = router.disconnect_client(obs_c)
+    let _ = router.disconnect_client(c1)
+    let _ = router.shutdown_session()
+    suite.shutdown()
+    session.destroy()
+}
+
 fn tcdh_run_all() -> void {
     tcdh_test_string_buffer()
     tcdh_test_byte_slicing()
@@ -1263,6 +1608,8 @@ fn tcdh_run_all() -> void {
     tcdh_test_router_and_all_cdp_handlers()
     tcdh_test_cdp_suite_lifecycle_and_buffers()
     tcdh_test_ws_fragmentation_and_limits()
+    tcdh_test_screencast_detach_reclaims_streams()
+    tcdh_test_w9_stage3_regressions()
     println("[PASS] test_cdp_dev_host.kova: all Pure-Kova CDP & Dev-Host checks passed")
 }
 

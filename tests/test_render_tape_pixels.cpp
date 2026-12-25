@@ -5,6 +5,15 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#if !defined(_WIN32)
+#include "kova/pal/kova_sys_pal.h"
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#endif
 using namespace kova::pal::tape;
 #if !defined(_WIN32)
 extern "C" void kova_pal_render_tape_set_test_fail_stage(int stage);
@@ -291,6 +300,149 @@ int main() {
     }
     kova_pal_render_tape_set_test_fail_stage(0);
     if (!draw(fallback_text.data(), fallback_text.size()) || image != expected_fallback) return 30;
+
+    // FINDING-1: Dirty-rect replay with shadow + gradient + op 29/30 transparency mask and fractional clip_rects.
+    {
+        std::vector<uint8_t> rich;
+        append_u32(rich, 22u | (7u << 8)); // shadow
+        append_u32(rich, f(0.f)); append_u32(rich, f(0.f)); append_u32(rich, f(0.f)); append_u32(rich, f(0.6f));
+        append_u32(rich, f(2.f)); append_u32(rich, f(2.f)); append_u32(rich, f(1.f));
+        append_u32(rich, 19u | (5u << 8)); // linear gradient fill
+        append_u32(rich, f(0.f)); append_u32(rich, f(8.f)); append_u32(rich, f(4.f)); append_u32(rich, f(48.f)); append_u32(rich, f(28.f));
+        append_u32(rich, 21u | (5u << 8)); append_u32(rich, f(0.f)); append_u32(rich, f(1.f)); append_u32(rich, f(0.2f)); append_u32(rich, f(0.1f)); append_u32(rich, f(1.f));
+        append_u32(rich, 21u | (5u << 8)); append_u32(rich, f(1.f)); append_u32(rich, f(0.1f)); append_u32(rich, f(0.4f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f));
+        append_u32(rich, 29u | (4u << 8)); // transparency layer + mask gradient
+        append_u32(rich, f(10.f)); append_u32(rich, f(6.f)); append_u32(rich, f(44.f)); append_u32(rich, f(26.f));
+        append_u32(rich, 21u | (5u << 8)); append_u32(rich, f(0.f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f));
+        append_u32(rich, 21u | (5u << 8)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f)); append_u32(rich, f(1.f)); append_u32(rich, f(0.3f));
+        append_u32(rich, 7u | (4u << 8)); append_u32(rich, f(10.f)); append_u32(rich, f(6.f)); append_u32(rich, f(34.f)); append_u32(rich, f(20.f));
+        append_u32(rich, 24u | (1u << 8)); append_u32(rich, f(0.f));
+        append_u32(rich, 30u); // end transparency layer
+        for (bool clr : {true, false}) {
+            std::array<uint8_t, 64 * 32 * 4> full{}, sub{};
+            full.fill(0x33); sub.fill(0x33);
+            const kova_ui_rect_c_t dirty{16.f, 8.f, 24.f, 16.f};
+            if (!kova_pal_render_tape_replay_rgba(full.data(), 64, 32, 256, rich.data(), rich.size(), nullptr, 0, nullptr, 0, clr)) return 48;
+            if (!kova_pal_render_tape_replay_rgba(sub.data(), 64, 32, 256, rich.data(), rich.size(), nullptr, 0, &dirty, 1, clr)) return 49;
+            for (int y = 0; y < 32; ++y) for (int x = 0; x < 64; ++x) {
+                const size_t o = (size_t(y) * 64 + x) * 4u;
+                const bool in = (x >= 16 && x < 40 && y >= 8 && y < 24);
+                for (int c = 0; c < 4; ++c) {
+#if defined(__APPLE__)
+                    if (in ? (std::abs(int(sub[o + c]) - int(full[o + c])) > (c == 3 ? 1 : 3)) : (sub[o + c] != uint8_t(0x33))) return 50;
+#else
+                    if (sub[o + c] != (in ? full[o + c] : uint8_t(0x33))) return 50;
+#endif
+                }
+            }
+        }
+        // Non-integer float clip_rects with clear_clips=true must preserve fractional edge background pixels.
+        std::array<uint8_t, 64 * 32 * 4> full_f{}, sub_f{};
+        full_f.fill(0x60); sub_f.fill(0x60);
+        const kova_ui_rect_c_t frac{10.5f, 6.25f, 12.5f, 10.5f};
+        const kova_ui_rect_c_t full_clip{0.f, 0.f, 64.f, 32.f};
+        if (!kova_pal_render_tape_replay_rgba(sub_f.data(), 64, 32, 256, rich.data(), rich.size(), nullptr, 0, &frac, 1, true)) return 51;
+        // Edge pixel (10, 6) has partial clip coverage, so it must neither be fully cleared to 0 nor untouched 0x60.
+        const size_t edge_off = (size_t(6) * 64 + 10) * 4u;
+        if (sub_f[edge_off + 3] == 0) return 52;
+        if (!kova_pal_render_tape_replay_rgba(full_f.data(), 64, 32, 256, rich.data(), rich.size(), nullptr, 0, &full_clip, 1, true)) return 53;
+        for (int y = 7; y < 16; ++y) for (int x = 11; x < 22; ++x) {
+            const size_t o = (size_t(y) * 64 + x) * 4u;
+#if defined(__APPLE__)
+            for (int c = 0; c < 4; ++c) if (std::abs(int(sub_f[o + c]) - int(full_f[o + c])) > (c == 3 ? 1 : 3)) return 54;
+#else
+            if (std::memcmp(sub_f.data() + o, full_f.data() + o, 4) != 0) return 54;
+#endif
+        }
+    }
+    // ISSUE-3: Offscreen / degenerate clip_rects must still validate non-empty tapes and never modify rgba.
+    {
+        const kova_ui_rect_c_t offscreen{1000.f, 1000.f, 10.f, 10.f};
+        const kova_ui_rect_c_t degenerate{0.f, 0.f, 0.f, 0.f};
+        auto check_empty_clip = [&](const void* data, size_t len, const float* slots, size_t sc,
+                                    const kova_ui_rect_c_t& cr, bool clr, bool expect_ok) {
+            image.fill(0x5a);
+            const bool ok = kova_pal_render_tape_replay_rgba(image.data(), 64, 32, 256,
+                static_cast<const uint8_t*>(data), len, slots, sc, &cr, 1, clr);
+            return ok == expect_ok && std::all_of(image.begin(), image.end(), [](uint8_t b) { return b == 0x5a; });
+        };
+        if (!check_empty_clip(nullptr, 0, nullptr, 0, offscreen, true, true)) return 60;
+        if (!check_empty_clip(nullptr, 0, nullptr, 0, degenerate, false, true)) return 61;
+        if (!check_empty_clip(bitmap, sizeof(bitmap), nullptr, 0, offscreen, true, true)) return 62;
+        if (!check_empty_clip(bitmap, sizeof(bitmap), nullptr, 0, offscreen, false, true)) return 63;
+        std::vector<uint8_t> bad_op; append_u32(bad_op, 31u);
+        std::vector<uint8_t> unclosed_mask;
+        append_u32(unclosed_mask, 29u | (4u << 8));
+        append_u32(unclosed_mask, f(0.f)); append_u32(unclosed_mask, f(0.f)); append_u32(unclosed_mask, f(8.f)); append_u32(unclosed_mask, f(8.f));
+        for (const auto& cr : {offscreen, degenerate}) {
+            if (!check_empty_clip(bad_op.data(), bad_op.size(), nullptr, 0, cr, true, false)) return 64;
+            if (!check_empty_clip(bitmap, sizeof(bitmap) - 1, nullptr, 0, cr, false, false)) return 65;
+            if (!check_empty_clip(anim_slot2.data(), anim_slot2.size(), good_slot, 1, cr, true, false)) return 66;
+            if (!check_empty_clip(bad_txt_tape.data(), bad_txt_tape.size(), nullptr, 0, cr, false, false)) return 67;
+            if (!check_empty_clip(unclosed_mask.data(), unclosed_mask.size(), nullptr, 0, cr, true, false)) return 68;
+        }
+    }
+    // FINDING-4: Glyph Atlas transparent cache hit consistency.
+    {
+        auto* atlas = kova_glyph_atlas_create(256, 256);
+        if (!atlas) return 55;
+        kova_shaped_glyph_c_t g1[16]{}, g2[16]{};
+        const char* txt = "KovaAtlasHit";
+        const size_t n1 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, txt, std::strlen(txt), g1, 16);
+        kova_glyph_atlas_stats_c_t st1{}, st2{};
+        kova_glyph_atlas_get_stats(atlas, &st1);
+        const size_t n2 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, txt, std::strlen(txt), g2, 16);
+        kova_glyph_atlas_get_stats(atlas, &st2);
+        kova_shaped_glyph_c_t fb1[32]{}, fb2[32]{};
+        const char* fb_txt = "Atlas\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80";
+        const size_t fn1 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, fb_txt, std::strlen(fb_txt), fb1, 32);
+        kova_glyph_atlas_stats_c_t st3{}, st4{};
+        kova_glyph_atlas_get_stats(atlas, &st3);
+        const size_t fn2 = kova_glyph_atlas_shape_run(atlas, "sans-serif", 14.f, 1.f, fb_txt, std::strlen(fb_txt), fb2, 32);
+        kova_glyph_atlas_get_stats(atlas, &st4);
+        kova_glyph_atlas_destroy(atlas);
+        if (n1 == 0 || n1 != n2 || st2.cache_hits <= st1.cache_hits || std::memcmp(g1, g2, n1 * sizeof(g1[0])) != 0) return 56;
+        if (fn1 == 0 || fn1 != fn2 || st4.cache_hits <= st3.cache_hits || std::memcmp(fb1, fb2, fn1 * sizeof(fb1[0])) != 0) return 69;
+    }
+    // FINDING-5 (POSIX): Multi-thread atomic write race & long CRLF env_lines_utf8 in proc_exec_capture.
+    {
+        const std::string dir = "/tmp/kova_pal_atomic_test_" + std::to_string(long(getpid()));
+        const std::string target = dir + "/shared.txt";
+        kova_pal_fs_remove_all(dir.c_str());
+        std::atomic<bool> all_ok{true};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) threads.emplace_back([&, t] {
+            std::string payload(64, char('A' + t));
+            for (int i = 0; i < 100; ++i)
+                if (!kova_pal_fs_write_atomic(target.c_str(), reinterpret_cast<const uint8_t*>(payload.data()), payload.size())) all_ok.store(false);
+        });
+        for (auto& th : threads) th.join();
+        size_t flen = 0; uint8_t* fdata = kova_pal_fs_read_file(target.c_str(), &flen);
+        char* listing = kova_pal_fs_list_dir_lines(dir.c_str());
+        const bool content_ok = fdata && flen == 64 && std::all_of(fdata, fdata + flen, [&](uint8_t b) { return b == fdata[0]; });
+        const bool no_tmp = listing && std::strstr(listing, ".tmp") == nullptr;
+        kova_pal_free(fdata); kova_pal_free(listing); kova_pal_fs_remove_all(dir.c_str());
+        if (!all_ok.load() || !content_ok || !no_tmp) return 57;
+
+        std::string long_val(5000, 'Z');
+        std::string env_lines = "KOVA_CRLF_TEST=ok\r\nKOVA_LONG_TEST=" + long_val + "\r\n";
+        const char* argv[] = {"/bin/sh", "-c", "printf \"%s:%s\" \"$KOVA_CRLF_TEST\" \"$KOVA_LONG_TEST\"", nullptr};
+        uint8_t* out_buf = nullptr; size_t out_len = 0;
+        const int32_t rc = kova_pal_proc_exec_capture(argv, nullptr, env_lines.c_str(), &out_buf, &out_len, nullptr, nullptr);
+        const std::string expected = "ok:" + long_val;
+        const bool env_ok = (rc == 0 && out_buf && out_len == expected.size() && std::memcmp(out_buf, expected.data(), expected.size()) == 0);
+        kova_pal_free(out_buf);
+        if (!env_ok) return 58;
+        std::string many_env;
+        for (int i = 0; i < 24; ++i) many_env += "KOVA_GROW_" + std::to_string(i) + "=v" + std::to_string(i) + "\n";
+        many_env += "KOVA_GROW_0=overridden\r\n";
+        const char* argv2[] = {"/bin/sh", "-c", "printf \"%s:%s\" \"$KOVA_GROW_0\" \"$KOVA_GROW_23\"", nullptr};
+        out_buf = nullptr; out_len = 0;
+        const int32_t rc2 = kova_pal_proc_exec_capture(argv2, nullptr, many_env.c_str(), &out_buf, &out_len, nullptr, nullptr);
+        const bool grow_ok = (rc2 == 0 && out_buf && out_len == 14 && std::memcmp(out_buf, "overridden:v23", 14) == 0);
+        kova_pal_free(out_buf);
+        if (!grow_ok) return 70;
+    }
 #endif
 #if defined(KOVA_UI_CANVAS_D2D)
     auto visible = [&] { for (size_t i=3;i<image.size();i+=4) if (image[i]) return true; return false; };
@@ -308,5 +460,6 @@ int main() {
     kova_pal_shaped_paragraph_free(&shaped);
     if (path.size() <= sizeof(header)+28 || !draw(path.data(),path.size()) || !visible()) return 9;
     if (draw(path.data(),path.size()-1)) return 10;
+    if (!draw(text,sizeof(text)-3) || !visible()) return 59; // FINDING-5: EndDrawGuard recovery after early error return
 #endif
 }

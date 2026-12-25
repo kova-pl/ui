@@ -499,8 +499,92 @@ fn verify_transient_text_hash_collision_miss() -> void {
 }
 
 @io
+fn verify_pre_eviction_committed_lease_budget_and_same_paragraph_reuse() -> void {
+    // Regression 1: Budget = 1024; two live 600B paragraphs. Acquiring a lease on the 2nd
+    // live paragraph BEFORE eviction must be rejected with LeaseBudgetExceeded so subsequent
+    // eviction/retire never exceeds max_retained_lease_bytes.
+    let mut cache1 = ParagraphLeaseCache.create(4, 4, 1024) catch { assert(false); return }
+    let p1 = cache1.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 501, width_bits: 0x43c80000 },
+        501, 0x43c80000, 80, 3, 600,
+    ) catch { assert(false); return }
+    let p2 = cache1.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 502, width_bits: 0x43c80000 },
+        502, 0x43c80000, 80, 3, 600,
+    ) catch { assert(false); return }
+
+    let l1 = cache1.acquire_lease(p1) catch { assert(false); return }
+    assert_msg(cache1.telemetry().retained_lease_bytes == 0, "M4_LIVE_LEASE_DETACHED_BYTES_STILL_ZERO")
+
+    let over_pre_evict = cache1.acquire_lease(p2)
+    let rejected_pre_evict = match over_pre_evict {
+        Err(.LeaseBudgetExceeded(req, ret, bud)) => req == 600 && ret == 600 && bud == 1024,
+        _ => false,
+    }
+    assert_msg(rejected_pre_evict && cache1.telemetry().lease_budget_rejections == 1, "M4_PRE_EVICT_LEASE_BUDGET_ENFORCED")
+
+    let rem = cache1.destroy_or_retire()
+    assert_msg(rem == 1, "M4_PRE_EVICT_ONLY_P1_RETAINED")
+    assert_msg(cache1.telemetry().retained_lease_bytes <= 1024, "M4_RETAINED_BYTES_BOUNDED_BY_BUDGET")
+    assert_msg(cache1.telemetry().retained_lease_bytes == 600, "M4_RETAINED_BYTES_EXACT_600")
+    assert_msg(cache1.release_lease(l1).is_ok(), "M4_PRE_EVICT_RELEASE_L1")
+    assert_msg(cache1.residual_paragraphs() == 0 && cache1.telemetry().retained_lease_bytes == 0, "M4_PRE_EVICT_CLEAN")
+    cache1.drop_cache()
+
+    // Regression 2: Multiple leases on the SAME live paragraph (600B, budget 1024) must NOT
+    // double-count budget; releasing 1 of 2 keeps committed bytes at 600; releasing 2nd returns to 0.
+    let mut cache2 = ParagraphLeaseCache.create(4, 4, 1024) catch { assert(false); return }
+    let q1 = cache2.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 601, width_bits: 0x43c80000 },
+        601, 0x43c80000, 80, 3, 600,
+    ) catch { assert(false); return }
+    let q2 = cache2.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 602, width_bits: 0x43c80000 },
+        602, 0x43c80000, 80, 3, 600,
+    ) catch { assert(false); return }
+
+    let qa = cache2.acquire_lease(q1) catch { assert(false); return }
+    let qb = cache2.acquire_lease(q1) catch { assert(false); return }
+    assert_msg(cache2.telemetry().lease_budget_rejections == 0, "M4_SAME_PARAGRAPH_NO_DOUBLE_COUNT")
+
+    // Releasing first lease leaves q1 still leased (600B committed) -> q2 still exceeds 1024.
+    assert_msg(!(cache2.release_lease(qa) catch { assert(false); true }), "M4_SAME_PARAGRAPH_FIRST_REL_NO_FREE")
+    assert_msg(cache2.acquire_lease(q2).is_err(), "M4_STILL_COMMITTED_600_BLOCKS_Q2")
+
+    // Releasing second (final) lease on q1 drops committed bytes to 0 -> q2 now succeeds!
+    assert_msg(!(cache2.release_lease(qb) catch { assert(false); true }), "M4_SAME_PARAGRAPH_SECOND_REL_LIVE_NO_FREE")
+    let lq2 = cache2.acquire_lease(q2) catch { assert(false); return }
+    assert_msg(cache2.release_lease(lq2).is_ok(), "M4_Q2_LEASE_OK_AND_RELEASED")
+    assert_msg(cache2.destroy_or_retire() == 0, "M4_CACHE2_CLEAN_TEARDOWN")
+    cache2.drop_cache()
+
+    // Regression 3: Overflow-safe budget check when `committed_leased_bytes > 0` and
+    // `footprint` is at the `i64::MAX - committed` boundary (`9223372036854775207`).
+    let mut cache3 = ParagraphLeaseCache.create(4, 4, 1024) catch { assert(false); return }
+    let r1 = cache3.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 701, width_bits: 0x43c80000 },
+        701, 0x43c80000, 16, 1, 600,
+    ) catch { assert(false); return }
+    let r_huge = cache3.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 702, width_bits: 0x43c80000 },
+        702, 0x43c80000, 16, 1, 9223372036854775207,
+    ) catch { assert(false); return }
+    let lr1 = cache3.acquire_lease(r1) catch { assert(false); return }
+    let huge_rej = cache3.acquire_lease(r_huge)
+    let is_huge_budget_err = match huge_rej {
+        Err(.LeaseBudgetExceeded(req, ret, bud)) => req == 9223372036854775207 && ret == 600 && bud == 1024,
+        _ => false,
+    }
+    assert_msg(is_huge_budget_err && cache3.telemetry().lease_budget_rejections == 1, "M4_OVERFLOW_SAFE_LEASE_BUDGET")
+    assert_msg(cache3.release_lease(lr1).is_ok(), "M4_CACHE3_RELEASE_R1")
+    assert_msg(cache3.destroy_or_retire() == 0, "M4_CACHE3_CLEAN_TEARDOWN")
+    cache3.drop_cache()
+}
+
+@io
 fn main() -> void {
     verify_short_borrow_and_transient_overwrite()
+    verify_pre_eviction_committed_lease_budget_and_same_paragraph_reuse()
     verify_lru_eviction_multi_lease_budget_and_destroy()
     verify_zero_retained_capacity_and_repeated_retire()
     verify_transient_text_hash_collision_miss()

@@ -86,7 +86,8 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
     D2D1_ROUNDED_RECT rect{}; bool has_rect = false;
     Matrix rect_transform = Matrix::Identity();
     Reader r{tape_bytes, tape_len};
-    rt->BeginDraw(); rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    rt->BeginDraw(); struct EndDrawGuard { ID2D1RenderTarget* t; ~EndDrawGuard() { if (t) t->EndDraw(); } } end_guard{rt.Get()};
+    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     while (r.left) {
         unsigned op, flags; float v[7]{};
         if (!r.command(op, flags, v, anim_slots, slot_count)) return false;
@@ -159,7 +160,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
         }
         rt->SetTransform(st.transform);
     }
-    if (FAILED(rt->EndDraw())) return false;
+    end_guard.t = nullptr; if (FAILED(rt->EndDraw())) return false;
     rt.Reset();
     if (FAILED(bitmap->CopyPixels(nullptr, width*4, UINT(pixels.size()*4), reinterpret_cast<BYTE*>(pixels.data())))) return false;
     // Commit only damaged pixels, after successful decoding and rasterization.
