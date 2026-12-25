@@ -307,7 +307,10 @@ impl ViewportSessionManagerInner {
         let item_owner = self.mounted.index_get(pos).owner
         if !write.owner_is_live(item_owner) { return false }
         let prev = write.current_owner()
-        let child = write.push_owner_under(item_owner) ?? { return false }
+        let child = write.push_owner_under(item_owner) ?? {
+            write.restore_owner(prev)
+            return false
+        }
         action(write, child)
         write.restore_owner(prev)
         return true
@@ -328,6 +331,7 @@ impl ViewportSessionManagerInner {
         }
         let prev = write.current_owner()
         let item_owner = write.push_owner_under(self.view_root_owner) ?? {
+            write.restore_owner(prev)
             let _ = self.app.close(v_scope)
             match self.app.retire(v_scope) {
                 Ok(_) => {},
@@ -422,10 +426,24 @@ impl ViewportSessionManagerInner {
         let in_vp = idx >= rng.first_index && idx < rng.end_index
         let max_ret = builtin.lossy_to[i64](self.us.index_get(0))
 
-        // Count existing offscreen retained holds if this item would add a new offscreen hold
+        // Count existing offscreen mounted items before adding a new offscreen hold;
+        // refreshing or updating holds on an already-mounted offscreen item does not double-count it.
         let existing_pos = self.find_mounted_pos(item_key)
-        if !in_vp && max_ret == 0 {
-            return Err(ViewportSessionError.RetentionBudgetExceeded)
+        if !in_vp {
+            if max_ret <= 0 {
+                return Err(ViewportSessionError.RetentionBudgetExceeded)
+            }
+            let mut offscreen_count: i64 = 0
+            let mut j: i64 = 0
+            while j < self.mounted.len() {
+                if j != existing_pos && !self.mounted.index_get(j).in_viewport_or_overscan {
+                    offscreen_count = offscreen_count + 1
+                }
+                j = j + 1
+            }
+            if offscreen_count >= max_ret {
+                return Err(ViewportSessionError.RetentionBudgetExceeded)
+            }
         }
         let pos = if existing_pos >= 0 {
             existing_pos
@@ -605,6 +623,20 @@ impl ViewportSessionManagerInner {
     }
 
     @io
+    fn rollback_create(mut self, mut write: WriteCtx) -> void {
+        self.alive = false
+        let _ = self.us.set(5, 0)
+        if write.owner_is_live(self.view_root_owner) {
+            let _ = write.dispose_owner(self.view_root_owner)
+        }
+        let _ = self.app.close(self.view_root_scope)
+        match self.app.retire(self.view_root_scope) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }
+
+    @io
     fn destroy(mut self) -> void {
         let _ = self.us.set(5, 0)
     }
@@ -623,13 +655,36 @@ impl ViewportSessionManager {
         mut write: WriteCtx,
         vlist: VariableVirtualList,
         max_retained_offscreen: i64,) -> Result[ViewportSessionManager, ViewportSessionError] {
-        let init_val = ViewportSessionManagerInner.create_inner(app, doc_scope, mut write, vlist, max_retained_offscreen)?
+        return ViewportSessionManager.create_with_fault(app, doc_scope, mut write, vlist, max_retained_offscreen, 0)
+    }
+
+    @io
+    pub fn create_with_fault(app: AppScopes,
+        doc_scope: ScopeId,
+        mut write: WriteCtx,
+        vlist: VariableVirtualList,
+        max_retained_offscreen: i64,
+        fault_stage: u8,) -> Result[ViewportSessionManager, ViewportSessionError] {
+        let prev_owner = write.current_owner()
+        let mut init_val = ViewportSessionManagerInner.create_inner(app, doc_scope, mut write, vlist, max_retained_offscreen) catch |err| {
+            write.restore_owner(prev_owner)
+            return Err(err)
+        }
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[ViewportSessionManagerInner]() + 4096)))
-        let r = ArenaRef[ViewportSessionManagerInner].new(arena) ?? {
+        let r_opt: Option[ArenaRef[ViewportSessionManagerInner]] = if fault_stage == 1 {
+            None
+        } else {
+            ArenaRef[ViewportSessionManagerInner].new(arena)
+        }
+        let r = r_opt ?? {
+            init_val.rollback_create(mut write)
+            arena.destroy()
+            write.restore_owner(prev_owner)
             return Err(ViewportSessionError.ScopeFailure)
         }
         let p = unsafe { ptr.from_addr[*mut ViewportSessionManagerInner](r.address()) }
         unsafe { *p = move init_val }
+        write.restore_owner(prev_owner)
         return Ok(ViewportSessionManager { arena: arena, raw_ptr: p })
     }
 
