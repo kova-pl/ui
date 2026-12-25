@@ -22,9 +22,11 @@ import x.infra.text.web_text_pal.{FontConsistencyTier, FontLoadState, WebFontLoa
 import x.pal.sys.{kova_pal_calloc, kova_pal_free, ptr_to_string_len}
 import std.text.{byte_at, byte_len}
 import x.ui.{
+    FontCacheKey,
     FontInstance,
     FontSpec,
     ResolvedFontTier,
+    compute_font_cache_key,
     inspect_grapheme,
     segment_graphemes,
 }
@@ -290,6 +292,7 @@ struct PositionedShapedRun {
     x: f32,
     y: f32,
     fg_rgba: u32,
+    span_index: i32,
     run: ShapedRun,
 }
 
@@ -347,6 +350,116 @@ fn ps_resolve_span_for_byte(spans: []ParaTextSpan, b_off: u32) -> (i32, ParaText
     return (0, ParaTextSpan {})
 }
 
+fn ps_spans_are_sorted_non_overlapping(spans: []ParaTextSpan) -> bool {
+    let n = spans.len()
+    let mut i: i64 = 0
+    while i < n {
+        let sp = spans[i]
+        if sp.byte_range.start > sp.byte_range.end {
+            return false
+        }
+        if i > 0 && sp.byte_range.start < spans[i - 1].byte_range.end {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ps_resolve_run_font(
+    spans: []ParaTextSpan,
+    span_index: i32,
+    base_family: String,
+    base_size_pt: f32,
+    base_dpi_scale: f32,
+    base_weight: u16,
+    base_italic: bool,
+    base_monospace: bool,
+    base_cache_key: FontCacheKey,
+) -> (String, FontCacheKey) {
+    let sp_i = builtin.to[i64](span_index)
+    if sp_i < 0 || sp_i >= spans.len() {
+        return (base_family, base_cache_key)
+    }
+    let sp = spans[sp_i]
+    let sp_size = if sp.font_size > 4.0 { sp.font_size } else { base_size_pt }
+    let sp_weight: u16 = if sp.weight > 0 && sp.weight <= 1000 { builtin.lossy_to[u16](sp.weight) } else { base_weight }
+    let size_diff = sp_size - base_size_pt
+    let same_size = size_diff >= -0.01 && size_diff <= 0.01
+    if sp.monospace == base_monospace && sp.italic == base_italic && sp_weight == base_weight && same_size {
+        return (base_family, base_cache_key)
+    }
+    let resolved_family = if sp.monospace {
+        if base_monospace { base_family } else { "monospace" }
+    } else {
+        base_family
+    }
+    let key = compute_font_cache_key(FontSpec {
+        primary_family: resolved_family,
+        fallbacks: Vec[String].new(),
+        size_pt: sp_size,
+        dpi_scale: base_dpi_scale,
+        weight: sp_weight,
+        italic: sp.italic,
+        monospace: sp.monospace,
+    })
+    return (resolved_family, key)
+}
+
+fn ps_push_shaped_run(
+    mut runs: Vec[PositionedShapedRun],
+    spans: []ParaTextSpan,
+    base_family: String,
+    base_size_pt: f32,
+    base_dpi_scale: f32,
+    base_weight: u16,
+    base_italic: bool,
+    base_monospace: bool,
+    base_cache_key: FontCacheKey,
+    line_idx: u32,
+    run_x: f32,
+    cur_y: f32,
+    run_fg: u32,
+    run_span_idx: i32,
+    run_b0: u32,
+    run_b1: u32,
+    run_adv: f32,
+    lh: f32,
+    max_asc: f32,
+    move run_clusters: Vec[ShapedGlyphCluster],
+) -> void {
+    let (resolved_family, cache_key) = ps_resolve_run_font(
+        spans,
+        run_span_idx,
+        base_family,
+        base_size_pt,
+        base_dpi_scale,
+        base_weight,
+        base_italic,
+        base_monospace,
+        base_cache_key,
+    )
+    runs.push(PositionedShapedRun {
+        line_index: line_idx,
+        x: run_x,
+        y: cur_y,
+        fg_rgba: run_fg,
+        span_index: run_span_idx,
+        run: ShapedRun {
+            byte_start: run_b0,
+            byte_end: run_b1,
+            direction: TextDirection.Ltr,
+            font_cache_key: cache_key,
+            resolved_family: resolved_family,
+            tier: ResolvedFontTier.Primary,
+            advance_px: run_adv,
+            line_height_px: lh,
+            baseline_px: max_asc,
+            clusters: move run_clusters,
+        },
+    })
+}
+
 impl PureParagraph {
     /// Shapes multi-line UTF-8 `text` with `spans` and `inline_boxes` within `max_width` using
     /// `KOV-1611` `FontInstance` / `TextShaper` cluster metrics.
@@ -395,6 +508,9 @@ impl PureParagraph {
         let mut cur_u16: u32 = 0
         let mut next_box: i64 = 0
         let n_boxes = inline_boxes.len()
+        let spans_sorted = ps_spans_are_sorted_non_overlapping(spans.as_slice())
+        let n_spans = spans.len()
+        let mut span_cursor: i64 = 0
 
         let mut si: i64 = 0
         while si < segs.len() {
@@ -428,7 +544,21 @@ impl PureParagraph {
             let info = inspect_grapheme(cl_str)
             let cp = info.first_scalar
 
-            let (sp_idx, sp) = ps_resolve_span_for_byte(spans.as_slice(), cur_byte)
+            let (sp_idx, sp) = if spans_sorted {
+                let sp_sl = spans.as_slice()
+                while span_cursor < n_spans && cur_byte >= sp_sl[span_cursor].byte_range.end {
+                    span_cursor = span_cursor + 1
+                }
+                if span_cursor < n_spans && cur_byte >= sp_sl[span_cursor].byte_range.start && cur_byte < sp_sl[span_cursor].byte_range.end {
+                    (builtin.lossy_to[i32](span_cursor), sp_sl[span_cursor])
+                } else if n_spans > 0 {
+                    (0, sp_sl[0])
+                } else {
+                    (0, ParaTextSpan {})
+                }
+            } else {
+                ps_resolve_span_for_byte(spans.as_slice(), cur_byte)
+            }
             let sp_size = if sp.font_size > 4.0 { sp.font_size } else { 14.0 }
             let scale = sp_size / base_size
             let weight_boost: f32 = if sp.weight >= 600 { 1.04 } else { 1.0 }
@@ -641,6 +771,11 @@ impl PureParagraph {
                 }
 
                 // Materialize placed items, inline box rects, and contiguous ShapedRuns for this line
+                let base_family = base_font.primary_family()
+                let base_size_pt = base_font.size_pt()
+                let base_weight = base_font.weight()
+                let base_italic = base_font.italic()
+                let base_monospace = base_font.monospace()
                 let mut pen_x: f32 = 0.0
                 let mut run_clusters = Vec[ShapedGlyphCluster].new()
                 let mut run_active = false
@@ -649,6 +784,7 @@ impl PureParagraph {
                 let mut run_b0: u32 = 0
                 let mut run_b1: u32 = 0
                 let mut run_fg: u32 = 0
+                let mut run_span_idx: i32 = 0
 
                 let mut k = line_tok_start
                 while k < line_tok_end {
@@ -659,24 +795,13 @@ impl PureParagraph {
                     }
                     if tk.is_box {
                         if run_active {
-                            runs.push(PositionedShapedRun {
-                                line_index: line_idx,
-                                x: run_x,
-                                y: cur_y,
-                                fg_rgba: run_fg,
-                                run: ShapedRun {
-                                    byte_start: run_b0,
-                                    byte_end: run_b1,
-                                    direction: TextDirection.Ltr,
-                                    font_cache_key: base_gm.cache_key,
-                                    resolved_family: base_font.primary_family(),
-                                    tier: ResolvedFontTier.Primary,
-                                    advance_px: run_adv,
-                                    line_height_px: lh,
-                                    baseline_px: max_asc,
-                                    clusters: move run_clusters,
-                                },
-                            })
+                            ps_push_shaped_run(
+                                mut runs, spans.as_slice(), base_family, base_size_pt,
+                                base_gm.dpi_scale, base_weight, base_italic, base_monospace,
+                                base_gm.cache_key,
+                                line_idx, run_x, cur_y, run_fg, run_span_idx,
+                                run_b0, run_b1, run_adv, lh, max_asc, move run_clusters,
+                            )
                             run_clusters = Vec[ShapedGlyphCluster].new()
                             run_active = false
                         }
@@ -707,25 +832,14 @@ impl PureParagraph {
                         })
                         pen_x = pen_x + tk.advance_px
                     } else {
-                        if run_active && run_fg != tk.fg_rgba {
-                            runs.push(PositionedShapedRun {
-                                line_index: line_idx,
-                                x: run_x,
-                                y: cur_y,
-                                fg_rgba: run_fg,
-                                run: ShapedRun {
-                                    byte_start: run_b0,
-                                    byte_end: run_b1,
-                                    direction: TextDirection.Ltr,
-                                    font_cache_key: base_gm.cache_key,
-                                    resolved_family: base_font.primary_family(),
-                                    tier: ResolvedFontTier.Primary,
-                                    advance_px: run_adv,
-                                    line_height_px: lh,
-                                    baseline_px: max_asc,
-                                    clusters: move run_clusters,
-                                },
-                            })
+                        if run_active && (run_fg != tk.fg_rgba || run_span_idx != tk.span_index) {
+                            ps_push_shaped_run(
+                                mut runs, spans.as_slice(), base_family, base_size_pt,
+                                base_gm.dpi_scale, base_weight, base_italic, base_monospace,
+                                base_gm.cache_key,
+                                line_idx, run_x, cur_y, run_fg, run_span_idx,
+                                run_b0, run_b1, run_adv, lh, max_asc, move run_clusters,
+                            )
                             run_clusters = Vec[ShapedGlyphCluster].new()
                             run_active = false
                         }
@@ -736,6 +850,7 @@ impl PureParagraph {
                             run_b0 = tk.byte_start
                             run_b1 = tk.byte_end
                             run_fg = tk.fg_rgba
+                            run_span_idx = tk.span_index
                         }
                         run_b1 = tk.byte_end
                         run_adv = run_adv + tk.advance_px
@@ -769,24 +884,13 @@ impl PureParagraph {
                 }
 
                 if run_active {
-                    runs.push(PositionedShapedRun {
-                        line_index: line_idx,
-                        x: run_x,
-                        y: cur_y,
-                        fg_rgba: run_fg,
-                        run: ShapedRun {
-                            byte_start: run_b0,
-                            byte_end: run_b1,
-                            direction: TextDirection.Ltr,
-                            font_cache_key: base_gm.cache_key,
-                            resolved_family: base_font.primary_family(),
-                            tier: ResolvedFontTier.Primary,
-                            advance_px: run_adv,
-                            line_height_px: lh,
-                            baseline_px: max_asc,
-                            clusters: move run_clusters,
-                        },
-                    })
+                    ps_push_shaped_run(
+                        mut runs, spans.as_slice(), base_family, base_size_pt,
+                        base_gm.dpi_scale, base_weight, base_italic, base_monospace,
+                        base_gm.cache_key,
+                        line_idx, run_x, cur_y, run_fg, run_span_idx,
+                        run_b0, run_b1, run_adv, lh, max_asc, move run_clusters,
+                    )
                 } else {
                     run_clusters.drop()
                 }
@@ -910,9 +1014,24 @@ impl PureParagraph {
         let run_count = unsafe { (*self.ptr).runs.len() }
         if index < 0 || index >= run_count { return None }
         let Some(items) = unsafe { (*self.ptr).runs.get(index) } else { return None }
-        let (span, span_spec) = unsafe { ps_resolve_span_for_byte((*self.ptr).spans.as_slice(), items[0].run.byte_start) }
+        let sp_idx = items[0].span_index
+        let sp_i = builtin.to[i64](sp_idx)
+        let sp_slice = unsafe { (*self.ptr).spans.as_slice() }
+        let (span, span_spec) = if sp_i >= 0 && sp_i < sp_slice.len() {
+            (sp_idx, sp_slice[sp_i])
+        } else if sp_slice.len() > 0 {
+            (0, sp_slice[0])
+        } else {
+            (0, ParaTextSpan {})
+        }
         let text = self.text[items[0].run.byte_start as i64..items[0].run.byte_end as i64] + ""
-        let size = if items[0].run.line_height_px > 0.0 { items[0].run.line_height_px / 1.35 } else { 14.0 }
+        let size = if span_spec.font_size > 4.0 {
+            span_spec.font_size
+        } else if items[0].run.line_height_px > 0.0 {
+            items[0].run.line_height_px / 1.35
+        } else {
+            14.0
+        }
         return Some(ParagraphGlyph {
             text: text,
             span: builtin.to[i64](span),
@@ -922,6 +1041,13 @@ impl PureParagraph {
             x: items[0].x,
             baseline: items[0].y + items[0].run.baseline_px,
         })
+    }
+
+    pub fn positioned_font_cache_key(self, index: i64) -> Option[FontCacheKey] {
+        let run_count = unsafe { (*self.ptr).runs.len() }
+        if index < 0 || index >= run_count { return None }
+        let Some(items) = unsafe { (*self.ptr).runs.get(index) } else { return None }
+        return Some(items[0].run.font_cache_key)
     }
 
     pub fn outline_bytes_ptr(self) -> usize { return 0 }
