@@ -34,11 +34,60 @@ struct StoreVecState[K, T] {
     inner: StoreVecInner[K, T],
 }
 
+struct StoreVecReclaim {
+    liveness: SignalHandle,
+    owner: OwnerHandle,
+    reclaim_owner: OwnerHandle,
+    state_addr: u64,
+    reclaim_count: i64,
+    drop_fn: fn(u64) -> void,
+}
+
+fn reclaim_slot(reclaim_addr: u64) -> void {
+    if reclaim_addr == 0 { return }
+    let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](reclaim_addr)) }
+    let state_addr = unsafe { (*reclaim_ptr).state_addr }
+    if state_addr == 0 { return }
+    let drop_fn = unsafe { (*reclaim_ptr).drop_fn }
+    unsafe {
+        (*reclaim_ptr).state_addr = 0
+        (*reclaim_ptr).reclaim_count = (*reclaim_ptr).reclaim_count + 1
+    }
+    drop_fn(state_addr)
+}
+
+@no_suspend
+fn store_vec_reclaim_compute(track: TrackCtx, ctx: i64) -> i64 {
+    if ctx == 0 { return 1 }
+    let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](builtin.lossy_to[u64](ctx))) }
+    let liveness = unsafe { (*reclaim_ptr).liveness }
+    let live = track.get_bool(liveness) ?? false
+    return if live { 0 } else { 1 }
+}
+
+fn store_vec_reclaim_apply(write: WriteCtx, dead: i64, ctx: i64) -> void {
+    if dead == 0 || ctx == 0 { return }
+    let reclaim_addr = builtin.lossy_to[u64](ctx)
+    let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](reclaim_addr)) }
+    let owner = unsafe { (*reclaim_ptr).owner }
+    let reclaim_owner = unsafe { (*reclaim_ptr).reclaim_owner }
+    let mut graph = write
+    if graph.owner_is_live(owner) {
+        let _ = graph.set_owner_payload(owner, 0)
+    }
+    reclaim_slot(reclaim_addr)
+    if graph.owner_is_live(reclaim_owner) {
+        let _ = graph.dispose_owner(reclaim_owner)
+    }
+}
+
 @thread_bound
 pub struct StoreVec[K, T] {
     graph_instance: u64,
     liveness: SignalHandle,
     owner: OwnerHandle,
+    reclaim_owner: OwnerHandle,
+    reclaim_addr: u64,
     revision: SignalHandle,
     selected: SignalHandle,
     selector: SelectorHandle,
@@ -188,22 +237,41 @@ impl[K: HashKey, T] StoreVecInner[K, T] {
 }
 
 impl[K: HashKey, T] StoreVec[K, T] {
+    @no_suspend
+    fn inactive() -> StoreVec[K, T] {
+        return StoreVec[K, T] {
+            graph_instance: 0,
+            liveness: SignalHandle { idx: 0, generation: 0 },
+            owner: OwnerHandle { idx: 0, generation: 0 },
+            reclaim_owner: OwnerHandle { idx: 0, generation: 0 },
+            reclaim_addr: 0,
+            revision: SignalHandle { idx: 0, generation: 0 },
+            selected: SignalHandle { idx: 0, generation: 0 },
+            selector: SelectorHandle { idx: 0, generation: 0 },
+        }
+    }
+
     // Only the UI thread can retire the backing storage. A projection callback
     // may do that synchronously, so validate again after it returns.
     @io
     @no_suspend
     fn live(self, read: ReadCtx) -> bool {
-        return read.graph_instance() == self.graph_instance &&
-            (read.peek_bool(self.liveness) ?? false) &&
-            read.owner_is_live(self.owner)
+        if !read.graph_is_live() { return false }
+        if read.graph_instance() != self.graph_instance { return false }
+        if !(read.peek_bool(self.liveness) ?? false) { return false }
+        let address = read.owner_payload(self.owner) ?? { return false }
+        return address != 0
     }
 
     @io
     @no_suspend
     fn accepts(self, write: WriteCtx) -> bool {
-        return write.graph_is_live() && write.graph_instance() == self.graph_instance &&
-            (write.peek_bool(self.liveness) ?? false) &&
-            write.owner_is_live(self.owner)
+        if !write.graph_is_live() { return false }
+        if write.graph_instance() != self.graph_instance { return false }
+        if !(write.peek_bool(self.liveness) ?? false) { return false }
+        if !write.owner_is_live(self.owner) { return false }
+        let address = write.owner_payload(self.owner) ?? { return false }
+        return address != 0
     }
 
     fn state_ptr(self, address: u64) -> *mut StoreVecState[K, T] {
@@ -212,65 +280,73 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     fn lookup_row_read(self, read: ReadCtx, key: K) -> Option[StoreRow[T]] {
         let address = read.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.lookup_row(key) }
     }
 
     fn lookup_row_write(self, write: WriteCtx, key: K) -> Option[StoreRow[T]] {
         let address = write.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.lookup_row(key) }
     }
 
     fn can_insert(self, write: WriteCtx, index: i64, at_tail: bool, key: K) -> bool {
         let address = write.owner_payload(self.owner) ?? { return false }
+        if address == 0 { return false }
         return unsafe { (*self.state_ptr(address)).inner.can_insert(index, at_tail, key) }
     }
 
     fn commit_insert(self, write: WriteCtx, index: i64, at_tail: bool, key: K, owner: OwnerHandle, fields: T) -> bool {
         let address = write.owner_payload(self.owner) ?? { return false }
+        if address == 0 { return false }
         return unsafe { (*self.state_ptr(address)).inner.commit_insert(index, at_tail, key, owner, fields) }
     }
 
     fn commit_replace(self, write: WriteCtx, key: K, owner: OwnerHandle, fields: T) -> Option[(OwnerHandle, i64, i64)] {
         let address = write.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.commit_replace(key, owner, fields) }
     }
 
     fn move_key(self, write: WriteCtx, key: K, index: i64) -> bool {
         let address = write.owner_payload(self.owner) ?? { return false }
+        if address == 0 { return false }
         return unsafe { (*self.state_ptr(address)).inner.move_key(key, index) }
     }
 
     fn remove_key(self, write: WriteCtx, key: K) -> Option[(OwnerHandle, i64)] {
         let address = write.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.remove_key(key) }
     }
 
     fn drain_all_owners(self, write: WriteCtx) -> Vec[OwnerHandle] {
         let address = write.owner_payload(self.owner) ?? { return Vec[OwnerHandle].new() }
+        if address == 0 { return Vec[OwnerHandle].new() }
         return unsafe { (*self.state_ptr(address)).inner.drain_all_owners() }
     }
 
     fn key_for_token_read(self, read: ReadCtx, token: i64) -> Option[K] {
         let address = read.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
     }
 
     fn key_for_token_track(self, track: TrackCtx, token: i64) -> Option[K] {
         let address = track.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
     }
 
     fn key_for_token_write(self, write: WriteCtx, token: i64) -> Option[K] {
         let address = write.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.key_for_token(token) }
     }
 
     @io
-    pub fn create(write: WriteCtx) -> StoreVec[K, T] {
+    fn init_in_owner(write: WriteCtx, owner: OwnerHandle, fault_stage: i64) -> Option[StoreVec[K, T]] {
         let mut graph = write
-        let previous = graph.current_owner()
-        let owner = graph.push_owner()
-        defer { graph.restore_owner(previous) }
         let selected = graph.create_i64(0)
         let revision = graph.create_i64(0)
         let liveness = graph.create_bool(true)
@@ -282,54 +358,57 @@ impl[K: HashKey, T] StoreVec[K, T] {
                 next_token: 1,
             },
         }
-        let slot = ArenaRef[StoreVecState[K, T]].new(graph.graph_arena()) ?? {
-            assert(false)
-            return StoreVec[K, T] {
-                graph_instance: graph.graph_instance(), liveness: liveness, owner: owner,
-                revision: revision, selected: selected, selector: selector,
-            }
+        let slot_opt: Option[ArenaRef[StoreVecState[K, T]]] = if fault_stage == 1 {
+            None
+        } else {
+            ArenaRef[StoreVecState[K, T]].new(graph.graph_arena())
         }
-        let address = builtin.to[u64](slot.address())
-        unsafe { *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state }
-        assert(graph.set_owner_payload(owner, address))
-        return StoreVec[K, T] {
-            graph_instance: graph.graph_instance(),
-            liveness: liveness,
-            owner: owner,
-            revision: revision,
-            selected: selected,
-            selector: selector,
-        }
-    }
-
-    @io
-    pub fn create_under(write: WriteCtx, parent: OwnerHandle) -> Option[StoreVec[K, T]] {
-        let mut graph = write
-        if !graph.graph_is_live() || graph.is_in_compute_phase() || !graph.owner_is_live(parent) {
+        let slot = slot_opt ?? {
+            let _ = graph.dispose_owner(owner)
             return None
         }
-        let previous = graph.current_owner()
-        let owner = graph.push_owner_under(parent) ?? { return None }
-        defer { graph.restore_owner(previous) }
-        let selected = graph.create_i64(0)
-        let revision = graph.create_i64(0)
-        let liveness = graph.create_bool(true)
-        let selector = graph.create_selector(selected)
-        let state = StoreVecState[K, T] {
-            inner: StoreVecInner[K, T] {
-                rows: HashMap[K, StoreRow[T]].new(),
-                order: Vec[OrderedKey[K]].new(),
-                next_token: 1,
-            },
+        let reclaim_opt: Option[ArenaRef[StoreVecReclaim]] = if fault_stage == 2 {
+            None
+        } else {
+            ArenaRef[StoreVecReclaim].new(graph.graph_arena())
         }
-        let slot = ArenaRef[StoreVecState[K, T]].new(graph.graph_arena()) ?? { return None }
+        let reclaim_slot = reclaim_opt ?? {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
         let address = builtin.to[u64](slot.address())
-        unsafe { *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state }
-        assert(graph.set_owner_payload(owner, address))
+        let reclaim_addr = builtin.to[u64](reclaim_slot.address())
+        if !graph.set_owner_payload(owner, address) {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
+        graph.restore_owner(None)
+        let reclaim_owner = graph.push_owner()
+        unsafe {
+            *ptr.from_addr[*mut StoreVecState[K, T]](slot.address()) = move state
+            *ptr.from_addr[*mut StoreVecReclaim](reclaim_slot.address()) = StoreVecReclaim {
+                liveness: liveness,
+                owner: owner,
+                reclaim_owner: reclaim_owner,
+                state_addr: address,
+                reclaim_count: 0,
+                drop_fn: |addr: u64| {
+                    let state_ptr = unsafe { ptr.from_addr[*mut StoreVecState[K, T]](builtin.to[usize](addr)) }
+                    unsafe { builtin.drop_in_place[StoreVecState[K, T]](*state_ptr) }
+                },
+            }
+        }
+        let _ = graph.create_effect(
+            |track: TrackCtx, ctx: i64| store_vec_reclaim_compute(track, ctx),
+            |w: WriteCtx, dead: i64, ctx: i64| store_vec_reclaim_apply(w, dead, ctx),
+            builtin.lossy_to[i64](reclaim_addr),
+        )
         return Some(StoreVec[K, T] {
             graph_instance: graph.graph_instance(),
             liveness: liveness,
             owner: owner,
+            reclaim_owner: reclaim_owner,
+            reclaim_addr: reclaim_addr,
             revision: revision,
             selected: selected,
             selector: selector,
@@ -337,9 +416,52 @@ impl[K: HashKey, T] StoreVec[K, T] {
     }
 
     @io
+    pub fn create_with_fault(write: WriteCtx, fault_stage: i64) -> StoreVec[K, T] {
+        let mut graph = write
+        if !graph.graph_is_live() || graph.is_in_compute_phase() {
+            return StoreVec[K, T].inactive()
+        }
+        let previous = graph.current_owner()
+        let owner = graph.push_owner()
+        defer { graph.restore_owner(previous) }
+        return StoreVec[K, T].init_in_owner(graph, owner, fault_stage) ?? StoreVec[K, T].inactive()
+    }
+
+    @io
+    pub fn create(write: WriteCtx) -> StoreVec[K, T] {
+        return StoreVec[K, T].create_with_fault(write, 0)
+    }
+
+    @io
+    pub fn create_under_with_fault(write: WriteCtx, parent: OwnerHandle, fault_stage: i64) -> Option[StoreVec[K, T]] {
+        let mut graph = write
+        if !graph.graph_is_live() || graph.is_in_compute_phase() || !graph.owner_is_live(parent) {
+            return None
+        }
+        let previous = graph.current_owner()
+        let owner = graph.push_owner_under(parent) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        return StoreVec[K, T].init_in_owner(graph, owner, fault_stage)
+    }
+
+    @io
+    pub fn create_under(write: WriteCtx, parent: OwnerHandle) -> Option[StoreVec[K, T]] {
+        return StoreVec[K, T].create_under_with_fault(write, parent, 0)
+    }
+
+    @io
     @no_suspend
     pub fn is_live(self, write: WriteCtx) -> bool {
         return self.accepts(write)
+    }
+
+    @no_suspend
+    pub fn backing_reclaim_count(self, write: WriteCtx) -> i64 {
+        if !write.graph_is_live() || write.graph_instance() != self.graph_instance || self.reclaim_addr == 0 {
+            return 0
+        }
+        let reclaim_ptr = unsafe { ptr.from_addr[*mut StoreVecReclaim](builtin.to[usize](self.reclaim_addr)) }
+        return unsafe { (*reclaim_ptr).reclaim_count }
     }
 
     @no_suspend
@@ -359,10 +481,20 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn destroy(self, write: WriteCtx) {
         let mut graph = write
-        if !self.accepts(graph) { return }
+        if !graph.graph_is_live() || graph.graph_instance() != self.graph_instance { return }
         assert(!graph.is_in_compute_phase())
-        let _ = graph.set_bool(self.liveness, false)
-        let _ = graph.dispose_owner(self.owner)
+        let owner_live = graph.owner_is_live(self.owner)
+        if owner_live {
+            let _ = graph.set_bool(self.liveness, false)
+            let _ = graph.set_owner_payload(self.owner, 0)
+        }
+        reclaim_slot(self.reclaim_addr)
+        if owner_live {
+            let _ = graph.dispose_owner(self.owner)
+        }
+        if graph.owner_is_live(self.reclaim_owner) {
+            let _ = graph.dispose_owner(self.reclaim_owner)
+        }
     }
 
     // Track this only when reading the list's membership or order.
@@ -377,6 +509,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn len(self, read: ReadCtx) -> i64 {
         if !self.live(read) { return 0 }
         let address = read.owner_payload(self.owner) ?? { return 0 }
+        if address == 0 { return 0 }
         return unsafe { (*self.state_ptr(address)).inner.order.len() }
     }
 
@@ -384,6 +517,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn key_at(self, read: ReadCtx, index: i64) -> Option[K] {
         if !self.live(read) { return None }
         let address = read.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.key_at_idx(index) }
     }
 
@@ -391,6 +525,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn contains(self, read: ReadCtx, key: K) -> bool {
         if !self.live(read) { return false }
         let address = read.owner_payload(self.owner) ?? { return false }
+        if address == 0 { return false }
         return unsafe { (*self.state_ptr(address)).inner.rows.contains(key) }
     }
 
@@ -398,6 +533,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn index_of_key(self, read: ReadCtx, key: K) -> Option[i64] {
         if !self.live(read) { return None }
         let address = read.owner_payload(self.owner) ?? { return None }
+        if address == 0 { return None }
         return unsafe { (*self.state_ptr(address)).inner.index_of_key_inner(key) }
     }
 
@@ -442,7 +578,10 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
         graph.restore_owner(previous)
-        if !self.accepts(graph) || !graph.owner_is_live(owner) { return None }
+        if !self.accepts(graph) || !graph.owner_is_live(owner) {
+            if graph.owner_is_live(owner) { let _ = graph.dispose_owner(owner) }
+            return None
+        }
 
         let revision = self.next_revision(graph) ?? {
             let _ = graph.dispose_owner(owner)
@@ -477,8 +616,15 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
         graph.restore_owner(previous)
-        if !self.accepts(graph) || !graph.owner_is_live(owner) { return None }
+        if !self.accepts(graph) || !graph.owner_is_live(owner) {
+            if graph.owner_is_live(owner) { let _ = graph.dispose_owner(owner) }
+            return None
+        }
 
+        let revision = self.next_revision(graph) ?? {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
         let replaced = self.commit_replace(graph, key, owner, fields)
         let (old_owner, prev_token, new_token) = replaced ?? {
             let _ = graph.dispose_owner(owner)
@@ -488,6 +634,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
             let _ = graph.set_i64(self.selected, new_token)
         }
         let _ = graph.dispose_owner(old_owner)
+        let _ = graph.set_i64(self.revision, revision)
         let replaced_row = self.lookup_row_write(graph, key) ?? { return None }
         return Some(replaced_row.fields)
     }
