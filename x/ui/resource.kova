@@ -33,6 +33,7 @@ struct HostResourceState {
 }
 
 struct HostResourceStateCell {
+    slot: Option[ArenaRef[HostResourceState]],
     ptr: *mut HostResourceState,
 }
 
@@ -41,6 +42,7 @@ impl HostResourceStateCell {
         let slot = ArenaRef[HostResourceState].new(arena) ?? {
             assert(false)
             return HostResourceStateCell {
+                slot: None,
                 ptr: unsafe { ptr.from_addr[*mut HostResourceState](0) },
             }
         }
@@ -48,17 +50,31 @@ impl HostResourceStateCell {
         return unsafe {
             let p = ptr.from_addr[*mut HostResourceState](addr)
             *p = HostResourceState {}
-            HostResourceStateCell { ptr: p }
+            HostResourceStateCell { slot: Some(slot), ptr: p }
         }
     }
 
     @no_suspend
+    fn is_valid(self) -> bool {
+        if let Some(slot) = self.slot {
+            return slot.is_valid()
+        }
+        return false
+    }
+
+    @no_suspend
     fn get(self) -> HostResourceState {
+        if !self.is_valid() {
+            return HostResourceState { closing: true, queued: 0, unfenced: 0 }
+        }
         return unsafe { *self.ptr }
     }
 
     @no_suspend
     fn set(self, state: HostResourceState) -> void {
+        if !self.is_valid() {
+            return
+        }
         unsafe { *self.ptr = state }
     }
 }
@@ -204,6 +220,7 @@ impl[J, T, E] ResourceTriggerCell[J, T, E] {
 // carry only this shared cell handle, so a copied value cannot fork the
 // launcher, argument, or cleanup callback.
 struct ResourceDeferredCell[T, E] {
+    slot: Option[ArenaRef[ResourcePending[T, E]]],
     ptr: *mut ResourcePending[T, E],
 }
 
@@ -212,6 +229,7 @@ impl[T, E] ResourceDeferredCell[T, E] {
         let slot = ArenaRef[ResourcePending[T, E]].new(arena) ?? {
             assert(false)
             return ResourceDeferredCell[T, E] {
+                slot: None,
                 ptr: unsafe { ptr.from_addr[*mut ResourcePending[T, E]](0) },
             }
         }
@@ -228,12 +246,23 @@ impl[T, E] ResourceDeferredCell[T, E] {
                 submit_gen: 0,
                 owner_id: Some(id),
             }
-            ResourceDeferredCell[T, E] { ptr: p }
+            ResourceDeferredCell[T, E] { slot: Some(slot), ptr: p }
         }
     }
 
     @no_suspend
+    fn is_valid(self) -> bool {
+        if let Some(slot) = self.slot {
+            return slot.is_valid()
+        }
+        return false
+    }
+
+    @no_suspend
     fn reset_for_owner(self, id: ControllerId) -> void {
+        if !self.is_valid() {
+            return
+        }
         self.clear_arg()
         self.set(ResourcePending[T, E] {
             launcher: None,
@@ -249,11 +278,26 @@ impl[T, E] ResourceDeferredCell[T, E] {
 
     @no_suspend
     fn get(self) -> ResourcePending[T, E] {
+        if !self.is_valid() {
+            return ResourcePending[T, E] {
+                launcher: None,
+                arg_cleanup: None,
+                has_arg: None,
+                pending_action: DEFERRED_ACTION_NONE,
+                has_deferred: false,
+                needs_fence: false,
+                submit_gen: 0,
+                owner_id: None,
+            }
+        }
         return unsafe { *self.ptr }
     }
 
     @no_suspend
     fn set(self, move pending: ResourcePending[T, E]) -> void {
+        if !self.is_valid() {
+            return
+        }
         unsafe { *self.ptr = move pending }
     }
 
@@ -616,7 +660,7 @@ impl[I: Send, T: Send, E: Send] BoundResource[I, T, E] {
                 let spawned = tasks.spawn(move || {
                     defer handoff.destroy()
                     if let Some(move input) = handoff.try_recv() {
-                        if let Some(move outcome) = loader.load(move input) {
+                        if let Some(move outcome) = loader.load(input) {
                             let next = match move outcome {
                                 Ok(move val) => ResourceState[T, E].Ready(move val),
                                 Err(move err) => ResourceState[T, E].Failed(move err),
@@ -944,23 +988,39 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     @no_suspend
     fn clear_deferred(self, target: Resource[T, E]) -> void {
         let Some(cell) = self.deferred_for(target) else { return }
-        self.clear_fence(target)
-        cell.clear_arg()
-        let mut pending = cell.get()
-        pending.launcher = None
-        pending.has_arg = None
-        pending.pending_action = DEFERRED_ACTION_NONE
-        pending.submit_gen += 1
-        let had_deferred = pending.has_deferred
-        if had_deferred {
+        while true {
+            let mut pending = cell.get()
+            let had_fence = pending.needs_fence
+            let had_deferred = pending.has_deferred
+            let cleanup = pending.arg_cleanup
+            let has_state = had_fence || had_deferred || cleanup.is_some() ||
+                pending.launcher.is_some() || pending.has_arg.is_some() ||
+                pending.pending_action != DEFERRED_ACTION_NONE
+            if !has_state {
+                return
+            }
+            pending.launcher = None
+            pending.arg_cleanup = None
+            pending.has_arg = None
+            pending.pending_action = DEFERRED_ACTION_NONE
             pending.has_deferred = false
-        }
-        cell.set(move pending)
-        if had_deferred {
-            let mut hs = self.host_state.get()
-            if hs.queued > 0 {
-                hs.queued -= 1
+            pending.needs_fence = false
+            pending.submit_gen += 1
+            cell.set(move pending)
+            if had_fence || had_deferred {
+                let mut hs = self.host_state.get()
+                if had_fence && hs.unfenced > 0 {
+                    hs.unfenced -= 1
+                }
+                if had_deferred && hs.queued > 0 {
+                    hs.queued -= 1
+                }
                 self.host_state.set(hs)
+            }
+            if let Some(clean) = cleanup {
+                clean()
+            } else {
+                return
             }
         }
     }
@@ -987,16 +1047,14 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
 
     @io
     fn retire(mut self, index: i64, id: ControllerId) -> void {
-        if let Some(target) = self.target(index) {
-            if target.id.equals(id) {
-                self.clear_deferred(target)
-            }
-        }
         if index >= 0 && index < self.deferred.len() {
             if let Some(cell) = self.deferred.as_slice()[index] {
                 let mut pending = cell.get()
                 if let Some(oid) = pending.owner_id {
                     if oid.equals(id) {
+                        let had_fence = pending.needs_fence
+                        let had_deferred = pending.has_deferred
+                        let cleanup = pending.arg_cleanup
                         pending.owner_id = None
                         pending.launcher = None
                         pending.arg_cleanup = None
@@ -1006,6 +1064,19 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                         pending.needs_fence = false
                         pending.submit_gen += 1
                         cell.set(move pending)
+                        if had_fence || had_deferred {
+                            let mut hs = self.host_state.get()
+                            if had_fence && hs.unfenced > 0 {
+                                hs.unfenced -= 1
+                            }
+                            if had_deferred && hs.queued > 0 {
+                                hs.queued -= 1
+                            }
+                            self.host_state.set(hs)
+                        }
+                        if let Some(clean) = cleanup {
+                            clean()
+                        }
                     }
                 }
             }

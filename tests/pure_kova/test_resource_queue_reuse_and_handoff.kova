@@ -3,9 +3,12 @@
 //! 2. `UiScope.close()` between `EventCtx.run_latest` and `frame()` conserves `queued`/`unfenced`
 //!    counters and never starves sibling live resources.
 //! 3. `EventCtx.run_latest` / `cancel_resource` / `reset_resource` perform zero nested
-//!    `scope.dispatch` calls (no extra reactive writes before `frame()`).
+//!    `scope.dispatch` calls (3 signals per resource, zero reactive writes before `frame()`).
 //! 4. `trigger_with_launcher` preserves `@unique` drop-on-false, `Loading -> Idle` fallback,
 //!    and synchronous re-entrant submission/cancellation via `submit_gen` fencing.
+//! 5. `ResourceHost.destroy()` while `UiScope` remains open is UAF-safe via `ArenaRef.is_valid()`.
+//! 6. Re-entrant `@unique` `Drop` during `host.cancel()` and `retire()` conserves `queued`/`unfenced`.
+//! 7. `Resource.trigger` and `BoundResource.from_loader` end-to-end & saturation handoff coverage.
 package tests.pure_kova.test_resource_queue_reuse_and_handoff
 
 import rt.atomic.{atomic_fetch_add_usize}
@@ -14,12 +17,15 @@ import std.mem.{ArenaMgr, UnsafeCell}
 import std.sync.{Channel, Completion}
 import std.time.{Deadline}
 import std.task.{TaskScope, monotonic_now_ns}
-import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.{ReactiveGraph, ReadCtx, WriteCtx}
 import x.ui.binding.{UiScope, EventCtx}
 import x.ui.resource.{
     RESOURCE_STATUS_IDLE,
+    BoundResource,
     Resource,
     ResourceHost,
+    ResourceJob,
+    ResourceLoader,
     ResourceState,
     ResourceTrigger,
 }
@@ -34,6 +40,102 @@ impl Drop for UniqueTrackedJob {
     fn drop(move self) -> void {
         let UniqueTrackedJob { id: _, drops: drops } = move self
         let _ = atomic_fetch_add_usize(drops, 1)
+    }
+}
+
+impl ResourceJob for UniqueTrackedJob {
+    type Output = i64
+    type Error = i64
+
+    @no_suspend
+    fn run(self) -> Option[Result[i64, i64]] {
+        let id = self.id
+        if id < 0 {
+            return Some(Err(0 - id))
+        }
+        if id == 0 {
+            return None
+        }
+        return Some(Ok(id * 10))
+    }
+}
+
+struct TrackedCopyJob {
+    id: i64,
+    runs: usize,
+}
+
+impl ResourceJob for TrackedCopyJob {
+    type Output = i64
+    type Error = i64
+
+    @no_suspend
+    fn run(self) -> Option[Result[i64, i64]] {
+        let _ = atomic_fetch_add_usize(self.runs, 1)
+        if self.id < 0 {
+            return Some(Err(0 - self.id))
+        }
+        if self.id == 0 {
+            return None
+        }
+        return Some(Ok(self.id * 10))
+    }
+}
+
+@unique
+struct UniqueTrackedInput {
+    id: i64,
+    drops: usize,
+}
+
+impl Drop for UniqueTrackedInput {
+    fn drop(move self) -> void {
+        let UniqueTrackedInput { id: _, drops: drops } = move self
+        let _ = atomic_fetch_add_usize(drops, 1)
+    }
+}
+
+struct TrackedLoader {
+    multiplier: i64,
+}
+
+impl ResourceLoader for TrackedLoader {
+    type Input = UniqueTrackedInput
+    type Output = i64
+    type Error = i64
+
+    @no_suspend
+    fn load(self, input: UniqueTrackedInput) -> Option[Result[i64, i64]] {
+        let id = input.id
+        if id < 0 {
+            return Some(Err(0 - id))
+        }
+        if id == 0 {
+            return None
+        }
+        return Some(Ok(id * self.multiplier))
+    }
+}
+
+@unique
+struct ReentrantDropJob {
+    drops: usize,
+    reenter_done: UnsafeCell[bool],
+    on_drop: fn() -> void,
+}
+
+impl Drop for ReentrantDropJob {
+    fn drop(move self) -> void {
+        let ReentrantDropJob {
+            drops: drops,
+            reenter_done: reenter_done,
+            on_drop: on_drop,
+        } = move self
+        let _ = atomic_fetch_add_usize(drops, 1)
+        if !reenter_done.get() {
+            reenter_done.set(true)
+            on_drop()
+        }
     }
 }
 
@@ -259,7 +361,6 @@ fn test_large_queue_frame_budget_linear(write: WriteCtx) -> void {
     scope.close()
 }
 
-
 @io
 fn test_capacity_saturation_preserves_queued_unique_arg_until_retry(write: WriteCtx) -> void {
     let mut counter = Vec[usize].with_capacity(1)
@@ -326,6 +427,353 @@ fn test_capacity_saturation_preserves_queued_unique_arg_until_retry(write: Write
     scope.close()
 }
 
+@io
+fn test_host_destroy_while_scope_open_is_uaf_safe(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let scope = UiScope.mount(write)
+    let mut host = ResourceHost[i64, i64].new(1, 4)
+    let res = host.bind(scope)
+    let trig = res.trigger[UniqueTrackedJob]()
+    let bound = BoundResource[UniqueTrackedInput, i64, i64].from_loader(
+        res,
+        TrackedLoader { multiplier: 3 },
+    )
+
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, UniqueTrackedJob { id: 1, drops: drops }))
+    }))
+    assert(res.is_open())
+    assert(res.has_pending_submit())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+
+    // Destroy the host while UiScope is still open: ArenaRef generation guards
+    // must prevent any UAF dereference of the destroyed deferred_arena.
+    host.destroy()
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    assert(!res.is_open())
+    assert(!res.has_pending_submit())
+
+    // Allocate a fresh host to exercise arena slab reuse after destroy().
+    let mut other_host = ResourceHost[i64, i64].new(1, 2)
+    defer other_host.destroy()
+    let other_res = other_host.bind(scope)
+    assert(other_res.is_open())
+
+    assert(!res.is_open())
+    assert(!res.has_pending_submit())
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(!ctx.run_latest(trig, UniqueTrackedJob { id: 2, drops: drops }))
+        assert(!ctx.run_latest_input(bound, UniqueTrackedInput { id: 3, drops: drops }))
+        assert(!ctx.cancel_resource(res))
+        assert(!ctx.reset_resource(res))
+    }))
+    // Rejected @unique job and input must each be dropped exactly once.
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+
+    assert(other_host.shutdown(5000000000))
+    scope.close()
+}
+
+@io
+fn test_reentrant_drop_during_cancel_and_retire_conserves_counters(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut run_counter = Vec[usize].with_capacity(1)
+    run_counter.push(0)
+    let runs = builtin.addr(run_counter.as_mut_slice().as_ptr())
+
+    // Path 1: Re-entrant ctx.run_latest inside @unique Drop during host.cancel(res)
+    // must conserve queued & unfenced counters and never starve sibling resources.
+    let mut host = ResourceHost[i64, i64].new(1, 4)
+    defer host.destroy()
+
+    let scope = UiScope.mount(write)
+    let res = host.bind(scope)
+    let sibling = host.bind(scope)
+
+    let inner_trig = res.trigger_with_launcher[UniqueTrackedJob](
+        |_t: TaskScope, _r: Channel[ResourceState[i64, i64]], move job: UniqueTrackedJob| -> bool {
+            let _ = move job
+            return false
+        },
+    )
+    let outer_trig = res.trigger_with_launcher[ReentrantDropJob](
+        |_t: TaskScope, _r: Channel[ResourceState[i64, i64]], move job: ReentrantDropJob| -> bool {
+            let _ = move job
+            return false
+        },
+    )
+    let sib_trig = sibling.trigger[TrackedCopyJob]()
+
+    let reentered_submit = UnsafeCell[bool].new(false)
+    let reenter_done_1 = UnsafeCell[bool].new(false)
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(outer_trig, ReentrantDropJob {
+            drops: drops,
+            reenter_done: reenter_done_1,
+            on_drop: || {
+                let ok = scope.dispatch(|inner_ctx: EventCtx| {
+                    let submitted = inner_ctx.run_latest(
+                        inner_trig,
+                        UniqueTrackedJob { id: 50, drops: drops },
+                    )
+                    reentered_submit.set(submitted)
+                })
+                assert(ok)
+            },
+        }))
+    }))
+    assert_eq(host.queued(), 1)
+    assert(host.has_pending_work())
+
+    assert(host.cancel(res))
+    assert(reentered_submit.get())
+    assert_eq(host.queued(), 0)
+    assert(!host.has_pending_work())
+    // Both outer ReentrantDropJob and re-entrantly submitted inner UniqueTrackedJob dropped.
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+
+    // Path 1b: Re-entrant ctx.cancel_resource inside Drop during host.cancel(res).
+    let reentered_cancel = UnsafeCell[bool].new(false)
+    let reenter_done_2 = UnsafeCell[bool].new(false)
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(outer_trig, ReentrantDropJob {
+            drops: drops,
+            reenter_done: reenter_done_2,
+            on_drop: || {
+                let ok = scope.dispatch(|inner_ctx: EventCtx| {
+                    reentered_cancel.set(inner_ctx.cancel_resource(res))
+                })
+                assert(ok)
+            },
+        }))
+    }))
+    assert(host.cancel(res))
+    assert(reentered_cancel.get())
+    assert_eq(host.queued(), 0)
+    assert(!host.has_pending_work())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+
+    // Sibling resource must still execute cleanly (unfenced == 0, frame() not deadlocked).
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(sib_trig, TrackedCopyJob { id: 7, runs: runs }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(sibling.is_ready())
+    assert_eq(host.read_ready(sibling, |v: i64| -> i64 { return v }) ?? -1, 70)
+    assert_eq(atomic_fetch_add_usize(runs, 0), 1)
+
+    // Path 2: Re-entrant Drop during retire() (triggered by host.shutdown while scope is open)
+    // must be rejected via owner_id == None and conserve counters.
+    let reenter_rejected = UnsafeCell[bool].new(false)
+    let reenter_done_3 = UnsafeCell[bool].new(false)
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(outer_trig, ReentrantDropJob {
+            drops: drops,
+            reenter_done: reenter_done_3,
+            on_drop: || {
+                let ok = scope.dispatch(|inner_ctx: EventCtx| {
+                    let submitted = inner_ctx.run_latest(
+                        inner_trig,
+                        UniqueTrackedJob { id: 60, drops: drops },
+                    )
+                    reenter_rejected.set(!submitted)
+                })
+                assert(ok)
+            },
+        }))
+    }))
+    assert(host.shutdown(5000000000))
+    assert(reenter_rejected.get())
+    assert_eq(host.queued(), 0)
+    assert(!host.has_pending_work())
+    // outer dropped (+1) and rejected inner job dropped (+1) -> total 5.
+    assert_eq(atomic_fetch_add_usize(drops, 0), 5)
+    scope.close()
+}
+
+@io
+fn test_resource_trigger_and_bound_loader_handoff(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut run_counter = Vec[usize].with_capacity(1)
+    run_counter.push(0)
+    let runs = builtin.addr(run_counter.as_mut_slice().as_ptr())
+
+    let mut host = ResourceHost[i64, i64].new(1, 1)
+    defer host.destroy()
+
+    let scope = UiScope.mount(write)
+    let res_a = host.bind(scope)
+    let res_b = host.bind(scope)
+    let res_c = host.bind(scope)
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+
+    let gated_trig = res_a.trigger_with_launcher[i64](
+        |tasks: TaskScope, replies: Channel[ResourceState[i64, i64]], val: i64| -> bool {
+            return tasks.spawn(move || {
+                entered.complete()
+                let _ = release.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok()
+                let _ = replies.send(ResourceState[i64, i64].Ready(val)).is_ok()
+            }).is_ok()
+        },
+    )
+    let job_trig = res_b.trigger[TrackedCopyJob]()
+    let unique_job_trig = res_b.trigger[UniqueTrackedJob]()
+    let bound = BoundResource[UniqueTrackedInput, i64, i64].from_loader(
+        res_c,
+        TrackedLoader { multiplier: 5 },
+    )
+
+    // 1. Resource.trigger latest-wins coalescing drops superseded @unique job immediately.
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(unique_job_trig, UniqueTrackedJob { id: 1, drops: drops }))
+        assert(ctx.run_latest(job_trig, TrackedCopyJob { id: 4, runs: runs }))
+    }))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    assert(host.drain_until(4, 5000000000))
+    assert(res_b.is_ready())
+    assert_eq(host.read_ready(res_b, |v: i64| -> i64 { return v }) ?? -1, 40)
+    assert_eq(atomic_fetch_add_usize(runs, 0), 1)
+
+    // 2. Resource.trigger error path (Failed) and abort path (None -> Idle).
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(job_trig, TrackedCopyJob { id: -9, runs: runs }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res_b.is_failed())
+    assert_eq(host.read_error(res_b, |e: i64| -> i64 { return e }) ?? -1, 9)
+    assert_eq(atomic_fetch_add_usize(runs, 0), 2)
+
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(job_trig, TrackedCopyJob { id: 0, runs: runs }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(res_b.is_idle())
+    assert_eq(atomic_fetch_add_usize(runs, 0), 3)
+
+    // 3. BoundResource.from_loader happy path (Ready) & error path (Failed) with @unique input.
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(bound, UniqueTrackedInput { id: 6, drops: drops }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(bound.is_ready())
+    assert_eq(host.read_ready(res_c, |v: i64| -> i64 { return v }) ?? -1, 30)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(bound, UniqueTrackedInput { id: -12, drops: drops }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert(bound.is_failed())
+    assert_eq(host.read_error(res_c, |e: i64| -> i64 { return e }) ?? -1, 12)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+
+    // 4. Capacity saturation (capacity=1) with Resource.trigger & BoundResource.from_loader:
+    //    queued job and @unique input stay preserved with 0 premature drops until worker frees.
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(gated_trig, 101))
+    }))
+    let _ = host.frame(4)
+    assert(entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert_eq(host.pending(), 1)
+
+    assert(scope.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(job_trig, TrackedCopyJob { id: 8, runs: runs }))
+        assert(ctx.run_latest_input(bound, UniqueTrackedInput { id: 9, drops: drops }))
+    }))
+    let _ = host.frame(4)
+    assert_eq(host.queued(), 2)
+    assert_eq(atomic_fetch_add_usize(runs, 0), 3)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 3)
+
+    release.complete()
+    assert(host.drain_until(4, 5000000000))
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert_eq(host.read_ready(res_a, |v: i64| -> i64 { return v }) ?? -1, 101)
+    assert_eq(host.read_ready(res_b, |v: i64| -> i64 { return v }) ?? -1, 80)
+    assert_eq(host.read_ready(res_c, |v: i64| -> i64 { return v }) ?? -1, 45)
+    assert_eq(atomic_fetch_add_usize(runs, 0), 4)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 4)
+
+    assert(host.shutdown(5000000000))
+    scope.close()
+}
+
+@io
+fn test_bind_signal_count_and_zero_reactive_writes_before_frame() -> void {
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let mut host = ResourceHost[i64, i64].new(1, 4)
+        defer host.destroy()
+
+        let scope_cell = UnsafeCell[Option[UiScope]].new(None)
+        graph.with_write(|write: WriteCtx| {
+            scope_cell.set(Some(UiScope.mount(write)))
+        })
+        let Some(scope) = scope_cell.get() else { assert(false); return }
+
+        let nodes_before = UnsafeCell[i64].new(0)
+        let nodes_after = UnsafeCell[i64].new(0)
+        graph.with_read(|r: ReadCtx| {
+            nodes_before.set(r.active_nodes())
+        })
+
+        let res = host.bind(scope)
+
+        graph.with_read(|r: ReadCtx| {
+            nodes_after.set(r.active_nodes())
+        })
+        // Each Resource allocates exactly 3 reactive signal nodes (status, loading, version),
+        // not 7.
+        assert_eq(nodes_after.get() - nodes_before.get(), 3)
+
+        let mut run_counter = Vec[usize].with_capacity(1)
+        run_counter.push(0)
+        let runs = builtin.addr(run_counter.as_mut_slice().as_ptr())
+        let trig = res.trigger[TrackedCopyJob]()
+
+        graph.with_write(|mut write: WriteCtx| {
+            // Queue submit, cancel, reset, and submit again without calling host.frame():
+            // must perform zero nested scope.dispatch writes and leave ReactiveGraph clean.
+            assert(scope.dispatch(|ctx: EventCtx| {
+                assert(ctx.run_latest(trig, TrackedCopyJob { id: 1, runs: runs }))
+                assert(ctx.cancel_resource(res))
+                assert(ctx.reset_resource(res))
+                assert(ctx.run_latest(trig, TrackedCopyJob { id: 5, runs: runs }))
+            }))
+            assert(!write.flush_frame())
+            let settled = write.settle() catch { -1 }
+            assert_eq(settled, 0)
+            assert_eq(res.version(), 0)
+            assert(res.is_idle())
+        })
+
+        assert(host.drain_until(4, 5000000000))
+        assert(res.is_ready())
+        assert(res.version() > 0)
+        assert_eq(host.read_ready(res, |v: i64| -> i64 { return v }) ?? -1, 50)
+        assert_eq(atomic_fetch_add_usize(runs, 0), 1)
+
+        assert(host.shutdown(5000000000))
+        scope.close()
+    }
+}
+
 @test("resource O(1) queue counters, slot reuse, scope close conservation, and submit_gen")
 @io
 fn test_resource_queue_reuse_and_handoff_suite() -> void {
@@ -338,7 +786,11 @@ fn test_resource_queue_reuse_and_handoff_suite() -> void {
             test_scope_close_before_frame_conserves_counts_and_unblocks_siblings(write)
             test_trigger_with_launcher_contract_and_reentrant_submit_gen(write)
             test_capacity_saturation_preserves_queued_unique_arg_until_retry(write)
+            test_host_destroy_while_scope_open_is_uaf_safe(write)
+            test_reentrant_drop_during_cancel_and_retire_conserves_counters(write)
+            test_resource_trigger_and_bound_loader_handoff(write)
             test_large_queue_frame_budget_linear(write)
         })
     }
+    test_bind_signal_count_and_zero_reactive_writes_before_frame()
 }
