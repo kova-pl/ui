@@ -1,0 +1,1158 @@
+//! Regression tests for HTTP MCP SSE deadline saturation, non-blocking accept,
+//! bounded concurrency, keep-alive request loop, and host synchronization (PR-02).
+package tests.pure_kova.test_app_mcp_http_r18f
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.http.{
+    HttpClientConn, HttpMethod, HttpServer, ServerShutdown, header_value,
+}
+import std.io.{Reactor}
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{contains, to_lower}
+import std.time.{Deadline, Duration}
+import x.app.mcp.handle.{HandleRegistry}
+import x.app.mcp.http.{
+    HttpMcpConfig, compute_sse_probe_deadline_ns, saturating_deadline_add_ns,
+    serve_http_loop,
+}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.types.{
+    CallBudget, CallContext, CancelFlag, EffectKind, MCP_PROTOCOL_2026_07_28,
+    McpError, Principal, ProtocolProfile, ToolOutput, ToolSpec, TrustOrigin,
+}
+
+struct R18fServiceState {
+    fast_calls: i64,
+    slow_calls: i64,
+    active_handlers: i64,
+    max_concurrent_handlers: i64,
+    observed_cancel: bool,
+    cancel_reason: String,
+    disconnect_hooks: i64,
+}
+
+struct R18fService {
+    state: Mutex[R18fServiceState],
+    slow_entered: Completion,
+    allow_slow_finish: Completion,
+}
+
+impl R18fService {
+    @io
+    fn create() -> R18fService {
+        return R18fService {
+            state: Mutex[R18fServiceState].new(R18fServiceState {
+                fast_calls: 0,
+                slow_calls: 0,
+                active_handlers: 0,
+                max_concurrent_handlers: 0,
+                observed_cancel: false,
+                cancel_reason: "",
+                disconnect_hooks: 0,
+            }),
+            slow_entered: Completion.new(),
+            allow_slow_finish: Completion.new(),
+        }
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.state.destroy()
+        self.slow_entered.destroy()
+        self.allow_slow_finish.destroy()
+    }
+}
+
+fn r18f_auth_verifier(_svc: R18fService, token: String, audience: String) -> Result[Principal, McpError] {
+    if token == "valid-token" {
+        let mut scopes = Vec[String].new()
+        scopes.push("work:read")
+        return Ok(Principal.create("tester", audience, move scopes, TrustOrigin.HttpAuth))
+    }
+    return Err(McpError.unauthorized("invalid token"))
+}
+
+@io
+fn r18f_disconnect_hook(svc: R18fService, _subject: String, _reason: String) -> void {
+    let cur = svc.state.get()
+    svc.state.set(R18fServiceState {
+        fast_calls: cur.fast_calls,
+        slow_calls: cur.slow_calls,
+        active_handlers: cur.active_handlers,
+        max_concurrent_handlers: cur.max_concurrent_handlers,
+        observed_cancel: cur.observed_cancel,
+        cancel_reason: cur.cancel_reason,
+        disconnect_hooks: cur.disconnect_hooks + 1,
+    })
+}
+
+@io
+fn r18f_fast_tool(svc: R18fService, _ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
+    let cur = svc.state.get()
+    let next_active = cur.active_handlers + 1
+    let next_max = if next_active > cur.max_concurrent_handlers { next_active } else { cur.max_concurrent_handlers }
+    svc.state.set(R18fServiceState {
+        fast_calls: cur.fast_calls + 1,
+        slow_calls: cur.slow_calls,
+        active_handlers: next_active,
+        max_concurrent_handlers: next_max,
+        observed_cancel: cur.observed_cancel,
+        cancel_reason: cur.cancel_reason,
+        disconnect_hooks: cur.disconnect_hooks,
+    })
+    let after = svc.state.get()
+    svc.state.set(R18fServiceState {
+        fast_calls: after.fast_calls,
+        slow_calls: after.slow_calls,
+        active_handlers: after.active_handlers - 1,
+        max_concurrent_handlers: after.max_concurrent_handlers,
+        observed_cancel: after.observed_cancel,
+        cancel_reason: after.cancel_reason,
+        disconnect_hooks: after.disconnect_hooks,
+    })
+    return Ok(ToolOutput.ok("application/json", "{\"status\":\"fast_ok\"}", "fast_ok", 1))
+}
+
+@io
+fn r18f_slow_cancellable_tool(svc: R18fService, ctx: CallContext, _args_json: String) -> Result[ToolOutput, McpError] {
+    let cur = svc.state.get()
+    let next_active = cur.active_handlers + 1
+    let next_max = if next_active > cur.max_concurrent_handlers { next_active } else { cur.max_concurrent_handlers }
+    svc.state.set(R18fServiceState {
+        fast_calls: cur.fast_calls,
+        slow_calls: cur.slow_calls + 1,
+        active_handlers: next_active,
+        max_concurrent_handlers: next_max,
+        observed_cancel: cur.observed_cancel,
+        cancel_reason: cur.cancel_reason,
+        disconnect_hooks: cur.disconnect_hooks,
+    })
+    svc.slow_entered.complete()
+    let mut step: i64 = 0
+    while step < 300 {
+        if ctx.is_cancelled() {
+            let c = svc.state.get()
+            svc.state.set(R18fServiceState {
+                fast_calls: c.fast_calls,
+                slow_calls: c.slow_calls,
+                active_handlers: c.active_handlers - 1,
+                max_concurrent_handlers: c.max_concurrent_handlers,
+                observed_cancel: true,
+                cancel_reason: ctx.cancel.reason(),
+                disconnect_hooks: c.disconnect_hooks,
+            })
+            return Err(McpError.cancelled("cancelled"))
+        }
+        if svc.allow_slow_finish.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000)).is_ok() {
+            break
+        }
+        step += 1
+    }
+    let after = svc.state.get()
+    svc.state.set(R18fServiceState {
+        fast_calls: after.fast_calls,
+        slow_calls: after.slow_calls,
+        active_handlers: after.active_handlers - 1,
+        max_concurrent_handlers: after.max_concurrent_handlers,
+        observed_cancel: after.observed_cancel,
+        cancel_reason: after.cancel_reason,
+        disconnect_hooks: after.disconnect_hooks,
+    })
+    return Ok(ToolOutput.ok("application/json", "{\"status\":\"slow_ok\"}", "slow_ok", 1))
+}
+
+@io
+fn build_r18f_host(svc: R18fService) -> AppMcpHost[R18fService] {
+    let budget = CallBudget.defaults()
+    let mut host = AppMcpHost[R18fService].create("r18f-http-host", "1.0.0", svc, budget) catch err {
+        assert_msg(false, "AppMcpHost.create failed: " + err.message)
+        AppMcpHost[R18fService].with_handles("r18f-http-host", "1.0.0", svc, budget, HandleRegistry.with_secret(1, "unreachable"))
+    }
+    host.register_allowed_tool(ToolSpec {
+        namespace: "work",
+        name: "fast",
+        description: "Fast test tool",
+        effect: EffectKind.Read,
+        required_scope: "work:read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, r18f_fast_tool)
+    host.register_allowed_tool(ToolSpec {
+        namespace: "work",
+        name: "slow",
+        description: "Slow cancellable test tool",
+        effect: EffectKind.Read,
+        required_scope: "work:read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, r18f_slow_cancellable_tool)
+    return move host
+}
+
+fn build_r18f_config(max_conns: i64) -> HttpMcpConfig {
+    let mut origins = Vec[String].new()
+    origins.push("https://app.kova.local")
+    let mut cfg = HttpMcpConfig.create("/mcp", "kova-app-mcp", move origins)
+    cfg.sse_probe_interval_ms = 5
+    cfg.max_concurrent_conns = max_conns
+    return move cfg
+}
+
+fn fast_req_headers() -> String {
+    return "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.fast\r\n"
+}
+
+fn fast_req_body(id: i64) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_i64(id) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"work.fast\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
+}
+
+@test("SSE probe deadline saturates for max valid interval and never wraps")
+fn test_sse_probe_deadline_saturation() -> void {
+    let max_i64: i64 = 9223372036854775807
+    let max_valid_ms: i64 = 9223372036854
+    let ns_per_ms: i64 = 1000000
+
+    // At now = 0, max valid interval fits exactly without overflow.
+    assert_eq(compute_sse_probe_deadline_ns(0, max_valid_ms), max_valid_ms * ns_per_ms)
+
+    // Exact boundary: 775807 + 9223372036854000000 == i64::MAX.
+    assert_eq(compute_sse_probe_deadline_ns(775807, max_valid_ms), max_i64)
+
+    // One ns past exact boundary must saturate to i64::MAX, never wrap negative.
+    let sat1 = compute_sse_probe_deadline_ns(775808, max_valid_ms)
+    assert_eq(sat1, max_i64)
+    assert(sat1 > 0)
+
+    // Realistic monotonic uptime + max valid interval must saturate, never wrap.
+    let uptime_ns: i64 = 5000000000000
+    let sat2 = compute_sse_probe_deadline_ns(uptime_ns, max_valid_ms)
+    assert_eq(sat2, max_i64)
+    assert(sat2 >= uptime_ns)
+
+    // Extreme interval (i64::MAX ms) must saturate before ms-to-ns multiplication.
+    assert_eq(compute_sse_probe_deadline_ns(uptime_ns, max_i64), max_i64)
+    assert_eq(compute_sse_probe_deadline_ns(0, max_i64), max_i64)
+
+    // Default / small intervals near i64::MAX must still saturate cleanly.
+    assert_eq(compute_sse_probe_deadline_ns(max_i64 - 1000, 0), max_i64)
+    assert_eq(compute_sse_probe_deadline_ns(max_i64 - 1000, -5), max_i64)
+    assert_eq(compute_sse_probe_deadline_ns(max_i64 - 1000, 1), max_i64)
+
+    // Negative now_ns clamps to 0; normal positive interval adds accurately.
+    assert_eq(compute_sse_probe_deadline_ns(-100, 25), 25 * ns_per_ms)
+    assert_eq(compute_sse_probe_deadline_ns(1234567, 25), 1234567 + 25 * ns_per_ms)
+
+    // Saturating nanosecond helper for SSE confirm delay.
+    assert_eq(saturating_deadline_add_ns(max_i64 - 500, 1000000), max_i64)
+    assert_eq(saturating_deadline_add_ns(max_i64, 1), max_i64)
+    assert_eq(saturating_deadline_add_ns(1000, 1000000), 1001000)
+    assert_eq(saturating_deadline_add_ns(-50, 1000), 1000)
+    assert_eq(saturating_deadline_add_ns(500, -10), 500)
+}
+
+@test("slow connection does not block accepting second connection and keep-alive loop enforces max_requests")
+@io
+fn test_slow_conn_does_not_block_second_conn_and_keep_alive() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let handled_slot = Mutex[i64].new(0)
+    defer handled_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let srv_handled = handled_slot
+    let ready_sig = srv_ready
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, None, 2, Some(r18f_disconnect_hook))
+        srv_handled.set(n)
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    // Connection 1 connects and stalls without sending any bytes (slow client).
+    let slow_client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "slow client connect failed")
+        return
+    }
+    defer slow_client.close()
+
+    // Connection 2 must still be accepted and served immediately while Connection 1 is stalled.
+    let fast_client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "fast client connect failed")
+        return
+    }
+    defer fast_client.close()
+
+    let resp1 = fast_client.request_with_headers(
+        HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(1)) catch {
+        assert_msg(false, "first fast request failed while slow client stalled")
+        return
+    }
+    assert_eq(resp1.status, 200)
+    assert_eq(header_value(resp1.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
+    assert(contains(resp1.body_text() catch { "" }, "fast_ok"))
+
+    // Second request reuses the same keep-alive connection and hits max_requests = 2 cleanly.
+    let resp2 = fast_client.request_with_headers(
+        HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(2)) catch {
+        assert_msg(false, "keep-alive second request failed")
+        return
+    }
+    assert_eq(resp2.status, 200)
+    assert_eq(header_value(resp2.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
+    assert(contains(resp2.body_text() catch { "" }, "fast_ok"))
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(handled_slot.get(), 2)
+    assert_eq(svc.state.get().fast_calls, 2)
+    assert(svc.state.get().max_concurrent_handlers <= 1)
+}
+
+@test("bounded concurrency cap holds excess connection until active slot is released")
+@io
+fn test_bounded_concurrency_cap() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(3, 6)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let handled_slot = Mutex[i64].new(0)
+    defer handled_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+    let third_done = Completion.new()
+    defer third_done.destroy()
+    let third_status = Mutex[i64].new(0)
+    defer third_status.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let srv_handled = handled_slot
+    let ready_sig = srv_ready
+    let srv_sd = sd
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(srv_sd), 0, Some(r18f_disconnect_hook))
+        srv_handled.set(n)
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    // Occupy both concurrency slots (max_concurrent_conns = 2) with two idle keep-alive clients.
+    let c1 = HttpClientConn.connect_loopback(port) catch { assert_msg(false, "c1 connect failed"); return }
+    let c2 = HttpClientConn.connect_loopback(port) catch { c1.close(); assert_msg(false, "c2 connect failed"); return }
+    defer c2.close()
+
+    // Ensure both c1 and c2 have been accepted into active worker slots by serving 1 request each.
+    let r1 = c1.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(10)) catch {
+        c1.close()
+        assert_msg(false, "c1 request failed")
+        return
+    }
+    assert_eq(r1.status, 200)
+    let r2 = c2.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(11)) catch {
+        c1.close()
+        assert_msg(false, "c2 request failed")
+        return
+    }
+    assert_eq(r2.status, 200)
+
+    // Launch a 3rd client while both slots remain occupied.
+    let c3_done = third_done
+    let c3_status = third_status
+    assert(mgr.spawn(move || {
+        let c3 = HttpClientConn.connect_loopback(port) catch { c3_done.complete(); return }
+        defer c3.close()
+        let r3 = c3.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(12)) catch {
+            c3_done.complete()
+            return
+        }
+        c3_status.set(r3.status)
+        c3_done.complete()
+    }).is_ok())
+
+    // Because concurrency is capped at 2, c3 must remain blocked while c1 & c2 hold both slots.
+    let wait_while_full = third_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 60000000))
+    assert(wait_while_full.is_err())
+
+    // Close c1 to free a slot; c3 must now be accepted and complete with HTTP 200.
+    c1.close()
+    assert(third_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    assert_eq(third_status.get(), 200)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(handled_slot.get(), 3)
+    assert_eq(svc.state.get().fast_calls, 3)
+    assert(svc.state.get().max_concurrent_handlers <= 1)
+}
+
+@test("SSE disconnect propagates CancelFlag under serve_http_loop while second connection is accepted")
+@io
+fn test_sse_disconnect_cancellation_and_second_conn() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let ready_sig = srv_ready
+    let srv_sd = sd
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(2)
+        let _ = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(srv_sd), 0, Some(r18f_disconnect_hook))
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    // Connection 1 opens a slow SSE stream.
+    let sse_client = HttpClientConn.connect_loopback(port) catch { assert_msg(false, "sse connect failed"); return }
+    let sse_body = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"work.slow\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
+    let sse_headers = "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.slow\r\n"
+    let req_bytes = Bytes.from_str(sse_body) catch { sse_client.close(); assert_msg(false, "oom"); return }
+    let incoming = sse_client.request_stream(HttpMethod.Post, "/mcp", sse_headers, "application/json", move req_bytes) catch {
+        sse_client.close()
+        assert_msg(false, "failed to open SSE stream")
+        return
+    }
+    assert_eq(incoming.status, 200)
+    assert(contains(to_lower(incoming.content_type), "text/event-stream"))
+    assert_eq(header_value(incoming.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
+
+    // Wait for slow tool to enter, then verify a 2nd connection is accepted and rejects invalid path with 404 JSON.
+    assert(svc.slow_entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let err_client = HttpClientConn.connect_loopback(port) catch { sse_client.close(); assert_msg(false, "err client connect failed"); return }
+    defer err_client.close()
+    let bad_resp = err_client.request_with_headers(HttpMethod.Post, "/wrong", fast_req_headers(), "application/json", fast_req_body(21)) catch {
+        sse_client.close()
+        assert_msg(false, "second connection failed during slow SSE request")
+        return
+    }
+    assert_eq(bad_resp.status, 404)
+    assert_eq(header_value(bad_resp.headers, "MCP-Protocol-Version") ?? "", MCP_PROTOCOL_2026_07_28)
+
+    // Abruptly disconnect SSE client; probe must detect and propagate CancelFlag.
+    sse_client.close()
+
+    let timer = Reactor.new()
+    defer timer.destroy()
+    let mut polls: i64 = 0
+    while polls < 200 && !svc.state.get().observed_cancel {
+        timer.sleep(Duration.from_ms(5)) catch {}
+        polls += 1
+    }
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+
+    let st = svc.state.get()
+    assert(st.observed_cancel)
+    assert_eq(st.cancel_reason, "http_sse_closed")
+    assert_eq(st.disconnect_hooks, 1)
+}
+
+@test("concurrent valid /mcp requests serialize through SharedHost and preserve audit_log")
+@io
+fn test_concurrent_shared_host_serialization_and_audit_log() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(4, 0)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let audit_slot = Mutex[i64].new(0)
+    defer audit_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+    let c1_done = Completion.new()
+    defer c1_done.destroy()
+    let c2_done = Completion.new()
+    defer c2_done.destroy()
+    let c1_status = Mutex[i64].new(0)
+    defer c1_status.destroy()
+    let c2_status = Mutex[i64].new(0)
+    defer c2_status.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let srv_audit = audit_slot
+    let ready_sig = srv_ready
+    let srv_sd = sd
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(4)
+        let _ = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(srv_sd), 0, Some(r18f_disconnect_hook))
+        srv_audit.set(host.audit_count())
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    // Connection 1 invokes work.slow and holds SharedHost until allow_slow_finish is completed.
+    let t1_done = c1_done
+    let t1_status = c1_status
+    assert(mgr.spawn(move || {
+        let c1 = HttpClientConn.connect_loopback(port) catch { t1_done.complete(); return }
+        defer c1.close()
+        let slow_headers = "Origin: https://app.kova.local\r\nAuthorization: Bearer valid-token\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work.slow\r\n"
+        let slow_body = "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"work.slow\",\"_meta\":{\"protocolVersion\":\"2026-07-28\"},\"arguments\":{}}}"
+        let r1 = c1.request_with_headers(HttpMethod.Post, "/mcp", slow_headers, "application/json", slow_body) catch {
+            t1_done.complete()
+            return
+        }
+        t1_status.set(r1.status)
+        t1_done.complete()
+    }).is_ok())
+
+    assert(svc.slow_entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+
+    // Connection 2 sends a valid POST /mcp (work.fast) concurrently while Connection 1 holds SharedHost.
+    let t2_done = c2_done
+    let t2_status = c2_status
+    assert(mgr.spawn(move || {
+        let c2 = HttpClientConn.connect_loopback(port) catch { t2_done.complete(); return }
+        defer c2.close()
+        let r2 = c2.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(31)) catch {
+            t2_done.complete()
+            return
+        }
+        t2_status.set(r2.status)
+        t2_done.complete()
+    }).is_ok())
+
+    // Connection 2 must remain queued at SharedHost until Connection 1 completes.
+    assert(c2_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 40000000)).is_err())
+    assert_eq(svc.state.get().active_handlers, 1)
+    assert_eq(svc.state.get().fast_calls, 0)
+
+    // Release Connection 1; both requests must complete with HTTP 200 without concurrent overlap.
+    svc.allow_slow_finish.complete()
+    assert(c1_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    assert(c2_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    assert_eq(c1_status.get(), 200)
+    assert_eq(c2_status.get(), 200)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+
+    let st = svc.state.get()
+    assert_eq(st.slow_calls, 1)
+    assert_eq(st.fast_calls, 1)
+    assert_eq(st.max_concurrent_handlers, 1)
+    assert_eq(audit_slot.get(), 2)
+}
+
+@test("max_requests exit does not signal or pollute caller-owned external ServerShutdown")
+@io
+fn test_max_requests_does_not_pollute_external_shutdown() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    // First server hits max_requests = 1 with external `Some(sd)`.
+    let mgr1 = TaskMgr.isolated(2, 0)
+    defer mgr1.destroy()
+    let port1_slot = Mutex[u16].new(0)
+    defer port1_slot.destroy()
+    let handled1_slot = Mutex[i64].new(0)
+    defer handled1_slot.destroy()
+    let ready1 = Completion.new()
+    defer ready1.destroy()
+
+    let s1_svc = svc
+    let s1_port = port1_slot
+    let s1_handled = handled1_slot
+    let s1_ready = ready1
+    let s1_sd = sd
+    assert(mgr1.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            s1_ready.complete()
+            return
+        }
+        s1_port.set(server.port())
+        s1_ready.complete()
+        let mut host = build_r18f_host(s1_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(s1_sd), 1, None)
+        s1_handled.set(n)
+    }).is_ok())
+
+    assert(ready1.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let p1 = port1_slot.get()
+    assert(p1 > 0)
+    let c1 = HttpClientConn.connect_loopback(p1) catch { assert_msg(false, "c1 connect failed"); return }
+    defer c1.close()
+    let r1 = c1.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(40)) catch {
+        assert_msg(false, "c1 request failed")
+        return
+    }
+    assert_eq(r1.status, 200)
+    assert(mgr1.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(handled1_slot.get(), 1)
+
+    // External `sd` must still be un-signaled (`wait_drained` returns Err when !stopping).
+    assert(sd.wait_drained().is_err())
+
+    // Reusing the same `sd` on a second server must still accept and serve requests until caller signals it.
+    let mgr2 = TaskMgr.isolated(2, 0)
+    defer mgr2.destroy()
+    let port2_slot = Mutex[u16].new(0)
+    defer port2_slot.destroy()
+    let handled2_slot = Mutex[i64].new(0)
+    defer handled2_slot.destroy()
+    let ready2 = Completion.new()
+    defer ready2.destroy()
+
+    let s2_svc = svc
+    let s2_port = port2_slot
+    let s2_handled = handled2_slot
+    let s2_ready = ready2
+    let s2_sd = sd
+    assert(mgr2.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            s2_ready.complete()
+            return
+        }
+        s2_port.set(server.port())
+        s2_ready.complete()
+        let mut host = build_r18f_host(s2_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(s2_sd), 0, None)
+        s2_handled.set(n)
+    }).is_ok())
+
+    assert(ready2.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let p2 = port2_slot.get()
+    assert(p2 > 0)
+    let c2 = HttpClientConn.connect_loopback(p2) catch { assert_msg(false, "c2 connect failed"); return }
+    defer c2.close()
+    let r2 = c2.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(41)) catch {
+        assert_msg(false, "c2 request failed on reused external shutdown")
+        return
+    }
+    assert_eq(r2.status, 200)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr2.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(handled2_slot.get(), 1)
+}
+
+@test("read-header and idle timeouts evict stalled connection and free bounded concurrency slot")
+@io
+fn test_slow_conn_timeout_frees_bounded_slot() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let ready_sig = srv_ready
+    let srv_sd = sd
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(1)
+        cfg.read_header_timeout_ms = 60
+        cfg.idle_timeout_ms = 60
+        let _ = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(srv_sd), 0, None)
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    // Client 1 occupies the sole slot (max_concurrent_conns = 1) and never sends bytes.
+    let stalled = HttpClientConn.connect_loopback(port) catch { assert_msg(false, "stalled connect failed"); return }
+    defer stalled.close()
+
+    // Client 2 must be served once Client 1 times out instead of starving forever.
+    let fast = HttpClientConn.connect_loopback(port) catch { assert_msg(false, "fast connect failed"); return }
+    defer fast.close()
+    let resp = fast.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(50)) catch {
+        assert_msg(false, "fast client starved by timed-out slow client")
+        return
+    }
+    assert_eq(resp.status, 200)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(svc.state.get().fast_calls, 1)
+}
+
+@test("high-churn short connections do not overload worker TaskMgr or terminate serve_http_loop")
+@io
+fn test_high_churn_short_connections_do_not_overload_loop() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let mgr = TaskMgr.isolated(3, 0)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let handled_slot = Mutex[i64].new(0)
+    defer handled_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let srv_handled = handled_slot
+    let ready_sig = srv_ready
+    let srv_sd = sd
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(srv_sd), 0, None)
+        srv_handled.set(n)
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    let ok_count = Mutex[i64].new(0)
+    defer ok_count.destroy()
+    let w1_done = Completion.new()
+    defer w1_done.destroy()
+    let w2_done = Completion.new()
+    defer w2_done.destroy()
+
+    let ok1 = ok_count
+    let d1 = w1_done
+    assert(mgr.spawn(move || {
+        let mut i: i64 = 0
+        while i < 6 {
+            let c = HttpClientConn.connect_loopback(port) catch { break }
+            let r = c.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(100 + i)) catch {
+                c.close()
+                break
+            }
+            c.close()
+            if r.status == 200 {
+                let _ = ok1.with_lock[void](|mut n: i64| { n += 1 })
+            }
+            i += 1
+        }
+        d1.complete()
+    }).is_ok())
+
+    let ok2 = ok_count
+    let d2 = w2_done
+    assert(mgr.spawn(move || {
+        let mut i: i64 = 0
+        while i < 6 {
+            let c = HttpClientConn.connect_loopback(port) catch { break }
+            let r = c.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(200 + i)) catch {
+                c.close()
+                break
+            }
+            c.close()
+            if r.status == 200 {
+                let _ = ok2.with_lock[void](|mut n: i64| { n += 1 })
+            }
+            i += 1
+        }
+        d2.complete()
+    }).is_ok())
+
+    assert(w1_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000)).is_ok())
+    assert(w2_done.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000)).is_ok())
+    assert_eq(ok_count.get(), 12)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(handled_slot.get(), 12)
+    assert_eq(svc.state.get().fast_calls, 12)
+    assert_eq(svc.state.get().max_concurrent_handlers, 1)
+}
+
+@test("external shutdown with max_requests cancels idle keep-alive and stalled peers promptly without signaling external_sd")
+@io
+fn test_external_shutdown_max_requests_cancels_idle_peers_fast() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    let sd = ServerShutdown.create() catch { assert_msg(false, "shutdown create failed"); return }
+    defer sd.close()
+
+    let mgr1 = TaskMgr.isolated(2, 0)
+    defer mgr1.destroy()
+    let port1_slot = Mutex[u16].new(0)
+    defer port1_slot.destroy()
+    let handled1_slot = Mutex[i64].new(0)
+    defer handled1_slot.destroy()
+    let ready1 = Completion.new()
+    defer ready1.destroy()
+
+    let s1_svc = svc
+    let s1_port = port1_slot
+    let s1_handled = handled1_slot
+    let s1_ready = ready1
+    let s1_sd = sd
+    assert(mgr1.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            s1_ready.complete()
+            return
+        }
+        s1_port.set(server.port())
+        s1_ready.complete()
+        let mut host = build_r18f_host(s1_svc)
+        // Use default long timeouts (10s read-header / 30s idle) so a missing TaskScope cancel
+        // would stall far past the 2s join deadline below.
+        let mut cfg = build_r18f_config(4)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(s1_sd), 2, None)
+        s1_handled.set(n)
+    }).is_ok())
+
+    assert(ready1.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let p1 = port1_slot.get()
+    assert(p1 > 0)
+
+    // Peer 0 connects and stalls without sending bytes (parked in wait_readable with 10s timeout).
+    let stalled = HttpClientConn.connect_loopback(p1) catch { assert_msg(false, "stalled connect failed"); return }
+    defer stalled.close()
+
+    // Peer 1 completes request #1 and remains open as an idle keep-alive peer (parked in wait_readable with 30s timeout).
+    let keepalive = HttpClientConn.connect_loopback(p1) catch { assert_msg(false, "keepalive connect failed"); return }
+    defer keepalive.close()
+    let r1 = keepalive.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(60)) catch {
+        assert_msg(false, "keepalive request #1 failed")
+        return
+    }
+    assert_eq(r1.status, 200)
+
+    // Peer 2 sends request #2, hitting max_requests = 2 while Peer 0 & Peer 1 are idle.
+    let finisher = HttpClientConn.connect_loopback(p1) catch { assert_msg(false, "finisher connect failed"); return }
+    defer finisher.close()
+    let t_start = monotonic_now_ns()
+    let r2 = finisher.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(61)) catch {
+        assert_msg(false, "finisher request #2 failed")
+        return
+    }
+    assert_eq(r2.status, 200)
+
+    // Server loop must cancel idle workers and exit well under the 10s/30s socket timeouts.
+    assert(mgr1.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    let elapsed_ns = monotonic_now_ns() - t_start
+    assert(elapsed_ns < 2000000000)
+    assert_eq(handled1_slot.get(), 2)
+    assert_eq(svc.state.get().fast_calls, 2)
+
+    // Caller-owned external ServerShutdown must remain un-signaled and reusable.
+    assert(sd.wait_drained().is_err())
+
+    let mgr2 = TaskMgr.isolated(2, 0)
+    defer mgr2.destroy()
+    let port2_slot = Mutex[u16].new(0)
+    defer port2_slot.destroy()
+    let handled2_slot = Mutex[i64].new(0)
+    defer handled2_slot.destroy()
+    let ready2 = Completion.new()
+    defer ready2.destroy()
+
+    let s2_svc = svc
+    let s2_port = port2_slot
+    let s2_handled = handled2_slot
+    let s2_ready = ready2
+    let s2_sd = sd
+    assert(mgr2.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            s2_ready.complete()
+            return
+        }
+        s2_port.set(server.port())
+        s2_ready.complete()
+        let mut host = build_r18f_host(s2_svc)
+        let mut cfg = build_r18f_config(2)
+        let n = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, Some(s2_sd), 0, None)
+        s2_handled.set(n)
+    }).is_ok())
+
+    assert(ready2.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let p2 = port2_slot.get()
+    assert(p2 > 0)
+    let c3 = HttpClientConn.connect_loopback(p2) catch { assert_msg(false, "c3 connect failed"); return }
+    defer c3.close()
+    let r3 = c3.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(62)) catch {
+        assert_msg(false, "c3 request failed on reused external shutdown")
+        return
+    }
+    assert_eq(r3.status, 200)
+
+    sd.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert(mgr2.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert_eq(handled2_slot.get(), 1)
+}
+
+@io
+fn invoke_fast_direct(mut host: AppMcpHost[R18fService], req_id: String, expect_ok: bool) -> void {
+    let mut scopes = Vec[String].new()
+    scopes.push("work:read")
+    let now_ns = monotonic_now_ns()
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    let mut ctx = CallContext {
+        request_id: req_id,
+        principal: Principal.create("tester", "kova-app-mcp", move scopes, TrustOrigin.HttpAuth),
+        profile: ProtocolProfile.Modern2026_07_28,
+        started_ns: now_ns,
+        deadline_ns: now_ns + 5000000000,
+        budget: host.default_budget,
+        cancel: cancel,
+        approval_token: "",
+    }
+    let res = host.invoke_tool(mut ctx, "work.fast", "{}")
+    if expect_ok {
+        assert(res.is_ok())
+    } else {
+        assert(res.is_err())
+    }
+}
+
+struct AuditRingSnapshot {
+    count: i64,
+    evicted: i64,
+    first_id: String,
+    second_id: String,
+    post_count: i64,
+    post_evicted: i64,
+    post_first_id: String,
+    post_second_id: String,
+}
+
+@test("bounded audit ring state is preserved across AppMcpHost take_into_owned/restore_from and HTTP serve_http_loop")
+@io
+fn test_bounded_audit_ring_preserved_across_http_take_restore() -> void {
+    let svc = R18fService.create()
+    defer svc.destroy()
+
+    // 1. Direct take_into_owned / restore_from preserves wrapped ring state and resets moved-from counters.
+    let mut direct_host = build_r18f_host(svc)
+    direct_host.set_max_audit_events(2)
+    invoke_fast_direct(mut direct_host, "pre-1", true)
+    invoke_fast_direct(mut direct_host, "pre-2", true)
+    invoke_fast_direct(mut direct_host, "pre-3", true)
+    assert_eq(direct_host.audit_count(), 2)
+    assert_eq(direct_host.audit_evicted_count(), 1)
+    assert_eq((direct_host.audit_at(0) ?? { assert(false); return }).request_id, "pre-2")
+    assert_eq((direct_host.audit_at(1) ?? { assert(false); return }).request_id, "pre-3")
+
+    let taken = direct_host.take_into_owned()
+    assert_eq(direct_host.audit_count(), 0)
+    assert_eq(direct_host.audit_evicted_count(), 0)
+    assert_eq(taken.audit_count(), 2)
+    assert_eq(taken.audit_evicted_count(), 1)
+    assert_eq((taken.audit_at(0) ?? { assert(false); return }).request_id, "pre-2")
+    assert_eq((taken.audit_at(1) ?? { assert(false); return }).request_id, "pre-3")
+
+    // Moved-from host retains its configured max_audit_events capacity (denied calls still audit).
+    invoke_fast_direct(mut direct_host, "moved-1", false)
+    invoke_fast_direct(mut direct_host, "moved-2", false)
+    invoke_fast_direct(mut direct_host, "moved-3", false)
+    assert_eq(direct_host.audit_count(), 2)
+    assert_eq(direct_host.audit_evicted_count(), 1)
+    assert_eq((direct_host.audit_at(0) ?? { assert(false); return }).request_id, "moved-2")
+    assert_eq((direct_host.audit_at(1) ?? { assert(false); return }).request_id, "moved-3")
+
+    direct_host.restore_from(move taken)
+    assert_eq(direct_host.audit_count(), 2)
+    assert_eq(direct_host.audit_evicted_count(), 1)
+    assert_eq((direct_host.audit_at(0) ?? { assert(false); return }).request_id, "pre-2")
+    assert_eq((direct_host.audit_at(1) ?? { assert(false); return }).request_id, "pre-3")
+
+    // 2. End-to-end HTTP serve_http_loop preserves bounded ring across take_into_owned + restore_from.
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    let port_slot = Mutex[u16].new(0)
+    defer port_slot.destroy()
+    let snap_slot = Mutex[AuditRingSnapshot].new(AuditRingSnapshot {
+        count: -1,
+        evicted: -1,
+        first_id: "",
+        second_id: "",
+        post_count: -1,
+        post_evicted: -1,
+        post_first_id: "",
+        post_second_id: "",
+    })
+    defer snap_slot.destroy()
+    let srv_ready = Completion.new()
+    defer srv_ready.destroy()
+
+    let srv_svc = svc
+    let srv_port = port_slot
+    let srv_snap = snap_slot
+    let ready_sig = srv_ready
+    assert(mgr.spawn(move || {
+        let mut server = HttpServer.bind_loopback() catch {
+            ready_sig.complete()
+            return
+        }
+        srv_port.set(server.port())
+        ready_sig.complete()
+        let mut host = build_r18f_host(srv_svc)
+        host.set_max_audit_events(2)
+        invoke_fast_direct(mut host, "seed-1", true)
+        invoke_fast_direct(mut host, "seed-2", true)
+        invoke_fast_direct(mut host, "seed-3", true)
+        let mut cfg = build_r18f_config(2)
+        let _ = serve_http_loop[R18fService](
+            mut server, mut host, mut cfg, r18f_auth_verifier, None, 3, None)
+        let id0 = match host.audit_at(0) {
+            Some(ev) => ev.request_id,
+            None => "",
+        }
+        let id1 = match host.audit_at(1) {
+            Some(ev) => ev.request_id,
+            None => "",
+        }
+        let c0 = host.audit_count()
+        let e0 = host.audit_evicted_count()
+        invoke_fast_direct(mut host, "post-1", true)
+        let pid0 = match host.audit_at(0) {
+            Some(ev) => ev.request_id,
+            None => "",
+        }
+        let pid1 = match host.audit_at(1) {
+            Some(ev) => ev.request_id,
+            None => "",
+        }
+        srv_snap.set(AuditRingSnapshot {
+            count: c0,
+            evicted: e0,
+            first_id: id0,
+            second_id: id1,
+            post_count: host.audit_count(),
+            post_evicted: host.audit_evicted_count(),
+            post_first_id: pid0,
+            post_second_id: pid1,
+        })
+    }).is_ok())
+
+    assert(srv_ready.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 2000000000)).is_ok())
+    let port = port_slot.get()
+    assert(port > 0)
+
+    let client = HttpClientConn.connect_loopback(port) catch { assert_msg(false, "client connect failed"); return }
+    defer client.close()
+    let mut i: i64 = 0
+    while i < 3 {
+        let r = client.request_with_headers(HttpMethod.Post, "/mcp", fast_req_headers(), "application/json", fast_req_body(701 + i)) catch {
+            assert_msg(false, "http request failed")
+            return
+        }
+        assert_eq(r.status, 200)
+        i += 1
+    }
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    let snap = snap_slot.get()
+    assert_eq(snap.count, 2)
+    assert_eq(snap.evicted, 4)
+    assert_eq(snap.first_id, "702")
+    assert_eq(snap.second_id, "703")
+    assert_eq(snap.post_count, 2)
+    assert_eq(snap.post_evicted, 5)
+    assert_eq(snap.post_first_id, "703")
+    assert_eq(snap.post_second_id, "post-1")
+}
