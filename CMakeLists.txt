@@ -363,6 +363,7 @@ add_library(kova_ui STATIC
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
     src/pal/gpu_offscreen.cpp
+    src/pal/gpu_batch_encoder.cpp
     src/pal/native_host_contract.cpp
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")

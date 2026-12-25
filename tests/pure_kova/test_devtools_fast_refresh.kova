@@ -1,0 +1,191 @@
+package tests.pure_kova.test_devtools_fast_refresh
+
+import x.ui.devtools.cdp_extension.{dispatch}
+import std.collections.{Vec}
+import std.text.{contains}
+import x.ui.{ReactiveGraph, SignalHandle, WriteCtx, BindingSource, BindingSlot, BindingHandle, DIRTY_PAINT}
+import x.ui.obs_bridge.{UiObsRecorder}
+import x.ui.devtools.inspector.{
+    LayoutNode, Rect, Insets, query_box_model, ReactiveGraphSnapshot,
+    observe_binding, ReactiveNode, NodeKind, DependencyEdge, export_frame_timeline,
+}
+import x.ui.dev_fast_refresh.{Component, StateSlot, StateSlotValue, ViewTree, ReloadOutcome, diff_view_trees, apply_fast_refresh}
+
+@test
+fn refresh() -> void {
+    let mut live = ViewTree.new()
+    live.components.push(Component { key: "a", schema_hash: 1 })
+    live.put(StateSlot { component: "a", key: "count", value: StateSlotValue.Int(12) })
+    let mut next = ViewTree.new()
+    next.components.push(Component { key: "a", schema_hash: 1 })
+    assert(apply_fast_refresh(live, mut next) == ReloadOutcome.Preserved)
+    assert(next.slots.len() == 1)
+}
+
+@test
+fn selective_remount() -> void {
+    let mut live = ViewTree.new()
+    live.components.push(Component { key: "left", schema_hash: 2 })
+    live.components.push(Component { key: "right", schema_hash: 3 })
+    live.components.push(Component { key: "gone", schema_hash: 1 })
+    live.put(StateSlot { component: "left", key: "store", value: StateSlotValue.Json("{}") })
+    live.put(StateSlot { component: "right", key: "store", value: StateSlotValue.Str("live") })
+    live.put(StateSlot { component: "gone", key: "x", value: StateSlotValue.Bool(true) })
+    let mut next = ViewTree.new()
+    next.components.push(Component { key: "right", schema_hash: 3 })
+    next.components.push(Component { key: "left", schema_hash: 4 })
+    next.components.push(Component { key: "new", schema_hash: 1 })
+    next.put(StateSlot { component: "right", key: "store", value: StateSlotValue.Str("default") })
+    next.put(StateSlot { component: "left", key: "ratio", value: StateSlotValue.Float(0.5) })
+    let d = diff_view_trees(live, next)
+    assert(d.preserved_keys.len() == 1 && d.preserved_keys[0] == "right")
+    assert(d.remounted_keys.len() == 1 && d.remounted_keys[0] == "left")
+    assert(d.added_keys.len() == 1 && d.added_keys[0] == "new")
+    assert(d.removed_keys.len() == 1 && d.removed_keys[0] == "gone")
+    assert(apply_fast_refresh(live, mut next) == ReloadOutcome.CleanRemount)
+    assert(next.slots.len() == 2 && next.slots[1].key == "ratio")
+    match next.slots[0].value {
+        StateSlotValue.Str(s) => { assert(s == "live") },
+        _ => { assert(false) },
+    }
+}
+
+fn layout() -> LayoutNode {
+    return LayoutNode {
+        node_id: 7, content: Rect { x: 10.0, y: 9.0, width: 30.0, height: 8.0 },
+        padding: Insets { left: 2.0, top: 4.0 }, border: Insets { right: 1.0 },
+        margin: Insets { bottom: 6.0 }, style_summary: "display: grid",
+    }
+}
+
+@test
+fn box_model() -> void {
+    let mut nodes = Vec[LayoutNode].new()
+    nodes.push(layout())
+    let box = query_box_model(nodes.as_slice(), 7) ?? { assert(false) return }
+    assert(box.padding.x == 8.0 && box.border.width == 33.0)
+    assert(box.margin.height == 18.0 && contains(box.to_json(), "display: grid"))
+    assert(query_box_model(nodes.as_slice(), 9).is_none())
+}
+
+@io
+fn bind_signal(mut g: ReactiveGraph, target: u32) -> (SignalHandle, BindingHandle) {
+    let sig = g.with_write_result[SignalHandle](|w: WriteCtx| {
+        let mut ctx = w
+        return ctx.create_i64(3)
+    })
+    let handle = g.with_write_result[Option[BindingHandle]](|w: WriteCtx| {
+        let mut ctx = w
+        return ctx.bind_i64(BindingSource.Signal(sig), target, 1, DIRTY_PAINT,
+            |_s: BindingSlot, _v: i64, _c: i64| {}, 0)
+    }) ?? { assert(false) BindingHandle { idx: 0, generation: 0 } }
+    return (sig, handle)
+}
+
+@test
+@io
+fn live_edges() -> void {
+    let mut g = ReactiveGraph.create()
+    defer g.destroy()
+    let (sig, handle) = bind_signal(mut g, 7)
+    let mut snap = ReactiveGraphSnapshot.new()
+    assert(observe_binding(mut snap, mut g, sig, handle))
+    assert(snap.nodes[1].dirty)
+    let count = g.with_write_result[i64](|w: WriteCtx| { return w.active_edges() })
+    assert(snap.edges.len() == count && count == 1)
+    assert(snap.edges[0].from_id == sig.idx as i64)
+    g.with_write(|w: WriteCtx| {
+        let mut ctx = w
+        let _ = ctx.flush_dirty_bindings()
+    })
+    let mut clean = ReactiveGraphSnapshot.new()
+    assert(observe_binding(mut clean, mut g, sig, handle))
+    assert(!clean.nodes[1].dirty)
+    g.with_write(|w: WriteCtx| {
+        let mut ctx = w
+        assert(ctx.set_i64(sig, 4))
+    })
+    assert(g.causal_tag(sig).is_none())
+    let mut pending = ReactiveGraphSnapshot.new()
+    assert(observe_binding(mut pending, mut g, sig, handle))
+    assert_msg(pending.nodes[1].dirty, "ordinary write must invalidate the binding")
+    snap.observe(ReactiveNode { id: 12, kind: NodeKind.Computed, dirty: true })
+    snap.observe(ReactiveNode { id: 13, kind: NodeKind.Effect, dirty: false })
+    snap.edges.push(DependencyEdge { from_id: 12, to_id: 13, kind: "read" })
+    let json = snap.to_json()
+    assert(contains(json, "Computed") && contains(json, "binding") && json == snap.to_json())
+}
+
+@test
+@io
+fn reject_unrelated_binding() -> void {
+    let mut g = ReactiveGraph.create()
+    defer g.destroy()
+    let (sig, handle) = bind_signal(mut g, 7)
+    let (other, second) = bind_signal(mut g, 8)
+    let mut snap = ReactiveGraphSnapshot.new()
+    assert_msg(!observe_binding(mut snap, mut g, sig, second), "unrelated binding accepted")
+    let stale = SignalHandle { idx: sig.idx, generation: sig.generation + 1 }
+    let expired = BindingHandle { idx: handle.idx, generation: handle.generation + 1 }
+    assert(!observe_binding(mut snap, mut g, stale, handle))
+    assert(!observe_binding(mut snap, mut g, sig, expired))
+    assert(snap.nodes.len() == 0 && snap.edges.len() == 0)
+    assert(observe_binding(mut snap, mut g, sig, handle))
+    assert(observe_binding(mut snap, mut g, other, second))
+}
+
+@test
+fn frames() -> void {
+    let mut r = UiObsRecorder.new(16, true)
+    r.emit_frame_begin(5000000000, 21, 1000)
+    r.emit_reactive_flush(5000000010, 5, 1, 0)
+    r.emit_cache_pressure(5000000020, 1, 9, 0)
+    r.emit_fast_refresh(5000000030, 2, 10, 0)
+    r.emit_frame_end(5000001500, 21, 1500, 1000, 0)
+    r.emit_frame_begin(5000002000, 22, 1000)
+    let timeline = export_frame_timeline(r)
+    assert(timeline.frames.len() == 1)
+    let f = timeline.frames[0]
+    assert(f.frame_seq == 21 && f.start_ns == 5000000000 && f.jank && f.elapsed_ns == 1500)
+    assert(f.reactive_flushes == 1 && f.fast_refreshes == 1 && f.cache_pressure == 1)
+    assert(contains(timeline.to_json(false), "\"frame_seq\":21"))
+    assert(contains(timeline.to_json(true), "\"traceEvents\""))
+}
+
+@test
+fn commands() -> void {
+    let mut nodes = Vec[LayoutNode].new()
+    nodes.push(layout())
+    let graph = ReactiveGraphSnapshot.new()
+    let recorder = UiObsRecorder.new(16, true)
+    let mut live = ViewTree.new()
+    live.components.push(Component { key: "x", schema_hash: 1 })
+    live.put(StateSlot { component: "x", key: "counter", value: StateSlotValue.Int(1) })
+    let r0 = dispatch("{\"id\":0,\"method\":\"KovaDevtools.getBoxModel\",\"params\":{\"node_id\":7}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r0, "display: grid"))
+    let r1 = dispatch("{\"id\":1,\"method\":\"KovaDevtools.getReactiveGraph\",\"params\":{}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r1, "\"edges\":[]"))
+    let r2 = dispatch("{\"id\":2,\"method\":\"KovaDevtools.exportFrameTimeline\",\"params\":{\"format\":\"trace\"}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r2, "\"traceEvents\":[]"))
+    let r3 = dispatch("{\"id\":3,\"method\":\"KovaDevtools.applyFastRefresh\",\"params\":{\"components\":[{\"key\":\"x\",\"schema_hash\":1}]}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r3, "Preserved"))
+    assert(live.slots.len() == 1)
+    let r4 = dispatch("{\"id\":4,\"method\":\"KovaDevtools.applyFastRefresh\",\"params\":{\"components\":[{\"key\":\"x\",\"schema_hash\":\"18446744073709551616\"}]}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r4, "-32602"))
+    assert(live.slots.len() == 1)
+    let r5 = dispatch("{\"id\":5,\"method\":\"KovaDevtools.applyFastRefresh\",\"params\":{\"components\":[{\"key\":\"x\",\"schema_hash\":\"18446744073709551615\"}]}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r5, "CleanRemount"))
+    assert(live.slots.len() == 0)
+    let r6 = dispatch("{\"id\":6,\"method\":\"KovaDevtools.unknown\",\"params\":{}}",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r6, "-32601"))
+    let r7 = dispatch("{",
+        nodes.as_slice(), graph, recorder, mut live)
+    assert(contains(r7, "-32700"))
+}

@@ -12,6 +12,7 @@ function(kova_ui_test target source)
 endfunction()
 
 # Native OS Host Handle, PAL C11 ABI and Font Fallback Tests (<= 2,200 LOC native budget).
+kova_ui_test(kova_gpu_batch_tests gpu_batch_tests.cpp kova_ui)
 kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
 kova_ui_test(kova_pal_png_tests test_pal_png.cpp kova_ui)
 if(APPLE OR WIN32)

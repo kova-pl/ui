@@ -1,0 +1,320 @@
+//! Pixel coordinates, straight 0xRRGGBBAA inputs and normalized UV endpoints.
+package x.ui.gpu_pipeline
+
+import std.collections.{Vec}
+import std.math.{FloatMath}
+
+pub enum GpuPrimitiveKind {
+    RoundedRect, Border, BoxShadow, LinearGradient, GlyphQuad, ImageQuad,
+    ClipPush, ClipPop, LayerComposite,
+}
+
+pub struct AtlasUv {
+    pub u0: f32 = 0.0, pub v0: f32 = 0.0,
+    pub u1: f32 = 1.0, pub v1: f32 = 1.0,
+}
+
+pub struct GlyphAtlasAllocator {
+    pub width: i64, pub height: i64,
+    x: i64 = 0, y: i64 = 0, shelf: i64 = 0,
+}
+
+impl GlyphAtlasAllocator {
+    pub fn allocate(mut self, w: i64, h: i64) -> Option[AtlasUv] {
+        if w <= 0 || h <= 0 || w > self.width || h > self.height { return None }
+        let mut x = self.x
+        let mut y = self.y
+        let mut shelf = self.shelf
+        if w > self.width - x {
+            x = 0
+            y += shelf
+            shelf = 0
+        }
+        if h > self.height - y { return None }
+        self.x = x + w
+        self.y = y
+        if h > shelf { shelf = h }
+        self.shelf = shelf
+        let aw = builtin.lossy_to[f32](self.width)
+        let ah = builtin.lossy_to[f32](self.height)
+        return Some(AtlasUv {
+            u0: builtin.lossy_to[f32](x) / aw, u1: builtin.lossy_to[f32](x + w) / aw,
+            v0: builtin.lossy_to[f32](y) / ah, v1: builtin.lossy_to[f32](y + h) / ah,
+        })
+    }
+}
+
+pub struct GpuBatchInstance {
+    pub kind: GpuPrimitiveKind = GpuPrimitiveKind.RoundedRect,
+    pub texture: i64 = 0,
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0,
+    pub tl: f32 = 0.0, pub tr: f32 = 0.0, pub br: f32 = 0.0, pub bl: f32 = 0.0,
+    pub uv: AtlasUv = AtlasUv {},
+    pub color: u32 = 0xffffffff, pub end_color: u32 = 0xffffffff,
+    pub stroke: f32 = 1.0, pub blur: f32 = 0.0,
+}
+
+fn pipeline(k: GpuPrimitiveKind) -> i64 {
+    return match k {
+        GpuPrimitiveKind.RoundedRect => 0,
+        GpuPrimitiveKind.Border => 1,
+        GpuPrimitiveKind.BoxShadow => 2,
+        GpuPrimitiveKind.LinearGradient => 3,
+        GpuPrimitiveKind.GlyphQuad => 4,
+        GpuPrimitiveKind.ImageQuad => 5,
+        GpuPrimitiveKind.ClipPush => 6,
+        GpuPrimitiveKind.ClipPop => 7,
+        GpuPrimitiveKind.LayerComposite => 8,
+    }
+}
+
+fn pad(a: GpuBatchInstance) -> f32 {
+    if a.kind == GpuPrimitiveKind.BoxShadow && a.blur > 0.0 { return a.blur }
+    return 0.0
+}
+
+// An overlapping pair is a painter-order dependency, even across pipelines.
+fn can_pass(a: GpuBatchInstance, b: GpuBatchInstance) -> bool {
+    let ka = pipeline(a.kind)
+    let kb = pipeline(b.kind)
+    if ka == 6 || ka == 7 || kb == 6 || kb == 7 { return false }
+    if ka > kb || (ka == kb && a.texture >= b.texture) { return false }
+    let p = pad(a) + pad(b)
+    return a.x + a.w + p <= b.x || b.x + b.w + p <= a.x ||
+        a.y + a.h + p <= b.y || b.y + b.h + p <= a.y
+}
+
+pub struct BatchCommand {
+    pub first: i64, pub count: i64,
+}
+
+pub struct BatchDrawList {
+    pub items: Vec[GpuBatchInstance],
+    pub commands: Vec[BatchCommand],
+    pub instance_count: i64 = 0,
+    pub draw_call_count: i64 = 0,
+    pub pipeline_switches: i64 = 0,
+}
+
+pub struct GpuBatchEncoder {
+    items: Vec[GpuBatchInstance],
+}
+
+impl GpuBatchEncoder {
+    pub fn new() -> GpuBatchEncoder {
+        return GpuBatchEncoder { items: Vec[GpuBatchInstance].new() }
+    }
+
+    pub fn push(mut self, item: GpuBatchInstance) -> void {
+        if item.kind != GpuPrimitiveKind.ClipPush && item.kind != GpuPrimitiveKind.ClipPop &&
+            (item.w <= 0.0 || item.h <= 0.0) { return }
+        self.items.push(item)
+    }
+
+    // Disable sorting for the independent submission-order reference.
+    pub fn finish(self, sort_state: bool) -> BatchDrawList {
+        let mut out = BatchDrawList {
+            items: Vec[GpuBatchInstance].new(), commands: Vec[BatchCommand].new(),
+        }
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            let a = self.items.index_get(i)
+            out.items.push(a)
+            let mut j = i
+            while sort_state && j > 0 {
+                let b = out.items.index_get(j - 1)
+                if !can_pass(a, b) { break }
+                out.items.index_set(j, b)
+                j -= 1
+            }
+            out.items.index_set(j, a)
+            i += 1
+        }
+        i = 0
+        let mut last: i64 = -1
+        while i < out.items.len() {
+            let a = out.items.index_get(i)
+            let k = pipeline(a.kind)
+            let mut n: i64 = 1
+            if k != 6 && k != 7 {
+                while i + n < out.items.len() {
+                    let b = out.items.index_get(i + n)
+                    if b.kind != a.kind || b.texture != a.texture { break }
+                    n += 1
+                }
+                if last >= 0 && last != k { out.pipeline_switches += 1 }
+                last = k
+                out.instance_count += n
+                out.draw_call_count += 1
+            }
+            out.commands.push(BatchCommand { first: i, count: n })
+            i += n
+        }
+        return out
+    }
+}
+
+// Slots point into a shared 0xRRGGBBAA texel array. Layers are premultiplied,
+// glyphs are alpha masks, all other inputs are straight RGBA.
+pub struct BatchTexture {
+    pub width: i64, pub height: i64, pub offset: i64 = 0,
+}
+
+struct Bounds {
+    l: f32, t: f32, r: f32, b: f32,
+}
+
+fn lower(a: f32, b: f32) -> f32 { if a < b { return a }; return b }
+fn upper(a: f32, b: f32) -> f32 { if a > b { return a }; return b }
+fn sat(a: f32) -> f32 { return lower(1.0, upper(0.0, a)) }
+
+fn bounds(c: Bounds, a: GpuBatchInstance) -> Bounds {
+    let p = pad(a)
+    return Bounds {
+        l: upper(c.l, a.x - p), t: upper(c.t, a.y - p),
+        r: lower(c.r, a.x + a.w + p), b: lower(c.b, a.y + a.h + p),
+    }
+}
+
+fn coverage(a: GpuBatchInstance, u: f32, v: f32) -> f32 {
+    let hx = a.w * 0.5
+    let hy = a.h * 0.5
+    let mut radius = a.tl
+    if v >= hy {
+        radius = a.bl
+        if u >= hx { radius = a.br }
+    } else if u >= hx { radius = a.tr }
+    let r = lower(lower(hx, hy), upper(radius, 0.0))
+    let x = (u - hx).abs() - hx + r
+    let y = (v - hy).abs() - hy + r
+    let dx = upper(x, 0.0)
+    let dy = upper(y, 0.0)
+    let d = (dx * dx + dy * dy).sqrt() + lower(0.0, upper(x, y)) - r
+    if a.kind == GpuPrimitiveKind.Border {
+        return sat(0.5 - d) - sat(0.5 - d - upper(0.0, a.stroke))
+    }
+    if a.kind == GpuPrimitiveKind.BoxShadow && a.blur > 0.0 {
+        return sat(0.5 - d / (2.0 * a.blur))
+    }
+    return sat(0.5 - d)
+}
+
+fn coord(p: f32, lo: f32, hi: f32, n: i64) -> i64 {
+    let i = builtin.lossy_to[i64](sat(lo + (hi - lo) * p) * builtin.lossy_to[f32](n))
+    if i >= n { return n - 1 }
+    return i
+}
+
+fn sample(a: GpuBatchInstance, u: f32, v: f32, slots: []BatchTexture, pixels: []u32) -> u32 {
+    if a.kind != GpuPrimitiveKind.ImageQuad && a.kind != GpuPrimitiveKind.GlyphQuad &&
+        a.kind != GpuPrimitiveKind.LayerComposite { return 0xffffffff }
+    if a.texture < 0 || a.texture >= slots.len() { return 0 }
+    let t = slots[a.texture]
+    if t.width <= 0 || t.height <= 0 || t.offset < 0 || t.offset > pixels.len() { return 0 }
+    if (pixels.len() - t.offset) / t.width < t.height { return 0 }
+    let x = coord(u, a.uv.u0, a.uv.u1, t.width)
+    let y = coord(v, a.uv.v0, a.uv.v1, t.height)
+    return pixels[t.offset + y * t.width + x]
+}
+
+fn channel(c: u32, s: u32) -> f32 {
+    return builtin.lossy_to[f32]((c >> s) & 255) / 255.0
+}
+
+fn tint(a: GpuBatchInstance, s: u32, t: f32) -> f32 {
+    let c = channel(a.color, s)
+    return c + (channel(a.end_color, s) - c) * t
+}
+
+fn shade(a: GpuBatchInstance, x: f32, y: f32, dst: u32, slots: []BatchTexture, pixels: []u32) -> u32 {
+    let u = x / a.w
+    let tex = sample(a, u, y / a.h, slots, pixels)
+    let mut t: f32 = 0.0
+    if a.kind == GpuPrimitiveKind.LinearGradient { t = u }
+    let opacity = tint(a, 0, t) * coverage(a, x, y)
+    let alpha = opacity * channel(tex, 0)
+    let mut out: u32 = 0
+    let mut s: u32 = 0
+    while s < 32 {
+        let mut src = alpha
+        if s != 0 {
+            let mut rgb = channel(tex, s)
+            if a.kind == GpuPrimitiveKind.GlyphQuad { rgb = 1.0 }
+            let mut scale = alpha
+            if a.kind == GpuPrimitiveKind.LayerComposite { scale = opacity }
+            src = tint(a, s, t) * rgb * scale
+        }
+        let value = src + channel(dst, s) * (1.0 - alpha)
+        out = out | (builtin.lossy_to[u32](sat(value) * 255.0 + 0.5) << s)
+        s += 8
+    }
+    return out
+}
+
+pub struct SimBatchParityVerifier {
+    pub width: i64, pub height: i64,
+}
+
+impl SimBatchParityVerifier {
+    pub fn render(self, list: BatchDrawList, slots: []BatchTexture, pixels: []u32) -> Vec[u32] {
+        let mut frame = Vec[u32].new()
+        if self.width <= 0 || self.height <= 0 { return frame }
+        let mut stack = Vec[Bounds].new()
+        stack.push(Bounds { l: 0.0, t: 0.0, r: builtin.lossy_to[f32](self.width), b: builtin.lossy_to[f32](self.height) })
+        while frame.len() < self.width * self.height { frame.push(0) }
+        let mut i: i64 = 0
+        while i < list.commands.len() {
+            let cmd = list.commands.index_get(i)
+            i += 1
+            let mut j = cmd.first
+            while j < cmd.first + cmd.count {
+                let a = list.items.index_get(j)
+                j += 1
+                if a.kind == GpuPrimitiveKind.ClipPop {
+                    if stack.len() > 1 { let removed = stack.pop() }
+                    continue
+                }
+                let b = bounds(stack.index_get(stack.len() - 1), a)
+                if a.kind == GpuPrimitiveKind.ClipPush {
+                    stack.push(b)
+                    continue
+                }
+                if a.w <= 0.0 || a.h <= 0.0 || b.l >= b.r || b.t >= b.b { continue }
+                let mut y = builtin.lossy_to[i64](b.t)
+                while builtin.lossy_to[f32](y) + 0.5 < b.b {
+                    let py = builtin.lossy_to[f32](y) + 0.5
+                    let mut x = builtin.lossy_to[i64](b.l)
+                    while builtin.lossy_to[f32](x) + 0.5 < b.r {
+                        let px = builtin.lossy_to[f32](x) + 0.5
+                        if px >= b.l && py >= b.t {
+                            let index = y * self.width + x
+                            let dst = frame.index_get(index)
+                            frame.index_set(index, shade(a, px - a.x, py - a.y, dst, slots, pixels))
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+            }
+        }
+        return frame
+    }
+
+    pub fn matches(self, frame: []u32, expected: []u32) -> bool {
+        if frame.len() != self.width * self.height || frame.len() != expected.len() { return false }
+        let mut i: i64 = 0
+        while i < frame.len() {
+            if frame[i] != expected[i] { return false }
+            i += 1
+        }
+        return true
+    }
+}
+
+pub fn wgsl_batch_shader_source() -> String {
+    return "// Bind a nearest clamp-to-edge sampler. Blend One, OneMinusSrcAlpha.\nstruct Instance {\n    rect: vec4f, radii: vec4f, uv: vec4f, state: vec4u, params: vec4f,\n}\n@group(0) @binding(0) var<storage, read> items: array<Instance>;\n@group(0) @binding(1) var<uniform> viewport: vec2f;\n@group(0) @binding(2) var atlas: texture_2d<f32>;\n@group(0) @binding(3) var nearestSampler: sampler;\n\nstruct Vertex {\n    @builtin(position) pos: vec4f,\n    @location(0) @interpolate(flat) id: u32,\n}\n@vertex fn batch_vertex(@builtin(vertex_index) vid: u32,\n                        @builtin(instance_index) iid: u32) -> Vertex {\n    let corners = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),\n                                vec2f(0,1),vec2f(1,0),vec2f(1,1));\n    let a = items[iid];\n    let pad = select(0.0, max(0.0,a.params.y), a.state.x == 2u);\n    let p = a.rect.xy - pad + corners[vid] * (a.rect.zw + 2.0*pad);\n    return Vertex(vec4f(p/viewport * vec2f(2,-2) + vec2f(-1,1),0,1), iid);\n}\n\nfn rgba(c: u32) -> vec4f {\n    return unpack4x8unorm(c).wzyx;\n}\n@fragment fn batch_fragment(in: Vertex) -> @location(0) vec4f {\n    let a = items[in.id];\n    let k = a.state.x;\n    let local = in.pos.xy - a.rect.xy;\n    let halfSize = a.rect.zw * 0.5;\n    let p = local - halfSize;\n    let top = select(a.radii.x,a.radii.y,p.x >= 0.0);\n    let bottom = select(a.radii.w,a.radii.z,p.x >= 0.0);\n    let r = clamp(select(top,bottom,p.y >= 0.0),0.0,min(halfSize.x,halfSize.y));\n    let q = abs(p) - halfSize + r;\n    let d = length(max(q,vec2f(0))) + min(0.0,max(q.x,q.y)) - r;\n    var coverage = saturate(0.5-d);\n    if k == 1u { coverage -= saturate(0.5-d-max(0.0,a.params.x)); }\n    if k == 2u && a.params.y > 0.0 { coverage = saturate(0.5-d/(2.0*a.params.y)); }\n    let f = local / a.rect.zw;\n    var c = rgba(a.state.z);\n    if k == 3u { c = mix(c,rgba(a.state.w),f.x); }\n    if k == 4u || k == 5u || k == 8u {\n        let uv = mix(a.uv.xy,a.uv.zw,f);\n        let tex = textureSampleLevel(atlas,nearestSampler,uv,0.0);\n        if k == 8u { return tex * vec4f(c.rgb,1) * c.a * coverage; }\n        if k == 4u { c.a *= tex.a; } else { c *= tex; }\n    }\n    return vec4f(c.rgb,1) * c.a * coverage;\n}\n"
+}
+
+pub fn msl_batch_shader_source() -> String {
+    return "#include <metal_stdlib>\nusing namespace metal;\n// Bind instances to both stages. Blend One, OneMinusSourceAlpha.\nstruct Instance {\n    float4 rect, radii, uv;\n    uint4 state;\n    float4 params;\n};\nstruct Vertex {\n    float4 pos [[position]];\n    uint id [[flat]];\n};\nvertex Vertex batch_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n                           device const Instance* items [[buffer(0)]],\n                           constant float2& viewport [[buffer(1)]]) {\n    constexpr float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};\n    Instance a = items[iid];\n    float pad = a.state.x == 2 ? max(0.f,a.params.y) : 0.f;\n    float2 p = a.rect.xy - pad + corners[vid] * (a.rect.zw + 2*pad);\n    return {float4(p/viewport * float2(2,-2) + float2(-1,1),0,1), iid};\n}\nfloat4 rgba(uint c) {\n    return float4((uint4(c) >> uint4(24,16,8,0)) & 255u) / 255.f;\n}\nfragment float4 batch_fragment(Vertex in [[stage_in]],\n                               device const Instance* items [[buffer(0)]],\n                               texture2d<float> atlas [[texture(0)]]) {\n    Instance a = items[in.id];\n    uint k = a.state.x;\n    float2 local = in.pos.xy - a.rect.xy;\n    float2 halfSize = a.rect.zw * .5f;\n    float2 p = local - halfSize;\n    float top = p.x < 0 ? a.radii.x : a.radii.y;\n    float bottom = p.x < 0 ? a.radii.w : a.radii.z;\n    float r = clamp(p.y < 0 ? top : bottom,0.f,min(halfSize.x,halfSize.y));\n    float2 q = abs(p) - halfSize + r;\n    float d = length(max(q,0.f)) + min(0.f,max(q.x,q.y)) - r;\n    float coverage = saturate(.5f-d);\n    if (k == 1) coverage -= saturate(.5f-d-max(0.f,a.params.x));\n    if (k == 2 && a.params.y > 0) coverage = saturate(.5f-d/(2*a.params.y));\n    float2 f = local / a.rect.zw;\n    float4 c = rgba(a.state.z);\n    if (k == 3) c = mix(c,rgba(a.state.w),f.x);\n    if (k == 4 || k == 5 || k == 8) {\n        constexpr sampler nearestSampler(coord::normalized,address::clamp_to_edge,filter::nearest);\n        float4 tex = atlas.sample(nearestSampler,mix(a.uv.xy,a.uv.zw,f),level(0.f));\n        if (k == 8) return tex * float4(c.rgb,1) * c.a * coverage;\n        if (k == 4) c.a *= tex.a; else c *= tex;\n    }\n    return float4(c.rgb,1) * c.a * coverage;\n}\n"
+}
