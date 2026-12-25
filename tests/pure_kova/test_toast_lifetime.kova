@@ -275,6 +275,192 @@ fn test_scoped_arena_reclamation() -> void {
     }
 }
 
+
+struct SyncReentryClock {
+    inner: SeekableClock,
+    mode: UnsafeCell[i64], // 0 = normal, 1 = fire cb sync, 2 = pause sync, 3 = destroy sync
+    target: UnsafeCell[Option[ToastQueue[String]]],
+    scheduled: UnsafeCell[i64],
+    canceled: UnsafeCell[i64],
+}
+
+impl SyncReentryClock {
+    fn create(start_ms: u64) -> SyncReentryClock {
+        return SyncReentryClock {
+            inner: SeekableClock.create(start_ms),
+            mode: UnsafeCell[i64].new(0),
+            target: UnsafeCell[Option[ToastQueue[String]]].new(None),
+            scheduled: UnsafeCell[i64].new(0),
+            canceled: UnsafeCell[i64].new(0),
+        }
+    }
+
+    fn arm_mode(self, mode: i64, q: Option[ToastQueue[String]]) -> void {
+        self.mode.set(mode)
+        self.target.set(q)
+    }
+
+    fn cancel_count(self) -> i64 {
+        return self.canceled.get()
+    }
+
+    fn is_quiescent(self) -> bool {
+        return self.inner.is_quiescent()
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.inner.destroy()
+    }
+}
+
+impl UiClock for SyncReentryClock {
+    @no_suspend
+    pub fn now_ms(self) -> u64 { return self.inner.now_ms() }
+
+    @no_suspend
+    @io
+    pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        self.scheduled.set(self.scheduled.get() + 1)
+        let handle = self.inner.schedule(delay_ms, cb)
+        let m = self.mode.get()
+        if m != 0 {
+            self.mode.set(0)
+            if m == 1 {
+                cb()
+            } else if m == 2 {
+                if let Some(q) = self.target.get() {
+                    let _ = q.pause(self)
+                }
+            } else if m == 3 {
+                if let Some(q) = self.target.get() {
+                    q.destroy(self)
+                }
+            }
+        }
+        return handle
+    }
+
+    @no_suspend
+    pub fn cancel(self, handle: TimerHandle) -> void {
+        self.canceled.set(self.canceled.get() + 1)
+        self.inner.cancel(handle)
+    }
+}
+
+fn is_warning_severity(sev: ToastSeverity) -> bool {
+    return match sev {
+        .Warning => true,
+        _ => false,
+    }
+}
+
+fn test_sync_reentry_expire_promotes_waiting_without_overwrite() -> void {
+    let clock = SyncReentryClock.create(1000)
+    let toasts = ToastQueue[String].create(1, 2)
+
+    let id_a = toasts.push(clock, ToastSpec[String] {
+        payload: "TOAST_A",
+        severity: ToastSeverity.Info,
+        dedupe_key: "a",
+        duration_ms: Some(builtin.lossy_to[u64](1000)),
+    }) ?? { assert(false); return }
+    let id_b = toasts.push(clock, ToastSpec[String] {
+        payload: "TOAST_B",
+        severity: ToastSeverity.Warning,
+        dedupe_key: "b",
+        duration_ms: Some(builtin.lossy_to[u64](2500)),
+    }) ?? { assert(false); return }
+
+    assert_eq(toasts.visible_count(), 1)
+    assert_eq(toasts.queued_count(), 1)
+
+    let cancels_before = clock.cancel_count()
+    clock.arm_mode(1, None)
+    let updated_id = toasts.push(clock, ToastSpec[String] {
+        payload: "TOAST_A_EXPIRED",
+        severity: ToastSeverity.Error,
+        dedupe_key: "a",
+        duration_ms: Some(builtin.lossy_to[u64](500)),
+    }) ?? { assert(false); return }
+    assert_eq(updated_id, id_a)
+
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](1))
+    assert_eq(toasts.visible_count(), 1)
+    assert_eq(toasts.queued_count(), 0)
+    // Old timer canceled before schedule + synchronously expired handle canceled after schedule.
+    assert(clock.cancel_count() >= cancels_before + 2)
+
+    let v0 = toasts.visible_at(0) ?? { assert(false); return }
+    assert_eq(v0.id, id_b)
+    assert_eq(v0.payload, "TOAST_B")
+    assert_eq(v0.dedupe_key, "b")
+    assert(is_warning_severity(v0.severity))
+    assert_eq(v0.remaining_ms, builtin.lossy_to[u64](2500))
+    assert(!v0.sticky)
+
+    toasts.destroy(clock)
+    assert(clock.is_quiescent())
+    clock.destroy()
+}
+
+fn test_sync_reentry_expire_last_visible_without_oob() -> void {
+    let clock = SyncReentryClock.create(2000)
+    let toasts = ToastQueue[String].create(1, 2)
+
+    clock.arm_mode(1, None)
+    let id_only = toasts.push(clock, ToastSpec[String] {
+        payload: "ONLY_TOAST",
+        severity: ToastSeverity.Info,
+        dedupe_key: "only",
+        duration_ms: Some(builtin.lossy_to[u64](500)),
+    }) ?? { assert(false); return }
+    assert_eq(id_only, builtin.lossy_to[u64](1))
+
+    assert_eq(toasts.visible_count(), 0)
+    assert_eq(toasts.queued_count(), 0)
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](1))
+    assert(toasts.visible_at(0).is_none())
+    assert(clock.cancel_count() >= 1)
+    assert(clock.is_quiescent())
+
+    toasts.destroy(clock)
+    clock.destroy()
+}
+
+fn test_sync_reentry_pause_and_destroy_cancel_handle() -> void {
+    // Synchronous pause inside schedule must not attach a ghost timer or leak handle.
+    let clock_p = SyncReentryClock.create(3000)
+    let toasts_p = ToastQueue[String].create(2, 2)
+    clock_p.arm_mode(2, Some(toasts_p))
+    let _ = toasts_p.push(clock_p, ToastSpec[String] {
+        payload: "PAUSED_IN_SCHEDULE",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](1200)),
+    }) ?? { assert(false); return }
+    assert(toasts_p.is_paused())
+    assert_eq(toasts_p.visible_count(), 1)
+    assert(clock_p.cancel_count() >= 1)
+    assert(clock_p.is_quiescent())
+    toasts_p.destroy(clock_p)
+    clock_p.destroy()
+
+    // Synchronous destroy inside schedule must not assert on borrow() or leak handle.
+    let clock_d = SyncReentryClock.create(4000)
+    let toasts_d = ToastQueue[String].create(2, 2)
+    clock_d.arm_mode(3, Some(toasts_d))
+    let _ = toasts_d.push(clock_d, ToastSpec[String] {
+        payload: "DESTROYED_IN_SCHEDULE",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](1200)),
+    }) ?? { assert(false); return }
+    assert_eq(toasts_d.visible_count(), 0)
+    assert_eq(toasts_d.queued_count(), 0)
+    assert(clock_d.cancel_count() >= 1)
+    assert(clock_d.is_quiescent())
+    clock_d.destroy()
+}
+
 fn main() {
     let memory = ArenaMgr.new(ByteSize.b(16777216))
     defer memory.destroy()
@@ -284,5 +470,8 @@ fn main() {
         test_destroy_while_paused_blocks_resume()
         test_late_timer_callback_after_destroy()
         test_scoped_arena_reclamation()
+        test_sync_reentry_expire_promotes_waiting_without_overwrite()
+        test_sync_reentry_expire_last_visible_without_oob()
+        test_sync_reentry_pause_and_destroy_cancel_handle()
     }
 }
