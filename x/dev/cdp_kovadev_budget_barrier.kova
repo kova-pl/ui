@@ -163,6 +163,21 @@ impl CdpHandlersCell {
         max_coherence_retries: u32,
         simulated_desync_attempts: u32,
     ) -> Vec[BarrierMilestoneRecord] {
+        return self.publish_build_burst_inner(
+            mut burst, target_id, cdp_session_id, max_coherence_retries, simulated_desync_attempts, false,
+        )
+    }
+
+    @io
+    fn publish_build_burst_inner(
+        mut self,
+        mut burst: Vec[PendingBuildBatch],
+        target_id: String,
+        cdp_session_id: String,
+        max_coherence_retries: u32,
+        simulated_desync_attempts: u32,
+        skip_code_epoch_bump: bool,
+    ) -> Vec[BarrierMilestoneRecord] {
         let mut out = Vec[BarrierMilestoneRecord].new()
         if !self.session.is_ready() || burst.len() == 0 {
             return out
@@ -194,7 +209,9 @@ impl CdpHandlersCell {
                 self.push_barrier_ring(sup)
                 out.push(sup)
             } else {
-                self.session.apply_in_place_code_epoch(b.source_revision, b.build_identity, b.resource_path)
+                if !skip_code_epoch_bump {
+                    self.session.apply_in_place_code_epoch(b.source_revision, b.build_identity, b.resource_path)
+                }
                 let cfg = self.session.active_config()
                 let mut rec = empty_barrier_record()
                 rec.is_checkpoint = b.is_checkpoint
@@ -653,13 +670,57 @@ impl CdpHandlersCell {
         return cdp_unhandled()
     }
 
+    fn promote_queued_permits(mut self) -> void {
+        let mut in_flight: u32 = 0
+        let mut encoders: u32 = 0
+        let mut j: i64 = 0
+        while j < self.permits.len() {
+            let pm = self.permits.index_get(j)
+            if !pm.queued {
+                in_flight = in_flight + 1
+                if pm.holds_encoder { encoders = encoders + 1 }
+            }
+            j = j + 1
+        }
+        while in_flight < self.hard_caps.max_in_flight_requests {
+            let mut promote_idx: i64 = -1
+            let mut promote_pid: u64 = 0
+            let mut k: i64 = 0
+            while k < self.permits.len() {
+                let pm = self.permits.index_get(k)
+                if pm.queued && (!pm.holds_encoder || encoders < self.hard_caps.max_encode_concurrency) {
+                    if promote_idx < 0 || pm.permit_id < promote_pid {
+                        promote_idx = k
+                        promote_pid = pm.permit_id
+                    }
+                }
+                k = k + 1
+            }
+            if promote_idx < 0 { break }
+            let mut pm = self.permits.index_get(promote_idx)
+            pm.queued = false
+            if pm.holds_encoder { encoders = encoders + 1 }
+            in_flight = in_flight + 1
+            let _ = self.permits.set(promote_idx, pm)
+        }
+    }
+
     @io
     fn dispatch_kovadev_budget(mut self, mut ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
         let p = ctx.params_idx
         // --- 9. Resource Budget & Ownership-Verified Reaper ---
         if ctx.method == "KovaDev.getResourceLedger" {
-            let ljson = self.format_resource_ledger_json()
             let flush_path = ctx.doc.str_val(ctx.doc.at(p, "appendJsonlPath"))
+            if byte_len(flush_path) > 0 {
+                if ctx.session_role != "controller" {
+                    return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required for appendJsonlPath")
+                }
+                let wt_root = self.session.worktree_root()
+                if byte_len(wt_root) == 0 || !is_path_within_dir(flush_path, wt_root) {
+                    return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: appendJsonlPath must reside within worktree_root")
+                }
+            }
+            let ljson = self.format_resource_ledger_json()
             if byte_len(flush_path) > 0 {
                 let pdir = parent_dir_of(flush_path)
                 if byte_len(pdir) > 0 {
@@ -749,6 +810,7 @@ impl CdpHandlersCell {
                 si = si + 1
             }
             self.evict_over_budget_frames("")
+            self.promote_queued_permits()
             return cdp_ok(self.format_resource_ledger_json())
         }
 
@@ -854,37 +916,7 @@ impl CdpHandlersCell {
                 return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_PERMIT_ID")
             }
             let _ = self.permits.remove(ridx)
-
-            let mut in_flight: u32 = 0
-            let mut encoders: u32 = 0
-            let mut j: i64 = 0
-            while j < self.permits.len() {
-                let pm = self.permits.index_get(j)
-                if !pm.queued {
-                    in_flight = in_flight + 1
-                    if pm.holds_encoder { encoders = encoders + 1 }
-                }
-                j = j + 1
-            }
-            let mut promote_idx: i64 = -1
-            let mut promote_pid: u64 = 0
-            let mut k: i64 = 0
-            while k < self.permits.len() {
-                let pm = self.permits.index_get(k)
-                if pm.queued && in_flight < self.hard_caps.max_in_flight_requests &&
-                   (!pm.holds_encoder || encoders < self.hard_caps.max_encode_concurrency) {
-                    if promote_idx < 0 || pm.permit_id < promote_pid {
-                        promote_idx = k
-                        promote_pid = pm.permit_id
-                    }
-                }
-                k = k + 1
-            }
-            if promote_idx >= 0 {
-                let mut pm = self.permits.index_get(promote_idx)
-                pm.queued = false
-                let _ = self.permits.set(promote_idx, pm)
-            }
+            self.promote_queued_permits()
             return cdp_ok("{\"ok\":true}")
         }
 
@@ -951,6 +983,7 @@ impl CdpHandlersCell {
                     pi = pi + 1
                 }
                 self.permits = move kept_p
+                self.promote_queued_permits()
 
                 let out = "{\"trigger\":\"client_disconnect\",\"ownershipVerdict\":\"owned_and_verified\",\"processSignalAllowed\":false,\"killedByProcessName\":false,\"leaseConverged\":false,\"reclaimedCachedFrames\":" +
                           i64_to_str(rec_frames) +
@@ -989,6 +1022,9 @@ impl CdpHandlersCell {
                 fi = fi + 1
             }
             self.cached_frames = Vec[CachedFrameSlot].new()
+            self.clear_texture_history()
+            self.reserved_evidence_bytes = 0
+            self.estimated_snapshot_bytes = 0
             let rec_permits = self.permits.len()
             self.permits = Vec[ActivePermit].new()
             self.lease_active = false

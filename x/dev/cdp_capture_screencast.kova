@@ -8,7 +8,7 @@ import std.collections.{HashMap, Vec}
 import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
 import std.text.{byte_at, byte_len}
 import x.dev.cdp.protocol.{
-    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+    build_scene_node_index, find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
 }
 import x.dev.cdp_router.{
     CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
@@ -37,6 +37,10 @@ import x.pal.sys.{
 // ============================================================================
 // Subsystem 5: RGBA Rasterizer & PAL PNG Capture Helpers
 // ============================================================================
+
+const MAX_CAPTURE_DIM: i64 = 16384
+const MAX_CAPTURE_BYTES: i64 = 268435456 // 256 * 1024 * 1024
+const MAX_CAPTURE_SCALE: f64 = 64.0
 
 struct RgbaColor {
     r: u8,
@@ -173,11 +177,49 @@ fn blit_drawn_surface_rgba_ptr(
     }
 }
 
+fn build_ancestor_idx_chain_indexed(
+    nodes: []DevSceneNodeSnapshot,
+    mut node_index: HashMap[i64, i64],
+    target_idx: i64,
+    mut rev_chain: Vec[i64],
+) -> void {
+    rev_chain.clear()
+    let max_steps = nodes.len()
+    let mut steps: i64 = 0
+    let mut cur_idx = target_idx
+    while cur_idx >= 0 && cur_idx < max_steps && steps < max_steps {
+        let mut seen = false
+        let mut si: i64 = 0
+        while si < rev_chain.len() {
+            if rev_chain.index_get(si) == cur_idx {
+                seen = true
+                break
+            }
+            si = si + 1
+        }
+        if seen {
+            break
+        }
+        rev_chain.push(cur_idx + 0)
+        steps = steps + 1
+        let pbid = nodes[cur_idx].parent_backend_node_id
+        if pbid == 0 {
+            break
+        }
+        match node_index.get(pbid) {
+            Some(idx_ref) => { cur_idx = idx_ref[0] },
+            None => { break },
+        }
+    }
+    rev_chain.reverse()
+}
+
 fn rasterize_paint_pass_ptr(
     out_ptr: usize,
     iw: i64,
     ih: i64,
     nodes: []DevSceneNodeSnapshot,
+    mut node_index: HashMap[i64, i64],
     popup_open: bool,
     clip_x0: f64,
     clip_y0: f64,
@@ -185,9 +227,10 @@ fn rasterize_paint_pass_ptr(
     hcfg: HeadlessCaptureConfig,
     overlay_pass: bool,
 ) -> void {
+    let mut chain = Vec[i64].new()
     let mut t_idx: i64 = 0
     while t_idx < nodes.len() {
-        let chain = build_ancestor_idx_chain(nodes, t_idx)
+        build_ancestor_idx_chain_indexed(nodes, mut node_index, t_idx, mut chain)
         let mut inside_overlay = false
         let mut ci: i64 = 0
         while ci < chain.len() {
@@ -293,18 +336,26 @@ fn rasterize_scene_rgba_alloc(
     out_h: u32,
     hcfg: HeadlessCaptureConfig,
 ) -> (usize, usize) {
-    let total_bytes = (out_w as usize).wrapping_mul(out_h as usize).wrapping_mul(4)
+    if out_w == 0 || out_h == 0 || (out_w as u64) > (MAX_CAPTURE_DIM as u64) || (out_h as u64) > (MAX_CAPTURE_DIM as u64) {
+        return (builtin.lossy_to[usize](0), builtin.lossy_to[usize](0))
+    }
+    let total_u64 = (out_w as u64) * (out_h as u64) * 4
+    if total_u64 == 0 || total_u64 > (MAX_CAPTURE_BYTES as u64) {
+        return (builtin.lossy_to[usize](0), builtin.lossy_to[usize](0))
+    }
+    let total_bytes = builtin.lossy_to[usize](total_u64)
     let out_ptr = unsafe { kova_pal_calloc(total_bytes, 1) }
     if out_ptr == 0 {
         return (builtin.lossy_to[usize](0), builtin.lossy_to[usize](0))
     }
     let nodes = scene_nodes.as_slice()
+    let mut node_index = build_scene_node_index(nodes)
     let iw = out_w as i64
     let ih = out_h as i64
     fill_rect_rgba_ptr(out_ptr, iw, ih, 0, 0, iw, ih, RgbaColor { r: 248, g: 250, b: 252, a: 255 })
-    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, popup_open, clip_x0, clip_y0, eff_scale, hcfg, false)
+    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, mut node_index, popup_open, clip_x0, clip_y0, eff_scale, hcfg, false)
     blit_drawn_surface_rgba_ptr(out_ptr, out_w, out_h, clip_x0, clip_y0, eff_scale, hcfg)
-    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, popup_open, clip_x0, clip_y0, eff_scale, hcfg, true)
+    rasterize_paint_pass_ptr(out_ptr, iw, ih, nodes, mut node_index, popup_open, clip_x0, clip_y0, eff_scale, hcfg, true)
     return (out_ptr, total_bytes)
 }
 
@@ -523,12 +574,58 @@ impl CdpHandlersCell {
     }
 
     @io
+    fn encode_capture_frame_png(
+        mut self,
+        mut out: NativeCaptureFrame,
+        rgba_ptr: usize,
+        enc_w: u32,
+        enc_h: u32,
+    ) -> void {
+        let png_len_box = unsafe { kova_pal_calloc(1, 8) }
+        if png_len_box == 0 {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+            out.error_code = "CAPTURE_BACKEND_FAILED"
+            out.diagnostic = "PNG length box allocation failed"
+            return
+        }
+        let png_ptr = unsafe { kova_pal_encode_png_rgba(rgba_ptr, enc_w, enc_h, png_len_box) }
+        let png_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](png_len_box), 0) }
+        unsafe { kova_pal_free(png_len_box) }
+        if png_ptr == 0 || png_len == 0 {
+            if png_ptr != 0 {
+                unsafe { kova_pal_free(png_ptr) }
+            }
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_CAPTURE_BACKEND_FAILED
+            out.error_code = "CAPTURE_BACKEND_FAILED"
+            out.diagnostic = "PNG encoder returned empty buffer"
+            return
+        }
+        out.png_sha256 = sha256_hex_ptr(png_ptr, png_len)
+        out.base64_png = base64_encode_ptr(png_ptr, png_len)
+        unsafe { kova_pal_free(png_ptr) }
+    }
+
+    @io
     fn capture_target_frame(
         mut self,
         target_id: String,
         cdp_session_id: String,
         clip: CaptureClipSpec,
     ) -> NativeCaptureFrame {
+        let (frame, _, _) = self.capture_target_frame_rgba(target_id, cdp_session_id, clip, true)
+        return frame
+    }
+
+    @io
+    fn capture_target_frame_rgba(
+        mut self,
+        target_id: String,
+        cdp_session_id: String,
+        clip: CaptureClipSpec,
+        encode_png: bool,
+    ) -> (NativeCaptureFrame, usize, bool) {
         let mut out = empty_capture_frame()
         if !self.session.is_ready() {
             out.ok = false
@@ -543,7 +640,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         let cfg = self.session.active_config()
@@ -574,7 +671,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         if self.inject_backend_failure {
@@ -590,7 +687,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         if self.gpu_device_lost {
@@ -607,7 +704,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-                return out
+                return (out, builtin.lossy_to[usize](0), false)
             }
             self.gpu_device_lost = false
             self.gpu_device_generation = self.gpu_device_generation + 1
@@ -630,7 +727,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         let mut nodes = self.session.inspect_scene_nodes(target_id)
@@ -647,7 +744,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         let mut ei: i64 = 0
@@ -743,7 +840,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
 
         if window_server_ok && !has_unrendered && self.headless_cfg.gpu_available {
@@ -763,15 +860,12 @@ impl CdpHandlersCell {
         let mut cy0 = 0.0
         let mut cx1 = vw
         let mut cy1 = vh
-        let mut cscale = if clip.device_scale_factor > 0.0 { clip.device_scale_factor } else { 1.0 }
-
-        if clip.has_clip {
-            if clip.width <= 0.0 || clip.height <= 0.0 || clip.scale <= 0.0 {
-                out.ok = false
-                out.cdp_error_code = CDP_ERR_COORDINATE_OUT_OF_CLIP
-                out.error_code = "COORDINATE_OUT_OF_CLIP"
-                out.diagnostic = "clip width, height, and scale must be > 0"
-                self.store_last_capture_receipt(
+        if !(clip.device_scale_factor > 0.0 && clip.device_scale_factor <= MAX_CAPTURE_SCALE) {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_COORDINATE_OUT_OF_CLIP
+            out.error_code = "COORDINATE_OUT_OF_CLIP"
+            out.diagnostic = "deviceScaleFactor must be finite and within (0, 64]"
+            self.store_last_capture_receipt(
                 out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
                 out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
                 out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
@@ -779,7 +873,29 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-                return out
+            return (out, builtin.lossy_to[usize](0), false)
+        }
+        let mut cscale = clip.device_scale_factor
+
+        if clip.has_clip {
+            if !(clip.x >= -10000000.0 && clip.x <= 10000000.0) ||
+               !(clip.y >= -10000000.0 && clip.y <= 10000000.0) ||
+               !(clip.width > 0.0 && clip.width <= 10000000.0) ||
+               !(clip.height > 0.0 && clip.height <= 10000000.0) ||
+               !(clip.scale > 0.0 && clip.scale <= MAX_CAPTURE_SCALE) {
+                out.ok = false
+                out.cdp_error_code = CDP_ERR_COORDINATE_OUT_OF_CLIP
+                out.error_code = "COORDINATE_OUT_OF_CLIP"
+                out.diagnostic = "clip coordinates, dimensions, and scale must be finite and within valid bounds"
+                self.store_last_capture_receipt(
+                    out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                    out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                    out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                    out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                    out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                    out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+                )
+                return (out, builtin.lossy_to[usize](0), false)
             }
             cx0 = max_f64(0.0, clip.x)
             cy0 = max_f64(0.0, clip.y)
@@ -791,6 +907,27 @@ impl CdpHandlersCell {
                 out.error_code = "COORDINATE_OUT_OF_CLIP"
                 out.diagnostic = "requested clip rect falls completely outside target viewport"
                 self.store_last_capture_receipt(
+                    out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                    out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                    out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                    out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                    out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                    out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+                )
+                return (out, builtin.lossy_to[usize](0), false)
+            }
+            cscale = cscale * clip.scale
+        }
+
+        let raw_w_f = ((cx1 - cx0) * cscale).ceil()
+        let raw_h_f = ((cy1 - cy0) * cscale).ceil()
+        if !(raw_w_f > 0.0 && raw_w_f <= (MAX_CAPTURE_DIM as f64)) ||
+           !(raw_h_f > 0.0 && raw_h_f <= (MAX_CAPTURE_DIM as f64)) {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_RESOURCE_OVER_BUDGET
+            out.error_code = "RESOURCE_OVER_BUDGET"
+            out.diagnostic = "capture dimensions exceed maximum budget"
+            self.store_last_capture_receipt(
                 out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
                 out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
                 out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
@@ -798,17 +935,58 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-                return out
-            }
-            cscale = cscale * clip.scale
+            return (out, builtin.lossy_to[usize](0), false)
         }
-
-        let raw_ew = max_i64(1, builtin.lossy_to[i64](((cx1 - cx0) * cscale).ceil()))
-        let raw_eh = max_i64(1, builtin.lossy_to[i64](((cy1 - cy0) * cscale).ceil()))
+        let raw_ew = max_i64(1, builtin.lossy_to[i64](raw_w_f))
+        let raw_eh = max_i64(1, builtin.lossy_to[i64](raw_h_f))
+        if raw_ew > MAX_CAPTURE_DIM || raw_eh > MAX_CAPTURE_DIM || (raw_ew * raw_eh * 4) > MAX_CAPTURE_BYTES {
+            out.ok = false
+            out.cdp_error_code = CDP_ERR_RESOURCE_OVER_BUDGET
+            out.error_code = "RESOURCE_OVER_BUDGET"
+            out.diagnostic = "capture dimensions or byte size exceed maximum budget"
+            self.store_last_capture_receipt(
+                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+            )
+            return (out, builtin.lossy_to[usize](0), false)
+        }
         let enc_w = builtin.lossy_to[u32](raw_ew)
         let enc_h = builtin.lossy_to[u32](raw_eh)
 
-        let hist_key = cfg.application_run_id + ":" + target_id
+        // FINDING-2: lazily free stale texture_history entries from prior runs or closed windows
+        let run_prefix = cfg.application_run_id + ":"
+        let live_wins = self.session.live_windows()
+        let mut kept_hist = Vec[TargetTextureHistory].new()
+        let mut pr_i: i64 = 0
+        while pr_i < self.texture_history.len() {
+            let h = self.texture_history.index_get(pr_i)
+            let mut keep = str_starts_with(h.hist_key, run_prefix)
+            if keep {
+                let mut found_win = false
+                let mut wi: i64 = 0
+                while wi < live_wins.len() {
+                    if h.hist_key == (run_prefix + live_wins.index_get(wi).target_id) {
+                        found_win = true
+                        break
+                    }
+                    wi = wi + 1
+                }
+                keep = found_win
+            }
+            if keep {
+                kept_hist.push(h)
+            } else if h.last_rgba_ptr != 0 {
+                unsafe { kova_pal_free(h.last_rgba_ptr) }
+            }
+            pr_i = pr_i + 1
+        }
+        self.texture_history = move kept_hist
+
+        let hist_key = run_prefix + target_id
         let mut h_idx: i64 = -1
         let mut hi: i64 = 0
         while hi < self.texture_history.len() {
@@ -834,7 +1012,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-                return out
+                return (out, builtin.lossy_to[usize](0), false)
             }
         }
 
@@ -855,7 +1033,7 @@ impl CdpHandlersCell {
                 out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
                 out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
             )
-            return out
+            return (out, builtin.lossy_to[usize](0), false)
         }
         out.encoded_width = enc_w
         out.encoded_height = enc_h
@@ -927,16 +1105,6 @@ impl CdpHandlersCell {
         }
         out.frame_id = next_fid
 
-        let png_len_box = unsafe { kova_pal_calloc(1, 8) }
-        let png_ptr = unsafe { kova_pal_encode_png_rgba(rgba_ptr, enc_w, enc_h, png_len_box) }
-        let png_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](png_len_box), 0) }
-        unsafe { kova_pal_free(png_len_box) }
-        out.png_sha256 = sha256_hex_ptr(png_ptr, png_len)
-        out.base64_png = base64_encode_ptr(png_ptr, png_len)
-        if png_ptr != 0 {
-            unsafe { kova_pal_free(png_ptr) }
-        }
-
         out.ok = true
         out.diagnostic = match out.capture_kind {
             CaptureEvidenceKind.RealNativeWindow => "captured_retained_host_surface",
@@ -944,6 +1112,26 @@ impl CdpHandlersCell {
             _ => "captured_headless_software_reference_surface",
         }
 
+        if encode_png {
+            self.encode_capture_frame_png(mut out, rgba_ptr, enc_w, enc_h)
+            if !out.ok {
+                if rgba_ptr != 0 {
+                    unsafe { kova_pal_free(rgba_ptr) }
+                }
+                self.store_last_capture_receipt(
+                    out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+                    out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+                    out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+                    out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+                    out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+                    out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+                )
+                return (out, builtin.lossy_to[usize](0), false)
+            }
+        }
+
+        let mut ret_rgba_ptr = builtin.lossy_to[usize](0)
+        let mut caller_must_free = false
         if !clip.has_clip {
             let new_hist = TargetTextureHistory {
                 hist_key: hist_key,
@@ -965,19 +1153,28 @@ impl CdpHandlersCell {
             } else {
                 self.texture_history.push(new_hist)
             }
-        } else if rgba_ptr != 0 {
-            unsafe { kova_pal_free(rgba_ptr) }
+            if !encode_png {
+                ret_rgba_ptr = rgba_ptr
+                caller_must_free = false
+            }
+        } else if encode_png {
+            if rgba_ptr != 0 {
+                unsafe { kova_pal_free(rgba_ptr) }
+            }
+        } else {
+            ret_rgba_ptr = rgba_ptr
+            caller_must_free = rgba_ptr != 0
         }
 
         self.store_last_capture_receipt(
-                out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
-                out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
-                out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
-                out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
-                out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
-                out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
-            )
-        return out
+            out.ok, out.cdp_error_code, out.error_code, out.diagnostic, out.capture_kind,
+            out.software_fallback_used, out.ui_clock_ms, out.build_epoch, out.gpu_device_generation,
+            out.gpu_device_lost_recovered, out.unrendered_native_islands.clone(), out.occlusion_regions.clone(),
+            out.encoded_width, out.encoded_height, out.damage_x, out.damage_y, out.damage_width, out.damage_height,
+            out.rgba_sha256, out.png_sha256, out.worktree_id, out.application_run_id, out.source_revision,
+            out.build_identity, out.target_id, out.cdp_session_id, out.code_epoch, out.state_revision, out.frame_id,
+        )
+        return (out, ret_rgba_ptr, caller_must_free)
     }
 
     // ------------------------------------------------------------------------
@@ -1054,8 +1251,11 @@ impl CdpHandlersCell {
                 frame_id: self.last_capture_receipt.frame_id,
             }
         }
-        let frame = self.capture_target_frame(s0_tid, s0_sid, clip)
+        let (mut frame, rgba_ptr, must_free_rgba) = self.capture_target_frame_rgba(s0_tid, s0_sid, clip, false)
         if !frame.ok {
+            if must_free_rgba && rgba_ptr != 0 {
+                unsafe { kova_pal_free(rgba_ptr) }
+            }
             return (false, frame.cdp_error_code, frame.error_code + ": " + frame.diagnostic)
         }
 
@@ -1083,19 +1283,40 @@ impl CdpHandlersCell {
                     ss[stream_idx].backpressure_coalesced = ss[stream_idx].backpressure_coalesced + 1
                     (true, builtin.lossy_to[i64](0), "", builtin.lossy_to[u64](0), "")
                 } else {
-                    ss[stream_idx].unacked_frame_ids.push(seq + 0)
-                    ss[stream_idx].coalesced_dirty_pending = false
-                    ss[stream_idx].last_emitted_rgba_sha256 = frame.rgba_sha256
-                    ss[stream_idx].frames_emitted = ss[stream_idx].frames_emitted + 1
                     (false, seq, ss[stream_idx].target_id, ss[stream_idx].client_id, ss[stream_idx].cdp_session_id)
                 }
             }
         }
         if restore_receipt { self.last_capture_receipt = move prev_rec }
         if early_ret {
+            if must_free_rgba && rgba_ptr != 0 {
+                unsafe { kova_pal_free(rgba_ptr) }
+            }
             return (true, 0, "")
         }
 
+        self.encode_capture_frame_png(mut frame, rgba_ptr, frame.encoded_width, frame.encoded_height)
+        if must_free_rgba && rgba_ptr != 0 {
+            unsafe { kova_pal_free(rgba_ptr) }
+        }
+        self.store_last_capture_receipt(
+            frame.ok, frame.cdp_error_code, frame.error_code, frame.diagnostic, frame.capture_kind,
+            frame.software_fallback_used, frame.ui_clock_ms, frame.build_epoch, frame.gpu_device_generation,
+            frame.gpu_device_lost_recovered, frame.unrendered_native_islands.clone(), frame.occlusion_regions.clone(),
+            frame.encoded_width, frame.encoded_height, frame.damage_x, frame.damage_y, frame.damage_width, frame.damage_height,
+            frame.rgba_sha256, frame.png_sha256, frame.worktree_id, frame.application_run_id, frame.source_revision,
+            frame.build_identity, frame.target_id, frame.cdp_session_id, frame.code_epoch, frame.state_revision, frame.frame_id,
+        )
+        if !frame.ok {
+            return (false, frame.cdp_error_code, frame.error_code + ": " + frame.diagnostic)
+        }
+        {
+            let mut ss = self.streams.as_mut_slice()
+            ss[stream_idx].unacked_frame_ids.push(seq + 0)
+            ss[stream_idx].coalesced_dirty_pending = false
+            ss[stream_idx].last_emitted_rgba_sha256 = frame.rgba_sha256
+            ss[stream_idx].frames_emitted = ss[stream_idx].frames_emitted + 1
+        }
         self.next_screencast_frame_seq = seq + 1
         let snap = self.session.app_snapshot(s_tid)
         let scroll_i = builtin.lossy_to[i64](snap.scroll_y.round())
