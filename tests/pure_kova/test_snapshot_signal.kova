@@ -587,9 +587,164 @@ fn verify_release_hook_observes_published_epoch() -> void {
     graph.destroy()
 }
 
+fn verify_deque_ring_boundaries_and_offset_jump() -> void {
+    let mut graph = ReactiveGraph.create()
+    let snap = graph.with_write_result(|w: WriteCtx| {
+        return SnapshotSignal[DocDigestSnap, LineMutationDelta].create(
+            w,
+            DocDigestSnap { doc_id: 99, line_count: 10, checksum: 1 },
+            10,
+            4,
+            200,
+        )
+    })
+
+    let c_step = snap.register_consumer(4) catch { assert(false); return }
+    let c_exact = snap.register_consumer(4) catch { assert(false); return }
+    let c_multi = snap.register_consumer(4) catch { assert(false); return }
+    let c_over = snap.register_consumer(4) catch { assert(false); return }
+
+    // Bootstrap all 4 consumers at epoch 1
+    graph.with_read(|r: ReadCtx| {
+        let _ = snap.pull(r, c_step) catch { assert(false); return }
+        let _ = snap.pull(r, c_exact) catch { assert(false); return }
+        let _ = snap.pull(r, c_multi) catch { assert(false); return }
+        let _ = snap.pull(r, c_over) catch { assert(false); return }
+    })
+
+    // Publish 6 small deltas (epochs 2..=7), evicting epochs 1->2 and 2->3.
+    // Ring holds 4 entries: 3->4, 4->5, 5->6, 6->7 (oldest_from == 3).
+    graph.with_write(|w: WriteCtx| {
+        let mut step: u64 = 2
+        while step <= 7 {
+            let ep = snap.publish(
+                w,
+                DocDigestSnap { doc_id: 99, line_count: 10, checksum: step * 10 },
+                LineMutationDelta { slot_idx: 1, xor_mask: step, line_count_after: 10 },
+                32,
+                10,
+            ) catch { assert(false); 0 }
+            assert_msg(ep == step, "DQ_PUB_SEQ")
+            if step == 3 {
+                // Advance c_exact to epoch 3 (will hit oldest_from == 3 exact boundary at epoch 7)
+                let _ = snap.pull_for_write(w, c_exact) catch { assert(false); return }
+            }
+            if step == 5 {
+                // Advance c_multi to epoch 5 (will catch up 2 steps: 5->6, 6->7)
+                let _ = snap.pull_for_write(w, c_multi) catch { assert(false); return }
+            }
+            if step == 6 {
+                // Advance c_step to epoch 6 (will catch up 1 step at tail: 6->7)
+                let _ = snap.pull_for_write(w, c_step) catch { assert(false); return }
+            }
+            step = step + 1
+        }
+    })
+
+    let st = snap.stats()
+    assert_msg(st.buffered_deltas == 4 && st.oldest_delta_from_epoch == 3 && st.current_epoch == 7, "DQ_RING_STATS")
+
+    graph.with_read(|r: ReadCtx| {
+        // 1. Single-step tail catch-up (offset == r_len - 1 == 3)
+        let p_step = snap.pull(r, c_step) catch { assert(false); return }
+        let mut ok_step = false
+        match p_step {
+            .Incremental(ep, s, deltas, tb) => {
+                ok_step = ep == 7 && s.checksum == 70 && deltas.len() == 1 &&
+                          deltas.index_get(0).from_epoch == 6 && deltas.index_get(0).to_epoch == 7 && tb == 32
+            },
+            _ => {},
+        }
+        assert_msg(ok_step, "DQ_SINGLE_STEP_TAIL")
+
+        // 2. Multi-step catch-up (offset == 2 -> 5->6, 6->7)
+        let p_multi = snap.pull(r, c_multi) catch { assert(false); return }
+        let mut ok_multi = false
+        match p_multi {
+            .Incremental(ep, _, deltas, tb) => {
+                ok_multi = ep == 7 && deltas.len() == 2 &&
+                           deltas.index_get(0).from_epoch == 5 && deltas.index_get(1).to_epoch == 7 && tb == 64
+            },
+            _ => {},
+        }
+        assert_msg(ok_multi, "DQ_MULTI_STEP")
+
+        // 3. Exact oldest_from boundary hit (offset == 0 -> all 4 deltas 3->7)
+        let p_exact = snap.pull(r, c_exact) catch { assert(false); return }
+        let mut ok_exact = false
+        match p_exact {
+            .Incremental(ep, _, deltas, tb) => {
+                ok_exact = ep == 7 && deltas.len() == 4 &&
+                           deltas.index_get(0).from_epoch == 3 && deltas.index_get(3).to_epoch == 7 && tb == 128
+            },
+            _ => {},
+        }
+        assert_msg(ok_exact, "DQ_EXACT_OLDEST_BOUNDARY")
+
+        // 4. Fell behind oldest_from -> CountRingOverflow FullReset
+        let p_over = snap.pull(r, c_over) catch { assert(false); return }
+        let mut ok_over = false
+        if let .FullReset(ep, _, reason, _) = p_over {
+            if let .CountRingOverflow = reason {
+                ok_over = ep == 7
+            }
+        }
+        assert_msg(ok_over, "DQ_COUNT_OVERFLOW")
+    })
+
+    // 5. Jumbo delta clears ring, then subsequent normal delta resumes Incremental catch-up
+    graph.with_write(|w: WriteCtx| {
+        let e8 = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 99, line_count: 10, checksum: 800 },
+            LineMutationDelta { slot_idx: 2, xor_mask: 800, line_count_after: 10 },
+            512,
+            10,
+        ) catch { assert(false); 0 }
+        assert_msg(e8 == 8, "DQ_JUMBO_E8")
+    })
+    graph.with_read(|r: ReadCtx| {
+        let pj = snap.pull(r, c_step) catch { assert(false); return }
+        let mut ok_j = false
+        if let .FullReset(ep, _, reason, _) = pj {
+            if let .JumboDeltaReset = reason { ok_j = ep == 8 }
+        }
+        assert_msg(ok_j, "DQ_JUMBO_RESET")
+    })
+    graph.with_write(|w: WriteCtx| {
+        let e9 = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 99, line_count: 10, checksum: 900 },
+            LineMutationDelta { slot_idx: 3, xor_mask: 900, line_count_after: 10 },
+            32,
+            10,
+        ) catch { assert(false); 0 }
+        assert_msg(e9 == 9, "DQ_POST_JUMBO_E9")
+    })
+    graph.with_read(|r: ReadCtx| {
+        let pr = snap.pull(r, c_step) catch { assert(false); return }
+        let mut ok_r = false
+        match pr {
+            .Incremental(ep, s, deltas, tb) => {
+                ok_r = ep == 9 && s.checksum == 900 && deltas.len() == 1 &&
+                       deltas.index_get(0).from_epoch == 8 && deltas.index_get(0).to_epoch == 9 && tb == 32
+            },
+            _ => {},
+        }
+        assert_msg(ok_r, "DQ_POST_JUMBO_RECOVERY")
+    })
+
+    graph.with_write(|w: WriteCtx| {
+        assert_msg(snap.dispose(w), "DQ_DISPOSE")
+        snap.destroy()
+    })
+    graph.destroy()
+}
+
 @io
 fn main() -> void {
     verify_multi_speed_quotas_jumbo_and_release()
+    verify_deque_ring_boundaries_and_offset_jump()
     verify_release_hook_observes_published_epoch()
     let mut graph = ReactiveGraph.create()
     graph.with_write(verify_200_random_transactions_against_oracle)
