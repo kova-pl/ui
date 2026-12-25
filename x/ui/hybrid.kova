@@ -151,13 +151,11 @@ pub struct AcquiredFrame {
 @no_alloc
 @no_suspend
 pub fn pack_surface_pixel(rgba8: u32, fmt: SurfacePixelFormat) -> u32 {
-    let r = (rgba8 >> 24) & 0xFF
-    let g = (rgba8 >> 16) & 0xFF
-    let b = (rgba8 >> 8) & 0xFF
-    let a = rgba8 & 0xFF
     return match fmt {
-        SurfacePixelFormat.Rgba8Unorm => (r << 24) | (g << 16) | (b << 8) | a,
-        SurfacePixelFormat.Bgra8Unorm => (b << 24) | (g << 16) | (r << 8) | a,
+        SurfacePixelFormat.Rgba8Unorm => rgba8,
+        SurfacePixelFormat.Bgra8Unorm => {
+            (rgba8 & 0x00FF00FFu32) | ((rgba8 >> 16) & 0x0000FF00u32) | ((rgba8 << 16) & 0xFF000000u32)
+        },
     }
 }
 
@@ -376,8 +374,12 @@ impl BoundedSurfacePresenter {
     pub fn coalesce_busy_invalidation(self, rect: DamageRectPx, scroll_delta_px: i32) -> void {
         if builtin.addr(self.ptr) != 0 {
             let mut st = self.state()
-            let rx1 = if rect.x + rect.width > st.width_px { st.width_px } else { rect.x + rect.width }
-            let ry1 = if rect.y + rect.height > st.height_px { st.height_px } else { rect.y + rect.height }
+            let w_u64 = builtin.to[u64](st.width_px)
+            let h_u64 = builtin.to[u64](st.height_px)
+            let rx1_u64 = builtin.to[u64](rect.x) + builtin.to[u64](rect.width)
+            let ry1_u64 = builtin.to[u64](rect.y) + builtin.to[u64](rect.height)
+            let rx1 = if rx1_u64 > w_u64 { st.width_px } else { builtin.lossy_to[u32](rx1_u64) }
+            let ry1 = if ry1_u64 > h_u64 { st.height_px } else { builtin.lossy_to[u32](ry1_u64) }
             if rx1 > rect.x && ry1 > rect.y {
                 if !st.has_coalesced_dirty {
                     st.has_coalesced_dirty = true
@@ -392,7 +394,14 @@ impl BoundedSurfacePresenter {
                     if ry1 > st.coalesced_y1 { st.coalesced_y1 = ry1 }
                 }
             }
-            st.coalesced_scroll_px += scroll_delta_px
+            let scroll_sum: i64 = builtin.to[i64](st.coalesced_scroll_px) + builtin.to[i64](scroll_delta_px)
+            st.coalesced_scroll_px = if scroll_sum > 2147483647 {
+                builtin.lossy_to[i32](2147483647i64)
+            } else if scroll_sum < -2147483648 {
+                builtin.lossy_to[i32](-2147483648i64)
+            } else {
+                builtin.lossy_to[i32](scroll_sum)
+            }
             st.coalesced_count += 1
             self.set_state(st)
         }
@@ -522,6 +531,10 @@ impl BoundedSurfacePresenter {
             return Err(HybridError.StaleGeneration)
         }
 
+        if !st.caps.ring_scroll && scroll.delta_rows_px != 0 {
+            return Err(HybridError.UnsupportedComposition)
+        }
+
         let mut reason = st.pending_full_reason
         if reason != FullRepaintReason.None {
             st.ring_active = false
@@ -531,18 +544,16 @@ impl BoundedSurfacePresenter {
         } else if scroll.delta_rows_px != 0 {
             let by0 = scroll.band_y0
             let by1 = if scroll.band_y1 == 0 || scroll.band_y1 > st.height_px { st.height_px } else { scroll.band_y1 }
-            if st.caps.ring_scroll && by0 < by1 {
+            if by0 < by1 {
                 let band_h = by1 - by0
-                let abs_d = if scroll.delta_rows_px < 0 {
-                    builtin.lossy_to[u32](0 - scroll.delta_rows_px)
-                } else {
-                    builtin.lossy_to[u32](scroll.delta_rows_px)
-                }
-                if abs_d >= band_h {
+                let delta_i64 = builtin.to[i64](scroll.delta_rows_px)
+                let abs_d_i64 = if delta_i64 < 0 { 0 - delta_i64 } else { delta_i64 }
+                if abs_d_i64 >= builtin.to[i64](band_h) {
                     st.ring_active = false
                     st.ring_origin_y = 0
                     reason = FullRepaintReason.RingWrapOverflow
                 } else {
+                    let abs_d = builtin.lossy_to[u32](abs_d_i64)
                     if st.ring_active && (st.ring_band_y0 != by0 || st.ring_band_y1 != by1) {
                         st = self.unroll_ring_in_place(st)
                     }
@@ -559,47 +570,121 @@ impl BoundedSurfacePresenter {
         }
 
         let use_solid = rect_pixels_rgba8.is_none() && rect_solid_colors_rgba8.len() == rects.len()
-        let mut src_cursor: i64 = 0
+        let is_bgra = match st.caps.target_format {
+            SurfacePixelFormat.Bgra8Unorm => true,
+            SurfacePixelFormat.Rgba8Unorm => false,
+        }
+        let z_u32: u32 = 0
+        let empty_px: []u32 = [z_u32][0..0]
+        let pxs_slice: []u32 = match rect_pixels_rgba8 {
+            Some(pxs) => pxs.as_slice(),
+            None => empty_px,
+        }
+        let pxs_len_u64 = builtin.lossy_to[u64](pxs_slice.len())
+        let mut dst_pixels = unsafe { (*self.ptr).pixels.as_mut_slice() }
+        let surf_w_i64 = builtin.lossy_to[i64](st.width_px)
+        let w_u64 = builtin.to[u64](st.width_px)
+        let h_u64 = builtin.to[u64](st.height_px)
+        let mut src_cursor: u64 = 0
         let mut damaged_px: u64 = 0
         let mut ri: i64 = 0
         while ri < rects.len() {
             let r = rects[ri]
-            let r_area = builtin.lossy_to[i64](r.width) * builtin.lossy_to[i64](r.height)
+            let r_area = builtin.to[u64](r.width) * builtin.to[u64](r.height)
             let x0 = if r.x > st.width_px { st.width_px } else { r.x }
             let y0 = if r.y > st.height_px { st.height_px } else { r.y }
-            let x1 = if r.x + r.width > st.width_px { st.width_px } else { r.x + r.width }
-            let y1 = if r.y + r.height > st.height_px { st.height_px } else { r.y + r.height }
+            let rx1_u64 = builtin.to[u64](r.x) + builtin.to[u64](r.width)
+            let ry1_u64 = builtin.to[u64](r.y) + builtin.to[u64](r.height)
+            let x1 = if rx1_u64 > w_u64 { st.width_px } else { builtin.lossy_to[u32](rx1_u64) }
+            let y1 = if ry1_u64 > h_u64 { st.height_px } else { builtin.lossy_to[u32](ry1_u64) }
             if x1 > x0 && y1 > y0 {
-                let solid_packed = if use_solid {
-                    pack_surface_pixel(rect_solid_colors_rgba8[ri], st.caps.target_format)
-                } else {
-                    0
-                }
-                let mut y = y0
-                while y < y1 {
-                    let py = BoundedSurfacePresenter.map_ring_y(st, y)
-                    let dst_row = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
-                    let src_row = src_cursor + builtin.lossy_to[i64](y - r.y) * builtin.lossy_to[i64](r.width)
-                    let mut x = x0
-                    while x < x1 {
-                        let packed = if use_solid {
-                            solid_packed
-                        } else {
-                            let sidx = src_row + builtin.lossy_to[i64](x - r.x)
-                            let raw_rgba: u32 = match rect_pixels_rgba8 {
-                                Some(pxs) => if sidx < pxs.len() { pxs.index_get(sidx) } else { 0 },
-                                None => 0,
-                            }
-                            pack_surface_pixel(raw_rgba, st.caps.target_format)
+                let row_w = builtin.lossy_to[i64](x1 - x0)
+                let x0_i64 = builtin.lossy_to[i64](x0)
+                let src_x_off = builtin.to[u64](x0 - r.x)
+                let r_width_u64 = builtin.to[u64](r.width)
+                if use_solid {
+                    let solid_packed = pack_surface_pixel(rect_solid_colors_rgba8[ri], st.caps.target_format)
+                    let mut y = y0
+                    while y < y1 {
+                        let py = BoundedSurfacePresenter.map_ring_y(st, y)
+                        let dst_start = builtin.lossy_to[i64](py) * surf_w_i64 + x0_i64
+                        let mut dx: i64 = 0
+                        while dx < row_w {
+                            dst_pixels[dst_start + dx] = solid_packed
+                            dx += 1
                         }
-                        let _ = unsafe { (*self.ptr).pixels.set(dst_row + builtin.lossy_to[i64](x), packed) }
-                        x += 1
+                        y += 1
                     }
-                    y += 1
+                } else if !is_bgra {
+                    let mut y = y0
+                    while y < y1 {
+                        let py = BoundedSurfacePresenter.map_ring_y(st, y)
+                        let dst_start = builtin.lossy_to[i64](py) * surf_w_i64 + x0_i64
+                        let row_off_u64 = builtin.to[u64](y - r.y) * r_width_u64 + src_x_off
+                        let mut src_start: i64 = 0
+                        let valid_len: i64 = if src_cursor < pxs_len_u64 && row_off_u64 < pxs_len_u64 - src_cursor {
+                            let src_start_u64 = src_cursor + row_off_u64
+                            src_start = builtin.lossy_to[i64](src_start_u64)
+                            let rem = pxs_len_u64 - src_start_u64
+                            if rem < builtin.lossy_to[u64](row_w) { builtin.lossy_to[i64](rem) } else { row_w }
+                        } else {
+                            0
+                        }
+                        if valid_len > 0 {
+                            let mut dx: i64 = 0
+                            while dx < valid_len {
+                                dst_pixels[dst_start + dx] = pxs_slice[src_start + dx]
+                                dx += 1
+                            }
+                        }
+                        let mut dx = valid_len
+                        while dx < row_w {
+                            dst_pixels[dst_start + dx] = 0
+                            dx += 1
+                        }
+                        y += 1
+                    }
+                } else {
+                    let mut y = y0
+                    while y < y1 {
+                        let py = BoundedSurfacePresenter.map_ring_y(st, y)
+                        let dst_start = builtin.lossy_to[i64](py) * surf_w_i64 + x0_i64
+                        let row_off_u64 = builtin.to[u64](y - r.y) * r_width_u64 + src_x_off
+                        let mut src_start: i64 = 0
+                        let valid_len: i64 = if src_cursor < pxs_len_u64 && row_off_u64 < pxs_len_u64 - src_cursor {
+                            let src_start_u64 = src_cursor + row_off_u64
+                            src_start = builtin.lossy_to[i64](src_start_u64)
+                            let rem = pxs_len_u64 - src_start_u64
+                            if rem < builtin.lossy_to[u64](row_w) { builtin.lossy_to[i64](rem) } else { row_w }
+                        } else {
+                            0
+                        }
+                        if valid_len > 0 {
+                            let mut dx: i64 = 0
+                            while dx < valid_len {
+                                let px = pxs_slice[src_start + dx]
+                                dst_pixels[dst_start + dx] = (px & 0x00FF00FFu32) | ((px >> 16) & 0x0000FF00u32) | ((px << 16) & 0xFF000000u32)
+                                dx += 1
+                            }
+                        }
+                        let mut dx = valid_len
+                        while dx < row_w {
+                            dst_pixels[dst_start + dx] = 0
+                            dx += 1
+                        }
+                        y += 1
+                    }
                 }
                 damaged_px += builtin.lossy_to[u64](x1 - x0) * builtin.lossy_to[u64](y1 - y0)
             }
-            src_cursor += r_area
+            if !use_solid && src_cursor < pxs_len_u64 {
+                let rem_total = pxs_len_u64 - src_cursor
+                if r_area >= rem_total {
+                    src_cursor = pxs_len_u64
+                } else {
+                    src_cursor += r_area
+                }
+            }
             ri += 1
         }
 
@@ -743,7 +828,10 @@ impl BoundedSurfacePresenter {
         st.generation += 1
         st.pending_full_reason = FullRepaintReason.ResizeOrScale
         let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
-        unsafe { (*self.ptr).pixels.clear() }
+        unsafe {
+            (*self.ptr).pixels.clear()
+            (*self.ptr).pixels.reserve(builtin.lossy_to[usize](total))
+        }
         let mut i: i64 = 0
         while i < total {
             unsafe { (*self.ptr).pixels.push(0) }
