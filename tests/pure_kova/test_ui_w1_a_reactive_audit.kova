@@ -1,0 +1,331 @@
+//! Wave 1 (ui-w1-a) reactive graph & store audit regression tests.
+//! Covers diamond glitch freedom, dynamic branch FIFO guard ordering, f64 NaN
+//! cutoff, dynamic dep switch cleanup, dispose / slot-reuse hygiene, cycle
+//! rejection, batch transactional consistency, and StoreVec O(1) token lookup +
+//! destroy cleanup.
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
+import x.ui.{
+    DepId, MemoHandle, ReactiveGraph, ReadCtx, SignalHandle, StateError,
+    StateRuntime, StateValue, TrackCtx, WriteCtx,
+}
+import x.ui.store.{Lens, StoreVec}
+
+@pure
+@no_suspend
+fn add_one(values: []StateValue) -> StateValue {
+    return StateValue.Int((values[0].as_i64() ?? { 0 }) + 1)
+}
+
+@pure
+@no_suspend
+fn sum_two(values: []StateValue) -> StateValue {
+    let a = values[0].as_i64() ?? { 0 }
+    let b = values[1].as_i64() ?? { 0 }
+    return StateValue.Int(a + b)
+}
+
+@pure
+@no_suspend
+fn const_zero(_values: []StateValue) -> StateValue {
+    return StateValue.Int(0)
+}
+
+@test
+fn test_state_runtime_diamond_glitch_free() {
+    let mut rt = StateRuntime.new()
+    let src = rt.create_signal_i64(1)
+    let mut d0 = Vec[DepId].new()
+    d0.push(DepId.Signal(src))
+
+    let _ = rt.begin_batch()
+    let left = rt.create_computed(d0.as_slice(), add_one) catch { assert(false); return }
+    let right = rt.create_computed(d0.as_slice(), add_one) catch { assert(false); return }
+    let mut pair = Vec[DepId].new()
+    pair.push(DepId.Computed(left))
+    pair.push(DepId.Computed(right))
+    let join = rt.create_computed(pair.as_slice(), sum_two) catch { assert(false); return }
+    let mut ed = Vec[DepId].new()
+    ed.push(DepId.Computed(join))
+    let eff = rt.create_effect(ed.as_slice(), None) catch { assert(false); return }
+    let _ = rt.end_batch() catch { assert(false); return }
+
+    assert_eq(rt.get_computed_i64(join) catch { assert(false); return }, 4)
+    assert_eq(rt.computed_recompute_count(join) catch { assert(false); return }, 1)
+    assert_eq(rt.effect_run_count(eff) catch { assert(false); return }, 1)
+
+    let changed = rt.set_signal_i64(src, 10) catch { assert(false); return }
+    assert(changed)
+    assert_eq(rt.get_computed_i64(join) catch { assert(false); return }, 22)
+    // Join must evaluate at most once per wave (glitch-free).
+    assert_eq(rt.computed_recompute_count(join) catch { assert(false); return }, 2)
+    assert_eq(rt.effect_run_count(eff) catch { assert(false); return }, 2)
+}
+
+@test
+fn test_state_runtime_dynamic_dep_switch_cleans_stale_edges() {
+    let mut rt = StateRuntime.new()
+    let sig_a = rt.create_signal_i64(10)
+    let sig_b = rt.create_signal_i64(100)
+    let mut dep_a = Vec[DepId].new()
+    dep_a.push(DepId.Signal(sig_a))
+    let mut dep_b = Vec[DepId].new()
+    dep_b.push(DepId.Signal(sig_b))
+
+    let comp = rt.create_computed(dep_a.as_slice(), add_one) catch { assert(false); return }
+    assert_eq(rt.get_computed_i64(comp) catch { assert(false); return }, 11)
+    assert_eq(rt.subscriber_count(DepId.Signal(sig_a)), 1)
+    assert_eq(rt.subscriber_count(DepId.Signal(sig_b)), 0)
+
+    // Switch dynamically from sig_a to sig_b.
+    let _ = rt.set_computed_deps(comp, dep_b.as_slice()) catch { assert(false); return }
+    assert_eq(rt.subscriber_count(DepId.Signal(sig_a)), 0)
+    assert_eq(rt.subscriber_count(DepId.Signal(sig_b)), 1)
+    assert_eq(rt.get_computed_i64(comp) catch { assert(false); return }, 101)
+    let runs_after_switch = rt.computed_recompute_count(comp) catch { assert(false); return }
+
+    // Mutating stale sig_a must NOT trigger comp recomputation.
+    let _ = rt.set_signal_i64(sig_a, 999) catch { assert(false); return }
+    assert_eq(rt.get_computed_i64(comp) catch { assert(false); return }, 101)
+    assert_eq(rt.computed_recompute_count(comp) catch { assert(false); return }, runs_after_switch)
+
+    // Mutating active sig_b updates comp.
+    let _ = rt.set_signal_i64(sig_b, 200) catch { assert(false); return }
+    assert_eq(rt.get_computed_i64(comp) catch { assert(false); return }, 201)
+    assert_eq(rt.computed_recompute_count(comp) catch { assert(false); return }, runs_after_switch + 1)
+}
+
+@test
+fn test_state_runtime_cycle_detection_preserves_graph() {
+    let mut rt = StateRuntime.new()
+    let src = rt.create_signal_i64(5)
+    let mut d0 = Vec[DepId].new()
+    d0.push(DepId.Signal(src))
+
+    let c1 = rt.create_computed(d0.as_slice(), add_one) catch { assert(false); return }
+    let mut d1 = Vec[DepId].new()
+    d1.push(DepId.Computed(c1))
+    let c2 = rt.create_computed(d1.as_slice(), add_one) catch { assert(false); return }
+    let mut d2 = Vec[DepId].new()
+    d2.push(DepId.Computed(c2))
+    let c3 = rt.create_computed(d2.as_slice(), add_one) catch { assert(false); return }
+
+    assert_eq(rt.get_computed_i64(c3) catch { assert(false); return }, 8)
+
+    // Self-cycle rejected.
+    let self_res = rt.add_computed_dep(c1, DepId.Computed(c1))
+    assert(match self_res { Err(.CycleDetected) => true, _ => false })
+
+    // Indirect 3-node cycle c3 -> c1 rejected without corrupting existing edges.
+    let mut bad_deps = Vec[DepId].new()
+    bad_deps.push(DepId.Signal(src))
+    bad_deps.push(DepId.Computed(c3))
+    let indirect_res = rt.set_computed_deps(c1, bad_deps.as_slice())
+    assert(match indirect_res { Err(.CycleDetected) => true, _ => false })
+    assert_eq(rt.stats().cycle_errors, 2)
+
+    // Graph still propagates cleanly after rejected cycle attempts.
+    let _ = rt.set_signal_i64(src, 20) catch { assert(false); return }
+    assert_eq(rt.get_computed_i64(c3) catch { assert(false); return }, 23)
+}
+
+@test
+fn test_state_runtime_batch_consistency_and_mid_batch_pull() {
+    let mut rt = StateRuntime.new()
+    let s1 = rt.create_signal_i64(1)
+    let s2 = rt.create_signal_i64(2)
+    let mut pair = Vec[DepId].new()
+    pair.push(DepId.Signal(s1))
+    pair.push(DepId.Signal(s2))
+
+    let sum = rt.create_computed(pair.as_slice(), sum_two) catch { assert(false); return }
+    let zero = rt.create_computed(pair.as_slice(), const_zero) catch { assert(false); return }
+    let mut e_sum_deps = Vec[DepId].new()
+    e_sum_deps.push(DepId.Computed(sum))
+    let mut e_zero_deps = Vec[DepId].new()
+    e_zero_deps.push(DepId.Computed(zero))
+    let e_sum = rt.create_effect(e_sum_deps.as_slice(), None) catch { assert(false); return }
+    let e_zero = rt.create_effect(e_zero_deps.as_slice(), None) catch { assert(false); return }
+
+    assert_eq(rt.effect_run_count(e_sum) catch { assert(false); return }, 1)
+    assert_eq(rt.effect_run_count(e_zero) catch { assert(false); return }, 1)
+
+    // Nested batch: multiple writes + mid-batch pull of `sum` + outer commit flushes e_sum once, cuts off e_zero.
+    assert_eq(rt.begin_batch(), 1)
+    assert_eq(rt.begin_batch(), 2)
+    let _ = rt.set_signal_i64(s1, 10) catch { assert(false); return }
+    let _ = rt.set_signal_i64(s2, 20) catch { assert(false); return }
+    // Mid-batch pull evaluates `sum` to 30, leaving e_sum deferred until outer end_batch.
+    assert_eq(rt.get_computed_i64(sum) catch { assert(false); return }, 30)
+    assert_eq(rt.effect_run_count(e_sum) catch { assert(false); return }, 1)
+    assert_eq(rt.end_batch() catch { assert(false); return }, 0)
+    let _ = rt.set_signal_i64(s1, 100) catch { assert(false); return }
+    let flushed = rt.end_batch() catch { assert(false); return }
+
+    assert_eq(flushed, 1)
+    assert_eq(rt.get_computed_i64(sum) catch { assert(false); return }, 120)
+    assert_eq(rt.effect_run_count(e_sum) catch { assert(false); return }, 2)
+    // Equality cutoff: `zero` never changed value, so `e_zero` did not re-run.
+    assert_eq(rt.effect_run_count(e_zero) catch { assert(false); return }, 1)
+}
+
+@test
+fn test_state_runtime_scope_dispose_and_reuse() {
+    let mut rt = StateRuntime.new()
+    let mut cycle: i64 = 0
+    while cycle < 50 {
+        let mut scope = rt.create_scope(None) catch { assert(false); return }
+        let s = rt.create_signal_i64(cycle)
+        let mut d = Vec[DepId].new()
+        d.push(DepId.Signal(s))
+        let c = rt.create_computed(d.as_slice(), add_one) catch { assert(false); return }
+        let mut ed = Vec[DepId].new()
+        ed.push(DepId.Computed(c))
+        let e = rt.create_effect(ed.as_slice(), None) catch { assert(false); return }
+        let _ = scope.own_signal(mut rt, s) catch { assert(false); return }
+        let _ = scope.own_computed(mut rt, c) catch { assert(false); return }
+        let _ = scope.own_effect(mut rt, e) catch { assert(false); return }
+        let _ = scope.dispose(mut rt) catch { assert(false); return }
+        assert(match rt.get_signal_i64(s) { Err(.Disposed) => true, _ => false })
+        assert(match rt.get_computed_i64(c) { Err(.Disposed) => true, _ => false })
+        assert(match rt.effect_run_count(e) { Err(.Disposed) => true, _ => false })
+        cycle += 1
+    }
+    let st = rt.stats()
+    assert_eq(st.active_signals, 0)
+    assert_eq(st.active_computeds, 0)
+    assert_eq(st.active_effects, 0)
+    assert_eq(st.active_scopes, 0)
+}
+
+// --- ReactiveGraph FIFO guard dependency order (zombie-child prevention) & NaN cutoff ---
+
+struct ZombieCtx {
+    input: SignalHandle,
+    cond_memo: MemoHandle,
+    guarded_memo: MemoHandle,
+    guarded_runs: i64 = 0,
+}
+
+@no_suspend
+fn eval_cond_memo(track: TrackCtx, ctx: i64) -> bool {
+    let z = unsafe { ptr_load[ZombieCtx](ctx, 0) }
+    return (track.get_i64(z.input) ?? 0) > 0
+}
+
+@no_suspend
+fn eval_guarded_memo(track: TrackCtx, ctx: i64) -> i64 {
+    let mut z = unsafe { ptr_load[ZombieCtx](ctx, 0) }
+    z.guarded_runs += 1
+    unsafe { ptr_store[ZombieCtx](ctx, 0, z) }
+    return (track.get_i64(z.input) ?? 0) * 10
+}
+
+@no_suspend
+fn eval_outer_branch(track: TrackCtx, ctx: i64) -> i64 {
+    let z = unsafe { ptr_load[ZombieCtx](ctx, 0) }
+    if track.pull_memo_bool(z.cond_memo) ?? false {
+        return track.pull_memo(z.guarded_memo) ?? -1
+    }
+    return 0
+}
+
+@test
+fn test_reactive_graph_fifo_guard_prevents_zombie_eval() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            let mut g = write
+            let owner = g.push_owner()
+            let ctx = keel_typed_alloc_raw[ZombieCtx](1)
+            let input = g.create_i64(5)
+            let cond_memo = g.create_memo_bool(eval_cond_memo, ctx)
+            let guarded_memo = g.create_memo(eval_guarded_memo, ctx)
+            let outer = g.create_memo(eval_outer_branch, ctx)
+            unsafe {
+                ptr_store[ZombieCtx](ctx, 0, ZombieCtx {
+                    input: input,
+                    cond_memo: cond_memo,
+                    guarded_memo: guarded_memo,
+                })
+            }
+
+            // Initial pull: input=5 -> cond=true -> guarded runs once (returns 50).
+            assert_eq(g.refresh_memo(outer) ?? -1, 50)
+            assert_eq(unsafe { ptr_load[ZombieCtx](ctx, 0) }.guarded_runs, 1)
+
+            // Now set input = 0: cond_memo becomes false. Because outer's deps are
+            // checked in FIFO read order (cond_memo BEFORE guarded_memo), outer sees
+            // cond_memo changed, recomputes immediately, takes the else branch, and
+            // NEVER spuriously evaluates guarded_memo!
+            assert(g.set_i64(input, 0))
+            assert_eq(g.refresh_memo(outer) ?? -1, 0)
+            assert_eq(unsafe { ptr_load[ZombieCtx](ctx, 0) }.guarded_runs, 1)
+
+            assert(g.dispose_owner(owner))
+        })
+        graph.destroy()
+    }
+}
+
+@test
+fn test_reactive_graph_f64_nan_equality_cutoff() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            let mut g = write
+            let owner = g.push_owner()
+            let nan_val = 0.0 / 0.0
+            let sig = g.create_f64(1.0)
+            assert(g.set_f64(sig, nan_val))
+            // Setting NaN again must be treated as equal (no-op) so it cannot loop infinitely.
+            assert(!g.set_f64(sig, nan_val))
+            assert(g.dispose_owner(owner))
+        })
+        graph.destroy()
+    }
+}
+
+struct TestRow {
+    val: Lens[i64],
+}
+
+@test
+fn test_store_vec_o1_token_lookup_and_destroy() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            let sv = StoreVec[i64, TestRow].create(write)
+            let mut i: i64 = 1
+            while i <= 100 {
+                let v = i * 10
+                let _ = sv.append(write, i, |w: WriteCtx| TestRow { val: Lens[i64].create(w, v) })
+                i += 1
+            }
+            assert(sv.select(write, Some(77)))
+            assert_eq(sv.peek_selected_key(write) ?? -1, 77)
+
+            // Replace key 77: token updates and selection tracks the new token.
+            let _ = sv.replace(write, 77, |w: WriteCtx| TestRow { val: Lens[i64].create(w, 7777) })
+            assert_eq(sv.peek_selected_key(write) ?? -1, 77)
+
+            // Remove key 77: selection clears.
+            assert(sv.remove(write, 77))
+            assert(sv.peek_selected_key(write).is_none())
+
+            // Select another key, then destroy cleanly (releasing StoreVecState heap buffers).
+            assert(sv.select(write, Some(42)))
+            assert_eq(sv.peek_selected_key(write) ?? -1, 42)
+            sv.destroy(write)
+            assert(!sv.is_live(write))
+        })
+        graph.destroy()
+    }
+}
