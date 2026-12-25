@@ -1211,21 +1211,25 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     atlasOverflowCount: atlas?.overflowCount ?? 0, atlasEvictions: atlas?.evictionCount ?? 0 }
 }
 
-export function packInstancesToFloat32(instances) {
-  const out = new Float32Array(instances.length * SDF_INSTANCE_FLOATS)
+export function packInstancesToFloat32(instances, target = null) {
+  const needed = instances.length * SDF_INSTANCE_FLOATS
+  const useTarget = target instanceof Float32Array && target.length >= needed
+  const out = useTarget ? target : new Float32Array(needed)
   for (let i = 0; i < instances.length; i++) {
     const it = instances[i], b = i * SDF_INSTANCE_FLOATS
-    out.set(it.rect, b)
-    out.set(it.clip, b + 4)
-    out.set(it.color0, b + 8)
-    out.set(it.color1, b + 12)
-    out.set(it.params, b + 16)
-    out.set(it.uvRect, b + 20)
-    out.set(it.gradVec, b + 24)
-    out.set(it.extra, b + 28)
-    out.set(it.radii ?? [0, 0, 0, 0], b + 32)
+    const r = it.rect, cl = it.clip, c0 = it.color0, c1 = it.color1
+    const pa = it.params, uv = it.uvRect, gv = it.gradVec, ex = it.extra, rd = it.radii ?? Z4
+    out[b] = r[0]; out[b + 1] = r[1]; out[b + 2] = r[2]; out[b + 3] = r[3]
+    out[b + 4] = cl[0]; out[b + 5] = cl[1]; out[b + 6] = cl[2]; out[b + 7] = cl[3]
+    out[b + 8] = c0[0]; out[b + 9] = c0[1]; out[b + 10] = c0[2]; out[b + 11] = c0[3]
+    out[b + 12] = c1[0]; out[b + 13] = c1[1]; out[b + 14] = c1[2]; out[b + 15] = c1[3]
+    out[b + 16] = pa[0]; out[b + 17] = pa[1]; out[b + 18] = pa[2]; out[b + 19] = pa[3]
+    out[b + 20] = uv[0]; out[b + 21] = uv[1]; out[b + 22] = uv[2]; out[b + 23] = uv[3]
+    out[b + 24] = gv[0]; out[b + 25] = gv[1]; out[b + 26] = gv[2]; out[b + 27] = gv[3]
+    out[b + 28] = ex[0]; out[b + 29] = ex[1]; out[b + 30] = ex[2]; out[b + 31] = ex[3]
+    out[b + 32] = rd[0]; out[b + 33] = rd[1]; out[b + 34] = rd[2]; out[b + 35] = rd[3]
   }
-  return out
+  return useTarget ? out.subarray(0, needed) : out
 }
 
 export function packGradientStopsToFloat32(stops) {
@@ -2473,19 +2477,22 @@ export function createWebSurfaceManager(options = {}) {
           gradientStops = built.gradientStops
         }
         s.lastInstances = instances
-        const packed = packInstancesToFloat32(instances)
         if (instances.length > 0) {
           ensureInstanceBufferCapacity(gpu, instances.length)
+          const needed = instances.length * SDF_INSTANCE_FLOATS
+          if (!gpu.instanceScratch || gpu.instanceScratch.length < needed) {
+            gpu.instanceScratch = new Float32Array(Math.max(needed, gpu.instanceCapacity * SDF_INSTANCE_FLOATS))
+          }
+          const packed = packInstancesToFloat32(instances, gpu.instanceScratch)
           gpu.device.queue.writeBuffer(gpu.instanceBuffer, 0, packed)
         }
         ensureGradientStopBufferCapacity(gpu, gradientStops.length)
         if (gradientStops.length > 0) {
           gpu.device.queue.writeBuffer(gpu.gradStopBuffer, 0, packGradientStopsToFloat32(gradientStops))
         }
-        const globals = new Float32Array([
-          s.pixelWidth, s.pixelHeight, s.dpr, s.ringOriginYPx,
-          s.ringBandY0Px, s.ringBandY1Px, gpu.atlas.size, gpu.atlas.size,
-        ])
+        const globals = gpu.globalsScratch ?? (gpu.globalsScratch = new Float32Array(8))
+        globals[0] = s.pixelWidth; globals[1] = s.pixelHeight; globals[2] = s.dpr; globals[3] = s.ringOriginYPx
+        globals[4] = s.ringBandY0Px; globals[5] = s.ringBandY1Px; globals[6] = gpu.atlas.size; globals[7] = gpu.atlas.size
         gpu.device.queue.writeBuffer(gpu.globalsBuffer, 0, globals)
 
         const effectiveDamage = canRetainBacking ? damageRects : [fullViewportRect]
@@ -2847,34 +2854,50 @@ export function createWebSurfaceManager(options = {}) {
     web_pal_image_decode_async: (srcPtr, srcLen, isUrl) => {
       if (disposed) return WEB_PAL_ERR_STALE_HANDLE
       if (!memBridge) return WEB_PAL_ERR_UNSUPPORTED
-      const r = memBridge.readBytesCopy(srcPtr, srcLen)
-      if (!r.ok) return r.code
+      const BlobCtor = env?.Blob ?? globalThis.Blob
+      if (typeof env?.createImageBitmap !== 'function' || (!isUrl && typeof BlobCtor !== 'function') || (isUrl && typeof env?.fetch !== 'function')) {
+        return WEB_PAL_ERR_UNSUPPORTED
+      }
+      let p
+      if (isUrl) {
+        const r = memBridge.readUtf8(srcPtr, srcLen)
+        if (!r.ok) return r.code
+        if (!r.text) return WEB_PAL_ERR_INVALID_ARG
+        p = Promise.resolve().then(() => env.fetch(r.text)).then(resp => {
+          if (!resp || resp.ok === false) throw 0
+          return resp.blob()
+        }).then(blob => env.createImageBitmap(blob))
+      } else {
+        const r = memBridge.readBytesCopy(srcPtr, srcLen)
+        if (!r.ok) return r.code
+        if (!r.bytes || r.bytes.byteLength === 0) return WEB_PAL_ERR_INVALID_ARG
+        p = env.createImageBitmap(new BlobCtor([r.bytes]))
+      }
       const ticket = nextImageTicket++
       const rec = { status: WEB_PAL_PENDING, width: 0, height: 0, textureId: ticket, bitmap: null, destroyed: false }
       images.set(ticket, rec)
-      if (typeof env?.createImageBitmap === 'function' && typeof env?.Blob === 'function' && !isUrl) {
-        env.createImageBitmap(new env.Blob([r.bytes])).then(bmp => {
-          if (disposed || rec.destroyed || images.get(ticket) !== rec) {
-            safeClose(bmp)
-            return
-          }
-          rec.bitmap = bmp
-          rec.width = bmp.width >>> 0
-          rec.height = bmp.height >>> 0
-          rec.status = WEB_PAL_OK
-        }).catch(() => {
-          if (disposed || rec.destroyed || images.get(ticket) !== rec) return
-          rec.status = WEB_PAL_ERR_INVALID_ARG
-        })
-      } else {
+      p.then(bmp => {
+        if (disposed || rec.destroyed || images.get(ticket) !== rec) {
+          safeClose(bmp)
+          return
+        }
+        rec.bitmap = bmp
+        rec.width = bmp.width >>> 0
+        rec.height = bmp.height >>> 0
         rec.status = WEB_PAL_OK
-      }
+      }).catch(() => {
+        if (disposed || rec.destroyed || images.get(ticket) !== rec) return
+        rec.status = WEB_PAL_ERR_INVALID_ARG
+      })
       return ticket
     },
     web_pal_image_poll: (ticket, outMetaPtr, outMetaCap) => {
       const rec = images.get(ticket)
       if (!rec || rec.destroyed) return WEB_PAL_ERR_STALE_HANDLE
-      if (rec.status !== WEB_PAL_OK) return rec.status
+      if (rec.status !== WEB_PAL_OK) {
+        if (rec.status !== WEB_PAL_PENDING) images.delete(ticket)
+        return rec.status
+      }
       if (outMetaCap < 12) return WEB_PAL_ERR_OUT_OF_BOUNDS
       const sc = validateLinearSlice(memory, outMetaPtr, 12)
       if (!sc.ok) return sc.code
