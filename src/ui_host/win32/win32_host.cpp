@@ -224,7 +224,7 @@ text_inputs.erase(rid); replace_surface(rid, nullptr); nodes.erase(rid); } std::
 #ifdef _WIN32
 std::vector<NodeId> native_txt;
 #endif
-for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i); if (op.opcode == KOVA_MOUNT_REMOVE_NODE) continue; auto& nd = nodes[op.node_id]; if (op.opcode == KOVA_MOUNT_SET_COMPOSITE)
+for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i); if (op.opcode == KOVA_MOUNT_REMOVE_NODE || !kova_scene_contains(scene, op.node_id)) continue; auto& nd = nodes[op.node_id]; if (op.opcode == KOVA_MOUNT_SET_COMPOSITE)
 std::erase_if(transitions, [&](const Win32Transition& t) { return t.node_id == op.node_id; }); if (op.opcode == KOVA_MOUNT_SET_TEXT) { auto prep = batch.prepared_text(op.payload.text); if (kova_scene_is_node_editing(scene, op.node_id)) {
 deferred_prepared.insert_or_assign(op.node_id, std::move(prep)); } else { deferred_prepared.erase(op.node_id); sync_node_from_scene(op.node_id, nd, std::move(prep), true); ++frame.text_updates;
 #ifdef _WIN32

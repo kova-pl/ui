@@ -7,8 +7,11 @@
 namespace kova::ui_host::apple_common { namespace { using ui::Composite; using ui::Role; constexpr float Composite::* spring_fields[] = {
     &Composite::a, &Composite::b, &Composite::c, &Composite::d, &Composite::tx, &Composite::ty, &Composite::opacity,
 }; CGColorRef create_srgb_color(uint32_t rrggbbaa) CF_RETURNS_RETAINED { constexpr CGFloat s = 1.0 / 255.0; const auto c = host_rgba8(rrggbbaa);
-    const CGFloat comp[4] = {c.r * s, c.g * s, c.b * s, c.a * s}; CGColorSpaceRef sp = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGColorRef col = CGColorCreate(sp, comp); CGColorSpaceRelease(sp); return col; }
+    const CGFloat comp[4] = {c.r * s, c.g * s, c.b * s, c.a * s}; static CGColorSpaceRef sp = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return CGColorCreate(sp, comp); }
+std::vector<NSUInteger> build_b2u(std::string_view u8) { std::vector<NSUInteger> m(u8.size() + 1, NSNotFound); NSUInteger u16 = 0; size_t i = 0;
+    while (i < u8.size()) { m[i] = u16; const auto c = static_cast<uint8_t>(u8[i]); size_t st = c < 0x80 ? 1 : ((c & 0xe0) == 0xc0 ? 2 : ((c & 0xf0) == 0xe0 ? 3 : ((c & 0xf8) == 0xf0 ? 4 : 0))); if (st == 0 || i + st > u8.size()) { return m; } i += st; u16 += (st == 4 ? 2 : 1); } m[i] = u16; return m; }
+NSRange lookup_b2u(const std::vector<NSUInteger>& m, uint32_t b0, uint32_t b1) noexcept { if (b0 >= b1 || b1 >= m.size()) { return NSMakeRange(NSNotFound, 0); } const NSUInteger u0 = m[b0], u1 = m[b1]; return (u0 != NSNotFound && u1 != NSNotFound && u1 > u0) ? NSMakeRange(u0, u1 - u0) : NSMakeRange(NSNotFound, 0); }
 } // namespace
 NSString* copy_string(std::string_view text) { if (text.empty()) { return @""; }
     NSString* s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
@@ -55,7 +58,7 @@ CTFrameRef create_styled_text_frame(NSString* text, uint32_t token, CGFloat size
     NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName : (__bridge id)font,
                             (__bridge NSString*)kCTForegroundColorAttributeName : (__bridge id)color}; CFRelease(font);
     NSMutableAttributedString* at = [[NSMutableAttributedString alloc] initWithString:text attributes:attrs]; if (!spans.empty() && text.length > 0) {
-        const auto raw = utf8(text); for (const auto& s : spans) { const NSRange r = utf16_range_for_utf8_bytes(raw, s.byte_begin, s.byte_end);
+        const auto raw = utf8(text); const auto b2u = build_b2u(raw); for (const auto& s : spans) { const NSRange r = lookup_b2u(b2u, s.byte_begin, s.byte_end);
             if (r.location == NSNotFound || r.length == 0 || r.location + r.length > text.length) { continue; } if (s.color != 0) {
                 if (CGColorRef fg = create_srgb_color(s.color)) {
                     [at addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName value:(__bridge id)fg range:r]; CGColorRelease(fg); } }
@@ -67,20 +70,16 @@ CTFrameRef create_text_frame(NSString* text, uint32_t token, CGFloat size, CGCol
     return create_styled_text_frame(text, token, size, color, {}, bounds); }
 void draw_styled_text_frame(CGContextRef ctx, CTFrameRef frame, NSString* text, std::span<const ui::TextSpanRun> spans) {
     if (text.length > 0 && std::ranges::any_of(spans, [](const auto& s) { return (s.bg & 0xffu) != 0; })) {
-        const auto raw = utf8(text); CFArrayRef lines = CTFrameGetLines(frame); const CFIndex n = CFArrayGetCount(lines); if (n > 0) {
+        const auto raw = utf8(text); const auto b2u = build_b2u(raw); std::vector<std::pair<NSRange, uint32_t>> bgs;
+        for (const auto& s : spans) { if ((s.bg & 0xffu) == 0) { continue; } const NSRange r = lookup_b2u(b2u, s.byte_begin, s.byte_end); if (r.location != NSNotFound && r.length > 0) bgs.emplace_back(r, s.bg); }
+        CFArrayRef lines = CTFrameGetLines(frame); const CFIndex n = CFArrayGetCount(lines); if (n > 0 && !bgs.empty()) {
             std::vector<CGPoint> org(static_cast<size_t>(n)); CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), org.data());
-            for (CFIndex idx = 0; idx < n; ++idx) { auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, idx));
-                const CFRange lr = CTLineGetStringRange(line); if (lr.length <= 0) { continue; }
-                CGFloat asc = 0, desc = 0, lead = 0; (void)CTLineGetTypographicBounds(line, &asc, &desc, &lead);
-                const auto ls = static_cast<NSUInteger>(lr.location), le = ls + static_cast<NSUInteger>(lr.length); for (const auto& s : spans) {
-                    if ((s.bg & 0xffu) == 0) { continue; } const NSRange r = utf16_range_for_utf8_bytes(raw, s.byte_begin, s.byte_end);
-                    if (r.location == NSNotFound || r.length == 0) { continue; }
-                    const NSUInteger s0 = std::max(ls, r.location), s1 = std::min(le, r.location + r.length); if (s1 <= s0) { continue; }
-                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s0), nullptr);
-                    CGFloat x1 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s1), nullptr); if (x1 < x0) { std::swap(x0, x1); } if (x1 > x0) {
-                        if (CGColorRef bg = create_srgb_color(s.bg)) { CGContextSetFillColorWithColor(ctx, bg);
-                            CGContextFillRect(ctx, CGRectMake(org[static_cast<size_t>(idx)].x + x0,
-                                org[static_cast<size_t>(idx)].y - desc, x1 - x0, asc + desc)); CGColorRelease(bg); } } } } } } CTFrameDraw(frame, ctx); }
+            for (CFIndex idx = 0; idx < n; ++idx) { auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, idx)); const CFRange lr = CTLineGetStringRange(line); if (lr.length <= 0) { continue; }
+                CGFloat asc = 0, desc = 0, lead = 0; (void)CTLineGetTypographicBounds(line, &asc, &desc, &lead); const auto ls = static_cast<NSUInteger>(lr.location), le = ls + static_cast<NSUInteger>(lr.length);
+                for (const auto& [r, col] : bgs) { const NSUInteger s0 = std::max(ls, r.location), s1 = std::min(le, r.location + r.length); if (s1 <= s0) { continue; }
+                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s0), nullptr), x1 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s1), nullptr);
+                    if (x1 < x0) { std::swap(x0, x1); } if (x1 > x0) { if (CGColorRef bg = create_srgb_color(col)) { CGContextSetFillColorWithColor(ctx, bg);
+                        CGContextFillRect(ctx, CGRectMake(org[static_cast<size_t>(idx)].x + x0, org[static_cast<size_t>(idx)].y - desc, x1 - x0, asc + desc)); CGColorRelease(bg); } } } } } } CTFrameDraw(frame, ctx); }
 CGImageRef decode_image(std::span<const std::byte> enc) {
     if (enc.empty() || enc.size() > static_cast<size_t>(std::numeric_limits<CFIndex>::max())) { return nullptr; }
     auto data = CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(enc.data()), static_cast<CFIndex>(enc.size())); if (!data) { return nullptr; }
