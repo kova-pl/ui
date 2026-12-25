@@ -70,6 +70,20 @@ const RESIZE_HANDLE_OFFSET: u64 = 2000
 const CELL_NODE_OFFSET: u64 = 4000
 const MAX_COLUMNS_PER_GRID: i64 = 1000
 const MAX_VLIST_MATERIALIZED_ROWS: i64 = 1000000
+const MIN_VLIST_VIEWPORT_PX: f32 = 1.001
+
+@pure
+@no_suspend
+fn vlist_viewport_w(width: f32) -> f32 {
+    return if width > MIN_VLIST_VIEWPORT_PX { width } else { MIN_VLIST_VIEWPORT_PX }
+}
+
+@pure
+@no_suspend
+fn vlist_body_viewport_h(viewport_h: f32, header_height_px: f32) -> f32 {
+    let body_h_raw = viewport_h - header_height_px
+    return if body_h_raw > MIN_VLIST_VIEWPORT_PX { body_h_raw } else { MIN_VLIST_VIEWPORT_PX }
+}
 
 /// Tri-state column sort direction (`None -> Asc -> Desc -> None`).
 pub enum SortDirection {
@@ -360,8 +374,8 @@ impl KitDataGridV2 {
         let grid = DataGridState.create(move columns, cfg.viewport) catch {
             return Err(DataDenseError.InvalidConfig)
         }
-        let body_h_raw = grid.viewport.viewport_h - cfg.header_height_px
-        let body_h = if body_h_raw > 1.0 { body_h_raw } else { grid.viewport.viewport_h }
+        let vlist_w = vlist_viewport_w(grid.viewport.viewport_w)
+        let body_h = vlist_body_viewport_h(grid.viewport.viewport_h, cfg.header_height_px)
         let safe_overscan_rows = if grid.viewport.overscan_rows < 0 { 0 } else { grid.viewport.overscan_rows }
         let overscan_px = builtin.lossy_to[f32](safe_overscan_rows) * grid.viewport.row_height_px
         let initial_vlist_rows = if cfg.initial_row_count <= MAX_VLIST_MATERIALIZED_ROWS {
@@ -372,7 +386,7 @@ impl KitDataGridV2 {
         let vlist = VariableVirtualList.create(
             initial_vlist_rows,
             grid.viewport.row_height_px,
-            grid.viewport.viewport_w,
+            vlist_w,
             body_h,
             overscan_px,
             cfg.vlist_slot_cap,
@@ -384,7 +398,7 @@ impl KitDataGridV2 {
             bounds.push(ColumnResizeBounds {})
             i += 1
         }
-        return Ok(KitDataGridV2 {
+        let mut kit = KitDataGridV2 {
             root_node_id: cfg.root_node_id,
             header_height_px: cfg.header_height_px,
             resize_handle_width_px: cfg.resize_handle_width_px,
@@ -400,7 +414,14 @@ impl KitDataGridV2 {
             mounted_dynamic_ids: Vec[u64].new(),
             next_edit_seq: 0,
             edit_cancelled_out_of_bounds: false,
-        })
+        }
+        if kit.uses_vlist_scroll(cfg.initial_row_count) {
+            let synced_y = kit.vlist.scroll_y_f64()
+            kit.sync_grid_scroll_from_vlist(kit.grid.viewport.scroll_x, synced_y, cfg.initial_row_count)
+        } else {
+            kit.grid.scroll_to_f64(kit.grid.viewport.scroll_x, kit.grid.scroll_y_precise(), cfg.initial_row_count)
+        }
+        return Ok(move kit)
     }
 
     /// Releases underlying `VariableVirtualList` resources cleanly.
@@ -563,30 +584,54 @@ impl KitDataGridV2 {
                 self.edit_cancelled_out_of_bounds = true
             }
         }
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == effective_total {
+        if self.uses_vlist_scroll(effective_total) {
             if prev_vlist_len == 0 {
-                self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(pre_clamp_scroll_y))
+                let requested_y = if !is_finite_f64(pre_clamp_scroll_y) || pre_clamp_scroll_y < 0.0 {
+                    0.0
+                } else {
+                    pre_clamp_scroll_y
+                }
+                self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(requested_y))
             }
             let synced_y = self.vlist.scroll_y_f64()
-            if is_finite_f64(synced_y) {
-                let mut scroll_cap_rows = effective_total
-                let row_h = builtin.lossy_to[f64](self.grid.viewport.row_height_px)
-                let vp_h = builtin.lossy_to[f64](self.grid.viewport.viewport_h)
-                if is_finite_f64(row_h) && row_h > 0.0 && is_finite_f64(vp_h) && vp_h >= 0.0 {
-                    let needed_f64 = (synced_y + vp_h) / row_h
-                    if is_finite_f64(needed_f64) && needed_f64 > 0.0 {
-                        let needed_rows = builtin.lossy_to[i64](needed_f64) + 2
-                        if needed_rows > scroll_cap_rows {
-                            scroll_cap_rows = needed_rows
-                        }
-                    }
-                }
-                self.grid.scroll_to_f64(self.grid.viewport.scroll_x, synced_y, scroll_cap_rows)
-            }
+            self.sync_grid_scroll_from_vlist(self.grid.viewport.scroll_x, synced_y, effective_total)
         }
         if self.cell_drag.active {
             self.cell_drag.anchor = self.grid.selection.anchor
         }
+    }
+
+    @io
+    fn uses_vlist_scroll(self, total: i64) -> bool {
+        return !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total
+    }
+
+    fn vlist_scroll_cap_rows(self, synced_y: f64, total: i64) -> i64 {
+        let mut scroll_cap_rows = total
+        if !is_finite_f64(synced_y) || synced_y <= 0.0 {
+            return scroll_cap_rows
+        }
+        let row_h = builtin.lossy_to[f64](self.grid.viewport.row_height_px)
+        let vp_h = builtin.lossy_to[f64](self.grid.viewport.viewport_h)
+        if is_finite_f64(row_h) && row_h > 0.0 && is_finite_f64(vp_h) && vp_h >= 0.0 {
+            let needed_f64 = (synced_y + vp_h) / row_h
+            if !is_finite_f64(needed_f64) || needed_f64 >= 4503599627370496.0 {
+                return 9223372036854775807
+            }
+            if needed_f64 > 0.0 {
+                let needed_rows = builtin.lossy_to[i64](needed_f64) + 2
+                if needed_rows > scroll_cap_rows {
+                    scroll_cap_rows = needed_rows
+                }
+            }
+        }
+        return scroll_cap_rows
+    }
+
+    fn sync_grid_scroll_from_vlist(mut self, scroll_x: f32, synced_y: f64, total: i64) -> void {
+        let safe_y = if is_finite_f64(synced_y) && synced_y > 0.0 { synced_y } else { 0.0 }
+        let scroll_cap_rows = self.vlist_scroll_cap_rows(safe_y, total)
+        self.grid.scroll_to_f64(scroll_x, safe_y, scroll_cap_rows)
     }
 
     /// Scrolls both X and Y axes, keeping `DataGridState` and `VariableVirtualList` synchronized.
@@ -607,17 +652,15 @@ impl KitDataGridV2 {
                 0.0
             }
         }
-        let safe_y = if is_finite_f64(scroll_y) {
-            if scroll_y < 0.0 { 0.0 } else { scroll_y }
-        } else {
-            let cur_y = self.grid.scroll_y_precise()
-            if is_finite_f64(cur_y) && cur_y >= 0.0 { cur_y } else { 0.0 }
-        }
+        let requested_y = if !is_finite_f64(scroll_y) || scroll_y < 0.0 { 0.0 } else { scroll_y }
         let total = self.effective_row_count()
-        self.grid.scroll_to_f64(safe_x, safe_y, total)
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
-            self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(self.grid.scroll_y_precise()))
+        if self.uses_vlist_scroll(total) {
+            self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(requested_y))
+            let synced_y = self.vlist.scroll_y_f64()
+            self.sync_grid_scroll_from_vlist(safe_x, synced_y, total)
+            return
         }
+        self.grid.scroll_to_f64(safe_x, requested_y, total)
     }
 
     /// Applies vertical wheel scroll via `VariableVirtualList` and syncs `DataGridState.viewport.scroll_y`.
@@ -627,11 +670,9 @@ impl KitDataGridV2 {
             return self.grid.viewport.scroll_y
         }
         let total = self.effective_row_count()
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
+        if self.uses_vlist_scroll(total) {
             let next_y = self.vlist.scroll_by_wheel_f64(builtin.lossy_to[f64](delta_y))
-            if is_finite_f64(next_y) {
-                self.grid.scroll_to_f64(self.grid.viewport.scroll_x, next_y, total)
-            }
+            self.sync_grid_scroll_from_vlist(self.grid.viewport.scroll_x, next_y, total)
             return self.grid.viewport.scroll_y
         }
         let next_y = self.grid.scroll_y_precise() + builtin.lossy_to[f64](delta_y)
@@ -647,14 +688,13 @@ impl KitDataGridV2 {
         }
         self.grid.viewport.viewport_w = width
         self.grid.viewport.viewport_h = height
-        let body_h_raw = height - self.header_height_px
-        let body_h = if body_h_raw > 1.0 { body_h_raw } else { height }
+        let vlist_w = vlist_viewport_w(width)
+        let body_h = vlist_body_viewport_h(height, self.header_height_px)
+        self.vlist.resize_viewport(vlist_w, body_h)
         let total = self.effective_row_count()
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
-            self.vlist.resize_viewport(width, body_h)
+        if self.uses_vlist_scroll(total) {
             let synced_y = self.vlist.scroll_y_f64()
-            let next_y = if is_finite_f64(synced_y) { synced_y } else { self.grid.scroll_y_precise() }
-            self.grid.scroll_to_f64(self.grid.viewport.scroll_x, next_y, total)
+            self.sync_grid_scroll_from_vlist(self.grid.viewport.scroll_x, synced_y, total)
         } else {
             self.grid.scroll_to_f64(self.grid.viewport.scroll_x, self.grid.scroll_y_precise(), total)
         }
@@ -665,7 +705,7 @@ impl KitDataGridV2 {
     @io
     pub fn compute_visible_window(self) -> GridWindow2D {
         let total = self.effective_row_count()
-        let use_vlist = !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total
+        let use_vlist = self.uses_vlist_scroll(total)
         let raw_scroll_y = if use_vlist { self.vlist.scroll_y_f64() } else { self.grid.scroll_y_precise() }
         let scroll_y = if is_finite_f64(raw_scroll_y) && raw_scroll_y >= 0.0 { raw_scroll_y } else { 0.0 }
         let raw_total_h = if use_vlist {
@@ -1268,15 +1308,21 @@ impl KitDataGridV2 {
     }
 
     @io
-    fn clamp_state_to_projection(mut self) -> void {
+    fn clamp_state_to_projection(mut self, sync_vlist_from_grid: bool) -> void {
+        let pre_clamp_scroll_y = self.grid.scroll_y_precise()
         let total = self.effective_row_count()
         self.grid.clamp_to_row_count(total)
-        if !self.has_view_projection && self.vlist.len() > 0 && self.vlist.len() == total {
-            self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(self.grid.scroll_y_precise()))
-            let synced_y = self.vlist.scroll_y_f64()
-            if is_finite_f64(synced_y) {
-                self.grid.scroll_to_f64(self.grid.viewport.scroll_x, synced_y, total)
+        if self.uses_vlist_scroll(total) {
+            if sync_vlist_from_grid {
+                let requested_y = if !is_finite_f64(pre_clamp_scroll_y) || pre_clamp_scroll_y < 0.0 {
+                    0.0
+                } else {
+                    pre_clamp_scroll_y
+                }
+                self.vlist.set_anchor_mode_f64(ScrollAnchorModeF64.FreeScroll(requested_y))
             }
+            let synced_y = self.vlist.scroll_y_f64()
+            self.sync_grid_scroll_from_vlist(self.grid.viewport.scroll_x, synced_y, total)
         }
         if self.cell_drag.active {
             self.cell_drag.anchor = self.grid.selection.anchor
@@ -1297,7 +1343,7 @@ impl KitDataGridV2 {
         self.edit_cancelled_out_of_bounds = false
         self.view_row_map = self.compute_view_row_indices(mut store, candidate_rows)
         self.has_view_projection = true
-        self.clamp_state_to_projection()
+        self.clamp_state_to_projection(false)
         return self.view_row_map.len()
     }
 
@@ -1305,13 +1351,14 @@ impl KitDataGridV2 {
     /// Cancels any active inline edit before clearing and clamps selection/scroll to valid bounds.
     @io
     pub fn clear_view_projection(mut self) -> void {
+        let was_projected = self.has_view_projection
         if self.grid.editing {
             self.grid.cancel_edit()
         }
         self.edit_cancelled_out_of_bounds = false
         self.view_row_map.clear()
         self.has_view_projection = false
-        self.clamp_state_to_projection()
+        self.clamp_state_to_projection(was_projected)
     }
 
     // =========================================================================
