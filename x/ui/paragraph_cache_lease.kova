@@ -174,6 +174,7 @@ pub struct ParagraphLeaseCache {
     retained_cap: i64,
     ring_cap: i64,
     max_retained_lease_bytes: i64,
+    committed_leased_bytes: i64,
     destroyed: bool,
     lru_clock: u64,
     next_lease_serial: u64,
@@ -213,6 +214,7 @@ impl ParagraphLeaseCache {
             retained_cap: retained_cap,
             ring_cap: ring_cap,
             max_retained_lease_bytes: max_retained_lease_bytes,
+            committed_leased_bytes: 0,
             destroyed: false,
             lru_clock: 0,
             next_lease_serial: 1,
@@ -435,8 +437,8 @@ impl ParagraphLeaseCache {
 
     /// **Mode B — Explicit Cross-Frame Lease**:
     /// Pins external usage right on a live, non-detached paragraph across frames (e.g., async paint
-    /// or compositor upload). Enforces `max_retained_lease_bytes` against currently retained
-    /// detached-lease bytes plus the requested paragraph footprint.
+    /// or compositor upload). Enforces `max_retained_lease_bytes` against `committed_leased_bytes`
+    /// (total bytes committed across all active leases) plus the requested paragraph footprint.
     pub fn acquire_lease(
         mut self,
         pid: ParagraphId,
@@ -447,33 +449,45 @@ impl ParagraphLeaseCache {
         }
         self.telemetry.handle_checks = self.telemetry.handle_checks + 1
         let mut footprint: i64 = 0
-        let check = self.store.read(pid.entity, |rec: ParagraphSlotRecord| -> Result[i64, ParagraphLeaseError] {
+        let mut cur_active_leases: i64 = 0
+        let check = self.store.read(pid.entity, |rec: ParagraphSlotRecord| -> Result[(i64, i64), ParagraphLeaseError] {
             if rec.detached_from_cache {
                 return Err(ParagraphLeaseError.StaleParagraphId)
             }
-            return Ok(rec.byte_footprint)
+            return Ok((rec.byte_footprint, rec.active_leases))
         })
         match check {
-            Ok(Ok(fp)) => { footprint = fp },
+            Ok(Ok((fp, active_now))) => {
+                footprint = fp
+                cur_active_leases = active_now
+            },
             _ => {
                 self.telemetry.stale_id_rejections = self.telemetry.stale_id_rejections + 1
                 return Err(ParagraphLeaseError.StaleParagraphId)
             },
         }
 
-        // Enforce retained lease byte budget before issuing a new cross-frame lease.
-        if self.telemetry.retained_lease_bytes + footprint > self.max_retained_lease_bytes {
+        // Enforce committed lease byte budget on the 0 -> 1 active lease edge.
+        // Additional leases on an already-leased paragraph share the same physical storage.
+        // Compare via subtraction using invariant `0 <= committed_leased_bytes <= max_retained_lease_bytes`
+        // so large `footprint` values cannot overflow signed `i64` addition.
+        if cur_active_leases == 0 && footprint > self.max_retained_lease_bytes - self.committed_leased_bytes {
             self.telemetry.lease_budget_rejections = self.telemetry.lease_budget_rejections + 1
             return Err(ParagraphLeaseError.LeaseBudgetExceeded {
                 requested_bytes: footprint,
-                retained_bytes: self.telemetry.retained_lease_bytes,
+                retained_bytes: self.committed_leased_bytes,
                 budget_bytes: self.max_retained_lease_bytes,
             })
         }
 
-        self.store.modify(pid.entity, |mut rec| -> void {
+        let became_leased = self.store.modify(pid.entity, |mut rec| -> bool {
+            let was_zero = rec.active_leases == 0
             rec.active_leases = rec.active_leases + 1
+            return was_zero
         }) catch { return Err(ParagraphLeaseError.StaleParagraphId) }
+        if became_leased {
+            self.committed_leased_bytes = self.committed_leased_bytes + footprint
+        }
         let serial = self.next_lease_serial
         self.next_lease_serial = self.next_lease_serial + 1
         self.leases.push(ActiveLeaseRecord {
@@ -563,12 +577,23 @@ impl ParagraphLeaseCache {
         self.telemetry.active_leases = self.leases.len()
         self.telemetry.lease_releases = self.telemetry.lease_releases + 1
 
-        let should_free_now = self.store.modify(token.paragraph_id.entity, |mut rec| -> bool {
+        let (should_free_now, dropped_to_zero, released_footprint) = self.store.modify(token.paragraph_id.entity, |mut rec| -> (bool, bool, i64) {
+            let mut went_zero = false
             if rec.active_leases > 0 {
                 rec.active_leases = rec.active_leases - 1
+                if rec.active_leases == 0 {
+                    went_zero = true
+                }
             }
-            return rec.detached_from_cache && rec.active_leases == 0
+            return (rec.detached_from_cache && rec.active_leases == 0, went_zero, rec.byte_footprint)
         }) catch { return Err(ParagraphLeaseError.StaleLeaseToken) }
+        if dropped_to_zero {
+            if self.committed_leased_bytes >= released_footprint {
+                self.committed_leased_bytes = self.committed_leased_bytes - released_footprint
+            } else {
+                self.committed_leased_bytes = 0
+            }
+        }
         if should_free_now {
             if let Some(removed) = self.store.remove(token.paragraph_id.entity) {
                 self.telemetry.physical_frees = self.telemetry.physical_frees + 1

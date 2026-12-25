@@ -12,6 +12,7 @@
 //!    `RenderTape` with zero per-child offscreen pixel buffers.
 package main
 
+import std.collections.{Vec}
 import x.infra.render.tape.{
     OP_FILL_COLOR,
     OP_TRANSLATE,
@@ -437,8 +438,124 @@ fn verify_compound_slot_atomicity_regressions() -> void {
     arena.destroy()
 }
 
+fn verify_no_tombstone_leak_and_o1_churn_aba() -> void {
+    let arena = RetainedRecordingArena.create()
+    let base_r = SurfaceRect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+    let mut placements = Vec[SubtreePlacement].with_capacity(64)
+    let mut first_slot = VersionedPaintSlot {}
+    let mut last_slot = VersionedPaintSlot {}
+
+    // Mount N = 64 long-lived active subtrees (keys 1..=64).
+    let mut i: i64 = 0
+    while i < 64 {
+        let key: u64 = builtin.to[u64](i + 1)
+        let mut p = Painter.create(100.0, 40.0) catch { assert(false); return }
+        let s = p.alloc_slot(1.0) catch { assert(false); return }
+        p.draw_rect(base_r, Paint.fill(0x336699ff))
+        let rec = p.finish() catch { assert(false); return }
+        let g = arena.commit_subtree(key, move rec)
+        assert_msg(g == 1, "RR_CHURN_INIT_G1")
+        let vs = arena.bind_scalar_slot(key, s, base_r) catch { assert(false); return }
+        if i == 0 { first_slot = vs }
+        if i == 63 { last_slot = vs }
+        placements.push(SubtreePlacement {
+            subtree_key: key,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            clip_rect: None,
+        })
+        i = i + 1
+    }
+
+    // Churn T = 10,000 monotonically increasing subtree keys (commit + remove).
+    let mut stale_churn_slot = VersionedPaintSlot {}
+    let mut t: i64 = 0
+    while t < 10000 {
+        let k: u64 = builtin.to[u64](10000 + t)
+        let mut pt = Painter.create(20.0, 20.0) catch { assert(false); return }
+        let st = pt.alloc_slot(0.5) catch { assert(false); return }
+        pt.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, Paint.fill(0xffffffff))
+        let rect = pt.finish() catch { assert(false); return }
+        let g_t = arena.commit_subtree(k, move rect)
+        if t == 0 {
+            stale_churn_slot = arena.bind_scalar_slot(k, st, base_r) catch { assert(false); return }
+            assert_msg(g_t == 1, "RR_CHURN_FIRST_TEMP_G1")
+        }
+        assert_msg(arena.remove_subtree(k), "RR_CHURN_REMOVE_OK")
+        t = t + 1
+    }
+
+    // Active subtrees must remain strictly 64 (no permanent tombstones retained).
+    assert_msg(arena.stats().active_subtrees == 64, "RR_CHURN_ACTIVE_EXACT_64")
+    assert_msg(arena.mutate_scalar_slot(first_slot, 2.5).is_ok(), "RR_CHURN_FIRST_SLOT_LIVE")
+    assert_msg(arena.mutate_scalar_slot(last_slot, 3.5).is_ok(), "RR_CHURN_LAST_SLOT_LIVE")
+    let mut tape = arena.compose_shared_surface_tape(placements.as_slice()) catch { assert(false); return }
+    assert_msg(tape.len() > 0, "RR_CHURN_COMPOSE_64_OK")
+    tape.drop()
+
+    // Non-tail swap-remove regression (`idx == 0 < last_idx == 63`):
+    // Removing key 1 relocates tail key 64 into idx 0 and updates `key_to_idx`.
+    assert_msg(arena.remove_subtree(1), "RR_SWAP_REMOVE_HEAD_OK")
+    assert_msg(!arena.remove_subtree(1), "RR_SWAP_REMOVE_HEAD_DOUBLE_FALSE")
+    assert_msg(arena.stats().active_subtrees == 63, "RR_SWAP_REMOVE_ACTIVE_63")
+    assert_msg(!arena.has_subtree(1), "RR_SWAP_REMOVE_HEAD_ABSENT")
+    assert_msg(arena.mutate_scalar_slot(first_slot, 9.0).is_err(), "RR_SWAP_REMOVE_FIRST_SLOT_REJECTED")
+
+    // Relocated tail key 64 must remain fully accessible via generation, slot mutation, and compose.
+    assert_msg((arena.subtree_generation(64) ?? 0) == 1, "RR_SWAP_REMOVE_MOVED_TAIL_GEN_1")
+    assert_msg(arena.mutate_scalar_slot(last_slot, 4.5).is_ok(), "RR_SWAP_REMOVE_MOVED_TAIL_SLOT_LIVE")
+    let mut moved_place = Vec[SubtreePlacement].with_capacity(1)
+    moved_place.push(SubtreePlacement {
+        subtree_key: 64,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        clip_rect: None,
+    })
+    let mut moved_tape = arena.compose_shared_surface_tape(moved_place.as_slice()) catch { assert(false); return }
+    assert_msg(moved_tape.len() > 0, "RR_SWAP_REMOVE_MOVED_TAIL_COMPOSE_OK")
+    moved_tape.drop()
+    moved_place.drop()
+
+    // Re-mounting key 1 must advance generation and keep rejecting stale `first_slot` (ABA guard).
+    let mut p1_re = Painter.create(100.0, 40.0) catch { assert(false); return }
+    let _ = p1_re.alloc_slot(1.0) catch { assert(false); return }
+    p1_re.draw_rect(base_r, Paint.fill(0x336699ff))
+    let rec1_re = p1_re.finish() catch { assert(false); return }
+    let g1_remount = arena.commit_subtree(1, move rec1_re)
+    assert_msg(g1_remount > 1, "RR_SWAP_REMOVE_HEAD_REMOUNT_GEN_ADVANCES")
+    let stale_first_res = arena.mutate_scalar_slot(first_slot, 9.5)
+    let is_first_stale = match stale_first_res {
+        Err(RetainedRecordingError.StaleSlotGeneration(_, _, _)) => true,
+        _ => false,
+    }
+    assert_msg(is_first_stale, "RR_SWAP_REMOVE_HEAD_REMOUNT_REJECTS_STALE_SLOT")
+
+    // Removing the relocated key 64 (now at idx 0 < last_idx) must succeed once and invalidate `last_slot`.
+    assert_msg(arena.remove_subtree(64), "RR_SWAP_REMOVE_MOVED_TAIL_REMOVE_OK")
+    assert_msg(!arena.remove_subtree(64), "RR_SWAP_REMOVE_MOVED_TAIL_DOUBLE_FALSE")
+    assert_msg(!arena.has_subtree(64), "RR_SWAP_REMOVE_MOVED_TAIL_ABSENT")
+    assert_msg(arena.mutate_scalar_slot(last_slot, 5.5).is_err(), "RR_SWAP_REMOVE_MOVED_TAIL_SLOT_REJECTED")
+
+    // Re-mounting previously retired key 10000 must strictly advance generation and reject stale slot.
+    let mut pr = Painter.create(20.0, 20.0) catch { assert(false); return }
+    let _ = pr.alloc_slot(0.9) catch { assert(false); return }
+    let rec_r = pr.finish() catch { assert(false); return }
+    let g_remount = arena.commit_subtree(10000, move rec_r)
+    assert_msg(g_remount > 10000, "RR_CHURN_REMOUNT_GEN_STRICTLY_ADVANCES")
+    let stale_res = arena.mutate_scalar_slot(stale_churn_slot, 1.0)
+    let is_stale_gen = match stale_res {
+        Err(RetainedRecordingError.StaleSlotGeneration(_, _, _)) => true,
+        _ => false,
+    }
+    assert_msg(is_stale_gen, "RR_CHURN_REMOUNT_REJECTS_STALE_SLOT")
+
+    placements.drop()
+    arena.destroy()
+}
+
 fn main() -> void {
     verify_retained_recording_and_slot_generations()
+    verify_no_tombstone_leak_and_o1_churn_aba()
     verify_compound_slot_atomicity_regressions()
     println("retained_recording_and_paintslot_gen PASS (KOV-1684)")
 }
