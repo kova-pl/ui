@@ -72,20 +72,28 @@ impl[J] DeferredArgCell[J] {
     }
 }
 
+struct PendingSlotState[T] {
+    launcher: Option[DeferredLauncher[T]] = None,
+    cleanup: Option[@no_suspend fn() -> void] = None,
+    has_arg: Option[@no_suspend fn() -> bool] = None,
+    fence: bool = false,
+    submit_gen: u64 = 0,
+}
+
+struct HostRefreshState {
+    closing: bool = false,
+    queued: i64 = 0,
+    unfenced: i64 = 0,
+}
+
 /// A read/write state and its single request key. Never sent to a worker.
 @thread_bound
 pub struct Refresh[T] {
     scope: UiScope,
     id: ControllerId,
     pub state: State[T],
-    pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]],
-    pending_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]],
-    pending_has_arg: UnsafeCell[Option[@no_suspend fn() -> bool]],
-    pending_fence: UnsafeCell[bool],
-    submit_gen: UnsafeCell[u64],
-    host_closing: UnsafeCell[bool],
-    host_queued: UnsafeCell[i64],
-    host_unfenced: UnsafeCell[i64],
+    pending: UnsafeCell[PendingSlotState[T]],
+    host_state: UnsafeCell[HostRefreshState],
 }
 
 /// Copyable UI-thread submission trigger bound to a concrete `OwnerJob` type.
@@ -104,28 +112,31 @@ impl[T: Send] Refresh[T] {
     @no_suspend
     @io
     pub fn is_open(self) -> bool {
-        return !self.host_closing.get() && self.scope.is_open()
+        return !self.host_state.get().closing && self.scope.is_open()
     }
 
     @no_suspend
     pub fn has_pending_submit(self) -> bool {
-        return self.pending_launcher.get().is_some()
+        return self.pending.get().launcher.is_some()
     }
 
     @no_suspend
     fn clear_pending_arg(self) -> void {
-        if let Some(cleanup) = self.pending_cleanup.get() {
-            self.pending_cleanup.set(None)
-            self.pending_has_arg.set(None)
+        let mut st = self.pending.get()
+        if let Some(cleanup) = st.cleanup {
+            st.cleanup = None
+            st.has_arg = None
+            self.pending.set(st)
             cleanup()
             return
         }
-        self.pending_has_arg.set(None)
+        st.has_arg = None
+        self.pending.set(st)
     }
 
     @no_suspend
     fn has_pending_arg(self) -> bool {
-        if let Some(check) = self.pending_has_arg.get() {
+        if let Some(check) = self.pending.get().has_arg {
             return check()
         }
         return false
@@ -201,12 +212,12 @@ impl[T: Send] Refresh[T] {
             return arg.is_some()
         }
         let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
-            let gen_before = target.submit_gen.get()
+            let gen_before = target.pending.get().submit_gen
             let Some(move job) = arg.take() else { return false }
             return match launch(tasks, replies, move job) {
                 Ok(_) => true,
                 Err(move retry_job) => {
-                    if target.submit_gen.get() == gen_before && !arg.is_some() {
+                    if target.pending.get().submit_gen == gen_before && !arg.is_some() {
                         let prev = arg.set(move retry_job)
                         if let Some(move old_job) = move prev {}
                     }
@@ -232,26 +243,30 @@ impl EventCtx {
     @no_suspend
     @io
     pub fn run_latest_refresh[J, T: Bindable + Send](self, trigger: RefreshTrigger[J, T], move job: J) -> bool {
-        if trigger.target.host_closing.get() { return false }
+        if trigger.target.host_state.get().closing { return false }
         if self.get(trigger.target.state).is_none() { return false }
-        while trigger.target.pending_cleanup.get().is_some() {
+        while trigger.target.pending.get().cleanup.is_some() {
             trigger.target.clear_pending_arg()
         }
-        if trigger.target.host_closing.get() { return false }
+        if trigger.target.host_state.get().closing { return false }
         if self.get(trigger.target.state).is_none() { return false }
         let prev = trigger.arg.set(move job)
         if let Some(move old_job) = move prev {}
-        if trigger.target.pending_launcher.get().is_none() {
-            trigger.target.host_queued.set(trigger.target.host_queued.get() + 1)
+        let mut st = trigger.target.pending.get()
+        let mut hs = trigger.target.host_state.get()
+        if st.launcher.is_none() {
+            hs.queued += 1
         }
-        if !trigger.target.pending_fence.get() {
-            trigger.target.pending_fence.set(true)
-            trigger.target.host_unfenced.set(trigger.target.host_unfenced.get() + 1)
+        if !st.fence {
+            st.fence = true
+            hs.unfenced += 1
         }
-        trigger.target.submit_gen.set(trigger.target.submit_gen.get() + 1)
-        trigger.target.pending_launcher.set(Some(trigger.launcher))
-        trigger.target.pending_cleanup.set(Some(trigger.clear_arg))
-        trigger.target.pending_has_arg.set(Some(trigger.has_arg))
+        trigger.target.host_state.set(hs)
+        st.submit_gen += 1
+        st.launcher = Some(trigger.launcher)
+        st.cleanup = Some(trigger.clear_arg)
+        st.has_arg = Some(trigger.has_arg)
+        trigger.target.pending.set(st)
         return true
     }
 }
@@ -273,9 +288,7 @@ pub struct RefreshHost[T] {
     fence_cursor: i64,
     drain_cursor: i64,
     closing: bool,
-    closing_flag: UnsafeCell[bool],
-    queued_count: UnsafeCell[i64],
-    unfenced_count: UnsafeCell[i64],
+    host_state: UnsafeCell[HostRefreshState],
 }
 
 impl[T: Bindable + Send + Copy] RefreshHost[T] {
@@ -288,9 +301,7 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             fence_cursor: 0,
             drain_cursor: 0,
             closing: false,
-            closing_flag: UnsafeCell[bool].new(false),
-            queued_count: UnsafeCell[i64].new(0),
-            unfenced_count: UnsafeCell[i64].new(0),
+            host_state: UnsafeCell[HostRefreshState].new(HostRefreshState {}),
         }
     }
 
@@ -303,14 +314,8 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             scope: scope,
             id: id,
             state: state,
-            pending_launcher: UnsafeCell[Option[DeferredLauncher[T]]].new(None),
-            pending_cleanup: UnsafeCell[Option[@no_suspend fn() -> void]].new(None),
-            pending_has_arg: UnsafeCell[Option[@no_suspend fn() -> bool]].new(None),
-            pending_fence: UnsafeCell[bool].new(false),
-            submit_gen: UnsafeCell[u64].new(0),
-            host_closing: self.closing_flag,
-            host_queued: self.queued_count,
-            host_unfenced: self.unfenced_count,
+            pending: UnsafeCell[PendingSlotState[T]].new(PendingSlotState[T] {}),
+            host_state: self.host_state,
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
@@ -320,10 +325,15 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
 
     @no_suspend
     fn clear_fence(self, target: Refresh[T]) -> bool {
-        if target.pending_fence.get() {
-            target.pending_fence.set(false)
-            let u = self.unfenced_count.get()
-            if u > 0 { self.unfenced_count.set(u - 1) }
+        let mut st = target.pending.get()
+        if st.fence {
+            st.fence = false
+            target.pending.set(st)
+            let mut hs = self.host_state.get()
+            if hs.unfenced > 0 {
+                hs.unfenced -= 1
+                self.host_state.set(hs)
+            }
             return true
         }
         return false
@@ -333,11 +343,19 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     fn clear_deferred(self, target: Refresh[T]) -> bool {
         let _ = self.clear_fence(target)
         target.clear_pending_arg()
-        target.submit_gen.set(target.submit_gen.get() + 1)
-        if target.pending_launcher.get().is_some() {
-            target.pending_launcher.set(None)
-            let q = self.queued_count.get()
-            if q > 0 { self.queued_count.set(q - 1) }
+        let mut st = target.pending.get()
+        st.submit_gen += 1
+        let had_launcher = st.launcher.is_some()
+        if had_launcher {
+            st.launcher = None
+        }
+        target.pending.set(st)
+        if had_launcher {
+            let mut hs = self.host_state.get()
+            if hs.queued > 0 {
+                hs.queued -= 1
+                self.host_state.set(hs)
+            }
             return true
         }
         return false
@@ -372,15 +390,15 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     @io
     fn fence_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
-        if count == 0 || budget <= 0 || self.unfenced_count.get() <= 0 { return 0 }
+        if count == 0 || budget <= 0 || self.host_state.get().unfenced <= 0 { return 0 }
         let mut scanned: i64 = 0
         let mut fenced: i64 = 0
-        while scanned < count && fenced < budget && self.unfenced_count.get() > 0 {
+        while scanned < count && fenced < budget && self.host_state.get().unfenced > 0 {
             let index = self.fence_cursor
             self.fence_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
             let Some(target) = self.target(index) else { continue }
-            if !target.pending_fence.get() { continue }
+            if !target.pending.get().fence { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 fenced += 1
@@ -396,10 +414,10 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     @io
     fn drain_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
-        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        if count == 0 || budget <= 0 || self.host_state.get().queued <= 0 { return 0 }
         let mut scanned: i64 = 0
         let mut launched: i64 = 0
-        while scanned < count && launched < budget && self.queued_count.get() > 0 {
+        while scanned < count && launched < budget && self.host_state.get().queued > 0 {
             if self.jobs.pending() >= self.jobs.capacity() {
                 break
             }
@@ -407,23 +425,24 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
             let Some(target) = self.target(index) else { continue }
-            let Some(launcher) = target.pending_launcher.get() else { continue }
-            if target.pending_fence.get() { continue }
+            let st = target.pending.get()
+            let Some(launcher) = st.launcher else { continue }
+            if st.fence { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 continue
             }
-            let gen_before = target.submit_gen.get()
+            let gen_before = st.submit_gen
             if self.jobs.run_latest_launcher(target.id, launcher) {
                 if self.closing || !target.scope.is_open() {
                     self.retire(index, target.id)
-                } else if target.submit_gen.get() == gen_before {
+                } else if target.pending.get().submit_gen == gen_before {
                     let _ = self.clear_deferred(target)
                 }
                 launched += 1
             } else if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
-            } else if target.submit_gen.get() == gen_before && !target.has_pending_arg() {
+            } else if target.pending.get().submit_gen == gen_before && !target.has_pending_arg() {
                 let _ = self.clear_deferred(target)
             }
         }
@@ -477,7 +496,7 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
             }
         }
         let _ = self.fence_deferred(budget)
-        if self.unfenced_count.get() > 0 {
+        if self.host_state.get().unfenced > 0 {
             return 0
         }
         return self.drain_deferred(budget)
@@ -485,13 +504,13 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
 
     @io
     fn dispatch_replies(mut self, budget: i64) -> i64 {
-        if self.unfenced_count.get() > 0 {
+        if self.host_state.get().unfenced > 0 {
             return 0
         }
         let limit = self.jobs.pending()
         let mut visited = 0
         let mut applied = 0
-        while visited < limit && visited < budget && self.unfenced_count.get() == 0 {
+        while visited < limit && visited < budget && self.host_state.get().unfenced == 0 {
             visited += 1
             let Some(id) = self.jobs.visit() else { continue }
             let index = builtin.lossy_to[i64](id.index())
@@ -517,10 +536,11 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     }
 
     pub fn pending(self) -> i64 { return self.jobs.pending() }
-    pub fn queued(self) -> i64 { return self.queued_count.get() }
+    pub fn queued(self) -> i64 { return self.host_state.get().queued }
     pub fn discarded(self) -> i64 { return self.jobs.discarded() }
     pub fn has_work(self) -> bool {
-        return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
+        let hs = self.host_state.get()
+        return self.jobs.pending() > 0 || hs.queued > 0 || hs.unfenced > 0
     }
 
     /// Stop admission, clear deferred submissions, retire every target and drain
@@ -529,12 +549,13 @@ impl[T: Bindable + Send + Copy] RefreshHost[T] {
     pub fn shutdown(mut self, timeout_ns: i64) -> bool {
         if !self.closing {
             self.closing = true
-            self.closing_flag.set(true)
+            let mut hs = self.host_state.get()
+            hs.closing = true
+            self.host_state.set(hs)
             for index in 0..self.slots.len() {
                 if let Some(target) = self.target(index) { self.retire(index, target.id) }
             }
-            self.queued_count.set(0)
-            self.unfenced_count.set(0)
+            self.host_state.set(HostRefreshState { closing: true, queued: 0, unfenced: 0 })
         }
         return self.jobs.settle(timeout_ns)
     }
