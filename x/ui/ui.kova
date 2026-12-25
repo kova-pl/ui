@@ -5,7 +5,7 @@ package x.ui
 import std.collections.{HashMap}
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{SlotKey, SlotMap, Vec}
-import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, PinnedBuffer, UnsafeCell}
 import reactive_graph
 import x.ui.effects.{io}
 import x.app.scope.{ChangeMeta}
@@ -1396,6 +1396,58 @@ struct NodeQueue {
     ends: UnsafeCell[QueueEnds],
 }
 
+struct BoxPool {
+    storage: CollectionCell[SlotMap[PinnedBuffer[u8]]],
+}
+
+impl BoxPool {
+    fn alloc_in(arena: ArenaMgr) -> BoxPool {
+        return BoxPool {
+            storage: CollectionCell[SlotMap[PinnedBuffer[u8]]].new(arena, SlotMap[PinnedBuffer[u8]].new()),
+        }
+    }
+
+    @no_suspend
+    fn insert(self, move buf: PinnedBuffer[u8]) -> SlotKey {
+        let mut lease = self.storage.borrow()
+        return lease.items.insert(move buf)
+    }
+
+    @no_suspend
+    fn contains_key(self, key: SlotKey) -> bool {
+        let lease = self.storage.borrow()
+        return lease.items.contains_key(key)
+    }
+
+    @no_suspend
+    fn remove(self, key: SlotKey) -> Option[PinnedBuffer[u8]] {
+        let mut lease = self.storage.borrow()
+        return lease.items.remove(key)
+    }
+
+    fn destroy(self) -> void {
+        self.storage.destroy()
+    }
+}
+
+struct OwnerCleanupBox[T] {
+    state: T,
+    cleanup: @no_suspend fn(T) -> void,
+}
+
+struct PendingOwnerCleanup {
+    run: @no_suspend fn(u64) -> void,
+    ctx: u64,
+    box_key: SlotKey,
+}
+
+@no_suspend
+fn run_typed_owner_cleanup[T](address: u64) -> void {
+    let entry = unsafe { *ptr.from_addr[*mut OwnerCleanupBox[T]](builtin.to[usize](address)) }
+    let run = entry.cleanup
+    run(entry.state)
+}
+
 struct OwnerScope {
     parent: i32 = -1,
     generation: u32 = 0,
@@ -1405,6 +1457,9 @@ struct OwnerScope {
     disposed: bool = false,
     prev_sibling: i32 = -1,
     payload: u64 = 0,
+    on_dispose: Option[@no_suspend fn(u64) -> void] = None,
+    on_dispose_ctx: u64 = 0,
+    on_dispose_box: SlotKey = SlotKey { index: -1, generation: 0 },
 }
 
 struct GraphState {
@@ -1414,6 +1469,7 @@ struct GraphState {
     flushing: bool = false,
     bucket_count: i64 = 0,
     disposing_depth: i64 = 0,
+    destroying: bool = false,
 }
 
 // Public UI handles carry the 32-bit generation within a WriteCtx or ReadCtx.
@@ -1465,6 +1521,7 @@ struct GraphStorage {
     str_slab: MapCell[String],
     str_computations: MapCell[Computation[String]],
     gc_candidates: VecCell[SlotKey],
+    owner_boxes: BoxPool,
     state: UnsafeCell[GraphState],
     // Retained UI dispatchers check this host-scope cell before dereferencing a
     // copied WriteCtx. Each graph allocates a distinct cell in the host scope.
@@ -1501,6 +1558,7 @@ impl GraphStorage {
             str_slab: MapCell[String].alloc_in(arena),
             str_computations: MapCell[Computation[String]].alloc_in(arena),
             gc_candidates: VecCell[SlotKey].alloc_in(arena),
+            owner_boxes: BoxPool.alloc_in(arena),
             state: with (mem: arena) {
                 UnsafeCell[GraphState].new(GraphState {
                     owner: NO_LINK,
@@ -1509,6 +1567,7 @@ impl GraphStorage {
                     flushing: false,
                     bucket_count: 0,
                     disposing_depth: 0,
+                    destroying: false,
                 })
             },
         }
@@ -1516,8 +1575,39 @@ impl GraphStorage {
 
     // Destroy once, before releasing the containing memory scope.
     fn destroy(self) -> void {
-        let phase = self.state.get()
-        assert_msg(!self.is_in_compute_phase() && !phase.flushing, "cannot destroy an active graph")
+        let mut phase = self.state.get()
+        assert_msg(
+            !self.is_in_compute_phase() && !phase.flushing && !phase.destroying && phase.disposing_depth == 0,
+            "cannot destroy an active graph",
+        )
+        phase.destroying = true
+        self.state.set(phase)
+        let mut roots = Vec[OwnerHandle].new()
+        while self.owners.len() > 0 {
+            roots.clear()
+            let owner_cap = self.owners.capacity()
+            let mut oi: i64 = 0
+            while oi < owner_cap {
+                if let Some(key) = self.owners.key_at(oi) {
+                    if let Some(owner) = self.owners.get(key) {
+                        if owner.parent == NO_LINK {
+                            roots.push(OwnerHandle {
+                                idx: builtin.lossy_to[u32](key.index),
+                                generation: owner.generation,
+                            })
+                        }
+                    }
+                }
+                oi += 1
+            }
+            let root_count = roots.len()
+            if root_count == 0 { break }
+            let mut ri: i64 = 0
+            while ri < root_count {
+                let _ = self.dispose_owner_subtree(roots.index_get(ri))
+                ri += 1
+            }
+        }
         self.alive.set(false)
         let GraphStorage {
             arena: arena, alive: _,
@@ -1530,7 +1620,7 @@ impl GraphStorage {
             f64_slab: f64_slab, f64_computations: f64_computations,
             bool_slab: bool_slab, bool_computations: bool_computations,
             str_slab: str_slab, str_computations: str_computations,
-            gc_candidates: gc_candidates,
+            gc_candidates: gc_candidates, owner_boxes: owner_boxes,
         } = self
         nodes.destroy()
         owners.destroy()
@@ -1555,6 +1645,7 @@ impl GraphStorage {
         str_slab.destroy()
         str_computations.destroy()
         gc_candidates.destroy()
+        owner_boxes.destroy()
         arena.destroy()
     }
 
@@ -1625,7 +1716,7 @@ impl GraphStorage {
 
     @no_suspend
     fn push_owner(self) -> OwnerHandle {
-        assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
+        assert_msg(!self.is_in_compute_phase() && !self.state.get().destroying, "cannot push an owner during compute or destroy")
         let mut state = self.state.get()
         let owner = self.link_new_owner(state.owner)
         let index = builtin.lossy_to[i32](owner.idx)
@@ -1655,6 +1746,7 @@ impl GraphStorage {
 
     @no_suspend
     fn set_owner_payload(self, handle: OwnerHandle, payload: u64) -> bool {
+        if !self.alive.get() || self.state.get().destroying { return false }
         let key = graph_slot(self.owners, handle.idx, handle.generation)
         let mut owner = self.owners.get(key) ?? { return false }
         owner.payload = payload
@@ -1662,8 +1754,74 @@ impl GraphStorage {
     }
 
     @no_suspend
+    fn alloc_owner_box[T](self, value: T) -> Option[OwnerBox[T]] {
+        if !self.alive.get() || self.is_in_compute_phase() || self.state.get().destroying { return None }
+        let raw_size = builtin.size_of[T]()
+        let alloc_size = if raw_size > 0 { raw_size } else { 1 }
+        let raw_align = builtin.align_of[T]()
+        let eff_align = if raw_align > 64 { raw_align } else { 64 }
+        let Ok(buf) = PinnedBuffer[u8].aligned(eff_align, alloc_size, alloc_size) else { return None }
+        let addr = buf.ptr_addr()
+        unsafe { *ptr.from_addr[*mut T](addr) = value }
+        let key = self.owner_boxes.insert(move buf)
+        return Some(OwnerBox[T] {
+            alive: self.alive,
+            boxes: self.owner_boxes,
+            key: key,
+            addr: addr,
+        })
+    }
+
+    @no_suspend
+    fn alloc_owner_box_required[T](self, value: T) -> OwnerBox[T] {
+        return self.alloc_owner_box[T](value) ?? {
+            assert_msg(false, "owner box allocation failed")
+            OwnerBox[T] {
+                alive: self.alive,
+                boxes: self.owner_boxes,
+                key: SlotKey { index: -1, generation: 0 },
+                addr: 0,
+            }
+        }
+    }
+
+    @no_suspend
+    fn set_owner_cleanup[T](
+        self,
+        handle: OwnerHandle,
+        state: T,
+        cleanup: @no_suspend fn(T) -> void,
+    ) -> bool {
+        if !self.alive.get() || self.is_in_compute_phase() || self.state.get().destroying { return false }
+        let key = graph_slot(self.owners, handle.idx, handle.generation)
+        let mut owner = self.owners.get(key) ?? { return false }
+        if owner.on_dispose.is_some() { return false }
+        let raw_size = builtin.size_of[OwnerCleanupBox[T]]()
+        let alloc_size = if raw_size > 0 { raw_size } else { 1 }
+        let raw_align = builtin.align_of[OwnerCleanupBox[T]]()
+        let eff_align = if raw_align > 64 { raw_align } else { 64 }
+        let Ok(buf) = PinnedBuffer[u8].aligned(eff_align, alloc_size, alloc_size) else { return false }
+        let addr = buf.ptr_addr()
+        unsafe {
+            *ptr.from_addr[*mut OwnerCleanupBox[T]](addr) = OwnerCleanupBox[T] {
+                state: state,
+                cleanup: cleanup,
+            }
+        }
+        let box_key = self.owner_boxes.insert(move buf)
+        owner.on_dispose = Some(|a: u64| { run_typed_owner_cleanup[T](a) })
+        owner.on_dispose_ctx = builtin.to[u64](addr)
+        owner.on_dispose_box = box_key
+        if !self.owners.set(key, owner) {
+            let _ = self.owner_boxes.remove(box_key)
+            return false
+        }
+        return true
+    }
+
+    @no_suspend
     fn push_owner_under(self, parent: OwnerHandle) -> Option[OwnerHandle] {
-        if self.is_in_compute_phase() { return None }
+        if !self.alive.get() || self.is_in_compute_phase() || self.state.get().destroying { return None }
         let key = graph_slot(self.owners, parent.idx, parent.generation)
         if !self.owners.contains_key(key) { return None }
         let mut state = self.state.get()
@@ -1675,7 +1833,7 @@ impl GraphStorage {
 
     @no_suspend
     fn restore_owner(self, previous: Option[OwnerHandle]) -> void {
-        if self.is_in_compute_phase() { return }
+        if self.is_in_compute_phase() || self.state.get().destroying { return }
         let mut state = self.state.get()
         state.owner = match previous {
             Some(handle) if self.owner_is_live(handle) => builtin.lossy_to[i32](handle.idx),
@@ -1686,7 +1844,7 @@ impl GraphStorage {
 
     @no_suspend
     fn pop_owner(self) -> void {
-        if self.is_in_compute_phase() { return }
+        if self.is_in_compute_phase() || self.state.get().destroying { return }
         let mut state = self.state.get()
         if state.owner == NO_LINK { return }
         state.owner = self.owner_at(state.owner).parent
@@ -1712,8 +1870,7 @@ impl GraphStorage {
     }
 
     @no_suspend
-    fn dispose_owner(self, handle: OwnerHandle) -> bool {
-        if self.is_in_compute_phase() { return false }
+    fn dispose_owner_subtree(self, handle: OwnerHandle) -> bool {
         let key = graph_slot(self.owners, handle.idx, handle.generation)
         if !self.owners.contains_key(key) { return false }
         let mut st = self.state.get()
@@ -1721,7 +1878,10 @@ impl GraphStorage {
         self.state.set(st)
         let root = link_index(key)
         let mut index = root
+        let mut pending = Vec[PendingOwnerCleanup].new()
         // Postorder using the tree's own links for the traversal stack.
+        // Finish unlinking and removing the entire subtree before invoking
+        // user cleanups so re-entrant owner disposal cannot corrupt traversal.
         while true {
             let mut owner = self.owner_at(index)
             if owner.first_child != NO_LINK {
@@ -1737,18 +1897,47 @@ impl GraphStorage {
                 state.owner = owner.parent
                 self.state.set(state)
             }
+            let cleanup = owner.on_dispose
+            let cleanup_ctx = owner.on_dispose_ctx
+            let cleanup_box = owner.on_dispose_box
+            owner.on_dispose = None
+            owner.on_dispose_ctx = 0
+            owner.on_dispose_box = SlotKey { index: -1, generation: 0 }
             self.unlink_owner(owner)
             owner.disposed = true
             self.save_owner(index, owner)
             let _ = self.owners.remove(graph_slot(self.owners, builtin.lossy_to[u32](index), owner.generation))
+            if let Some(run_cleanup) = cleanup {
+                pending.push(PendingOwnerCleanup {
+                    run: run_cleanup,
+                    ctx: cleanup_ctx,
+                    box_key: cleanup_box,
+                })
+            }
             if index == root { break }
             index = owner.parent
+        }
+        let pending_len = pending.len()
+        let mut pi: i64 = 0
+        while pi < pending_len {
+            let item = pending.index_get(pi)
+            let box_buf = self.owner_boxes.remove(item.box_key)
+            let run = item.run
+            run(item.ctx)
+            let _ = move box_buf
+            pi += 1
         }
         let mut done_st = self.state.get()
         done_st.disposing_depth -= 1
         self.state.set(done_st)
-        if done_st.disposing_depth == 0 { self.drain_auto_gc() }
+        if done_st.disposing_depth == 0 && !done_st.destroying { self.drain_auto_gc() }
         return true
+    }
+
+    @no_suspend
+    fn dispose_owner(self, handle: OwnerHandle) -> bool {
+        if !self.alive.get() || self.is_in_compute_phase() || self.state.get().destroying { return false }
+        return self.dispose_owner_subtree(handle)
     }
 
     @no_suspend
@@ -1778,7 +1967,7 @@ impl GraphStorage {
     @no_suspend
     fn drain_auto_gc(self) -> void {
         let phase = self.state.get()
-        if self.is_in_compute_phase() || phase.disposing_depth != 0 { return }
+        if self.is_in_compute_phase() || phase.disposing_depth != 0 || phase.destroying { return }
         let mut st = phase
         st.disposing_depth += 1
         self.state.set(st)
@@ -1798,7 +1987,7 @@ impl GraphStorage {
 
     @no_suspend
     fn dispose_single_signal(self, handle: SignalHandle) -> bool {
-        if self.is_in_compute_phase() { return false }
+        if self.is_in_compute_phase() || self.state.get().destroying { return false }
         let key = graph_slot(self.nodes, handle.idx, handle.generation)
         let Some(node) = self.nodes.get(key) else { return false }
         if node.kind != NODE_SIGNAL || node.state == DISPOSED { return false }
@@ -2636,6 +2825,55 @@ pub struct SignalCausalTag {
     pub version: u64,
 }
 
+pub struct GraphLiveness {
+    alive: UnsafeCell[bool],
+    owners: MapCell[OwnerScope],
+}
+
+impl GraphLiveness {
+    @no_suspend
+    pub fn is_live(self) -> bool {
+        return self.alive.get()
+    }
+
+    @no_suspend
+    pub fn is_owner_live(self, handle: OwnerHandle) -> bool {
+        if !self.alive.get() { return false }
+        return self.owners.contains_key(graph_slot(self.owners, handle.idx, handle.generation))
+    }
+}
+
+pub struct OwnerBox[T] {
+    alive: UnsafeCell[bool],
+    boxes: BoxPool,
+    key: SlotKey,
+    addr: usize,
+}
+
+impl[T] OwnerBox[T] {
+    @no_suspend
+    pub fn get(self) -> T {
+        assert_msg(self.alive.get() && self.addr != 0 && self.boxes.contains_key(self.key), "use of released OwnerBox")
+        return unsafe { *ptr.from_addr[*const T](self.addr) }
+    }
+
+    @no_suspend
+    pub fn set(self, value: T) -> void {
+        assert_msg(self.alive.get() && self.addr != 0 && self.boxes.contains_key(self.key), "use of released OwnerBox")
+        unsafe { *ptr.from_addr[*mut T](self.addr) = value }
+    }
+
+    @no_suspend
+    pub fn release(self) -> bool {
+        if !self.alive.get() { return false }
+        let removed = self.boxes.remove(self.key)
+        if removed.is_none() { return false }
+        unsafe { builtin.drop_in_place[T](*ptr.from_addr[*mut T](self.addr)) }
+        let _ = move removed
+        return true
+    }
+}
+
 pub struct WriteCtx {
     change_id: u64 = 0,
     graph: GraphStorage,
@@ -2890,7 +3128,7 @@ impl WriteCtx {
     @io
     @no_suspend
     pub fn graph_is_live(self) -> bool {
-        return self.graph.alive.get()
+        return self.graph.alive.get() && !self.graph.state.get().destroying
     }
 
     /// Identifies this graph even if two graphs allocate identical node indices and generations.
@@ -2915,6 +3153,31 @@ impl WriteCtx {
     @no_suspend
     pub fn set_owner_payload(mut self, handle: OwnerHandle, payload: u64) -> bool {
         return self.graph.set_owner_payload(handle, payload)
+    }
+
+    @no_suspend
+    pub fn graph_liveness(self) -> GraphLiveness {
+        return GraphLiveness { alive: self.graph.alive, owners: self.graph.owners }
+    }
+
+    @no_suspend
+    pub fn alloc_owner_box[T](mut self, value: T) -> Option[OwnerBox[T]] {
+        return self.graph.alloc_owner_box[T](value)
+    }
+
+    @no_suspend
+    pub fn alloc_owner_box_required[T](mut self, value: T) -> OwnerBox[T] {
+        return self.graph.alloc_owner_box_required[T](value)
+    }
+
+    @no_suspend
+    pub fn set_owner_cleanup[T](
+        mut self,
+        handle: OwnerHandle,
+        state: T,
+        cleanup: @no_suspend fn(T) -> void,
+    ) -> bool {
+        return self.graph.set_owner_cleanup[T](handle, state, cleanup)
     }
 
     @no_suspend

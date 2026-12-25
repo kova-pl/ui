@@ -47,7 +47,7 @@ virtual HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS*) = 0; virtual HRESULT STD
 #define WM_DPICHANGED 0x02E0
 #endif
 #endif
-namespace kova::ui_host { namespace { struct Win32ThreadState { uint32_t interactive_count = 0; bool quit_posted = false; bool quit_pending = false; }; thread_local Win32ThreadState g_win32_thread_state; constexpr uint32_t kWin32WakeMsg = 0x804Bu; constexpr int kWin32PumpQuit = -2; using kova::ui::kNoNode; using kova::view_backend::BOUNDARY_REPAINT_LAYER; void require(bool cond, const char* msg) { if (!cond) throw std::invalid_argument(msg); } WinBackdrop checked_backdrop(uint32_t v) {
+namespace kova::ui_host { namespace { struct Win32ThreadState { uint32_t interactive_count = 0; bool quit_posted = false; bool quit_pending = false; }; thread_local Win32ThreadState g_win32_thread_state; struct Win32HostHooks { virtual ~Win32HostHooks() = default; virtual void on_wake_msg(uint64_t) noexcept = 0; virtual void on_dpi_msg_test(uint32_t, uint32_t, uint32_t, bool) = 0; }; struct HostHookEntry { Win32HostHooks* hooks = nullptr; bool fail_wake = false; uint32_t last_ev_dpi = 0; }; std::mutex g_wake_fail_mu; std::unordered_map<const Win32NativeHost*, HostHookEntry> g_host_hooks; void bind_host_hooks(const Win32NativeHost* h, Win32HostHooks* hk) noexcept { try { std::lock_guard lk(g_wake_fail_mu); if (hk) g_host_hooks[h].hooks = hk; else g_host_hooks.erase(h); } catch (...) {} } Win32HostHooks* get_host_hooks(const Win32NativeHost* h) noexcept { std::lock_guard lk(g_wake_fail_mu); const auto it = g_host_hooks.find(h); return it == g_host_hooks.end() ? nullptr : it->second.hooks; } bool consume_wake_post_fail(const Win32NativeHost* h) noexcept { std::lock_guard lk(g_wake_fail_mu); const auto it = g_host_hooks.find(h); if (it == g_host_hooks.end() || !it->second.fail_wake) return false; it->second.fail_wake = false; return true; } constexpr uint32_t kWin32WakeMsg = 0x804Bu; constexpr int kWin32PumpQuit = -2; using kova::ui::kNoNode; using kova::view_backend::BOUNDARY_REPAINT_LAYER; void require(bool cond, const char* msg) { if (!cond) throw std::invalid_argument(msg); } WinBackdrop checked_backdrop(uint32_t v) {
 require(v <= static_cast<uint32_t>(WinBackdrop::MicaAlt), "unknown WinBackdrop value"); return static_cast<WinBackdrop>(v); } struct Utf8Scalar { uint32_t value; size_t bytes; }; Utf8Scalar decode_scalar(std::string_view in) noexcept {
 const auto lead = static_cast<uint8_t>(in.front()); if (lead < 0x80) return {lead, 1}; if (lead < 0xc2 || lead > 0xf4) return {0xfffd, 1};
 const size_t len = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4; uint32_t sc = lead & (0x7fu >> len); size_t used = 1; for (size_t i = 1; i < len; ++i) { if (i >= in.size()) return {0xfffd, used};
@@ -137,7 +137,7 @@ std::vector<Win32Layer> plan_win32_layers(std::span<const Win32ContractNode> n, 
 #ifdef _WIN32
 std::shared_ptr<const ui::GpuSurface> win32_gpu_surface(IDXGISwapChain1* c) { return c ? std::make_shared<WinGpuSurface>(c) : nullptr; }
 #endif
-struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdrop backdrop, configured_backdrop; KovaScene* scene = nullptr; std::unordered_map<NodeId, Win32ContractNode> nodes; std::unordered_map<NodeId, Win32TextEditState> edit_states;
+struct Win32NativeHost::Impl : Win32HostHooks { Win32HostOptions options; uint32_t dpi; WinBackdrop backdrop, configured_backdrop; KovaScene* scene = nullptr; std::unordered_map<NodeId, Win32ContractNode> nodes; std::unordered_map<NodeId, Win32TextEditState> edit_states;
 std::unordered_map<NodeId, ui::PreparedTextHandle> deferred_prepared; std::vector<NodeId> roots; std::unordered_map<NodeId, uint32_t> visual_ids;
 std::vector<Win32CompositionVisual> visuals; std::vector<Win32Transition> transitions; Win32FrameStats frame; uint64_t frames = 0, operations = 0;
 uint32_t next_visual_id = 1; std::unordered_map<NodeId, std::shared_ptr<const ui::TextInputClient>> text_inputs;
@@ -146,7 +146,7 @@ std::shared_ptr<ui::GpuViewHost> gpu; Win32WebView2Binding webview; ~ExternalSur
 #ifdef _WIN32
 struct NativeEditor { HWND window; std::shared_ptr<ITfContext> context; }; std::unordered_map<NodeId, NativeEditor> editors; NodeId text_focus = kNoNode; ComPtr<Win32TextContext> text_context; char16_t pending_surrogate = 0; DWORD candidate_mask = 1;
 bool ime_session = false, native_window_created = false, com_initialized = false, backdrop_applied = false; bool painting = false, uia_reading = false;
-HWND hwnd = nullptr; std::shared_ptr<detail::UiaWindow> uia_window; uint64_t uia_revision = 0, accessibility_revision = 1; NodeId uia_focus = kNoNode;
+mutable std::mutex hwnd_mu; HWND hwnd = nullptr; std::shared_ptr<detail::UiaWindow> uia_window; uint64_t uia_revision = 0, accessibility_revision = 1; NodeId uia_focus = kNoNode;
 ID2D1Factory* d2d_factory = nullptr; IDWriteFactory* dwrite_factory = nullptr; ID2D1HwndRenderTarget* render_target = nullptr;
 ID2D1SolidColorBrush* render_brush = nullptr; bool render_target_pooled_layers = false; std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> text_format_cache;
 std::optional<SurfaceMap> pending_surfaces; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::Win32View>> hatch_keys; void revoke_hatch(NodeId id) noexcept {
@@ -243,22 +243,17 @@ if (auto ed_it = editors.find(id); ed_it != editors.end()) SetWindowTextW(ed_it-
 #endif
 } } float property_value(const Win32ContractNode& n, PropertyId p) const { switch (p) { case PropertyId::Opacity: return n.composite.opacity;
 case PropertyId::ScrollX: return n.composite.scroll_x; case PropertyId::ScrollY: return n.composite.scroll_y; default: throw std::invalid_argument("property is not compositor-animated");
-} } void push_ev(Win32DesktopEvent e) { if (!session_open.load()) { ++stale_drops; return; } const uint64_t g = win_gen.load(); if (e.generation && e.generation != g) { ++stale_drops; return; }
-e.generation = g; std::lock_guard lk(ev_mu); if (e.kind == Win32EventKind::Resize && !ev_q.empty() && ev_q.back().kind == Win32EventKind::Resize) { ev_q.back() = e; ++coalesced_rsz; return; }
- if (ev_q.size() >= 256) {
-if (e.kind != Win32EventKind::CloseRequested) return;
-const auto it = std::find_if(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& queued) { return queued.kind != Win32EventKind::CloseRequested; });
-ev_q.erase(it == ev_q.end() ? ev_q.begin() : it);
-}
-ev_q.push_back(e); }
+} } bool push_ev(Win32DesktopEvent e) { if (!session_open.load()) { ++stale_drops; return false; } const uint64_t g = win_gen.load(); if (e.generation && e.generation != g) { ++stale_drops; return false; }
+e.generation = g; std::lock_guard lk(ev_mu); if (!session_open.load() || win_gen.load() != g) { ++stale_drops; return false; } if (e.kind == Win32EventKind::Resize && !ev_q.empty() && ev_q.back().kind == Win32EventKind::Resize) { ev_q.back() = e; ++coalesced_rsz; return true; }
+if (ev_q.size() >= 256) { if (e.kind != Win32EventKind::CloseRequested) return false; auto it = std::find_if(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& q) { return q.kind != Win32EventKind::CloseRequested && q.kind != Win32EventKind::Wake && q.kind != Win32EventKind::FrameOpportunity; }); if (it == ev_q.end()) it = std::find_if(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& q) { return q.kind != Win32EventKind::CloseRequested; }); if (it == ev_q.end()) it = ev_q.begin(); const bool erased_frame = it->kind == Win32EventKind::FrameOpportunity; ev_q.erase(it); if (erased_frame && std::none_of(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& q) { return q.kind == Win32EventKind::FrameOpportunity; })) wake_inflight.store(false); } ev_q.push_back(e); return true; }
 void begin_session() { if (session_open.load()) return; if (options.window_mode == Win32WindowMode::Interactive) { if (g_win32_thread_state.interactive_count++ == 0) {
 #ifdef _WIN32
 discard_host_quit();
 #endif
 g_win32_thread_state.quit_posted = false; g_win32_thread_state.quit_pending = false; } interactive_counted = true; }
-minimized = captured = false; wake_inflight.store(false); win_gen.fetch_add(1); { std::lock_guard lk(ev_mu); ev_q.clear(); } session_open.store(true); }
-void end_session_locked() noexcept { const bool was = session_open.exchange(false); if (was) win_gen.fetch_add(1); captured = false; wake_inflight.store(false);
-{ std::lock_guard lk(ev_mu); ev_q.clear(); } if (std::exchange(interactive_counted, false)) { if (--g_win32_thread_state.interactive_count == 0) { g_win32_thread_state.quit_posted = true; g_win32_thread_state.quit_pending = true;
+minimized = captured = false; win_gen.fetch_add(1); { std::lock_guard lk(ev_mu); ev_q.clear(); wake_inflight.store(false); } session_open.store(true); }
+void end_session_locked() noexcept { const bool was = session_open.exchange(false); if (was) win_gen.fetch_add(1); captured = false;
+{ std::lock_guard lk(ev_mu); ev_q.clear(); wake_inflight.store(false); } if (std::exchange(interactive_counted, false)) { if (--g_win32_thread_state.interactive_count == 0) { g_win32_thread_state.quit_posted = true; g_win32_thread_state.quit_pending = true;
 #ifdef _WIN32
 PostQuitMessage(0);
 #endif
@@ -268,14 +263,18 @@ const bool was_min = std::exchange(minimized, false); if (was_min) push_ev({Win3
 const float sc = scale(); const uint32_t lw = std::max(1u, uint32_t(std::lround(pw / sc))), lh = std::max(1u, uint32_t(std::lround(ph / sc)));
 options.width = lw; options.height = lh; recompute_geometry(); rebuild_visuals(false);
 push_ev({Win32EventKind::Resize, win_gen.load(), 0, 0, sc, int32_t(lw), int32_t(lh), pw, ph, dpi, 0}); }
-void on_dpi_change(uint32_t nd, uint32_t pw, uint32_t ph) { require(nd >= 48 && nd <= 960, "invalid Win32 DPI"); dpi = nd; on_client_resize_px(pw, ph, minimized); }
+void on_dpi_change(uint32_t nd, uint32_t pw, uint32_t ph) { require(nd >= 48 && nd <= 960, "invalid Win32 DPI"); dpi = nd; sync_render_target_dpi(); on_client_resize_px(pw, ph, minimized); } void on_wake_message(uint64_t msg_gen) noexcept { std::lock_guard lk(ev_mu); const uint64_t g = win_gen.load(); const bool gen_ok = (sizeof(uintptr_t) < sizeof(uint64_t)) ? (uint64_t(uintptr_t(g)) == msg_gen) : (msg_gen == g); if (!session_open.load() || !gen_ok) { ++stale_drops; return; } if (!wake_inflight.load()) return; if (std::none_of(ev_q.begin(), ev_q.end(), [](const Win32DesktopEvent& q) { return q.kind == Win32EventKind::FrameOpportunity; })) { if (ev_q.size() < 256) ev_q.push_back({Win32EventKind::FrameOpportunity, g}); else wake_inflight.store(false); } } void on_wake_msg(uint64_t g) noexcept override { on_wake_message(g); } template <class Fn> bool handle_dpi_changed_msg(uint32_t nd, Fn&& reposition) { if (nd < 48 || nd > 960) return false; dpi = nd; const auto [pw, ph] = std::forward<Fn>(reposition)(); on_dpi_change(nd, pw, ph); return true; } void on_dpi_msg_test(uint32_t nd, uint32_t pw, uint32_t ph, bool sep) override { (void)handle_dpi_changed_msg(nd, [&]() -> std::pair<uint32_t, uint32_t> { on_client_resize_px(pw, ph, false); if (sep) push_ev({Win32EventKind::Focus, win_gen.load()}); return {pw, ph}; }); } void sync_render_target_dpi() noexcept {
+#ifdef _WIN32
+if (render_target) render_target->SetDpi(float(dpi), float(dpi));
+#endif
+}
 void set_property_value(Win32ContractNode& n, PropertyId p, float v) { uint32_t kind = 0; switch (p) { case PropertyId::Opacity: n.composite.opacity = v; kind = KOVA_SCENE_PROP_OPACITY; break;
 case PropertyId::ScrollX: n.composite.scroll_x = v; kind = KOVA_SCENE_PROP_SCROLL_X; break; case PropertyId::ScrollY: n.composite.scroll_y = v; kind = KOVA_SCENE_PROP_SCROLL_Y; break;
 default: throw std::invalid_argument("property is not compositor-animated"); } (void)kova_scene_set_node_composite_prop(scene, n.id, kind, v); }
 #ifdef _WIN32
 bool text_input_composing(NodeId id) const { const auto c = text_context ? text_context->client : nullptr; return text_focus == id && GetFocus() == hwnd && c && c->composing(); } std::shared_ptr<const ui::TextInputClient> clear_text_focus(bool cancel) {
-auto old = std::move(text_context); text_focus = kNoNode; pending_surrogate = 0; candidate_mask = 1; const bool comp = std::exchange(ime_session, false); if (!old) return {}; const auto c = old->client; old->detach();
-if (comp && hwnd && GetFocus() == hwnd) { const ScopedIme im(hwnd); if (im.value) ImmNotifyIME(im.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0); } if (cancel) (void)c->cancel_composition();
+auto old = std::move(text_context); text_focus = kNoNode; pending_surrogate = 0; candidate_mask = 1; const bool comp = std::exchange(ime_session, false); if (!old) return {}; const auto c = old->client; const HWND tw = old->window; old->detach();
+if (comp && tw && GetFocus() == tw) { const ScopedIme im(tw); if (im.value) ImmNotifyIME(im.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0); } if (cancel) (void)c->cancel_composition();
 return c; } void refresh_text_geometry() const noexcept { if (!text_context || !hwnd || GetFocus() != hwnd) return; text_context->scale = scale();
 try { const auto cb = text_context->client->caret_bounds(); if (!cb) return; const auto pr = text_context->physical_rect(*cb); if (!pr) return;
 const ScopedIme im(hwnd); if (!im.value) return; for (DWORD i = 0; i < 4; ++i) { if (!(candidate_mask & (1u << i))) continue; CANDIDATEFORM cf{}; cf.dwIndex = i; cf.dwStyle = CFS_CANDIDATEPOS; cf.ptCurrentPos = {pr->left, pr->bottom};
@@ -293,7 +292,7 @@ fmt.GetAddressOf()))) { return nullptr; } try { if (text_format_cache.size() >= 
 bool ensure_render_target() noexcept { if (!hwnd || !d2d_factory) return false; RECT cl{}; if (!GetClientRect(hwnd, &cl)) return false;
 const D2D1_SIZE_U sz{UINT32(std::max<LONG>(1, cl.right - cl.left)), UINT32(std::max<LONG>(1, cl.bottom - cl.top))}; if (render_target) {
 const auto cur = render_target->GetPixelSize(); if ((cur.width != sz.width || cur.height != sz.height) && FAILED(render_target->Resize(sz))) {
-release_render_target(); return false; } return true; } D2D1_RENDER_TARGET_PROPERTIES rp{}; rp.dpiX = rp.dpiY = float(dpi); D2D1_HWND_RENDER_TARGET_PROPERTIES wp{}; wp.hwnd = hwnd; wp.pixelSize = sz;
+release_render_target(); return false; } render_target->SetDpi(float(dpi), float(dpi)); return true; } D2D1_RENDER_TARGET_PROPERTIES rp{}; rp.dpiX = rp.dpiY = float(dpi); D2D1_HWND_RENDER_TARGET_PROPERTIES wp{}; wp.hwnd = hwnd; wp.pixelSize = sz;
 if (FAILED(d2d_factory->CreateHwndRenderTarget(rp, wp, &render_target))) { render_target = nullptr; return false; } if (FAILED(render_target->CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, &render_brush))) { release_render_target(); return false; }
 ComPtr<ID2D1DeviceContext> d2d1_1; render_target_pooled_layers = SUCCEEDED(render_target->QueryInterface(IID_PPV_ARGS(d2d1_1.GetAddressOf())));
 (void)render_target->SetDpi(float(dpi), float(dpi)); return true; } void draw_node(ID2D1RenderTarget& rt, ID2D1SolidColorBrush& br, const Win32ContractNode& n,
@@ -329,14 +328,14 @@ tree->nodes.push_back({id, {vi.stable_key_utf8, vi.stable_key_len}, static_cast<
 for (NodeId ch : n.children) self(self, ch, idx);
 }; for (NodeId r : roots) visit(visit, r, 0); uia_window->publish(std::move(tree)); return true; } static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
 auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(win, GWLP_USERDATA)); if (msg == WM_NCCREATE) { self = static_cast<Impl*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
-SetWindowLongPtrW(win, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); if (self) { self->hwnd = win; self->native_window_created = true; }
+SetWindowLongPtrW(win, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); if (self) { std::lock_guard lk(self->hwnd_mu); self->hwnd = win; self->native_window_created = true; }
 return DefWindowProcW(win, msg, wp, lp); } return self ? self->handle_msg(win, msg, wp, lp) : DefWindowProcW(win, msg, wp, lp); } LRESULT handle_msg(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
 if (msg == detail::UiaWindow::query_message) return (wp == reinterpret_cast<WPARAM>(uia_window.get()) && uia_window) ? publish_uia_tree(win) : 0;
 if (msg == WM_GETOBJECT && detail::is_uia_root_request(lp)) { if (!uia_window) uia_window = std::make_shared<detail::UiaWindow>(win);
 if (publish_uia_tree(win)) return detail::uia_window_provider(uia_window, wp, lp); } switch (msg) { case WM_MOUSEACTIVATE: if (const int r = win32_window_policy(options.window_mode).mouse_activate_result) return r;
 break; case WM_PAINT: { if (painting) return 0; painting = true; PAINTSTRUCT ps{}; BeginPaint(win, &ps); paint_frame(); EndPaint(win, &ps);
 while (pending_surfaces) { SurfaceMap nxt = std::move(*pending_surfaces); pending_surfaces.reset(); surfaces.swap(nxt); } painting = false;
-return 0; } case kWin32WakeMsg: if (uint64_t(wp) != win_gen.load()) { ++stale_drops; return 0; } wake_inflight.store(false); push_ev({Win32EventKind::FrameOpportunity, win_gen.load()}); return 0;
+return 0; } case kWin32WakeMsg: on_wake_message(uint64_t(wp)); return 0;
 case WM_SETFOCUS: push_ev({Win32EventKind::Focus, win_gen.load()}); return 0; case WM_KILLFOCUS: if (GetCapture() == win) ReleaseCapture(); captured = false; (void)clear_text_focus(true); push_ev({Win32EventKind::Blur, win_gen.load()}); return 0;
 case WM_KEYDOWN: case WM_SYSKEYDOWN: push_ev({Win32EventKind::KeyDown, win_gen.load(), 0, 0, scale(), 0, 0, 0, 0, dpi, uint32_t(wp)}); break;
 case WM_KEYUP: case WM_SYSKEYUP: push_ev({Win32EventKind::KeyUp, win_gen.load(), 0, 0, scale(), 0, 0, 0, 0, dpi, uint32_t(wp)}); break;
@@ -344,13 +343,13 @@ case WM_LBUTTONDOWN: SetCapture(win); captured = true; push_ev({Win32EventKind::
 case WM_MOUSEMOVE: push_ev({Win32EventKind::Pointer, win_gen.load(), GET_X_LPARAM(lp) / scale(), GET_Y_LPARAM(lp) / scale(), scale()}); return 0;
 case WM_LBUTTONUP: if (GetCapture() == win) ReleaseCapture(); captured = false; push_ev({Win32EventKind::Pointer, win_gen.load(), GET_X_LPARAM(lp) / scale(), GET_Y_LPARAM(lp) / scale(), scale()}); return 0;
 case WM_PRINTCLIENT: paint_client(reinterpret_cast<HDC>(wp)); return 0; case WM_SIZE: on_client_resize_px(LOWORD(lp), HIWORD(lp), wp == SIZE_MINIMIZED); release_render_target(); InvalidateRect(win, nullptr, FALSE); refresh_text_geometry(); return 0;
-case WM_DPICHANGED: { const uint32_t nd = LOWORD(wp); const auto* sug = reinterpret_cast<const RECT*>(lp); if (nd >= 48 && nd <= 960) { release_render_target();
+case WM_DPICHANGED: { const auto* sug = reinterpret_cast<const RECT*>(lp); if (handle_dpi_changed_msg(LOWORD(wp), [&]() -> std::pair<uint32_t, uint32_t> { release_render_target();
 if (sug) SetWindowPos(win, nullptr, sug->left, sug->top, sug->right - sug->left, sug->bottom - sug->top, SWP_NOZORDER | SWP_NOACTIVATE);
-RECT cl{}; GetClientRect(win, &cl); on_dpi_change(nd, uint32_t(std::max<LONG>(1, cl.right - cl.left)), uint32_t(std::max<LONG>(1, cl.bottom - cl.top)));
+RECT cl{}; GetClientRect(win, &cl); return {uint32_t(std::max<LONG>(1, cl.right - cl.left)), uint32_t(std::max<LONG>(1, cl.bottom - cl.top))}; })) {
 apply_backdrop(); InvalidateRect(win, nullptr, FALSE); refresh_text_geometry(); } return 0; } case WM_ERASEBKGND: return 1; case WM_CLOSE: if (GetCapture() == win) ReleaseCapture(); captured = false; push_ev({Win32EventKind::CloseRequested, win_gen.load()}); return 0;
-case WM_DESTROY: end_session_locked(); return 0; case WM_NCDESTROY: { if (auto p = std::exchange(uia_window, nullptr)) p->disconnect();
-const LRESULT r = DefWindowProcW(win, msg, wp, lp); SetWindowLongPtrW(win, GWLP_USERDATA, 0); if (hwnd == win) hwnd = nullptr;
-native_window_created = false; (void)clear_text_focus(false); clear_hatches(); clear_surfaces(); editors.clear(); release_graphics(); return r; } } return DefWindowProcW(win, msg, wp, lp); }
+case WM_DESTROY: end_session_locked(); return 0; case WM_NCDESTROY: { if (auto p = std::exchange(uia_window, nullptr)) p->disconnect(); { std::lock_guard lk(hwnd_mu); if (hwnd == win) { hwnd = nullptr; native_window_created = false; } }
+const LRESULT r = DefWindowProcW(win, msg, wp, lp); SetWindowLongPtrW(win, GWLP_USERDATA, 0);
+(void)clear_text_focus(false); clear_hatches(); clear_surfaces(); editors.clear(); release_graphics(); return r; } } return DefWindowProcW(win, msg, wp, lp); }
 bool create_native_window() { if (hwnd) return true; enable_per_monitor_dpi(); static std::once_flag once; static bool reg = false;
 std::call_once(once, [] { WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW; wc.lpfnWndProc = &Impl::window_proc;
 wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"Kova.Win32NativeHost";
@@ -358,21 +357,21 @@ reg = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS
 if (SUCCEEDED(hr)) com_initialized = true; else if (hr != RPC_E_CHANGED_MODE) return false; } const auto title = utf8_to_utf16(options.title);
 const DWORD st = options.window_mode == Win32WindowMode::Accessory ? (WS_POPUP | WS_BORDER) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN); const DWORD ex = win32_window_policy(options.window_mode).extended_style;
 RECT wr{0, 0, LONG(std::max(1u, options.width)), LONG(std::max(1u, options.height))}; (void)AdjustWindowRectEx(&wr, st, FALSE, ex); const HWND w = CreateWindowExW(ex, L"Kova.Win32NativeHost", reinterpret_cast<LPCWSTR>(title.c_str()), st,
-CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, GetModuleHandleW(nullptr), this); if (!w) return false; hwnd = w; native_window_created = true; dpi = window_dpi(hwnd); if (dpi != kWin32BaseDpi) {
+CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, GetModuleHandleW(nullptr), this); if (!w) return false; { std::lock_guard lk(hwnd_mu); hwnd = w; native_window_created = true; } dpi = window_dpi(w); if (dpi != kWin32BaseDpi) {
 RECT scaled{0, 0, LONG(std::lround(std::max(1u, options.width) * scale())), LONG(std::lround(std::max(1u, options.height) * scale()))};
 using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT); const HMODULE u32 = GetModuleHandleW(L"user32.dll"); const auto adj = u32 ? reinterpret_cast<AdjustForDpiFn>(GetProcAddress(u32, "AdjustWindowRectExForDpi")) : nullptr;
 if (adj) (void)adj(&scaled, st, FALSE, ex, dpi); else (void)AdjustWindowRectEx(&scaled, st, FALSE, ex); (void)SetWindowPos(hwnd, nullptr, 0, 0, scaled.right - scaled.left, scaled.bottom - scaled.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
 if (!d2d_factory) (void)D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory); if (!dwrite_factory) (void)DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_factory));
-begin_session(); recompute_geometry(); rebuild_visuals(false); apply_backdrop(); return true; } void close_native_window(bool = true) noexcept { end_session_locked(); if (hwnd && GetCapture() == hwnd) ReleaseCapture();
-(void)clear_text_focus(false); if (auto p = std::exchange(uia_window, nullptr)) p->disconnect(); const HWND w = std::exchange(hwnd, nullptr);
-native_window_created = false; clear_hatches(); clear_surfaces(); editors.clear(); if (w) { SetWindowLongPtrW(w, GWLP_USERDATA, 0); DestroyWindow(w); } release_graphics(); if (com_initialized) { CoUninitialize(); com_initialized = false; } }
+begin_session(); recompute_geometry(); rebuild_visuals(false); apply_backdrop(); return true; } void close_native_window(bool = true) noexcept { end_session_locked(); HWND w = nullptr; { std::lock_guard lk(hwnd_mu); w = std::exchange(hwnd, nullptr); native_window_created = false; }
+if (w && GetCapture() == w) ReleaseCapture(); (void)clear_text_focus(false); if (auto p = std::exchange(uia_window, nullptr)) p->disconnect();
+clear_hatches(); clear_surfaces(); editors.clear(); if (w) { SetWindowLongPtrW(w, GWLP_USERDATA, 0); DestroyWindow(w); } release_graphics(); if (com_initialized) { CoUninitialize(); com_initialized = false; } }
 #endif
 }; Win32NativeHost::Win32NativeHost(Win32HostOptions opt) : impl_(std::make_unique<Impl>(std::move(opt))) {
 #if defined(_WIN32)
     kova_os_caps_init_win32();
 #endif
-} Win32NativeHost::~Win32NativeHost() = default;
-Win32NativeHost::Win32NativeHost(Win32NativeHost&&) noexcept = default; Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = default;
+bind_host_hooks(this, impl_.get()); } Win32NativeHost::~Win32NativeHost() { bind_host_hooks(this, nullptr); }
+Win32NativeHost::Win32NativeHost(Win32NativeHost&& o) noexcept : impl_(std::move(o.impl_)) { bind_host_hooks(&o, nullptr); bind_host_hooks(this, impl_.get()); } Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&& o) noexcept { if (this != &o) { bind_host_hooks(&o, nullptr); impl_ = std::move(o.impl_); bind_host_hooks(this, impl_.get()); } return *this; }
 void Win32NativeHost::apply(const kova::ui::MountBatch& batch) { if (!batch.bytes().empty()) impl_->apply_owned(batch); }
 void Win32NativeHost::apply(std::span<const std::byte> bytes) { if (!bytes.empty()) apply(kova::ui::MountBatch{bytes}); } void Win32NativeHost::reset() { impl_->edit_states.clear(); impl_->deferred_prepared.clear(); impl_->clear_surfaces();
 #ifdef _WIN32
@@ -381,7 +380,7 @@ void Win32NativeHost::apply(std::span<const std::byte> bytes) { if (!bytes.empty
 kova_scene_clear(impl_->scene); impl_->text_inputs.clear(); impl_->nodes.clear(); impl_->roots.clear(); impl_->visual_ids.clear(); impl_->visuals.clear(); impl_->transitions.clear();
 impl_->frame = {}; impl_->frames = 0; impl_->operations = 0; impl_->next_visual_id = 1; impl_->backdrop = impl_->configured_backdrop;
 impl_->sync_native_frame(); } void Win32NativeHost::set_dpi(uint32_t d) { require(d >= 48 && d <= 960, "invalid Win32 DPI");
-if (impl_->dpi == d) return; impl_->dpi = d; impl_->recompute_geometry(); impl_->rebuild_visuals(false); impl_->sync_native_frame(); }
+if (impl_->dpi == d) return; impl_->dpi = d; impl_->sync_render_target_dpi(); impl_->recompute_geometry(); impl_->rebuild_visuals(false); impl_->sync_native_frame(); }
 uint32_t Win32NativeHost::dpi() const noexcept { return impl_->dpi; } float Win32NativeHost::dpi_scale() const noexcept { return impl_->scale(); } float Win32NativeHost::logical_to_physical(float l) const noexcept { return impl_->physical_edge(l); }
 float Win32NativeHost::physical_to_logical(float p) const noexcept { return p / impl_->scale(); } void Win32NativeHost::set_backdrop(WinBackdrop b) {
 (void)checked_backdrop(static_cast<uint32_t>(b)); impl_->configured_backdrop = impl_->backdrop = b; impl_->sync_native_frame(); }
@@ -465,13 +464,13 @@ impl_->end_session_locked();
 #endif
 } bool Win32NativeHost::window_created() const noexcept {
 #ifdef _WIN32
-return impl_->native_window_created;
+std::lock_guard lk(impl_->hwnd_mu); return impl_->native_window_created;
 #else
 return false;
 #endif
 } void* Win32NativeHost::native_window_handle() const noexcept {
 #ifdef _WIN32
-return reinterpret_cast<void*>(impl_->hwnd);
+std::lock_guard lk(impl_->hwnd_mu); return reinterpret_cast<void*>(impl_->hwnd);
 #else
 return nullptr;
 #endif
@@ -504,15 +503,16 @@ bool Win32NativeHost::open_lifecycle_session() { impl_->begin_session(); return 
 void Win32NativeHost::close_lifecycle_session() noexcept { impl_->end_session_locked(); }
 bool Win32NativeHost::lifecycle_active() const noexcept { return impl_->session_open.load(); }
 uint64_t Win32NativeHost::window_generation() const noexcept { return impl_->win_gen.load(); }
-bool Win32NativeHost::wake_window(uint64_t gen) noexcept { if (!impl_->session_open.load()) { ++impl_->stale_drops; return false; }
-const uint64_t cur = impl_->win_gen.load(); if (gen && gen != cur) { ++impl_->stale_drops; return false; }
-if (impl_->wake_inflight.exchange(true)) return true; impl_->push_ev({Win32EventKind::Wake, cur}); impl_->push_ev({Win32EventKind::FrameOpportunity, cur});
+bool Win32NativeHost::wake_window(uint64_t gen) noexcept { if (!impl_->session_open.load()) { ++impl_->stale_drops; return false; } const uint64_t cur = impl_->win_gen.load(); if (gen && gen != cur) { ++impl_->stale_drops; return false; }
 #ifdef _WIN32
-if (impl_->hwnd) PostMessageW(impl_->hwnd, kWin32WakeMsg, WPARAM(cur), 0);
+std::lock_guard hwnd_lk(impl_->hwnd_mu);
 #endif
-return true; }
-void Win32NativeHost::handle_client_resize_px(uint32_t pw, uint32_t ph, bool min_f) { impl_->on_client_resize_px(pw, ph, min_f); }
-void Win32NativeHost::handle_dpi_changed(uint32_t nd, uint32_t pw, uint32_t ph) { impl_->on_dpi_change(nd, pw, ph); }
+std::lock_guard ev_lk(impl_->ev_mu); if (!impl_->session_open.load()) { ++impl_->stale_drops; return false; } const uint64_t live = impl_->win_gen.load(); if (gen && gen != live) { ++impl_->stale_drops; return false; } if (impl_->wake_inflight.load()) return true; if (impl_->ev_q.size() + 2 > 256 || consume_wake_post_fail(this)) return false;
+#ifdef _WIN32
+if (impl_->hwnd && !PostMessageW(impl_->hwnd, kWin32WakeMsg, WPARAM(live), 0)) return false;
+#endif
+impl_->ev_q.push_back({Win32EventKind::Wake, live}); impl_->ev_q.push_back({Win32EventKind::FrameOpportunity, live}); impl_->wake_inflight.store(true); return true; }
+void Win32NativeHost::handle_client_resize_px(uint32_t pw, uint32_t ph, bool min_f) { impl_->on_client_resize_px(pw, ph, min_f); } void Win32NativeHost::handle_dpi_changed(uint32_t nd, uint32_t pw, uint32_t ph) { impl_->on_dpi_change(nd, pw, ph); }
 void Win32NativeHost::inject_focus(bool foc) { if (!foc) impl_->captured = false; impl_->push_ev({foc ? Win32EventKind::Focus : Win32EventKind::Blur, impl_->win_gen.load()}); }
 void Win32NativeHost::inject_key(uint32_t vk, bool dn) { impl_->push_ev({dn ? Win32EventKind::KeyDown : Win32EventKind::KeyUp, impl_->win_gen.load(), 0, 0, impl_->scale(), 0, 0, 0, 0, impl_->dpi, vk}); }
 void Win32NativeHost::inject_pointer_px(float px, float py, bool dn, bool up) { if (dn) impl_->captured = true; if (up) impl_->captured = false; impl_->push_ev({Win32EventKind::Pointer, impl_->win_gen.load(), px / impl_->scale(), py / impl_->scale(), impl_->scale()}); }
@@ -521,7 +521,7 @@ void Win32NativeHost::request_close_event() {
 if (impl_->hwnd && GetCapture() == impl_->hwnd) ReleaseCapture();
 #endif
 impl_->captured = false; impl_->push_ev({Win32EventKind::CloseRequested, impl_->win_gen.load()}); }
-std::optional<Win32DesktopEvent> Win32NativeHost::next_desktop_event() { if (!impl_->session_open.load()) return std::nullopt; std::lock_guard lk(impl_->ev_mu); if (impl_->ev_q.empty()) return std::nullopt; auto e = impl_->ev_q.front(); impl_->ev_q.pop_front(); if (e.kind == Win32EventKind::FrameOpportunity) impl_->wake_inflight.store(false); return e; }
+std::optional<Win32DesktopEvent> Win32NativeHost::next_desktop_event() { if (!impl_->session_open.load()) return std::nullopt; std::lock_guard lk(impl_->ev_mu); if (impl_->ev_q.empty()) return std::nullopt; auto e = impl_->ev_q.front(); impl_->ev_q.pop_front(); if (e.kind == Win32EventKind::FrameOpportunity && std::none_of(impl_->ev_q.begin(), impl_->ev_q.end(), [](const Win32DesktopEvent& q) { return q.kind == Win32EventKind::FrameOpportunity; })) impl_->wake_inflight.store(false); return e; }
 ui::GpuViewport Win32NativeHost::surface_viewport() const noexcept { return ui::GpuViewport::from_logical(float(impl_->options.width), float(impl_->options.height), impl_->scale()); }
 uint64_t Win32NativeHost::coalesced_resize_count() const noexcept { return impl_->coalesced_rsz.load(); }
 uint64_t Win32NativeHost::stale_callback_drops() const noexcept { return impl_->stale_drops.load(); }
@@ -541,7 +541,7 @@ void kova_win32_desktop_resize_px(void* h, uint32_t pw, uint32_t ph, bool m) { w
 void kova_win32_desktop_dpi(void* h, uint32_t nd, uint32_t pw, uint32_t ph) { if (!valid_win32_dpi(nd)) return; win32_abi_host_void(h, [=](Win32NativeHost& host) { host.handle_dpi_changed(nd, pw, ph); }); }
 void kova_win32_desktop_focus(void* h, bool f) { win32_abi_host_void(h, [f](Win32NativeHost& host) { host.inject_focus(f); }); } void kova_win32_desktop_key(void* h, uint32_t vk, bool dn) { win32_abi_host_void(h, [=](Win32NativeHost& host) { host.inject_key(vk, dn); }); }
 void kova_win32_desktop_ptr_px(void* h, float px, float py, bool dn, bool up) { win32_abi_host_void(h, [=](Win32NativeHost& host) { host.inject_pointer_px(px, py, dn, up); }); }
-int32_t kova_win32_desktop_next(void* h, float* lx, float* ly, int32_t* lw, int32_t* lh, uint32_t* pw, uint32_t* ph, float* sc) { return win32_abi_host_call<int32_t>(h, -1, [=](Win32NativeHost& host) -> int32_t { auto e = host.next_desktop_event(); if (!e) return -1; if (lx) *lx = e->logical_x; if (ly) *ly = e->logical_y; if (lw) *lw = e->logical_w; if (lh) *lh = e->logical_h; if (pw) *pw = e->physical_w; if (ph) *ph = e->physical_h; if (sc) *sc = e->scale; return int32_t(e->kind); }); }
+int32_t kova_win32_desktop_next(void* h, float* lx, float* ly, int32_t* lw, int32_t* lh, uint32_t* pw, uint32_t* ph, float* sc) { return win32_abi_host_call<int32_t>(h, -1, [=](Win32NativeHost& host) -> int32_t { auto e = host.next_desktop_event(); { std::lock_guard lk(g_wake_fail_mu); if (auto it = g_host_hooks.find(&host); it != g_host_hooks.end()) it->second.last_ev_dpi = e ? e->dpi : 0u; } if (!e) return -1; if (lx) *lx = e->logical_x; if (ly) *ly = e->logical_y; if (lw) *lw = e->logical_w; if (lh) *lh = e->logical_h; if (pw) *pw = e->physical_w; if (ph) *ph = e->physical_h; if (sc) *sc = e->scale; return int32_t(e->kind); }); }
 void kova_win32_desktop_surface(const void* h, uint32_t* pw, uint32_t* ph, float* sc) { const auto v = win32_abi_host_call<ui::GpuViewport>(h, ui::GpuViewport{}, [](const Win32NativeHost& host) { return host.surface_viewport(); }); if (pw) *pw = v.pixel_width; if (ph) *ph = v.pixel_height; if (sc) *sc = v.scale; }
 uint64_t kova_win32_desktop_coalesced(const void* h) { return win32_abi_host_call<uint64_t>(h, 0u, [](const Win32NativeHost& host) { return host.coalesced_resize_count(); }); } uint64_t kova_win32_desktop_stale_drops(const void* h) { return win32_abi_host_call<uint64_t>(h, 0u, [](const Win32NativeHost& host) { return host.stale_callback_drops(); }); } bool kova_win32_desktop_captured(const void* h) { return win32_abi_host_call<bool>(h, false, [](const Win32NativeHost& host) { return host.pointer_captured(); }); } uint32_t kova_win32_desktop_active_cnt(void) { return win32_abi_guard<uint32_t>(0u, []() { return Win32NativeHost::active_interactive_windows(); }); }
-bool kova_win32_desktop_quit_posted(void) { return win32_abi_guard<bool>(false, []() { return Win32NativeHost::quit_posted(); }); } } }
+bool kova_win32_desktop_quit_posted(void) { return win32_abi_guard<bool>(false, []() { return Win32NativeHost::quit_posted(); }); } void kova_win32_desktop_fail_next_wake_post(void* h, bool fail) { if (!h) return; std::lock_guard lk(g_wake_fail_mu); if (auto it = g_host_hooks.find(static_cast<const Win32NativeHost*>(h)); it != g_host_hooks.end()) it->second.fail_wake = fail; } void kova_win32_desktop_deliver_wake_msg(void* h, uint64_t g) { if (!h) return; win32_abi_guard_void([&]() { if (auto* hk = get_host_hooks(static_cast<const Win32NativeHost*>(h))) hk->on_wake_msg(g); }); } void kova_win32_desktop_dpi_sync_resize(void* h, uint32_t nd, uint32_t pw, uint32_t ph, bool sep) { if (!h) return; win32_abi_guard_void([&]() { if (auto* hk = get_host_hooks(static_cast<const Win32NativeHost*>(h))) hk->on_dpi_msg_test(nd, pw, ph, sep); }); } uint32_t kova_win32_desktop_dpi_value(const void* h) { return win32_abi_host_call<uint32_t>(h, 0u, [](const Win32NativeHost& host) { return host.dpi(); }); } uint32_t kova_win32_desktop_last_ev_dpi(const void* h) { if (!h) return 0u; std::lock_guard lk(g_wake_fail_mu); const auto it = g_host_hooks.find(static_cast<const Win32NativeHost*>(h)); return it == g_host_hooks.end() ? 0u : it->second.last_ev_dpi; } } }

@@ -4077,3 +4077,478 @@ test('web_pal_image_decode_async enforces Honesty Gate, supports URL fetch, and 
   assert.equal(mgrFail.webPalImports.web_pal_image_poll(tRej, 256, 12), -4)
   mgrFail.dispose()
 })
+
+// ---------------------------------------------------------------------------
+// PR-01 Regressions: F1 offscreen snapshot & slots, F2 atlas overlap, F3 recovery tx, F4 stroke gradient
+// ---------------------------------------------------------------------------
+
+test('F1: offscreen replay ticket copies Wasm inputs synchronously so memory.grow and scratch mutation do not corrupt async replay', async () => {
+  resetSharedGpuDevice()
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const tape = new TapeBuilder()
+  tape.pushU32(0x52545032)
+  tape.pushU32(1)
+  tape.pushU32(3) // FillRect
+  tape.pushF32(0)
+  tape.pushF32(0)
+  tape.pushF32(1)
+  tape.pushF32(1)
+  tape.pushU32(0xff0000ff)
+  tape.pushF32(0)
+  const rawTape = tape.toUint8Array()
+  new Uint8Array(mem.buffer, 16, rawTape.byteLength).set(rawTape)
+
+  const mapped = new Uint8Array(256)
+  mapped.set([71, 72, 73, 74], 0)
+  const mockGpu = createMockWebGpuEnv({ readbackBytes: mapped })
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, memory: mem, prewarm: true })
+  await mgr.prewarm()
+  await flushMicrotasks()
+
+  const ticket = mgr.webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(
+    128, 1, 1, 8, 16, rawTape.byteLength, 0, 0, 0, 0, true,
+  )
+  assert.ok(ticket > 0)
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), -1, 'valid ticket starts pending')
+
+  // Immediately overwrite Wasm scratch tape with garbage AND trigger memory.grow()
+  new Uint8Array(mem.buffer, 16, rawTape.byteLength).fill(0xee)
+  mem.grow(1)
+
+  await flushMicrotasks(12)
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), 0, 'async replay must decode original copied bytes across memory.grow')
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [71, 72, 73, 74, 0, 0, 0, 0])
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), -4, 'completed ticket must be retired after poll')
+  mgr.dispose()
+})
+
+test('F1: offscreen replay fails closed on non-zero animation slots instead of silently dropping them', async () => {
+  resetSharedGpuDevice()
+  const mem = new WebAssembly.Memory({ initial: 1 })
+  const tape = new TapeBuilder()
+  tape.pushU32(0x52545032)
+  tape.pushU32(1)
+  tape.pushU32(3)
+  tape.pushF32(0)
+  tape.pushF32(0)
+  tape.pushF32(1)
+  tape.pushF32(1)
+  tape.pushU32(0x00ff00ff)
+  tape.pushF32(0)
+  const rawTape = tape.toUint8Array()
+  new Uint8Array(mem.buffer, 16, rawTape.byteLength).set(rawTape)
+  new Float32Array(mem.buffer, 96, 2).set([12.5, 34.0])
+
+  const mapped = new Uint8Array(256)
+  mapped.set([99, 98, 97, 96], 0)
+  const mockGpu = createMockWebGpuEnv({ readbackBytes: mapped })
+  const mgr = createWebSurfaceManager({ env: mockGpu.env, memory: mem, prewarm: true })
+  await mgr.prewarm()
+  await flushMicrotasks()
+
+  const ticket = mgr.webPalImports.web_pal_gpu_offscreen_replay_rgba_ticket(
+    128, 1, 1, 8, 16, rawTape.byteLength, 96, 2, 0, 0, true,
+  )
+  assert.ok(ticket > 0)
+  assert.equal(mgr.webPalImports.web_pal_gpu_offscreen_poll(ticket), -5, 'non-zero animation slots must fail closed with WEB_PAL_ERR_UNSUPPORTED')
+  assert.deepEqual([...new Uint8Array(mem.buffer, 128, 8)], [0, 0, 0, 0, 0, 0, 0, 0], 'failed ticket must not write readback pixels')
+
+  const replayed = await mgr.replayGpuOffscreenRgba(
+    128, 1, 1, 8, 16, rawTape.byteLength, 96, 2, 0, 0, true,
+  )
+  assert.equal(replayed, false, 'replayGpuOffscreenRgba must return false for unsupported non-zero animation slots')
+  mgr.dispose()
+})
+
+test('F2: cross-frame vector atlas allocation never reuses active coordinates of the current frame and overflows cleanly', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const dev = await mockGpu.env.navigator.gpu.requestAdapter().then(a => a.requestDevice())
+  const atlas = createZeroCopyVectorAtlas(dev, mockGpu.env, 8) // Only one 6x6 slot fits at (1, 1)
+
+  // Frame 1: allocate 6x6 slot at (1, 1), second allocation overflows
+  atlas.beginFrame()
+  const f1s1 = atlas.allocate(6, 6, 'frame1-slot')
+  assert.ok(f1s1)
+  assert.equal(f1s1.x, 1)
+  assert.equal(f1s1.y, 1)
+  assert.equal(atlas.allocate(6, 6, 'frame1-overflow'), null)
+  assert.equal(atlas.overflowCount, 1)
+  assert.equal(atlas.overflowedThisFrame, true)
+
+  // Frame 2: old inactive 'frame1-slot' MUST NOT be reusable at (1, 1) once 'frame2-first' occupies (1, 1)
+  atlas.beginFrame()
+  const f2s1 = atlas.allocate(6, 6, 'frame2-first')
+  assert.ok(f2s1)
+  assert.equal(f2s1.x, 1)
+  assert.equal(f2s1.y, 1)
+  const f2s2 = atlas.allocate(6, 6, 'frame2-second')
+  assert.equal(f2s2, null, 'second 6x6 allocation in 8x8 atlas must overflow instead of overlapping frame2-first')
+  assert.equal(atlas.overflowedThisFrame, true)
+  assert.equal(atlas.overflowCount, 2)
+
+  // Frame 3: multi-slot 64x64 atlas verifies zero pairwise overlap across frames and no stale key hit
+  const atlas64 = createZeroCopyVectorAtlas(dev, mockGpu.env, 64)
+  atlas64.beginFrame()
+  for (let i = 0; i < 4; i++) {
+    assert.ok(atlas64.allocate(30, 30, `old-${i}`))
+  }
+  atlas64.beginFrame()
+  const active = []
+  for (let i = 0; i < 4; i++) {
+    const s = atlas64.allocate(30, 30, `new-${i}`)
+    assert.ok(s)
+    active.push(s)
+  }
+  assert.equal(atlas64.allocate(30, 30, 'old-0'), null, 'stale key from prior frame must not alias active slot')
+  assert.equal(atlas64.allocate(30, 30, 'new-overflow'), null, '5th 30x30 in 64x64 must overflow')
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const a = active[i], b = active[j]
+      const overlaps = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+      assert.equal(overlaps, false, `active slots ${i} and ${j} must not overlap`)
+    }
+  }
+  atlas.destroy()
+  atlas64.destroy()
+})
+
+test('F3: failed GPU pipeline recovery transaction is not reused and subsequent recovery creates a fresh retryable transaction', async () => {
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+  const p1 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  const p2 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const [c1, c2] = await Promise.all([p1, p2])
+  assert.equal(c1.ok, true)
+  assert.equal(c2.ok, true)
+  const dev1 = c1.surface.gpu.device
+
+  // Trigger device loss with autoRecover: false so we control recovery explicitly
+  dev1.destroy()
+  await flushMicrotasks(2)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.DeviceLost)
+
+  // First recovery attempt on s1: device succeeds, but pipeline creation FAILS
+  const rec1Promise = mgr.recoverSurfaceAsync(c1.handle)
+  const epochAfterFirst = mgr.gpuEpoch
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().reject(new Error('transient pipeline compile failure'))
+  const rec1 = await rec1Promise
+  assert.equal(rec1.ok, false)
+  assert.equal(rec1.code, -6)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+
+  // Subsequent recovery on s2 (different surface) and s1 MUST create a NEW transaction and NOT reuse the failed tx
+  const rec2Promise = mgr.recoverSurfaceAsync(c2.handle)
+  const rec1RetryPromise = mgr.recoverSurfaceAsync(c1.surface.handle)
+  assert.ok(mgr.gpuEpoch > epochAfterFirst, 'retry after failed recovery must advance epoch with a fresh transaction')
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const [rec2, rec1Retry] = await Promise.all([rec2Promise, rec1RetryPromise])
+
+  assert.equal(rec2.ok, true, 's2 must recover on the new transaction')
+  assert.equal(rec1Retry.ok, true, 's1 retry must join and recover on the new transaction')
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(c1.surface.gpu.device, c2.surface.gpu.device, 'both surfaces in the retry transaction must share one valid GPUDevice')
+  assert.notEqual(c1.surface.gpu.device, dev1)
+  mgr.dispose()
+})
+
+test('F4: 3-stop gradient stroke WebGPU instance leaves interior transparent and zeroes unused extra.z/w while matching Canvas2D stroke semantics', () => {
+  assert.match(
+    SDF_UBER_SHADER_WGSL,
+    /if\s*\(\s*gt\s*!=\s*0\s*&&\s*stop_count\s*>\s*2u\s*\)/,
+    'WGSL multi-stop branch must require gt != 0',
+  )
+
+  const tb = new TapeBuilder()
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [10, 10, 80, 60])
+  tb.emit(OP_LINEAR_GRADIENT, [1, 10, 10, 90, 70]) // isStroke = 1
+  tb.emit(OP_COLOR_STOP, [0.0, 1, 0, 0, 1])
+  tb.emit(OP_COLOR_STOP, [0.5, 0, 1, 0, 1])
+  tb.emit(OP_COLOR_STOP, [1.0, 0, 0, 1, 1])
+  tb.emit(OP_STROKE_WIDTH, [4])
+  tb.emit(OP_STROKE)
+  const decoded = decodeRenderTape(tb.toUint8Array())
+  assert.equal(decoded.ok, true)
+
+  const built = buildSdfInstancesFromTape(decoded.ops, 100, 80, 1)
+  assert.equal(built.instances.length, 1)
+  const inst = built.instances[0]
+  assert.deepEqual(inst.color0, [0, 0, 0, 0], 'stroke-only rect must have transparent fill color0')
+  assert.equal(inst.params[3], 0, 'stroke-only rect fill gradType must be 0')
+  assert.equal(inst.extra[2], 0, 'OP_STROKE must zero unused extra.z (gradStart)')
+  assert.equal(inst.extra[3], 0, 'OP_STROKE must zero unused extra.w (gradCount)')
+  assert.equal(built.gradientStops.length, 0, 'unused stroke stops must not be appended for fill gradient buffer')
+
+  // Verify Canvas2D fallback skips OP_STROKE when strokeWidth <= 0 (matching WebGPU)
+  const tbZero = new TapeBuilder()
+  tbZero.emit(OP_BEGIN_PATH)
+  tbZero.emit(OP_RECT, [10, 10, 80, 60])
+  tbZero.emit(OP_STROKE_COLOR, [1, 0, 0, 1])
+  tbZero.emit(OP_STROKE_WIDTH, [0])
+  tbZero.emit(OP_STROKE)
+  const zeroOps = decodeRenderTape(tbZero.toUint8Array()).ops
+  assert.equal(buildSdfInstancesFromTape(zeroOps, 100, 80, 1).instances.length, 0)
+  const swCanvas = createSoftwareCanvas2d(100, 80)
+  const c2dRes = replayTapeCanvas2d(swCanvas.getContext('2d'), zeroOps, 100, 80, 1)
+  assert.equal(c2dRes.drawOps, 0, 'Canvas2D OP_STROKE with strokeWidth <= 0 must not draw')
+})
+
+// ---------------------------------------------------------------------------
+// Carbon Review Regressions (P1-1, P1-2, P2-1, P2-2)
+// ---------------------------------------------------------------------------
+
+test('P1-1: sequential multi-surface recovery with autoRecover:false reuses healthy GPUDevice and preserves device.lost notifications', async () => {
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+  const p1 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  const p2 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 120, logicalH: 80, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const [c1, c2] = await Promise.all([p1, p2])
+  assert.equal(c1.ok, true)
+  assert.equal(c2.ok, true)
+  const dev1 = c1.surface.gpu.device
+  assert.equal(c2.surface.gpu.device, dev1)
+
+  // Lose dev1 with autoRecover: false -> both surfaces enter DeviceLost and release s.gpu
+  dev1.destroy()
+  await flushMicrotasks(2)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c1.surface.gpu, null)
+  assert.equal(c2.surface.gpu, null)
+
+  // Step 1: Recover s1 FIRST and let its transaction complete (clearing activeRecoveryTx)
+  const rec1Promise = mgr.recoverSurfaceAsync(c1.handle)
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const rec1 = await rec1Promise
+  assert.equal(rec1.ok, true)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.Active)
+  const dev2 = c1.surface.gpu.device
+  assert.notEqual(dev2, dev1)
+  const epochAfterS1 = mgr.gpuEpoch
+
+  // Step 2: Sequentially recover s2 AFTER s1's transaction finished
+  // Must reuse dev2 without bumping epoch, retiring dev2, or creating a 3rd device
+  const rec2 = await mgr.recoverSurfaceAsync(c2.handle)
+  assert.equal(rec2.ok, true)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(mgr.gpuEpoch, epochAfterS1, 'sequential s2 recovery must reuse current epoch')
+  assert.equal(ctrl.pendingDevices.length, 0, 'sequential s2 recovery must not request a 3rd GPUDevice')
+  assert.equal(c2.surface.gpu.device, dev2, 'both surfaces must share the same recovered GPUDevice dev2')
+
+  // Step 3: Destroying dev2 later MUST still notify both s1 and s2 (dev2 must NOT have been retired)
+  dev2.destroy()
+  await flushMicrotasks(2)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost, 's1 must receive device.lost on dev2')
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.DeviceLost, 's2 must receive device.lost on dev2')
+  mgr.dispose()
+})
+
+test('P1-2: destroying one surface during shared recovery does not poison transaction for sibling or late-joining surfaces', async () => {
+  resetSharedGpuDevice()
+  const ctrl = createControllableWebGpuEnv()
+  const mgr = createWebSurfaceManager({ env: ctrl.env, prewarm: false, autoRecover: false })
+
+  const p1 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 80, dpr: 1 })
+  const p2 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 80, dpr: 1 })
+  const p3 = mgr.createSurfaceAsync({ canvas: makeMockWebGpuCanvas(), logicalW: 100, logicalH: 80, dpr: 1 })
+  await flushMicrotasks(2)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+  ctrl.pendingPipelines.shift().resolve()
+  const [c1, c2, c3] = await Promise.all([p1, p2, p3])
+  const dev1 = c1.surface.gpu.device
+
+  dev1.destroy()
+  await flushMicrotasks(2)
+  assert.equal(c1.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.DeviceLost)
+  assert.equal(c3.surface.phase, SurfaceSlotPhase.DeviceLost)
+
+  // Start concurrent recovery on s1 and s2 (sharing tx1)
+  const rec1Promise = mgr.recoverSurfaceAsync(c1.handle)
+  const rec2Promise = mgr.recoverSurfaceAsync(c2.handle)
+  const txEpoch = mgr.gpuEpoch
+  await flushMicrotasks(2)
+
+  // Destroy s1 mid-recovery while tx1.dp is still pending, then resolve tx1.dp
+  assert.equal(mgr.destroySurface(c1.surface.handle), 0)
+  ctrl.pendingDevices.shift().resolve()
+  await flushMicrotasks(2)
+
+  const rec1 = await rec1Promise
+  assert.equal(rec1.ok, false)
+  assert.equal(rec1.code, -4, 'destroyed surface recovery must return WEB_PAL_ERR_STALE_HANDLE')
+
+  // Now s3 joins recovery while tx1.pr is still pending -> tx1 must NOT be marked failed
+  const rec3Promise = mgr.recoverSurfaceAsync(c3.handle)
+  assert.equal(mgr.gpuEpoch, txEpoch, 's3 must join healthy tx1 without bumping epoch')
+  assert.equal(ctrl.pendingDevices.length, 0, 's3 joining healthy tx1 must not request another GPUDevice')
+
+  ctrl.pendingPipelines.shift().resolve()
+  const [rec2, rec3] = await Promise.all([rec2Promise, rec3Promise])
+  assert.equal(rec2.ok, true, 'sibling s2 must recover cleanly')
+  assert.equal(rec3.ok, true, 'late-joining s3 must recover cleanly')
+  assert.equal(c2.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(c3.surface.phase, SurfaceSlotPhase.Active)
+  assert.equal(c2.surface.gpu.device, c3.surface.gpu.device, 's2 and s3 must share the same recovered GPUDevice')
+  assert.notEqual(c2.surface.gpu.device, dev1)
+  mgr.dispose()
+})
+
+test('P2-1: vector atlas same-frame key hit skips redundant upload and different sizes with same key never overlap', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const dev = await mockGpu.env.navigator.gpu.requestAdapter().then(a => a.requestDevice())
+  const atlas = createZeroCopyVectorAtlas(dev, mockGpu.env, 64)
+
+  atlas.beginFrame()
+  let drawCalls = 0
+  const r1 = atlas.rasterizeAndUpload(20, 20, () => { drawCalls++ }, 'glyph-a')
+  assert.equal(r1.ok, true)
+  assert.equal(drawCalls, 1)
+  assert.equal(atlas.uploadCount, 1)
+
+  // Exact same key and size in same frame -> reuse uploaded slot without re-rasterizing or overwriting texture
+  const r2 = atlas.rasterizeAndUpload(20, 20, () => { drawCalls++ }, 'glyph-a')
+  assert.equal(r2.ok, true)
+  assert.equal(r2.reused, true)
+  assert.equal(r2.slot.x, r1.slot.x)
+  assert.equal(r2.slot.y, r1.slot.y)
+  assert.equal(drawCalls, 1, 'same-frame cached key hit must not re-invoke drawFn')
+  assert.equal(atlas.uploadCount, 1, 'same-frame cached key hit must not re-upload/overwrite active slot')
+
+  // Same key with DIFFERENT size (10x10 vs 20x20) -> MUST allocate a distinct non-overlapping slot
+  const r3 = atlas.rasterizeAndUpload(10, 10, () => { drawCalls++ }, 'glyph-a')
+  assert.equal(r3.ok, true)
+  assert.equal(drawCalls, 2)
+  assert.equal(atlas.uploadCount, 2)
+  const overlaps =
+    r1.slot.x < r3.slot.x + r3.slot.w && r3.slot.x < r1.slot.x + r1.slot.w &&
+    r1.slot.y < r3.slot.y + r3.slot.h && r3.slot.y < r1.slot.y + r1.slot.h
+  assert.equal(overlaps, false, 'different-sized allocation with same key must not overlap existing slot')
+  atlas.destroy()
+})
+
+test('P2-2: emitComplexPathViaAtlas applies strokeGrad and fillGrad on rotated/complex paths with minimal-context fallback', async () => {
+  resetSharedGpuDevice()
+  const mockGpu = createMockWebGpuEnv()
+  const dev = await mockGpu.env.navigator.gpu.requestAdapter().then(a => a.requestDevice())
+
+  // Case A: Full 2D context with createLinearGradient / createRadialGradient
+  const recordedStyles = []
+  class GradientTrackingOffscreen {
+    constructor(w, h) { this.width = w; this.height = h }
+    getContext(kind) {
+      if (kind !== '2d') return null
+      const ctx = {
+        fillStyle: null,
+        strokeStyle: null,
+        lineWidth: 1,
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        translate() {},
+        scale() {},
+        transform() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        closePath() {},
+        createLinearGradient(x0, y0, x1, y1) {
+          const stops = []
+          return { kind: 'linear', x0, y0, x1, y1, stops, addColorStop(o, c) { stops.push({ o, c }) } }
+        },
+        createRadialGradient(x0, y0, r0, x1, y1, r1) {
+          const stops = []
+          return { kind: 'radial', x0, y0, r0, x1, y1, r1, stops, addColorStop(o, c) { stops.push({ o, c }) } }
+        },
+        stroke() { recordedStyles.push({ op: 'stroke', style: ctx.strokeStyle }) },
+        fill() { recordedStyles.push({ op: 'fill', style: ctx.fillStyle }) },
+      }
+      return ctx
+    }
+  }
+  const atlasFull = createZeroCopyVectorAtlas(dev, { ...mockGpu.env, OffscreenCanvas: GradientTrackingOffscreen }, 256)
+  const tb = new TapeBuilder()
+  tb.emit(OP_ROTATE, [0.3]) // Force complex path atlas branch even for OP_RECT
+  tb.emit(OP_BEGIN_PATH)
+  tb.emit(OP_RECT, [10, 10, 40, 30])
+  tb.emit(OP_LINEAR_GRADIENT, [1, 10, 10, 50, 40]) // strokeGrad
+  tb.emit(OP_COLOR_STOP, [0.0, 1, 0, 0, 1])
+  tb.emit(OP_COLOR_STOP, [1.0, 0, 0, 1, 1])
+  tb.emit(OP_STROKE_WIDTH, [3])
+  tb.emit(OP_STROKE)
+  tb.emit(OP_RADIAL_GRADIENT, [0, 30, 25, 2, 30, 25, 20]) // fillGrad
+  tb.emit(OP_COLOR_STOP, [0.0, 0, 1, 0, 1])
+  tb.emit(OP_COLOR_STOP, [1.0, 1, 1, 0, 1])
+  tb.emit(OP_FILL)
+  const ops = decodeRenderTape(tb.toUint8Array()).ops
+  buildSdfInstancesFromTape(ops, 128, 128, 1, atlasFull)
+
+  assert.equal(recordedStyles.length, 2)
+  assert.equal(recordedStyles[0].op, 'stroke')
+  assert.equal(recordedStyles[0].style.kind, 'linear', 'complex path stroke must use CanvasGradient for strokeGrad')
+  assert.equal(recordedStyles[0].style.stops.length, 2)
+  assert.equal(recordedStyles[1].op, 'fill')
+  assert.equal(recordedStyles[1].style.kind, 'radial', 'complex path fill must use CanvasGradient for fillGrad')
+  assert.equal(recordedStyles[1].style.stops.length, 2)
+  atlasFull.destroy()
+
+  // Case B: Minimal mock 2D context without createLinearGradient/createRadialGradient -> falls back to first stop color
+  const fallbackStyles = []
+  class MinimalOffscreen {
+    constructor(w, h) { this.width = w; this.height = h }
+    getContext(kind) {
+      if (kind !== '2d') return null
+      const ctx = {
+        fillStyle: null,
+        strokeStyle: null,
+        lineWidth: 1,
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        translate() {},
+        scale() {},
+        transform() {},
+        beginPath() {},
+        rect() {},
+        stroke() { fallbackStyles.push({ op: 'stroke', style: ctx.strokeStyle }) },
+        fill() { fallbackStyles.push({ op: 'fill', style: ctx.fillStyle }) },
+      }
+      return ctx
+    }
+  }
+  const atlasMin = createZeroCopyVectorAtlas(dev, { ...mockGpu.env, OffscreenCanvas: MinimalOffscreen }, 256)
+  buildSdfInstancesFromTape(ops, 128, 128, 1, atlasMin)
+  assert.equal(fallbackStyles.length, 2)
+  assert.equal(fallbackStyles[0].style, 'rgba(255,0,0,1)', 'minimal ctx stroke fallback must use first stop color')
+  assert.equal(fallbackStyles[1].style, 'rgba(0,255,0,1)', 'minimal ctx fill fallback must use first stop color')
+  atlasMin.destroy()
+})
