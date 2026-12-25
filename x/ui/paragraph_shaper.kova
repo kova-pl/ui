@@ -1860,7 +1860,48 @@ struct ParagraphStorage {
     boxes: PinnedBuffer[u8],
     glyphs: PinnedBuffer[PositionedText],
     text: PinnedBuffer[u8],
+    input_text_len: i64,
+    input_spans: Vec[TextSpan],
+    input_boxes: Vec[InlineBoxSpec],
+    input_strut: StrutMetrics,
     native: PinnedBuffer[u8],
+}
+
+struct ParagraphHandleSlot {
+    storage_ptr: usize,
+    generation: u32,
+}
+
+fn tl_pack_handle(slot: u32, generation: u32) -> u64 {
+    return (builtin.to[u64](generation) << 32) | builtin.to[u64](slot)
+}
+
+fn tl_handle_slot(handle: u64) -> u32 {
+    return builtin.lossy_to[u32](handle & 0xffffffff)
+}
+
+fn tl_handle_gen(handle: u64) -> u32 {
+    return builtin.lossy_to[u32](handle >> 32)
+}
+
+fn tl_clone_spans(spans: []TextSpan) -> Vec[TextSpan] {
+    let mut out = Vec[TextSpan].with_capacity(spans.len())
+    let mut i: i64 = 0
+    while i < spans.len() {
+        out.push(spans[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn tl_clone_boxes(boxes: []InlineBoxSpec) -> Vec[InlineBoxSpec] {
+    let mut out = Vec[InlineBoxSpec].with_capacity(boxes.len())
+    let mut i: i64 = 0
+    while i < boxes.len() {
+        out.push(boxes[i])
+        i = i + 1
+    }
+    return out
 }
 
 @io
@@ -1878,7 +1919,7 @@ fn tl_alloc_paragraph_record(move storage: ParagraphStorage) -> usize {
 }
 
 fn tl_load_paragraph_record(handle: usize) -> ParagraphRecord {
-    assert_msg(handle != 0, "null paragraph handle")
+    assert_msg(handle != 0, "stale or null paragraph handle")
     return unsafe { (*ptr.from_addr[*mut ParagraphStorage](handle)).record }
 }
 
@@ -2217,14 +2258,21 @@ fn tl_shape_deterministic(text: String, spans: []TextSpan, boxes: []InlineBoxSpe
         boxes: move owned_boxes,
         glyphs: move owned_glyphs,
         text: move owned_text,
+        input_text_len: byte_len(text),
+        input_spans: tl_clone_spans(spans),
+        input_boxes: tl_clone_boxes(boxes),
+        input_strut: strut,
         native: move owned_native,
     })
     if handle == 0 { return Err(ParagraphError.OutOfMemory) }
-    return Ok(ShapedParagraph { handle: handle })
+    return Ok(ShapedParagraph { handle: handle, slot: 0, generation: 0, cache_ptr: 0 })
 }
 
 pub struct ShapedParagraph {
     handle: usize,
+    slot: u32,
+    generation: u32,
+    cache_ptr: usize,
 }
 
 impl ShapedParagraph {
@@ -2382,39 +2430,65 @@ impl ShapedParagraph {
             outline_bytes_ptr: shaped.outline_bytes,
         }
         let owned_boxes = PinnedBuffer[u8].new()
-        let owned_text = PinnedBuffer[u8].new()
         let h = tl_alloc_paragraph_record(ParagraphStorage {
             record: rec,
             lines: PinnedBuffer[LineMetrics].new(),
             cells: PinnedBuffer[ClusterCell].new(),
             boxes: move owned_boxes,
             glyphs: PinnedBuffer[PositionedText].new(),
-            text: move owned_text,
+            text: move utf8,
+            input_text_len: utf8_n,
+            input_spans: tl_clone_spans(spans),
+            input_boxes: tl_clone_boxes(boxes),
+            input_strut: strut,
             native: move output,
         })
         if h == 0 {
             return Err(ParagraphError.OutOfMemory)
         }
-        return Ok(ShapedParagraph { handle: h })
+        return Ok(ShapedParagraph { handle: h, slot: 0, generation: 0, cache_ptr: 0 })
+    }
+
+    fn resolve_storage(self) -> usize {
+        if self.slot == 0 {
+            return self.handle
+        }
+        if self.cache_ptr == 0 || self.generation == 0 {
+            return 0
+        }
+        let slot_idx = builtin.to[i64](self.slot)
+        unsafe {
+            let raw = ptr.from_addr[*mut ParagraphLayoutCacheRaw](self.cache_ptr)
+            if !(*raw).alive { return 0 }
+            if slot_idx <= 0 || slot_idx >= (*raw).handle_slots.len() { return 0 }
+            let sl = (*raw).handle_slots.index_get(slot_idx)
+            if sl.generation != self.generation || sl.storage_ptr == 0 { return 0 }
+            return sl.storage_ptr
+        }
+    }
+
+    fn load_record(self) -> ParagraphRecord {
+        return tl_load_paragraph_record(self.resolve_storage())
     }
 
     @io
     pub fn destroy(self) -> void {
+        if self.slot != 0 { return }
         tl_free_paragraph_handle(self.handle, false)
     }
 
-    pub fn native_handle(self) -> usize { return self.handle }
+    pub fn native_handle(self) -> usize { return self.resolve_storage() }
 
     /// Number of visual cells to visit with positioned_text for deterministic
     /// layout. Inline boxes and unstyled cells have no text to paint.
     pub fn positioned_count(self) -> i64 {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         return if rec.glyphs == 0 { 0 } else { builtin.to[i64](rec.cell_count) }
     }
 
     @io
     pub fn positioned_text(self, index: i64) -> Option[LegacyParagraphGlyph] {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         if index < 0 || index >= builtin.to[i64](rec.cell_count) || rec.glyphs == 0 { return None }
         let glyph = unsafe { ptr_load[PositionedText](builtin.lossy_to[i64](rec.glyphs), index) }
         if glyph.length == 0 { return None }
@@ -2429,34 +2503,34 @@ impl ShapedParagraph {
 
     /// Native outline storage only. Deterministic paragraphs expose positioned_text.
     pub fn outline_bytes_ptr(self) -> usize {
-        return tl_load_paragraph_record(self.handle).outline_bytes_ptr
+        return self.load_record().outline_bytes_ptr
     }
 
     pub fn outline_bytes_len(self) -> u32 {
-        return tl_load_paragraph_record(self.handle).outline_byte_len
+        return self.load_record().outline_byte_len
     }
 
     pub fn bounds(self) -> Rect {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         return SurfaceRect { x: 0.0, y: 0.0, w: rec.bounds_w, h: rec.bounds_h }
     }
 
     pub fn span_count(self) -> u32 {
-        return tl_load_paragraph_record(self.handle).span_count
+        return self.load_record().span_count
     }
 
     pub fn utf16_length(self) -> u32 {
-        return tl_load_paragraph_record(self.handle).utf16_len
+        return self.load_record().utf16_len
     }
 
     pub fn line_count(self) -> u32 {
-        return tl_load_paragraph_record(self.handle).line_count
+        return self.load_record().line_count
     }
 
     @io
     pub fn hit_test(self, x: f32, y: f32) -> CaretHit {
         assert_msg(tl_is_finite_f32(x) && tl_is_finite_f32(y), "invalid paragraph hit point")
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let lc = builtin.to[i64](rec.line_count)
         let mut line_idx: i64 = lc - 1
         let mut i: i64 = 0
@@ -2510,7 +2584,7 @@ impl ShapedParagraph {
 
     @io
     pub fn caret_metrics_for_hit(self, hit: CaretHit) -> CaretMetrics {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let ci = builtin.to[i64](hit.cell_index)
         if ci >= 0 && ci < builtin.to[i64](rec.cell_count) {
             let cell = tl_rec_cell_at(rec, ci)
@@ -2531,7 +2605,7 @@ impl ShapedParagraph {
 
     @io
     pub fn caret_metrics_on_line(self, utf16_offset: u32, trailing: bool, line_index: u32) -> CaretMetrics {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let offset = if utf16_offset > rec.utf16_len { rec.utf16_len } else { utf16_offset }
         let lc = builtin.to[i64](rec.line_count)
         let req_li = builtin.to[i64](line_index)
@@ -2562,7 +2636,7 @@ impl ShapedParagraph {
 
     @io
     pub fn inline_box_rect(self, box_index: usize) -> Rect {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let idx = builtin.lossy_to[i64](box_index)
         assert_msg(idx >= 0 && idx < builtin.to[i64](rec.box_count), "paragraph inline box index out of range")
         return tl_rec_box_at(rec, idx)
@@ -2570,7 +2644,7 @@ impl ShapedParagraph {
 
     @io
     pub fn lines(self) -> Vec[LineMetrics] {
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let n = builtin.to[i64](rec.line_count)
         let mut out = Vec[LineMetrics].with_capacity(n)
         let mut i: i64 = 0
@@ -2585,7 +2659,7 @@ impl ShapedParagraph {
     pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[Rect] {
         let mut result = Vec[Rect].new()
         if utf16_start >= utf16_end { return move result }
-        let rec = tl_load_paragraph_record(self.handle)
+        let rec = self.load_record()
         let mut line_rects = Vec[Rect].new()
         let mut cur_line: u32 = 0
         let cc = builtin.to[i64](rec.cell_count)
@@ -2632,7 +2706,7 @@ struct RetainedCacheEntry {
     span_sig: u64,
     box_sig: u64,
     strut_sig: u64,
-    handle: usize,
+    handle: u64,
     prev_lru: i64,
     next_lru: i64,
     hash_next: i64,
@@ -2649,7 +2723,7 @@ struct TransientSlot {
     span_sig: u64,
     box_sig: u64,
     strut_sig: u64,
-    handle: usize,
+    handle: u64,
 }
 
 struct ParagraphLayoutCacheStats {
@@ -2661,15 +2735,19 @@ struct ParagraphLayoutCacheStats {
 }
 
 struct ParagraphLayoutCacheRaw {
+    alive: bool,
     capacity: i64,
     count: i64,
     lru_head: i64,
     lru_tail: i64,
+    retired_head: i64,
     backend_det: u32,
     entries: Vec[RetainedCacheEntry],
     ring: Vec[TransientSlot],
-    retired: Vec[usize],
+    retired: Vec[u64],
     buckets: Vec[i64],
+    handle_slots: Vec[ParagraphHandleSlot],
+    free_handle_slots: Vec[u32],
     stats: ParagraphLayoutCacheStats,
 }
 
@@ -2712,42 +2790,102 @@ fn tl_pin_handle(handle: usize) -> void {
     }
 }
 
+fn tl_matches_cache_identity(
+    storage_addr: usize,
+    text: String,
+    spans: []TextSpan,
+    boxes: []InlineBoxSpec,
+    strut: StrutMetrics,
+) -> bool {
+    if storage_addr == 0 { return false }
+    let tlen = byte_len(text)
+    unsafe {
+        let p = ptr.from_addr[*mut ParagraphStorage](storage_addr)
+        if (*p).input_text_len != tlen { return false }
+        let stored_text = (*p).text.as_slice()
+        if stored_text.len() < tlen { return false }
+        let mut ti: i64 = 0
+        while ti < tlen {
+            if stored_text[ti] != builtin.truncate[u8](byte_at(text, ti)) {
+                return false
+            }
+            ti = ti + 1
+        }
+        if (*p).input_spans.len() != spans.len() { return false }
+        let mut si: i64 = 0
+        while si < spans.len() {
+            let sa = (*p).input_spans.index_get(si)
+            let sb = spans[si]
+            if sa.byte_range.start != sb.byte_range.start ||
+               sa.byte_range.end != sb.byte_range.end ||
+               sa.font_token != sb.font_token ||
+               ps_f32_bits(sa.font_size) != ps_f32_bits(sb.font_size) ||
+               sa.weight != sb.weight ||
+               sa.italic != sb.italic ||
+               sa.strikethrough != sb.strikethrough ||
+               sa.tabular_nums != sb.tabular_nums {
+                return false
+            }
+            si = si + 1
+        }
+        if (*p).input_boxes.len() != boxes.len() { return false }
+        let mut bi: i64 = 0
+        while bi < boxes.len() {
+            let ba = (*p).input_boxes.index_get(bi)
+            let bb = boxes[bi]
+            if ba.byte_offset != bb.byte_offset ||
+               ps_f32_bits(ba.width) != ps_f32_bits(bb.width) ||
+               ps_f32_bits(ba.ascent) != ps_f32_bits(bb.ascent) ||
+               ps_f32_bits(ba.descent) != ps_f32_bits(bb.descent) {
+                return false
+            }
+            bi = bi + 1
+        }
+        let st = (*p).input_strut
+        if st.enabled != strut.enabled { return false }
+        if st.enabled {
+            if ps_f32_bits(st.min_ascent) != ps_f32_bits(strut.min_ascent) ||
+               ps_f32_bits(st.min_descent) != ps_f32_bits(strut.min_descent) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 fn tl_compute_strut_sig(strut: StrutMetrics) -> u64 {
     if !strut.enabled { return 0 }
-    let asc = builtin.to[u64](builtin.bitcast[u32](strut.min_ascent))
-    let desc = builtin.to[u64](builtin.bitcast[u32](strut.min_descent))
     let mut h: u64 = 14695981039346656037
-    h = (h ^ 1).wrapping_mul(1099511628211)
-    h = (h ^ asc).wrapping_mul(1099511628211)
-    h = (h ^ desc).wrapping_mul(1099511628211)
+    h = ps_fnv_mix(h, 1)
+    h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(strut.min_ascent)) << 32) | builtin.to[u64](ps_f32_bits(strut.min_descent)))
     return if h == 0 { 1 } else { h }
 }
 
 fn tl_compute_spans_boxes_sig(spans: []TextSpan, boxes: []InlineBoxSpec, strut: StrutMetrics) -> (u64, u64) {
-    let mut ssig: u64 = if strut.enabled {
-        (builtin.to[u64](builtin.bitcast[u32](strut.min_ascent)) << 32) |
-        builtin.to[u64](builtin.bitcast[u32](strut.min_descent))
-    } else { 14695981039346656037 }
-    ssig = (ssig ^ builtin.lossy_to[u64](spans.len())).wrapping_mul(1099511628211)
+    let mut ssig: u64 = 0x9e3779b97f4a7c15
+    if strut.enabled {
+        ssig = ps_fnv_mix(ssig, 1)
+        ssig = ps_fnv_mix(ssig, (builtin.to[u64](ps_f32_bits(strut.min_ascent)) << 32) | builtin.to[u64](ps_f32_bits(strut.min_descent)))
+    } else {
+        ssig = ps_fnv_mix(ssig, 0)
+    }
+    ssig = ps_fnv_mix(ssig, builtin.lossy_to[u64](spans.len()))
     let mut i: i64 = 0
     while i < spans.len() {
         let s = spans[i]
-        let fbits = builtin.to[u64](builtin.bitcast[u32](s.font_size))
         let fl: u64 = builtin.to[u64]((if s.italic { 1 } else { 0 }) | (if s.strikethrough { 2 } else { 0 }) | (if s.tabular_nums { 4 } else { 0 }))
-        ssig = (ssig ^ builtin.to[u64](s.byte_range.start)).wrapping_mul(1099511628211)
-        ssig = (ssig ^ builtin.to[u64](s.byte_range.end)).wrapping_mul(1099511628211)
-        ssig = (ssig ^ fbits ^ (builtin.to[u64](s.font_token) << 32) ^ (builtin.to[u64](s.weight) << 16) ^ fl).wrapping_mul(1099511628211)
+        ssig = ps_fnv_mix(ssig, (builtin.to[u64](s.byte_range.start) << 32) | builtin.to[u64](s.byte_range.end))
+        ssig = ps_fnv_mix(ssig, (builtin.to[u64](ps_f32_bits(s.font_size)) << 32) | builtin.to[u64](s.weight))
+        ssig = ps_fnv_mix(ssig, (builtin.to[u64](s.font_token) << 32) | fl)
         i = i + 1
     }
-    let mut bsig: u64 = 5381
-    bsig = (bsig ^ builtin.lossy_to[u64](boxes.len())).wrapping_mul(33)
+    let mut bsig: u64 = 0x517cc1b727220a95
+    bsig = ps_fnv_mix(bsig, builtin.lossy_to[u64](boxes.len()))
     let mut j: i64 = 0
     while j < boxes.len() {
         let b = boxes[j]
-        bsig = (bsig ^ builtin.to[u64](b.byte_offset)).wrapping_mul(33)
-        bsig = (bsig ^ builtin.to[u64](builtin.bitcast[u32](b.width))).wrapping_mul(33)
-        bsig = (bsig ^ builtin.to[u64](builtin.bitcast[u32](b.ascent))).wrapping_mul(33)
-        bsig = (bsig ^ builtin.to[u64](builtin.bitcast[u32](b.descent))).wrapping_mul(33)
+        bsig = ps_fnv_mix(bsig, (builtin.to[u64](b.byte_offset) << 32) | builtin.to[u64](ps_f32_bits(b.width)))
+        bsig = ps_fnv_mix(bsig, (builtin.to[u64](ps_f32_bits(b.ascent)) << 32) | builtin.to[u64](ps_f32_bits(b.descent)))
         j = j + 1
     }
     return (ssig, bsig)
@@ -2790,7 +2928,7 @@ fn tl_insert_cache_retained(
     ssig: u64,
     bsig: u64,
     stsig: u64,
-    handle: usize,
+    handle: u64,
 ) -> void {
     if raw.capacity <= 0 { return }
     let mut target_idx: i64 = -1
@@ -2871,16 +3009,22 @@ impl ParagraphLayoutCache {
         }
         let mut buckets = Vec[i64].with_capacity(RETAINED_HASH_BUCKETS)
         for i in 0..RETAINED_HASH_BUCKETS { buckets.push(-1) }
+        let mut handle_slots = Vec[ParagraphHandleSlot].with_capacity(128)
+        handle_slots.push(ParagraphHandleSlot { storage_ptr: 0, generation: 0 })
         let raw = ParagraphLayoutCacheRaw {
+            alive: true,
             capacity: cap,
             count: 0,
             lru_head: -1,
             lru_tail: -1,
+            retired_head: 0,
             backend_det: match backend { .Native => 0, .Deterministic => 1 },
             entries: Vec[RetainedCacheEntry].with_capacity(cap),
             ring: move ring,
-            retired: Vec[usize].new(),
+            retired: Vec[u64].with_capacity(RETIRED_PARAGRAPH_GRACE_CAP),
             buckets: move buckets,
+            handle_slots: move handle_slots,
+            free_handle_slots: Vec[u32].with_capacity(64),
             stats: ParagraphLayoutCacheStats {},
         }
         unsafe {
@@ -2932,27 +3076,78 @@ impl ParagraphLayoutCache {
     ) -> Result[ShapedParagraph, ParagraphError] {
         assert_msg(self.handle != 0, "null ParagraphLayoutCache")
         let p = self.state()
-        return unsafe { (*p).tl_shape_cached(tier, text, spans, boxes, max_width, strut) }
+        return unsafe { (*p).tl_shape_cached(self.handle, tier, text, spans, boxes, max_width, strut) }
     }
 }
 
 impl ParagraphLayoutCacheRaw {
+    fn register_handle(mut self, storage_ptr: usize) -> u64 {
+        tl_pin_handle(storage_ptr)
+        let one_u32: u32 = 1
+        if let Some(reused_slot) = self.free_handle_slots.pop() {
+            let idx = builtin.to[i64](reused_slot)
+            let mut sl = self.handle_slots.index_get(idx)
+            let gen: u32 = if sl.generation == 0 { one_u32 } else { sl.generation }
+            sl.storage_ptr = storage_ptr
+            sl.generation = gen
+            let _ = self.handle_slots.set(idx, sl)
+            return tl_pack_handle(reused_slot, gen)
+        }
+        let new_slot = builtin.lossy_to[u32](self.handle_slots.len())
+        self.handle_slots.push(ParagraphHandleSlot {
+            storage_ptr: storage_ptr,
+            generation: one_u32,
+        })
+        return tl_pack_handle(new_slot, one_u32)
+    }
+
+    fn resolve_slot_storage(self, packed: u64) -> usize {
+        if packed == 0 || !self.alive { return 0 }
+        let slot_idx = builtin.to[i64](tl_handle_slot(packed))
+        let gen = tl_handle_gen(packed)
+        if slot_idx <= 0 || gen == 0 || slot_idx >= self.handle_slots.len() { return 0 }
+        let sl = self.handle_slots.index_get(slot_idx)
+        if sl.generation != gen || sl.storage_ptr == 0 { return 0 }
+        return sl.storage_ptr
+    }
+
     @io
-    fn retire_gracefully(mut self, old_handle: usize) -> void {
+    fn free_slot_handle(mut self, packed: u64) -> void {
+        if packed == 0 { return }
+        let slot_idx = builtin.to[i64](tl_handle_slot(packed))
+        let gen = tl_handle_gen(packed)
+        if slot_idx <= 0 || gen == 0 || slot_idx >= self.handle_slots.len() { return }
+        let mut sl = self.handle_slots.index_get(slot_idx)
+        if sl.generation != gen || sl.storage_ptr == 0 { return }
+        let storage_addr = sl.storage_ptr
+        let one_u32: u32 = 1
+        let next_gen = sl.generation.wrapping_add(one_u32)
+        sl.generation = if next_gen == 0 { one_u32 } else { next_gen }
+        sl.storage_ptr = 0
+        let _ = self.handle_slots.set(slot_idx, sl)
+        self.free_handle_slots.push(builtin.lossy_to[u32](slot_idx))
+        tl_free_paragraph_handle(storage_addr, true)
+    }
+
+    fn make_cached_paragraph(self_addr: usize, packed: u64) -> ShapedParagraph {
+        return ShapedParagraph {
+            handle: 0,
+            slot: tl_handle_slot(packed),
+            generation: tl_handle_gen(packed),
+            cache_ptr: self_addr,
+        }
+    }
+
+    @io
+    fn retire_gracefully(mut self, old_handle: u64) -> void {
         if old_handle == 0 { return }
         if self.retired.len() >= RETIRED_PARAGRAPH_GRACE_CAP {
-            let victim = self.retired.index_get(0)
+            let victim = self.retired.index_get(self.retired_head)
             if victim != 0 {
-                tl_free_paragraph_handle(victim, true)
+                self.free_slot_handle(victim)
             }
-            let last = self.retired.len() - 1
-            let mut k: i64 = 0
-            while k < last {
-                let next_h = self.retired.index_get(k + 1)
-                let _ = self.retired.set(k, next_h)
-                k = k + 1
-            }
-            let _ = self.retired.set(last, old_handle)
+            let _ = self.retired.set(self.retired_head, old_handle)
+            self.retired_head = (self.retired_head + 1) % RETIRED_PARAGRAPH_GRACE_CAP
         } else {
             self.retired.push(old_handle)
         }
@@ -2960,30 +3155,58 @@ impl ParagraphLayoutCacheRaw {
 
     @io
     fn clear(mut self) -> void {
+        if !self.alive { return }
+        self.alive = false
         let mut i: i64 = 0
         while i < self.count {
-            let e = self.entries.index_get(i)
-            if e.occupied != 0 && e.handle != 0 { tl_free_paragraph_handle(e.handle, true) }
+            let mut e = self.entries.index_get(i)
+            if e.occupied != 0 && e.handle != 0 {
+                self.free_slot_handle(e.handle)
+            }
+            e.occupied = 0
+            e.handle = 0
+            e.prev_lru = -1
+            e.next_lru = -1
+            e.hash_next = -1
+            let _ = self.entries.set(i, e)
             i = i + 1
+        }
+        self.count = 0
+        self.lru_head = -1
+        self.lru_tail = -1
+        let mut bi: i64 = 0
+        let b_len = self.buckets.len()
+        while bi < b_len {
+            let _ = self.buckets.set(bi, -1)
+            bi = bi + 1
         }
         let mut r: i64 = 0
         while r < TRANSIENT_PARAGRAPH_RING_CAP {
-            let sl = self.ring.index_get(r)
-            if sl.occupied != 0 && sl.handle != 0 { tl_free_paragraph_handle(sl.handle, true) }
+            let mut sl = self.ring.index_get(r)
+            if sl.occupied != 0 && sl.handle != 0 {
+                self.free_slot_handle(sl.handle)
+            }
+            sl.occupied = 0
+            sl.handle = 0
+            let _ = self.ring.set(r, sl)
             r = r + 1
         }
         let mut oi: i64 = 0
         let old_len = self.retired.len()
         while oi < old_len {
             let h = self.retired.index_get(oi)
-            if h != 0 { tl_free_paragraph_handle(h, true) }
+            if h != 0 { self.free_slot_handle(h) }
+            let _ = self.retired.set(oi, 0)
             oi = oi + 1
         }
+        self.retired.clear()
+        self.retired_head = 0
     }
 
     @io
     fn tl_shape_cached(
         mut self,
+        self_addr: usize,
         tier: ParagraphCacheTier,
         text: String,
         spans: []TextSpan,
@@ -2991,7 +3214,7 @@ impl ParagraphLayoutCacheRaw {
         max_width: f32,
         strut: StrutMetrics,
     ) -> Result[ShapedParagraph, ParagraphError] {
-        let w_bits = builtin.bitcast[u32](max_width)
+        let w_bits = ps_f32_bits(max_width)
         return match tier {
             .TransientStream(revision, slot_hint) => {
                 let slot_idx = builtin.to[i64](slot_hint) % TRANSIENT_PARAGRAPH_RING_CAP
@@ -3004,14 +3227,15 @@ impl ParagraphLayoutCacheRaw {
                 if cur.occupied != 0 && cur.revision == revision && cur.width_bits == w_bits &&
                    cur.key_hash == thash && cur.key_hash2 == thash2 && cur.text_len == tlen &&
                    cur.span_sig == ssig && cur.box_sig == bsig && cur.strut_sig == stsig &&
-                   cur.handle != 0 {
+                   cur.handle != 0 &&
+                   tl_matches_cache_identity(self.resolve_slot_storage(cur.handle), text, spans, boxes, strut) {
                     self.stats.transient_hits = self.stats.transient_hits + 1
-                    return Ok(ShapedParagraph { handle: cur.handle })
+                    return Ok(ParagraphLayoutCacheRaw.make_cached_paragraph(self_addr, cur.handle))
                 }
                 let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if self.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {
                     return Err(err)
                 }
-                tl_pin_handle(para.handle)
+                let packed = self.register_handle(para.handle)
                 if cur.occupied != 0 && cur.handle != 0 {
                     self.retire_gracefully(cur.handle)
                 }
@@ -3025,10 +3249,10 @@ impl ParagraphLayoutCacheRaw {
                     span_sig: ssig,
                     box_sig: bsig,
                     strut_sig: stsig,
-                    handle: para.handle,
+                    handle: packed,
                 })
                 self.stats.transient_shapes = self.stats.transient_shapes + 1
-                Ok(para)
+                Ok(ParagraphLayoutCacheRaw.make_cached_paragraph(self_addr, packed))
             },
             .RetainedImmutable(pre_hash) => {
                 let thash = if pre_hash != 0 { pre_hash } else { fnv1a_text_hash(text) }
@@ -3040,10 +3264,12 @@ impl ParagraphLayoutCacheRaw {
                 while cur_idx >= 0 {
                     let e = self.entries.index_get(cur_idx)
                     if e.occupied != 0 && e.key_hash == thash && e.key_hash2 == thash2 && e.text_len == tlen &&
-                       e.width_bits == w_bits && e.span_sig == ssig && e.box_sig == bsig && e.strut_sig == stsig {
+                       e.width_bits == w_bits && e.span_sig == ssig && e.box_sig == bsig && e.strut_sig == stsig &&
+                       e.handle != 0 &&
+                       tl_matches_cache_identity(self.resolve_slot_storage(e.handle), text, spans, boxes, strut) {
                         self.stats.retained_hits = self.stats.retained_hits + 1
                         tl_promote_cache_lru(mut self, cur_idx)
-                        return Ok(ShapedParagraph { handle: e.handle })
+                        return Ok(ParagraphLayoutCacheRaw.make_cached_paragraph(self_addr, e.handle))
                     }
                     cur_idx = e.hash_next
                 }
@@ -3052,9 +3278,9 @@ impl ParagraphLayoutCacheRaw {
                     return Err(err)
                 }
                 if self.capacity == 0 { return Ok(para) }
-                tl_pin_handle(para.handle)
-                tl_insert_cache_retained(mut self, thash, thash2, tlen, w_bits, ssig, bsig, stsig, para.handle)
-                Ok(para)
+                let packed = self.register_handle(para.handle)
+                tl_insert_cache_retained(mut self, thash, thash2, tlen, w_bits, ssig, bsig, stsig, packed)
+                Ok(ParagraphLayoutCacheRaw.make_cached_paragraph(self_addr, packed))
             },
         }
     }
