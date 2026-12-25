@@ -796,3 +796,51 @@ for (const [label, bootMod] of BOOT_VARIANTS) {
     assert.equal(warnings.length, 1);
   });
 }
+
+test('offscreen RTP2 decoder transforms PushClip and normalizes negative-scale FillRect/StrokeRect identically in source and minified builds', async () => {
+  const bytes = [];
+  const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); bytes.push(...b); };
+  const f32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); bytes.push(...b); };
+  // Header: RTP2 magic + 7 ops
+  u32(0x52545032); u32(7);
+  // 1. PushTransform(translateX=10, translateY=20, scaleX=-2, scaleY=-1.5)
+  u32(8); f32(10); f32(20); f32(-2); f32(-1.5);
+  // 2. PushClip(x=5, y=4, w=10, h=8, r=2) -> tx=-20, ty=2, tw=20, th=12, tr=3
+  u32(1); f32(5); f32(4); f32(10); f32(8); f32(2);
+  // 3. FillRect(x=1, y=2, w=4, h=6, rgba=0x112233ff, r=1) -> tx=0, ty=8, tw=8, th=9, tr=1.5
+  u32(3); f32(1); f32(2); f32(4); f32(6); u32(0x112233ff); f32(1);
+  // 4. StrokeRect(x=2, y=3, w=5, h=4, rgba=0xff0000ff, strokeWidth=2, r=0) -> tx=-4, ty=9.5, tw=10, th=6, sw=3
+  u32(4); f32(2); f32(3); f32(5); f32(4); u32(0xff0000ff); f32(2); f32(0);
+  // 5. PopClip
+  u32(2);
+  // 6. PopTransform
+  u32(9);
+  // 7. FillRect under identity transform(x=3, y=4, w=5, h=6, rgba=0x00ff00ff, r=0)
+  u32(3); f32(3); f32(4); f32(5); f32(6); u32(0x00ff00ff); f32(0);
+
+  const tape = new Uint8Array(bytes);
+  for (const modName of ['kova-ui-offscreen.src.mjs', 'kova-ui-offscreen.mjs']) {
+    const { decodeOffscreenRtp2 } = await import(pathToFileURL(path.join(RUNTIME_DIR, modName)).href);
+    const ops = decodeOffscreenRtp2(tape);
+    assert.ok(Array.isArray(ops), `${modName}: expected decoded ops`);
+    // PushClip emits SAVE(10), BEGIN_PATH(0), ROUNDED_RECT(8), CLIP(23)
+    assert.equal(ops[0].opcode, 10);
+    assert.equal(ops[1].opcode, 0);
+    assert.equal(ops[2].opcode, 8);
+    assert.deepEqual(Array.from(ops[2].args), [-20, 2, 20, 12, 3], `${modName}: PushClip transformed & normalized`);
+    assert.equal(ops[3].opcode, 23);
+    // FillRect emits BEGIN_PATH(0), ROUNDED_RECT(8), FILL_COLOR(16), FILL(24)
+    assert.equal(ops[5].opcode, 8);
+    assert.deepEqual(Array.from(ops[5].args), [0, 8, 8, 9, 1.5], `${modName}: FillRect negative-scale normalized`);
+    // StrokeRect emits BEGIN_PATH(0), RECT(7), STROKE_COLOR(17), STROKE_WIDTH(18), STROKE(25)
+    assert.equal(ops[9].opcode, 7);
+    assert.deepEqual(Array.from(ops[9].args), [-4, 9.5, 10, 6], `${modName}: StrokeRect negative-scale normalized`);
+    assert.equal(ops[11].opcode, 18);
+    assert.deepEqual(Array.from(ops[11].args), [3], `${modName}: StrokeRect strokeWidth scaled by min(|sx|,|sy|)`);
+    // PopClip emits RESTORE(11)
+    assert.equal(ops[13].opcode, 11);
+    // Identity FillRect emits BEGIN_PATH(0), RECT(7), FILL_COLOR(16), FILL(24)
+    assert.equal(ops[15].opcode, 7);
+    assert.deepEqual(Array.from(ops[15].args), [3, 4, 5, 6], `${modName}: identity FillRect`);
+  }
+});

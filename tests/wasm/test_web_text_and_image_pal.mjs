@@ -7,6 +7,7 @@ import {
   FontConsistencyTier,
   FontLoadState,
   GlyphAtlasFormat,
+  ImageDecodeState,
   PAL_CLUSTER_CELL_BYTES,
   PAL_GLYPH_UV_BYTES,
   PAL_IMAGE_META_BYTES,
@@ -1881,4 +1882,76 @@ test('createWebImageBridge bounds failed tickets, consumes errors on poll, suppo
   resolveSecond({ width: 24, height: 24, close() {} })
   await isoBridge.getTicketPromise(t2)
   assert.equal(isoBridge.poll(t2, 64, 16), WEB_PAL_OK)
+})
+
+test('createWebImageBridge.decodeAsync releases bitmap and gpuTexture on GPU upload errors with zero active handles', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1 })
+  const mem = createWasmMemoryBridge(memory)
+  new Uint8Array(memory.buffer, 16, 12).set([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0])
+
+  // Case 1: createGpuTexture throws -> bitmap must be closed
+  let bitmapClosed1 = false
+  const bridge1 = createWebImageBridge(mem, {
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      createImageBitmap: async () => ({ width: 32, height: 32, close() { bitmapClosed1 = true } }),
+    },
+    createGpuTexture: () => { throw new Error('OOM allocating texture') },
+    gpuQueue: { copyExternalImageToTexture() {} },
+  })
+  const t1 = bridge1.decodeAsync(16, 12, 0)
+  const rec1 = await bridge1.getTicketPromise(t1)
+  assert.equal(rec1.state, ImageDecodeState.Failed)
+  assert.equal(bitmapClosed1, true)
+  assert.equal(bridge1.activeHandleCount, 0)
+
+  // Case 2: copyExternalImageToTexture throws -> both gpuTexture.destroy() and bitmap.close() must run
+  let bitmapClosed2 = false
+  let textureDestroyed2 = false
+  const bridge2 = createWebImageBridge(mem, {
+    env: {
+      Blob: class MockBlob { constructor(parts) { this.parts = parts } },
+      createImageBitmap: async () => ({ width: 64, height: 64, close() { bitmapClosed2 = true } }),
+    },
+    createGpuTexture: () => ({ destroy() { textureDestroyed2 = true } }),
+    gpuQueue: { copyExternalImageToTexture() { throw new Error('GPUDevice lost') } },
+  })
+  const t2 = bridge2.decodeAsync(16, 12, 0)
+  const rec2 = await bridge2.getTicketPromise(t2)
+  assert.equal(rec2.state, ImageDecodeState.Failed)
+  assert.equal(bitmapClosed2, true)
+  assert.equal(textureDestroyed2, true)
+  assert.equal(bridge2.activeHandleCount, 0)
+})
+
+test('streamSubsetFont validates DETERMINISTIC_SUBSET_MAX_BYTES before committing FontFace to document.fonts', async () => {
+  const fonts = new Set()
+  class MockFontFace {
+    constructor(family, src, desc) {
+      this.family = family
+      this.src = src
+      this.desc = desc
+      this.byteLength = src.includes('oversized')
+        ? DETERMINISTIC_SUBSET_MAX_BYTES + 1
+        : DETERMINISTIC_SUBSET_MAX_BYTES
+    }
+    async load() { return this }
+  }
+  const env = {
+    FontFace: MockFontFace,
+    document: { fonts },
+  }
+  const reg = createFontInstanceRegistry({ env })
+
+  // Oversized shard 0 must fail with WEB_PAL_ERR_EXCEEDS_LIMIT and leave document.fonts untouched
+  const bad = reg.streamSubsetFont('TooBig', 'https://example.test/oversized.woff2', 0)
+  await bad.promise
+  assert.equal(reg.pollStreamTicket(bad.ticket), WEB_PAL_ERR_EXCEEDS_LIMIT)
+  assert.equal(fonts.size, 0)
+
+  // Compliant shard 0 must succeed and add exactly 1 FontFace to document.fonts
+  const ok = reg.streamSubsetFont('JustRight', 'https://example.test/ok.woff2', 0)
+  await ok.promise
+  assert.equal(reg.pollStreamTicket(ok.ticket), WEB_PAL_OK)
+  assert.equal(fonts.size, 1)
 })
