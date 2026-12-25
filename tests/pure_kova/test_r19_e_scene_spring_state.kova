@@ -130,12 +130,32 @@ fn bb_seal(b: []RawOp) -> (usize, usize) {
     return (buf, total_len)
 }
 
-fn apply_composite(scene: usize, node_id: u32, tx: f32, ty: f32, op: f32, scratch: usize) -> void {
+fn apply_affine_composite(
+    scene: usize,
+    node_id: u32,
+    a: f32, mb: f32, c: f32, d: f32,
+    tx: f32, ty: f32, op: f32,
+    scratch: usize,
+) -> void {
     let mut b = bb_new()
-    bb_composite(mut b, node_id, 1.0, 0.0, 0.0, 1.0, tx, ty, op, 0.0, 0.0, scratch)
+    bb_composite(mut b, node_id, a, mb, c, d, tx, ty, op, 0.0, 0.0, scratch)
     let (p, l) = bb_seal(b.ops.as_slice())
     defer unsafe { kova_pal_free(p) }
     assert_eq(kova_scene_apply_mount_batch(scene, p, l, 0), SCENE_OK)
+}
+
+fn apply_composite(scene: usize, node_id: u32, tx: f32, ty: f32, op: f32, scratch: usize) -> void {
+    apply_affine_composite(scene, node_id, 1.0, 0.0, 0.0, 1.0, tx, ty, op, scratch)
+}
+
+fn assert_composite_bits_eq(lhs: SceneNodeSnapshotC, rhs: SceneNodeSnapshotC, scratch: usize) -> void {
+    assert_eq(f32_bits(lhs.presented_composite.a, scratch), f32_bits(rhs.presented_composite.a, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.b, scratch), f32_bits(rhs.presented_composite.b, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.c, scratch), f32_bits(rhs.presented_composite.c, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.d, scratch), f32_bits(rhs.presented_composite.d, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.tx, scratch), f32_bits(rhs.presented_composite.tx, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.ty, scratch), f32_bits(rhs.presented_composite.ty, scratch))
+    assert_eq(f32_bits(lhs.presented_composite.opacity, scratch), f32_bits(rhs.presented_composite.opacity, scratch))
 }
 
 fn create_two_child_scene() -> usize {
@@ -162,15 +182,22 @@ fn test_invalid_dt_preserves_state_and_active_count(scratch: usize) -> void {
 
     let scene = create_two_child_scene()
     defer kova_scene_destroy(scene)
+    let ctrl_scene = create_two_child_scene()
+    defer kova_scene_destroy(ctrl_scene)
 
     // Node 2: Mode 1 (Euler), Node 3: Mode 2 (Critically damped)
     assert_msg(kova_scene_configure_node_spring(scene, 2, 190.0, 28.0, 0.0), "configure node 2 mode 1")
     assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 26.0), "configure node 3 mode 2")
+    assert_msg(kova_scene_configure_node_spring(ctrl_scene, 2, 190.0, 28.0, 0.0), "configure ctrl node 2 mode 1")
+    assert_msg(kova_scene_configure_node_spring(ctrl_scene, 3, 0.0, 0.0, 26.0), "configure ctrl node 3 mode 2")
 
     apply_composite(scene, 2, 100.0, -40.0, 0.5, scratch)
     apply_composite(scene, 3, 120.0, 60.0, 0.25, scratch)
+    apply_composite(ctrl_scene, 2, 100.0, -40.0, 0.5, scratch)
+    apply_composite(ctrl_scene, 3, 120.0, 60.0, 0.25, scratch)
 
     assert_eq(kova_scene_step_springs(scene, 0.016), builtin.lossy_to[u32](2))
+    assert_eq(kova_scene_step_springs(ctrl_scene, 0.016), builtin.lossy_to[u32](2))
     let s2_before = read_snap(scene, 2, snap_ptr)
     let s3_before = read_snap(scene, 3, snap_ptr)
     assert_msg(s2_before.presented_composite.tx > 0.0 && s2_before.presented_composite.tx < 100.0, "node 2 mid-flight")
@@ -197,6 +224,17 @@ fn test_invalid_dt_preserves_state_and_active_count(scratch: usize) -> void {
     assert_msg(s3_after.presented_composite.tx == s3_before.presented_composite.tx, "node 3 tx unchanged on invalid dt")
     assert_msg(s3_after.presented_composite.ty == s3_before.presented_composite.ty, "node 3 ty unchanged on invalid dt")
     assert_msg(s3_after.presented_composite.opacity == s3_before.presented_composite.opacity, "node 3 opacity unchanged on invalid dt")
+
+    // Next valid step after invalid dt sequence must be bit-for-bit identical to clean control scene
+    // across all channels, proving internal velocities were not polluted.
+    assert_eq(kova_scene_step_springs(scene, 0.016), builtin.lossy_to[u32](2))
+    assert_eq(kova_scene_step_springs(ctrl_scene, 0.016), builtin.lossy_to[u32](2))
+    let s2_next = read_snap(scene, 2, snap_ptr)
+    let c2_next = read_snap(ctrl_scene, 2, snap_ptr)
+    assert_composite_bits_eq(s2_next, c2_next, scratch)
+    let s3_next = read_snap(scene, 3, snap_ptr)
+    let c3_next = read_snap(ctrl_scene, 3, snap_ptr)
+    assert_composite_bits_eq(s3_next, c3_next, scratch)
 
     // Normal positive dt continues advancing and settles both springs cleanly.
     let mut frame: i64 = 0
@@ -391,6 +429,136 @@ fn test_cross_mode_reconfigure_and_disable(scratch: usize) -> void {
     assert_msg(n2_snapped.presented_composite.tx == 300.0 && n2_snapped.presented_composite.ty == 10.0, "disabled spring snaps to target")
 }
 
+// 5. Non-identity 2x2 affine components (a, b, c, d) mid-flight reconfiguration and large-target settling.
+fn test_affine_midflight_reconfigure_and_large_target(scratch: usize) -> void {
+    let snap_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneNodeSnapshotC]())) }
+    defer unsafe { kova_pal_free(snap_ptr) }
+
+    let scene = create_two_child_scene()
+    defer kova_scene_destroy(scene)
+
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 190.0, 28.0, 0.0), "affine node 2 mode 1")
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 22.0), "affine node 3 mode 2")
+
+    // Include large pixel coordinate (1920.0) on Mode 1 to exercise ULP absorbing fixed-point guard.
+    apply_affine_composite(scene, 2, 1.35, 0.25, -0.15, 0.85, 1920.0, -75.0, 0.65, scratch)
+    apply_affine_composite(scene, 3, 0.75, -0.30, 0.20, 1.40, -120.0, 90.0, 0.35, scratch)
+
+    let mut i: i64 = 0
+    while i < 3 {
+        assert_eq(kova_scene_step_springs(scene, 0.016), builtin.lossy_to[u32](2))
+        i = i + 1
+    }
+    let m2_mid = read_snap(scene, 2, snap_ptr)
+    let m3_mid = read_snap(scene, 3, snap_ptr)
+    assert_msg(m2_mid.presented_composite.a > 1.0 && m2_mid.presented_composite.a < 1.35, "node 2 affine a mid-flight")
+    assert_msg(m2_mid.presented_composite.b > 0.0 && m2_mid.presented_composite.b < 0.25, "node 2 affine b mid-flight")
+    assert_msg(m3_mid.presented_composite.c > 0.0 && m3_mid.presented_composite.c < 0.20, "node 3 affine c mid-flight")
+    assert_msg(m3_mid.presented_composite.d > 1.0 && m3_mid.presented_composite.d < 1.40, "node 3 affine d mid-flight")
+
+    // Reconfigure both mid-flight and verify exact bit-for-bit pose preservation across all 7 channels.
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 280.0, 34.0, 0.0), "reconfigure affine node 2")
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 32.0), "reconfigure affine node 3")
+    assert_eq(kova_scene_step_springs(scene, 0.0), builtin.lossy_to[u32](2))
+    let m2_cfg = read_snap(scene, 2, snap_ptr)
+    let m3_cfg = read_snap(scene, 3, snap_ptr)
+    assert_composite_bits_eq(m2_cfg, m2_mid, scratch)
+    assert_composite_bits_eq(m3_cfg, m3_mid, scratch)
+
+    // Retarget Mode 2 node 3 affine channels immediately after reconfigure: disp_a/b/c/d must keep pose continuous.
+    apply_affine_composite(scene, 3, 0.60, -0.45, 0.35, 1.55, -160.0, 110.0, 0.45, scratch)
+    let m3_retarget = read_snap(scene, 3, snap_ptr)
+    assert_msg(abs_f32_local(m3_retarget.presented_composite.a - m3_mid.presented_composite.a) < 0.001, "affine a continuous")
+    assert_msg(abs_f32_local(m3_retarget.presented_composite.b - m3_mid.presented_composite.b) < 0.001, "affine b continuous")
+    assert_msg(abs_f32_local(m3_retarget.presented_composite.c - m3_mid.presented_composite.c) < 0.001, "affine c continuous")
+    assert_msg(abs_f32_local(m3_retarget.presented_composite.d - m3_mid.presented_composite.d) < 0.001, "affine d continuous")
+
+    let mut frame: i64 = 0
+    while frame < 240 {
+        if kova_scene_step_springs(scene, 0.016) == 0 {
+            break
+        }
+        frame = frame + 1
+    }
+    assert_msg(!kova_scene_springs_active(scene), "affine springs settle cleanly")
+    let m2_end = read_snap(scene, 2, snap_ptr)
+    let m3_end = read_snap(scene, 3, snap_ptr)
+    assert_msg(m2_end.presented_composite.a == 1.35 && m2_end.presented_composite.b == 0.25, "node 2 a/b exact target")
+    assert_msg(m2_end.presented_composite.c == -0.15 && m2_end.presented_composite.d == 0.85, "node 2 c/d exact target")
+    assert_msg(m2_end.presented_composite.tx == 1920.0 && m2_end.presented_composite.ty == -75.0, "node 2 large tx exact target")
+    assert_msg(m3_end.presented_composite.a == 0.60 && m3_end.presented_composite.b == -0.45, "node 3 a/b exact target")
+    assert_msg(m3_end.presented_composite.c == 0.35 && m3_end.presented_composite.d == 1.55, "node 3 c/d exact target")
+    assert_msg(m3_end.presented_composite.tx == -160.0 && m3_end.presented_composite.ty == 110.0, "node 3 tx/ty exact target")
+}
+
+// 6. Out-of-range opacity (e.g. 1.5 / -0.2) stays clamped across modes and does not falsely activate settled nodes.
+fn test_out_of_range_opacity_cross_mode_settled(scratch: usize) -> void {
+    let snap_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneNodeSnapshotC]())) }
+    defer unsafe { kova_pal_free(snap_ptr) }
+
+    // Scene without SCENE_FLAG_SPRING_COMPOSITE so nodes stay in Mode 0 until configured.
+    let scene = kova_scene_create(0)
+    defer kova_scene_destroy(scene)
+    let mut b = bb_new()
+    bb_create(mut b, 1, 0)
+    bb_create(mut b, 2, 1)
+    bb_create(mut b, 3, 1)
+    let (p, l) = bb_seal(b.ops.as_slice())
+    defer unsafe { kova_pal_free(p) }
+    assert_eq(kova_scene_apply_mount_batch(scene, p, l, 0), SCENE_OK)
+
+    // Mode 0 settled with opacity > 1.0 -> Mode 1 -> Mode 2 -> Mode 1 must stay inactive and clamped at 1.0.
+    apply_composite(scene, 2, 40.0, 20.0, 1.5, scratch)
+    assert_msg(!kova_scene_springs_active(scene), "mode 0 inactive")
+    let s0 = read_snap(scene, 2, snap_ptr)
+    assert_msg(s0.presented_composite.opacity == 1.0, "mode 0 opacity clamped to 1.0")
+
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 190.0, 28.0, 0.0), "settled mode 0 -> mode 1")
+    assert_msg(!kova_scene_springs_active(scene), "settled node stays inactive on mode 0 -> mode 1 with opacity 1.5")
+    assert_eq(kova_scene_step_springs(scene, 0.0), builtin.lossy_to[u32](0))
+
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 0.0, 0.0, 24.0), "settled mode 1 -> mode 2")
+    assert_msg(!kova_scene_springs_active(scene), "settled node stays inactive on mode 1 -> mode 2 with opacity 1.5")
+    assert_eq(kova_scene_step_springs(scene, 0.0), builtin.lossy_to[u32](0))
+
+    // Mode 2 animating toward out-of-range opacity 1.5 from 0.2 must stay in [0, 1] and settle at 1.0 (no tail jump).
+    apply_composite(scene, 3, 0.0, 0.0, 0.2, scratch)
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 28.0), "node 3 mode 2")
+    apply_composite(scene, 3, 50.0, 0.0, 1.5, scratch)
+    let mut frame: i64 = 0
+    while frame < 240 {
+        let rem = kova_scene_step_springs(scene, 0.016)
+        let s3 = read_snap(scene, 3, snap_ptr)
+        assert_msg(s3.presented_composite.opacity >= 0.0 && s3.presented_composite.opacity <= 1.0, "mode 2 opacity clamped every frame")
+        if rem == 0 {
+            break
+        }
+        frame = frame + 1
+    }
+    assert_msg(!kova_scene_springs_active(scene), "mode 2 out-of-range opacity settles")
+    let s3_end = read_snap(scene, 3, snap_ptr)
+    assert_msg(s3_end.presented_composite.opacity == 1.0, "mode 2 settles at clamped 1.0 without jump")
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 200.0, 28.0, 0.0), "mode 2 settled -> mode 1")
+    assert_msg(!kova_scene_springs_active(scene), "mode 2 settled -> mode 1 stays inactive for opacity 1.5")
+
+    // Negative out-of-range opacity (-0.2) settles at 0.0 and stays inactive across reconfigurations.
+    apply_composite(scene, 2, 40.0, 20.0, -0.2, scratch)
+    let mut frame2: i64 = 0
+    while frame2 < 240 {
+        if kova_scene_step_springs(scene, 0.016) == 0 {
+            break
+        }
+        frame2 = frame2 + 1
+    }
+    assert_msg(!kova_scene_springs_active(scene), "negative opacity settles")
+    let s2_neg = read_snap(scene, 2, snap_ptr)
+    assert_msg(s2_neg.presented_composite.opacity == 0.0, "negative opacity clamped at 0.0")
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 190.0, 28.0, 0.0), "settled negative opacity -> mode 1")
+    assert_msg(!kova_scene_springs_active(scene), "settled negative opacity stays inactive in mode 1")
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 0.0, 0.0, 24.0), "settled negative opacity -> mode 2")
+    assert_msg(!kova_scene_springs_active(scene), "settled negative opacity stays inactive in mode 2")
+}
+
 fn run_all() -> void {
     let scratch = unsafe { kova_pal_calloc(4, 8) }
     defer unsafe { kova_pal_free(scratch) }
@@ -399,6 +567,8 @@ fn run_all() -> void {
     test_mode1_midflight_reconfigure(scratch)
     test_mode2_midflight_reconfigure(scratch)
     test_cross_mode_reconfigure_and_disable(scratch)
+    test_affine_midflight_reconfigure_and_large_target(scratch)
+    test_out_of_range_opacity_cross_mode_settled(scratch)
 }
 
 fn main() -> void {
