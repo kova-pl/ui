@@ -2,17 +2,19 @@
 //! - Flushing a buffered final JSON-RPC frame on EOF without a trailing newline
 //! - Releasing the frame StringBuffer and returning a JSON-RPC -32600 error + exit code 2 on oversized frames
 //! - Rejecting invalid request IDs (`null`, boolean, array, object) with -32600 and `"id":null`
-//! - Saturating `dev.refresh` timing arithmetic (`edit_us = 9223372036854775807`) so `total_us` never wraps negative
+//! - Returning JSON-RPC -32700 Parse error for non-empty invalid UTF-8 frames
+//! - Saturating `dev.refresh` timing arithmetic (`edit_us = 9223372036854775807`, `9223372036854775808`, `1e30`, `-9223372036854775809`) so `total_us` never wraps negative or drops to 0
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
 import x.tooling.mcp.{
     McpTestOutcome, clamp_nonneg_i64, compute_refresh_total_us,
-    saturating_add_nonneg_i64, serve_view_input_with_limit,
+    parse_clamped_edit_us, saturating_add_nonneg_i64,
+    serve_view_bytes_with_limit, serve_view_input_with_limit,
 }
 import x.view_backend.view_hir.{parse_json_doc}
 
-const FIXTURE_VIEW: String = "conformance/fixtures/settings_page.view.json"
+const FIXTURE_VIEW_JSON: String = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":1,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
 const MAX_I64: i64 = 9223372036854775807
 const DEFAULT_MAX_FRAME: i64 = 4194304
 
@@ -53,7 +55,7 @@ fn repeat_char(ch: u8, n: i64) -> String {
 
 @io
 fn run_session(input: String, max_frame_bytes: i64) -> McpTestOutcome {
-    let res = serve_view_input_with_limit(FIXTURE_VIEW, input, max_frame_bytes)
+    let res = serve_view_input_with_limit(FIXTURE_VIEW_JSON, input, max_frame_bytes)
     match res {
         Ok(outcome) => { return outcome },
         Err(msg) => {
@@ -63,7 +65,19 @@ fn run_session(input: String, max_frame_bytes: i64) -> McpTestOutcome {
     }
 }
 
-fn assert_invalid_request_null_id(line: String, label: String) -> void {
+@io
+fn run_session_bytes(input: []u8, max_frame_bytes: i64) -> McpTestOutcome {
+    let res = serve_view_bytes_with_limit(FIXTURE_VIEW_JSON, input, max_frame_bytes)
+    match res {
+        Ok(outcome) => { return outcome },
+        Err(msg) => {
+            assert_msg(false, "serve_view_bytes_with_limit failed: " + msg)
+            return McpTestOutcome { exit_code: -1, stdout: "" }
+        },
+    }
+}
+
+fn assert_error_null_id(line: String, expected_code: i64, label: String) -> void {
     let doc = parse_json_doc(line) catch {
         assert_msg(false, label + ": response is not valid JSON: " + line)
         return
@@ -75,7 +89,37 @@ fn assert_invalid_request_null_id(line: String, label: String) -> void {
     assert_msg(doc.is_null(rid), label + ": response id must be JSON null")
     let err = doc.at(root, "error")
     assert_msg(doc.is_object(err), label + ": response must have error object")
-    assert_eq(doc.i64_opt(doc.at(err, "code")) ?? 0, -32600)
+    assert_eq(doc.i64_opt(doc.at(err, "code")) ?? 0, expected_code)
+}
+
+fn assert_invalid_request_null_id(line: String, label: String) -> void {
+    assert_error_null_id(line, -32600, label)
+}
+
+fn assert_refresh_timings(line: String, expected_edit: i64, expect_max_total: bool, label: String) -> void {
+    let rpc = parse_json_doc(line) catch {
+        assert_msg(false, label + ": RPC parse failed")
+        return
+    }
+    let res = rpc.at(rpc.root, "result")
+    assert_msg(!rpc.flag(rpc.at(res, "isError")), label + ": dev.refresh should not error")
+    let content = rpc.at(res, "content")
+    let payload_str = rpc.text(rpc.at(rpc.arr_at(content, 0), "text"))
+    let payload = parse_json_doc(payload_str) catch {
+        assert_msg(false, label + ": payload parse failed")
+        return
+    }
+    let timings = payload.at(payload.root, "timings_us")
+    let edit_v = payload.i64_opt(payload.at(timings, "edit_us")) ?? -1
+    let total_v = payload.i64_opt(payload.at(timings, "total_us")) ?? -1
+    assert_eq(edit_v, expected_edit)
+    if expect_max_total {
+        assert_eq(total_v, MAX_I64)
+    } else {
+        assert_msg(total_v > 0, label + ": total_us must remain positive")
+    }
+    assert_msg(total_v >= 0, label + ": total_us must never wrap negative")
+    assert_msg(!payload.flag(payload.at(timings, "falsification_triggered")), label + ": untrusted edit_us must not trigger falsification")
 }
 
 @test("tooling MCP flushes buffered final frame on EOF without trailing newline")
@@ -178,7 +222,43 @@ fn test_invalid_request_ids_return_32600_null() -> void {
     assert_msg(last.is_object(last.at(last.root, "result")), "valid ping after invalid ids must succeed")
 }
 
-@test("tooling MCP saturates dev.refresh timings for edit_us = 9223372036854775807")
+@test("tooling MCP returns -32700 Parse error on non-empty invalid UTF-8 frames")
+@io
+fn test_invalid_utf8_frame_returns_parse_error() -> void {
+    // Frame 1: raw invalid UTF-8 bytes terminated by '\n' -> -32700
+    // Frame 2: empty line '\n' -> ignored
+    // Frame 3: valid ping terminated by '\n' -> normal reply
+    // Frame 4: invalid UTF-8 byte at EOF without '\n' -> -32700
+    let mut raw = Vec[u8].new()
+    raw.push(0xff)
+    raw.push(0xfe)
+    raw.push(10)
+    raw.push(10)
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n"
+    let ping_bytes = ping.as_bytes()
+    let mut i: i64 = 0
+    while i < ping_bytes.len() {
+        raw.push(ping_bytes[i])
+        i += 1
+    }
+    raw.push(0xff)
+
+    let out = run_session_bytes(raw.as_slice(), DEFAULT_MAX_FRAME)
+    assert_eq(out.exit_code, 0)
+    let lines = split_nonempty_lines(out.stdout)
+    assert_eq(lines.len(), 3)
+
+    assert_error_null_id(lines.index_get(0), -32700, "invalid UTF-8 newline frame")
+    let mid = parse_json_doc(lines.index_get(1)) catch {
+        assert_msg(false, "valid ping after invalid UTF-8 failed to parse")
+        return
+    }
+    assert_eq(mid.i64_opt(mid.at(mid.root, "id")) ?? -1, 42)
+    assert_msg(mid.is_object(mid.at(mid.root, "result")), "valid ping after invalid UTF-8 must succeed")
+    assert_error_null_id(lines.index_get(2), -32700, "invalid UTF-8 EOF frame")
+}
+
+@test("tooling MCP saturates dev.refresh timings for i64::MAX, >i64::MAX, float/exp, and negative edit_us")
 @io
 fn test_refresh_timing_saturation_and_overflow_safety() -> void {
     // Pure helper saturation checks.
@@ -192,53 +272,34 @@ fn test_refresh_timing_saturation_and_overflow_safety() -> void {
     assert_eq(compute_refresh_total_us(-500, 10, 2, 3, 4, 5), 24)
     assert_eq(compute_refresh_total_us(150, 10, 2, 3, 4, 5), 174)
 
-    // End-to-end dev.refresh with edit_us = 9223372036854775807 and negative edit_us.
-    let req_max = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":9223372036854775807,\"include_screenshot\":false}}}\n"
-    let req_neg = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":-500,\"include_screenshot\":false}}}"
-    let out = run_session(req_max + req_neg, DEFAULT_MAX_FRAME)
+    // Direct parse_clamped_edit_us checks for > i64::MAX, scientific notation, and negative overflow.
+    let d_check = parse_json_doc("{\"a\":9223372036854775808,\"b\":1e30,\"c\":-9223372036854775809,\"d\":12.9,\"e\":1e-5}") catch {
+        assert_msg(false, "parse_clamped_edit_us fixture parse failed")
+        return
+    }
+    assert_eq(parse_clamped_edit_us(d_check, d_check.at(d_check.root, "a")), MAX_I64)
+    assert_eq(parse_clamped_edit_us(d_check, d_check.at(d_check.root, "b")), MAX_I64)
+    assert_eq(parse_clamped_edit_us(d_check, d_check.at(d_check.root, "c")), 0)
+    assert_eq(parse_clamped_edit_us(d_check, d_check.at(d_check.root, "d")), 12)
+    assert_eq(parse_clamped_edit_us(d_check, d_check.at(d_check.root, "e")), 0)
+
+    // End-to-end dev.refresh across i64::MAX, i64::MAX+1, 1e30, negative, and < i64::MIN.
+    let b = sb_new()
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":9223372036854775807,\"include_screenshot\":false}}}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":9223372036854775808,\"include_screenshot\":false}}}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":1e30,\"include_screenshot\":false}}}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":-500,\"include_screenshot\":false}}}\n")
+    sb_str(b, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"dev.refresh\",\"arguments\":{\"edit_us\":-9223372036854775809,\"include_screenshot\":false}}}")
+    let out = run_session(sb_finish(b), DEFAULT_MAX_FRAME)
     assert_eq(out.exit_code, 0)
     let lines = split_nonempty_lines(out.stdout)
-    assert_eq(lines.len(), 2)
+    assert_eq(lines.len(), 5)
 
-    // Verify edit_us = i64::MAX saturates total_us to i64::MAX without wrapping negative.
-    let rpc1 = parse_json_doc(lines.index_get(0)) catch {
-        assert_msg(false, "dev.refresh max edit_us RPC parse failed")
-        return
-    }
-    let res1 = rpc1.at(rpc1.root, "result")
-    assert_msg(!rpc1.flag(rpc1.at(res1, "isError")), "dev.refresh max edit_us should not error")
-    let content1 = rpc1.at(res1, "content")
-    let payload1_str = rpc1.text(rpc1.at(rpc1.arr_at(content1, 0), "text"))
-    let payload1 = parse_json_doc(payload1_str) catch {
-        assert_msg(false, "dev.refresh max edit_us payload parse failed")
-        return
-    }
-    let timings1 = payload1.at(payload1.root, "timings_us")
-    let edit1 = payload1.i64_opt(payload1.at(timings1, "edit_us")) ?? -1
-    let total1 = payload1.i64_opt(payload1.at(timings1, "total_us")) ?? -1
-    assert_eq(edit1, MAX_I64)
-    assert_eq(total1, MAX_I64)
-    assert_msg(total1 >= 0, "total_us must never wrap negative")
-    assert_msg(!payload1.flag(payload1.at(timings1, "falsification_triggered")), "untrusted edit_us must not trigger falsification")
-
-    // Verify negative edit_us is clamped to 0 and total_us stays positive.
-    let rpc2 = parse_json_doc(lines.index_get(1)) catch {
-        assert_msg(false, "dev.refresh neg edit_us RPC parse failed")
-        return
-    }
-    let res2 = rpc2.at(rpc2.root, "result")
-    assert_msg(!rpc2.flag(rpc2.at(res2, "isError")), "dev.refresh neg edit_us should not error")
-    let content2 = rpc2.at(res2, "content")
-    let payload2_str = rpc2.text(rpc2.at(rpc2.arr_at(content2, 0), "text"))
-    let payload2 = parse_json_doc(payload2_str) catch {
-        assert_msg(false, "dev.refresh neg edit_us payload parse failed")
-        return
-    }
-    let timings2 = payload2.at(payload2.root, "timings_us")
-    let edit2 = payload2.i64_opt(payload2.at(timings2, "edit_us")) ?? -1
-    let total2 = payload2.i64_opt(payload2.at(timings2, "total_us")) ?? -1
-    assert_eq(edit2, 0)
-    assert_msg(total2 > 0, "total_us must remain positive when edit_us is clamped to 0")
+    assert_refresh_timings(lines.index_get(0), MAX_I64, true, "edit_us = i64::MAX")
+    assert_refresh_timings(lines.index_get(1), MAX_I64, true, "edit_us = i64::MAX + 1")
+    assert_refresh_timings(lines.index_get(2), MAX_I64, true, "edit_us = 1e30")
+    assert_refresh_timings(lines.index_get(3), 0, false, "edit_us = -500")
+    assert_refresh_timings(lines.index_get(4), 0, false, "edit_us = -9223372036854775809")
 }
 
 @io
@@ -246,6 +307,7 @@ fn main() -> void {
     test_eof_without_trailing_newline()
     test_oversized_frame_releases_builder_and_errors()
     test_invalid_request_ids_return_32600_null()
+    test_invalid_utf8_frame_returns_parse_error()
     test_refresh_timing_saturation_and_overflow_safety()
     println("test_tooling_mcp_r18f: PASS")
 }
