@@ -20,6 +20,8 @@ import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
 import std.sync.{Channel, Completion}
 import std.task.{TaskScope, monotonic_now_ns, worker_index}
+import std.testing.{TestDomain}
+import std.text.{contains}
 import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.binding.{UiScope, EventCtx}
@@ -721,9 +723,240 @@ fn test_unique_pending_arg_release_across_overrides_cancel_reset_and_retire(writ
     assert(host.shutdown(5000000000))
 }
 
-fn main() -> void {
+@io
+fn test_repeated_host_lifecycle_destroys_deferred_arena(write: WriteCtx) -> void {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+    let mut expected_drops: usize = 0
+
+    let mut round: i64 = 0
+    while round < 32 {
+        let mut host = ResourceHost[String, String].new(1, 4)
+        let page = UiScope.mount(write)
+
+        let res_idle = host.bind(page)
+        let res_ready = host.bind_ready(page, "seed")
+        let trig_u = res_idle.trigger[UniquePendingJob]()
+        let trig_id = res_ready.trigger[SearchById]()
+
+        if round % 2 == 0 {
+            assert(page.dispatch(|ctx: EventCtx| {
+                assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "superseded", drops: drops }))
+                assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "winner", drops: drops }))
+                assert(ctx.run_latest(trig_id, SearchById { id: round }))
+            }))
+            expected_drops += 1
+            assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+            assert_eq(host.queued(), 2)
+            assert(host.drain_until(4, 5000000000))
+            expected_drops += 1
+            assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+            assert_eq(host.read_ready(res_idle, |v: String| -> String { return v }) ?? "", "unique:winner")
+            assert_eq(host.read_ready(res_ready, |v: String| -> String { return v }) ?? "", f"id:{round}")
+            assert(host.shutdown(5000000000))
+        } else {
+            assert(page.dispatch(|ctx: EventCtx| {
+                assert(ctx.run_latest(trig_u, UniquePendingJob { tag: "queued_at_shutdown", drops: drops }))
+                assert(ctx.run_latest(trig_id, SearchById { id: round }))
+            }))
+            assert_eq(host.queued(), 2)
+            assert(host.shutdown(5000000000))
+            expected_drops += 1
+            assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+            assert_eq(host.queued(), 0)
+            assert(!host.has_pending_work())
+        }
+
+        assert(page.dispatch(|ctx: EventCtx| {
+            assert(!ctx.run_latest(trig_u, UniquePendingJob { tag: "after_shutdown", drops: drops }))
+            assert(!ctx.run_latest(trig_id, SearchById { id: -1 }))
+        }))
+        expected_drops += 1
+        assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+
+        host.destroy()
+        assert(!res_idle.is_open())
+        assert(!res_idle.has_pending_submit())
+        assert(!res_ready.is_open())
+        assert(!res_ready.has_pending_submit())
+        assert(page.dispatch(|ctx: EventCtx| {
+            assert(!res_idle.is_open())
+            assert(!res_idle.has_pending_submit())
+            assert(!res_ready.is_open())
+            assert(!res_ready.has_pending_submit())
+            assert(!ctx.run_latest(trig_u, UniquePendingJob { tag: "after_destroy", drops: drops }))
+            assert(!ctx.run_latest(trig_id, SearchById { id: -2 }))
+        }))
+        expected_drops += 1
+        assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+
+        page.close()
+        assert_eq(write.active_nodes(), 0)
+        assert_eq(write.active_owners(), 0)
+        round += 1
+    }
+
+    // Direct destroy() without prior shutdown() must fence live handles and drop queued @unique args.
+    let mut direct_host = ResourceHost[String, String].new(1, 4)
+    let direct_page = UiScope.mount(write)
+    let direct_res_a = direct_host.bind(direct_page)
+    let direct_res_b = direct_host.bind(direct_page)
+    let direct_bound = BoundResource[UniqueInput, String, String].from_loader(direct_res_a, UniqueInputLoader {})
+    let direct_trig = direct_res_b.trigger[UniquePendingJob]()
+    assert(direct_page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(direct_bound, UniqueInput { tag: "direct_destroy_in", drops: drops }))
+        assert(ctx.run_latest(direct_trig, UniquePendingJob { tag: "direct_destroy_job", drops: drops }))
+    }))
+    assert(direct_res_a.has_pending_submit())
+    assert(direct_res_b.has_pending_submit())
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    direct_host.destroy()
+    expected_drops += 2
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    assert(!direct_res_a.is_open())
+    assert(!direct_res_a.has_pending_submit())
+    assert(!direct_res_b.is_open())
+    assert(!direct_res_b.has_pending_submit())
+    assert(direct_page.dispatch(|ctx: EventCtx| {
+        assert(!direct_res_a.has_pending_submit())
+        assert(!direct_res_b.has_pending_submit())
+        assert(!ctx.run_latest_input(direct_bound, UniqueInput { tag: "post_direct_destroy_in", drops: drops }))
+        assert(!ctx.run_latest(direct_trig, UniquePendingJob { tag: "post_direct_destroy_job", drops: drops }))
+    }))
+    expected_drops += 2
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    direct_page.close()
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+
+    // Shutdown timeout (shutdown(0)) stays retryable without dropping the unsettled task pool;
+    // once settled and destroyed, stale has_pending_submit() returns false without double-drop.
+    let mut retry_host = ResourceHost[String, String].new(1, 2)
+    let retry_page = UiScope.mount(write)
+    let retry_res = retry_host.bind(retry_page)
+    let retry_trig = retry_res.trigger[UniquePendingJob]()
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+    assert(retry_host.run_latest(retry_res, GatedResourceJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "retry_shutdown",
+    }))
+    assert(entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(retry_page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(retry_trig, UniquePendingJob { tag: "pending_during_timeout", drops: drops }))
+    }))
+    assert(retry_res.has_pending_submit())
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    assert(!retry_host.shutdown(0))
+    expected_drops += 1
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    assert(!retry_res.is_open())
+    assert(!retry_res.has_pending_submit())
+    release.complete()
+    assert(finishing.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+    assert(retry_host.shutdown(5000000000))
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    retry_host.destroy()
+    assert(!retry_res.is_open())
+    assert(!retry_res.has_pending_submit())
+    retry_page.close()
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+
+    // BoundResource[UniqueInput] overriding a heterogeneous trigger on the same resource
+    // followed by direct destroy() releases each @unique payload exactly once.
+    let mut override_host = ResourceHost[String, String].new(1, 2)
+    let override_page = UiScope.mount(write)
+    let override_res = override_host.bind(override_page)
+    let override_trig = override_res.trigger[UniquePendingJob]()
+    let override_bound = BoundResource[UniqueInput, String, String].from_loader(override_res, UniqueInputLoader {})
+    assert(override_page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(override_trig, UniquePendingJob { tag: "hetero_before_bound", drops: drops }))
+        assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+        assert(ctx.run_latest_input(override_bound, UniqueInput { tag: "bound_direct_destroy", drops: drops }))
+        assert(override_res.is_open() && override_res.has_pending_submit())
+    }))
+    expected_drops += 1
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    override_host.destroy()
+    expected_drops += 1
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    assert(!override_res.is_open())
+    assert(!override_res.has_pending_submit())
+    override_page.close()
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+
+    // Reverse-order teardown: independent ReactiveGraph.destroy() before ResourceHost.destroy()
+    // must not UAF when releasing queued @unique args in deferred_arena.
+    let mut rev_graph_direct = ReactiveGraph.create()
+    let rev_res_a_cell = UnsafeCell[Option[Resource[String, String]]].new(None)
+    let rev_res_b_cell = UnsafeCell[Option[Resource[String, String]]].new(None)
+    let mut rev_host_direct = rev_graph_direct.with_write_result(|rev_write: WriteCtx| -> ResourceHost[String, String] {
+        let mut host = ResourceHost[String, String].new(1, 4)
+        let rev_page = UiScope.mount(rev_write)
+        let rev_res_a = host.bind(rev_page)
+        let rev_res_b = host.bind(rev_page)
+        let rev_trig = rev_res_a.trigger[UniquePendingJob]()
+        let rev_bound = BoundResource[UniqueInput, String, String].from_loader(rev_res_b, UniqueInputLoader {})
+        assert(rev_page.dispatch(|ctx: EventCtx| {
+            assert(ctx.run_latest(rev_trig, UniquePendingJob { tag: "rev_direct_job", drops: drops }))
+            assert(ctx.run_latest_input(rev_bound, UniqueInput { tag: "rev_direct_in", drops: drops }))
+        }))
+        rev_res_a_cell.set(Some(rev_res_a))
+        rev_res_b_cell.set(Some(rev_res_b))
+        return move host
+    })
+    rev_graph_direct.destroy()
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    rev_host_direct.destroy()
+    expected_drops += 2
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    if let Some(rev_res_a) = rev_res_a_cell.get() {
+        assert(!rev_res_a.is_open())
+        assert(!rev_res_a.has_pending_submit())
+    }
+    if let Some(rev_res_b) = rev_res_b_cell.get() {
+        assert(!rev_res_b.is_open())
+        assert(!rev_res_b.has_pending_submit())
+    }
+
+    let mut rev_graph_shutdown = ReactiveGraph.create()
+    let mut rev_host_shutdown = rev_graph_shutdown.with_write_result(|rev_write: WriteCtx| -> ResourceHost[String, String] {
+        let mut host = ResourceHost[String, String].new(1, 4)
+        let rev_page = UiScope.mount(rev_write)
+        let rev_res_a = host.bind(rev_page)
+        let rev_res_b = host.bind(rev_page)
+        let rev_trig = rev_res_a.trigger[UniquePendingJob]()
+        let rev_bound = BoundResource[UniqueInput, String, String].from_loader(rev_res_b, UniqueInputLoader {})
+        assert(rev_page.dispatch(|ctx: EventCtx| {
+            assert(ctx.run_latest(rev_trig, UniquePendingJob { tag: "rev_shutdown_job", drops: drops }))
+            assert(ctx.run_latest_input(rev_bound, UniqueInput { tag: "rev_shutdown_in", drops: drops }))
+        }))
+        return move host
+    })
+    rev_graph_shutdown.destroy()
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    assert(rev_host_shutdown.shutdown(5000000000))
+    expected_drops += 2
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+    rev_host_shutdown.destroy()
+    assert_eq(atomic_fetch_add_usize(drops, 0), expected_drops)
+}
+
+fn run_all() -> void {
+    let td = TestDomain.create(572)
+    defer td.destroy()
+    assert_msg(td.track_alloc("all"), "failed to enable TestDomain 'all' tracking")
+
     let arena = ArenaMgr.new(ByteSize.b(2097152))
-    defer arena.destroy()
     with (mem: arena) {
         let mut graph = ReactiveGraph.create()
         graph.with_write(|write: WriteCtx| {
@@ -731,9 +964,27 @@ fn main() -> void {
             test_refresh_deferred_queue_and_capacity_preservation(write)
             test_failed_deferred_launch_recovers_loading_and_preserves_inflight(write)
             test_unique_pending_arg_release_across_overrides_cancel_reset_and_retire(write)
+            test_repeated_host_lifecycle_destroys_deferred_arena(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
         })
         graph.destroy()
     }
+    arena.destroy()
+    td.stop_tracking()
+
+    assert_msg(td.audit(), "TestDomain 'all' audit failed")
+    let report = td.audit_json()
+    assert_msg(contains(report, "\"clean\":true"), "TestDomain audit must be clean: " + report)
+    assert_msg(contains(report, "\"live_sites\":[]"), "TestDomain live_sites must be empty: " + report)
+    println("[PASS] test_resource_lifecycle.kova: all resource lifecycle & deferred arena checks passed")
+}
+
+fn main() -> void {
+    run_all()
+}
+
+@test("pure kova resource lifecycle and deferred arena destruction")
+fn test_resource_lifecycle_suite() {
+    run_all()
 }
