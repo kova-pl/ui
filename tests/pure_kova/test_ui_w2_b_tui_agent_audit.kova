@@ -1,0 +1,298 @@
+//! Wave 2b (`ui-w2-b`) regression & audit suite for:
+//! - `x.ui.tui.cell_buffer` (`CellBuffer`, `TerminalEmitter` SGR delta, CJK/Emoji clipping, zero/neg dims)
+//! - `x.ui.tui.ansi_host` (`AnsiTuiHost` SGR bleed prevention, row diff, shrink/regrow)
+//! - `x.ui.surfaces.timeline_lane` & `x.ui.agent_views.trace_waterfall` (NaN/Inf/<=0 zoom/scrub/clock guards,
+//!   O(1) streaming append parity with bulk set_spans, open-span close & block-bound maintenance, O(1) edge paint).
+
+package tests.pure_kova.test_ui_w2_b_tui_agent_audit
+
+import std.collections.{Vec}
+import std.text.{byte_len, contains}
+import x.ui.math_util.{is_finite_f64}
+import x.ui.tui.cell_buffer.{
+    AnsiColor, CellAttrs, CellBuffer, CellStyle, TerminalEmitter,
+    ansi_escape, encode_utf8,
+}
+import x.ui.tui.ansi_host.{AnsiAgentItem, AnsiTuiHost}
+import x.ui.surfaces.timeline_lane.{
+    TIMELINE_DIRTY_NONE, TIMELINE_DIRTY_PAINT,
+    TimelineIntervalSpan, TimelineLaneDef, TimelineLaneSurface,
+}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.agent_views.trace_waterfall.{AgentTraceEvent, AgentTraceKind, AgentTraceWaterfall}
+
+fn make_f32_nan() -> f32 {
+    let bits: u32 = 0x7fc00000
+    return builtin.bitcast[f32](bits)
+}
+
+fn make_f32_pos_inf() -> f32 {
+    let bits: u32 = 0x7f800000
+    return builtin.bitcast[f32](bits)
+}
+
+fn make_f64_nan() -> f64 {
+    let bits: u64 = 0x7ff8000000000000
+    return builtin.bitcast[f64](bits)
+}
+
+fn make_f64_pos_inf() -> f64 {
+    let bits: u64 = 0x7ff0000000000000
+    return builtin.bitcast[f64](bits)
+}
+
+fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    return (h ^ v).wrapping_mul(1099511628211)
+}
+
+fn hash_cmds(surf: TimelineLaneSurface) -> u64 {
+    let cmds = surf.draw_commands()
+    let mut h: u64 = 14695981039346656037
+    let mut i: i64 = 0
+    while i < cmds.len() {
+        let c = cmds.index_get(i)
+        h = fnv1a_u64(h, c.span_id)
+        h = fnv1a_u64(h, c.lane_row as u64)
+        h = fnv1a_u64(h, if c.is_density_bar { 1 } else { 0 })
+        h = fnv1a_u64(h, c.merged_count as u64)
+        h = fnv1a_u64(h, if c.is_live_open { 1 } else { 0 })
+        h = fnv1a_u64(h, builtin.bitcast[u32](c.rect.x) as u64)
+        h = fnv1a_u64(h, builtin.bitcast[u32](c.rect.w) as u64)
+        i = i + 1
+    }
+    return h
+}
+
+@test("tui cell_buffer clamps negative and zero dimensions safely")
+fn test_tui_zero_and_negative_dimensions() -> void {
+    let mut neg = CellBuffer.create(-10, -4)
+    defer neg.destroy()
+    assert_eq(neg.columns, 0)
+    assert_eq(neg.rows, 0)
+    assert_eq(neg.put_text(0, 0, 10, "hello", CellStyle {}), 0)
+    assert_eq(neg.plain_text(), "")
+
+    let mut em = TerminalEmitter.create()
+    defer em.destroy()
+    em.resize(-3, -2)
+    let out = em.emit(neg)
+    assert_eq(out, "\x1b[0m\x1b[2J\x1b[1;1H")
+    assert_eq(em.emit(neg), "")
+}
+
+@test("tui cell_buffer wide char clipping, partner clearing and diff-flush")
+fn test_tui_wide_char_clip_and_diff_flush() -> void {
+    let mut buf = CellBuffer.create(5, 1)
+    defer buf.destroy()
+    let mut em = TerminalEmitter.create()
+    defer em.destroy()
+
+    let _ = buf.put_text(0, 0, 5, "abcd界", CellStyle {})
+    assert_eq(buf.plain_text(), "abcd ")
+    assert_eq(buf.at(4, 0).wide_continuation, false)
+    let f1 = em.emit(buf)
+    assert_msg(contains(f1, "abcd"), "first frame contains abcd")
+    assert_eq(em.emit(buf), "")
+
+    buf.clear()
+    let _ = buf.put_text(0, 0, 5, "a界cd", CellStyle {})
+    let _ = em.emit(buf)
+    let _ = buf.put_text(2, 0, 1, "Z", CellStyle {})
+    assert_eq(buf.at(1, 0).grapheme, " ")
+    assert_eq(buf.at(1, 0).wide_continuation, false)
+    assert_eq(buf.at(2, 0).grapheme, "Z")
+    assert_eq(buf.plain_text(), "a Zcd")
+    let diff = em.emit(buf)
+    assert_msg(contains(diff, "\x1b[1;2H Z"), "diff clears orphaned lead cell and writes Z")
+    assert_eq(em.emit(buf), "")
+
+    buf.clear()
+    let combining1 = "e" + encode_utf8(0x0301)
+    let combining2 = "e" + encode_utf8(0x0302)
+    let _ = buf.put_text(0, 0, 5, combining1 + "👩‍💻", CellStyle {})
+    let _ = em.emit(buf)
+    let _ = buf.put_text(0, 0, 1, combining2, CellStyle {})
+    let comb_diff = em.emit(buf)
+    assert_msg(contains(comb_diff, combining2), "combining grapheme change must emit diff")
+    assert_eq(em.emit(buf), "")
+}
+
+@test("tui sgr delta uses shortest targeted disable or reset sequence")
+fn test_tui_optimal_sgr_delta() -> void {
+    let mut buf = CellBuffer.create(6, 1)
+    defer buf.destroy()
+    let mut em = TerminalEmitter.create()
+    defer em.destroy()
+
+    let bold_rgb = CellStyle {
+        fg: AnsiColor.Rgb(0x112233),
+        bg: AnsiColor.Rgb(0x0a141e),
+        attrs: CellAttrs { bold: true },
+    }
+    let nobold_rgb = CellStyle {
+        fg: AnsiColor.Rgb(0x112233),
+        bg: AnsiColor.Rgb(0x0a141e),
+        attrs: CellAttrs { bold: false },
+    }
+    let deffg_rgb = CellStyle {
+        fg: AnsiColor.Default,
+        bg: AnsiColor.Rgb(0x0a141e),
+        attrs: CellAttrs { bold: false },
+    }
+    let _ = buf.put_text(0, 0, 2, "AB", bold_rgb)
+    let _ = buf.put_text(2, 0, 2, "CD", nobold_rgb)
+    let _ = buf.put_text(4, 0, 2, "EF", deffg_rgb)
+
+    let out = em.emit(buf)
+    assert_msg(contains(out, "AB\x1b[22mCD"), "bold off should emit targeted SGR 22")
+    assert_msg(contains(out, "CD\x1b[39mEF"), "fg default should emit targeted SGR 39")
+    assert_eq(ansi_escape(), "\x1b")
+}
+
+@test("tui ansi_host prevents SGR bleed on styled rows while preserving plain row format")
+fn test_ansi_host_sgr_bleed_guard() -> void {
+    let mut host = AnsiTuiHost {
+        cols: 80,
+        rows: 3,
+        raw_active: false,
+        frame_epoch: 0,
+        prev_lines: Vec[String].new(),
+        items: Vec[AnsiAgentItem].new(),
+    }
+    let mut lines = Vec[String].new()
+    lines.push("plain-row")
+    lines.push("\x1b[48;5;4mstyled-unterminated")
+    lines.push("\x1b[32mstyled-reset\x1b[0m")
+
+    let out = host.encode_diff_rows(lines.as_slice())
+    assert_msg(contains(out, "\x1b[1;1Hplain-row\x1b[K"), "plain row keeps exact EL format")
+    assert_msg(contains(out, "\x1b[2;1H\x1b[48;5;4mstyled-unterminated\x1b[0m\x1b[K"), "unterminated SGR row must reset before EL")
+    assert_msg(contains(out, "\x1b[3;1H\x1b[32mstyled-reset\x1b[0m\x1b[K"), "already-reset row must not emit double reset")
+    assert_eq(host.encode_diff_rows(lines.as_slice()), "")
+}
+
+@test("timeline_lane guards NaN, Inf, zero and negative zoom, scrub, clock and spans")
+fn test_timeline_nonfinite_and_invalid_guards() -> void {
+    let surf = TimelineLaneSurface.create(make_f32_nan(), make_f32_pos_inf(), -50.0, make_f64_nan())
+    defer surf.destroy()
+    assert_msg(surf.viewport_width() == 640.0, "NaN viewport_w falls back to 640")
+    assert_msg(surf.viewport_height() == 180.0, "+Inf viewport_h falls back to 180")
+    assert_msg(is_finite_f64(surf.view_start_us()) && surf.view_start_us() == 0.0, "negative view_start_us clamped to 0")
+    assert_msg(is_finite_f64(surf.view_duration_us()) && surf.view_duration_us() >= 1.0, "NaN view_duration_us sanitized")
+
+    let s2 = TimelineLaneSurface.create(1200.0, 300.0, 100.0, 5000.0)
+    defer s2.destroy()
+    s2.zoom_at_pointer(make_f32_nan(), 0.5)
+    s2.zoom_at_pointer(500.0, make_f64_nan())
+    s2.zoom_at_pointer(500.0, make_f64_pos_inf())
+    s2.zoom_at_pointer(500.0, 0.0)
+    s2.zoom_at_pointer(500.0, -2.0)
+    assert_msg(s2.view_start_us() == 100.0, "invalid zoom must not mutate view_start_us")
+    assert_msg(s2.view_duration_us() == 5000.0, "invalid zoom must not mutate view_duration_us")
+
+    let scrub_ts = s2.set_crosshair_scrub(make_f32_nan(), true)
+    assert_msg(is_finite_f64(scrub_ts) && scrub_ts == 100.0, "NaN scrub returns finite view_start_us")
+
+    assert_eq(s2.advance_live_clock(make_f64_nan()), TIMELINE_DIRTY_NONE)
+    assert_eq(s2.advance_live_clock(make_f64_pos_inf()), TIMELINE_DIRTY_NONE)
+
+    s2.append_span(TimelineIntervalSpan {
+        span_id: 99,
+        lane_id: 0,
+        start_us: make_f64_nan(),
+        end_us: Some(500.0),
+        label: "bad",
+    }, 1000.0)
+    s2.append_span(TimelineIntervalSpan {
+        span_id: 100,
+        lane_id: 0,
+        start_us: 200.0,
+        end_us: Some(make_f64_pos_inf()),
+        label: "bad2",
+    }, 1000.0)
+    assert_eq(s2.span_count(), 0)
+}
+
+@test("trace_waterfall O(1) streaming append matches bulk set_spans bit-for-bit and closes open spans")
+fn test_waterfall_streaming_append_parity_and_open_close() -> void {
+    let mut lanes = Vec[TimelineLaneDef].new()
+    let mut li: u32 = 0
+    while li < 8 {
+        lanes.push(TimelineLaneDef {
+            lane_id: li,
+            parent_lane_id: None,
+            depth: 0,
+            collapsed: false,
+            row_height_px: 24.0,
+            title: "L",
+        })
+        li = li + 1
+    }
+
+    let mut all_spans = Vec[TimelineIntervalSpan].with_capacity(512)
+    let mut i: i64 = 0
+    while i < 512 {
+        let s = builtin.to[f64](i) * 50.0
+        let open = i >= 500
+        all_spans.push(TimelineIntervalSpan {
+            span_id: builtin.lossy_to[u64](i + 1),
+            lane_id: builtin.lossy_to[u32](i % 8),
+            start_us: s,
+            end_us: if open { None } else { Some(s + 40.0) },
+            label: "sp",
+        })
+        i = i + 1
+    }
+
+    let bulk = TimelineLaneSurface.create(1280.0, 320.0, 0.0, 30000.0)
+    defer bulk.destroy()
+    bulk.set_lanes(lanes.as_slice())
+    bulk.set_spans(all_spans.as_slice(), 26000.0)
+    let st_bulk = bulk.cull_and_build_commands(false)
+
+    let inc = TimelineLaneSurface.create(1280.0, 320.0, 0.0, 30000.0)
+    defer inc.destroy()
+    inc.set_lanes(lanes.as_slice())
+    let mut j: i64 = 0
+    while j < 512 {
+        inc.append_span(all_spans.index_get(j), 26000.0)
+        j = j + 1
+    }
+    let st_inc = inc.cull_and_build_commands(false)
+
+    assert_eq(st_inc.total_spans, st_bulk.total_spans)
+    assert_eq(st_inc.live_open_spans, st_bulk.live_open_spans)
+    assert_eq(st_inc.visible_spans_emitted, st_bulk.visible_spans_emitted)
+    assert_eq(st_inc.coalesced_density_bars, st_bulk.coalesced_density_bars)
+    assert_eq(hash_cmds(inc), hash_cmds(bulk))
+
+    let wf = AgentTraceWaterfall.create(1280.0, 320.0, 0.0, 10000.0)
+    defer wf.destroy()
+    wf.set_agent_lanes(lanes.as_slice())
+    wf.append_trace_event(AgentTraceEvent {
+        event_id: 10,
+        lane_id: 0,
+        kind: AgentTraceKind.ModelTurn,
+        title: "root",
+        start_us: 100.0,
+        end_us: None,
+        depends_on_event_id: None,
+    }, 500.0)
+    wf.append_trace_event(AgentTraceEvent {
+        event_id: 11,
+        lane_id: 1,
+        kind: AgentTraceKind.ToolCall,
+        title: "child",
+        start_us: 400.0,
+        end_us: Some(900.0),
+        depends_on_event_id: Some(10),
+    }, 900.0)
+    assert_eq(wf.tick_live(1200.0), TIMELINE_DIRTY_PAINT)
+    assert_msg(wf.close_trace_event(10, 600.0), "open span 10 must close cleanly")
+    assert_msg(!wf.close_trace_event(10, 700.0), "already closed span returns false")
+    let st_after = wf.surface.cull_and_build_commands(false)
+    assert_eq(st_after.live_open_spans, 0)
+    assert_eq(st_after.visible_spans_emitted, 2)
+    let rec_res = wf.record_painting(SurfaceThemeTokens {}, None)
+    assert_msg(rec_res.is_ok(), "record_painting with O(1) edge map must succeed")
+}

@@ -173,7 +173,7 @@ pub fn encode_utf8(code: u32) -> String {
 // ESC is encoded at runtime because source string escapes intentionally accept
 // only the common printable control escapes.
 pub fn ansi_escape() -> String {
-    return encode_utf8(27)
+    return "\x1b"
 }
 
 fn is_control(code: u32) -> bool {
@@ -525,28 +525,92 @@ pub fn next_grapheme(text: String, offset: i64) -> Grapheme {
     }
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn pack_color_bits(c: AnsiColor) -> u64 {
+    return match c {
+        .Default => 0 as u64,
+        .Indexed(idx) => (1 as u64 << 24) | (idx as u64),
+        .Rgb(rgb) => (2 as u64 << 24) | ((rgb & 0x00ffffff) as u64),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cell_is_simple(cell: Cell) -> bool {
+    if cell.wide_continuation {
+        return byte_len(cell.grapheme) == 0
+    }
+    let gl = byte_len(cell.grapheme)
+    if cell.ch < 0x80 { return gl == 1 }
+    if cell.ch < 0x800 { return gl == 2 }
+    if cell.ch < 0x10000 { return gl == 3 }
+    return gl == 4
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pack_cell_k0(cell: Cell) -> u64 {
+    let mut attrs: u64 = 0
+    if cell.attrs.bold { attrs = attrs | 1 }
+    if cell.attrs.dim { attrs = attrs | 2 }
+    if cell.attrs.italic { attrs = attrs | 4 }
+    if cell.attrs.underline { attrs = attrs | 8 }
+    if cell.attrs.reverse { attrs = attrs | 16 }
+    let simple: u64 = if cell_is_simple(cell) { 1 } else { 0 }
+    let cont: u64 = if cell.wide_continuation { 1 } else { 0 }
+    let fg_bits = pack_color_bits(cell.fg)
+    return ((cell.ch & 0x1fffff) as u64) |
+        (((cell.width & 3) as u64) << 21) |
+        (cont << 23) |
+        (attrs << 24) |
+        (simple << 29) |
+        (fg_bits << 30)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pack_cell_k1(cell: Cell) -> u32 {
+    return builtin.lossy_to[u32](pack_color_bits(cell.bg))
+}
+
 pub struct CellBuffer {
     pub columns: i32,
     pub rows: i32,
     cells: BoundedVec[Cell],
+    k0: BoundedVec[u64],
+    k1: BoundedVec[u32],
 }
 
 impl CellBuffer {
     pub fn create(columns: i32, rows: i32) -> CellBuffer {
-        assert_msg(columns >= 0 && columns <= MAX_CELLBUF_COLUMNS, "invalid terminal columns")
-        assert_msg(rows >= 0 && rows <= MAX_CELLBUF_ROWS, "invalid terminal rows")
-        let count = columns as i64 * rows as i64
+        let cols: i32 = if columns < 0 { 0 } else if columns > MAX_CELLBUF_COLUMNS { MAX_CELLBUF_COLUMNS } else { columns }
+        let rws: i32 = if rows < 0 { 0 } else if rows > MAX_CELLBUF_ROWS { MAX_CELLBUF_ROWS } else { rows }
+        let count = cols as i64 * rws as i64
         let mut cells = BoundedVec[Cell].new(count)
+        let mut k0 = BoundedVec[u64].new(count)
+        let mut k1 = BoundedVec[u32].new(count)
+        let blank = Cell {}
+        let bk0 = pack_cell_k0(blank)
+        let bk1 = pack_cell_k1(blank)
         let mut index = 0
         while index < count {
-            let _ = cells.try_push(Cell {})
+            let _ = cells.try_push(blank)
+            let _ = k0.try_push(bk0)
+            let _ = k1.try_push(bk1)
             index += 1
         }
-        return CellBuffer { columns: columns, rows: rows, cells: cells }
+        return CellBuffer { columns: cols, rows: rws, cells: cells, k0: k0, k1: k1 }
     }
 
     pub fn destroy(self) -> void {
         self.cells.destroy()
+        self.k0.destroy()
+        self.k1.destroy()
     }
 
     fn slot(self, x: i32, y: i32) -> i64 {
@@ -566,7 +630,12 @@ impl CellBuffer {
 
     fn store(mut self, x: i32, y: i32, cell: Cell) -> void {
         if self.in_bounds(x, y) {
-            if let Ok(_) = self.cells.replace(self.slot(x, y), cell) {}
+            let idx = self.slot(x, y)
+            let ck0 = pack_cell_k0(cell)
+            let ck1 = pack_cell_k1(cell)
+            if let Ok(_) = self.cells.replace(idx, cell) {}
+            if let Ok(_) = self.k0.replace(idx, ck0) {}
+            if let Ok(_) = self.k1.replace(idx, ck1) {}
         }
     }
 
@@ -587,8 +656,13 @@ impl CellBuffer {
     pub fn clear(mut self) -> void {
         let mut index = 0
         let count = self.cells.len()
+        let blank = Cell {}
+        let bk0 = pack_cell_k0(blank)
+        let bk1 = pack_cell_k1(blank)
         while index < count {
-            if let Ok(_) = self.cells.replace(index, Cell {}) {}
+            if let Ok(_) = self.cells.replace(index, blank) {}
+            if let Ok(_) = self.k0.replace(index, bk0) {}
+            if let Ok(_) = self.k1.replace(index, bk1) {}
             index += 1
         }
     }
@@ -630,6 +704,37 @@ impl CellBuffer {
         let mut offset = 0
         let mut column = x
         while offset < size && column < right {
+            let b0 = byte_at(text, offset)
+            if b0 < 128 {
+                if b0 == 10 || b0 == 13 {
+                    break
+                }
+                if b0 < 32 || b0 == 127 {
+                    offset += 1
+                    continue
+                }
+                if offset + 1 >= size || byte_at(text, offset + 1) < 128 {
+                    let next_off = offset + 1
+                    if column < 0 {
+                        column += 1
+                        offset = next_off
+                        continue
+                    }
+                    self.blank_occupied(column, y)
+                    self.store(column, y, Cell {
+                        ch: builtin.lossy_to[u32](b0),
+                        grapheme: slice_bytes_exact(text, offset, next_off),
+                        fg: style.fg,
+                        bg: style.bg,
+                        attrs: style.attrs,
+                        width: 1,
+                        wide_continuation: false,
+                    })
+                    column += 1
+                    offset = next_off
+                    continue
+                }
+            }
             let grapheme = next_grapheme(text, offset)
             if grapheme.bytes <= 0 {
                 break
@@ -729,6 +834,8 @@ impl CellBuffer {
         let count = self.cells.len()
         while index < count {
             if let Ok(_) = self.cells.replace(index, source.cells.iter_get(index)) {}
+            if let Ok(_) = self.k0.replace(index, source.k0.iter_get(index)) {}
+            if let Ok(_) = self.k1.replace(index, source.k1.iter_get(index)) {}
             index += 1
         }
     }
@@ -763,15 +870,27 @@ fn styles_equal(left: CellStyle, right: CellStyle) -> bool {
 }
 
 fn cells_equal(left: Cell, right: Cell) -> bool {
-    return left.ch == right.ch && left.grapheme == right.grapheme &&
-    colors_equal(left.fg, right.fg) && colors_equal(left.bg, right.bg) &&
-    attrs_equal(left.attrs, right.attrs) && left.width == right.width &&
-    left.wide_continuation == right.wide_continuation
+    if left.ch != right.ch || left.width != right.width || left.wide_continuation != right.wide_continuation {
+        return false
+    }
+    if !colors_equal(left.fg, right.fg) || !colors_equal(left.bg, right.bg) || !attrs_equal(left.attrs, right.attrs) {
+        return false
+    }
+    if left.ch >= 32 && left.ch < 127 && byte_len(left.grapheme) == 1 && byte_len(right.grapheme) == 1 {
+        return true
+    }
+    return left.grapheme == right.grapheme
+}
+
+fn is_default_style(style: CellStyle) -> bool {
+    return !style.attrs.bold && !style.attrs.dim && !style.attrs.italic &&
+        !style.attrs.underline && !style.attrs.reverse &&
+        colors_equal(style.fg, AnsiColor.Default) && colors_equal(style.bg, AnsiColor.Default)
 }
 
 fn cell_visible(cell: Cell) -> bool {
     return !cell.wide_continuation &&
-    (cell.grapheme != " " || !colors_equal(cell.fg, AnsiColor.Default) ||
+    (cell.ch != 32 || byte_len(cell.grapheme) != 1 || !colors_equal(cell.fg, AnsiColor.Default) ||
         !colors_equal(cell.bg, AnsiColor.Default) ||
         cell.attrs.bold || cell.attrs.italic || cell.attrs.underline ||
         cell.attrs.dim || cell.attrs.reverse)
@@ -792,7 +911,7 @@ fn joins_previous(back: CellBuffer, x: i32, y: i32, right: Cell) -> bool {
 
 fn push_param(buffer: StringBuffer, first: bool, value: String) -> bool {
     if !first {
-        sb_str(buffer, ";")
+        sb_byte(buffer, 59)
     }
     sb_str(buffer, value)
     return false
@@ -808,80 +927,156 @@ fn push_color(buffer: StringBuffer, color: AnsiColor, foreground: bool) -> void 
         .Rgb(rgb) => {
             sb_str(buffer, if foreground { "38;2;" } else { "48;2;" })
             sb_i64(buffer, ((rgb >> 16) & 0xff) as i64)
-            sb_str(buffer, ";")
+            sb_byte(buffer, 59)
             sb_i64(buffer, ((rgb >> 8) & 0xff) as i64)
-            sb_str(buffer, ";")
+            sb_byte(buffer, 59)
             sb_i64(buffer, (rgb & 0xff) as i64)
         },
     }
 }
 
-fn sgr_sequence(current: CellStyle, desired: CellStyle) -> String {
+@pure
+@no_alloc
+@no_suspend
+fn color_param_len(c: AnsiColor) -> i32 {
+    return match c {
+        .Default => 0,
+        .Indexed(idx) => if idx < 10 { 6 } else if idx < 100 { 7 } else { 8 },
+        .Rgb(rgb) => {
+            let r = (rgb >> 16) & 0xff
+            let g = (rgb >> 8) & 0xff
+            let b = rgb & 0xff
+            let rl: i32 = if r < 10 { 1 } else if r < 100 { 2 } else { 3 }
+            let gl: i32 = if g < 10 { 1 } else if g < 100 { 2 } else { 3 }
+            let bl: i32 = if b < 10 { 1 } else if b < 100 { 2 } else { 3 }
+            7 + rl + gl + bl
+        },
+    }
+}
+
+fn write_sgr_delta(buffer: StringBuffer, current: CellStyle, desired: CellStyle) -> void {
     if styles_equal(current, desired) {
-        return ""
+        return
     }
-    let reset = (current.attrs.bold && !desired.attrs.bold) ||
-    (current.attrs.italic && !desired.attrs.italic) ||
-    (current.attrs.underline && !desired.attrs.underline) ||
-    (current.attrs.dim && !desired.attrs.dim) ||
-    (current.attrs.reverse && !desired.attrs.reverse) ||
-    (!colors_equal(current.fg, AnsiColor.Default) &&
-        colors_equal(desired.fg, AnsiColor.Default)) ||
-    (!colors_equal(current.bg, AnsiColor.Default) &&
-        colors_equal(desired.bg, AnsiColor.Default))
-    let buffer = sb_new()
+    if is_default_style(desired) {
+        sb_str(buffer, "\x1b[0m")
+        return
+    }
+    let reset_intensity = (current.attrs.bold && !desired.attrs.bold) ||
+        (current.attrs.dim && !desired.attrs.dim)
+    let off_italic = current.attrs.italic && !desired.attrs.italic
+    let off_underline = current.attrs.underline && !desired.attrs.underline
+    let off_reverse = current.attrs.reverse && !desired.attrs.reverse
+    let off_fg = !colors_equal(current.fg, AnsiColor.Default) && colors_equal(desired.fg, AnsiColor.Default)
+    let off_bg = !colors_equal(current.bg, AnsiColor.Default) && colors_equal(desired.bg, AnsiColor.Default)
+    let any_off = reset_intensity || off_italic || off_underline || off_reverse || off_fg || off_bg
+
+    let mut use_reset = false
+    if any_off {
+        let mut reset_cost: i32 = 2
+        if desired.attrs.bold { reset_cost += 2 }
+        if desired.attrs.dim { reset_cost += 2 }
+        if desired.attrs.italic { reset_cost += 2 }
+        if desired.attrs.underline { reset_cost += 2 }
+        if desired.attrs.reverse { reset_cost += 2 }
+        let fg_len = color_param_len(desired.fg)
+        if fg_len > 0 { reset_cost += 1 + fg_len }
+        let bg_len = color_param_len(desired.bg)
+        if bg_len > 0 { reset_cost += 1 + bg_len }
+
+        let mut delta_cost: i32 = 0
+        if reset_intensity { delta_cost += 3 }
+        if desired.attrs.bold && (reset_intensity || !current.attrs.bold) { delta_cost += 2 }
+        if desired.attrs.dim && (reset_intensity || !current.attrs.dim) { delta_cost += 2 }
+        if off_italic { delta_cost += 3 } else if !current.attrs.italic && desired.attrs.italic { delta_cost += 2 }
+        if off_underline { delta_cost += 3 } else if !current.attrs.underline && desired.attrs.underline { delta_cost += 2 }
+        if off_reverse { delta_cost += 3 } else if !current.attrs.reverse && desired.attrs.reverse { delta_cost += 2 }
+        if !colors_equal(current.fg, desired.fg) {
+            delta_cost += if off_fg { 3 } else { 1 + fg_len }
+        }
+        if !colors_equal(current.bg, desired.bg) {
+            delta_cost += if off_bg { 3 } else { 1 + bg_len }
+        }
+        if reset_cost < delta_cost {
+            use_reset = true
+        }
+    }
+
+    sb_str(buffer, "\x1b[")
     let mut first = true
-    if reset {
+    if use_reset {
         first = push_param(buffer, first, "0")
-    }
-    if desired.attrs.bold && (reset || !current.attrs.bold) {
-        first = push_param(buffer, first, "1")
-    }
-    if desired.attrs.dim && (reset || !current.attrs.dim) {
-        first = push_param(buffer, first, "2")
-    }
-    if desired.attrs.italic && (reset || !current.attrs.italic) {
-        first = push_param(buffer, first, "3")
-    }
-    if desired.attrs.underline && (reset || !current.attrs.underline) {
-        first = push_param(buffer, first, "4")
-    }
-    if desired.attrs.reverse && (reset || !current.attrs.reverse) {
-        first = push_param(buffer, first, "7")
-    }
-    if reset || !colors_equal(current.fg, desired.fg) {
+        if desired.attrs.bold { first = push_param(buffer, first, "1") }
+        if desired.attrs.dim { first = push_param(buffer, first, "2") }
+        if desired.attrs.italic { first = push_param(buffer, first, "3") }
+        if desired.attrs.underline { first = push_param(buffer, first, "4") }
+        if desired.attrs.reverse { first = push_param(buffer, first, "7") }
         if !colors_equal(desired.fg, AnsiColor.Default) {
-            if !first {
-                sb_str(buffer, ";")
-            }
+            if !first { sb_byte(buffer, 59) }
             push_color(buffer, desired.fg, true)
             first = false
         }
-    }
-    if reset || !colors_equal(current.bg, desired.bg) {
         if !colors_equal(desired.bg, AnsiColor.Default) {
-            if !first {
-                sb_str(buffer, ";")
-            }
+            if !first { sb_byte(buffer, 59) }
             push_color(buffer, desired.bg, false)
             first = false
         }
+    } else {
+        if reset_intensity {
+            first = push_param(buffer, first, "22")
+        }
+        if desired.attrs.bold && (reset_intensity || !current.attrs.bold) {
+            first = push_param(buffer, first, "1")
+        }
+        if desired.attrs.dim && (reset_intensity || !current.attrs.dim) {
+            first = push_param(buffer, first, "2")
+        }
+        if off_italic {
+            first = push_param(buffer, first, "23")
+        } else if !current.attrs.italic && desired.attrs.italic {
+            first = push_param(buffer, first, "3")
+        }
+        if off_underline {
+            first = push_param(buffer, first, "24")
+        } else if !current.attrs.underline && desired.attrs.underline {
+            first = push_param(buffer, first, "4")
+        }
+        if off_reverse {
+            first = push_param(buffer, first, "27")
+        } else if !current.attrs.reverse && desired.attrs.reverse {
+            first = push_param(buffer, first, "7")
+        }
+        if !colors_equal(current.fg, desired.fg) {
+            if off_fg {
+                first = push_param(buffer, first, "39")
+            } else {
+                if !first { sb_byte(buffer, 59) }
+                push_color(buffer, desired.fg, true)
+                first = false
+            }
+        }
+        if !colors_equal(current.bg, desired.bg) {
+            if off_bg {
+                first = push_param(buffer, first, "49")
+            } else {
+                if !first { sb_byte(buffer, 59) }
+                push_color(buffer, desired.bg, false)
+                first = false
+            }
+        }
     }
     if first {
-        sb_destroy(buffer)
-        return ansi_escape() + "[0m"
+        sb_byte(buffer, 48)
     }
-    return ansi_escape() + "[" + sb_finish(buffer) + "m"
+    sb_byte(buffer, 109)
 }
 
-fn cursor_position(row: i32, column: i32) -> String {
-    let buffer = sb_new()
-    sb_str(buffer, ansi_escape() + "[")
+fn write_cursor_position(buffer: StringBuffer, row: i32, column: i32) -> void {
+    sb_str(buffer, "\x1b[")
     sb_i64(buffer, row as i64 + 1)
-    sb_str(buffer, ";")
+    sb_byte(buffer, 59)
     sb_i64(buffer, column as i64 + 1)
-    sb_str(buffer, "H")
-    return sb_finish(buffer)
+    sb_byte(buffer, 72)
 }
 
 pub struct TerminalEmitter {
@@ -914,14 +1109,7 @@ impl TerminalEmitter {
         self.active = true
         self.has_front = false
         self.current_style = CellStyle {}
-        return ansi_escape() + "[?1049h" +
-        ansi_escape() + "[?25l" +
-        ansi_escape() + "[?7l" +
-        ansi_escape() + "[?2004h" +
-        ansi_escape() + "[?1004h" +
-        ansi_escape() + "[?1002h" +
-        ansi_escape() + "[?1006h" +
-        ansi_escape() + "[0m"
+        return "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1006h\x1b[0m"
     }
 
     pub fn leave(mut self) -> String {
@@ -931,22 +1119,15 @@ impl TerminalEmitter {
         self.active = false
         self.has_front = false
         self.current_style = CellStyle {}
-        return ansi_escape() + "[0m" +
-        ansi_escape() + "[?1006l" +
-        ansi_escape() + "[?1002l" +
-        ansi_escape() + "[?1004l" +
-        ansi_escape() + "[?2004l" +
-        ansi_escape() + "[?25h" +
-        ansi_escape() + "[?7h" +
-        ansi_escape() + "[?1049l"
+        return "\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?7h\x1b[?1049l"
     }
 
     pub fn raw_mode_enter_sequence() -> String {
-        return ansi_escape() + "[?1h"
+        return "\x1b[?1h"
     }
 
     pub fn raw_mode_leave_sequence() -> String {
-        return ansi_escape() + "[?1l"
+        return "\x1b[?1l"
     }
 
     pub fn invalidate(mut self) -> void {
@@ -954,8 +1135,10 @@ impl TerminalEmitter {
     }
 
     pub fn resize(mut self, columns: i32, rows: i32) -> void {
-        if self.front.columns != columns || self.front.rows != rows {
-            let front = CellBuffer.create(columns, rows)
+        let cols: i32 = if columns < 0 { 0 } else if columns > MAX_CELLBUF_COLUMNS { MAX_CELLBUF_COLUMNS } else { columns }
+        let rws: i32 = if rows < 0 { 0 } else if rows > MAX_CELLBUF_ROWS { MAX_CELLBUF_ROWS } else { rows }
+        if self.front.columns != cols || self.front.rows != rws {
+            let front = CellBuffer.create(cols, rws)
             let previous = self.front
             self.front = front
             previous.destroy()
@@ -969,29 +1152,43 @@ impl TerminalEmitter {
     fn emit_cell(mut self, buffer: StringBuffer, back: CellBuffer, x: i32, y: i32, cell: Cell) -> void {
         // A cursor move also breaks a terminal grapheme at the current position.
         if self.cursor_x != x || self.cursor_y != y || joins_previous(back, x, y, cell) {
-            sb_str(buffer, cursor_position(y, x))
+            write_cursor_position(buffer, y, x)
         }
         let style = current_style(cell)
-        sb_str(buffer, sgr_sequence(self.current_style, style))
-        sb_str(buffer, if cell.grapheme.len() == 0 { " " } else { cell.grapheme })
-        self.current_style = style
-        self.cursor_x = x + cell.width as i32
+        if !styles_equal(self.current_style, style) {
+            write_sgr_delta(buffer, self.current_style, style)
+            self.current_style = style
+        }
+        if cell.ch >= 32 && cell.ch < 127 && byte_len(cell.grapheme) == 1 {
+            sb_byte(buffer, builtin.truncate[u8](cell.ch))
+        } else {
+            sb_str(buffer, if byte_len(cell.grapheme) == 0 { " " } else { cell.grapheme })
+        }
+        let step: i32 = if cell.width == 0 { 1 } else { cell.width as i32 }
+        self.cursor_x = x + step
         self.cursor_y = y
     }
 
     fn emit_full(mut self, back: CellBuffer) -> String {
         let buffer = sb_new()
-        sb_str(buffer, ansi_escape() + "[0m")
-        sb_str(buffer, ansi_escape() + "[2J")
-        sb_str(buffer, cursor_position(0, 0))
+        sb_str(buffer, "\x1b[0m\x1b[2J\x1b[1;1H")
         self.cursor_x = 0
         self.cursor_y = 0
         self.current_style = CellStyle {}
+        let cols = back.columns
+        let rows = back.rows
         let mut y: i32 = 0
-        while y < back.rows {
+        while y < rows {
+            let row_base = y as i64 * cols as i64
             let mut x: i32 = 0
-            while x < back.columns {
-                let cell = back.at(x, y)
+            while x < cols {
+                let idx = row_base + x as i64
+                let bk0 = back.k0.iter_get(idx)
+                let bk1 = back.k1.iter_get(idx)
+                let cell = back.cells.iter_get(idx)
+                if let Ok(_) = self.front.cells.replace(idx, cell) {}
+                if let Ok(_) = self.front.k0.replace(idx, bk0) {}
+                if let Ok(_) = self.front.k1.replace(idx, bk1) {}
                 if cell_visible(cell) {
                     self.emit_cell(buffer, back, x, y, cell)
                 }
@@ -1004,13 +1201,29 @@ impl TerminalEmitter {
 
     fn emit_diff(mut self, back: CellBuffer) -> String {
         let buffer = sb_new()
+        let cols = back.columns
+        let rows = back.rows
         let mut y: i32 = 0
-        while y < back.rows {
+        while y < rows {
+            let row_base = y as i64 * cols as i64
             let mut x: i32 = 0
-            while x < back.columns {
-                let cell = back.at(x, y)
-                if !cell.wide_continuation && !cells_equal(self.front.at(x, y), cell) {
-                    self.emit_cell(buffer, back, x, y, cell)
+            while x < cols {
+                let idx = row_base + x as i64
+                let bk0 = back.k0.iter_get(idx)
+                let fk0 = self.front.k0.iter_get(idx)
+                if bk0 == fk0 && ((bk0 >> 29) & 1) == 1 && back.k1.iter_get(idx) == self.front.k1.iter_get(idx) {
+                    x += 1
+                    continue
+                }
+                let cell = back.cells.iter_get(idx)
+                let prev = self.front.cells.iter_get(idx)
+                if !cells_equal(prev, cell) {
+                    if let Ok(_) = self.front.cells.replace(idx, cell) {}
+                    if let Ok(_) = self.front.k0.replace(idx, bk0) {}
+                    if let Ok(_) = self.front.k1.replace(idx, back.k1.iter_get(idx)) {}
+                    if !cell.wide_continuation {
+                        self.emit_cell(buffer, back, x, y, cell)
+                    }
                 }
                 x += 1
             }
@@ -1030,7 +1243,6 @@ impl TerminalEmitter {
         } else {
             self.emit_full(back)
         }
-        self.front.copy_cells(back)
         self.has_front = true
         return output
     }
