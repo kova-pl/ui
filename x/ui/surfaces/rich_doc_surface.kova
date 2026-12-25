@@ -6,7 +6,9 @@
 package x.ui.surfaces.rich_doc_surface
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef, ByteSize, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.pinned_buffer.{PinnedBuffer}
+import std.sync.{LockSlot}
 import std.text.{byte_len}
 import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
@@ -25,9 +27,7 @@ import x.ui.paragraph_shaper.{
 }
 import x.ui.surfaces.doc_selection.{
     BlockLayoutMetric,
-    compute_cross_block_selection_rects,
     extract_selected_text,
-    hit_test_document_point,
 }
 import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
 import x.ui.{SurfaceRect}
@@ -70,6 +70,67 @@ pub struct RichDocPaintProps {
     pub theme: SurfaceThemeTokens = SurfaceThemeTokens {},
 }
 
+struct BlockCacheKey {
+    block_id: u64 = 0,
+    immutable: bool = false,
+    revision: u32 = 0,
+    content_hash: u64 = 0,
+    text_len: i64 = 0,
+    spans_len: i64 = 0,
+    embeds_len: i64 = 0,
+    kind_tag: u64 = 0,
+    custom_slot_h_bits: u32 = 0,
+}
+
+impl BlockCacheKey {
+    fn matches(self, other: BlockCacheKey) -> bool {
+        return self.block_id == other.block_id &&
+               self.immutable == other.immutable &&
+               self.revision == other.revision &&
+               self.content_hash == other.content_hash &&
+               self.text_len == other.text_len &&
+               self.spans_len == other.spans_len &&
+               self.embeds_len == other.embeds_len &&
+               self.kind_tag == other.kind_tag &&
+               self.custom_slot_h_bits == other.custom_slot_h_bits
+    }
+}
+
+fn rds_block_kind_tag(kind: RichBlockKind) -> u64 {
+    return match kind {
+        .Paragraph => 1,
+        .Heading(lvl) => 2 | (builtin.to[u64](lvl) << 8),
+        .CodeFence(_lang, closed) => 3 | (if closed { 256 } else { 0 }),
+        .BlockQuote(d) => 4 | (builtin.to[u64](d) << 8),
+        .ListItem(ord, _num, d, _chk) => 5 | (builtin.to[u64](d) << 8) | (if ord { 65536 } else { 0 }),
+        .TableRow(is_hdr, cols) => 6 | (builtin.to[u64](cols) << 8) | (if is_hdr { 65536 } else { 0 }),
+        .ThematicBreak => 7,
+        .MathBlockFallback(_) => 8,
+        .CustomSlotBlock(skey, _tag, _sh) => 9 | (skey << 8),
+    }
+}
+
+fn rds_custom_slot_height_bits(kind: RichBlockKind) -> u32 {
+    return match kind {
+        .CustomSlotBlock(_skey, _tag, sh) => builtin.bitcast[u32](sh),
+        _ => 0,
+    }
+}
+
+fn rds_make_block_cache_key(bs: []RichDocBlock, i: i64) -> BlockCacheKey {
+    return BlockCacheKey {
+        block_id: bs[i].block_id,
+        immutable: bs[i].immutable,
+        revision: bs[i].revision,
+        content_hash: bs[i].content_hash,
+        text_len: byte_len(bs[i].text),
+        spans_len: bs[i].spans.len(),
+        embeds_len: bs[i].embeds.len(),
+        kind_tag: rds_block_kind_tag(bs[i].kind),
+        custom_slot_h_bits: rds_custom_slot_height_bits(bs[i].kind),
+    }
+}
+
 // fs layout: [0] width_px, [1] canvas_height_px, [2] padding_x, [3] block_gap_y, [4] total_height_px
 // us layout: [0] last_drawn_blocks, [1] last_culled_blocks, [2] last_tape_len, [3] alive
 struct RichDocumentSurfaceInner {
@@ -79,13 +140,51 @@ struct RichDocumentSurfaceInner {
     selected: SurfaceSelectionRange,
     last_ax: Vec[VirtualAxBadge],
     mounted_blocks: Vec[RichDocBlock],
+    cached_metrics: Vec[BlockLayoutMetric],
+    cached_keys: Vec[BlockCacheKey],
+    cached_pad_y: Vec[f32],
+    cached_width_px: f32,
+    cached_padding_x: f32,
+    cached_block_gap_y: f32,
+    cached_body_font_px: f32,
+    cached_total_height_px: f32,
+    layout_cache_valid: bool,
     alive: bool,
 }
 
 pub struct RichDocumentSurface {
     arena: ArenaMgr,
-    raw_ptr: *mut RichDocumentSurfaceInner,
-    alive: UnsafeCell[bool],
+    // Shared copy-safe slot: holds live inner address while active, 0 once destroyed.
+    raw_addr: LockSlot[usize],
+}
+
+fn rds_empty_frame_output() -> RichDocFrameOutput {
+    return RichDocFrameOutput {
+        total_height_px: 0.0,
+        drawn_block_count: 0,
+        culled_block_count: 0,
+        overlay_slots: Vec[BlockDecorationSlot].new(),
+        ax_badges: Vec[VirtualAxBadge].new(),
+        selection_rect_count: 0,
+    }
+}
+
+fn rds_empty_selection_point() -> SurfaceSelectionPoint {
+    return SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 }
+}
+
+fn rds_empty_selection_range() -> SurfaceSelectionRange {
+    return SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+    }
+}
+
+fn rds_inactive_cache() -> PureParagraphCache {
+    let buf = PinnedBuffer[PureParagraphCache].zeroed(1)
+    let empty_cache = unsafe { ptr_load[PureParagraphCache](builtin.lossy_to[i64](buf.ptr_addr()), 0) }
+    buf.drop()
+    return empty_cache
 }
 
 @no_alloc
@@ -225,6 +324,15 @@ impl RichDocumentSurfaceInner {
             selected: selected,
             last_ax: Vec[VirtualAxBadge].new(),
             mounted_blocks: Vec[RichDocBlock].new(),
+            cached_metrics: Vec[BlockLayoutMetric].new(),
+            cached_keys: Vec[BlockCacheKey].new(),
+            cached_pad_y: Vec[f32].new(),
+            cached_width_px: 0.0,
+            cached_padding_x: 0.0,
+            cached_block_gap_y: 0.0,
+            cached_body_font_px: 0.0,
+            cached_total_height_px: RDS_TOP_INSET_Y,
+            layout_cache_valid: false,
         }
     }
 
@@ -309,78 +417,142 @@ impl RichDocumentSurfaceInner {
         return Some(para)
     }
 
-    /// Computes shared per-block layout metrics and shaped paragraphs used by both painting and hit-testing.
+    /// Synchronizes per-block cached layout metrics incrementally, shaping only dirty or
+    /// mutable (streaming) blocks and recomputing cumulative Y offsets with pure arithmetic.
     @io
-    fn layout_blocks_slice(mut self,
-        bs: []RichDocBlock,
-        theme: SurfaceThemeTokens,
-        mut metrics: Vec[BlockLayoutMetric],
-        mut paras: Vec[Option[PureParagraph]],
-        mut overlay_slots: Vec[BlockDecorationSlot],
-        collect_overlays: bool,) -> f32 {
+    fn sync_layout_cache(mut self, bs: []RichDocBlock, theme: SurfaceThemeTokens) -> f32 {
         let width_px = self.fs.index_get(0)
         let padding_x = self.fs.index_get(2)
         let block_gap_y = self.fs.index_get(3)
+        let body_font_px = theme.body_font_px
+        let global_dirty = !self.layout_cache_valid ||
+                           self.cached_width_px != width_px ||
+                           self.cached_padding_x != padding_x ||
+                           self.cached_block_gap_y != block_gap_y ||
+                           self.cached_body_font_px != body_font_px
+
         let n = bs.len()
-        let mut cur_y: f32 = RDS_TOP_INSET_Y
+        let prev_n = self.cached_metrics.len()
+        if n <= 0 {
+            self.cached_metrics.clear()
+            self.cached_keys.clear()
+            self.cached_pad_y.clear()
+            self.cached_width_px = width_px
+            self.cached_padding_x = padding_x
+            self.cached_block_gap_y = block_gap_y
+            self.cached_body_font_px = body_font_px
+            self.cached_total_height_px = RDS_TOP_INSET_Y
+            self.layout_cache_valid = true
+            return RDS_TOP_INSET_Y
+        }
+
+        while self.cached_metrics.len() > n {
+            let _ = self.cached_metrics.pop()
+            let _ = self.cached_keys.pop()
+            let _ = self.cached_pad_y.pop()
+        }
+
+        let mut first_y_dirty: i64 = n
         let mut i: i64 = 0
         while i < n {
-            let geom = compute_block_box_geometry(bs[i].kind, width_px, padding_x)
-            let opt_p = RichDocumentSurfaceInner.shape_block(
-                self.cache,
-                bs,
-                i,
-                geom.avail_w,
-                builtin.lossy_to[u8](i & 3),
-                theme,
-            )
+            let key = rds_make_block_cache_key(bs, i)
+            let is_cached = !global_dirty &&
+                            i < prev_n &&
+                            bs[i].immutable &&
+                            self.cached_keys.index_get(i).matches(key)
+            if !is_cached {
+                let geom = compute_block_box_geometry(bs[i].kind, width_px, padding_x)
+                let mut bh: f32 = RDS_MIN_BLOCK_H
+                let mut u16_len: u32 = 0
+                let bkind_i = bs[i].kind
+                match bkind_i {
+                    .ThematicBreak => { bh = RDS_THEMATIC_BREAK_H },
+                    .CustomSlotBlock(_skey, _tag, sh) => { bh = sh },
+                    _ => {
+                        let opt_p = RichDocumentSurfaceInner.shape_block(
+                            self.cache,
+                            bs,
+                            i,
+                            geom.avail_w,
+                            builtin.lossy_to[u8](i & 3),
+                            theme,
+                        )
+                        if let Some(p) = opt_p {
+                            let b = p.bounds()
+                            bh = b.h + geom.pad_y * 2.0
+                            if bh < RDS_MIN_BLOCK_H { bh = RDS_MIN_BLOCK_H }
+                            u16_len = p.utf16_length()
+                        }
+                    },
+                }
 
-            let mut bh: f32 = RDS_MIN_BLOCK_H
-            let mut u16_len: u32 = 0
-            let bkind_i = bs[i].kind
-            match bkind_i {
-                .ThematicBreak => { bh = RDS_THEMATIC_BREAK_H },
-                .CustomSlotBlock(skey, _tag, sh) => {
-                    bh = sh
-                    if collect_overlays {
-                        let cell_h: u32 = 20
-                        let one_u32: u32 = 1
-                        let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
-                        overlay_slots.push(BlockDecorationSlot {
-                            slot_key: skey,
-                            anchor_row: builtin.lossy_to[u32](cur_y / 20.0),
-                            span_rows: if span_r == 0 { one_u32 } else { span_r },
-                            cell_h_px: cell_h,
-                            y_px: cur_y,
-                            height_px: bh,
-                        })
+                if i < prev_n {
+                    let mut m = self.cached_metrics.index_get(i)
+                    let old_pad_y = self.cached_pad_y.index_get(i)
+                    if m.height_px != bh || old_pad_y != geom.pad_y {
+                        if i < first_y_dirty { first_y_dirty = i }
                     }
-                },
-                _ => {
-                    if let Some(p) = opt_p {
-                        let b = p.bounds()
-                        bh = b.h + geom.pad_y * 2.0
-                        if bh < RDS_MIN_BLOCK_H { bh = RDS_MIN_BLOCK_H }
-                        u16_len = p.utf16_length()
-                    }
-                },
+                    m.block_index = builtin.lossy_to[u32](i)
+                    m.height_px = bh
+                    m.content_x = geom.indent_x
+                    m.content_y = m.top_y + geom.pad_y
+                    m.utf16_len = u16_len
+                    let _ = self.cached_metrics.set(i, m)
+                    let _ = self.cached_keys.set(i, key)
+                    let _ = self.cached_pad_y.set(i, geom.pad_y)
+                } else {
+                    if i < first_y_dirty { first_y_dirty = i }
+                    self.cached_metrics.push(BlockLayoutMetric {
+                        block_index: builtin.lossy_to[u32](i),
+                        top_y: RDS_TOP_INSET_Y,
+                        height_px: bh,
+                        content_x: geom.indent_x,
+                        content_y: RDS_TOP_INSET_Y + geom.pad_y,
+                        utf16_len: u16_len,
+                    })
+                    self.cached_keys.push(key)
+                    self.cached_pad_y.push(geom.pad_y)
+                }
             }
-            paras.push(move opt_p)
-            metrics.push(BlockLayoutMetric {
-                block_index: builtin.lossy_to[u32](i),
-                top_y: cur_y,
-                height_px: bh,
-                content_x: geom.indent_x,
-                content_y: cur_y + geom.pad_y,
-                utf16_len: u16_len,
-            })
-            cur_y = cur_y + bh + block_gap_y
             i = i + 1
         }
-        return cur_y
+
+        if global_dirty || first_y_dirty < n || n != prev_n {
+            let start_i: i64 = if global_dirty {
+                0
+            } else if first_y_dirty < n {
+                first_y_dirty
+            } else {
+                n
+            }
+            let mut cur_y: f32 = if start_i == 0 {
+                RDS_TOP_INSET_Y
+            } else {
+                let pm = self.cached_metrics.index_get(start_i - 1)
+                pm.top_y + pm.height_px + block_gap_y
+            }
+            let mut k = start_i
+            while k < n {
+                let mut m = self.cached_metrics.index_get(k)
+                m.block_index = builtin.lossy_to[u32](k)
+                m.top_y = cur_y
+                m.content_y = cur_y + self.cached_pad_y.index_get(k)
+                let _ = self.cached_metrics.set(k, m)
+                cur_y = cur_y + m.height_px + block_gap_y
+                k = k + 1
+            }
+            self.cached_total_height_px = cur_y
+        }
+
+        self.cached_width_px = width_px
+        self.cached_padding_x = padding_x
+        self.cached_block_gap_y = block_gap_y
+        self.cached_body_font_px = body_font_px
+        self.layout_cache_valid = true
+        return self.cached_total_height_px
     }
 
-    /// Measures all blocks via dual-tier `PureParagraphCache` and draws strictly the blocks
+    /// Synchronizes cached layout metrics and lazily shapes/draws strictly the blocks
     /// intersecting `window: ViewportWindowY` into `painter: Painter`.
     @io
     fn paint_window_slice(mut self,
@@ -394,51 +566,127 @@ impl RichDocumentSurfaceInner {
         let cur_sel = self.selected
 
         let n = bs.len()
-        let mut metrics = Vec[BlockLayoutMetric].with_capacity(if n > 0 { n } else { 4 })
-        let mut paras = Vec[Option[PureParagraph]].with_capacity(if n > 0 { n } else { 4 })
-        let mut overlay_slots = Vec[BlockDecorationSlot].new()
-        let mut ax_badges = Vec[VirtualAxBadge].new()
-
-        let total_h = self.layout_blocks_slice(
-            bs,
-            theme,
-            mut metrics,
-            mut paras,
-            mut overlay_slots,
-            true,
-        )
+        let total_h = self.sync_layout_cache(bs, theme)
         let _ = self.fs.set(4, { let __cp = total_h; __cp })
+
+        let mut overlay_slots = Vec[BlockDecorationSlot].new()
+        let mut oi: i64 = 0
+        while oi < n {
+            let bkind_o = bs[oi].kind
+            match bkind_o {
+                .CustomSlotBlock(skey, _tag, sh) => {
+                    let bm = self.cached_metrics.index_get(oi)
+                    let cell_h: u32 = 20
+                    let one_u32: u32 = 1
+                    let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
+                    overlay_slots.push(BlockDecorationSlot {
+                        slot_key: skey,
+                        anchor_row: builtin.lossy_to[u32](bm.top_y / 20.0),
+                        span_rows: if span_r == 0 { one_u32 } else { span_r },
+                        cell_h_px: cell_h,
+                        y_px: bm.top_y,
+                        height_px: sh,
+                    })
+                },
+                _ => {},
+            }
+            oi = oi + 1
+        }
 
         painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: width_px, h: canvas_h }, Paint.fill(theme.bg_rgba))
 
-        let sel_rects = if !cur_sel.is_empty() {
-            compute_cross_block_selection_rects(metrics.as_slice(), paras.as_slice(), cur_sel)
-        } else {
-            Vec[SurfaceRect].new()
-        }
-        let sel_cnt = sel_rects.len()
-        let mut sri: i64 = 0
-        while sri < sel_cnt {
-            let sr = sel_rects.index_get(sri)
-            if window.intersects(sr.y, sr.h) {
-                let vy = sr.y - window.top_y
-                painter.draw_rect(SurfaceRect { x: sr.x, y: vy, w: sr.w, h: sr.h }, Paint.fill(theme.selection_rgba))
+        // Binary-search cached_metrics for the contiguous visible range [first_vis, end_vis).
+        let exp_top = window.expanded_top()
+        let exp_bot = window.expanded_bottom()
+        let mut lo: i64 = 0
+        let mut hi: i64 = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let m = self.cached_metrics.index_get(mid)
+            if m.top_y + m.height_px < exp_top {
+                lo = mid + 1
+            } else {
+                hi = mid
             }
-            sri = sri + 1
+        }
+        let first_vis = lo
+        let mut lo2: i64 = first_vis
+        let mut hi2: i64 = n
+        while lo2 < hi2 {
+            let mid = lo2 + (hi2 - lo2) / 2
+            let m = self.cached_metrics.index_get(mid)
+            if m.top_y <= exp_bot {
+                lo2 = mid + 1
+            } else {
+                hi2 = mid
+            }
+        }
+        let end_vis = lo2
+        let vis_count = end_vis - first_vis
+
+        // Shape strictly visible blocks in [first_vis, end_vis).
+        let mut vis_paras = Vec[Option[PureParagraph]].with_capacity(if vis_count > 0 { vis_count } else { 1 })
+        let mut vi = first_vis
+        while vi < end_vis {
+            let geom = compute_block_box_geometry(bs[vi].kind, width_px, padding_x)
+            let opt_p = RichDocumentSurfaceInner.shape_block(
+                self.cache,
+                bs,
+                vi,
+                geom.avail_w,
+                builtin.lossy_to[u8](vi & 3),
+                theme,
+            )
+            vis_paras.push(move opt_p)
+            vi = vi + 1
         }
 
-        let mut drawn: u32 = 0
-        let mut culled: u32 = 0
-        let mut next_vid: u32 = 1
-        let mut i: i64 = 0
-        while i < n {
-            let bm = metrics.index_get(i)
-            if !window.intersects(bm.top_y, bm.height_px) {
-                culled = culled + 1
-                i = i + 1
-                continue
+        // Compute and draw selection rects strictly for selected blocks intersecting [first_vis, end_vis).
+        let mut sel_cnt: u32 = 0
+        if !cur_sel.is_empty() && vis_count > 0 {
+            let (start_pt, end_pt) = cur_sel.normalized()
+            let s_bi = builtin.to[i64](start_pt.block_index)
+            let e_bi = builtin.to[i64](end_pt.block_index)
+            let sel_lo = if s_bi > first_vis { s_bi } else { first_vis }
+            let sel_hi = if e_bi < end_vis - 1 { e_bi } else { end_vis - 1 }
+            let mut bi = sel_lo
+            while bi <= sel_hi {
+                let bm = self.cached_metrics.index_get(bi)
+                let u_start: u32 = if bi == s_bi { start_pt.utf16_offset } else { 0 }
+                let u_end: u32 = if bi == e_bi { end_pt.utf16_offset } else { bm.utf16_len }
+                if u_end > u_start {
+                    if let Some(opt_ps) = vis_paras.get(bi - first_vis) {
+                        if let Some(para) = opt_ps[0] {
+                            let prects = para.selection_rects(u_start, u_end)
+                            let pn = prects.len()
+                            let mut ri: i64 = 0
+                            while ri < pn {
+                                let r = prects.index_get(ri)
+                                let sy = bm.content_y + r.y
+                                if window.intersects(sy, r.h) {
+                                    painter.draw_rect(
+                                        SurfaceRect { x: bm.content_x + r.x, y: sy - window.top_y, w: r.w, h: r.h },
+                                        Paint.fill(theme.selection_rgba),
+                                    )
+                                }
+                                sel_cnt = sel_cnt + 1
+                                ri = ri + 1
+                            }
+                            prects.drop()
+                        }
+                    }
+                }
+                bi = bi + 1
             }
-            drawn = drawn + 1
+        }
+
+        let mut ax_badges = Vec[VirtualAxBadge].new()
+        let drawn: u32 = builtin.lossy_to[u32](vis_count)
+        let culled: u32 = builtin.lossy_to[u32](n - vis_count)
+        let mut next_vid: u32 = 1
+        let mut i: i64 = first_vis
+        while i < end_vis {
+            let bm = self.cached_metrics.index_get(i)
             let vy_top = bm.top_y - window.top_y
             let vy_content = bm.content_y - window.top_y
 
@@ -501,7 +749,7 @@ impl RichDocumentSurfaceInner {
                 next_vid = next_vid + 1
             }
 
-            if let Some(opt_ps) = paras.get(i) {
+            if let Some(opt_ps) = vis_paras.get(i - first_vis) {
                 if let Some(para) = opt_ps[0] {
                     para.draw(mut painter, bm.content_x, vy_content, theme.fg_rgba)
 
@@ -556,7 +804,7 @@ impl RichDocumentSurfaceInner {
             culled_block_count: culled,
             overlay_slots: move overlay_slots,
             ax_badges: move ax_badges,
-            selection_rect_count: builtin.lossy_to[u32](sel_cnt),
+            selection_rect_count: sel_cnt,
         }
     }
 
@@ -601,7 +849,8 @@ impl RichDocumentSurfaceInner {
         }
     }
 
-    /// Hit-tests `(doc_x, doc_y)` against `blocks` to return a `SurfaceSelectionPoint`.
+    /// Hit-tests `(doc_x, doc_y)` against `blocks` to return a `SurfaceSelectionPoint`,
+    /// shaping strictly the single binary-searched target block.
     @io
     fn hit_test_slice(mut self,
         bs: []RichDocBlock,
@@ -609,18 +858,43 @@ impl RichDocumentSurfaceInner {
         doc_y: f32,
         theme: SurfaceThemeTokens,) -> SurfaceSelectionPoint {
         let n = bs.len()
-        let mut metrics = Vec[BlockLayoutMetric].with_capacity(if n > 0 { n } else { 4 })
-        let mut paras = Vec[Option[PureParagraph]].with_capacity(if n > 0 { n } else { 4 })
-        let mut unused_overlays = Vec[BlockDecorationSlot].new()
-        let _ = self.layout_blocks_slice(
+        let _ = self.sync_layout_cache(bs, theme)
+        if n <= 0 {
+            return SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 }
+        }
+        let mut lo: i64 = 0
+        let mut hi: i64 = n - 1
+        let mut chosen: i64 = n - 1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            let m = self.cached_metrics.index_get(mid)
+            if doc_y < m.top_y + m.height_px {
+                chosen = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        let bm = self.cached_metrics.index_get(chosen)
+        let geom = compute_block_box_geometry(bs[chosen].kind, self.fs.index_get(0), self.fs.index_get(2))
+        if let Some(para) = RichDocumentSurfaceInner.shape_block(
+            self.cache,
             bs,
+            chosen,
+            geom.avail_w,
+            builtin.lossy_to[u8](chosen & 3),
             theme,
-            mut metrics,
-            mut paras,
-            mut unused_overlays,
-            false,
-        )
-        return hit_test_document_point(metrics.as_slice(), paras.as_slice(), doc_x, doc_y)
+        ) {
+            let hit = para.hit_test(doc_x - bm.content_x, doc_y - bm.content_y)
+            return SurfaceSelectionPoint {
+                block_index: bm.block_index,
+                utf16_offset: hit.utf16_offset,
+            }
+        }
+        return SurfaceSelectionPoint {
+            block_index: bm.block_index,
+            utf16_offset: if doc_y < bm.top_y { 0 } else { bm.utf16_len },
+        }
     }
 
     fn canvas_props(mut self, outer_self: RichDocumentSurface) -> CanvasProps {
@@ -665,60 +939,68 @@ fn append_block_texts(mut texts: Vec[String], bs: []RichDocBlock) {
 }
 
 impl RichDocumentSurface {
+    fn inactive(arena: ArenaMgr) -> RichDocumentSurface {
+        return RichDocumentSurface { arena: arena, raw_addr: LockSlot[usize].new(0) }
+    }
+
+    @no_suspend
+    fn active_raw(self) -> Option[*mut RichDocumentSurfaceInner] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](addr) })
+    }
+
     @no_suspend
     fn is_live(self) -> bool {
-        return self.alive.get() && builtin.addr(self.raw_ptr) != 0
+        return self.raw_addr.get() != 0
     }
 
     fn ax_list_items_snapshot(self) -> ListItems[VirtualAccessNode] {
         let empty_ax = rds_empty_ax_node()
-        if !self.is_live() {
+        let Some(p) = self.active_raw() else {
             return ListItems[VirtualAccessNode] {
                 len: 0,
                 at: |_| empty_ax,
             }
         }
-        let total_raw = unsafe { (*self.raw_ptr).last_ax.len() }
-        let total: i64 = if total_raw > RDS_MAX_VIRTUAL_AX {
-            RDS_MAX_VIRTUAL_AX
-        } else if total_raw < 0 {
-            0
-        } else {
-            total_raw
-        }
-        if total == 0 {
-            return ListItems[VirtualAccessNode] {
-                len: 0,
-                at: |_| empty_ax,
-            }
-        }
-        let mut nodes = Vec[VirtualAccessNode].with_capacity(total)
-        let mut i: i64 = 0
-        while i < total {
-            let b = unsafe { (*self.raw_ptr).last_ax.index_get(i) }
-            let role = if b.role_code == RDS_ROLE_HEADING {
-                Role.Heading
-            } else if b.role_code == RDS_ROLE_LINK {
-                Role.Link
-            } else if b.role_code == RDS_ROLE_GROUP {
-                Role.Group
+        let nodes = unsafe {
+            let total_raw = (*p).last_ax.len()
+            let total: i64 = if total_raw > RDS_MAX_VIRTUAL_AX {
+                RDS_MAX_VIRTUAL_AX
+            } else if total_raw < 0 {
+                0
             } else {
-                Role.Text
+                total_raw
             }
-            nodes.push(VirtualAccessNode {
-                stable_key: b.stable_key,
-                role: role,
-                label: b.label,
-                value: b.value,
-                clickable: b.clickable,
-                bounds_in_surface: AccessibilityBounds {
-                    x: b.local_bounds.x,
-                    y: b.local_bounds.y,
-                    w: b.local_bounds.w,
-                    h: b.local_bounds.h,
-                },
-            })
-            i = i + 1
+            let mut out = Vec[VirtualAccessNode].with_capacity(if total > 0 { total } else { 0 })
+            let mut i: i64 = 0
+            while i < total {
+                let b = (*p).last_ax.index_get(i)
+                let role = if b.role_code == RDS_ROLE_HEADING {
+                    Role.Heading
+                } else if b.role_code == RDS_ROLE_LINK {
+                    Role.Link
+                } else if b.role_code == RDS_ROLE_GROUP {
+                    Role.Group
+                } else {
+                    Role.Text
+                }
+                out.push(VirtualAccessNode {
+                    stable_key: b.stable_key,
+                    role: role,
+                    label: b.label,
+                    value: b.value,
+                    clickable: b.clickable,
+                    bounds_in_surface: AccessibilityBounds {
+                        x: b.local_bounds.x,
+                        y: b.local_bounds.y,
+                        w: b.local_bounds.w,
+                        h: b.local_bounds.h,
+                    },
+                })
+                i = i + 1
+            }
+            move out
         }
         return rds_build_ax_list_items(move nodes, empty_ax)
     }
@@ -727,71 +1009,75 @@ impl RichDocumentSurface {
     pub fn create(width_px: f32, viewport_canvas_height_px: i32, backend: PureTextBackend) -> RichDocumentSurface {
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[RichDocumentSurfaceInner]() + 4096)))
         let r = ArenaRef[RichDocumentSurfaceInner].new(arena) ?? {
-            assert(false)
-            return RichDocumentSurface {
-                arena: arena,
-                raw_ptr: unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](0) },
-                alive: UnsafeCell[bool].new(false),
-            }
+            arena.destroy()
+            return RichDocumentSurface.inactive(arena)
         }
-        let p = unsafe { ptr.from_addr[*mut RichDocumentSurfaceInner](r.address()) }
         let init_val = RichDocumentSurfaceInner.create_inner(width_px, viewport_canvas_height_px, backend)
-        unsafe { *p = move init_val }
-        return RichDocumentSurface {
-            arena: arena,
-            raw_ptr: p,
-            alive: UnsafeCell[bool].new(true),
+        let p = unsafe {
+            let raw = ptr.from_addr[*mut RichDocumentSurfaceInner](r.address())
+            *raw = move init_val
+            raw
         }
+        return RichDocumentSurface { arena: arena, raw_addr: LockSlot[usize].new(builtin.addr(p)) }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if !self.alive.get() { return }
-        self.alive.set(false)
-        let p = self.raw_ptr
-        if builtin.addr(p) != 0 {
-            if unsafe { (*p).try_begin_destroy() } {
-                unsafe { (*p).destroy() }
-                builtin.drop_in_place[RichDocumentSurfaceInner](unsafe { *p })
-                self.arena.destroy()
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
+        unsafe {
+            let p = ptr.from_addr[*mut RichDocumentSurfaceInner](addr)
+            if (*p).try_begin_destroy() {
+                (*p).destroy()
+                builtin.drop_in_place[RichDocumentSurfaceInner](*p)
             }
         }
+        self.arena.destroy()
     }
 
     pub fn cache(self) -> PureParagraphCache {
-        return unsafe { (*self.raw_ptr).cache() }
+        let Some(p) = self.active_raw() else { return rds_inactive_cache() }
+        return unsafe { (*p).cache() }
     }
 
     pub fn width_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).width_px() }
+        let Some(p) = self.active_raw() else { return 0.0 }
+        return unsafe { (*p).width_px() }
     }
 
     pub fn viewport_height_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).viewport_height_px() }
+        let Some(p) = self.active_raw() else { return 0.0 }
+        return unsafe { (*p).viewport_height_px() }
     }
 
     pub fn total_height_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).total_height_px() }
+        let Some(p) = self.active_raw() else { return 0.0 }
+        return unsafe { (*p).total_height_px() }
     }
 
     pub fn last_drawn_blocks(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_drawn_blocks() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_drawn_blocks() }
     }
 
     pub fn last_culled_blocks(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_culled_blocks() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_culled_blocks() }
     }
 
     pub fn last_tape_len(self) -> i64 {
-        return unsafe { (*self.raw_ptr).last_tape_len() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_tape_len() }
     }
 
     pub fn set_selection(self, sel: SurfaceSelectionRange) -> void {
-        unsafe { (*self.raw_ptr).set_selection(sel) }
+        let Some(p) = self.active_raw() else { return }
+        unsafe { (*p).set_selection(sel) }
     }
 
     pub fn selection(self) -> SurfaceSelectionRange {
-        return unsafe { (*self.raw_ptr).selection() }
+        let Some(p) = self.active_raw() else { return rds_empty_selection_range() }
+        return unsafe { (*p).selection() }
     }
 
     @io
@@ -800,7 +1086,8 @@ impl RichDocumentSurface {
         blocks: Vec[RichDocBlock],
         window: ViewportWindowY,
         theme: SurfaceThemeTokens,) -> RichDocFrameOutput {
-        return unsafe { (*self.raw_ptr).paint_window_slice(mut painter, blocks.as_slice(), window, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_frame_output() }
+        return unsafe { (*p).paint_window_slice(mut painter, blocks.as_slice(), window, theme) }
     }
 
     @io
@@ -809,7 +1096,8 @@ impl RichDocumentSurface {
         bs: []RichDocBlock,
         window: ViewportWindowY,
         theme: SurfaceThemeTokens,) -> RichDocFrameOutput {
-        return unsafe { (*self.raw_ptr).paint_window_slice(mut painter, bs, window, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_frame_output() }
+        return unsafe { (*p).paint_window_slice(mut painter, bs, window, theme) }
     }
 
     @io
@@ -825,7 +1113,8 @@ impl RichDocumentSurface {
         blocks: Vec[RichDocBlock],
         window: ViewportWindowY,
         theme: SurfaceThemeTokens,) -> RichDocFrameOutput {
-        return unsafe { (*self.raw_ptr).render_window_slice(blocks.as_slice(), window, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_frame_output() }
+        return unsafe { (*p).render_window_slice(blocks.as_slice(), window, theme) }
     }
 
     @io
@@ -834,10 +1123,12 @@ impl RichDocumentSurface {
         doc_x: f32,
         doc_y: f32,
         theme: SurfaceThemeTokens,) -> SurfaceSelectionPoint {
-        return unsafe { (*self.raw_ptr).hit_test_slice(blocks.as_slice(), doc_x, doc_y, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_selection_point() }
+        return unsafe { (*p).hit_test_slice(blocks.as_slice(), doc_x, doc_y, theme) }
     }
 
     pub fn copy_selected_text(self, move blocks: Vec[RichDocBlock]) -> String {
+        if !self.is_live() { return "" }
         let mut texts = Vec[String].with_capacity(blocks.len())
         append_block_texts(mut texts, blocks.as_slice())
         return extract_selected_text(move texts, self.selection())
@@ -845,20 +1136,24 @@ impl RichDocumentSurface {
 
     @io
     pub fn record_window_slice(self, bs: []RichDocBlock, window: ViewportWindowY, theme: SurfaceThemeTokens) -> Result[(PaintRecording, RichDocFrameOutput), PaintError] {
-        return unsafe { (*self.raw_ptr).record_window_slice(bs, window, theme) }
+        let Some(p) = self.active_raw() else { return Err(PaintError.InvalidSize) }
+        return unsafe { (*p).record_window_slice(bs, window, theme) }
     }
 
     @io
     pub fn render_window_slice(self, bs: []RichDocBlock, window: ViewportWindowY, theme: SurfaceThemeTokens) -> RichDocFrameOutput {
-        return unsafe { (*self.raw_ptr).render_window_slice(bs, window, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_frame_output() }
+        return unsafe { (*p).render_window_slice(bs, window, theme) }
     }
 
     @io
     pub fn hit_test_slice(self, bs: []RichDocBlock, doc_x: f32, doc_y: f32, theme: SurfaceThemeTokens) -> SurfaceSelectionPoint {
-        return unsafe { (*self.raw_ptr).hit_test_slice(bs, doc_x, doc_y, theme) }
+        let Some(p) = self.active_raw() else { return rds_empty_selection_point() }
+        return unsafe { (*p).hit_test_slice(bs, doc_x, doc_y, theme) }
     }
 
     pub fn copy_selected_text_slice(self, bs: []RichDocBlock) -> String {
+        if !self.is_live() { return "" }
         let mut texts = Vec[String].with_capacity(bs.len())
         append_block_texts(mut texts, bs)
         return extract_selected_text(move texts, self.selection())
@@ -872,28 +1167,30 @@ impl RichDocumentSurface {
     }
 
     pub fn last_ax_count(self) -> i64 {
-        if !self.is_live() { return 0 }
-        return unsafe { (*self.raw_ptr).last_ax.len() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_ax.len() }
     }
 
     @no_suspend
     pub fn last_ax_at(self, idx: i64) -> VirtualAxBadge {
-        if !self.is_live() { return rds_empty_ax_badge() }
-        let n = unsafe { (*self.raw_ptr).last_ax.len() }
-        if idx < 0 || idx >= n { return rds_empty_ax_badge() }
-        return unsafe { (*self.raw_ptr).last_ax.index_get(idx) }
+        let Some(p) = self.active_raw() else { return rds_empty_ax_badge() }
+        return unsafe {
+            let n = (*p).last_ax.len()
+            if idx < 0 || idx >= n { rds_empty_ax_badge() } else { (*p).last_ax.index_get(idx) }
+        }
     }
 
     pub fn set_blocks(self, bs: []RichDocBlock) -> void {
-        unsafe { (*self.raw_ptr).set_mounted_blocks(bs) }
+        let Some(p) = self.active_raw() else { return }
+        unsafe { (*p).set_mounted_blocks(bs) }
     }
 
     @io
     pub fn paint_mounted_window(self, mut painter: Painter, window: ViewportWindowY, theme: SurfaceThemeTokens) -> RichDocFrameOutput {
+        let Some(p) = self.active_raw() else { return rds_empty_frame_output() }
         // SAFETY: `paint_window_slice` never reads or mutates `mounted_blocks`, so passing its
         // slice directly avoids per-frame Vec/RichDocBlock/spans/embeds deep cloning.
         return unsafe {
-            let p = self.raw_ptr
             (*p).paint_window_slice(mut painter, (*p).mounted_blocks.as_slice(), window, theme)
         }
     }
