@@ -2,9 +2,13 @@
 //! - Single logical-point <-> backing-pixel Retina conversion (rejecting double conversion)
 //! - Cross-screen Retina 1.0x <-> 2.0x resize coalescing
 //! - Generic action-ID menu single-fire dispatch, disabled item gating & system shortcut reservation
-//! - Multi-window independent close, blur cleanup & stale-generation callback rejection on close/reopen.
+//! - Multi-window independent close, blur cleanup & stale-generation callback rejection on close/reopen
+//! - Concurrent background wake vs. main-thread close/destroy/reopen generation-isolation stress.
 package main
 
+import std.sync.{Mutex}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
 import x.app.scope.{AppScopes}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.desktop.{
@@ -30,6 +34,142 @@ fn macos_host_report() -> HostReport {
         present: Availability.Available,
         present_clock: Availability.Available,
     }
+}
+
+struct WakeStressSlot {
+    alive: bool,
+    live_gen: u64,
+    stale_gen: u64,
+    wake_ok: u64,
+    stale_drops: u64,
+    win: Option[DesktopWindow],
+}
+
+@io
+fn run_concurrent_wake_stress(write: WriteCtx, app: AppScopes) -> void {
+    let win0 = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
+        assert(false)
+        return
+    }
+    let gen0 = win0.generation()
+    let ctrl = Mutex[WakeStressSlot].new(WakeStressSlot {
+        alive: true,
+        live_gen: gen0,
+        stale_gen: gen0 + builtin.lossy_to[u64](999),
+        wake_ok: 0,
+        stale_drops: 0,
+        win: Some(win0),
+    })
+    defer ctrl.destroy()
+
+    let done_workers = Mutex[i64].new(0)
+    defer done_workers.destroy()
+
+    let tasks = TaskMgr.isolated(4, 0)
+    defer tasks.destroy()
+
+    let menu = [
+        DesktopMenuItem { action_id: 1001, label: "New Tab", enabled: true, key_lower: 116, mods: 8 },
+    ]
+
+    // Worker 1: continuously fires valid + generic wakes while main thread closes/reopens/destroys.
+    let c1 = ctrl
+    let d1 = done_workers
+    assert(tasks.spawn(move || {
+        let mut iter: i64 = 0
+        while iter < 200 {
+            let _ = c1.update(|mut slot: WakeStressSlot| {
+                if !slot.alive { return slot }
+                let Some(w) = slot.win else { return slot }
+                if w.wake(slot.live_gen) { slot.wake_ok = slot.wake_ok + builtin.lossy_to[u64](1) }
+                if w.wake(0) { slot.wake_ok = slot.wake_ok + builtin.lossy_to[u64](1) }
+                return slot
+            })
+            iter = iter + 1
+        }
+        let _ = d1.update(|v: i64| v + 1)
+    }).is_ok())
+
+    // Worker 2: continuously fires stale-generation wakes; none may ever succeed.
+    let c2 = ctrl
+    let d2 = done_workers
+    assert(tasks.spawn(move || {
+        let mut iter: i64 = 0
+        while iter < 200 {
+            let _ = c2.update(|mut slot: WakeStressSlot| {
+                let Some(w) = slot.win else {
+                    slot.stale_drops = slot.stale_drops + builtin.lossy_to[u64](1)
+                    return slot
+                }
+                if slot.stale_gen != slot.live_gen {
+                    assert(!w.wake(slot.stale_gen))
+                    slot.stale_drops = slot.stale_drops + builtin.lossy_to[u64](1)
+                }
+                return slot
+            })
+            iter = iter + 1
+        }
+        let _ = d2.update(|v: i64| v + 1)
+    }).is_ok())
+
+    // Main thread: repeatedly drain, verify generation isolation, close/detach, and reopen.
+    let mut prev_gen = gen0
+    let mut cycle: i64 = 0
+    while cycle < 16 {
+        let _ = ctrl.update(|mut slot: WakeStressSlot| {
+            let Some(w) = slot.win else { return slot }
+            while true {
+                let Some(ev) = w.next_event() else { break }
+                assert(ev.kind == WindowEventKind.Wake && ev.generation == slot.live_gen)
+            }
+            assert(w.close())
+            assert(!w.wake(slot.live_gen))
+            assert(!w.wake(0))
+            assert(w.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
+            assert(w.detach().is_ok())
+            assert(w.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
+            slot.win = None
+            slot.alive = false
+            return slot
+        })
+
+        let next_win = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
+            assert(false)
+            return
+        }
+        let next_gen = next_win.generation()
+        assert(next_gen != prev_gen)
+        assert(!next_win.wake(prev_gen))
+        assert(next_win.pending_events() == 0 && next_win.next_event().is_none())
+
+        let _ = ctrl.update(|mut slot: WakeStressSlot| {
+            slot.stale_gen = prev_gen
+            slot.live_gen = next_gen
+            slot.win = Some(next_win)
+            slot.alive = true
+            return slot
+        })
+        prev_gen = next_gen
+        cycle = cycle + 1
+    }
+
+    // Final teardown while workers may still be active.
+    let _ = ctrl.update(|mut slot: WakeStressSlot| {
+        if let Some(w) = slot.win {
+            assert(w.close())
+            assert(!w.wake(slot.live_gen))
+            assert(w.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
+            assert(w.detach().is_ok())
+        }
+        slot.win = None
+        slot.alive = false
+        return slot
+    })
+
+    assert(tasks.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    assert(done_workers.get() == 2)
+    let final_slot = ctrl.get()
+    assert(!final_slot.alive && final_slot.stale_drops == builtin.lossy_to[u64](200))
 }
 
 @io
@@ -92,22 +232,52 @@ fn run_appkit_lifecycle(write: WriteCtx, app: AppScopes) -> void {
     // Close win_a & reopen -> win_b stays open & active; stale gen_a1 callbacks cannot write to reopened win_a2!
     let ticket_a1 = win_a.begin(Capability.TextInput) catch { assert(false); return }
     assert(win_a.close())
+    // Closed window must drop wakes and reject menu callbacks before & after detach
+    assert(!win_a.wake(gen_a1))
+    assert(!win_a.wake(0))
+    assert(win_a.next_event().is_none())
+    assert(win_a.dispatch_menu_shortcut(menu, 116, 8) == Err(WindowError.Inactive))
+    assert(win_a.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
     assert(!win_a.claim(ticket_a1))
     assert(app.finish(ticket_a1))
     assert(win_a.detach().is_ok())
+    assert(!win_a.wake(gen_a1))
+    assert(!win_a.wake(0))
+    assert(win_a.next_event().is_none())
+    assert(win_a.dispatch_menu_shortcut(menu, 116, 8) == Err(WindowError.Inactive))
+    assert(win_a.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
     assert(win_b.mount.active() && win_b.wake(gen_b1))
 
     let win_a2 = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
         assert(false)
         return
     }
-    assert(win_a2.generation() != gen_a1)
+    let gen_a2 = win_a2.generation()
+    assert(gen_a2 != gen_a1)
+    // Stale generation wake must fail and emit zero Wake events
     assert(!win_a2.wake(gen_a1))
+    assert(win_a2.pending_events() == 0 && win_a2.next_event().is_none())
     assert(win_a2.post_event(WindowEvent { kind: WindowEventKind.Focus, generation: gen_a1 }) == Err(WindowError.StaleGeneration))
     assert(!win_a2.claim(ticket_a1))
 
-    assert(win_a2.close() && win_a2.detach().is_ok())
+    // Valid generation wakes coalesce into a single Wake event carrying gen_a2
+    assert(win_a2.wake(gen_a2) && win_a2.wake(gen_a2) && win_a2.wake(0))
+    assert(win_a2.pending_events() == 1)
+    let wake_ev = win_a2.next_event() ?? { assert(false); return }
+    assert(wake_ev.kind == WindowEventKind.Wake && wake_ev.generation == gen_a2)
+    assert(win_a2.next_event().is_none())
+
+    // Pending wake is cleared on close and cannot leak after teardown
+    assert(win_a2.wake(gen_a2))
+    assert(win_a2.close())
+    assert(win_a2.next_event().is_none())
+    assert(!win_a2.wake(gen_a2))
+    assert(win_a2.trigger_menu_action(menu, 1001) == Err(WindowError.Inactive))
+    assert(win_a2.detach().is_ok())
     assert(win_b.close() && win_b.detach().is_ok())
+
+    // 4. Multi-threaded concurrent wake + main-thread close/destroy/reopen generation-isolation stress
+    run_concurrent_wake_stress(write, app)
 }
 
 fn main() -> void {
@@ -147,7 +317,7 @@ fn main() -> void {
     assert(is_appkit_system_shortcut(52, 9))
     assert(!is_appkit_system_shortcut(110, 8))
 
-    // 3. Multi-window independent lifecycle, Retina cross-screen resize coalescing & menu single-fire
+    // 3. Multi-window independent lifecycle, Retina cross-screen resize coalescing, menu single-fire & concurrent wake stress
     let app = AppScopes.create(32, 32) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| run_appkit_lifecycle(write, app))
