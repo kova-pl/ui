@@ -112,6 +112,20 @@ void test_finding2_3_6_gtk4_native() {
     g_signal_emit_by_name(host.native_input_context(3), "commit", "a");
     check(commit_fired, "commit callback did not fire");
 
+    // FINDING-2 (rebind re-entrancy): cancel_composition removing or rebinding node during native_bind_text_input
+    host.apply(make_batch({op_create(4, 1, PrimitiveKind::Canvas), op_create(5, 1, PrimitiveKind::Canvas)}).view());
+    int rebind_rm = 0;
+    check(host.bind_text_input(4, make_client([&]() { ++rebind_rm; host.apply(make_batch({op_remove(4)}).view()); }, nullptr)), "bind_text_input(4) failed");
+    host.bind_text_input(4, make_client(nullptr, nullptr));
+    check(rebind_rm == 1 && !host.contains(4) && host.native_input_context(4) == nullptr, "rebind cancel+remove UAF/leak");
+    bool c2_commit = false, c3_commit = false;
+    auto c3 = make_client(nullptr, [&]() { c3_commit = true; });
+    check(host.bind_text_input(5, make_client([&]() { host.bind_text_input(5, c3); }, nullptr)), "bind_text_input(5) failed");
+    host.bind_text_input(5, make_client(nullptr, [&]() { c2_commit = true; }));
+    check(host.native_input_context(5) != nullptr, "rebind cancel->c3 context missing");
+    g_signal_emit_by_name(host.native_input_context(5), "commit", "b");
+    check(c3_commit && !c2_commit, "rebind cancel->c3 overwritten by outer c2");
+
     // FINDING-3: same-parent MoveNode reorder + composite transform preservation (non-first & first child)
     host.apply(make_batch({
         op_create(10, 1), op_create(12, 10), op_create(13, 10),
