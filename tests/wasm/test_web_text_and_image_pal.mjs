@@ -1662,3 +1662,147 @@ test('text PAL finalizes the atlas at the host frame boundary', () => {
   assert.equal(page1Texture.destroyed, true)
   assert.equal(pal.atlas.getPage(GlyphAtlasFormat.R8, 1), null)
 })
+
+test('shapeParagraphHost preserves exact UTF-16 offsets for empty lines in both source and minified runtimes', async () => {
+  const srcMod = await import('../../web/runtime/kova-ui-text-pal.src.mjs')
+  const implementations = [
+    ['minified', shapeParagraphHost],
+    ['source', srcMod.shapeParagraphHost],
+  ]
+
+  for (const [label, shapeFn] of implementations) {
+    const env = makeMockCanvasEnv({ withOffscreen: true })
+    const surface = createHostCanvasSurface(env)
+
+    // 1. "a\n\nb" -> line 0: [0, 1), line 1 (empty): [2, 2), line 2: [3, 4)
+    const emptyMiddle = shapeFn({ text: 'a\n\nb', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(emptyMiddle.lines.length, 3, label)
+    assert.equal(emptyMiddle.lines[0].utf16_start, 0, label)
+    assert.equal(emptyMiddle.lines[0].utf16_end, 1, label)
+    assert.equal(emptyMiddle.lines[1].utf16_start, 2, label)
+    assert.equal(emptyMiddle.lines[1].utf16_end, 2, label)
+    assert.equal(emptyMiddle.lines[2].utf16_start, 3, label)
+    assert.equal(emptyMiddle.lines[2].utf16_end, 4, label)
+
+    // Hit-testing the empty middle line resolves to UTF-16 offset 2
+    const emptyLineY = emptyMiddle.lines[1].baseline
+    const emptyHit = emptyMiddle.hitTest(0, emptyLineY)
+    assert.equal(emptyHit.line_index, 1, label)
+    assert.equal(emptyHit.utf16_offset, 2, label)
+
+    // 2. Leading empty line "\na" -> [0, 0), [1, 2)
+    const leadingEmpty = shapeFn({ text: '\na', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(leadingEmpty.lines.length, 2, label)
+    assert.equal(leadingEmpty.lines[0].utf16_start, 0, label)
+    assert.equal(leadingEmpty.lines[0].utf16_end, 0, label)
+    assert.equal(leadingEmpty.lines[1].utf16_start, 1, label)
+    assert.equal(leadingEmpty.lines[1].utf16_end, 2, label)
+
+    // 3. Consecutive empty lines "a\n\n\nb" -> [0, 1), [2, 2), [3, 3), [4, 5)
+    const multiEmpty = shapeFn({ text: 'a\n\n\nb', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(multiEmpty.lines.length, 4, label)
+    assert.deepEqual(
+      multiEmpty.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [2, 2],
+        [3, 3],
+        [4, 5],
+      ],
+      label,
+    )
+
+    // 4. CRLF empty line "a\r\n\r\nb" -> [0, 1), [3, 3), [5, 6)
+    const crlfEmpty = shapeFn({ text: 'a\r\n\r\nb', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(crlfEmpty.lines.length, 3, label)
+    assert.deepEqual(
+      crlfEmpty.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [3, 3],
+        [5, 6],
+      ],
+      label,
+    )
+
+    // 5. Surrogate pair before empty line "🚀\n\nb" -> [0, 2), [3, 3), [4, 5)
+    const emojiEmpty = shapeFn({ text: '🚀\n\nb', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(emojiEmpty.lines.length, 3, label)
+    assert.deepEqual(
+      emojiEmpty.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 2],
+        [3, 3],
+        [4, 5],
+      ],
+      label,
+    )
+
+    // 6. Empty string "" -> single line [0, 0)
+    const emptyText = shapeFn({ text: '', maxWidth: 400, sizePx: 16, surface })
+    assert.equal(emptyText.lines.length, 1, label)
+    assert.equal(emptyText.lines[0].utf16_start, 0, label)
+    assert.equal(emptyText.lines[0].utf16_end, 0, label)
+
+    // 7. Trailing hard newlines preserve final empty lines
+    const trailingSingle = shapeFn({ text: 'a\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingSingle.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [2, 2],
+      ],
+      label,
+    )
+
+    const onlyNewline = shapeFn({ text: '\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      onlyNewline.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 0],
+        [1, 1],
+      ],
+      label,
+    )
+
+    const trailingCrlf = shapeFn({ text: 'a\r\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingCrlf.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [3, 3],
+      ],
+      label,
+    )
+
+    const trailingDouble = shapeFn({ text: 'a\n\n', maxWidth: 400, sizePx: 16, surface })
+    assert.deepEqual(
+      trailingDouble.lines.map((ln) => [ln.utf16_start, ln.utf16_end]),
+      [
+        [0, 1],
+        [2, 2],
+        [3, 3],
+      ],
+      label,
+    )
+
+    // 8. caretMetrics locates empty lines & hard-newline ends on their actual line (not last line)
+    const midCaret = emptyMiddle.caretMetrics(2)
+    assert.equal(midCaret.rect.x, 0, label)
+    assert.equal(midCaret.baseline, emptyMiddle.lines[1].baseline, label)
+    assert.equal(midCaret.rect.y, emptyMiddle.lines[1].baseline - emptyMiddle.lines[1].ascent, label)
+
+    const leadCaret = leadingEmpty.caretMetrics(0)
+    assert.equal(leadCaret.rect.x, 0, label)
+    assert.equal(leadCaret.baseline, leadingEmpty.lines[0].baseline, label)
+
+    const trailCaret = trailingSingle.caretMetrics(2)
+    assert.equal(trailCaret.rect.x, 0, label)
+    assert.equal(trailCaret.baseline, trailingSingle.lines[1].baseline, label)
+
+    const hardBreakEnd = shapeFn({ text: 'a\nb', maxWidth: 400, sizePx: 16, surface })
+    const line0EndCaret = hardBreakEnd.caretMetrics(1, false)
+    assert.equal(line0EndCaret.rect.x, hardBreakEnd.lines[0].width, label)
+    assert.equal(line0EndCaret.baseline, hardBreakEnd.lines[0].baseline, label)
+  }
+})
