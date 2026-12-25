@@ -518,9 +518,148 @@ fn verify_generation_reclamation_and_stale_damage_reset() -> void {
     assert(surf.readback_count() == 1 && surf.full_color_swizzle_count() == 1)
 }
 
+@io
+fn verify_overflow_bounds_ring_scroll_contract_and_pixel_paths() -> void {
+    let z_u32: u32 = 0
+    let empty_u32: []u32 = [z_u32][0..0]
+
+    // 1. u32 rect overflow clamping & saturating i32 scroll coalescing
+    let surf = BoundedSurfacePresenter.create(64, 48, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer surf.destroy()
+
+    surf.coalesce_busy_invalidation(DamageRectPx { x: 10, y: 10, width: 4294967290u32, height: 20 }, 2147483647i32)
+    surf.coalesce_busy_invalidation(DamageRectPx { x: 10, y: 10, width: 4, height: 4 }, 2147483647i32)
+    let clamped = surf.coalesced_dirty_rect() ?? { assert(false); return }
+    assert(clamped.x == 10 && clamped.y == 10 && clamped.width == 54 && clamped.height == 20)
+    surf.coalesce_busy_invalidation(DamageRectPx { x: 0, y: 0, width: 1, height: 1 }, builtin.lossy_to[i32](-2147483648i64))
+    surf.coalesce_busy_invalidation(DamageRectPx { x: 0, y: 0, width: 1, height: 1 }, builtin.lossy_to[i32](-2147483648i64))
+
+    // submit_frame with overflowing DamageRectPx clamps without trapping
+    let f_ovf = surf.acquire_frame() catch { assert(false); return }
+    let ovf_rects = [DamageRectPx { x: 10, y: 10, width: 4294967290u32, height: 20 }]
+    let ovf_col = [0x112233FFu32]
+    let sub_ovf = surf.submit_frame(f_ovf, 100, ScrollBlitDesc {}, ovf_rects, None, ovf_col) catch {
+        assert(false)
+        return
+    }
+    assert(sub_ovf.telemetry.damage_area_px == 54 * 20)
+    assert(surf.retire_frame(f_ovf, 150, false).is_ok())
+
+    // i32::MIN scroll delta triggers RingWrapOverflow without trapping
+    let f_min = surf.acquire_frame() catch { assert(false); return }
+    let min_scroll = ScrollBlitDesc {
+        delta_rows_px: builtin.lossy_to[i32](-2147483648i64),
+        band_y0: 0,
+        band_y1: 48,
+    }
+    let full_rect = [DamageRectPx { x: 0, y: 0, width: 64, height: 48 }]
+    let sub_min = surf.submit_frame(f_min, 200, min_scroll, full_rect, None, ovf_col) catch {
+        assert(false)
+        return
+    }
+    assert(sub_min.telemetry.full_repaint_reason == FullRepaintReason.RingWrapOverflow)
+    assert(surf.retire_frame(f_min, 250, false).is_ok())
+
+    // 2. caps.ring_scroll == false && delta_rows_px != 0 returns UnsupportedComposition atomically
+    let no_ring = BoundedSurfacePresenter.create(16, 16, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: false,
+        target_format: SurfacePixelFormat.Rgba8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer no_ring.destroy()
+
+    let nr_f1 = no_ring.acquire_frame() catch { assert(false); return }
+    let nr_rect = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+    let nr_col = [0x445566FFu32]
+    match no_ring.submit_frame(
+        nr_f1, 300, ScrollBlitDesc { delta_rows_px: 4, band_y0: 0, band_y1: 16 }, nr_rect, None, nr_col,
+    ) {
+        Err(err) => { assert(err == HybridError.UnsupportedComposition) },
+        Ok(_) => { assert(false) },
+    }
+    // State and entry remain clean; subsequent valid submit on the same frame succeeds
+    assert(no_ring.pending_full_repaint_reason() == FullRepaintReason.ColdStart)
+    let nr_ok = no_ring.submit_frame(nr_f1, 310, ScrollBlitDesc {}, nr_rect, None, nr_col) catch {
+        assert(false)
+        return
+    }
+    assert(nr_ok.telemetry.full_repaint_reason == FullRepaintReason.ColdStart)
+    assert(no_ring.retire_frame(nr_f1, 320, false).is_ok())
+
+    // 3. Pixel-path verification: Rgba8Unorm, Bgra8Unorm, solid fill, truncated short rect_pixels_rgba8, ring-scroll
+    let rgba_surf = BoundedSurfacePresenter.create(4, 4, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Rgba8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer rgba_surf.destroy()
+
+    let rf1 = rgba_surf.acquire_frame() catch { assert(false); return }
+    let mut short_px = Vec[u32].new()
+    short_px.push(0x11223344u32)
+    short_px.push(0x55667788u32)
+    short_px.push(0x99AABBCCu32)
+    let r_4x4 = [DamageRectPx { x: 0, y: 0, width: 4, height: 4 }]
+    assert(rgba_surf.submit_frame(rf1, 400, ScrollBlitDesc {}, r_4x4, Some(move short_px), empty_u32).is_ok())
+    assert(rgba_surf.retire_frame(rf1, 410, false).is_ok())
+    let rb_rgba = rgba_surf.explicit_readback_rgba8() catch { assert(false); return }
+    assert(rb_rgba.len() == 16)
+    assert(rb_rgba.index_get(0) == 0x11223344u32)
+    assert(rb_rgba.index_get(1) == 0x55667788u32)
+    assert(rb_rgba.index_get(2) == 0x99AABBCCu32)
+    assert(rb_rgba.index_get(3) == 0u32)
+    assert(rb_rgba.index_get(15) == 0u32)
+
+    // Same truncated pixel + ring-scroll on Bgra8Unorm
+    let bgra_surf = BoundedSurfacePresenter.create(4, 4, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer bgra_surf.destroy()
+
+    let bf1 = bgra_surf.acquire_frame() catch { assert(false); return }
+    let solid_bg = [0xAABBCCDDu32]
+    assert(bgra_surf.submit_frame(bf1, 500, ScrollBlitDesc {}, r_4x4, None, solid_bg).is_ok())
+    assert(bgra_surf.retire_frame(bf1, 510, false).is_ok())
+
+    let bf2 = bgra_surf.acquire_frame() catch { assert(false); return }
+    let mut short_row = Vec[u32].new()
+    short_row.push(0x12345678u32)
+    short_row.push(0x9ABCDEF0u32)
+    let bot_row = [DamageRectPx { x: 0, y: 3, width: 4, height: 1 }]
+    assert(bgra_surf.submit_frame(
+        bf2, 520, ScrollBlitDesc { delta_rows_px: 1, band_y0: 0, band_y1: 4 }, bot_row, Some(move short_row), empty_u32,
+    ).is_ok())
+    assert(bgra_surf.retire_frame(bf2, 530, false).is_ok())
+    let rb_bgra = bgra_surf.explicit_readback_rgba8() catch { assert(false); return }
+    assert(rb_bgra.index_get(0) == 0xAABBCCDDu32)
+    assert(rb_bgra.index_get(12) == 0x12345678u32)
+    assert(rb_bgra.index_get(13) == 0x9ABCDEF0u32)
+    assert(rb_bgra.index_get(14) == 0u32)
+    assert(rb_bgra.index_get(15) == 0u32)
+}
+
 fn main() -> void {
     verify_grid_replay_and_receipts()
     verify_4k_partial_budget_and_unknown_clock()
     verify_generation_reclamation_and_stale_damage_reset()
+    verify_overflow_bounds_ring_scroll_contract_and_pixel_paths()
     println("test_surface_partial_present: PASS")
 }
