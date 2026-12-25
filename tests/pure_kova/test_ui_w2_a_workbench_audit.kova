@@ -1,0 +1,485 @@
+//! Wave 2-a Regression & Audit Test Suite (`ui-w2-a`):
+//! - Editor UTF-8 strict decode, multi-byte EOF boundary, NaN pointer/hit-test guards
+//! - PieceTableDocument O(log P) line index, UTF-8 boundary snapping, piece coalescing
+//! - Bounded Undo/Redo memory & entry caps + state consistency
+//! - FoldMap bounds, overlap rejection, and O(log F) visible <-> logical mapping
+//! - CodeEditor window clamping & saturating mono surface height (anti-overflow)
+//! - KitDataGridV2 zero-alloc filter, u64-prefix Schwartzian multi-col sort, NaN/OOB guards
+//! - KitTreeView deep expand/collapse, drag index sync, NaN scroll guard, A11y block cache parity
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.ui.workbench.editor_state.{
+    EditorByteRange,
+    EditorSelectionState,
+    FoldMap,
+    PieceTableDocument,
+    PointerSelectionState,
+    TripleClickMode,
+    clamp_utf8_char_boundary,
+    decode_scalar_at,
+    hit_test_mono_line_byte,
+    line_range_at,
+    normalize_inserted_text,
+    paragraph_range_at,
+}
+import x.ui.workbench.code_editor.{
+    clamp_editor_window,
+    compute_mono_surface_height,
+}
+import x.ui.workbench.data_table.{
+    clamp_table_row_window,
+    sanitize_table_scroll_offset,
+}
+import x.ui.surfaces.types.{
+    ColumnKey,
+    ColumnPin,
+    DataBudgetConfig,
+    DataDenseError,
+    DataGridColumnSpec,
+    DataWindowStore,
+    GridViewport2D,
+    LazyTreeNode,
+    RowKey,
+    TreeNodeKey,
+}
+import x.ui.kit.data_grid_v2.{
+    KitDataGridV2,
+    KitDataGridV2Config,
+}
+import x.ui.kit.tree_view.{
+    KitTreeView,
+    KitTreeViewConfig,
+}
+import x.ui.runtime.event_router.{EventRouter}
+
+fn make_nan_f32() -> f32 {
+    let z: f32 = 0.0
+    return z / z
+}
+
+fn make_inf_f64() -> f64 {
+    let one: f64 = 1.0
+    let z: f64 = 0.0
+    return one / z
+}
+
+@test("editor utf8 strict decode, multibyte eof boundaries, and nan pointer guards")
+fn test_editor_utf8_strict_decode_and_nan_guards() -> void {
+    // 1. Multi-byte CJK + Emoji at EOF: line_range_at & paragraph_range_at must not split UTF-8.
+    let txt = "hello\n你好🚀"
+    let n = txt.len()
+    let lr = line_range_at(txt, n, false)
+    assert(lr.begin == 6)
+    assert(lr.end == n)
+    let pr = paragraph_range_at(txt, n)
+    assert(pr.is_some())
+    if let Some(r) = pr {
+        assert(r.begin == 0)
+        assert(r.end == n)
+    }
+
+    // 2. Valid 3-byte CJK and 4-byte Emoji decode cleanly with wide display_cols = 2.
+    let (cp_cjk, next_cjk, cols_cjk) = decode_scalar_at(txt, 6)
+    assert(cp_cjk == 0x4f60)
+    assert(next_cjk == 9)
+    assert(cols_cjk == 2)
+    let (cp_emoji, next_emoji, cols_emoji) = decode_scalar_at(txt, 12)
+    assert(cp_emoji == 0x1f680)
+    assert(next_emoji == 16)
+    assert(cols_emoji == 2)
+
+    // 3. NaN hit-testing & pointer drag must not falsely match or activate dragging.
+    let nan32 = make_nan_f32()
+    assert(hit_test_mono_line_byte(nan32, 8.0, "abcdef", true).is_none())
+    assert(hit_test_mono_line_byte(nan32, 8.0, "abcdef", false).is_none())
+    let hit_ok = hit_test_mono_line_byte(10.0, nan32, "abcdef", false)
+    assert(hit_ok.is_some())
+
+    let mut ps = PointerSelectionState.create()
+    ps = ps.on_primary_press("hello world", 2, 10.0, 10.0, 100, 1.0, false, TripleClickMode.Line)
+    ps = ps.on_pointer_move("hello world", 8, nan32, 10.0, 1.0)
+    assert(!ps.is_dragging_selection)
+    assert(ps.selection.is_collapsed())
+
+    // 4. normalize_inserted_text fast path & CRLF normalization.
+    assert(normalize_inserted_text("abc\ndef", false) == "abc\ndef")
+    assert(normalize_inserted_text("a\r\nb\rc", false) == "a\nb\nc")
+    assert(normalize_inserted_text("a\r\nb\nc", true) == "a b c")
+}
+
+@test("piece table utf8 snapping, coalescing, line index, and bounded undo/redo")
+fn test_piece_table_edits_lines_and_bounded_undo_redo() -> void {
+    let mut doc = PieceTableDocument.create("alpha\n你好世界\ngamma")
+    assert(doc.line_count() == 3)
+    assert(doc.line_text(0) == "alpha")
+    assert(doc.line_text(1) == "你好世界")
+    assert(doc.line_text(2) == "gamma")
+
+    // Mid-UTF-8 byte offset inside '你' (bytes 6..9): offset 7 snaps backward to 6!
+    let r1 = doc.insert(7, "X")
+    assert(r1.begin == 6)
+    assert(doc.line_text(1) == "X你好世界")
+
+    // Sequential appends coalesce into the same add piece.
+    let p_before = doc.piece_count()
+    let _ = doc.insert(7, "Y")
+    let _ = doc.insert(8, "Z")
+    assert(doc.piece_count() == p_before)
+    assert(doc.line_text(1) == "XYZ你好世界")
+
+    // Delete across newline and verify line_count updates.
+    let _ = doc.delete_range(5, 9) // deletes "\nXYZ"
+    assert(doc.line_count() == 2)
+    assert(doc.line_text(0) == "alpha你好世界")
+    assert(doc.line_text(1) == "gamma")
+
+    // Undo / Redo exact consistency.
+    assert(doc.undo())
+    assert(doc.line_count() == 3)
+    assert(doc.line_text(1) == "XYZ你好世界")
+    assert(doc.redo_len() == 1)
+    assert(doc.redo())
+    assert(doc.line_count() == 2)
+    assert(doc.line_text(0) == "alpha你好世界")
+
+    // New edit after Undo clears Redo stack.
+    assert(doc.undo())
+    assert(doc.redo_len() == 1)
+    let _ = doc.insert(0, "!")
+    assert(doc.redo_len() == 0)
+
+    // Bounded Undo stack memory & entry cap enforcement.
+    doc.set_history_limits(4, 512)
+    let mut i: i64 = 0
+    while i < 20 {
+        let _ = doc.insert(0, "ab")
+        i += 1
+    }
+    assert(doc.undo_len() <= 4)
+    assert(doc.undo_memory_bytes() <= 512)
+}
+
+@test("fold map bounds, overlap rejection, and visible/logical translation")
+fn test_fold_map_bounds_and_mapping() -> void {
+    let mut fm = FoldMap.new()
+    // Reject invalid / OOB / inverted folds.
+    assert(!fm.add_fold(-1, 5, 20))
+    assert(!fm.add_fold(5, 5, 20))
+    assert(!fm.add_fold(6, 4, 20))
+    assert(!fm.add_fold(10, 20, 20))
+
+    // Valid non-overlapping folds: [2..5] hides 3 lines (3,4,5); [10..14] hides 4 lines (11,12,13,14).
+    assert(fm.add_fold(2, 5, 20))
+    assert(fm.add_fold(10, 14, 20))
+    // Reject overlapping / nested folds.
+    assert(!fm.add_fold(4, 8, 20))
+    assert(!fm.add_fold(11, 13, 20))
+    assert(fm.fold_count() == 2)
+
+    assert(fm.visible_line_count(20) == 13)
+    // Logical lines: 0, 1, 2(header), 6, 7, 8, 9, 10(header), 15, 16, 17, 18, 19
+    assert(fm.visible_to_logical_line(0, 20) == 0)
+    assert(fm.visible_to_logical_line(2, 20) == 2)
+    assert(fm.visible_to_logical_line(3, 20) == 6)
+    assert(fm.visible_to_logical_line(7, 20) == 10)
+    assert(fm.visible_to_logical_line(8, 20) == 15)
+    assert(fm.visible_to_logical_line(12, 20) == 19)
+    // Out-of-bounds clamping (never panics).
+    assert(fm.visible_to_logical_line(-10, 20) == 0)
+    assert(fm.visible_to_logical_line(999, 20) == 19)
+
+    // Logical -> visible (hidden lines map to their fold header).
+    assert(fm.logical_to_visible_line(4, 20) == 2)
+    assert(fm.logical_to_visible_line(6, 20) == 3)
+    assert(fm.logical_to_visible_line(13, 20) == 7)
+    assert(fm.logical_to_visible_line(15, 20) == 8)
+    assert(fm.logical_to_visible_line(-5, 20) == 0)
+    assert(fm.logical_to_visible_line(999, 20) == 12)
+}
+
+@test("code editor window clamp and saturating mono surface height")
+fn test_code_editor_window_and_height_saturation() -> void {
+    let (s0, c0) = clamp_editor_window(100, -10, 50)
+    assert(s0 == 0 && c0 == 50)
+    let (s1, c1) = clamp_editor_window(100, 90, 50)
+    assert(s1 == 90 && c1 == 10)
+    let (s2, c2) = clamp_editor_window(100, 500, 50)
+    assert(s2 == 100 && c2 == 0)
+    let (s3, c3) = clamp_editor_window(100, 10, -5)
+    assert(s3 == 10 && c3 == 0)
+
+    // Saturating height: must never overflow i32 to negative!
+    let h_sat = compute_mono_surface_height(200000000, 50000000, 20)
+    assert(h_sat > 0)
+    let h_neg_lh = compute_mono_surface_height(10, 2, -5)
+    assert(h_neg_lh == 240)
+
+    // DataTable row window & NaN/Inf/range scroll sanitization
+    let (ts0, tc0) = clamp_table_row_window(-5, -10)
+    assert(ts0 == 0 && tc0 == 0)
+    let (ts1, tc1) = clamp_table_row_window(12, 30)
+    assert(ts1 == 12 && tc1 == 30)
+    let nan64: f64 = 0.0 / 0.0
+    let inf64 = make_inf_f64()
+    assert(sanitize_table_scroll_offset(nan64, 100, 24, 200.0) == 0.0)
+    assert(sanitize_table_scroll_offset(inf64, 100, 24, 200.0) == 0.0)
+    assert(sanitize_table_scroll_offset(-10.0, 100, 24, 200.0) == 0.0)
+    assert(sanitize_table_scroll_offset(99999.0, 100, 24, 200.0) == 2200.0)
+    assert(sanitize_table_scroll_offset(50.0, 5, 24, 200.0) == 0.0)
+}
+
+@test("data grid v2 zero-alloc filter, u64-prefix sort, oob candidate guard, and nan scroll guard")
+@io
+fn test_data_grid_v2_filter_sort_and_guards() -> void {
+    let budget = DataBudgetConfig {
+        max_cached_rows: 128,
+        max_cached_bytes: 1048576,
+        page_size: 32,
+        max_copy_bytes: 65536,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let gen = store.snapshot_gen
+    let names = ["Alpha", "Beta", "Cobalt", "alpha_long_prefix_2", "alpha_long_prefix_1", "Delta"]
+    let prios = ["P1", "P0", "P1", "P0", "P0", "P2"]
+    let mut r: i64 = 0
+    while r < 6 {
+        let mut cells = Vec[String].with_capacity(2)
+        cells.push(names[r])
+        cells.push(prios[r])
+        let _ = store.apply_snapshot_row(gen, r, RowKey { value: builtin.lossy_to[u64](r + 1) }, move cells, Some(6))
+        r += 1
+    }
+
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(2)
+    cols.push(DataGridColumnSpec { key: ColumnKey { id: 1, name: "name" }, title: "Name", width_px: 150.0 })
+    cols.push(DataGridColumnSpec { key: ColumnKey { id: 2, name: "prio" }, title: "Prio", width_px: 80.0 })
+
+    let mut grid = KitDataGridV2.create(move cols, KitDataGridV2Config {
+        root_node_id: 1000,
+        initial_row_count: 6,
+        viewport: GridViewport2D { viewport_w: 600.0, viewport_h: 200.0, row_height_px: 24.0 },
+    }) catch { assert(false); return }
+
+    // Filter case-insensitively for "AL" -> matches rows 0 ("Alpha"), 2 ("Cobalt"), 3 ("alpha_long_prefix_2"), 4 ("alpha_long_prefix_1")
+    let _ = grid.set_column_filter(0, "AL")
+    // Sort by Prio Asc, then Name Asc (tests >8-byte prefix fallback too!)
+    let _ = grid.click_column_header_sort(1, false)
+    let _ = grid.click_column_header_sort(0, true)
+
+    // Include OOB candidates (-5, 999) which must be ignored safely.
+    let mut cand = Vec[i64].new()
+    cand.push(-5)
+    cand.push(0)
+    cand.push(1)
+    cand.push(2)
+    cand.push(3)
+    cand.push(4)
+    cand.push(5)
+    cand.push(999)
+    let matched = grid.refresh_view_projection(mut store, cand.as_slice())
+    assert(matched == 4)
+    // Expected order: P0: row 4 ("alpha_long_prefix_1"), row 3 ("alpha_long_prefix_2"); P1: row 0 ("Alpha"), row 2 ("Cobalt")
+    assert(grid.resolve_source_row(0) == 4)
+    assert(grid.resolve_source_row(1) == 3)
+    assert(grid.resolve_source_row(2) == 0)
+    assert(grid.resolve_source_row(3) == 2)
+
+    // NaN / Inf / negative scroll guards
+    let nan32 = make_nan_f32()
+    let inf64 = make_inf_f64()
+    grid.scroll_to_f64(10.0, 24.0)
+    grid.scroll_to_f64(nan32, inf64)
+    assert(grid.grid.viewport.scroll_x >= 0.0)
+    assert(grid.grid.scroll_y_precise() >= 0.0)
+    let _ = grid.scroll_by_wheel(nan32)
+    let win = grid.compute_visible_window()
+    assert(win.visible_row_begin >= 0 && win.visible_row_end <= 4)
+
+    // NaN column resize rejected
+    let mut router = EventRouter.new()
+    let res_nan = grid.begin_column_resize(mut router, 1, 0, nan32)
+    assert(res_nan.is_err())
+
+    // Regression: sorting empty ("") and uncached/missing cells must not trap in pack_str_prefix_u64 (<< 64)
+    grid.clear_all_filters()
+    grid.total_logical_rows = 8
+    let mut empty_cells = Vec[String].with_capacity(2)
+    empty_cells.push("")
+    empty_cells.push("")
+    let _ = store.apply_snapshot_row(gen, 6, RowKey { value: 7 }, move empty_cells, Some(8))
+    // Row 7 intentionally uncached/missing in DataWindowStore -> read_cell_direct returns None -> ""
+    let mut cand_empty = Vec[i64].new()
+    cand_empty.push(0) // ("Alpha", "P1")
+    cand_empty.push(6) // ("", "")
+    cand_empty.push(7) // missing -> ("", "")
+    cand_empty.push(1) // ("Beta", "P0")
+    let matched_empty = grid.refresh_view_projection(mut store, cand_empty.as_slice())
+    assert(matched_empty == 4)
+    // Sorted by Prio Asc, Name Asc, stable row-index tiebreak: row 6 (""), row 7 (missing -> ""), row 1 ("P0"), row 0 ("P1")
+    assert(grid.resolve_source_row(0) == 6)
+    assert(grid.resolve_source_row(1) == 7)
+    assert(grid.resolve_source_row(2) == 1)
+    assert(grid.resolve_source_row(3) == 0)
+
+    grid.destroy()
+}
+
+@test("tree view deep expand/collapse, nan scroll guard, and a11y block cache parity")
+@io
+fn test_tree_view_deep_expand_collapse_and_a11y() -> void {
+    let mut roots = Vec[LazyTreeNode].new()
+    roots.push(LazyTreeNode {
+        key: TreeNodeKey { value: 1 },
+        depth: 0,
+        label: "root_a",
+        kind_tag: "folder",
+        has_children: true,
+    })
+    roots.push(LazyTreeNode {
+        key: TreeNodeKey { value: 2 },
+        depth: 0,
+        label: "root_b",
+        kind_tag: "file",
+        has_children: false,
+    })
+    roots.push(LazyTreeNode {
+        key: TreeNodeKey { value: 3 },
+        depth: 0,
+        label: "root_c",
+        kind_tag: "file",
+        has_children: false,
+    })
+    let mut tv = KitTreeView.create(move roots, 3, KitTreeViewConfig {
+        viewport_width: 300.0,
+        viewport_height: 300.0,
+        row_height: 24.0,
+    })
+
+    // Expand root_a with 2 children (child 10 is a folder, child 11 is a file)
+    let mut kids_a = Vec[LazyTreeNode].new()
+    kids_a.push(LazyTreeNode {
+        key: TreeNodeKey { value: 10 },
+        parent_key: Some(TreeNodeKey { value: 1 }),
+        depth: 1,
+        label: "sub_folder",
+        kind_tag: "folder",
+        has_children: true,
+    })
+    kids_a.push(LazyTreeNode {
+        key: TreeNodeKey { value: 11 },
+        parent_key: Some(TreeNodeKey { value: 1 }),
+        depth: 1,
+        label: "sub_file",
+        kind_tag: "file",
+    })
+    assert(tv.provide_children(TreeNodeKey { value: 1 }, kids_a.as_slice()))
+    assert(tv.visible_count() == 5)
+
+    // Expand sub_folder (depth 2)
+    let mut kids_sub = Vec[LazyTreeNode].new()
+    kids_sub.push(LazyTreeNode {
+        key: TreeNodeKey { value: 100 },
+        parent_key: Some(TreeNodeKey { value: 10 }),
+        depth: 2,
+        label: "leaf_1",
+        kind_tag: "file",
+    })
+    kids_sub.push(LazyTreeNode {
+        key: TreeNodeKey { value: 101 },
+        parent_key: Some(TreeNodeKey { value: 10 }),
+        depth: 2,
+        label: "leaf_2",
+        kind_tag: "file",
+    })
+    assert(tv.provide_children(TreeNodeKey { value: 10 }, kids_sub.as_slice()))
+    assert(tv.visible_count() == 7)
+
+    // Verify A11y registry block-cache parity across interleaved depths (0, 1, 2, 2, 1, 0, 0).
+    let reg = tv.build_a11y_registry()
+    assert(reg.len() == 8) // root + 7 rows
+    // Row 0 = root_a (1 of 3), Row 5 = root_b (2 of 3), Row 6 = root_c (3 of 3)
+    if let Some(m5) = reg.get(tv.row_node_id(5)) {
+        assert(m5.pos_in_set.is_some())
+        if let Some(p) = m5.pos_in_set { assert(p == 2) }
+        if let Some(sz) = m5.set_size { assert(sz == 3) }
+    } else {
+        assert(false)
+    }
+    if let Some(m4) = reg.get(tv.row_node_id(4)) {
+        // Row 4 = sub_file (2 of 2 under root_a)
+        if let Some(p) = m4.pos_in_set { assert(p == 2) }
+        if let Some(sz) = m4.set_size { assert(sz == 2) }
+    } else {
+        assert(false)
+    }
+
+    // NaN / negative scroll safety
+    let nan32 = make_nan_f32()
+    let y0 = tv.set_scroll_y(nan32)
+    assert(y0 == 0.0)
+    let y1 = tv.scroll_by(nan32)
+    assert(y1 == 0.0)
+    let y2 = tv.set_scroll_y(-100.0)
+    assert(y2 == 0.0)
+
+    // Collapse root_a removes all 4 nested descendants cleanly.
+    let removed = tv.collapse_node(TreeNodeKey { value: 1 })
+    assert(removed == 4)
+    assert(tv.visible_count() == 3)
+
+    // Regression: depth-stack A11y cache must not conflate distinct sibling folders whose children have parent_key: None.
+    let mut roots2 = Vec[LazyTreeNode].new()
+    roots2.push(LazyTreeNode {
+        key: TreeNodeKey { value: 201 },
+        depth: 0,
+        label: "dir_a",
+        kind_tag: "folder",
+        has_children: true,
+    })
+    roots2.push(LazyTreeNode {
+        key: TreeNodeKey { value: 202 },
+        depth: 0,
+        label: "dir_b",
+        kind_tag: "folder",
+        has_children: true,
+    })
+    let mut tv2 = KitTreeView.create(move roots2, 2, KitTreeViewConfig {
+        viewport_width: 300.0,
+        viewport_height: 300.0,
+        row_height: 24.0,
+    })
+    let mut ka = Vec[LazyTreeNode].new()
+    ka.push(LazyTreeNode { key: TreeNodeKey { value: 301 }, depth: 1, label: "a_child", kind_tag: "file" })
+    assert(tv2.provide_children(TreeNodeKey { value: 201 }, ka.as_slice()))
+    let mut kb = Vec[LazyTreeNode].new()
+    kb.push(LazyTreeNode { key: TreeNodeKey { value: 302 }, depth: 1, label: "b_child", kind_tag: "file" })
+    assert(tv2.provide_children(TreeNodeKey { value: 202 }, kb.as_slice()))
+    // Rows: 0=dir_a(d0), 1=a_child(d1, parent_key=None), 2=dir_b(d0), 3=b_child(d1, parent_key=None)
+    let reg2 = tv2.build_a11y_registry()
+    if let Some(m1) = reg2.get(tv2.row_node_id(1)) {
+        if let Some(p) = m1.pos_in_set { assert(p == 1) }
+        if let Some(sz) = m1.set_size { assert(sz == 1) }
+    } else {
+        assert(false)
+    }
+    if let Some(m3) = reg2.get(tv2.row_node_id(3)) {
+        if let Some(p) = m3.pos_in_set { assert(p == 1) }
+        if let Some(sz) = m3.set_size { assert(sz == 1) }
+    } else {
+        assert(false)
+    }
+}
+
+@io
+pub fn main() -> void {
+    test_editor_utf8_strict_decode_and_nan_guards()
+    test_piece_table_edits_lines_and_bounded_undo_redo()
+    test_fold_map_bounds_and_mapping()
+    test_code_editor_window_and_height_saturation()
+    test_data_grid_v2_filter_sort_and_guards()
+    test_tree_view_deep_expand_collapse_and_a11y()
+}
