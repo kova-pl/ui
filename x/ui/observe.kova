@@ -404,9 +404,9 @@ impl TelemetryState {
     fn reset_window(mut self) -> void {
         self.epoch = self.epoch + 1
         self.totals = ReactiveTelemetryCounters.zero()
-        self.signals = Vec[SignalTelemetryRecord].new()
-        self.identity_index = HashMap[u64, i64].new()
-        self.named_index = HashMap[String, i64].new()
+        self.signals.clear()
+        self.identity_index.clear()
+        self.named_index.clear()
         self.overflow_pos = None
     }
 
@@ -439,19 +439,11 @@ impl TelemetryState {
         delta: ReactiveTelemetryCounters,
     ) -> void {
         if let Some(pos) = self.overflow_pos {
-            let cur = self.signals.index_get(pos)
-            let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
-            let next_ver = if version > cur.version { version } else { cur.version }
-            let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
-            let _ = self.signals.set(pos, SignalTelemetryRecord {
-                signal_idx: cur.signal_idx,
-                signal_generation: cur.signal_generation,
-                signal_name: cur.signal_name,
-                last_change_id: next_cid,
-                version: next_ver,
-                max_dirty_tier: next_tier,
-                counters: cur.counters.add(delta),
-            })
+            let mut sl = self.signals.as_mut_slice()
+            if change_id != 0 { sl[pos].last_change_id = change_id }
+            if version > sl[pos].version { sl[pos].version = version }
+            if dirty_tier > sl[pos].max_dirty_tier { sl[pos].max_dirty_tier = dirty_tier }
+            sl[pos].counters = sl[pos].counters.add(delta)
             return
         }
         let pos = self.signals.len()
@@ -489,20 +481,12 @@ impl TelemetryState {
             self.lookup_named(signal_name)
         }
         if let Some(pos) = existing_pos {
-            let cur = self.signals.index_get(pos)
-            let next_name = if cur.signal_name == "" { signal_name } else { cur.signal_name }
-            let next_cid = if change_id != 0 { change_id } else { cur.last_change_id }
-            let next_ver = if version > cur.version { version } else { cur.version }
-            let next_tier = if dirty_tier > cur.max_dirty_tier { dirty_tier } else { cur.max_dirty_tier }
-            let _ = self.signals.set(pos, SignalTelemetryRecord {
-                signal_idx: cur.signal_idx,
-                signal_generation: cur.signal_generation,
-                signal_name: next_name,
-                last_change_id: next_cid,
-                version: next_ver,
-                max_dirty_tier: next_tier,
-                counters: cur.counters.add(delta),
-            })
+            let mut sl = self.signals.as_mut_slice()
+            if sl[pos].signal_name == "" { sl[pos].signal_name = signal_name }
+            if change_id != 0 { sl[pos].last_change_id = change_id }
+            if version > sl[pos].version { sl[pos].version = version }
+            if dirty_tier > sl[pos].max_dirty_tier { sl[pos].max_dirty_tier = dirty_tier }
+            sl[pos].counters = sl[pos].counters.add(delta)
             return
         }
         if self.signals.len() >= MAX_SIGNAL_TELEMETRY_RECORDS {
@@ -1170,5 +1154,202 @@ impl Observation {
     pub fn telemetry_json(self) -> String {
         let Some(move snap) = self.telemetry_snapshot() else { return "null" }
         return snap.to_json()
+    }
+}
+
+
+// ============================================================================
+// Zero-Overhead Disabled / Zero-Allocation Power-of-2 Observation Event Ring
+// ============================================================================
+
+pub const OBS_EV_FRAME_BEGIN: u16 = 0x7001
+pub const OBS_EV_FRAME_END: u16 = 0x7002
+pub const OBS_EV_REACTIVE_FLUSH: u16 = 0x7003
+
+pub struct ObsEventRecord {
+    pub timestamp_ns: u64 = 0,
+    pub kind: u16 = 0,
+    pub flags: u16 = 0,
+    pub loc_id: u32 = 0,
+    pub arg0: u64 = 0,
+    pub arg1: u64 = 0,
+}
+
+pub struct ObsRingSummary {
+    pub total_seen: u64 = 0,
+    pub sampled_events: u64 = 0,
+    pub retained_records: u64 = 0,
+    pub dropped_events: u64 = 0,
+    pub total_frames: u64 = 0,
+    pub reactive_flushes: u64 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn next_pow2_clamped(n: i64) -> i64 {
+    if n <= 16 { return 16 }
+    if n >= 4096 { return 4096 }
+    let mut p: i64 = 16
+    while p < n {
+        p = p << 1
+    }
+    return p
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sampling_mask_from_stride(stride: u64) -> u64 {
+    if stride <= 1 { return 0 }
+    let mut p: u64 = 1
+    while p < stride && p < 65536 {
+        p = p << 1
+    }
+    return p - 1
+}
+
+/// Fixed-capacity power-of-2 observation ring buffer with:
+/// - True zero-allocation disabled mode (`enabled == false` allocates 0 slots and returns on 1 branch)
+/// - Zero steady-state heap allocations when enabled (pre-filled flat `Vec[ObsEventRecord]` + bitmask index)
+/// - Deterministic power-of-2 sampling stride (`sample_stride == 1` records every event)
+pub struct ObsEventRing {
+    slots: Vec[ObsEventRecord],
+    cap: i64,
+    mask: u64,
+    enabled: bool,
+    sample_mask: u64,
+    total_seen: u64 = 0,
+    sampled_events: u64 = 0,
+    retained: i64 = 0,
+    dropped: u64 = 0,
+}
+
+impl ObsEventRing {
+    pub fn new(requested_cap: i64, enabled: bool, sample_stride: u64) -> ObsEventRing {
+        let cap = next_pow2_clamped(requested_cap)
+        let mut slots = if enabled {
+            Vec[ObsEventRecord].with_capacity(cap)
+        } else {
+            Vec[ObsEventRecord].new()
+        }
+        if enabled {
+            let mut i: i64 = 0
+            while i < cap {
+                slots.push(ObsEventRecord {})
+                i = i + 1
+            }
+        }
+        return ObsEventRing {
+            slots: move slots,
+            cap: cap,
+            mask: builtin.lossy_to[u64](cap - 1),
+            enabled: enabled,
+            sample_mask: sampling_mask_from_stride(sample_stride),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_enabled(self) -> bool {
+        return self.enabled
+    }
+
+    pub fn set_enabled(mut self, enabled: bool) -> void {
+        if enabled && self.slots.len() < self.cap {
+            let mut slots = Vec[ObsEventRecord].with_capacity(self.cap)
+            let mut i: i64 = 0
+            while i < self.cap {
+                slots.push(ObsEventRecord {})
+                i = i + 1
+            }
+            self.slots = move slots
+        }
+        self.enabled = enabled
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record(
+        mut self,
+        timestamp_ns: u64,
+        kind: u16,
+        flags: u16,
+        loc_id: u32,
+        arg0: u64,
+        arg1: u64,
+    ) -> void {
+        if !self.enabled { return }
+        let seen = self.total_seen
+        self.total_seen = seen.wrapping_add(1)
+        if (seen & self.sample_mask) != 0 { return }
+        let seq = self.sampled_events
+        let idx = builtin.lossy_to[i64](seq & self.mask)
+        let mut sl = self.slots.as_mut_slice()
+        sl[idx] = ObsEventRecord {
+            timestamp_ns: timestamp_ns,
+            kind: kind,
+            flags: flags,
+            loc_id: loc_id,
+            arg0: arg0,
+            arg1: arg1,
+        }
+        self.sampled_events = seq.wrapping_add(1)
+        if self.retained < self.cap {
+            self.retained = self.retained + 1
+        } else {
+            self.dropped = self.dropped.wrapping_add(1)
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record_frame_begin(mut self, now_ns: u64, frame_seq: u64, budget_ns: u64) -> void {
+        if !self.enabled { return }
+        self.record(now_ns, OBS_EV_FRAME_BEGIN, 0, 0, frame_seq, budget_ns)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record_reactive_flush(mut self, now_ns: u64, dirty_nodes: u64, cascade_depth: u64, loc_id: u32) -> void {
+        if !self.enabled { return }
+        self.record(now_ns, OBS_EV_REACTIVE_FLUSH, 0, loc_id, dirty_nodes, cascade_depth)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record_frame_end(mut self, now_ns: u64, frame_seq: u64, elapsed_ns: u64, budget_ns: u64, loc_id: u32) -> void {
+        if !self.enabled { return }
+        let flags: u16 = if elapsed_ns > budget_ns { 1 } else { 0 }
+        self.record(now_ns, OBS_EV_FRAME_END, flags, loc_id, frame_seq, elapsed_ns)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn summarize(self) -> ObsRingSummary {
+        let mut total_frames: u64 = 0
+        let mut reactive_flushes: u64 = 0
+        if self.retained > 0 {
+            let sl = self.slots.as_slice()
+            let mut i: i64 = 0
+            while i < self.retained {
+                let k = sl[i].kind
+                if k == OBS_EV_FRAME_END {
+                    total_frames = total_frames + 1
+                } else if k == OBS_EV_REACTIVE_FLUSH {
+                    reactive_flushes = reactive_flushes + 1
+                }
+                i = i + 1
+            }
+        }
+        return ObsRingSummary {
+            total_seen: self.total_seen,
+            sampled_events: self.sampled_events,
+            retained_records: builtin.lossy_to[u64](self.retained),
+            dropped_events: self.dropped,
+            total_frames: total_frames,
+            reactive_flushes: reactive_flushes,
+        }
     }
 }
