@@ -20,6 +20,31 @@ impl OverlayLayer {
     }
 }
 
+fn is_toast_layer(layer: OverlayLayer) -> bool {
+    return match layer {
+        .Toast => true,
+        _ => false,
+    }
+}
+
+fn is_modal_layer(layer: OverlayLayer) -> bool {
+    return match layer {
+        .Modal => true,
+        _ => false,
+    }
+}
+
+fn modal_child_subrank(layer: OverlayLayer) -> i32 {
+    return match layer {
+        .Popover => 1,
+        .Menu => 2,
+        .Dropdown => 2,
+        .Tooltip => 3,
+        .Modal => 0,
+        .Toast => 0,
+    }
+}
+
 @repr(.c)
 pub struct OverlayRect {
     pub x: f32,
@@ -50,11 +75,13 @@ pub struct OverlaySpec {
     pub trap_focus: bool,
     pub restore_focus_node_id: Option[u64],
     pub focusable_nodes: Vec[u64],
+    pub parent_overlay_id: Option[u64] = None,
 }
 
 struct PortalEntry {
     spec: OverlaySpec,
     insertion_seq: u64,
+    effective_z: i32,
 }
 
 pub enum PortalHitResult {
@@ -96,19 +123,31 @@ impl OverlayPortalStack {
     pub fn push_overlay(mut self, move spec: OverlaySpec) -> bool {
         if spec.overlay_id == 0 || spec.root_node_id == 0 { return false }
         let mut i = 0
+        let mut has_waiting_child = false
         while i < self.entries.len() {
             if self.entries.as_slice()[i].spec.overlay_id == spec.overlay_id {
                 return false
+            }
+            if let Some(pid) = self.entries.as_slice()[i].spec.parent_overlay_id {
+                if pid == spec.overlay_id {
+                    has_waiting_child = true
+                }
             }
             i += 1
         }
         let seq = self.next_seq
         self.next_seq += 1
-        let new_z = spec.layer.z_base()
-        self.entries.push(PortalEntry { spec: move spec, insertion_seq: seq })
-        let mut pos = self.entries.len() - 1
+        self.entries.push(PortalEntry { spec: move spec, insertion_seq: seq, effective_z: 0 })
+        if has_waiting_child {
+            self.refresh_order()
+            return true
+        }
+        let last = self.entries.len() - 1
+        let new_z = self.effective_z_at(last)
+        self.entries.as_mut_slice()[last].effective_z = new_z
+        let mut pos = last
         while pos > 0 {
-            let prev_z = self.entries.as_slice()[pos - 1].spec.layer.z_base()
+            let prev_z = self.entries.as_slice()[pos - 1].effective_z
             let prev_seq = self.entries.as_slice()[pos - 1].insertion_seq
             if prev_z > new_z || (prev_z == new_z && prev_seq > seq) {
                 self.entries.swap(pos - 1, pos)
@@ -126,6 +165,10 @@ impl OverlayPortalStack {
             let matched = self.entries.as_slice()[i].spec.overlay_id == id
             if matched {
                 let mut entry = self.entries.remove(i) ?? { return None }
+                let removed_was_modal = is_modal_layer(entry.spec.layer) || entry.spec.modal_backdrop
+                if self.needs_reorder_after_remove(entry.spec.overlay_id, removed_was_modal) {
+                    self.refresh_order()
+                }
                 return entry.spec.restore_focus_node_id
             }
             i += 1
@@ -156,9 +199,175 @@ impl OverlayPortalStack {
         return None
     }
 
+    fn modal_floor_z_at(self, index: i64) -> i32 {
+        let entries = self.entries.as_slice()
+        let entry_layer = entries[index].spec.layer
+        let entry_seq = entries[index].insertion_seq
+        let entry_modal_backdrop = entries[index].spec.modal_backdrop
+        if is_toast_layer(entry_layer) {
+            return OverlayLayer.Toast.z_base()
+        }
+        let max_non_toast: i32 = OverlayLayer.Toast.z_base() - 1
+        let max_modal_z: i32 = max_non_toast - 4
+        let self_is_modal = is_modal_layer(entry_layer) || entry_modal_backdrop
+        let mut z: i32 = entry_layer.z_base()
+        if self_is_modal {
+            let mut earlier_modals: i32 = 0
+            let mut i: i64 = 0
+            while i < entries.len() {
+                if i != index && entries[i].insertion_seq < entry_seq {
+                    if is_modal_layer(entries[i].spec.layer) || entries[i].spec.modal_backdrop {
+                        earlier_modals += 1
+                    }
+                }
+                i += 1
+            }
+            let base_modal_z = OverlayLayer.Modal.z_base()
+            let bumped = if earlier_modals > 90 {
+                max_modal_z
+            } else {
+                base_modal_z + earlier_modals * 10
+            }
+            if bumped > z { z = bumped }
+        } else {
+            let mut latest_backdrop_idx: i64 = -1
+            let mut latest_backdrop_seq: u64 = 0
+            let mut i: i64 = 0
+            while i < entries.len() {
+                if i != index && entries[i].insertion_seq < entry_seq && entries[i].spec.modal_backdrop {
+                    if latest_backdrop_idx < 0 || entries[i].insertion_seq > latest_backdrop_seq {
+                        latest_backdrop_idx = i
+                        latest_backdrop_seq = entries[i].insertion_seq
+                    }
+                }
+                i += 1
+            }
+            if latest_backdrop_idx >= 0 {
+                let parent_modal_z = self.modal_floor_z_at(latest_backdrop_idx)
+                let lifted = parent_modal_z + modal_child_subrank(entry_layer)
+                if lifted > z { z = lifted }
+            }
+        }
+        if z > max_non_toast { z = max_non_toast }
+        return z
+    }
+
+    fn live_parent_index(self, index: i64) -> i64 {
+        let entries = self.entries.as_slice()
+        if index < 0 || index >= entries.len() { return -1 }
+        if is_toast_layer(entries[index].spec.layer) { return -1 }
+        if let Some(pid) = entries[index].spec.parent_overlay_id {
+            if pid != entries[index].spec.overlay_id {
+                if let Some(p_idx) = self.find_entry(pid) {
+                    if !is_toast_layer(entries[p_idx].spec.layer) {
+                        return p_idx
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    fn find_parent_cycle_entry(self, start: i64) -> i64 {
+        let mut slow = self.live_parent_index(start)
+        let mut fast = if slow >= 0 { self.live_parent_index(slow) } else { -1 }
+        while fast >= 0 && slow != fast {
+            slow = self.live_parent_index(slow)
+            let f1 = self.live_parent_index(fast)
+            fast = if f1 >= 0 { self.live_parent_index(f1) } else { -1 }
+        }
+        if fast < 0 { return -1 }
+        slow = start
+        while slow != fast {
+            slow = self.live_parent_index(slow)
+            fast = self.live_parent_index(fast)
+        }
+        return slow
+    }
+
+    fn effective_z_at_until(self, index: i64, stop_idx: i64) -> i32 {
+        let entries = self.entries.as_slice()
+        if index < 0 || index >= entries.len() { return 0 }
+        let entry_layer = entries[index].spec.layer
+        if is_toast_layer(entry_layer) {
+            return OverlayLayer.Toast.z_base()
+        }
+        if index == stop_idx {
+            return self.modal_floor_z_at(index)
+        }
+        let parent_idx = self.live_parent_index(index)
+        if parent_idx >= 0 {
+            let max_non_toast: i32 = OverlayLayer.Toast.z_base() - 1
+            let self_is_modal = is_modal_layer(entry_layer) || entries[index].spec.modal_backdrop
+            let parent_z = self.effective_z_at_until(parent_idx, stop_idx)
+            if !self_is_modal {
+                let parent_is_modal = is_modal_layer(entries[parent_idx].spec.layer) ||
+                    entries[parent_idx].spec.modal_backdrop
+                let subrank = modal_child_subrank(entry_layer)
+                let step: i32 = if parent_is_modal && subrank > 1 { subrank } else { 1 }
+                let mut z: i32 = entry_layer.z_base()
+                let lifted: i32 = parent_z + step
+                if lifted > z { z = lifted }
+                if z > max_non_toast { z = max_non_toast }
+                return z
+            }
+            let mut z = self.modal_floor_z_at(index)
+            if parent_z + 1 > z { z = parent_z + 1 }
+            if z > max_non_toast { z = max_non_toast }
+            return z
+        }
+
+        return self.modal_floor_z_at(index)
+    }
+
+    fn effective_z_at(self, index: i64) -> i32 {
+        let cycle_entry = self.find_parent_cycle_entry(index)
+        return self.effective_z_at_until(index, cycle_entry)
+    }
+
+    fn needs_reorder_after_remove(self, removed_id: u64, removed_was_modal: bool) -> bool {
+        if removed_was_modal { return true }
+        let entries = self.entries.as_slice()
+        let mut i: i64 = 0
+        while i < entries.len() {
+            if let Some(pid) = entries[i].spec.parent_overlay_id {
+                if pid == removed_id { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn refresh_order(mut self) -> void {
+        let n = self.entries.len()
+        let mut i: i64 = 0
+        while i < n {
+            let z = self.effective_z_at(i)
+            self.entries.as_mut_slice()[i].effective_z = z
+            i += 1
+        }
+        let mut j: i64 = 1
+        while j < n {
+            let mut pos = j
+            while pos > 0 {
+                let prev_z = self.entries.as_slice()[pos - 1].effective_z
+                let prev_seq = self.entries.as_slice()[pos - 1].insertion_seq
+                let cur_z = self.entries.as_slice()[pos].effective_z
+                let cur_seq = self.entries.as_slice()[pos].insertion_seq
+                if prev_z > cur_z || (prev_z == cur_z && prev_seq > cur_seq) {
+                    self.entries.swap(pos - 1, pos)
+                    pos -= 1
+                } else {
+                    break
+                }
+            }
+            j += 1
+        }
+    }
+
     fn effective_z(self, id: u64) -> i32 {
         let index = self.find_entry(id) ?? { return 0 }
-        return self.entries.as_slice()[index].spec.layer.z_base()
+        return self.entries.as_slice()[index].effective_z
     }
 
     fn entry_seq(self, id: u64) -> u64 {
@@ -197,6 +406,10 @@ impl OverlayPortalStack {
     pub fn dismiss_top_on_esc(mut self) -> Option[DismissedOverlay] {
         let index = self.top_dismissible_entry() ?? { return None }
         let mut entry = self.entries.remove(index) ?? { return None }
+        let removed_was_modal = is_modal_layer(entry.spec.layer) || entry.spec.modal_backdrop
+        if self.needs_reorder_after_remove(entry.spec.overlay_id, removed_was_modal) {
+            self.refresh_order()
+        }
         return Some(DismissedOverlay {
             overlay_id: entry.spec.overlay_id,
             restore_focus_node_id: entry.spec.restore_focus_node_id,
@@ -267,37 +480,166 @@ impl OverlayPortalStack {
     }
 }
 
+fn is_finite_f32(v: f32) -> bool {
+    return v == v && (v - v) == 0.0
+}
+
+fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if is_finite_f32(v) { return v }
+    return fallback
+}
+
+fn clamp_axis_end_f32(pos_in: f32, span: f32, max_end: f32) -> f32 {
+    let mut pos = sanitize_f32(pos_in, 0.0)
+    if pos < 0.0 { pos = 0.0 }
+    if !is_finite_f32(max_end) || max_end <= 0.0 {
+        return 0.0
+    }
+    if !is_finite_f32(span) || span <= 0.0 {
+        return if pos > max_end { max_end } else { pos }
+    }
+    if is_finite_f32(pos + span) && pos + span <= max_end {
+        return pos
+    }
+    pos = if max_end > span { max_end - span } else { 0.0 }
+    if !is_finite_f32(pos) || pos < 0.0 {
+        pos = 0.0
+    }
+    let mut iter: i32 = 0
+    while iter < 4 && (!is_finite_f32(pos + span) || pos + span > max_end) {
+        if pos <= 0.0 {
+            return 0.0
+        }
+        let pos_ulp: f32 = pos * 1.1920929e-7
+        let end_ulp: f32 = max_end * 1.1920929e-7
+        let mut step: f32 = 1.4012985e-45
+        if is_finite_f32(pos_ulp) && pos_ulp > step { step = pos_ulp }
+        if is_finite_f32(end_ulp) && end_ulp > step { step = end_ulp }
+        let next_pos: f32 = if pos > step { pos - step } else { 0.0 }
+        if next_pos == pos {
+            return 0.0
+        }
+        pos = next_pos
+        iter += 1
+    }
+    if !is_finite_f32(pos) || pos < 0.0 { return 0.0 }
+    return pos
+}
+
 pub fn solve_portal_anchor(anchor: OverlayRect, popup_w: f32, popup_h: f32,
                            viewport_w: f32, viewport_h: f32, prefer_below: bool,
                            margin: f32) -> OverlayRect {
-    let avail_w = if viewport_w - 2.0 * margin > 1.0 { viewport_w - 2.0 * margin } else { 1.0 }
-    let avail_h = if viewport_h - 2.0 * margin > 1.0 { viewport_h - 2.0 * margin } else { 1.0 }
-    let w = if popup_w > avail_w { avail_w } else if popup_w < 1.0 { 1.0 } else { popup_w }
-    let h = if popup_h > avail_h { avail_h } else if popup_h < 1.0 { 1.0 } else { popup_h }
+    let mut vw = sanitize_f32(viewport_w, 0.0)
+    if vw < 0.0 { vw = 0.0 }
+    let mut vh = sanitize_f32(viewport_h, 0.0)
+    if vh < 0.0 { vh = 0.0 }
+    let mut m = sanitize_f32(margin, 0.0)
+    if m < 0.0 { m = 0.0 }
 
-    let below_y = anchor.y + anchor.h + margin
-    let above_y = anchor.y - h - margin
-    let mut y = if prefer_below { below_y } else { above_y }
-    if prefer_below {
-        if below_y + h > viewport_h - margin {
-            if above_y >= margin {
-                y = above_y
-            }
-        }
+    let ax = sanitize_f32(anchor.x, 0.0)
+    let ay = sanitize_f32(anchor.y, 0.0)
+    let mut aw = sanitize_f32(anchor.w, 0.0)
+    if aw < 0.0 { aw = 0.0 }
+    let mut ah = sanitize_f32(anchor.h, 0.0)
+    if ah < 0.0 { ah = 0.0 }
+    let mut pw = sanitize_f32(popup_w, 0.0)
+    if pw < 0.0 { pw = 0.0 }
+    let mut ph = sanitize_f32(popup_h, 0.0)
+    if ph < 0.0 { ph = 0.0 }
+
+    let eff_mx = if m < vw * 0.5 && vw - 2.0 * m >= 1.0 { m } else { 0.0 }
+    let eff_my = if m < vh * 0.5 && vh - 2.0 * m >= 1.0 { m } else { 0.0 }
+
+    let mut avail_w = vw - 2.0 * eff_mx
+    if !is_finite_f32(avail_w) || avail_w < 0.0 { avail_w = 0.0 }
+    let mut avail_h = vh - 2.0 * eff_my
+    if !is_finite_f32(avail_h) || avail_h < 0.0 { avail_h = 0.0 }
+
+    let min_w = if avail_w < 1.0 { avail_w } else { 1.0 }
+    let min_h = if avail_h < 1.0 { avail_h } else { 1.0 }
+
+    let w = if pw > avail_w { avail_w } else if pw < min_w { min_w } else { pw }
+    let mut h = if ph > avail_h { avail_h } else if ph < min_h { min_h } else { ph }
+
+    let below_end = vh - eff_my
+    let raw_below_start = ay + ah + eff_my
+    let below_start = if !is_finite_f32(raw_below_start) {
+        if ay < 0.0 { eff_my } else { below_end }
     } else {
-        if above_y < margin {
-            if below_y + h <= viewport_h - margin {
-                y = below_y
-            }
-        }
+        raw_below_start
     }
-    let max_y = viewport_h - margin - h
-    if y > max_y { y = max_y }
-    if y < margin { y = margin }
+    let clamped_below_top = if below_start < eff_my { eff_my } else { below_start }
+    let space_below = if below_end > clamped_below_top {
+        let d = below_end - clamped_below_top
+        if is_finite_f32(d) { d } else { avail_h }
+    } else {
+        0.0
+    }
 
-    let mut x = anchor.x
-    let max_x = viewport_w - margin - w
+    let raw_above_end = ay - eff_my
+    let above_end = if !is_finite_f32(raw_above_end) {
+        if ay < 0.0 { eff_my } else { below_end }
+    } else {
+        raw_above_end
+    }
+    let clamped_above_bottom = if above_end > below_end { below_end } else { above_end }
+    let space_above = if clamped_above_bottom > eff_my {
+        let d = clamped_above_bottom - eff_my
+        if is_finite_f32(d) { d } else { avail_h }
+    } else {
+        0.0
+    }
+
+    let mut y: f32 = eff_my
+    let pref_fits = if prefer_below { space_below >= h } else { space_above >= h }
+    let alt_fits = if prefer_below { space_above >= h } else { space_below >= h }
+    if pref_fits {
+        y = if prefer_below { clamped_below_top } else { clamped_above_bottom - h }
+    } else if alt_fits {
+        y = if prefer_below { clamped_above_bottom - h } else { clamped_below_top }
+    } else {
+        let choose_below = if space_below > space_above {
+            true
+        } else if space_above > space_below {
+            false
+        } else {
+            prefer_below
+        }
+        let chosen_space = if choose_below { space_below } else { space_above }
+        if chosen_space >= min_h && chosen_space < h {
+            h = chosen_space
+        }
+        y = if choose_below { clamped_below_top } else { clamped_above_bottom - h }
+    }
+
+    if !is_finite_f32(h) || h < 0.0 { h = 0.0 }
+    if h > avail_h { h = avail_h }
+    if !is_finite_f32(y) { y = eff_my }
+
+    let mut max_y = vh - eff_my - h
+    if !is_finite_f32(max_y) || max_y < eff_my { max_y = eff_my }
+    if y > max_y { y = max_y }
+    if y < eff_my { y = eff_my }
+    let margin_y_end = vh - eff_my
+    if y > eff_my && (!is_finite_f32(y + h) || y + h > margin_y_end) {
+        y = clamp_axis_end_f32(y, h, margin_y_end)
+        if y < eff_my { y = eff_my }
+    }
+    y = clamp_axis_end_f32(y, h, vh)
+    if y < 0.0 || !is_finite_f32(y) { y = 0.0 }
+
+    let mut x = ax
+    let mut max_x = vw - eff_mx - w
+    if !is_finite_f32(max_x) || max_x < eff_mx { max_x = eff_mx }
     if x > max_x { x = max_x }
-    if x < margin { x = margin }
+    if x < eff_mx { x = eff_mx }
+    let margin_x_end = vw - eff_mx
+    if x > eff_mx && (!is_finite_f32(x + w) || x + w > margin_x_end) {
+        x = clamp_axis_end_f32(x, w, margin_x_end)
+        if x < eff_mx { x = eff_mx }
+    }
+    x = clamp_axis_end_f32(x, w, vw)
+    if x < 0.0 || !is_finite_f32(x) { x = 0.0 }
+
     return OverlayRect(x, y, w, h)
 }
