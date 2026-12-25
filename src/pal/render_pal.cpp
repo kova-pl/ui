@@ -39,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -85,7 +86,7 @@ if (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<
 return static_cast<uint32_t>(scaled); }
 inline bool is_finite_rect(kova_ui_rect_c_t r) noexcept { return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.w) && std::isfinite(r.h) && std::isfinite(r.x + r.w) && std::isfinite(r.y + r.h); }
 inline bool checked_rgba_dims(uint32_t w, uint32_t h, size_t& pixels, size_t& bytes) noexcept { constexpr uint32_t kMax = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (w == 0 || h == 0 || w > kMax || h > kMax) return false; const size_t sw = w, sh = h; if (sw > std::numeric_limits<size_t>::max() / sh) return false; pixels = sw * sh; if (pixels > std::numeric_limits<size_t>::max() / 4u) return false; bytes = pixels * 4u; return true; }
-inline int clamp_dim_i(double v, uint32_t lim) noexcept { return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(lim))); } inline bool clip_to_int_bounds(kova_ui_rect_c_t c, uint32_t w, uint32_t h, int& x0, int& y0, int& x1, int& y1) noexcept { if (!(c.w > 0.0f && c.h > 0.0f) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.w) || !std::isfinite(c.h)) return false; const double xe = static_cast<double>(c.x) + c.w, ye = static_cast<double>(c.y) + c.h; if (!std::isfinite(xe) || !std::isfinite(ye)) return false; x0 = clamp_dim_i(std::floor(static_cast<double>(c.x)), w); y0 = clamp_dim_i(std::floor(static_cast<double>(c.y)), h); x1 = clamp_dim_i(std::ceil(xe), w); y1 = clamp_dim_i(std::ceil(ye), h); return x1 > x0 && y1 > y0; }
+inline int clamp_dim_i(double v, uint32_t lim) noexcept { return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(lim))); } inline bool clamp_clip_rect(kova_ui_rect_c_t c, uint32_t w, uint32_t h, kova_ui_rect_c_t& out) noexcept { if (!(c.w > 0.0f && c.h > 0.0f) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.w) || !std::isfinite(c.h)) return false; const double xe = static_cast<double>(c.x) + c.w, ye = static_cast<double>(c.y) + c.h; if (!std::isfinite(xe) || !std::isfinite(ye)) return false; const double x0 = std::clamp(static_cast<double>(c.x), 0.0, static_cast<double>(w)), y0 = std::clamp(static_cast<double>(c.y), 0.0, static_cast<double>(h)), x1 = std::clamp(xe, 0.0, static_cast<double>(w)), y1 = std::clamp(ye, 0.0, static_cast<double>(h)); const float cw = static_cast<float>(x1 - x0), ch = static_cast<float>(y1 - y0); if (!(cw > 0.0f && ch > 0.0f)) return false; out = {static_cast<float>(x0), static_cast<float>(y0), cw, ch}; return true; } inline bool clip_to_int_bounds(kova_ui_rect_c_t c, uint32_t w, uint32_t h, int& x0, int& y0, int& x1, int& y1) noexcept { if (!clamp_clip_rect(c, w, h, c)) return false; x0 = clamp_dim_i(std::floor(static_cast<double>(c.x)), w); y0 = clamp_dim_i(std::floor(static_cast<double>(c.y)), h); x1 = clamp_dim_i(std::ceil(static_cast<double>(c.x) + c.w), w); y1 = clamp_dim_i(std::ceil(static_cast<double>(c.y) + c.h), h); return x1 > x0 && y1 > y0; }
 inline bool compute_backing_pixel_dim(float logical_extent, float dpi_scale, uint32_t& out_px) noexcept {
 if (!std::isfinite(logical_extent) || !std::isfinite(dpi_scale) ||
 logical_extent <= 0.0f || dpi_scale <= 0.0f || dpi_scale > 8.0f) return false;
@@ -1194,7 +1195,7 @@ blend_pixel_fast(drow + static_cast<size_t>(px) * 4u, color, arow[col]); } } } p
 bool kova_composite_surface_slots_rgba(const kova_gpu_device_t* dev, uint32_t viewport_w, uint32_t viewport_h, kova_ui_rgba_c_t backdrop,
 uint8_t* out_rgba, size_t buf_len) { size_t pixels = 0, byte_len = 0;
 if (!dev || dev->lost || !out_rgba || !checked_rgba_dims(viewport_w, viewport_h, pixels, byte_len) || buf_len < byte_len) return false;
-std::fill_n(reinterpret_cast<uint32_t*>(out_rgba), pixels, pack_rgba_native(backdrop)); for (const auto& [_, slot] : dev->surface_slots) {
+const uint32_t bg_w = pack_rgba_native(backdrop); for (size_t i = 0; i < pixels; ++i) std::memcpy(out_rgba + i * 4u, &bg_w, 4u); for (const auto& [_, slot] : dev->surface_slots) {
 if (!slot.alive || !std::isfinite(slot.opacity) || slot.opacity <= 0.0f || slot.opacity > 1.0f ||
 !is_finite_rect(slot.logical_bounds) || !is_finite_rect(slot.scissor_clip) ||
 slot.logical_bounds.w <= 0.0f || slot.logical_bounds.h <= 0.0f) continue;
@@ -1220,11 +1221,11 @@ if (u_x < 0.0f || u_x >= 1.0f) continue; const uint32_t sx = std::min(tex->width
 const uint8_t* sp = tex->rgba.data() + (static_cast<size_t>(phys_sy) * tex->width + sx) * 4u;
 blend_pixel_fast(out_rgba + (static_cast<size_t>(py) * viewport_w + px) * 4u, {sp[0], sp[1], sp[2], sp[3]}, op255); } } } return true; }
 size_t kova_composite_surface_slots_png(const kova_gpu_device_t* dev, uint32_t viewport_w, uint32_t viewport_h, kova_ui_rgba_c_t backdrop,
-uint8_t* out_png, size_t buf_cap) { size_t pixels = 0, byte_len = 0; if (!dev || dev->lost || !checked_rgba_dims(viewport_w, viewport_h, pixels, byte_len)) return 0;
-std::vector<uint8_t> rgba(byte_len);
-if (!kova_composite_surface_slots_rgba(dev, viewport_w, viewport_h, backdrop, rgba.data(), rgba.size())) return 0;
-const auto png = encode_rgba_to_png(rgba.data(), viewport_w, viewport_h);
-if (out_png && buf_cap >= png.size() && !png.empty()) std::memcpy(out_png, png.data(), png.size()); return png.size(); }
+uint8_t* out_png, size_t buf_cap) try { size_t pixels = 0, byte_len = 0; if (!dev || dev->lost || !checked_rgba_dims(viewport_w, viewport_h, pixels, byte_len)) return 0;
+const size_t png_stride = 1u + static_cast<size_t>(viewport_w) * 4u; if (viewport_w > static_cast<uint32_t>((std::numeric_limits<int32_t>::max() - 1) / 4) || viewport_h > static_cast<size_t>(std::numeric_limits<int32_t>::max()) / png_stride) return 0;
+std::unique_ptr<uint8_t[]> rgba(new (std::nothrow) uint8_t[byte_len]); if (!rgba || !kova_composite_surface_slots_rgba(dev, viewport_w, viewport_h, backdrop, rgba.get(), byte_len)) return 0;
+const auto png = encode_rgba_to_png(rgba.get(), viewport_w, viewport_h);
+if (out_png && buf_cap >= png.size() && !png.empty()) std::memcpy(out_png, png.data(), png.size()); return png.size(); } catch (...) { return 0; }
 bool kova_font_discover_system_families(kova_font_discovery_report_c_t* out_report) { if (!out_report) return false;
 std::memset(out_report, 0, sizeof(*out_report));
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
@@ -1273,23 +1274,21 @@ return true;
 const auto* rec = lookup_texture_const(dev, tex); return rec && rec->ring_active && rec->ring_origin_y != 0; }
 bool kova_pal_render_tape_submit_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
-const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) { auto* rec = lookup_texture(dev, tex); size_t pixels = 0, total_bytes = 0;
+const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) try { auto* rec = lookup_texture(dev, tex); size_t pixels = 0, total_bytes = 0;
 if (!rec || (!tape_bytes && tape_len > 0) || (!anim_slots && slot_count > 0) || (!clip_rects && clip_count > 0) ||
 !checked_rgba_dims(rec->width, rec->height, pixels, total_bytes) || rec->width > std::numeric_limits<uint32_t>::max() / 4u || rec->rgba.size() < total_bytes) return false;
-const uint32_t w = rec->width, h = rec->height, stride = w * 4u;
-if (!rec->ring_active || rec->ring_origin_y == 0 || rec->ring_band_y0 >= rec->ring_band_y1 || rec->ring_band_y1 > h) {
-return kova_pal_render_tape_replay_rgba(rec->rgba.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, clip_rects, clip_count, clear_clips);
-} RingRowMap ring{rec->ring_origin_y, rec->ring_band_y0, rec->ring_band_y1, rec->ring_band_y1 - rec->ring_band_y0, true};
-std::vector<uint8_t> scratch(total_bytes, 0);
-if (!clear_clips) { if (clip_count == 0) { for (int y = 0; y < int(h); ++y)
-std::memcpy(scratch.data() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } else { for (size_t i = 0; i < clip_count; ++i) {
-int x0 = 0, y0 = 0, x1 = 0, y1 = 0; if (!clip_to_int_bounds(clip_rects[i], w, h, x0, y0, x1, y1)) continue; for (int y = y0; y < y1; ++y)
-std::memcpy(scratch.data() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } } }
-if (!kova_pal_render_tape_replay_rgba(scratch.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, clip_rects, clip_count, clear_clips))
-return false; const int b0 = int(ring.band_y0), b1 = int(ring.band_y1), seam = b0 + int(ring.band_h - (ring.origin_y % ring.band_h));
-const int bands[4][2] = {{0, b0}, {b0, seam}, {seam, b1}, {b1, int(h)}};
+const uint32_t w = rec->width, h = rec->height, stride = w * 4u; std::vector<kova_ui_rect_c_t> clamped_clips;
+if (clip_count > 0) { clamped_clips.reserve(std::min<size_t>(clip_count, 64u)); for (size_t i = 0; i < clip_count; ++i) { kova_ui_rect_c_t cr{}; if (clamp_clip_rect(clip_rects[i], w, h, cr)) clamped_clips.push_back(cr); } if (clamped_clips.empty()) clamped_clips.push_back({0.f, 0.f, 0.f, 0.f}); }
+const kova_ui_rect_c_t* eff_clips = clip_count ? clamped_clips.data() : nullptr; const size_t eff_count = clip_count ? clamped_clips.size() : 0;
+if (!rec->ring_active || rec->ring_origin_y == 0 || rec->ring_band_y0 >= rec->ring_band_y1 || rec->ring_band_y1 > h)
+return kova_pal_render_tape_replay_rgba(rec->rgba.data(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, eff_clips, eff_count, clear_clips);
+RingRowMap ring{rec->ring_origin_y, rec->ring_band_y0, rec->ring_band_y1, rec->ring_band_y1 - rec->ring_band_y0, true};
+std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[total_bytes]()); if (!scratch) return false;
+if (clip_count == 0) { if (!clear_clips) for (int y = 0; y < int(h); ++y) std::memcpy(scratch.get() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); }
+else { for (size_t i = 0; i < eff_count; ++i) { int x0 = 0, y0 = 0, x1 = 0, y1 = 0; if (!clip_to_int_bounds(eff_clips[i], w, h, x0, y0, x1, y1)) continue; for (int y = y0; y < y1; ++y) std::memcpy(scratch.get() + size_t(y) * stride, rec->rgba.data() + size_t(ring.phys_y(y)) * stride, stride); } }
+if (!kova_pal_render_tape_replay_rgba(scratch.get(), w, h, stride, tape_bytes, tape_len, anim_slots, slot_count, eff_clips, eff_count, clear_clips)) return false;
+const int b0 = int(ring.band_y0), b1 = int(ring.band_y1), seam = b0 + int(ring.band_h - (ring.origin_y % ring.band_h)); const int bands[4][2] = {{0, b0}, {b0, seam}, {seam, b1}, {b1, int(h)}};
 auto copy_back = [&](int x0, int cy0, int x1, int cy1) { if (x1 <= x0 || cy1 <= cy0) return; for (const auto& bd : bands) {
 int ry0 = std::max(cy0, bd[0]), ry1 = std::min(cy1, bd[1]); for (int y = ry0; y < ry1; ++y)
-std::memcpy(rec->rgba.data() + size_t(ring.phys_y(y)) * stride + size_t(x0) * 4u, scratch.data() + size_t(y) * stride + size_t(x0) * 4u, size_t(x1 - x0) * 4u); } };
-if (clip_count == 0) { copy_back(0, 0, int(w), int(h)); } else { for (size_t i = 0; i < clip_count; ++i) {
-int x0 = 0, cy0 = 0, x1 = 0, cy1 = 0; if (clip_to_int_bounds(clip_rects[i], w, h, x0, cy0, x1, cy1)) copy_back(x0, cy0, x1, cy1); } } return true; } } // extern "C"
+std::memcpy(rec->rgba.data() + size_t(ring.phys_y(y)) * stride + size_t(x0) * 4u, scratch.get() + size_t(y) * stride + size_t(x0) * 4u, size_t(x1 - x0) * 4u); } };
+if (clip_count == 0) { copy_back(0, 0, int(w), int(h)); } else { for (size_t i = 0; i < eff_count; ++i) { int x0 = 0, cy0 = 0, x1 = 0, cy1 = 0; if (clip_to_int_bounds(eff_clips[i], w, h, x0, cy0, x1, cy1)) copy_back(x0, cy0, x1, cy1); } } return true; } catch (...) { return false; } } // extern "C"
