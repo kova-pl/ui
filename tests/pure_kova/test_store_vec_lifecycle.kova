@@ -1,0 +1,627 @@
+//! Lifecycle and revision regression tests for `x.ui.store.StoreVec`:
+//! 1. Explicit `StoreVec.destroy()` reclaims `StoreVecState` (HashMap/Vec/row payloads) and its
+//!    per-instance arena exactly once, clears owner payload before drop, disposes row signals,
+//!    and resists double-destroy / stale handles.
+//! 2. Parent owner cascade disposal (`dispose_owner(parent)`) reclaims `StoreVecState` both via
+//!    graph settle (without explicit `destroy()`) and via follow-up `destroy()`, with zero double-drop
+//!    and zero leaked owners/nodes.
+//! 3. `create_under` and `create` ArenaRef allocation failure paths destroy the per-instance arena,
+//!    dispose all created owners/signals/selectors, and never return a handle with a live owner and
+//!    missing backing state.
+//! 4. `replace` preserves row order index, mints a fresh row token, disposes the old row's signals,
+//!    migrates selection, and increments `order_revision` so all structural observers are notified.
+//! 5. Repeated create/destroy and parent-cascade/settle cycles (>= 1000 cycles on one ReactiveGraph)
+//!    never exhaust `GraphStorage.arena`.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
+import x.ui.{ReadCtx, ReactiveGraph, SignalHandle, TrackCtx, WriteCtx}
+import x.ui.store.{StoreVec}
+
+struct TrackedRow {
+    sig: SignalHandle,
+    label: String,
+}
+
+struct ReclaimProbe {
+    addr_val: u64,
+}
+
+impl ReclaimProbe {
+    fn new(arena: ArenaMgr) -> ReclaimProbe {
+        let slot = ArenaRef[i64].new(arena) ?? {
+            assert(false)
+            return ReclaimProbe { addr_val: 0 }
+        }
+        unsafe {
+            *ptr.from_addr[*mut i64](slot.address()) = 0
+        }
+        return ReclaimProbe { addr_val: builtin.to[u64](slot.address()) }
+    }
+
+    fn addr(self) -> u64 {
+        return self.addr_val
+    }
+
+    fn count(self) -> i64 {
+        if self.addr_val == 0 { return -1 }
+        return unsafe { *ptr.from_addr[*mut i64](builtin.to[usize](self.addr_val)) }
+    }
+}
+
+struct RevisionObserverCtx {
+    store: StoreVec[i64, TrackedRow],
+    hits: UnsafeCell[i64],
+    last_rev: UnsafeCell[i64],
+}
+
+@no_suspend
+fn rev_observer_compute(track: TrackCtx, ctx: i64) -> i64 {
+    let p = unsafe { ptr.from_addr[*mut RevisionObserverCtx](builtin.to[usize](builtin.lossy_to[u64](ctx))) }
+    let store = unsafe { (*p).store }
+    return store.order_revision(track) ?? -1
+}
+
+fn rev_observer_apply(_write: WriteCtx, value: i64, ctx: i64) -> void {
+    let p = unsafe { ptr.from_addr[*mut RevisionObserverCtx](builtin.to[usize](builtin.lossy_to[u64](ctx))) }
+    unsafe {
+        (*p).hits.set((*p).hits.get() + 1)
+        (*p).last_rev.set(value)
+    }
+}
+
+fn make_row(write: WriteCtx, initial: i64, label: String) -> TrackedRow {
+    let mut g = write
+    let sig = g.create_i64(initial)
+    return TrackedRow {
+        sig: sig,
+        label: label,
+    }
+}
+
+@io
+fn check_stale_reads(g: WriteCtx, stale: StoreVec[i64, TrackedRow], sig1: SignalHandle, sig2: SignalHandle) -> void {
+    g.with_read(|r: ReadCtx| {
+        assert_eq(stale.len(r), 0)
+        assert(!stale.contains(r, 1))
+        assert(stale.row(r, 1).is_none())
+        assert(r.peek_i64(sig1).is_none())
+        assert(r.peek_i64(sig2).is_none())
+    })
+}
+
+@io
+fn read_index_and_token(g: WriteCtx, rows: StoreVec[i64, TrackedRow], key: i64, expected_idx: i64) -> i64 {
+    let token_cell = UnsafeCell[i64].new(0)
+    g.with_read(|r: ReadCtx| {
+        assert_eq(rows.index_of_key(r, key) ?? -1, expected_idx)
+        token_cell.set(rows.token_of(r, key) ?? 0)
+    })
+    return token_cell.get()
+}
+
+@io
+fn check_replaced_row(g: WriteCtx, rows: StoreVec[i64, TrackedRow], old_token: i64, old_sig: SignalHandle) -> void {
+    g.with_read(|r: ReadCtx| {
+        assert_eq(rows.len(r), 3)
+        assert_eq(rows.index_of_key(r, 20) ?? -1, 1)
+        assert_eq(rows.key_at(r, 0) ?? -1, 10)
+        assert_eq(rows.key_at(r, 1) ?? -1, 20)
+        assert_eq(rows.key_at(r, 2) ?? -1, 30)
+        let new_token = rows.token_of(r, 20) ?? 0
+        assert(new_token > old_token)
+        assert(rows.row_if_token(r, 20, old_token).is_none())
+        assert(rows.row_if_token(r, 20, new_token).is_some())
+        assert(r.peek_i64(old_sig).is_none())
+    })
+}
+
+@test("store_vec explicit destroy reclaims state once and rejects stale handles")
+fn test_explicit_destroy_and_double_destroy() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let probe = ReclaimProbe.new(arena)
+            let rows = StoreVec[i64, TrackedRow].create(g)
+            let stale = rows
+            assert(rows.is_live(g))
+            assert(rows.attach_reclaim_counter(g, probe.addr()))
+            assert_eq(probe.count(), 0)
+            assert((g.owner_payload(rows.owner()) ?? 0) != 0)
+
+            let r1 = rows.append(g, 1, |w2: WriteCtx| make_row(w2, 10, "heap-backed-row-payload-alpha-0001")) ?? { assert(false); return }
+            let r2 = rows.append(g, 2, |w2: WriteCtx| make_row(w2, 20, "heap-backed-row-payload-beta-0002")) ?? { assert(false); return }
+            let sig1 = r1.sig
+            let sig2 = r2.sig
+            assert(g.signal_is_live(sig1))
+            assert(g.signal_is_live(sig2))
+
+            rows.destroy(g)
+            assert_eq(probe.count(), 1)
+            assert(!rows.is_live(g))
+            assert(!stale.is_live(g))
+            assert(!rows.attach_reclaim_counter(g, probe.addr()))
+            assert(!g.owner_is_live(rows.owner()))
+            assert(g.owner_payload(rows.owner()).is_none())
+            assert(!g.signal_is_live(sig1))
+            assert(!g.signal_is_live(sig2))
+            assert(!g.set_i64(sig1, 999))
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // Repeated destroy and stale handle destroy must not double-drop.
+            rows.destroy(g)
+            stale.destroy(g)
+            let _ = g.settle()
+            assert_eq(probe.count(), 1)
+
+            check_stale_reads(g, stale, sig1, sig2)
+        })
+        graph.destroy()
+    }
+}
+
+fn run_parent_owner_cascade_reclaim_via_settle(settle_while_live: bool) -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let probe = ReclaimProbe.new(arena)
+            let parent = g.push_owner()
+            let sv = StoreVec[i64, TrackedRow].create_under(g, parent) ?? { assert(false); return }
+            g.pop_owner()
+            assert(sv.attach_reclaim_counter(g, probe.addr()))
+            assert_eq(probe.count(), 0)
+
+            let r1 = sv.append(g, 10, |w2: WriteCtx| make_row(w2, 100, "parent-cascade-payload-row-0010")) ?? { assert(false); return }
+            let r2 = sv.append(g, 20, |w2: WriteCtx| make_row(w2, 200, "parent-cascade-payload-row-0020")) ?? { assert(false); return }
+            let sig1 = r1.sig
+            let sig2 = r2.sig
+
+            if settle_while_live {
+                let _ = g.settle()
+                assert(sv.is_live(g))
+                assert_eq(probe.count(), 0)
+            }
+
+            assert(g.dispose_owner(parent))
+            assert(!sv.is_live(g))
+            assert(!g.signal_is_live(sig1))
+            assert(!g.signal_is_live(sig2))
+            assert(!g.set_i64(sig1, 777))
+
+            // Without calling sv.destroy(g), settle() must reclaim backing state and watcher owner.
+            let _ = g.settle()
+            assert_eq(probe.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // Follow-up destroy() on stale handle must not double-drop.
+            sv.destroy(g)
+            let _ = g.settle()
+            assert_eq(probe.count(), 1)
+        })
+        graph.destroy()
+    }
+}
+
+@test("store_vec parent owner cascade reclaims via settle before and after live settle")
+fn test_parent_owner_cascade_settle() -> void {
+    run_parent_owner_cascade_reclaim_via_settle(false)
+    run_parent_owner_cascade_reclaim_via_settle(true)
+}
+
+@test("store_vec parent owner cascade followed by explicit destroy reclaims once")
+fn test_parent_owner_cascade_followed_by_destroy() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let probe = ReclaimProbe.new(arena)
+            let parent = g.push_owner()
+            let sv = StoreVec[i64, TrackedRow].create_under(g, parent) ?? { assert(false); return }
+            g.pop_owner()
+            assert(sv.attach_reclaim_counter(g, probe.addr()))
+
+            let r1 = sv.append(g, 1, |w2: WriteCtx| make_row(w2, 42, "parent-then-destroy-payload-0001")) ?? { assert(false); return }
+            let sig1 = r1.sig
+
+            assert(g.dispose_owner(parent))
+            assert(!sv.is_live(g))
+            assert(!g.signal_is_live(sig1))
+            assert_eq(probe.count(), 0)
+
+            // Calling sv.destroy(g) directly after parent disposal must reclaim immediately.
+            sv.destroy(g)
+            assert_eq(probe.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // Subsequent settle() and destroy() must not double-drop.
+            let _ = g.settle()
+            sv.destroy(g)
+            assert_eq(probe.count(), 1)
+        })
+        graph.destroy()
+    }
+}
+
+@test("store_vec create and create_under allocation failure cleanup")
+fn test_allocation_failure_cleanup() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let parent = g.push_owner()
+            let owners_baseline = g.active_owners()
+            let nodes_baseline = g.active_nodes()
+
+            // create_under ArenaRef failure stage 1 (state slot) and stage 2 (reclaim slot)
+            assert(StoreVec[i64, TrackedRow].create_under_with_fault(g, parent, 1).is_none())
+            assert_eq(g.active_owners(), owners_baseline)
+            assert_eq(g.active_nodes(), nodes_baseline)
+            assert(g.owner_is_live(parent))
+
+            assert(StoreVec[i64, TrackedRow].create_under_with_fault(g, parent, 2).is_none())
+            assert_eq(g.active_owners(), owners_baseline)
+            assert_eq(g.active_nodes(), nodes_baseline)
+            assert(g.owner_is_live(parent))
+
+            g.pop_owner()
+            assert(g.dispose_owner(parent))
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // create_under on an already-disposed parent must fail cleanly with zero leaks.
+            assert(StoreVec[i64, TrackedRow].create_under(g, parent).is_none())
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // create() failure paths must not return a handle with a live Owner or leak nodes/owners.
+            let failed1 = StoreVec[i64, TrackedRow].create_with_fault(g, 1)
+            assert(!failed1.is_live(g))
+            assert(!g.owner_is_live(failed1.owner()))
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+            failed1.destroy(g)
+
+            let failed2 = StoreVec[i64, TrackedRow].create_with_fault(g, 2)
+            assert(!failed2.is_live(g))
+            assert(!g.owner_is_live(failed2.owner()))
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+            failed2.destroy(g)
+        })
+        graph.destroy()
+    }
+}
+
+@test("store_vec replace preserves index, mints token, disposes old signal, and bumps order_revision")
+fn test_replace_bumps_revision_and_disposes_old_row() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let probe = ReclaimProbe.new(arena)
+            let rows = StoreVec[i64, TrackedRow].create(g)
+            assert(rows.attach_reclaim_counter(g, probe.addr()))
+            let _ = rows.append(g, 10, |w2: WriteCtx| make_row(w2, 1, "row-10")) ?? { assert(false); return }
+            let old_row = rows.append(g, 20, |w2: WriteCtx| make_row(w2, 2, "row-20-old")) ?? { assert(false); return }
+            let _ = rows.append(g, 30, |w2: WriteCtx| make_row(w2, 3, "row-30")) ?? { assert(false); return }
+
+            assert(rows.select(g, Some(20)))
+            let old_sig = old_row.sig
+            let old_token = read_index_and_token(g, rows, 20, 1)
+            assert(old_token > 0)
+
+            let obs_owner = g.push_owner()
+            let obs_slot = ArenaRef[RevisionObserverCtx].new(arena) ?? { assert(false); return }
+            unsafe {
+                *ptr.from_addr[*mut RevisionObserverCtx](obs_slot.address()) = RevisionObserverCtx {
+                    store: rows,
+                    hits: UnsafeCell[i64].new(0),
+                    last_rev: UnsafeCell[i64].new(-1),
+                }
+            }
+            let obs_ptr = unsafe { ptr.from_addr[*mut RevisionObserverCtx](obs_slot.address()) }
+            let _ = g.create_effect(
+                |track: TrackCtx, ctx: i64| rev_observer_compute(track, ctx),
+                |w2: WriteCtx, val: i64, ctx: i64| rev_observer_apply(w2, val, ctx),
+                builtin.lossy_to[i64](obs_slot.address()),
+            )
+            g.pop_owner()
+
+            let _ = g.settle()
+            let hits_before = unsafe { (*obs_ptr).hits.get() }
+            let rev_before = unsafe { (*obs_ptr).last_rev.get() }
+            assert(hits_before >= 1)
+            assert_eq(rev_before, 3)
+
+            // Replace missing key must fail and not bump revision.
+            assert(rows.replace(g, 999, |w2: WriteCtx| make_row(w2, 9, "row-999")).is_none())
+            let _ = g.settle()
+            assert_eq(unsafe { (*obs_ptr).hits.get() }, hits_before)
+            assert_eq(unsafe { (*obs_ptr).last_rev.get() }, rev_before)
+
+            // Replace key 20: preserve order index 1, mint new token, dispose old signal, bump revision.
+            let new_row = rows.replace(g, 20, |w2: WriteCtx| make_row(w2, 222, "row-20-new")) ?? { assert(false); return }
+            let new_sig = new_row.sig
+            assert(!g.signal_is_live(old_sig))
+            assert(!g.set_i64(old_sig, 555))
+            assert(g.signal_is_live(new_sig))
+            assert_eq(g.peek_i64(new_sig) ?? -1, 222)
+            assert_eq(rows.peek_selected_key(g) ?? -1, 20)
+
+            check_replaced_row(g, rows, old_token, old_sig)
+
+            let _ = g.settle()
+            assert_eq(unsafe { (*obs_ptr).hits.get() }, hits_before + 1)
+            assert_eq(unsafe { (*obs_ptr).last_rev.get() }, rev_before + 1)
+
+            assert(g.dispose_owner(obs_owner))
+            rows.destroy(g)
+            assert_eq(probe.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+        })
+        graph.destroy()
+    }
+}
+
+@io
+fn check_stale_selection_reads(g: WriteCtx, stale: StoreVec[i64, TrackedRow]) -> void {
+    g.with_read(|r: ReadCtx| {
+        assert(stale.peek_selected_key_read(r).is_none())
+        assert(stale.selected_rx_read(r, 1).is_none())
+    })
+}
+
+struct SelectionTrackCtx {
+    store: StoreVec[i64, TrackedRow],
+    key: i64,
+    rev_seen: UnsafeCell[i64],
+    sel_key_seen: UnsafeCell[i64],
+    is_sel_seen: UnsafeCell[i64],
+}
+
+@no_suspend
+fn selection_track_compute(track: TrackCtx, ctx: i64) -> i64 {
+    let p = unsafe { ptr.from_addr[*mut SelectionTrackCtx](builtin.to[usize](builtin.lossy_to[u64](ctx))) }
+    let store = unsafe { (*p).store }
+    let key = unsafe { (*p).key }
+    let rev = store.order_revision(track) ?? -1
+    let sel_key = store.selected_key(track) ?? -1
+    let is_sel: i64 = if store.is_selected(track, key) { 1 } else { 0 }
+    unsafe {
+        (*p).rev_seen.set(rev)
+        (*p).sel_key_seen.set(sel_key)
+        (*p).is_sel_seen.set(is_sel)
+    }
+    return rev
+}
+
+fn selection_track_apply(_write: WriteCtx, _val: i64, _ctx: i64) -> void {}
+
+@test("store_vec non-sso heap String keys and payloads reclaim once on explicit destroy and parent cascade")
+fn test_heap_string_keys_and_payloads_reclaim_once() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let k1 = "non-sso-heap-backed-store-vec-key-alpha-0000000000000001"
+            let k2 = "non-sso-heap-backed-store-vec-key-beta-00000000000000002"
+            let k3 = "non-sso-heap-backed-store-vec-key-gamma-0000000000000003"
+
+            // 1) Explicit destroy after append, replace, remove, and clear.
+            let p1 = ReclaimProbe.new(arena)
+            let sv1 = StoreVec[String, TrackedRow].create(g)
+            assert(sv1.attach_reclaim_counter(g, p1.addr()))
+            let _ = sv1.append(g, k1, |w2: WriteCtx| make_row(w2, 11, "non-sso-row-payload-alpha-initial-000000000001")) ?? { assert(false); return }
+            let _ = sv1.append(g, k2, |w2: WriteCtx| make_row(w2, 22, "non-sso-row-payload-beta-initial-0000000000002")) ?? { assert(false); return }
+            let _ = sv1.append(g, k3, |w2: WriteCtx| make_row(w2, 33, "non-sso-row-payload-gamma-initial-000000000003")) ?? { assert(false); return }
+            let _ = sv1.replace(g, k1, |w2: WriteCtx| make_row(w2, 111, "non-sso-row-payload-alpha-replaced-00000000001")) ?? { assert(false); return }
+            assert(sv1.remove(g, k2))
+            assert_eq(sv1.clear(g), 2)
+            let _ = sv1.append(g, k1, |w2: WriteCtx| make_row(w2, 112, "non-sso-row-payload-alpha-final-00000000000001")) ?? { assert(false); return }
+            assert_eq(p1.count(), 0)
+
+            sv1.destroy(g)
+            assert_eq(p1.count(), 1)
+            sv1.destroy(g)
+            assert_eq(p1.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // 2) Parent owner cascade reclaimed via settle().
+            let p2 = ReclaimProbe.new(arena)
+            let parent_a = g.push_owner()
+            let sv2 = StoreVec[String, TrackedRow].create_under(g, parent_a) ?? { assert(false); return }
+            g.pop_owner()
+            assert(sv2.attach_reclaim_counter(g, p2.addr()))
+            let _ = sv2.append(g, k1, |w2: WriteCtx| make_row(w2, 201, "non-sso-parent-settle-payload-alpha-0000000001")) ?? { assert(false); return }
+            let _ = sv2.append(g, k2, |w2: WriteCtx| make_row(w2, 202, "non-sso-parent-settle-payload-beta-00000000002")) ?? { assert(false); return }
+            assert(g.dispose_owner(parent_a))
+            assert_eq(p2.count(), 0)
+            let _ = g.settle()
+            assert_eq(p2.count(), 1)
+            sv2.destroy(g)
+            assert_eq(p2.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // 3) Parent owner cascade followed by explicit destroy().
+            let p3 = ReclaimProbe.new(arena)
+            let parent_b = g.push_owner()
+            let sv3 = StoreVec[String, TrackedRow].create_under(g, parent_b) ?? { assert(false); return }
+            g.pop_owner()
+            assert(sv3.attach_reclaim_counter(g, p3.addr()))
+            let _ = sv3.append(g, k3, |w2: WriteCtx| make_row(w2, 301, "non-sso-parent-destroy-payload-gamma-000000003")) ?? { assert(false); return }
+            assert(g.dispose_owner(parent_b))
+            assert_eq(p3.count(), 0)
+            sv3.destroy(g)
+            assert_eq(p3.count(), 1)
+            let _ = g.settle()
+            assert_eq(p3.count(), 1)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+        })
+        graph.destroy()
+    }
+}
+
+@test("store_vec ReadCtx and TrackCtx selection/revision guards reject stale handles")
+fn test_read_and_track_ctx_guards_after_destroy() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let probe = ReclaimProbe.new(arena)
+            let sv = StoreVec[i64, TrackedRow].create(g)
+            assert(sv.attach_reclaim_counter(g, probe.addr()))
+            let _ = sv.append(g, 1, |w2: WriteCtx| make_row(w2, 10, "guard-row-1")) ?? { assert(false); return }
+            assert(sv.select(g, Some(1)))
+
+            let obs_owner = g.push_owner()
+            let obs_slot = ArenaRef[SelectionTrackCtx].new(arena) ?? { assert(false); return }
+            unsafe {
+                *ptr.from_addr[*mut SelectionTrackCtx](obs_slot.address()) = SelectionTrackCtx {
+                    store: sv,
+                    key: 1,
+                    rev_seen: UnsafeCell[i64].new(-99),
+                    sel_key_seen: UnsafeCell[i64].new(-99),
+                    is_sel_seen: UnsafeCell[i64].new(-99),
+                }
+            }
+            let obs_ptr = unsafe { ptr.from_addr[*mut SelectionTrackCtx](obs_slot.address()) }
+            let _ = g.create_effect(
+                |track: TrackCtx, ctx: i64| selection_track_compute(track, ctx),
+                |w2: WriteCtx, val: i64, ctx: i64| selection_track_apply(w2, val, ctx),
+                builtin.lossy_to[i64](obs_slot.address()),
+            )
+            g.pop_owner()
+
+            let _ = g.settle()
+            assert_eq(unsafe { (*obs_ptr).rev_seen.get() }, 1)
+            assert_eq(unsafe { (*obs_ptr).sel_key_seen.get() }, 1)
+            assert_eq(unsafe { (*obs_ptr).is_sel_seen.get() }, 1)
+
+            // Destroy store while observer is still alive: TrackCtx and ReadCtx guards must return None/false.
+            sv.destroy(g)
+            assert_eq(probe.count(), 1)
+            check_stale_selection_reads(g, sv)
+
+            let _ = g.settle()
+            assert_eq(unsafe { (*obs_ptr).rev_seen.get() }, -1)
+            assert_eq(unsafe { (*obs_ptr).sel_key_seen.get() }, -1)
+            assert_eq(unsafe { (*obs_ptr).is_sel_seen.get() }, 0)
+
+            assert(g.dispose_owner(obs_owner))
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+        })
+        graph.destroy()
+    }
+}
+
+@test("store_vec 1000 create/destroy and parent-cascade cycles do not exhaust GraphStorage.arena")
+fn test_thousand_cycles_do_not_exhaust_graph_arena() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(131072))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|w: WriteCtx| {
+            let mut g = w
+            let total_reclaimed = ReclaimProbe.new(arena)
+
+            // 400 explicit create + append + replace + destroy cycles
+            let mut i: i64 = 0
+            while i < 400 {
+                let sv = StoreVec[i64, TrackedRow].create(g)
+                assert(sv.is_live(g))
+                assert(sv.attach_reclaim_counter(g, total_reclaimed.addr()))
+                let _ = sv.append(g, i, |w2: WriteCtx| make_row(w2, i, "stress-explicit-payload-000000000001")) ?? { assert(false); return }
+                let _ = sv.replace(g, i, |w2: WriteCtx| make_row(w2, i + 1, "stress-explicit-replaced-00000000002")) ?? { assert(false); return }
+                sv.destroy(g)
+                assert(!sv.is_live(g))
+                i += 1
+            }
+            assert_eq(total_reclaimed.count(), 400)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // 400 parent-owner cascade + settle cycles
+            let mut j: i64 = 0
+            while j < 400 {
+                let parent = g.push_owner()
+                let sv = StoreVec[i64, TrackedRow].create_under(g, parent) ?? { assert(false); return }
+                g.pop_owner()
+                assert(sv.is_live(g))
+                assert(sv.attach_reclaim_counter(g, total_reclaimed.addr()))
+                let _ = sv.append(g, j, |w2: WriteCtx| make_row(w2, j, "stress-cascade-settle-payload-000001")) ?? { assert(false); return }
+                assert(g.dispose_owner(parent))
+                let _ = g.settle()
+                j += 1
+            }
+            assert_eq(total_reclaimed.count(), 800)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // 200 parent-owner cascade + explicit destroy cycles
+            let mut k: i64 = 0
+            while k < 200 {
+                let parent = g.push_owner()
+                let sv = StoreVec[i64, TrackedRow].create_under(g, parent) ?? { assert(false); return }
+                g.pop_owner()
+                assert(sv.is_live(g))
+                assert(sv.attach_reclaim_counter(g, total_reclaimed.addr()))
+                let _ = sv.append(g, k, |w2: WriteCtx| make_row(w2, k, "stress-cascade-destroy-payload-00001")) ?? { assert(false); return }
+                assert(g.dispose_owner(parent))
+                sv.destroy(g)
+                k += 1
+            }
+            assert_eq(total_reclaimed.count(), 1000)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // 100 fault-injection failures must also consume 0 bytes of GraphStorage.arena
+            let mut f: i64 = 0
+            while f < 50 {
+                let f1 = StoreVec[i64, TrackedRow].create_with_fault(g, 1)
+                assert(!f1.is_live(g))
+                let f2 = StoreVec[i64, TrackedRow].create_with_fault(g, 2)
+                assert(!f2.is_live(g))
+                f += 1
+            }
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+
+            // Verify a fresh StoreVec still succeeds after 1000+ cycles on the same ReactiveGraph
+            let final_sv = StoreVec[i64, TrackedRow].create(g)
+            assert(final_sv.is_live(g))
+            assert(final_sv.attach_reclaim_counter(g, total_reclaimed.addr()))
+            let _ = final_sv.append(g, 42, |w2: WriteCtx| make_row(w2, 42, "stress-final-row")) ?? { assert(false); return }
+            final_sv.destroy(g)
+            assert_eq(total_reclaimed.count(), 1001)
+            assert_eq(g.active_owners(), 0)
+            assert_eq(g.active_nodes(), 0)
+        })
+        graph.destroy()
+    }
+}
