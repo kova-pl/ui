@@ -34,8 +34,7 @@ impl[J] DeferredArgCell[J] {
             ptr: unsafe { ptr.from_addr[*mut DeferredArgSlot[J]](slot.address()) },
         }
         unsafe {
-            (*cell.ptr).value = None
-            (*cell.ptr).present = false
+            *cell.ptr = DeferredArgSlot[J] { value: None, present: false }
         }
         return cell
     }
@@ -47,20 +46,23 @@ impl[J] DeferredArgCell[J] {
 
     @no_suspend
     fn take(self) -> Option[J] {
-        let empty: Option[J] = None
-        let value = unsafe { (*self.ptr).value.replace(move empty) }
-        unsafe { (*self.ptr).present = false }
-        return value
+        if !unsafe { (*self.ptr).present } {
+            return None
+        }
+        let DeferredArgSlot { value: move value, present: _ } = unsafe { *self.ptr }
+        unsafe {
+            *self.ptr = DeferredArgSlot[J] { value: None, present: false }
+        }
+        return move value
     }
 
     @no_suspend
     fn set(self, move value: J) -> Option[J] {
         let previous = self.take()
         unsafe {
-            (*self.ptr).value = Some(move value)
-            (*self.ptr).present = true
+            *self.ptr = DeferredArgSlot[J] { value: Some(move value), present: true }
         }
-        return previous
+        return move previous
     }
 
     @no_suspend
@@ -142,16 +144,35 @@ impl[T: Send] Refresh[T] {
         }
         let launcher: DeferredLauncher[T] = |tasks: TaskScope, replies: Channel[T]| -> bool {
             if !arg.is_some() { return false }
-            let Ok(move permit) = tasks.try_spawn_permit[(J, Channel[T])]() else { return false }
-            let Some(move job) = arg.take() else {
-                permit.drop()
+            let Ok(move permit) = tasks.try_spawn_permit[(Channel[J], Channel[T])]() else { return false }
+            permit.drop()
+            let handoff = Channel[J].new(1)
+            let Ok(move send_permit) = handoff.reserve() else {
+                handoff.destroy()
                 return false
             }
-            permit.spawn_with_permit(move || {
-                if let Some(move value) = job.run() {
-                    let _sent = replies.send(move value).is_ok()
+            let Some(move job) = arg.take() else {
+                send_permit.abort()
+                handoff.destroy()
+                return false
+            }
+            send_permit.send(move job)
+            let spawned = tasks.spawn(move || {
+                defer handoff.destroy()
+                if let Some(move job) = handoff.try_recv() {
+                    if let Some(move value) = job.run() {
+                        let _sent = replies.send(move value).is_ok()
+                    }
                 }
             })
+            if spawned.is_err() {
+                if let Some(move retry_job) = handoff.try_recv() {
+                    let prev = arg.set(move retry_job)
+                    if let Some(move old_job) = move prev {}
+                }
+                handoff.destroy()
+                return false
+            }
             return true
         }
         return RefreshTrigger[J, T] {
@@ -213,7 +234,11 @@ impl EventCtx {
     pub fn run_latest_refresh[J, T: Bindable + Send](self, trigger: RefreshTrigger[J, T], move job: J) -> bool {
         if trigger.target.host_closing.get() { return false }
         if self.get(trigger.target.state).is_none() { return false }
-        trigger.target.clear_pending_arg()
+        while trigger.target.pending_cleanup.get().is_some() {
+            trigger.target.clear_pending_arg()
+        }
+        if trigger.target.host_closing.get() { return false }
+        if self.get(trigger.target.state).is_none() { return false }
         let prev = trigger.arg.set(move job)
         if let Some(move old_job) = move prev {}
         if trigger.target.pending_launcher.get().is_none() {

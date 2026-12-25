@@ -4,7 +4,7 @@ import rt.atomic.{atomic_fetch_add_usize}
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
-import std.task.{TaskScope, monotonic_now_ns, is_canceled}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, is_canceled, cancel_current}
 import std.sync.{Channel, Completion}
 import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
@@ -74,6 +74,46 @@ impl OwnerJob for AltUniqueCount {
     type Output = i64
     @io
     fn run(move self) -> Option[i64] { return Some(self.number) }
+}
+
+@io
+fn spawn_unique_via_handoff(
+    tasks: TaskScope,
+    replies: Channel[i64],
+    move job: UniqueCount,
+    cancel_before_spawn: bool,
+) -> Result[void, UniqueCount] {
+    let Ok(move permit) = tasks.try_spawn_permit[(Channel[UniqueCount], Channel[i64])]() else {
+        return Err(move job)
+    }
+    permit.drop()
+    let handoff = Channel[UniqueCount].new(1)
+    let Ok(move send_permit) = handoff.reserve() else {
+        handoff.destroy()
+        return Err(move job)
+    }
+    send_permit.send(move job)
+    if cancel_before_spawn {
+        tasks.cancel()
+    }
+    let spawned = tasks.spawn(move || {
+        defer handoff.destroy()
+        if let Some(move work) = handoff.try_recv() {
+            if let Some(value) = work.run() {
+                let _sent = replies.send(value).is_ok()
+            }
+        }
+    })
+    if spawned.is_err() {
+        let Some(move retry_job) = handoff.try_recv() else {
+            handoff.destroy()
+            assert(false)
+            return Ok(void)
+        }
+        handoff.destroy()
+        return Err(move retry_job)
+    }
+    return Ok(void)
 }
 
 @io
@@ -286,9 +326,12 @@ fn launcher_failure_preserves_retryable_arg(write: WriteCtx) {
         let Ok(move permit) = tasks.try_spawn_permit[(Channel[i64], i64)]() else {
             return Err(value)
         }
-        permit.spawn_with_permit(move || {
+        permit.drop()
+        if tasks.spawn(move || {
             let _sent = replies.send(value).is_ok()
-        })
+        }).is_err() {
+            return Err(value)
+        }
         return Ok(void)
     })
 
@@ -370,15 +413,7 @@ fn unique_job_retry_and_cleanup_invariants(write: WriteCtx) {
             if n == 1 {
                 return Err(move job)
             }
-            let Ok(move permit) = tasks.try_spawn_permit[(UniqueCount, Channel[i64])]() else {
-                return Err(move job)
-            }
-            permit.spawn_with_permit(move || {
-                if let Some(value) = job.run() {
-                    let _sent = replies.send(value).is_ok()
-                }
-            })
-            return Ok(void)
+            return spawn_unique_via_handoff(tasks, replies, move job, false)
         },
     )
     assert(page.dispatch(|ctx: EventCtx| {
@@ -475,28 +510,26 @@ fn launcher_reentrant_submission_preserves_latest(write: WriteCtx) {
 
     // Case 1: Custom launcher synchronously enqueues a newer request on the SAME trigger
     // and returns Ok(void) after spawning the superseded job.
-    let self_trig_slot = UnsafeCell[Option[RefreshTrigger[UniqueCount, i64]]].new(None)
+    let self_submit_slot = UnsafeCell[Option[@no_suspend fn(EventCtx, i64) -> bool]].new(None)
     let reentrant_ok_trig = target.trigger_with_launcher[UniqueCount](
         |tasks: TaskScope, replies: Channel[i64], move job: UniqueCount| -> Result[void, UniqueCount] {
             let number = job.number
-            let Ok(move permit) = tasks.try_spawn_permit[(UniqueCount, Channel[i64])]() else {
-                return Err(move job)
+            if let Err(move retry_job) = spawn_unique_via_handoff(tasks, replies, move job, false) {
+                return Err(move retry_job)
             }
-            permit.spawn_with_permit(move || {
-                if let Some(value) = job.run() {
-                    let _sent = replies.send(value).is_ok()
-                }
-            })
             if number == 100 {
-                let Some(same_trig) = self_trig_slot.get() else { assert(false); return Ok(void) }
+                let Some(submit_same) = self_submit_slot.get() else { assert(false); return Ok(void) }
                 assert(page.dispatch(|ctx: EventCtx| {
-                    assert(ctx.run_latest_refresh(same_trig, UniqueCount { number: 200, drops: drops }))
+                    assert(submit_same(ctx, 200))
                 }))
             }
             return Ok(void)
         },
     )
-    self_trig_slot.set(Some(reentrant_ok_trig))
+    let submit_same: @no_suspend fn(EventCtx, i64) -> bool = |ctx: EventCtx, num: i64| -> bool {
+        return ctx.run_latest_refresh(reentrant_ok_trig, UniqueCount { number: num, drops: drops })
+    }
+    self_submit_slot.set(Some(submit_same))
 
     assert(page.dispatch(|ctx: EventCtx| {
         assert(ctx.run_latest_refresh(reentrant_ok_trig, UniqueCount { number: 100, drops: drops }))
@@ -660,6 +693,102 @@ fn rejected_submission_and_closed_scope_invariants(write: WriteCtx) {
     assert(jobs.shutdown(5000000000))
 }
 
+@io
+fn spawn_failure_preserves_unique_job_without_drop_leak(write: WriteCtx) {
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    // 1. Force tasks.spawn() itself to return Err(Canceled) AFTER handoff.reserve() +
+    //    send_permit.send(move job): the @unique job must be recovered with 0 drops,
+    //    stay queued for retry, and drop exactly once after the retry succeeds.
+    let mut jobs = RefreshHost[i64].new(1, 1)
+    defer jobs.destroy()
+    let page = UiScope.mount(write)
+    defer page.close()
+    let target = jobs.bind(page, 0)
+    let attempts = UnsafeCell[i64].new(0)
+    let cancel_once_trig = target.trigger_with_launcher[UniqueCount](
+        |tasks: TaskScope, replies: Channel[i64], move job: UniqueCount| -> Result[void, UniqueCount] {
+            let n = attempts.get() + 1
+            attempts.set(n)
+            return spawn_unique_via_handoff(tasks, replies, move job, n == 1)
+        },
+    )
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(cancel_once_trig, UniqueCount { number: 77, drops: drops }))
+    }))
+    assert_eq(jobs.frame(4), 0)
+    assert_eq(attempts.get(), 1)
+    assert_eq(jobs.queued(), 1)
+    assert(target.has_pending_submit())
+    assert_eq(jobs.pending(), 0)
+    assert_eq(atomic_fetch_add_usize(drops, 0), 0)
+
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    let mut applied = 0
+    while jobs.has_work() {
+        assert(!deadline.expired())
+        applied += jobs.frame(4)
+    }
+    assert_eq(attempts.get(), 2)
+    assert_eq(applied, 1)
+    assert_eq(jobs.queued(), 0)
+    assert(!target.has_pending_submit())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(target.state) ?? -1, 77)
+    }))
+    assert(jobs.shutdown(5000000000))
+
+    // 2. Default Refresh.trigger[UniqueCount]() under ambient task cancellation:
+    //    frame() must fail spawn without dropping or losing the queued @unique job,
+    //    and shutdown() must drop it exactly once with zero leaks.
+    let runner = TaskMgr.isolated(1, 1)
+    defer runner.destroy()
+    let finished = Completion.new()
+    defer finished.destroy()
+    assert(runner.spawn(move || {
+        let local_arena = ArenaMgr.new(ByteSize.b(262144))
+        defer local_arena.destroy()
+        with (mem: local_arena) {
+            let mut local_graph = ReactiveGraph.create()
+            local_graph.with_write(|local_write: WriteCtx| {
+                let mut local_jobs = RefreshHost[i64].new(1, 1)
+                defer local_jobs.destroy()
+                let local_page = UiScope.mount(local_write)
+                let local_target = local_jobs.bind(local_page, 0)
+                let local_trig = local_target.trigger[UniqueCount]()
+                assert(local_page.dispatch(|ctx: EventCtx| {
+                    assert(ctx.run_latest_refresh(local_trig, UniqueCount { number: 88, drops: drops }))
+                }))
+                assert_eq(local_jobs.queued(), 1)
+                assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+
+                cancel_current()
+                assert_eq(local_jobs.frame(4), 0)
+                assert_eq(local_jobs.queued(), 1)
+                assert(local_target.has_pending_submit())
+                assert_eq(local_jobs.pending(), 0)
+                assert_eq(atomic_fetch_add_usize(drops, 0), 1)
+
+                assert(local_jobs.shutdown(5000000000))
+                assert_eq(local_jobs.queued(), 0)
+                assert(!local_target.has_pending_submit())
+                assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+                local_page.close()
+                assert_eq(local_write.active_nodes(), 0)
+                assert_eq(local_write.active_owners(), 0)
+            })
+            local_graph.destroy()
+        }
+        finished.complete()
+    }).is_ok())
+    assert(finished.wait_deadline(deadline).is_ok())
+    assert(runner.join(deadline))
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
+}
+
 fn main() {
     let arena = ArenaMgr.new(ByteSize.b(1048576))
     defer arena.destroy()
@@ -674,6 +803,7 @@ fn main() {
             unique_job_retry_and_cleanup_invariants(write)
             launcher_reentrant_submission_preserves_latest(write)
             rejected_submission_and_closed_scope_invariants(write)
+            spawn_failure_preserves_unique_job_without_drop_leak(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
         })
