@@ -116,7 +116,7 @@ return clamp(0.5*(1.0-erfa(d/(sg*1.41421356))),0.0,1.0);
 fn eg(it:Inst,p:vec2f) -> vec4f{
 let gt=i32(it.params.w+0.5);
 let stop_count=u32(clamp(it.extra.w,0.0,16.0));
-if (stop_count>2u){
+if (gt!=0&&stop_count>2u){
 let start=u32(max(it.extra.z,0.0));
 var t=0.0;
 if (gt==1){
@@ -627,7 +627,7 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     shelfH = 0
     activeSlotsInFrame = 0
     overflowedThisFrame = false
-    for (const entry of slots) entry.active = false
+    slots.length = 0
     return frameGeneration
   }
 
@@ -636,6 +636,7 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     shelfX = 1
     shelfY = 1
     shelfH = 0
+    slots.length = 0
     return true
   }
 
@@ -647,12 +648,12 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     const ph = Math.min(size - 2, reqH)
     const truncated = pw < reqW || ph < reqH
     if (key != null) {
-      const cached = slots.find(entry => entry.key === key)
-      if (cached && cached.w >= pw && cached.h >= ph) {
-        cached.active = true
+      const cached = slots.find(
+        entry => entry.active && entry.frameGeneration === frameGeneration && entry.key === key && entry.w === pw && entry.h === ph
+      )
+      if (cached) {
         cached.lastUsed = ++lruTick
-        activeSlotsInFrame++
-        return { ...cached, uv: [cached.x / size, cached.y / size, (cached.x + pw) / size, (cached.y + ph) / size], w: pw, h: ph, truncated }
+        return { ...cached, reused: true }
       }
     }
     let x = shelfX
@@ -664,23 +665,9 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       nextShelfH = 0
     }
     if (y + ph + 1 > size) {
-      const reusable = slots
-        .filter(entry => !entry.active && entry.w >= pw && entry.h >= ph)
-        .sort((a, b) => a.lastUsed - b.lastUsed)[0]
-      if (!reusable) {
-        overflowCount++
-        overflowedThisFrame = true
-        return null
-      }
-      reusable.active = true
-      reusable.lastUsed = ++lruTick
-      reusable.key = key
-      reusable.w = pw
-      reusable.h = ph
-      reusable.truncated = truncated
-      evictionCount++
-      activeSlotsInFrame++
-      return { ...reusable, uv: [reusable.x / size, reusable.y / size, (reusable.x + pw) / size, (reusable.y + ph) / size] }
+      overflowCount++
+      overflowedThisFrame = true
+      return null
     }
     shelfX = x + pw + 1
     shelfY = y
@@ -692,6 +679,7 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       frameGeneration,
       key,
       active: true,
+      uploaded: false,
       lastUsed: ++lruTick,
       uv: [x / size, y / size, (x + pw) / size, (y + ph) / size],
     }
@@ -704,6 +692,9 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
     if (typeof Offscreen !== 'function') return { ok: false, slot: null }
     const slot = allocate(w, h, key)
     if (!slot) return { ok: false, slot: null, overflow: true, overflowCount }
+    if (slot.reused && slot.uploaded) {
+      return { ok: true, slot, offscreen: scratchCanvas, overflowCount, reused: true }
+    }
     if (!scratchCanvas || scratchCanvas.width < slot.w || scratchCanvas.height < slot.h) {
       if (!scratchCanvas) scratchCanvas = new Offscreen(slot.w, slot.h)
       else {
@@ -722,6 +713,13 @@ export function createZeroCopyVectorAtlas(device, env = globalThis, initialSize 
       { texture, origin: { x: slot.x, y: slot.y }, premultipliedAlpha: true },
       { width: slot.w, height: slot.h }
     )
+    slot.uploaded = true
+    if (key != null) {
+      const entry = slots.find(
+        e => e.active && e.frameGeneration === frameGeneration && e.key === key && e.x === slot.x && e.y === slot.y && e.w === slot.w && e.h === slot.h
+      )
+      if (entry) entry.uploaded = true
+    }
     uploads++
     return { ok: true, slot, offscreen: scratchCanvas, overflowCount }
   }
@@ -915,7 +913,7 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     Math.round(st.clip.w * dpr), Math.round(st.clip.h * dpr),
   ]
 
-  const resolvePaint = (isStroke) => {
+  const resolvePaint = (isStroke, includeStops = true) => {
     const grad = isStroke ? st.strokeGrad : st.fillGrad
     const base = isStroke ? st.strokeColor : st.fillColor
     if (!grad || !grad.stops.length) {
@@ -927,7 +925,7 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     const c1 = premultiplySrgb(...s1.color)
     let gradStart = 0
     let gradCount = 0
-    if (stops.length > 2) {
+    if (includeStops && stops.length > 2) {
       gradStart = gradientStops.length
       gradCount = stops.length
       for (const stop of stops) gradientStops.push({ offset: Math.max(0, Math.min(1, stop.offset)), color: premultiplySrgb(...stop.color) })
@@ -955,10 +953,32 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
     const mCopy = st.m.slice()
     const fillCss = rgbaToCss(st.fillColor)
     const strokeCss = rgbaToCss(st.strokeColor)
+    const activeGrad = isStroke ? st.strokeGrad : st.fillGrad
+    const gradCopy = activeGrad && activeGrad.stops?.length
+      ? {
+          ...activeGrad,
+          stops: activeGrad.stops.map(stop => ({ offset: stop.offset, color: stop.color.slice() })),
+        }
+      : null
     const sw = st.strokeWidth
     const hasCClip = st.hasComplexClip
     const cClipCmds = st.complexClipCmds
     const cClipRule = st.complexClipRule
+    const resolvePaintStyle = (ctx, grad, fallbackCss) => {
+      if (!grad || !grad.stops.length) return fallbackCss
+      const sorted = grad.stops.slice().sort((a, b) => a.offset - b.offset)
+      if (grad.type === 1 && typeof ctx.createLinearGradient === 'function') {
+        const g = ctx.createLinearGradient(grad.x0, grad.y0, grad.x1, grad.y1)
+        for (const stop of sorted) g.addColorStop(clamp01(stop.offset), rgbaToCss(stop.color))
+        return g
+      }
+      if (grad.type === 2 && typeof ctx.createRadialGradient === 'function') {
+        const g = ctx.createRadialGradient(grad.x0, grad.y0, grad.r0, grad.x1, grad.y1, grad.r1)
+        for (const stop of sorted) g.addColorStop(clamp01(stop.offset), rgbaToCss(stop.color))
+        return g
+      }
+      return rgbaToCss(sorted[0].color)
+    }
     const res = atlas.rasterizeAndUpload(pw, ph, (ctx) => {
       ctx.save()
       ctx.translate(-px, -py)
@@ -970,11 +990,11 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
       ctx.transform(mCopy[0], mCopy[1], mCopy[2], mCopy[3], mCopy[4], mCopy[5])
       replayPathCmdsOn2d(ctx, cmdsCopy)
       if (isStroke) {
-        ctx.strokeStyle = strokeCss
+        ctx.strokeStyle = resolvePaintStyle(ctx, gradCopy, strokeCss)
         ctx.lineWidth = sw
         ctx.stroke()
       } else {
-        ctx.fillStyle = fillCss
+        ctx.fillStyle = resolvePaintStyle(ctx, gradCopy, fillCss)
         ctx.fill(rule)
       }
       ctx.restore()
@@ -1106,11 +1126,11 @@ export function buildSdfInstancesFromTape(ops, viewportW, viewportH, dpr, atlas 
         if (st.strokeWidth <= 0) break
         if (pathIsSimpleRect && isAxisAligned(st.m) && !st.hasComplexClip) {
           const r = mapRectPx(pathIsSimpleRect.x, pathIsSimpleRect.y, pathIsSimpleRect.w, pathIsSimpleRect.h, pathIsSimpleRect.r, pathIsSimpleRect.radii)
-          const p = resolvePaint(true)
+          const p = resolvePaint(true, false)
           const sc = Math.max(Math.abs(st.m[0]), Math.abs(st.m[3]))
           pushInst(
             [r.x, r.y, r.w, r.h], clipPx(), Z4, p.c0,
-            [r.r, st.strokeWidth * sc * dpr, 0, 0], Z4, Z4, [0, st.maskOpacity, p.gradStart, p.gradCount], r.radii
+            [r.r, st.strokeWidth * sc * dpr, 0, 0], Z4, Z4, [0, st.maskOpacity, 0, 0], r.radii
           )
         } else {
           emitComplexPathViaAtlas(true, 'nonzero')
@@ -1598,6 +1618,7 @@ export function replayTapeCanvas2d(ctx, ops, widthPx, heightPx, dpr, damageRects
           break
         }
         case OP_STROKE: {
+          if (st.strokeWidth <= 0) break
           if (st.strokeGrad) activeCtx.strokeStyle = applyGrad(activeCtx, st.strokeGrad)
           replayPathCmdsOn2d(activeCtx, pathCmds)
           activeCtx.stroke()
@@ -1702,24 +1723,63 @@ export function createWebSurfaceManager(options = {}) {
   const clampPx = (v, d, l) => Math.max(1, Math.min(l, snapPhysicalPx(v, d)))
   const isPosDims = (w, h, d) => fin(w) && fin(h) && fin(d) && w > 0 && h > 0 && d > 0
   const isPipeCurrent = (pipe, ep) => !disposed && !!pipe && ep === gpuEpoch && resolvedGpuPipe === pipe && lastDevice === pipe.device
-  const isTxCurrent = (tx, pipe = null) => !disposed && !!tx && tx.e === gpuEpoch && activeRecoveryTx === tx && (!pipe || (tx.p === pipe && isPipeCurrent(pipe, tx.e)))
+  const isTxCurrent = (tx, pipe = null) => {
+    if (disposed || !tx || tx.e !== gpuEpoch) return false
+    if (tx.reuseExisting) {
+      const targetPipe = pipe ?? tx.p
+      return !activeRecoveryTx && tx.p === targetPipe && isPipeCurrent(targetPipe, tx.e)
+    }
+    return activeRecoveryTx === tx && (!pipe || (tx.p === pipe && isPipeCurrent(pipe, tx.e)))
+  }
+  const canJoinRecoveryTx = (tx, slotId = null) => !disposed && !!tx && activeRecoveryTx === tx && tx.e === gpuEpoch && !tx.done && !tx.failed && (slotId == null || !tx.g.has(slotId))
+
+  function markRecoveryTxFailed(tx) {
+    if (!tx) return
+    tx.failed = true
+    if (tx.pending === 0) {
+      tx.done = true
+      if (activeRecoveryTx === tx) activeRecoveryTx = null
+    }
+  }
+
+  function finishSurfaceRecoveryTx(tx, failed = false) {
+    if (!tx) return
+    if (failed) tx.failed = true
+    if (tx.pending > 0) tx.pending--
+    if (tx.pending === 0) {
+      tx.done = true
+      if (activeRecoveryTx === tx) activeRecoveryTx = null
+    }
+  }
 
   function acquireGpuStage(check, tx = null) {
     const dp = (async () => {
-      if (disposed || !env?.navigator?.gpu) return null
+      if (disposed || !env?.navigator?.gpu) {
+        markRecoveryTxFailed(tx)
+        return null
+      }
       let dev = null
       try { dev = await getSharedGpuDevice(env) } catch {}
-      if (!dev || !check()) return null
+      if (!dev || !check()) {
+        markRecoveryTxFailed(tx)
+        return null
+      }
       lastDevice = dev
       if (tx) tx.d = dev
       return dev
     })()
     const pr = (async () => {
       const dev = await dp
-      if (!dev || !check() || lastDevice !== dev) return null
+      if (!dev || !check() || lastDevice !== dev) {
+        markRecoveryTxFailed(tx)
+        return null
+      }
       let pipe = null
       try { pipe = await prewarmWebGpuSdfPipeline(env, dev) } catch {}
-      if (!pipe || !check() || lastDevice !== dev) return null
+      if (!pipe || !check() || lastDevice !== dev) {
+        markRecoveryTxFailed(tx)
+        return null
+      }
       resolvedGpuPipe = pipe
       if (tx) { tx.p = pipe; sharedGpuReady = Promise.resolve(pipe) }
       return pipe
@@ -1748,7 +1808,7 @@ export function createWebSurfaceManager(options = {}) {
     resetSharedGpuDevice(failedDevice ?? lastDevice)
     sharedGpuReady = resolvedGpuPipe = null
     if (!failedDevice || lastDevice === failedDevice) lastDevice = null
-    const tx = { e: gpuEpoch, d: null, p: null, g: new Set() }
+    const tx = { e: gpuEpoch, d: null, p: null, g: new Set(), pending: 0, done: false, failed: false }
     activeRecoveryTx = tx
     const st = acquireGpuStage(() => isTxCurrent(tx), tx)
     tx.dp = st.dp
@@ -1770,7 +1830,7 @@ export function createWebSurfaceManager(options = {}) {
         s => s.phase !== Phase.Destroyed && s.gpu?.device === lostDev
       )
       const auto = options.autoRecover !== false
-      const joinTx = auto && activeRecoveryTx && activeRecoveryTx.e === gpuEpoch ? activeRecoveryTx : null
+      const joinTx = auto && canJoinRecoveryTx(activeRecoveryTx) ? activeRecoveryTx : null
       for (const s of stale) {
         if (auto) {
           beginSurfaceRecovery(s.handle, joinTx)?.promise.catch(() => {})
@@ -1946,6 +2006,7 @@ export function createWebSurfaceManager(options = {}) {
         atlas, bindGroup,
         ...backing,
       }
+      s.lastGpuDevice = device
       s.ctx2d = null
       s.backend = Backend.WebGpuSdfPrimary
       return true
@@ -1971,7 +2032,7 @@ export function createWebSurfaceManager(options = {}) {
       phase: Phase.Created, backend: Backend.Unavailable,
       logicalW, logicalH, dpr,
       pixelWidth: snapPhysicalPx(logicalW, dpr), pixelHeight: snapPhysicalPx(logicalH, dpr),
-      resizeEpoch: 0, needsFullRepaint: true, gpu: null, ctx2d: null, customLayers: [],
+      resizeEpoch: 0, needsFullRepaint: true, gpu: null, lastGpuDevice: null, ctx2d: null, customLayers: [],
       pendingOps: null, pendingDamage: null, pendingScrollBlit: null, lastOps: null, lastInstances: [],
       ringOriginYPx: 0, ringBandY0Px: 0, ringBandY1Px: 0,
       monoGridInstances: [], monoGridRowCache: new Map(), monoGridMeta: null,
@@ -2032,6 +2093,7 @@ export function createWebSurfaceManager(options = {}) {
 
   function releaseSurfaceGpu(s) {
     if (!s.gpu) return
+    if (s.gpu.device) s.lastGpuDevice = s.gpu.device
     try { s.gpu.context?.unconfigure?.() } catch {}
     safeDestroy(s.gpu.globalsBuffer)
     safeDestroy(s.gpu.instanceBuffer)
@@ -2066,71 +2128,83 @@ export function createWebSurfaceManager(options = {}) {
   async function completeSurfaceRecoveryAsync(s, targetGen, tx) {
     const recErr = (code) => ({ ok: false, code, handle: 0n })
     const stillValid = (pipe = null) => isSurfaceCurrent(s, targetGen) && (!tx || isTxCurrent(tx, pipe))
-    let bound = false
-    if (tx) {
-      const device = await tx.dp
-      if (!stillValid()) return recErr(WEB_PAL_ERR_STALE_HANDLE)
-      const pipe = device ? await tx.pr : null
-      if (!stillValid()) return recErr(WEB_PAL_ERR_STALE_HANDLE)
-      if (pipe && isTxCurrent(tx, pipe)) {
-        const rebuiltLayers = []
-        for (const layer of s.customLayers.slice()) {
-          let gpuLayer = null
-          try {
-            gpuLayer = await createCustomShaderLayer(pipe.device, pipe.format, layer.source, layer.uniforms, env)
-          } catch {
+    let txFailed = false
+    try {
+      let bound = false
+      if (tx) {
+        const device = await tx.dp
+        if (!isSurfaceCurrent(s, targetGen)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+        if (!isTxCurrent(tx)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+        const pipe = device ? await tx.pr : null
+        if (!isSurfaceCurrent(s, targetGen)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+        if (!isTxCurrent(tx)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+        if (!pipe) txFailed = true
+        if (pipe && isTxCurrent(tx, pipe)) {
+          const rebuiltLayers = []
+          for (const layer of s.customLayers.slice()) {
+            let gpuLayer = null
+            try {
+              gpuLayer = await createCustomShaderLayer(pipe.device, pipe.format, layer.source, layer.uniforms, env)
+            } catch {
+              destroyRebuiltLayers(rebuiltLayers)
+              return recErr(stillValid(pipe) ? WEB_PAL_ERR_DEVICE_LOST : WEB_PAL_ERR_STALE_HANDLE)
+            }
+            if (!stillValid(pipe)) {
+              safeDestroy(gpuLayer)
+              destroyRebuiltLayers(rebuiltLayers)
+              return recErr(WEB_PAL_ERR_STALE_HANDLE)
+            }
+            rebuiltLayers.push({ layer, gpuLayer })
+          }
+          if (stillValid(pipe) && (bound = bindGpuResourcesToSurface(s, pipe, tx.e))) {
+            for (const item of rebuiltLayers) {
+              if (s.customLayers.includes(item.layer)) item.layer.gpuLayer = item.gpuLayer
+              else safeDestroy(item.gpuLayer)
+            }
+          } else {
             destroyRebuiltLayers(rebuiltLayers)
-            return recErr(stillValid(pipe) ? WEB_PAL_ERR_DEVICE_LOST : WEB_PAL_ERR_STALE_HANDLE)
+            if (!stillValid(pipe)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
           }
-          if (!stillValid(pipe)) {
-            safeDestroy(gpuLayer)
-            destroyRebuiltLayers(rebuiltLayers)
-            return recErr(WEB_PAL_ERR_STALE_HANDLE)
-          }
-          rebuiltLayers.push({ layer, gpuLayer })
-        }
-        if (stillValid(pipe) && (bound = bindGpuResourcesToSurface(s, pipe, tx.e))) {
-          for (const item of rebuiltLayers) {
-            if (s.customLayers.includes(item.layer)) item.layer.gpuLayer = item.gpuLayer
-            else safeDestroy(item.gpuLayer)
-          }
-        } else {
-          destroyRebuiltLayers(rebuiltLayers)
-          if (!stillValid(pipe)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
         }
       }
-    }
-    if (!stillValid()) return recErr(WEB_PAL_ERR_STALE_HANDLE)
-    if (!bound) bound = bindCanvas2dToSurface(s)
-    if (!bound) return recErr(WEB_PAL_ERR_DEVICE_LOST)
+      if (!isSurfaceCurrent(s, targetGen)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+      if (tx && !isTxCurrent(tx)) return recErr(WEB_PAL_ERR_STALE_HANDLE)
+      if (!bound) bound = bindCanvas2dToSurface(s)
+      if (!bound) return recErr(WEB_PAL_ERR_DEVICE_LOST)
 
-    applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
-    s.phase = Phase.Active
+      applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
+      s.phase = Phase.Active
 
-    // Replay last retained tape with full damage within 1 frame (zero black screen)
-    let recoveryReceipt = null
-    if (s.lastOps) {
-      s.pendingOps = s.lastOps
-      s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
-      recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
-      if (recoveryReceipt.code === WEB_PAL_ERR_DEVICE_LOST) {
-        if (bindCanvas2dToSurface(s)) {
-          applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
-          s.phase = Phase.Active
-          s.pendingOps = s.lastOps
-          s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
-          recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
+      // Replay last retained tape with full damage within 1 frame (zero black screen)
+      let recoveryReceipt = null
+      if (s.lastOps) {
+        s.pendingOps = s.lastOps
+        s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
+        recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
+        if (recoveryReceipt.code === WEB_PAL_ERR_DEVICE_LOST) {
+          if (bindCanvas2dToSurface(s)) {
+            applyBackingSize(s, s.logicalW, s.logicalH, s.dpr)
+            s.phase = Phase.Active
+            s.pendingOps = s.lastOps
+            s.pendingDamage = [{ x: 0, y: 0, w: s.pixelWidth, h: s.pixelHeight }]
+            recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch), null, null, true)
+          }
+        }
+        if (recoveryReceipt.status !== Present.Presented) {
+          const recoveryCode = recoveryReceipt.code ?? WEB_PAL_ERR_DEVICE_LOST
+          s.needsFullRepaint = true
+          if (recoveryCode !== WEB_PAL_ERR_EXCEEDS_LIMIT) {
+            s.phase = Phase.DeviceLost
+            if (recoveryCode === WEB_PAL_ERR_DEVICE_LOST) txFailed = true
+          }
+          return recErr(recoveryCode)
         }
       }
-      if (recoveryReceipt.status !== Present.Presented) {
-        const recoveryCode = recoveryReceipt.code ?? WEB_PAL_ERR_DEVICE_LOST
-        s.needsFullRepaint = true
-        if (recoveryCode !== WEB_PAL_ERR_EXCEEDS_LIMIT) s.phase = Phase.DeviceLost
-        return recErr(recoveryCode)
-      }
+      s.stats.recoveries++
+      return { ok: true, code: WEB_PAL_OK, handle: s.handle, phase: s.phase, receipt: recoveryReceipt }
+    } finally {
+      finishSurfaceRecoveryTx(tx, txFailed)
     }
-    s.stats.recoveries++
-    return { ok: true, code: WEB_PAL_OK, handle: s.handle, phase: s.phase, receipt: recoveryReceipt }
   }
 
   function beginSurfaceRecovery(handle, sharedTx = null) {
@@ -2138,6 +2212,7 @@ export function createWebSurfaceManager(options = {}) {
     const s = lookupSurface(handle)
     if (!s) return null
     const prevDev = s.gpu?.device ?? null
+    const lostDev = prevDev ?? s.lastGpuDevice ?? null
     s.phase = Phase.DeviceLost
     releaseSurfaceGpu(s)
     s.generation++
@@ -2148,16 +2223,37 @@ export function createWebSurfaceManager(options = {}) {
     let tx = null
     const canUseGpu = s.preferredBackend !== Backend.Canvas2dFallback && !s.ctx2d && !!env?.navigator?.gpu
     if (canUseGpu) {
-      if (sharedTx) {
+      if (canJoinRecoveryTx(sharedTx, s.slotId)) {
         tx = sharedTx
-      } else if (activeRecoveryTx && activeRecoveryTx.e === gpuEpoch && !activeRecoveryTx.g.has(s.slotId)) {
+      } else if (canJoinRecoveryTx(activeRecoveryTx, s.slotId)) {
         tx = activeRecoveryTx
+      } else if (
+        !activeRecoveryTx &&
+        isPipeCurrent(resolvedGpuPipe, gpuEpoch) &&
+        lostDev &&
+        resolvedGpuPipe.device !== lostDev &&
+        !handledLostDevices.has(resolvedGpuPipe.device)
+      ) {
+        const readyPipe = resolvedGpuPipe
+        tx = {
+          e: gpuEpoch,
+          d: readyPipe.device,
+          p: readyPipe,
+          g: new Set(),
+          pending: 0,
+          done: false,
+          failed: false,
+          reuseExisting: true,
+          dp: Promise.resolve(readyPipe.device),
+          pr: Promise.resolve(readyPipe),
+        }
       } else {
         const reuseEpoch = !activeRecoveryTx && unrecoveredLossEpoch === gpuEpoch
-        tx = startManagerRecoveryTransaction(prevDev ?? lastDevice, reuseEpoch)
+        tx = startManagerRecoveryTransaction(prevDev ?? lastDevice ?? lostDev, reuseEpoch)
       }
-      if (prevDev) handledLostDevices.add(prevDev)
+      if (lostDev) handledLostDevices.add(lostDev)
       tx.g.add(s.slotId)
+      tx.pending++
     }
     const promise = completeSurfaceRecoveryAsync(s, targetGen, tx)
     return { handle: nextHandle, promise, tx }
@@ -2169,16 +2265,53 @@ export function createWebSurfaceManager(options = {}) {
     return tx.promise
   }
 
-  async function replayGpuOffscreenReadback(
-    rgbaPtr, width, height, stride, tapePtr, tapeLen,
+  function snapshotOffscreenReplayInput(
+    width, height, stride, tapePtr, tapeLen,
     slotsPtr = 0, slotCount = 0, clipPtr = 0, clipCount = 0, clearClips = true,
   ) {
-    if (!memBridge || !env?.navigator?.gpu || !resolvedGpuPipe ||
-        !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
-        !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0) {
+    if (!memBridge || !env?.navigator?.gpu || !resolvedGpuPipe || typeof env.OffscreenCanvas !== 'function') {
+      return { ok: false, code: WEB_PAL_ERR_UNSUPPORTED, input: null }
+    }
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
+        !Number.isInteger(stride) || stride < width * 4 || !Number.isInteger(tapeLen) || tapeLen <= 0 ||
+        !isNonNegInt(slotCount) || !isNonNegInt(clipCount)) {
+      return { ok: false, code: WEB_PAL_ERR_INVALID_ARG, input: null }
+    }
+    const tapeCopy = memBridge.readBytesCopy(tapePtr, tapeLen)
+    if (!tapeCopy.ok) return { ok: false, code: tapeCopy.code, input: null }
+    const slotsCopy = slotCount > 0 ? memBridge.readF32ArrayCopy(slotsPtr, slotCount) : { ok: true, values: null }
+    if (!slotsCopy.ok) return { ok: false, code: slotsCopy.code, input: null }
+    const clipsCopy = clipCount > 0 ? memBridge.readF32ArrayCopy(clipPtr, clipCount * 4) : { ok: true, values: null }
+    if (!clipsCopy.ok) return { ok: false, code: clipsCopy.code, input: null }
+    if (slotCount > 0 || clipCount > 0 || clearClips === false || clearClips === 0) {
+      return { ok: false, code: WEB_PAL_ERR_UNSUPPORTED, input: null }
+    }
+    return {
+      ok: true,
+      code: WEB_PAL_OK,
+      input: {
+        width,
+        height,
+        stride,
+        tapeBytes: tapeCopy.bytes,
+        slots: slotsCopy.values,
+        clipRects: clipsCopy.values,
+        clearClips: Boolean(clearClips),
+      },
+    }
+  }
+
+  async function replayGpuOffscreenReadback(input) {
+    if (!input || !env?.navigator?.gpu || !resolvedGpuPipe) {
       return { ok: false, rgba: null }
     }
-    if (clipCount > 0 || clearClips === false) return { ok: false, rgba: null }
+    const { width, height, tapeBytes, slots, clipRects, clearClips } = input
+    if (!(tapeBytes instanceof Uint8Array) || tapeBytes.byteLength === 0) {
+      return { ok: false, rgba: null }
+    }
+    if ((slots && slots.length > 0) || (clipRects && clipRects.length > 0) || !clearClips) {
+      return { ok: false, rgba: null }
+    }
     const Canvas = env.OffscreenCanvas
     if (typeof Canvas !== 'function') return { ok: false, rgba: null }
     let handle = 0n
@@ -2190,12 +2323,8 @@ export function createWebSurfaceManager(options = {}) {
       })
       if (!created?.ok || !created.handle) return { ok: false, rgba: null }
       handle = created.handle
-      const slots = slotCount > 0 ? memBridge.readF32ArrayCopy(slotsPtr, slotCount) : { ok: true, values: null }
-      if (!slots.ok) return { ok: false, rgba: null }
-      const tapeBytes = memBridge.readBytesCopy(tapePtr, tapeLen)
-      if (!tapeBytes.ok) return { ok: false, rgba: null }
       const { decodeOffscreenRtp2 } = await import('./kova-ui-offscreen.mjs')
-      const tapeOps = decodeOffscreenRtp2(tapeBytes.bytes)
+      const tapeOps = decodeOffscreenRtp2(tapeBytes)
       if (!tapeOps) return { ok: false, rgba: null }
       const surface = lookupSurface(handle)
       if (!surface?.gpu || surface.backend !== Backend.WebGpuSdfPrimary) return { ok: false, rgba: null }
@@ -2222,13 +2351,6 @@ export function createWebSurfaceManager(options = {}) {
       packed.set(rec.rgba.subarray(y * rec.width * 4, (y + 1) * rec.width * 4), y * rec.stride)
     }
     return memBridge.writeBytes(rec.rgbaPtr, packed, packed.byteLength).ok
-  }
-
-  async function replayGpuOffscreenRgba(...args) {
-    const result = await replayGpuOffscreenReadback(...args)
-    return result.ok && copyOffscreenReadback({
-      rgbaPtr: args[0], width: args[1], height: args[2], stride: args[3], rgba: result.rgba,
-    })
   }
 
   async function replayGpuOffscreenRgbaViaTicket(...args) {
@@ -2770,20 +2892,31 @@ export function createWebSurfaceManager(options = {}) {
       replayGpuOffscreenRgbaViaTicket(...args).catch(() => {})
       return WEB_PAL_PENDING
     },
-    web_pal_gpu_offscreen_replay_rgba_ticket: (...args) => {
+    web_pal_gpu_offscreen_replay_rgba_ticket: (
+      rgbaPtr, width, height, stride, tapePtr, tapeLen,
+      slotsPtr = 0, slotCount = 0, clipPtr = 0, clipCount = 0, clearClips = true,
+    ) => {
       if (disposed) return 0
+      const snap = snapshotOffscreenReplayInput(
+        width, height, stride, tapePtr, tapeLen,
+        slotsPtr, slotCount, clipPtr, clipCount, clearClips,
+      )
       const ticket = nextOffscreenTicket++
       const rec = {
-        status: WEB_PAL_PENDING,
-        rgbaPtr: args[0], width: args[1], height: args[2], stride: args[3], rgba: null,
+        status: snap.ok ? WEB_PAL_PENDING : snap.code,
+        rgbaPtr, width, height, stride, rgba: null,
       }
       offscreenTickets.set(ticket, rec)
-      replayGpuOffscreenReadback(...args).then(result => {
-        rec.rgba = result.rgba
-        rec.status = result.ok ? WEB_PAL_OK : WEB_PAL_ERR_INVALID_ARG
-      }).catch(() => {
-        rec.status = WEB_PAL_ERR_INVALID_ARG
-      })
+      if (snap.ok) {
+        replayGpuOffscreenReadback(snap.input).then(result => {
+          if (disposed || offscreenTickets.get(ticket) !== rec) return
+          rec.rgba = result.rgba
+          rec.status = result.ok ? WEB_PAL_OK : WEB_PAL_ERR_INVALID_ARG
+        }).catch(() => {
+          if (disposed || offscreenTickets.get(ticket) !== rec) return
+          rec.status = WEB_PAL_ERR_INVALID_ARG
+        })
+      }
       return ticket
     },
     web_pal_gpu_offscreen_poll: (ticket) => {
