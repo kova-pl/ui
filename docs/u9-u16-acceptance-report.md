@@ -1,9 +1,9 @@
-# Keel UI Field-Reactive & Incremental Verification Acceptance Report (U9–U16)
+# Kova UI Field-Reactive & Incremental Verification Acceptance Report (U9–U16)
 
 - **Branch**: `feat/u9-u16-field-reactive` (diff base `248c3bc`)
 - **Dual Compilers Verified**:
   - Locked u18 SDK (`--sanitize=mem`, leak & memory safety checked): `/tmp/u18root/clean/bin/kova` (`0.5.1-dev-u18`)
-  - M15 Stage-3 self-hosted compiler: `/Users/jihuayu/code/keel-wt-m15-perf/build/kova-stage3`
+  - M15 Stage-3 self-hosted compiler: `kova-stage3` (local M15 build)
 - **Stack Limit**: `ulimit -Ss 32768`
 - **Redline Audit (`x/ui` diff since `248c3bc` + strict U9–U16 target audit)**: **0 violations (`PASS`)**
 - **Package & Desktop SDK Closure**: **181/181** package sources (`156` entries + fixtures) `PASS`; **120** Desktop SDK install entries verified `PASS`
@@ -31,7 +31,7 @@
 
 ## 2. Independent Blind Business-App Dogfood (U16)
 
-Built a realistic pure-safe-Kova **Issue & Release Triage Workbench** using strictly public `keel-ui` APIs (0 raw pointers, 0 `unsafe`, 0 single-element `Vec`/`BoundedVec` cells, 0 diagnostic suppressions):
+Built a realistic pure-safe-Kova **Issue & Release Triage Workbench** using strictly public `kova-ui` APIs (0 raw pointers, 0 `unsafe`, 0 single-element `Vec`/`BoundedVec` cells, 0 diagnostic suppressions):
 
 - **Application**: [`examples/dogfood_u16_workspace.kova`](../examples/dogfood_u16_workspace.kova)
 - **Companion Edge-Case Harness**: [`tests/pure_kova/test_dogfood_u16_workspace.kova`](../tests/pure_kova/test_dogfood_u16_workspace.kova)

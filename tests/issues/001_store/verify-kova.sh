@@ -27,11 +27,10 @@ if [[ -z "$runtime" ]]; then
     fi
 fi
 
-# Stage-1 kova resolves imported modules by their .keel filenames. Preserve
-# the source bytes under that suffix in the temporary import tree.
+# Stage the UI sources under the .kova suffix recognized by the SDK compiler.
 while IFS= read -r -d '' source; do
     relative="${source#"$repo_root"/}"
-    module="$staging/${relative%.kova}.keel"
+    module="$staging/$relative"
     mkdir -p "$(dirname "$module")"
     cp "$source" "$module"
 done < <(find "$repo_root/x/ui" -type f -name '*.kova' -print0)
