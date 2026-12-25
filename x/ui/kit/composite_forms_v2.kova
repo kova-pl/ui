@@ -33,9 +33,9 @@ import x.ui.kit.v2_components.{
     fixed_box_style,
     row_style,
 }
+import x.infra.layout.contract.{LayoutBoxC}
 import x.ui.layout.layout_contract.{
     LayoutAlign,
-    LayoutBoxC,
     LayoutDisplay,
     LayoutFlexDir,
     LayoutSnapshot,
@@ -1903,9 +1903,11 @@ pub struct FormFieldSnapshot {
 
 struct FormFieldState {
     name: String,
+    initial_value: String,
     value: String,
     touched: bool = false,
     dirty: bool = false,
+    sync_validated: bool = false,
     status: FormValidationStatus = FormValidationStatus.Pristine,
     in_flight_async: bool = false,
     sync_error: String = "",
@@ -1935,6 +1937,7 @@ pub struct FormValidator {
     pub form_async_error: String = "",
     pub form_validating: bool = false,
     form_validated_once: bool = false,
+    form_rules_evaluated: bool = false,
     fields: Vec[FormFieldState],
     field_rules: Vec[FieldSyncRuleEntry],
     form_rules: Vec[FormSyncRuleEntry],
@@ -1965,6 +1968,7 @@ impl FormValidator {
             form_async_error: "",
             form_validating: false,
             form_validated_once: false,
+            form_rules_evaluated: false,
             fields: Vec[FormFieldState].new(),
             field_rules: Vec[FieldSyncRuleEntry].new(),
             form_rules: Vec[FormSyncRuleEntry].new(),
@@ -1981,17 +1985,27 @@ impl FormValidator {
         if self.find_field_index(name) >= 0 {
             return Err("duplicate form field")
         }
+        let valid_val = match rt.get_signal(self.is_valid_sig) {
+            Ok(v) => v,
+            Err(e) => { return Err(state_err_msg(e)) },
+        }
+        if valid_val.as_bool().is_none() {
+            return Err(state_err_msg(StateError.InvalidArgument))
+        }
         let res_id = match tracker.create_resource(mut rt, self.form_key + ":field:" + name) {
             Ok(id) => id,
             Err(e) => { return Err(resource_err_msg(e)) },
         }
         let err_sig = rt.create_signal_text("")
         let idx = self.fields.len()
+        let prev_form_rules_evaluated = self.form_rules_evaluated
         self.fields.push(FormFieldState {
             name: name,
+            initial_value: initial_value,
             value: initial_value,
             touched: false,
             dirty: false,
+            sync_validated: false,
             status: FormValidationStatus.Pristine,
             in_flight_async: false,
             sync_error: "",
@@ -1999,6 +2013,16 @@ impl FormValidator {
             resource_id: res_id,
             error_sig: err_sig,
         })
+        if self.form_rules.len() > 0 {
+            self.form_rules_evaluated = false
+        }
+        if let Err(e) = rt.set_signal_bool(self.is_valid_sig, self.is_form_valid()) {
+            let _ = self.fields.pop()
+            self.form_rules_evaluated = prev_form_rules_evaluated
+            let _ = tracker.dispose_resource(mut rt, res_id).is_ok()
+            let _ = rt.dispose_signal(err_sig).is_ok()
+            return Err(state_err_msg(e))
+        }
         return Ok(idx)
     }
 
@@ -2011,6 +2035,15 @@ impl FormValidator {
             field_name: field_name,
             check: check,
         })
+        let idx = self.find_field_index(field_name)
+        if idx >= 0 {
+            let mut f = self.fields.index_get(idx)
+            f.sync_validated = false
+            if !f.in_flight_async && f.status.equals(FormValidationStatus.Valid) {
+                f.status = FormValidationStatus.Pristine
+            }
+            let _ = self.fields.set(idx, f)
+        }
     }
 
     pub fn add_form_rule(
@@ -2022,6 +2055,7 @@ impl FormValidator {
             rule_name: rule_name,
             check: check,
         })
+        self.form_rules_evaluated = false
     }
 
     /// Updates a field's value, cancels any stale in-flight async validation on
@@ -2039,43 +2073,58 @@ impl FormValidator {
         if idx < 0 {
             return Err("unknown form field")
         }
-        let mut f = self.fields.index_get(idx)
-        f.value = value
-        f.touched = true
-        f.dirty = true
-        f.in_flight_async = false
-        f.async_error = ""
-        let res_id = f.resource_id
-        let _ = self.fields.set(idx, f)
-
+        let f_snap = self.fields.index_get(idx)
+        let res_id = f_snap.resource_id
+        let err_sig = f_snap.error_sig
+        let field_res_sig = match tracker.resource_signal(res_id) {
+            Ok(sig) => sig,
+            Err(e) => { return Err(resource_err_msg(e)) },
+        }
+        let form_res_sig = match tracker.resource_signal(self.form_resource_id) {
+            Ok(sig) => sig,
+            Err(e) => { return Err(resource_err_msg(e)) },
+        }
+        if let Err(_) = rt.get_signal_u64(field_res_sig) {
+            return Err(resource_err_msg(ResourceError.SignalError))
+        }
+        if let Err(_) = rt.get_signal_u64(form_res_sig) {
+            return Err(resource_err_msg(ResourceError.SignalError))
+        }
+        self.validate_field_update_signals(rt, err_sig)?
         if let Err(e) = tracker.cancel(mut rt, res_id) {
             return Err(resource_err_msg(e))
         }
         if let Err(e) = tracker.cancel(mut rt, self.form_resource_id) {
             return Err(resource_err_msg(e))
         }
+
+        let mut f = self.fields.index_get(idx)
+        f.value = value
+        f.touched = true
+        f.dirty = value != f.initial_value
+        f.in_flight_async = false
+        f.async_error = ""
+        let _ = self.fields.set(idx, f)
         self.form_async_error = ""
         self.form_validating = false
+        self.form_rules_evaluated = false
 
-        let field_ok = self.validate_field_sync(mut rt, field_name)?
-        if self.form_rules.len() > 0 && (self.form_validated_once || byte_len(self.form_sync_error) > 0 || self.all_fields_dirty()) {
+        let field_ok = self.validate_field_sync_only(mut rt, idx)?
+        if self.form_rules.len() > 0 && (self.form_validated_once || byte_len(self.form_sync_error) > 0 || self.all_fields_touched()) {
             self.recompute_form_rules_sync()
-            self.refresh_summary_signals(mut rt)?
         }
+        self.refresh_summary_signals(mut rt)?
         return Ok(field_ok)
     }
 
     @io
-    pub fn validate_field_sync(
+    fn validate_field_sync_only(
         mut self,
         mut rt: StateRuntime,
-        field_name: String,
+        idx: i64,
     ) -> Result[bool, String] {
-        let idx = self.find_field_index(field_name)
-        if idx < 0 {
-            return Err("unknown form field")
-        }
         let mut f = self.fields.index_get(idx)
+        let field_name = f.name
         let mut err_msg = ""
         let mut r: i64 = 0
         while r < self.field_rules.len() {
@@ -2090,6 +2139,7 @@ impl FormValidator {
             r += 1
         }
         f.sync_error = err_msg
+        f.sync_validated = true
         let combined = effective_field_error(f)
         f.status = if byte_len(combined) > 0 {
             FormValidationStatus.Invalid
@@ -2103,16 +2153,29 @@ impl FormValidator {
         if let Err(e) = rt.set_signal_text(err_sig, combined) {
             return Err(state_err_msg(e))
         }
-        self.refresh_summary_signals(mut rt)?
         return Ok(byte_len(combined) == 0)
+    }
+
+    @io
+    pub fn validate_field_sync(
+        mut self,
+        mut rt: StateRuntime,
+        field_name: String,
+    ) -> Result[bool, String] {
+        let idx = self.find_field_index(field_name)
+        if idx < 0 {
+            return Err("unknown form field")
+        }
+        let ok = self.validate_field_sync_only(mut rt, idx)?
+        self.refresh_summary_signals(mut rt)?
+        return Ok(ok)
     }
 
     @io
     pub fn validate_form_sync(mut self, mut rt: StateRuntime) -> Result[bool, String] {
         let mut i: i64 = 0
         while i < self.fields.len() {
-            let fname = self.fields.index_get(i).name
-            let _ = self.validate_field_sync(mut rt, fname)?
+            let _ = self.validate_field_sync_only(mut rt, i)?
             i += 1
         }
 
@@ -2188,8 +2251,11 @@ impl FormValidator {
                     Some(msg) => msg,
                 }
                 let combined = effective_field_error(f)
+                let has_rules = self.field_has_rules(f.name)
                 f.status = if byte_len(combined) > 0 {
                     FormValidationStatus.Invalid
+                } else if has_rules && !f.sync_validated {
+                    FormValidationStatus.Pristine
                 } else {
                     FormValidationStatus.Valid
                 }
@@ -2314,7 +2380,16 @@ impl FormValidator {
     }
 
     pub fn is_form_valid(self) -> bool {
-        return self.error_count() == 0 && !self.is_validating()
+        if self.error_count() > 0 || self.is_validating() {
+            return false
+        }
+        if self.has_unvalidated_ruled_fields() {
+            return false
+        }
+        if self.form_rules.len() > 0 && !self.form_rules_evaluated {
+            return false
+        }
+        return true
     }
 
     pub fn dispose(
@@ -2335,22 +2410,61 @@ impl FormValidator {
         let _ = rt.dispose_signal(self.error_count_sig).is_ok()
         let _ = rt.dispose_signal(self.validation_rev_sig).is_ok()
         self.fields.clear()
+        self.form_sync_error = ""
+        self.form_async_error = ""
         self.form_validating = false
+        self.form_validated_once = false
+        self.form_rules_evaluated = false
         return Ok(void)
     }
 
-    fn all_fields_dirty(self) -> bool {
+    fn all_fields_touched(self) -> bool {
         if self.fields.len() == 0 {
             return false
         }
         let mut i: i64 = 0
         while i < self.fields.len() {
-            if !self.fields.index_get(i).dirty {
+            if !self.fields.index_get(i).touched {
                 return false
             }
             i += 1
         }
         return true
+    }
+
+    fn validate_field_update_signals(self, rt: StateRuntime, error_sig: SignalId) -> Result[void, String] {
+        let err_val = match rt.get_signal(error_sig) {
+            Ok(v) => v,
+            Err(e) => { return Err(state_err_msg(e)) },
+        }
+        if err_val.as_text().is_none() {
+            return Err(state_err_msg(StateError.InvalidArgument))
+        }
+        let valid_val = match rt.get_signal(self.is_valid_sig) {
+            Ok(v) => v,
+            Err(e) => { return Err(state_err_msg(e)) },
+        }
+        if valid_val.as_bool().is_none() {
+            return Err(state_err_msg(StateError.InvalidArgument))
+        }
+        let validating_val = match rt.get_signal(self.is_validating_sig) {
+            Ok(v) => v,
+            Err(e) => { return Err(state_err_msg(e)) },
+        }
+        if validating_val.as_bool().is_none() {
+            return Err(state_err_msg(StateError.InvalidArgument))
+        }
+        let count_val = match rt.get_signal(self.error_count_sig) {
+            Ok(v) => v,
+            Err(e) => { return Err(state_err_msg(e)) },
+        }
+        if count_val.as_i64().is_none() {
+            return Err(state_err_msg(StateError.InvalidArgument))
+        }
+        if let Err(e) = rt.get_signal_u64(self.validation_rev_sig) {
+            return Err(state_err_msg(e))
+        }
+        return Ok(void)
     }
 
     @io
@@ -2368,6 +2482,31 @@ impl FormValidator {
             r += 1
         }
         self.form_sync_error = form_err
+        self.form_rules_evaluated = true
+        self.form_validated_once = true
+    }
+
+    fn field_has_rules(self, field_name: String) -> bool {
+        let mut r: i64 = 0
+        while r < self.field_rules.len() {
+            if self.field_rules.index_get(r).field_name == field_name {
+                return true
+            }
+            r += 1
+        }
+        return false
+    }
+
+    fn has_unvalidated_ruled_fields(self) -> bool {
+        let mut i: i64 = 0
+        while i < self.fields.len() {
+            let f = self.fields.index_get(i)
+            if self.field_has_rules(f.name) && (!f.sync_validated || f.status.equals(FormValidationStatus.Pristine)) {
+                return true
+            }
+            i += 1
+        }
+        return false
     }
 
     fn find_field_index(self, field_name: String) -> i64 {
