@@ -1,3 +1,4 @@
+#include "kova/pal/kova_render_pal.h"
 #include "kova/pal/kova_scene_pal.h"
 #include "kova/ui_host/win32_host.hpp"
 
@@ -12,12 +13,17 @@
 #include <gtk/gtk.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <semaphore>
 #include <thread>
+#include <vector>
 
 
 using namespace kova::ui;
@@ -245,6 +251,160 @@ void test_win32_layer_plan() {
     check(host.composition_layers().size() == 1, "detached window retained its foreground swap chain plan");
 }
 
+void test_gpu_offscreen_replay() {
+    // Valid empty RTP2 tape: magic 0x52545032u (LE) followed by op_count = 0.
+    const std::array<uint8_t, 8> empty_tape{0x32, 0x50, 0x54, 0x52, 0x00, 0x00, 0x00, 0x00};
+    const std::array<uint8_t, 8> bad_magic_tape{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const std::array<uint8_t, 4> truncated_tape{0x32, 0x50, 0x54, 0x52};
+
+    std::array<uint8_t, 64> sentinel{};
+    const auto expect_reject = [&](uint8_t* dst, uint32_t w, uint32_t h, uint32_t stride,
+                                   const uint8_t* tape, size_t tape_len,
+                                   const kova_ui_rect_c_t* clips, size_t clip_count,
+                                   bool clear_clips, const char* msg) {
+        sentinel.fill(0x5a);
+        const bool ok = kova_pal_gpu_offscreen_replay_rgba(
+            dst, w, h, stride, tape, tape_len, nullptr, 0, clips, clip_count, clear_clips);
+        const bool untouched = std::all_of(sentinel.begin(), sentinel.end(),
+                                           [](uint8_t b) { return b == 0x5a; });
+        check(!ok && untouched, msg);
+    };
+
+    // Critical stride boundary checks (including 32-bit width * 4u wrap-around cases).
+    expect_reject(sentinel.data(), 0x40000001u, 1, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "wrapped width * 4u (0x40000001) stride must be rejected");
+    expect_reject(sentinel.data(), 0x40000000u, 1, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "wrapped width * 4u (0x40000000) stride must be rejected");
+    expect_reject(sentinel.data(), 0x80000001u, 1, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "wrapped width * 4u (0x80000001) stride must be rejected");
+    expect_reject(sentinel.data(), 2, 1, 7, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "stride below width * 4 must be rejected");
+    expect_reject(sentinel.data(), 1, 1, 3, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "stride below 4 bytes for 1px row must be rejected");
+
+    // Zero dimensions, null pointers, clip state, and invalid RTP2 tapes must fail closed.
+    expect_reject(sentinel.data(), 0, 1, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "zero width must be rejected");
+    expect_reject(sentinel.data(), 1, 0, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "zero height must be rejected");
+    expect_reject(sentinel.data(), 16385, 1, 65540, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "width above 16384 must be rejected");
+    expect_reject(sentinel.data(), 1, 16385, 4, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "height above 16384 must be rejected");
+    expect_reject(nullptr, 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, true, "null output buffer must be rejected");
+    expect_reject(sentinel.data(), 2, 2, 8, nullptr, empty_tape.size(),
+                  nullptr, 0, true, "null tape pointer must be rejected");
+    expect_reject(sentinel.data(), 2, 2, 8, empty_tape.data(), 0,
+                  nullptr, 0, true, "zero tape length must be rejected");
+    const kova_ui_rect_c_t clip{0, 0, 1, 1};
+    expect_reject(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                  &clip, 1, true, "non-empty clip list must be rejected");
+    expect_reject(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                  nullptr, 0, false, "clear_clips=false must be rejected");
+    const float anim_slot = 1.0f;
+    sentinel.fill(0x5a);
+    check(!kova_pal_gpu_offscreen_replay_rgba(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                                              &anim_slot, 1, nullptr, 0, true) &&
+              std::all_of(sentinel.begin(), sentinel.end(), [](uint8_t b) { return b == 0x5a; }),
+          "non-zero anim slot_count must be rejected");
+    sentinel.fill(0x5a);
+    check(!kova_pal_gpu_offscreen_replay_rgba(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                                              nullptr, 1, nullptr, 0, true) &&
+              std::all_of(sentinel.begin(), sentinel.end(), [](uint8_t b) { return b == 0x5a; }),
+          "null anim_slots with non-zero slot_count must be rejected");
+    expect_reject(sentinel.data(), 2, 2, 8, bad_magic_tape.data(), bad_magic_tape.size(),
+                  nullptr, 0, true, "invalid RTP2 magic must be rejected");
+    expect_reject(sentinel.data(), 2, 2, 8, truncated_tape.data(), truncated_tape.size(),
+                  nullptr, 0, true, "truncated RTP2 tape must be rejected");
+
+    if (kova_pal_gpu_offscreen_probe()) {
+        // Empty valid RTP2 tape must succeed with a clear-only pass and never write past stride * height.
+        constexpr uint32_t width = 4;
+        constexpr uint32_t height = 3;
+        constexpr uint32_t stride = 20; // 16 pixel bytes + 4 padding bytes per row
+        constexpr size_t guard = 16;
+        constexpr size_t surface_bytes = static_cast<size_t>(stride) * height;
+        std::vector<uint8_t> guarded(guard + surface_bytes + guard, 0x5a);
+
+        const bool ok = kova_pal_gpu_offscreen_replay_rgba(
+            guarded.data() + guard, width, height, stride,
+            empty_tape.data(), empty_tape.size(), nullptr, 0, nullptr, 0, true);
+        check(ok, "empty valid RTP2 tape must succeed on native GPU offscreen backend");
+
+        for (size_t i = 0; i < guard; ++i) {
+            check(guarded[i] == 0x5a, "offscreen replay wrote before output buffer");
+            check(guarded[guard + surface_bytes + i] == 0x5a,
+                  "offscreen replay wrote past stride * height");
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            const size_t row = guard + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < width * 4u; ++x) {
+                check(guarded[row + x] == 0x00, "empty valid RTP2 tape did not clear pixels to zero");
+            }
+            for (uint32_t x = width * 4u; x < stride; ++x) {
+                check(guarded[row + x] == 0x5a, "empty valid RTP2 tape overwrote row padding");
+            }
+        }
+
+        // Non-empty valid FillRect RTP2 tape: magic 0x52545032u, op_count=1, opcode=3, radius=0.0f.
+        std::vector<uint8_t> rect_tape;
+        const auto push_u32 = [&](uint32_t v) {
+            rect_tape.push_back(static_cast<uint8_t>(v & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+            rect_tape.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        };
+        const auto push_f32 = [&](float f) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            push_u32(bits);
+        };
+        push_u32(0x52545032u); // magic
+        push_u32(1u);          // op_count
+        push_u32(3u);          // FillRect opcode
+        push_f32(1.0f);        // x
+        push_f32(1.0f);        // y
+        push_f32(2.0f);        // w
+        push_f32(1.0f);        // h
+        push_u32(0x112233ffu); // rgba (R=0x11, G=0x22, B=0x33, A=0xff)
+        push_f32(0.0f);        // radius
+
+        std::fill(guarded.begin(), guarded.end(), 0x5a);
+        const bool rect_ok = kova_pal_gpu_offscreen_replay_rgba(
+            guarded.data() + guard, width, height, stride,
+            rect_tape.data(), rect_tape.size(), nullptr, 0, nullptr, 0, true);
+        check(rect_ok, "FillRect RTP2 tape must succeed on native GPU offscreen backend");
+        for (size_t i = 0; i < guard; ++i) {
+            check(guarded[i] == 0x5a, "FillRect replay wrote before output buffer");
+            check(guarded[guard + surface_bytes + i] == 0x5a,
+                  "FillRect replay wrote past stride * height");
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            const size_t row = guard + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < width; ++x) {
+                const size_t px = row + static_cast<size_t>(x) * 4u;
+                const bool inside = (y == 1 && (x == 1 || x == 2));
+                if (inside) {
+                    check(guarded[px] == 0x11 && guarded[px + 1] == 0x22 &&
+                              guarded[px + 2] == 0x33 && guarded[px + 3] == 0xff,
+                          "FillRect interior pixel RGBA did not match expected color");
+                } else {
+                    check(guarded[px] == 0x00 && guarded[px + 1] == 0x00 &&
+                              guarded[px + 2] == 0x00 && guarded[px + 3] == 0x00,
+                          "FillRect exterior pixel was not cleared to zero");
+                }
+            }
+            for (uint32_t x = width * 4u; x < stride; ++x) {
+                check(guarded[row + x] == 0x5a, "FillRect replay overwrote row padding");
+            }
+        }
+    } else {
+        expect_reject(sentinel.data(), 2, 2, 8, empty_tape.data(), empty_tape.size(),
+                      nullptr, 0, true, "unsupported host must fail closed without touching buffer");
+    }
+}
+
 #ifdef __APPLE__
 class SurfaceRenderer final : public GpuRenderer {
 public:
@@ -446,7 +606,9 @@ int main() {
     test_hatch();
     test_win32_layer_plan();
 #ifdef __APPLE__
-    @autoreleasepool { test_macos_composition(); test_macos_wake_lifecycle(); }
+    @autoreleasepool { test_macos_composition(); test_macos_wake_lifecycle(); test_gpu_offscreen_replay(); }
+#else
+    test_gpu_offscreen_replay();
 #endif
 #if defined(KOVA_HAVE_GTK4)
     test_gtk4_composition();
