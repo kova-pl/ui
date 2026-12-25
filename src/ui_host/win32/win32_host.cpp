@@ -1,3 +1,4 @@
+#include "kova/ffi/kova_ui_os_caps.h"
 #include "kova/ui_host/win32_host.hpp"
 #include <algorithm>
 #include <atomic>
@@ -366,7 +367,11 @@ begin_session(); recompute_geometry(); rebuild_visuals(false); apply_backdrop();
 (void)clear_text_focus(false); if (auto p = std::exchange(uia_window, nullptr)) p->disconnect(); const HWND w = std::exchange(hwnd, nullptr);
 native_window_created = false; clear_hatches(); clear_surfaces(); editors.clear(); if (w) { SetWindowLongPtrW(w, GWLP_USERDATA, 0); DestroyWindow(w); } release_graphics(); if (com_initialized) { CoUninitialize(); com_initialized = false; } }
 #endif
-}; Win32NativeHost::Win32NativeHost(Win32HostOptions opt) : impl_(std::make_unique<Impl>(std::move(opt))) {} Win32NativeHost::~Win32NativeHost() = default;
+}; Win32NativeHost::Win32NativeHost(Win32HostOptions opt) : impl_(std::make_unique<Impl>(std::move(opt))) {
+#if defined(_WIN32)
+    kova_os_caps_init_win32();
+#endif
+} Win32NativeHost::~Win32NativeHost() = default;
 Win32NativeHost::Win32NativeHost(Win32NativeHost&&) noexcept = default; Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = default;
 void Win32NativeHost::apply(const kova::ui::MountBatch& batch) { if (!batch.bytes().empty()) impl_->apply_owned(batch); }
 void Win32NativeHost::apply(std::span<const std::byte> bytes) { if (!bytes.empty()) apply(kova::ui::MountBatch{bytes}); } void Win32NativeHost::reset() { impl_->edit_states.clear(); impl_->deferred_prepared.clear(); impl_->clear_surfaces();

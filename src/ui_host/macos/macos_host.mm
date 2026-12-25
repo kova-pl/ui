@@ -1,3 +1,4 @@
+#include "kova/ffi/kova_ui_os_caps.h"
 #include "kova/ui_host/macos_host.hpp"
 #include "kova/ui_host/apple_common.hpp"
 #include "rtp2_decoder.hpp"
@@ -197,7 +198,9 @@ if (!NSEqualSizes(cont.frame.size, sz)) { [cont setFrameSize:sz]; } KovaSceneNod
 if (kova_scene_get_node(scene, pid, &ps)) { p.apply_composite(ps.presented_composite, ps.target_composite); } } } void flush_deferred_text() {
 sync_editing_flags(); if (kova_scene_deferred_text_count(scene) == 0 || kova_scene_flush_deferred_text(scene) == 0) { return; } @autoreleasepool {
 const LayerTx tx; for (auto& [id, s] : views) { if (s.kind == PrimitiveKind::Input && !kova_scene_is_node_editing(scene, id)) {
-KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_node_text(id, s, sn); } } } } } }; MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) { require_main_thread(); [NSApplication sharedApplication];
+KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_node_text(id, s, sn); } } } } } }; MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) { require_main_thread();
+    kova_os_caps_init_macos();
+ [NSApplication sharedApplication];
 [NSApp setActivationPolicy:options.activation_policy == MacOsActivationPolicy::Accessory ? NSApplicationActivationPolicyAccessory
 : (options.activation_policy == MacOsActivationPolicy::Prohibited ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular)];
 state_ = std::make_unique<State>(std::move(options)); state_->root.view = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; state_->root.view.wantsLayer = YES; }

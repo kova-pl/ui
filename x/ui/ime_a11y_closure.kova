@@ -1,0 +1,292 @@
+package x.ui.ime_a11y_closure
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.text.unicode_bidi.{BIDI_R, classify_bidi, resolve_uax9_levels_raw, reorder_uax9_visual_raw}
+import std.text.{byte_len}
+import x.infra.text.unicode_grapheme.{decode_utf8_at_str, Uax29State, classify_gcb, step_uax29}
+import x.ui.math_util.{max_f32, clamp_f32}
+import x.ui.{segment_graphemes, Role, VirtualAccessNode, AccessibilityBounds}
+
+pub enum NativeA11yPlatform {
+    NSAccessibility,
+    Win32Uia,
+    Gtk4AtSpi,
+    WebAria,
+}
+
+pub struct A11yRoleParityEntry {
+    pub ns: String,
+    pub uia: i32,
+    pub atspi: String,
+    pub aria: String,
+}
+
+pub enum NativeRoleValue {
+    Name(String),
+    ControlType(i32),
+}
+
+impl A11yRoleParityEntry {
+    pub fn for_platform(self, platform: NativeA11yPlatform) -> NativeRoleValue {
+        return match platform {
+            .NSAccessibility => NativeRoleValue.Name(self.ns),
+            .Win32Uia => NativeRoleValue.ControlType(self.uia),
+            .Gtk4AtSpi => NativeRoleValue.Name(self.atspi),
+            .WebAria => NativeRoleValue.Name(self.aria),
+        }
+    }
+}
+
+fn entry(ns: String, uia: i32, atspi: String, aria: String) -> A11yRoleParityEntry {
+    return A11yRoleParityEntry { ns: ns, uia: uia, atspi: atspi, aria: aria }
+}
+
+// Mirrors apple_common::accessibility_role, win32_uia_role, atspi_role_name
+// and web/runtime/kova-ui-a11y.mjs. Dialog also has an AXDialog subrole.
+pub fn native_role(role: Role) -> A11yRoleParityEntry {
+    return match role {
+        .None => entry("", 50033, "unknown", ""),
+        .Group => entry("AXGroup", 50026, "grouping", "group"),
+        .Heading => entry("AXHeading", 50020, "heading", "heading"),
+        .Text => entry("AXStaticText", 50020, "label", ""),
+        .Button => entry("AXButton", 50000, "push button", "button"),
+        .Link => entry("AXLink", 50005, "link", "link"),
+        .Image => entry("AXImage", 50006, "image", "img"),
+        .List => entry("AXList", 50008, "list", "list"),
+        .ListItem => entry("AXRow", 50007, "list item", "listitem"),
+        .Option => entry("AXRow", 50007, "option", "option"),
+        .TextBox => entry("AXTextField", 50004, "text", "textbox"),
+        .Dialog => entry("AXGroup", 50032, "dialog", "dialog"),
+        .Status => entry("AXStaticText", 50017, "status bar", "status"),
+        .Menu => entry("AXMenu", 50009, "menu", "menu"),
+        .MenuItem => entry("AXMenuItem", 50011, "menu item", "menuitem"),
+        .TabList => entry("AXTabGroup", 50018, "page tab list", "tablist"),
+        .Tab => entry("AXRadioButton", 50019, "page tab", "tab"),
+        .TabPanel => entry("AXGroup", 50033, "panel", "tabpanel"),
+        .Tree => entry("AXOutline", 50023, "tree", "tree"),
+        .TreeItem => entry("AXRow", 50024, "tree item", "treeitem"),
+        .Table => entry("AXTable", 50036, "table", "table"),
+        .Row => entry("AXRow", 50029, "table row", "row"),
+        .Cell => entry("AXCell", 50029, "table cell", "cell"),
+        .ColumnHeader => entry("AXColumn", 50035, "column header", "columnheader"),
+        .Separator => entry("AXSplitter", 50038, "separator", "separator"),
+        .Paragraph => entry("AXStaticText", 50020, "paragraph", "paragraph"),
+    }
+}
+
+// Proposed projections only. These controls have no shared Role wire value.
+pub enum ExtendedRole {
+    CheckBox, Switch, Radio, Slider, ComboBox, Tooltip, Alert,
+}
+
+pub fn extended_role(role: ExtendedRole) -> A11yRoleParityEntry {
+    return match role {
+        .CheckBox => entry("AXCheckBox", 50002, "check box", "checkbox"),
+        .Switch => entry("AXCheckBox", 50002, "toggle button", "switch"),
+        .Radio => entry("AXRadioButton", 50013, "radio button", "radio"),
+        .Slider => entry("AXSlider", 50015, "slider", "slider"),
+        .ComboBox => entry("AXComboBox", 50003, "combo box", "combobox"),
+        .Tooltip => entry("AXHelpTag", 50022, "tool tip", "tooltip"),
+        .Alert => entry("AXGroup", 50033, "alert", "alert"),
+    }
+}
+
+pub struct A11yStateProjection {
+    pub flags: u16,
+    pub heading_level: Option[u8],
+    pub expanded: Option[bool],
+    pub checked: Option[bool],
+    pub invalid: bool,
+}
+
+pub fn project_native_a11y_state(node: VirtualAccessNode, expanded: Option[bool],
+    checked: Option[bool], invalid: bool) -> A11yStateProjection {
+    return A11yStateProjection {
+        flags: node.host_flags(), heading_level: node.heading_level,
+        expanded: expanded, checked: checked, invalid: invalid,
+    }
+}
+
+pub enum ImeCompositionState { Idle, Composing }
+
+// Count UTF-16 units and reject endpoints inside supplementary scalars.
+fn valid_selection(text: String, start: u32, end: u32) -> bool {
+    if start > end { return false }
+    let mut offset: u32 = 0
+    let mut i: i64 = 0
+    while i < byte_len(text) && offset < end {
+        let (cp, size) = decode_utf8_at_str(text, i)
+        if size <= 0 { return false }
+        offset += 1
+        if cp > 0xffff {
+            if offset == start || offset == end { return false }
+            offset += 1
+        }
+        i += size
+    }
+    return offset == end
+}
+
+pub struct ImeComposition {
+    pub state: ImeCompositionState = ImeCompositionState.Idle,
+    pub marked_text: String = "",
+    pub sel_start_u16: u32 = 0,
+    pub sel_end_u16: u32 = 0,
+}
+
+impl ImeComposition {
+    pub fn begin_composition(mut self) -> void {
+        self.state = ImeCompositionState.Composing
+    }
+
+    pub fn update_marked_text(mut self, text: String, sel_start_u16: u32, sel_end_u16: u32) -> bool {
+        if self.state != ImeCompositionState.Composing ||
+            !valid_selection(text, sel_start_u16, sel_end_u16) { return false }
+        self.marked_text = text
+        self.sel_start_u16 = sel_start_u16
+        self.sel_end_u16 = sel_end_u16
+        return true
+    }
+
+    pub fn cancel_composition(mut self) -> void {
+        self.state = ImeCompositionState.Idle
+        self.marked_text = ""
+        self.sel_start_u16 = 0
+        self.sel_end_u16 = 0
+    }
+
+    // Only the commit event delivers text. Native character echoes are tagged
+    // by origin so a genuine subsequent keystroke can repeat the same scalar.
+    pub fn commit_text(mut self, text: String) -> Option[String] {
+        if self.state != ImeCompositionState.Composing { return None }
+        self.cancel_composition()
+        return Some(text)
+    }
+
+    pub fn deliver_char(self, text: String, ime_echo: bool) -> Option[String] {
+        if ime_echo || self.state == ImeCompositionState.Composing { return None }
+        return Some(text)
+    }
+}
+
+// Caret and scroll use logical units. Viewport, popup and result use pixels.
+pub fn compute_clamped_candidate_rect(caret_x: f32, caret_y: f32, caret_h: f32,
+    scroll_x: f32, scroll_y: f32, scale: f32, viewport_w: f32, viewport_h: f32,
+    candidate_w: f32, candidate_h: f32) -> AccessibilityBounds {
+    let vw = max_f32(0.0, viewport_w)
+    let vh = max_f32(0.0, viewport_h)
+    let w = clamp_f32(candidate_w, 0.0, vw)
+    let h = clamp_f32(candidate_h, 0.0, vh)
+    let top = (caret_y - scroll_y) * scale
+    let below = top + max_f32(0.0, caret_h) * scale
+    let y = if below + h > vh { top - h } else { below }
+    return AccessibilityBounds {
+        x: clamp_f32((caret_x - scroll_x) * scale, 0.0, vw - w),
+        y: clamp_f32(y, 0.0, vh - h), w: w, h: h,
+    }
+}
+
+pub enum BidiDirection { Ltr, Rtl, Mixed }
+
+pub struct EmojiClusterSpan {
+    pub start_u16: u32,
+    pub end_u16: u32,
+    pub rtl: bool,
+}
+
+fn cluster_units(cluster: String) -> u32 {
+    let mut units: u32 = 0
+    let mut i: i64 = 0
+    while i < byte_len(cluster) {
+        let (cp, size) = decode_utf8_at_str(cluster, i)
+        if size <= 0 { break }
+        units += 1
+        if cp > 0xffff { units += 1 }
+        i += size
+    }
+    return units
+}
+
+fn step(text: String, cursor: u32, forward: bool) -> u32 {
+    // Stream until the next boundary without allocating a vector per keystroke.
+    let mut state = Uax29State {}
+    let mut i: i64 = 0
+    let mut pos: u32 = 0
+    let mut previous: u32 = 0
+    while i < byte_len(text) {
+        let (cp, size) = decode_utf8_at_str(text, i)
+        if size <= 0 { break }
+        let (boundary, next) = step_uax29(state, classify_gcb(cp))
+        if boundary {
+            if forward && pos > cursor { return pos }
+            if !forward && pos >= cursor { return previous }
+            previous = pos
+        }
+        state = next
+        pos += 1
+        if cp > 0xffff { pos += 1 }
+        i += size
+    }
+    return if forward || cursor > pos { pos } else { previous }
+}
+
+pub fn step_grapheme_forward(text: String, cursor: u32) -> u32 {
+    return step(text, cursor, true)
+}
+
+pub fn step_grapheme_backward(text: String, cursor: u32) -> u32 {
+    return step(text, cursor, false)
+}
+
+// Left-to-right visual spans for one line. The left caret is end_u16 on
+// odd levels. Keep both edges to preserve affinity at run transitions.
+pub fn visual_caret_order(text: String, direction: BidiDirection) -> Vec[EmojiClusterSpan] {
+    let clusters = segment_graphemes(text)
+    let n = clusters.len()
+    let mut result = Vec[EmojiClusterSpan].with_capacity(n)
+    if n == 0 { return result }
+    let mut offsets = Vec[u32].with_capacity(n + 1)
+    // The resolver auto-detects the first strong character. Prefix an R class
+    // for an explicit RTL paragraph, then reorder only the real clusters.
+    let prefix: i64 = if direction == BidiDirection.Rtl { 1 } else { 0 }
+    // Aligned i32 permutation followed by three UAX #9 byte buffers.
+    let capacity = n * 7 + prefix * 3
+    let mut scratch = Bytes.try_with_capacity(capacity) catch { return result }
+    defer scratch.drop()
+    scratch.set_len(capacity)
+    let count = builtin.lossy_to[usize](n)
+    let order = builtin.addr(scratch.as_mut_ptr())
+    let classes = order.wrapping_add(count * 4)
+    let length = builtin.lossy_to[usize](n + prefix)
+    let work = classes.wrapping_add(length)
+    let levels = work.wrapping_add(length)
+    if prefix != 0 {
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](classes), 0, BIDI_R) }
+    }
+    let mut pos: u32 = 0
+    for i in 0..n {
+        let (cp, _) = decode_utf8_at_str(clusters[i], 0)
+        offsets.push(pos)
+        pos += cluster_units(clusters[i])
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](classes), i + prefix, classify_bidi(cp)) }
+    }
+    offsets.push(pos)
+    let resolve = direction != BidiDirection.Ltr
+    let cluster_levels = levels.wrapping_add(builtin.lossy_to[usize](prefix))
+    if resolve {
+        let _ = resolve_uax9_levels_raw(classes, work, levels, length, direction == BidiDirection.Rtl)
+        reorder_uax9_visual_raw(cluster_levels, builtin.lossy_to[u32](n), order)
+    }
+    for j in 0..n {
+        let i = if resolve {
+            builtin.to[i64](unsafe { ptr_load[i32](builtin.lossy_to[i64](order), j) })
+        } else { j }
+        result.push(EmojiClusterSpan {
+            start_u16: offsets[i], end_u16: offsets[i + 1],
+            rtl: resolve &&
+                (unsafe { ptr_load[u8](builtin.lossy_to[i64](cluster_levels), i) } & 1) != 0,
+        })
+    }
+    return result
+}

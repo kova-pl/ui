@@ -15,6 +15,7 @@ add_library(kova_ui_host_gtk4 STATIC
 add_library(kova::ui_host_gtk4 ALIAS kova_ui_host_gtk4)
 target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
 if(KOVA_UI_ENABLE_GTK4)
+    target_sources(kova_ui_host_gtk4 PRIVATE "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_gtk4.cpp")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
     target_compile_definitions(kova_ui PRIVATE KOVA_HAVE_GTK4=1)
@@ -28,15 +29,18 @@ add_library(kova::ui_host_win32 ALIAS kova_ui_host_win32)
 target_link_libraries(kova_ui_host_win32 PUBLIC kova_ui kova_ui_host_core)
 if(WIN32)
     target_link_libraries(kova_ui PRIVATE dwrite)
-    target_sources(kova_ui_host_win32 PRIVATE "${PROJECT_SOURCE_DIR}/src/ui_host/win32/win32_accessibility.cpp")
+    target_sources(kova_ui_host_win32 PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_win32.cpp"
+        "${PROJECT_SOURCE_DIR}/src/ui_host/win32/win32_accessibility.cpp")
     target_link_libraries(kova_ui_host_win32 PRIVATE
-        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 imm32 uiautomationcore)
+        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 shell32 imm32 uiautomationcore)
 endif()
 
 if(APPLE)
     target_link_libraries(kova_ui PRIVATE "-framework Foundation" "-framework CoreText")
 
     add_library(kova_ui_host_macos STATIC
+        "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_macos.mm"
         "${PROJECT_SOURCE_DIR}/src/ui_host/macos/macos_host.mm")
     add_library(kova::ui_host_macos ALIAS kova_ui_host_macos)
     target_compile_options(kova_ui_host_macos PRIVATE -fobjc-arc)
