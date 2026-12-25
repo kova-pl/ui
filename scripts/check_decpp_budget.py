@@ -6,31 +6,44 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 NATIVE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm"}
+RUST_EXTS = {".rs"}
+ALL_NATIVE_EXTS = NATIVE_EXTS | RUST_EXTS
+SKIP_DIRS = {"target", "build", "kova-out", ".kova-cache", ".git"}
 
 
-def count_lines(root: Path) -> int:
+def count_lines(root: Path, exts: set[str] = NATIVE_EXTS) -> int:
     if not root.exists():
         return 0
     if root.is_file():
-        return len(root.read_bytes().splitlines()) if root.suffix in NATIVE_EXTS else 0
+        return len(root.read_bytes().splitlines()) if root.suffix in exts else 0
     total = 0
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and p.suffix in NATIVE_EXTS:
-            total += len(p.read_bytes().splitlines())
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            p = base / name
+            if p.suffix in exts:
+                total += len(p.read_bytes().splitlines())
     return total
 
 
-def native_files(root: Path) -> list[Path]:
+def native_files(root: Path, exts: set[str] = NATIVE_EXTS) -> list[Path]:
     if not root.exists():
         return []
-    return sorted(
-        p for p in root.rglob("*")
-        if p.is_file() and p.suffix in NATIVE_EXTS
-    )
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            p = base / name
+            if p.suffix in exts:
+                out.append(p)
+    return out
 
 
 def double_track_errors(repo: Path, cfg: dict) -> list[str]:
@@ -112,28 +125,54 @@ def main() -> int:
             errors.append(f"frozen SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}")
 
     budgets = cfg["budgets"]
+    src_all_native = count_lines(repo / "src", ALL_NATIVE_EXTS)
+    include_all_native = count_lines(repo / "include", ALL_NATIVE_EXTS)
+    pal_native = count_lines(repo / "pal", ALL_NATIVE_EXTS)
+    native_i18n_rust = count_lines(repo / "native" / "i18n_backend", ALL_NATIVE_EXTS)
+    native_svg_rust = count_lines(repo / "native" / "svg_backend", ALL_NATIVE_EXTS)
+    native_rust_total = count_lines(repo / "native", ALL_NATIVE_EXTS)
+    third_party_taffy_rust = count_lines(repo / "third_party" / "taffy_c_abi", ALL_NATIVE_EXTS)
+    third_party_all_native = count_lines(repo / "third_party", ALL_NATIVE_EXTS)
+    web_runtime_native = count_lines(repo / "web" / "runtime", ALL_NATIVE_EXTS)
+    total_all_native = (
+        src_all_native
+        + include_all_native
+        + pal_native
+        + native_rust_total
+        + third_party_all_native
+        + web_runtime_native
+    )
+
     measured = {
-        "src_native_total": (count_lines(repo / "src"), budgets["src_native_total_max"]),
-        "src_pal": (count_lines(repo / "src" / "pal"), budgets["src_pal_max"]),
-        "src_ui": (count_lines(repo / "src" / "ui"), budgets["src_ui_max"]),
-        "src_obs": (count_lines(repo / "src" / "obs"), budgets.get("src_obs_max", 0)),
-        "src_ui_host": (count_lines(repo / "src" / "ui_host"), budgets["src_ui_host_max"]),
-        "src_runtime": (count_lines(repo / "src" / "runtime"), budgets["src_runtime_max"]),
-        "include_kova": (count_lines(repo / "include" / "kova"), budgets["include_kova_max"]),
-        "include_kova_ui": (count_lines(repo / "include" / "kova" / "ui"), budgets["include_kova_ui_max"]),
-        "include_kova_obs": (count_lines(repo / "include" / "kova" / "obs"), budgets.get("include_kova_obs_max", 0)),
-        "include_kova_ui_host": (count_lines(repo / "include" / "kova" / "ui_host"), budgets["include_kova_ui_host_max"]),
-        "tests_native": (count_lines(repo / "tests"), budgets["tests_native_max"]),
-        "third_party_yyjson": (count_lines(repo / "third_party" / "yyjson"), budgets["third_party_yyjson_max"]),
-        "src_all_native": (count_lines(repo / "src"), budgets["src_all_native_max"]),
-        "include_all_native": (count_lines(repo / "include"), budgets["include_all_native_max"]),
+        "src_native_total": (count_lines(repo / "src", NATIVE_EXTS), budgets["src_native_total_max"]),
+        "src_pal": (count_lines(repo / "src" / "pal", NATIVE_EXTS), budgets["src_pal_max"]),
+        "src_ui": (count_lines(repo / "src" / "ui", ALL_NATIVE_EXTS), budgets["src_ui_max"]),
+        "src_obs": (count_lines(repo / "src" / "obs", ALL_NATIVE_EXTS), budgets.get("src_obs_max", 0)),
+        "src_ui_host": (count_lines(repo / "src" / "ui_host", NATIVE_EXTS), budgets["src_ui_host_max"]),
+        "src_runtime": (count_lines(repo / "src" / "runtime", ALL_NATIVE_EXTS), budgets["src_runtime_max"]),
+        "include_kova": (count_lines(repo / "include" / "kova", NATIVE_EXTS), budgets["include_kova_max"]),
+        "include_kova_ui": (count_lines(repo / "include" / "kova" / "ui", NATIVE_EXTS), budgets["include_kova_ui_max"]),
+        "include_kova_obs": (count_lines(repo / "include" / "kova" / "obs", NATIVE_EXTS), budgets.get("include_kova_obs_max", 0)),
+        "include_kova_ui_host": (count_lines(repo / "include" / "kova" / "ui_host", NATIVE_EXTS), budgets["include_kova_ui_host_max"]),
+        "pal_native": (pal_native, budgets["pal_native_max"]),
+        "native_rust_total": (native_rust_total, budgets["native_rust_total_max"]),
+        "native_i18n_rust": (native_i18n_rust, budgets["native_i18n_rust_max"]),
+        "native_svg_rust": (native_svg_rust, budgets["native_svg_rust_max"]),
+        "third_party_taffy_rust": (third_party_taffy_rust, budgets["third_party_taffy_rust_max"]),
+        "third_party_all_native": (third_party_all_native, budgets["third_party_all_native_max"]),
+        "web_runtime_native": (web_runtime_native, budgets["web_runtime_native_max"]),
+        "total_all_native": (total_all_native, budgets["total_all_native_max"]),
+        "tests_native": (count_lines(repo / "tests", ALL_NATIVE_EXTS), budgets["tests_native_max"]),
+        "third_party_yyjson": (count_lines(repo / "third_party" / "yyjson", ALL_NATIVE_EXTS), budgets["third_party_yyjson_max"]),
+        "src_all_native": (src_all_native, budgets["src_all_native_max"]),
+        "include_all_native": (include_all_native, budgets["include_all_native_max"]),
     }
 
     errors.extend(double_track_errors(repo, cfg))
     print(f"[decpp-gate] milestone={cfg.get('milestone', '?')}")
     for key, (val, cap) in measured.items():
         status = "OK" if val <= cap else "OVER"
-        print(f"  {key:22s}: {val:6d} / {cap:6d} [{status}]")
+        print(f"  {key:24s}: {val:6d} / {cap:6d} [{status}]")
         if val > cap:
             errors.append(f"budget exceeded for {key}: {val} > {cap}")
 
