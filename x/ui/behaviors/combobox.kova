@@ -42,8 +42,122 @@ fn blocked_by_composition(change: ChangeMeta, focus: DualFocusChannel) -> bool {
     }
 }
 
+fn is_ascii_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn lower_ascii_byte(b: u8) -> u8 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Zero-allocation equivalent of default_fold (`to_lower(trim_ascii(label))`)
+// prefix & interior substring match against an already-folded `needle`.
+// Returns 2 for prefix hit, 1 for interior substring hit, 0 for no match.
+fn ascii_trimmed_lower_match(label: String, needle: String) -> i32 {
+    let nlen = needle.len()
+    let llen = label.len()
+    let mut start: i64 = 0
+    while start < llen && is_ascii_ws(label[start]) {
+        start += 1
+    }
+    let mut end: i64 = llen
+    while end > start && is_ascii_ws(label[end - 1]) {
+        end -= 1
+    }
+    let tlen = end - start
+    if tlen < nlen { return 0 }
+    // Check prefix match first.
+    let mut k: i64 = 0
+    let mut is_prefix = true
+    while k < nlen {
+        if lower_ascii_byte(label[start + k]) != needle[k] {
+            is_prefix = false
+            break
+        }
+        k += 1
+    }
+    if is_prefix { return 2 }
+    // Check interior substring match starting at offset 1.
+    let limit = tlen - nlen
+    let first_n = needle[0]
+    let mut pos: i64 = 1
+    while pos <= limit {
+        if lower_ascii_byte(label[start + pos]) == first_n {
+            let mut j: i64 = 1
+            let mut ok = true
+            while j < nlen {
+                if lower_ascii_byte(label[start + pos + j]) != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return 1 }
+        }
+        pos += 1
+    }
+    return 0
+}
+
 struct ComboboxMatchesInner {
     matches: Vec[ComboboxMatch],
+    interior_scratch: Vec[ComboboxMatch],
+}
+
+@io
+fn cb_rebuild_default[T](
+    source: ListItems[T],
+    label_fn: @no_suspend fn(T) -> String,
+    inner: *mut ComboboxMatchesInner,
+    needle: String,
+) -> void {
+    let total = source.len
+    let mut i: i64 = 0
+    while i < total {
+        let lbl = label_fn(source.get(i))
+        let kind = ascii_trimmed_lower_match(lbl, needle)
+        if kind == 2 {
+            unsafe { (*inner).matches.push(ComboboxMatch { source_index: i, prefix_hit: true }) }
+        } else if kind == 1 {
+            unsafe { (*inner).interior_scratch.push(ComboboxMatch { source_index: i, prefix_hit: false }) }
+        }
+        i += 1
+    }
+    let interior_len = unsafe { (*inner).interior_scratch.len() }
+    let mut k: i64 = 0
+    while k < interior_len {
+        let item = unsafe { (*inner).interior_scratch.index_get(k) }
+        unsafe { (*inner).matches.push(item) }
+        k += 1
+    }
+}
+
+@io
+fn cb_rebuild_custom[T](
+    source: ListItems[T],
+    label_fn: @no_suspend fn(T) -> String,
+    custom_fold: fn(String) -> String,
+    inner: *mut ComboboxMatchesInner,
+    needle: String,
+) -> void {
+    let total = source.len
+    let mut i: i64 = 0
+    while i < total {
+        let candidate = custom_fold(label_fn(source.get(i)))
+        if starts_with(candidate, needle) {
+            unsafe { (*inner).matches.push(ComboboxMatch { source_index: i, prefix_hit: true }) }
+        } else if contains(candidate, needle) {
+            unsafe { (*inner).interior_scratch.push(ComboboxMatch { source_index: i, prefix_hit: false }) }
+        }
+        i += 1
+    }
+    let interior_len = unsafe { (*inner).interior_scratch.len() }
+    let mut k: i64 = 0
+    while k < interior_len {
+        let item = unsafe { (*inner).interior_scratch.index_get(k) }
+        unsafe { (*inner).matches.push(item) }
+        k += 1
+    }
 }
 
 @thread_bound
@@ -73,7 +187,8 @@ impl[T, K] ComboboxEngine[T, K] {
         let p = unsafe { ptr.from_addr[*mut ComboboxMatchesInner](builtin.lossy_to[usize](slot)) }
         unsafe {
             *p = ComboboxMatchesInner {
-                matches: Vec[ComboboxMatch].new(),
+                matches: Vec[ComboboxMatch].with_capacity(source.len),
+                interior_scratch: Vec[ComboboxMatch].new(),
             }
         }
         let engine = ComboboxEngine[T, K] {
@@ -113,36 +228,25 @@ impl[T, K] ComboboxEngine[T, K] {
         return -1
     }
 
+    @io
     fn rebuild_matches(self, raw_query: String) -> void {
-        unsafe { (*self.ptr).matches.clear() }
+        unsafe {
+            (*self.ptr).matches.clear()
+            (*self.ptr).interior_scratch.clear()
+        }
         let needle = self.folded(raw_query)
-        let label_fn = self.label
         let total = self.source.len
         if needle.len() == 0 {
-            let mut i = 0
+            let mut i: i64 = 0
             while i < total {
                 unsafe { (*self.ptr).matches.push(ComboboxMatch { source_index: i, prefix_hit: true }) }
                 i += 1
             }
             return
         }
-        // Rank prefix matches ahead of interior substring matches while
-        // keeping source order deterministic within each bucket.
-        let mut i = 0
-        while i < total {
-            let candidate = self.folded(label_fn(self.source.get(i)))
-            if starts_with(candidate, needle) {
-                unsafe { (*self.ptr).matches.push(ComboboxMatch { source_index: i, prefix_hit: true }) }
-            }
-            i += 1
-        }
-        let mut j = 0
-        while j < total {
-            let candidate = self.folded(label_fn(self.source.get(j)))
-            if !starts_with(candidate, needle) && contains(candidate, needle) {
-                unsafe { (*self.ptr).matches.push(ComboboxMatch { source_index: j, prefix_hit: false }) }
-            }
-            j += 1
+        match self.fold {
+            Some(custom_fold) => cb_rebuild_custom[T](self.source, self.label, custom_fold, self.ptr, needle),
+            None => cb_rebuild_default[T](self.source, self.label, self.ptr, needle),
         }
     }
 

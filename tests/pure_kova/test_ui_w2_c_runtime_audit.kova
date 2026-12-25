@@ -1,0 +1,287 @@
+//! Wave 2 (`ui-w2-c`) deep audit regression suite for:
+//! - `x.ui.motion.spring` (underdamped / critical / overdamped stability, dt<=0/NaN/Inf/huge, SpringStepKernel parity)
+//! - `x.ui.runtime.frame_scheduler` (frame_budget_ms==0 guard, backward clock, O(T) timers, in-place compaction)
+//! - `x.ui.runtime.event_router` (capture/bubble stop_propagation, reentrant dispatch isolation, NaN coords, FocusTraversalManager)
+//! - `x.ui.runtime.a11y_projection` (cycle rejection, zero-size registered ancestor skipping, semantic_hash parity)
+//! - `x.ui.behaviors.{focus,listbox}` (focus trap termination, default-fold typeahead ASCII + Unicode, clock rewind)
+
+package tests.pure_kova.test_ui_w2_c_runtime_audit
+
+import std.collections.{HashMap}
+import std.fmt.{fmt_i64}
+import std.math.{FloatMath}
+import x.ui.{ListItems}
+import x.infra.layout.contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.motion.spring.{ReducedMotion, SpringSpec, SpringStepKernel}
+import x.ui.runtime.frame_scheduler.{AnimationTrack, EasingKind, FrameScheduler}
+import x.ui.runtime.event_router.{
+    DispatchControl, EventDispatchStep, EventPhase, EventRouter,
+    FocusTraversalManager, UiEventKind,
+}
+import x.ui.runtime.a11y_projection.{
+    A11yMetaRegistry, A11yNodeMeta, A11yRole,
+    diff_a11y_trees, project_a11y_tree, project_a11y_tree_from_boxes,
+}
+import x.ui.behaviors.focus.{ActivationMode, DualFocusChannel, FocusAxis, FocusKey, GridFocus, RovingFocus}
+import x.ui.behaviors.listbox.{ListboxEngine, Typeahead, VirtualDataSource}
+
+fn is_finite_f64(v: f64) -> bool {
+    return v == v && (v - v) == 0.0
+}
+
+fn make_box(id: u32, parent: u32, x: f32, y: f32, w: f32, h: f32, flags: u32) -> LayoutBoxC {
+    return LayoutBoxC {
+        node_id: id, parent_id: parent, x: x, y: y, width: w, height: h,
+        content_x: x, content_y: y, content_width: w, content_height: h, flags: flags,
+    }
+}
+
+@test
+fn test_spring_critical_and_extreme_dt_stability() {
+    // Exact zeta == 1.0 and boundary regimes around 1.0 +/- REGIME_EPSILON
+    let crit = SpringSpec.critically_damped(256.0, 1.0)
+    let near_under = SpringSpec { mass: 1.0, stiffness: 256.0, damping: 32.0 * (1.0 - 5.0e-7) }
+    let near_over = SpringSpec { mass: 1.0, stiffness: 256.0, damping: 32.0 * (1.0 + 5.0e-7) }
+    let specs: [3]SpringSpec = [crit, near_under, near_over]
+
+    let mut si: i64 = 0
+    while si < 3 {
+        let sp = specs[si]
+        let s1 = sp.step_state(0.0, 10.0, 100.0, 0.016, ReducedMotion.Animate)
+        assert(is_finite_f64(s1.value) && is_finite_f64(s1.velocity))
+        assert(s1.value > 0.0 && s1.value < 100.0)
+
+        // dt <= 0 preserves state without advancing
+        let s_zero = sp.step_state(12.5, 4.0, 100.0, 0.0, ReducedMotion.Animate)
+        assert(s_zero.value == 12.5 && s_zero.velocity == 4.0 && !s_zero.at_rest)
+        let s_neg = sp.step_state(12.5, 4.0, 100.0, -0.5, ReducedMotion.Animate)
+        assert(s_neg.value == 12.5 && s_neg.velocity == 4.0 && !s_neg.at_rest)
+
+        // NaN / +Inf / -Inf dt snaps cleanly to finite rest
+        let nan = 0.0 / 0.0
+        let inf = 1.0e308 * 10.0
+        let s_nan = sp.step_state(0.0, 0.0, 50.0, nan, ReducedMotion.Animate)
+        assert(s_nan.at_rest && s_nan.value == 50.0 && s_nan.velocity == 0.0)
+        let s_inf = sp.step_state(0.0, 0.0, 50.0, inf, ReducedMotion.Animate)
+        assert(s_inf.at_rest && s_inf.value == 50.0 && s_inf.velocity == 0.0)
+        let s_ninf = sp.step_state(0.0, 0.0, 50.0, -inf, ReducedMotion.Animate)
+        assert(s_ninf.at_rest && s_ninf.value == 50.0 && s_ninf.velocity == 0.0)
+
+        // Huge finite dt decays cleanly to rest without overflow or NaN
+        let s_huge = sp.step_state(0.0, 1000.0, 50.0, 1.0e12, ReducedMotion.Animate)
+        assert(s_huge.at_rest && s_huge.value == 50.0 && s_huge.velocity == 0.0)
+        si += 1
+    }
+
+    // Overdamped extreme r2 * dt < -745 must not produce Inf * 0.0 = NaN
+    let heavy_over = SpringSpec { mass: 1.0, stiffness: 100.0, damping: 1.0e8 }
+    let s_over = heavy_over.step_state(0.0, 500.0, 100.0, 10.0, ReducedMotion.Animate)
+    assert(is_finite_f64(s_over.value) && is_finite_f64(s_over.velocity))
+
+    // Huge target ULP convergence check (target = 1e16 where ulp > rest_displacement)
+    let big_target = 1.0e16
+    let s_big = SpringSpec.snappy().step_state(big_target, 0.001, big_target, 0.016, ReducedMotion.Animate)
+    assert(s_big.at_rest && s_big.value == big_target && s_big.velocity == 0.0)
+}
+
+@test
+fn test_spring_step_kernel_parity() {
+    let dt = 1.0 / 120.0
+    let specs: [3]SpringSpec = [
+        SpringSpec { mass: 1.0, stiffness: 260.0, damping: 14.0 },
+        SpringSpec.critically_damped(256.0, 1.0),
+        SpringSpec { mass: 1.0, stiffness: 120.0, damping: 32.0 },
+    ]
+    let mut si: i64 = 0
+    while si < 3 {
+        let sp = specs[si]
+        let kern = SpringStepKernel.prepare(sp, dt, ReducedMotion.Animate)
+        let mut v1 = 0.0
+        let mut vel1 = 15.0
+        let mut v2 = 0.0
+        let mut vel2 = 15.0
+        let mut frame: i64 = 0
+        while frame < 120 {
+            let a = sp.step_state(v1, vel1, 100.0, dt, ReducedMotion.Animate)
+            let b = kern.step(v2, vel2, 100.0)
+            assert((a.value - b.value).abs() < 1.0e-9)
+            assert((a.velocity - b.velocity).abs() < 1.0e-7)
+            assert(a.at_rest == b.at_rest)
+            v1 = a.value; vel1 = a.velocity
+            v2 = b.value; vel2 = b.velocity
+            frame += 1
+        }
+        si += 1
+    }
+}
+
+@test
+fn test_frame_scheduler_budget_zero_backward_clock_and_timers() {
+    let mut sched = FrameScheduler.new()
+    sched.frame_budget_ms = 0 // must fall back to 16ms instead of stalling at 0ms
+    let idx = sched.add_animation(AnimationTrack.new(0.0, 100.0, 0.5, EasingKind.Linear, 32))
+    let _ = sched.step(1000)
+    let _ = sched.step(1016)
+    let _ = sched.step(900) // backward clock jump: must not rewind or panic
+    let _ = sched.step(1032)
+    let track_view = sched.animation(idx) ?? { assert(false); return }
+    assert(track_view[0].converged)
+    assert(track_view[0].value == 100.0)
+
+    // Schedule and fire 500 one-shot timers in one tick (O(T) compaction)
+    let mut t: u64 = 0
+    while t < 500 {
+        let _ = sched.schedule_once(2000, t % 10)
+        t += 1
+    }
+    assert(sched.pending_timers() == 500)
+    let rep = sched.step(2050)
+    assert(rep.fired_timers == 500)
+    assert(sched.pending_timers() == 0)
+
+    // set_target within epsilon snaps value == target
+    let idx2 = sched.add_animation(AnimationTrack.new(0.0, 100.0, 1.0, EasingKind.Linear, 100))
+    assert(sched.set_animation_target(idx2, 0.5))
+    let t2 = sched.animation(idx2) ?? { assert(false); return }
+    assert(t2[0].converged && t2[0].value == 0.5)
+}
+
+@pure
+@no_suspend
+fn stop_in_capture_at_root(step: EventDispatchStep, ctrl: DispatchControl) -> DispatchControl {
+    let mut c = ctrl
+    if step.phase.equals(EventPhase.Capture) && step.node_id == 1 {
+        c.stop_propagation()
+    }
+    return c
+}
+
+@test
+fn test_event_router_stop_propagation_reentrancy_and_nan() {
+    let mut snap = LayoutSnapshot.new()
+    let _ = snap.push(make_box(1, 0, 0.0, 0.0, 400.0, 400.0, 1))
+    let _ = snap.push(make_box(2, 1, 10.0, 10.0, 200.0, 200.0, 1))
+    let _ = snap.push(make_box(3, 2, 20.0, 20.0, 100.0, 100.0, 1))
+
+    let mut router = EventRouter.new()
+
+    // Capture-phase stop_propagation halts Target & Bubble
+    let plan = router.dispatch_targeted(mut snap, 3, UiEventKind.PointerDown)
+    let out = plan.replay(stop_in_capture_at_root)
+    assert(out.propagation_stopped)
+    assert(out.delivered.len() == 1)
+    assert(out.delivered.index_get(0).node_id == 1)
+    assert(out.delivered.index_get(0).phase.equals(EventPhase.Capture))
+    assert(out.skipped_count == 4)
+
+    // Reentrant dispatch during active DispatchReplay does not corrupt outer iterator
+    let outer_plan = router.dispatch_targeted(mut snap, 3, UiEventKind.PointerDown)
+    let mut outer_replay = outer_plan.begin_replay()
+    let s1 = outer_replay.next_step() ?? { assert(false); return }
+    assert(s1.node_id == 1 && s1.phase.equals(EventPhase.Capture))
+    // Nested reentrant dispatch + node removal on same router
+    let _ = router.dispatch_pointer(mut snap, 1, 50.0, 50.0, UiEventKind.PointerMove)
+    let _ = router.on_node_removed(2)
+    // Outer replay must continue deterministically from its snapshotted steps
+    let s2 = outer_replay.next_step() ?? { assert(false); return }
+    assert(s2.node_id == 2 && s2.phase.equals(EventPhase.Capture))
+    outer_replay.stop_propagation()
+    assert(outer_replay.next_step().is_none())
+    let fin = outer_replay.finish()
+    assert(fin.delivered.len() == 2 && fin.skipped_count == 3)
+
+    // NaN / Inf pointer coordinates are sanitized cleanly
+    let nan_f32: f32 = 0.0 / 0.0
+    let nan_plan = router.dispatch_pointer(mut snap, 2, nan_f32, nan_f32, UiEventKind.PointerMove)
+    assert(nan_plan.target_id.is_none())
+    assert(nan_plan.step_count() == 0)
+}
+
+@test
+fn test_focus_traversal_and_trap_safety() {
+    let mut fm = FocusTraversalManager.new()
+    // Register invisible and disabled nodes alongside visible ones
+    assert(fm.register(10, 0, 1, true, true))   // disabled
+    assert(fm.register(11, 0, 2, false, false)) // invisible
+    assert(fm.register(12, 0, 3, false, true))  // eligible
+    assert(fm.register(13, 1, 4, false, true))  // positive tab_index -> first!
+
+    let (_, f1) = fm.focus_next()
+    assert(f1 == Some(13))
+    let (_, f2) = fm.focus_next()
+    assert(f2 == Some(12))
+    // Wrap-around back to 13
+    let (_, f3) = fm.focus_next()
+    assert(f3 == Some(13))
+
+    // Programmatic focus on invisible/disabled node is rejected
+    let (_, keep) = fm.set_focus(11)
+    assert(keep == Some(13))
+
+    // Disable all eligible nodes -> focus_next returns None without infinite loop
+    assert(fm.set_disabled(12, true))
+    assert(fm.set_visible(13, false))
+    assert(fm.current_focus().is_none())
+    let (_, none_focus) = fm.focus_next()
+    assert(none_focus.is_none())
+
+    // RovingFocus & GridFocus all-disabled termination
+    let rf = RovingFocus { axis: FocusAxis.Vertical, rtl: false, loop_around: true, activation: ActivationMode.Manual }
+    assert(rf.navigate(FocusKey.Down, 0, 1000, |_: i64| false).is_none())
+    let gf = GridFocus { columns: 10, rtl: false, loop_around: true, activation: ActivationMode.Manual }
+    assert(gf.navigate(FocusKey.Right, 0, 100, |_: i64| false).is_none())
+}
+
+@test
+fn test_a11y_dangling_zero_size_parent_skipped() {
+    // Node 1 (root, visible) -> Node 2 (registered but 0x0 size!) -> Node 3 (visible child)
+    let mut boxes = HashMap[u32, LayoutBoxC].new()
+    let _ = boxes.insert(1, make_box(1, 0, 0.0, 0.0, 400.0, 300.0, 1))
+    let _ = boxes.insert(2, make_box(2, 1, 10.0, 10.0, 0.0, 0.0, 1))
+    let _ = boxes.insert(3, make_box(3, 2, 20.0, 20.0, 80.0, 30.0, 1))
+
+    let mut reg = A11yMetaRegistry.new()
+    let _ = reg.insert(1, A11yNodeMeta { role: A11yRole.Dialog, label: "Root" })
+    let _ = reg.insert(2, A11yNodeMeta { role: A11yRole.Generic, label: "ZeroSized" })
+    let _ = reg.insert(3, A11yNodeMeta { role: A11yRole.Button, label: "Child", pos_in_set: Some(1), set_size: Some(1) })
+
+    let tree = project_a11y_tree_from_boxes(mut boxes, move reg, Some(3))
+    assert(tree.len() == 2)
+    assert(tree.contains(1))
+    assert(!tree.contains(2))
+    assert(tree.contains(3))
+    // Child 3 must link to Root 1 (not dangling zero-sized node 2!)
+    let child = tree.get(3) ?? { assert(false); return }
+    assert(child.parent_id == 1)
+    assert(child.focused)
+}
+
+fn lb_label(idx: i64) -> String {
+    if idx == 0 { return "Apple" }
+    if idx == 1 { return "Éclair" }
+    if idx == 2 { return "Banana" }
+    return "Item_" + fmt_i64(idx)
+}
+
+@test
+fn test_listbox_default_fold_ascii_unicode_and_clock_rewind() {
+    let items = ListItems[i64] { len: 100, at: |i: i64| i }
+    let mut lb = ListboxEngine[i64, i64] {
+        source: VirtualDataSource[i64, i64] { items: items, key: |v: i64| v },
+        label: lb_label,
+        enabled: |_: i64| true,
+    }
+    // Default fold: None works without SIGSEGV on ASCII fast path
+    let h1 = lb.search("ban", 1000, -1)
+    assert(h1 == Some(2))
+
+    // Unicode diacritic folding ("Éclair" matches "e")
+    let h2 = lb.search("e", 2000, -1)
+    assert(h2 == Some(1))
+
+    // Clock rewind expires stale typeahead cleanly
+    let h3 = lb.search("", 500, 1)
+    assert(h3.is_none())
+    let h4 = lb.search("a", 500, -1)
+    assert(h4 == Some(0))
+}

@@ -66,9 +66,15 @@ impl AnimationTrack {
         }
         self.start = self.value
         self.target = safe_target
-        self.elapsed_ms = 0
         self.velocity = 0.0
-        self.converged = fs_abs(safe_target - self.value) <= self.epsilon
+        if fs_abs(safe_target - self.value) <= self.epsilon {
+            self.value = safe_target
+            self.elapsed_ms = self.duration_ms
+            self.converged = true
+        } else {
+            self.elapsed_ms = 0
+            self.converged = false
+        }
     }
 }
 
@@ -95,6 +101,7 @@ pub struct FrameScheduler {
     pub animations: Vec[AnimationTrack],
     pub timers: Vec[ScheduledTimer],
     next_timer_token: u64,
+    token_wrapped: bool,
     last_step_ms: u64,
     has_stepped: bool,
     active_animation_indices: Vec[i64],
@@ -125,6 +132,7 @@ impl FrameScheduler {
             animations: Vec[AnimationTrack].new(),
             timers: Vec[ScheduledTimer].new(),
             next_timer_token: 1,
+            token_wrapped: false,
             last_step_ms: 0,
             has_stepped: false,
             active_animation_indices: Vec[i64].new(),
@@ -231,36 +239,6 @@ impl FrameScheduler {
                 idx = idx + 1
             }
             return
-        }
-        while self.slot_occupied.len() < anim_len {
-            let idx = self.slot_occupied.len()
-            let converged = self.animations.index_get(idx).converged
-            self.slot_occupied.push(true)
-            self.occupied_animation_count = self.occupied_animation_count + 1
-            if converged {
-                self.slot_active.push(false)
-                self.slot_in_active_queue.push(false)
-                self.slot_reclaim_queued.push(true)
-                self.converged_unreclaimed_indices.push(idx)
-            } else {
-                self.slot_active.push(true)
-                self.slot_in_active_queue.push(true)
-                self.slot_reclaim_queued.push(false)
-                self.active_animation_indices.push(idx)
-                self.active_animation_count_val = self.active_animation_count_val + 1
-            }
-        }
-        while self.slot_occupied.len() > anim_len {
-            let popped_occ = self.slot_occupied.pop() ?? false
-            if popped_occ && self.occupied_animation_count > 0 {
-                self.occupied_animation_count = self.occupied_animation_count - 1
-            }
-            let popped_act = self.slot_active.pop() ?? false
-            if popped_act && self.active_animation_count_val > 0 {
-                self.active_animation_count_val = self.active_animation_count_val - 1
-            }
-            let _ = self.slot_in_active_queue.pop()
-            let _ = self.slot_reclaim_queued.pop()
         }
     }
 
@@ -426,14 +404,22 @@ impl FrameScheduler {
 
     pub fn set_timer_token_seed(mut self, next_token: u64) -> void {
         self.next_timer_token = if next_token == 0 { 1 } else { next_token }
+        self.token_wrapped = true
     }
 
     fn schedule_timer(mut self, now_ms: u64, delay_ms: u64, interval_ms: u64) -> u64 {
         let mut token = self.next_timer_token
-        while self.timer_token_in_use(token) {
-            if token == FS_U64_MAX { token = 1 } else { token = token + 1 }
+        if self.token_wrapped {
+            while self.timer_token_in_use(token) {
+                if token == FS_U64_MAX { token = 1 } else { token = token + 1 }
+            }
         }
-        self.next_timer_token = if token == FS_U64_MAX { 1 } else { token + 1 }
+        if token == FS_U64_MAX {
+            self.next_timer_token = 1
+            self.token_wrapped = true
+        } else {
+            self.next_timer_token = token + 1
+        }
         let due_ms = fs_saturating_add_u64(now_ms, delay_ms)
         self.timers.push(ScheduledTimer { token: token, due_ms: due_ms, interval_ms: interval_ms })
         return token
@@ -475,36 +461,46 @@ impl FrameScheduler {
         } else {
             0
         }
-        let elapsed: u64 = if raw_elapsed > self.frame_budget_ms {
-            self.frame_budget_ms
+        let budget: u64 = if self.frame_budget_ms == 0 {
+            DEFAULT_FRAME_BUDGET_MS_60HZ
         } else {
-            raw_elapsed
+            self.frame_budget_ms
         }
+        let elapsed: u64 = if raw_elapsed > budget { budget } else { raw_elapsed }
         let mut fired: u32 = 0
-        let mut i: i64 = 0
-        while i < self.timers.len() {
-            let mut timer = self.timers.index_get(i)
+        let mut timer_read: i64 = 0
+        let mut timer_write: i64 = 0
+        let timer_len = self.timers.len()
+        while timer_read < timer_len {
+            let mut timer = self.timers.index_get(timer_read)
+            timer_read = timer_read + 1
             if timer.due_ms > now_ms {
-                i = i + 1
+                if timer_write != timer_read - 1 {
+                    let _ = self.timers.set(timer_write, move timer)
+                }
+                timer_write = timer_write + 1
                 continue
             }
             fired = fs_saturating_add_u32(fired, 1)
             if timer.interval_ms == 0 {
-                let _ = self.timers.remove(i)
                 continue
             }
             // Coalesce missed ticks without shifting the original cadence.
             let late = (now_ms - timer.due_ms) % timer.interval_ms
             timer.due_ms = fs_saturating_add_u64(now_ms, timer.interval_ms - late)
-            let _ = self.timers.set(i, move timer)
-            i = i + 1
+            let _ = self.timers.set(timer_write, move timer)
+            timer_write = timer_write + 1
+        }
+        while self.timers.len() > timer_write {
+            let _ = self.timers.pop()
         }
         let mut advanced = false
         let mut scanned: u32 = 0
-        if self.active_animation_indices.len() > 0 {
-            let mut next_active = Vec[i64].new()
+        let active_len = self.active_animation_indices.len()
+        if active_len > 0 {
             let mut idx_pos: i64 = 0
-            while idx_pos < self.active_animation_indices.len() {
+            let mut write_pos: i64 = 0
+            while idx_pos < active_len {
                 let a = self.active_animation_indices.index_get(idx_pos)
                 idx_pos = idx_pos + 1
                 if a < 0 || a >= self.animations.len() {
@@ -549,7 +545,8 @@ impl FrameScheduler {
                 }
                 if !track.converged {
                     let _ = self.slot_in_active_queue.set(a, true)
-                    next_active.push(a)
+                    let _ = self.active_animation_indices.set(write_pos, a)
+                    write_pos = write_pos + 1
                 } else {
                     let _ = self.slot_active.set(a, false)
                     if self.active_animation_count_val > 0 {
@@ -562,7 +559,9 @@ impl FrameScheduler {
                 }
                 let _ = self.animations.set(a, move track)
             }
-            self.active_animation_indices = move next_active
+            while self.active_animation_indices.len() > write_pos {
+                let _ = self.active_animation_indices.pop()
+            }
         }
         self.last_step_scanned_animations = scanned
         let active: u32 = self.active_animation_count()
@@ -572,9 +571,9 @@ impl FrameScheduler {
         self.paint_dirty = false
         let should_render = dirty || fired > 0 || advanced
         let wake_next = if dirty {
-            WakeReason.NextVsync { ms: self.frame_budget_ms }
+            WakeReason.NextVsync { ms: budget }
         } else if active > 0 {
-            WakeReason.NextVsync { ms: self.frame_budget_ms }
+            WakeReason.NextVsync { ms: budget }
         } else if self.timers.len() > 0 {
             let mut earliest = self.timers.index_get(0).due_ms
             let mut t: i64 = 1
