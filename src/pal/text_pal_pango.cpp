@@ -38,21 +38,22 @@ bool next_u8_cp(const uint8_t* s, size_t len, size_t& i, uint32_t& cp) {
         cp = (uint32_t(b0 & 0x07u) << 18) | (uint32_t(s[i] & 0x3fu) << 12) | (uint32_t(s[i + 1] & 0x3fu) << 6) | uint32_t(s[i + 2] & 0x3fu);
         i += 3; return cp >= 0x10000u && cp <= 0x10ffffu; }
     return false; }
-int pu(float v) { return static_cast<int>(std::clamp(double{v} * kPS, -double{G_MAXINT}, double{G_MAXINT})); }
+int pu(float v) { return std::isfinite(v) ? static_cast<int>(std::clamp(double{v} * kPS, -double{G_MAXINT}, double{G_MAXINT})) : 0; }
 std::atomic<int32_t> g_test_fail_copy_pod_after{-1};
 std::atomic<bool> g_test_fail_font_create{false};
+struct TlsPango { PangoFontMap* fm = nullptr; cairo_surface_t* surf = nullptr; cairo_t* cr = nullptr;
+    ~TlsPango() { if (cr) cairo_destroy(cr); if (surf) cairo_surface_destroy(surf); if (fm) g_object_unref(fm); } };
+TlsPango& tl_pango() { static thread_local TlsPango t; return t; }
 PangoLayout* tl_layout(PangoDirection dir = PANGO_DIRECTION_NEUTRAL) {
     if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
-    static thread_local PangoFontMap* fm = pango_cairo_font_map_new(); if (!fm) return nullptr;
-    PangoContext* ctx = pango_font_map_create_context(fm); if (!ctx) return nullptr;
+    auto& t = tl_pango(); if (!t.fm) t.fm = pango_cairo_font_map_new(); if (!t.fm) return nullptr;
+    PangoContext* ctx = pango_font_map_create_context(t.fm); if (!ctx) return nullptr;
     pango_context_set_round_glyph_positions(ctx, FALSE); if (dir != PANGO_DIRECTION_NEUTRAL) pango_context_set_base_dir(ctx, dir);
     PangoLayout* lay = pango_layout_new(ctx); g_object_unref(ctx);
     if (dir != PANGO_DIRECTION_NEUTRAL) pango_layout_set_auto_dir(lay, FALSE); return lay; } cairo_t* tl_outline_cr() {
-    static thread_local cairo_surface_t* surf = cairo_recording_surface_create(CAIRO_CONTENT_ALPHA, nullptr);
-    static thread_local cairo_t* cr = [] { auto* c = cairo_create(surf); auto* opt = cairo_font_options_create();
-        cairo_font_options_set_hint_style(opt, CAIRO_HINT_STYLE_NONE);
-        cairo_font_options_set_hint_metrics(opt, CAIRO_HINT_METRICS_OFF);
-        cairo_set_font_options(c, opt); cairo_font_options_destroy(opt); return c; }(); return cr; }
+    auto& t = tl_pango(); if (!t.cr) { if (!t.surf) t.surf = cairo_recording_surface_create(CAIRO_CONTENT_ALPHA, nullptr);
+        if (t.surf) { t.cr = cairo_create(t.surf); auto* opt = cairo_font_options_create(); cairo_font_options_set_hint_style(opt, CAIRO_HINT_STYLE_NONE);
+            cairo_font_options_set_hint_metrics(opt, CAIRO_HINT_METRICS_OFF); cairo_set_font_options(t.cr, opt); cairo_font_options_destroy(opt); } } return t.cr; }
 void add_pango_style(PangoAttrList* al, const SpanIn& s, uint32_t bs, uint32_t be) {
     auto ins = [&](PangoAttribute* a) { a->start_index = bs; a->end_index = be; pango_attr_list_insert(al, a); };
     ins(pango_attr_family_new(s.tok == 4 ? "monospace" : "sans-serif")); ins(pango_attr_size_new_absolute(pu(s.sz)));
@@ -73,44 +74,18 @@ float sim_adv(std::string_view sv, uint32_t tok, float sz) { if (sv.empty()) ret
     if (!next_u8_cp(reinterpret_cast<const uint8_t*>(sv.data()), sv.size(), off, cp)) return u;
     return (kova_uax_codepoint_props(cp) & 1u) ? sz : u; }
 template <class T> bool copy_pod(T*& dst, const std::vector<T>& v) {
-    if (v.empty()) {
-        dst = nullptr;
-        return true;
-    }
-    int32_t fail_after = g_test_fail_copy_pod_after.load(std::memory_order_relaxed);
-    if (fail_after >= 0) {
-        if (fail_after == 0) {
-            g_test_fail_copy_pod_after.store(-1, std::memory_order_relaxed);
-            return false;
-        }
-        g_test_fail_copy_pod_after.store(fail_after - 1, std::memory_order_relaxed);
-    }
-    auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T)));
-    if (!p) return false;
-    std::memcpy(p, v.data(), v.size() * sizeof(T));
-    dst = p;
-    return true;
-}
-bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh,
-                    const std::vector<kova_pal_line_metrics_c_t>& lines,
-                    const std::vector<kova_pal_cluster_cell_c_t>& cells,
-                    const std::vector<kova_ui_rect_c_t>& boxes,
-                    const std::vector<uint8_t>& outlines) {
-    if (lines.size() > UINT32_MAX || cells.size() > UINT32_MAX ||
-        boxes.size() > UINT32_MAX || outlines.size() > UINT32_MAX ||
-        !copy_pod(out->lines, lines) || !copy_pod(out->cells, cells) ||
-        !copy_pod(out->boxes, boxes) || !copy_pod(out->outline_bytes, outlines)) {
-        kova_pal_shaped_paragraph_free(out);
-        return false;
-    }
-    out->bounds_w = bw;
-    out->bounds_h = bh;
-    out->line_count = static_cast<uint32_t>(lines.size());
-    out->cell_count = static_cast<uint32_t>(cells.size());
-    out->box_count = static_cast<uint32_t>(boxes.size());
-    out->outline_byte_len = static_cast<uint32_t>(outlines.size());
-    return true;
-}
+    if (v.empty()) { dst = nullptr; return true; }
+    int32_t fa = g_test_fail_copy_pod_after.load(std::memory_order_relaxed);
+    if (fa >= 0) { g_test_fail_copy_pod_after.store(fa == 0 ? -1 : fa - 1, std::memory_order_relaxed); if (fa == 0) return false; }
+    auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T))); if (!p) return false;
+    std::memcpy(p, v.data(), v.size() * sizeof(T)); dst = p; return true; }
+bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh, const std::vector<kova_pal_line_metrics_c_t>& lines,
+                    const std::vector<kova_pal_cluster_cell_c_t>& cells, const std::vector<kova_ui_rect_c_t>& boxes, const std::vector<uint8_t>& outlines) {
+    if (lines.size() > UINT32_MAX || cells.size() > UINT32_MAX || boxes.size() > UINT32_MAX || outlines.size() > UINT32_MAX ||
+        !copy_pod(out->lines, lines) || !copy_pod(out->cells, cells) || !copy_pod(out->boxes, boxes) || !copy_pod(out->outline_bytes, outlines)) {
+        kova_pal_shaped_paragraph_free(out); return false; }
+    out->bounds_w = bw; out->bounds_h = bh; out->line_count = uint32_t(lines.size()); out->cell_count = uint32_t(cells.size());
+    out->box_count = uint32_t(boxes.size()); out->outline_byte_len = uint32_t(outlines.size()); return true; }
 } // namespace
 extern "C" { void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) { if (!s) return;
     std::free(s->lines); std::free(s->cells); std::free(s->boxes); std::free(s->outline_bytes); std::memset(s, 0, sizeof(*s)); }
@@ -130,7 +105,8 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
         spans[i] = {rd32(p), rd32(p + 4), rd32(p + 8), rdf(p + 12), rd32(p + 16), rd32(p + 20)};
         if (!std::isfinite(spans[i].sz) || spans[i].sz <= 0.f) return false; } std::vector<BoxIn> boxes(box_cnt);
     for (size_t i = 0; i < box_cnt; ++i) { const uint8_t* p = boxes_le + i * 16;
-        boxes[i] = {rd32(p), rdf(p + 4), rdf(p + 8), rdf(p + 12)}; }
+        boxes[i] = {rd32(p), rdf(p + 4), rdf(p + 8), rdf(p + 12)};
+        if (!std::isfinite(boxes[i].w) || !std::isfinite(boxes[i].asc) || !std::isfinite(boxes[i].desc) || boxes[i].w < 0.f || boxes[i].asc < 0.f || boxes[i].desc < 0.f) return false; }
     auto style_of = [&](uint32_t idx) -> SpanIn { return idx < spans.size() ? spans[idx] : SpanIn{}; };
     struct Pos { uint32_t byte, span, box; }; std::string u8; std::u16string u16; std::vector<Pos> pos; std::vector<uint32_t> orig_off;
     uint32_t orig = 0, si = 0, bi = 0, off = 0; auto append = [&](uint32_t cp, const char* b, size_t bl, uint32_t st, uint32_t bx) {

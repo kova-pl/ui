@@ -42,10 +42,10 @@ template<class Unit> struct Paragraph {
         uint32_t prev = 0;
         auto boundary = [&](uint32_t i) { return i == n || (i < n && (bytes[i] & 192) != 128); };
         for (const auto& s : styles) {
-            if (s.start < prev || s.end < s.start || !boundary(s.start) || !boundary(s.end) ||
-                !std::isfinite(s.size) || s.size <= 0) return false;
+            if (s.start < prev || s.end < s.start || !boundary(s.start) || !boundary(s.end) || !std::isfinite(s.size) || s.size <= 0) return false;
             prev = s.end;
         }
+        for (const auto& b : objects) if (!std::isfinite(b.width) || !std::isfinite(b.ascent) || !std::isfinite(b.descent) || b.width < 0.f || b.ascent < 0.f || b.descent < 0.f) return false;
         uint32_t u = 0, si = 0, bi = 0;
         for (size_t i = 0; ; ++i) {
             if (i < n && !boundary(i)) continue;

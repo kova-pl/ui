@@ -354,6 +354,15 @@ int main() {
                                             std::numeric_limits<float>::quiet_NaN(), det, &out));
             check_zeroed_and_free(out);
 
+            for (float bv : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                             -std::numeric_limits<float>::infinity(), -1.f}) {
+                for (Box bad_b : {Box{1, bv, 12.f, 2.f}, Box{1, 9.f, bv, 2.f}, Box{1, 9.f, 12.f, bv}}) {
+                    poison_shaped(out);
+                    CHECK(!kova_pal_shape_paragraph(ab, 2, reinterpret_cast<const uint8_t*>(&valid_span), 1,
+                                                    reinterpret_cast<const uint8_t*>(&bad_b), 1, 500.f, det, &out));
+                    check_zeroed_and_free(out);
+                }
+            }
             for (float sz : bad_sizes) {
                 Span bad_single{0, 2, 0, sz, 400, 0};
                 poison_shaped(out);

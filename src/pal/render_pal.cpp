@@ -247,10 +247,16 @@ dwf->CreateFontFace(&entry.faces[s]); } } if (entry.faces[0]) { font->fallback_e
 #elif defined(__APPLE__)
 const float eff_px = font->font_px * font->dpi_scale;
 CFStringRef base_name = CFStringCreateWithCString(nullptr, font->family == "monospace" ? "Menlo" : font->family.c_str(), kCFStringEncodingUTF8);
-CTFontRef base = CTFontCreateWithName(base_name, eff_px, nullptr); CFRelease(base_name);
-for (int s = 0; s < 4; ++s) { if (font->ct_fonts[s]) CFRelease(font->ct_fonts[s]);
-CTFontSymbolicTraits tr = ((s & 1) ? kCTFontBoldTrait : 0) | ((s & 2) ? kCTFontItalicTrait : 0);
-CTFontRef styled = tr ? CTFontCreateCopyWithSymbolicTraits(base, eff_px, nullptr, tr, tr) : nullptr;
+CTFontRef base = base_name ? CTFontCreateWithName(base_name, eff_px, nullptr) : nullptr; if (base_name) CFRelease(base_name);
+if (!base) base = CTFontCreateWithName(CFSTR("Menlo"), eff_px, nullptr);
+if (!base) { for (int s = 0; s < 4; ++s) if (font->ct_fonts[s]) { CFRelease(font->ct_fonts[s]); font->ct_fonts[s] = nullptr; } return; }
+if (!font->fallback_chain.empty()) if (CFMutableArrayRef casc = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks)) {
+for (const auto& fb : font->fallback_chain) if (CFStringRef fbs = CFStringCreateWithCString(nullptr, fb.c_str(), kCFStringEncodingUTF8)) { const void *fk = kCTFontFamilyNameAttribute, *fv = fbs;
+if (CFDictionaryRef fa = CFDictionaryCreate(nullptr, &fk, &fv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) { if (CTFontDescriptorRef fd = CTFontDescriptorCreateWithAttributes(fa)) { CFArrayAppendValue(casc, fd); CFRelease(fd); } CFRelease(fa); } CFRelease(fbs); }
+if (CFArrayGetCount(casc) > 0) { const void *ck = kCTFontCascadeListAttribute, *cv = casc; if (CFDictionaryRef ca = CFDictionaryCreate(nullptr, &ck, &cv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) {
+if (CTFontDescriptorRef cd = CTFontDescriptorCreateWithAttributes(ca)) { if (CTFontRef fbb = CTFontCreateCopyWithAttributes(base, eff_px, nullptr, cd)) { CFRelease(base); base = fbb; } CFRelease(cd); } CFRelease(ca); } } CFRelease(casc); }
+for (int s = 0; s < 4; ++s) { if (font->ct_fonts[s]) { CFRelease(font->ct_fonts[s]); font->ct_fonts[s] = nullptr; }
+CTFontSymbolicTraits tr = ((s & 1) ? kCTFontBoldTrait : 0) | ((s & 2) ? kCTFontItalicTrait : 0); CTFontRef styled = tr ? CTFontCreateCopyWithSymbolicTraits(base, eff_px, nullptr, tr, tr) : nullptr;
 font->ct_fonts[s] = styled ? styled : static_cast<CTFontRef>(CFRetain(base)); } CFRelease(base);
 #else
 std::string combined = font->family; for (const auto& fb : font->fallback_chain) { if (!combined.empty()) combined += ", ";
@@ -402,26 +408,28 @@ CTFontRef base_ct = font->ct_fonts[style_idx & 3u]; if (!base_ct) { entry.empty 
 CFStringRef cfs = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(utf8), static_cast<CFIndex>(len), kCFStringEncodingUTF8, false);
 if (!cfs) { entry.empty = true; return entry; } const void* keys[1] = {kCTFontAttributeName}; const void* vals[1] = {base_ct};
 CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-CFAttributedStringRef astr = CFAttributedStringCreate(nullptr, cfs, attrs);
-CTLineRef line = CTLineCreateWithAttributedString(astr); CFRelease(astr); CFRelease(attrs); CFRelease(cfs);
+CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(nullptr, cfs, attrs) : nullptr;
+CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : nullptr;
+if (astr) CFRelease(astr); if (attrs) CFRelease(attrs); CFRelease(cfs); if (!line) { entry.empty = true; return entry; }
 CGFloat asc = 0, dsc = 0, lead = 0; const double adv = CTLineGetTypographicBounds(line, &asc, &dsc, &lead);
 const int gw = std::max(1, static_cast<int>(std::ceil(std::max(adv, double(font->cell_w_px)))));
 const int gh = std::max(1, static_cast<int>(std::ceil(asc + dsc + 2.0)));
 const bool try_color = (static_cast<uint8_t>(utf8[0]) >= 0x80u) && utf8_has_emoji_indicator(utf8, len);
 if (try_color) { std::vector<uint8_t> pm(size_t(gw) * gh * 4u, 0); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-CGContextRef ctx = CGBitmapContextCreate(pm.data(), gw, gh, 8, gw * 4u, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-CGContextSetTextPosition(ctx, 0, dsc + 1.0); CTLineDraw(line, ctx); CGContextRelease(ctx); CGColorSpaceRelease(cs);
+CGContextRef ctx = cs ? CGBitmapContextCreate(pm.data(), gw, gh, 8, gw * 4u, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : nullptr;
+if (ctx) { CGContextSetTextPosition(ctx, 0, dsc + 1.0); CTLineDraw(line, ctx); CGContextRelease(ctx);
 entry.is_color = true; entry.w = uint16_t(gw); entry.h = uint16_t(gh); entry.slab_offset = uint32_t(font->color_slab.size());
 font->color_slab.resize(entry.slab_offset + pm.size());
 for (size_t i = 0; i < pm.size(); i += 4) { uint32_t a = pm[i + 3]; uint8_t* dp = font->color_slab.data() + entry.slab_offset + i;
 if (!a) dp[0] = dp[1] = dp[2] = dp[3] = 0; else { dp[0] = uint8_t(std::min(255u, (pm[i] * 255u + a / 2) / a));
 dp[1] = uint8_t(std::min(255u, (pm[i + 1] * 255u + a / 2) / a)); dp[2] = uint8_t(std::min(255u, (pm[i + 2] * 255u + a / 2) / a)); dp[3] = uint8_t(a); } }
-} else { std::vector<uint8_t> a8(size_t(gw) * gh, 0); CGColorSpaceRef gs = CGColorSpaceCreateDeviceGray();
-CGContextRef ctx = CGBitmapContextCreate(a8.data(), gw, gh, 8, gw, gs, kCGImageAlphaOnly);
-CGContextSetGrayFillColor(ctx, 1.0, 1.0); CGContextSetTextPosition(ctx, 0, dsc + 1.0); CTLineDraw(line, ctx);
-CGContextRelease(ctx); CGColorSpaceRelease(gs); entry.w = uint16_t(gw); entry.h = uint16_t(gh);
-entry.bearing_x = 0; entry.bearing_y = int16_t(-std::ceil(asc)); entry.slab_offset = uint32_t(font->alpha_slab.size());
-font->alpha_slab.insert(font->alpha_slab.end(), a8.begin(), a8.end()); } CFRelease(line); return entry;
+} else entry.empty = true; if (cs) CGColorSpaceRelease(cs);
+} else { std::vector<uint8_t> a8(size_t(gw) * gh, 0);
+CGContextRef ctx = CGBitmapContextCreate(a8.data(), gw, gh, 8, gw, nullptr, kCGImageAlphaOnly);
+if (ctx) { CGContextSetGrayFillColor(ctx, 1.0, 1.0); CGContextSetTextPosition(ctx, 0, dsc + 1.0); CTLineDraw(line, ctx); CGContextRelease(ctx);
+entry.w = uint16_t(gw); entry.h = uint16_t(gh); entry.bearing_x = 0; entry.bearing_y = int16_t(-std::ceil(asc));
+entry.slab_offset = uint32_t(font->alpha_slab.size()); font->alpha_slab.insert(font->alpha_slab.end(), a8.begin(), a8.end());
+} else entry.empty = true; } CFRelease(line); return entry;
 #else
 (void)eff_px; PangoAttrList* attrs = font->style_attrs[style_idx & 3u];
 GList* items = pango_itemize(font->pango_ctx, utf8, 0, static_cast<int>(len), attrs, nullptr);
@@ -507,18 +515,20 @@ uint32_t font_hash = 0; uint32_t glyph_id = 0; uint32_t size_q6 = 0; uint32_t sc
 bool operator==(const AtlasGlyphKey&) const = default; }; struct AtlasGlyphKeyHash {
 size_t operator()(const AtlasGlyphKey& k) const noexcept { size_t h = k.font_hash; h = (h * 1315423911u) ^ k.glyph_id;
 h = (h * 2654435761u) ^ k.size_q6; h = (h * 2246822519u) ^ k.scale_q6; return h; } }; struct PackedGlyphVal {
-uint32_t x = 0, y = 0, w = 0, h = 0; int32_t bearing_x = 0, bearing_y = 0; }; struct RunCacheKey { uint32_t font_hash = 0;
-uint32_t size_q6 = 0; uint32_t scale_q6 = 0; std::string text; bool operator==(const RunCacheKey&) const = default; };
-struct RunCacheKeyHash { size_t operator()(const RunCacheKey& k) const noexcept { return static_cast<size_t>(fnv1a_64(k.text)) ^
-(static_cast<size_t>(k.font_hash) * 2654435761u) ^ (static_cast<size_t>(k.size_q6) << 16) ^ k.scale_q6; } }; }
-struct kova_glyph_atlas {
-static constexpr size_t kMaxRunCacheEntries = 512u;
+uint32_t x = 0, y = 0, w = 0, h = 0; int32_t bearing_x = 0, bearing_y = 0; };
+struct RunCacheKeyView { uint32_t font_hash, size_q6, scale_q6; std::string_view text; };
+struct RunCacheKey { uint32_t font_hash = 0, size_q6 = 0, scale_q6 = 0; std::string text; bool operator==(const RunCacheKey&) const = default; };
+struct RunCacheKeyHash { using is_transparent = void; static size_t mix(uint32_t f, uint32_t s, uint32_t c, std::string_view t) noexcept { return size_t(fnv1a_64(t)) ^ (size_t(f) * 2654435761u) ^ (size_t(s) << 16) ^ c; }
+size_t operator()(const RunCacheKey& k) const noexcept { return mix(k.font_hash, k.size_q6, k.scale_q6, k.text); } size_t operator()(const RunCacheKeyView& k) const noexcept { return mix(k.font_hash, k.size_q6, k.scale_q6, k.text); } };
+struct RunCacheKeyEq { using is_transparent = void; bool operator()(const RunCacheKey& a, const RunCacheKey& b) const noexcept { return a == b; }
+bool operator()(const RunCacheKey& a, const RunCacheKeyView& b) const noexcept { return a.font_hash == b.font_hash && a.size_q6 == b.size_q6 && a.scale_q6 == b.scale_q6 && a.text == b.text; }
+bool operator()(const RunCacheKeyView& a, const RunCacheKey& b) const noexcept { return (*this)(b, a); } }; }
+struct kova_glyph_atlas { static constexpr size_t kMaxRunCacheEntries = 512u;
 struct RunCacheEntry { std::vector<kova_shaped_glyph_c_t> glyphs; std::list<RunCacheKey>::iterator lru_it; };
-uint32_t width = 0, height = 0; uint32_t cursor_x = 1, cursor_y = 1, shelf_h = 0;
+uint32_t width = 0, height = 0, cursor_x = 1, cursor_y = 1, shelf_h = 0;
 uint64_t cache_hits = 0, cache_misses = 0, missing_glyph_count = 0, upload_epoch = 0; std::vector<uint8_t> alpha;
-std::unordered_map<AtlasGlyphKey, PackedGlyphVal, AtlasGlyphKeyHash> map;
-std::list<RunCacheKey> run_cache_lru;
-std::unordered_map<RunCacheKey, RunCacheEntry, RunCacheKeyHash> run_cache;
+std::unordered_map<AtlasGlyphKey, PackedGlyphVal, AtlasGlyphKeyHash> map; std::list<RunCacheKey> run_cache_lru;
+std::unordered_map<RunCacheKey, RunCacheEntry, RunCacheKeyHash, RunCacheKeyEq> run_cache;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory;
 std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> dw_format_cache; std::wstring dw_default_mono;
@@ -914,8 +924,8 @@ if (!atlas || !utf8_text || utf8_len == 0 || !std::isfinite(font_size_px) || !st
 font_size_px <= 0.0f || dpi_scale <= 0.0f) return 0;
 const std::string_view fam_sv = (font_family && font_family[0] != '\0') ? font_family : "sans-serif";
 const uint32_t font_hash = hash_str32(fam_sv); const uint32_t size_q6 = quantize_q6(font_size_px);
-const uint32_t scale_q6 = quantize_q6(dpi_scale); RunCacheKey rkey{font_hash, size_q6, scale_q6, std::string(utf8_text, utf8_len)};
-const auto rit = atlas->run_cache.find(rkey); if (rit != atlas->run_cache.end()) {
+const uint32_t scale_q6 = quantize_q6(dpi_scale); const RunCacheKeyView rview{font_hash, size_q6, scale_q6, std::string_view(utf8_text, utf8_len)};
+const auto rit = atlas->run_cache.find(rview); if (rit != atlas->run_cache.end()) {
 atlas->run_cache_lru.splice(atlas->run_cache_lru.begin(), atlas->run_cache_lru, rit->second.lru_it);
 const auto& cached = rit->second.glyphs;
 for (const auto& cg : cached) { if (cg.is_missing_glyph) atlas->missing_glyph_count += 1;
@@ -1017,32 +1027,26 @@ collector.dpi_scale = dpi_scale; collector.u16_to_u8 = &u16_to_u8; collector.wte
 collector.allow_reset = &allow_reset; collector.restart_after_reset = &restart_after_reset; collector.run_cacheable = &run_cacheable;
 (void)layout->Draw(nullptr, &collector, 0.0f, 0.0f); } } }
 #elif defined(__APPLE__)
-const float eff = font_size_px * dpi_scale;
-CFStringRef fn = CFStringCreateWithCString(nullptr, fam_sv == "monospace" ? "Menlo" : "Helvetica", kCFStringEncodingUTF8);
-CTFontRef ctf = CTFontCreateWithName(fn, eff, nullptr); CFRelease(fn);
-for (size_t pos = 0; pos < utf8_len && !restart_after_reset;) { size_t cpos = pos; uint32_t cp = 0; decode_utf8_at(utf8_text, utf8_len, pos, cp);
-UniChar u = cp <= 0xffffu ? UniChar(cp) : 0xfffdu; CGGlyph gid = 0; const bool ok_g = CTFontGetGlyphsForCharacters(ctf, &u, &gid, 1);
-const bool is_space = (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r');
-bool is_missing = (!ok_g && !is_space);
-if (is_missing) atlas->missing_glyph_count += 1; CGSize adv{}; CTFontGetAdvancesForGlyphs(ctf, kCTFontOrientationHorizontal, &gid, &adv, 1);
-PackedGlyphVal pk{}; if (!is_space && gid) { AtlasGlyphKey k{font_hash, gid, size_q6, scale_q6};
-if (auto fd = atlas->map.find(k); fd != atlas->map.end()) { atlas->cache_hits += 1; pk = fd->second; }
-else { CGRect bb = CTFontGetBoundingRectsForGlyphs(ctf, kCTFontOrientationHorizontal, &gid, nullptr, 1);
-if (std::isfinite(bb.origin.x) && std::isfinite(bb.origin.y) && std::isfinite(bb.size.width) && std::isfinite(bb.size.height) &&
-bb.size.width >= 0.0 && bb.size.height >= 0.0 && std::ceil(bb.size.width) + 4.0 <= double(atlas->width) && std::ceil(bb.size.height) + 4.0 <= double(atlas->height)) {
-const uint32_t gw = std::max(1u, uint32_t(std::ceil(bb.size.width)) + 2u), gh = std::max(1u, uint32_t(std::ceil(bb.size.height)) + 2u);
-uint32_t px = 0u, py = 0u, sh = 0u; bool did_reset = false;
-if (try_alloc_atlas_slot(atlas, gw, gh, allow_reset, did_reset, px, py, sh)) {
-if (did_reset) { allow_reset = false; if (!built.empty()) { restart_after_reset = true; break; } }
-std::vector<uint8_t> a8(size_t(gw) * gh, 0);
-CGColorSpaceRef gs = CGColorSpaceCreateDeviceGray(); CGContextRef ctx = gs ? CGBitmapContextCreate(a8.data(), gw, gh, 8, gw, gs, kCGImageAlphaOnly) : nullptr;
-if (ctx) { CGContextSetGrayFillColor(ctx, 1, 1); CGPoint pt{-bb.origin.x + 1, -bb.origin.y + 1}; CTFontDrawGlyphs(ctf, &gid, &pt, 1, ctx);
-CGContextRelease(ctx); for (uint32_t ry = 0; ry < gh; ++ry) std::memcpy(atlas->alpha.data() + size_t(py + ry) * atlas->width + px, a8.data() + size_t(ry) * gw, gw);
-pk = {px, py, gw, gh, int32_t(std::floor(bb.origin.x)), int32_t(-std::ceil(bb.origin.y + bb.size.height))};
-atlas->cursor_x = px + gw + 1u; atlas->cursor_y = py; atlas->shelf_h = std::max(sh, gh + 1u); atlas->cache_misses += 1; atlas->upload_epoch += 1; atlas->map.emplace(k, pk); } if (gs) CGColorSpaceRelease(gs); } }
+const float eff = font_size_px * dpi_scale; const std::string fam_str = (fam_sv == "monospace") ? "Menlo" : std::string(fam_sv);
+CFStringRef fn = CFStringCreateWithCString(nullptr, fam_str.c_str(), kCFStringEncodingUTF8); CTFontRef ctf = fn ? CTFontCreateWithName(fn, eff, nullptr) : nullptr; if (fn) CFRelease(fn);
+if (!ctf) ctf = CTFontCreateWithName(CFSTR("Helvetica"), eff, nullptr);
+for (size_t pos = 0; ctf && pos < utf8_len && !restart_after_reset;) { size_t cpos = pos; uint32_t cp = 0; decode_utf8_at(utf8_text, utf8_len, pos, cp);
+UniChar u[2]{}; CFIndex ulen = 1; if (cp <= 0xffffu) u[0] = UniChar(cp); else if (cp <= 0x10ffffu) { uint32_t sv = cp - 0x10000u; u[0] = UniChar(0xd800u + (sv >> 10)); u[1] = UniChar(0xdc00u + (sv & 0x3ffu)); ulen = 2; } else u[0] = 0xfffdu;
+CGGlyph gids[2]{0, 0}; bool ok_g = CTFontGetGlyphsForCharacters(ctf, u, gids, ulen); const bool is_space = (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'); CTFontRef draw_f = ctf, fb_f = nullptr;
+if (!ok_g && !is_space) if (CFStringRef cs_cp = CFStringCreateWithCharacters(nullptr, u, ulen)) { fb_f = CTFontCreateForString(ctf, cs_cp, CFRangeMake(0, ulen)); CFRelease(cs_cp); if (fb_f && CTFontGetGlyphsForCharacters(fb_f, u, gids, ulen)) { ok_g = true; draw_f = fb_f; } }
+CGGlyph gid = gids[0]; bool is_missing = (!ok_g && !is_space); if (is_missing) atlas->missing_glyph_count += 1; CGSize adv{}; CTFontGetAdvancesForGlyphs(draw_f, kCTFontOrientationHorizontal, &gid, &adv, 1);
+uint32_t fb_salt = 0u; if (draw_f != ctf) if (CFStringRef ps = CTFontCopyPostScriptName(draw_f)) { char psb[256]{}; if (CFStringGetCString(ps, psb, sizeof(psb), kCFStringEncodingUTF8)) fb_salt = hash_str32(psb) ^ 0x9e3779b9u; else { const CFIndex need = CFStringGetMaximumSizeForEncoding(CFStringGetLength(ps), kCFStringEncodingUTF8) + 1; std::string dyn(size_t(need > 0 ? need : 1), '\0'); if (CFStringGetCString(ps, dyn.data(), need, kCFStringEncodingUTF8)) fb_salt = hash_str32(dyn.c_str()) ^ 0x9e3779b9u; } CFRelease(ps); }
+PackedGlyphVal pk{}; if (!is_space && gid) { AtlasGlyphKey k{font_hash ^ fb_salt, gid, size_q6, scale_q6};
+if (auto fd = atlas->map.find(k); fd != atlas->map.end()) { atlas->cache_hits += 1; pk = fd->second; } else { CGRect bb = CTFontGetBoundingRectsForGlyphs(draw_f, kCTFontOrientationHorizontal, &gid, nullptr, 1);
+if (std::isfinite(bb.origin.x) && std::isfinite(bb.origin.y) && std::isfinite(bb.size.width) && std::isfinite(bb.size.height) && bb.size.width >= 0.0 && bb.size.height >= 0.0 && std::ceil(bb.size.width) + 4.0 <= double(atlas->width) && std::ceil(bb.size.height) + 4.0 <= double(atlas->height)) {
+const uint32_t gw = std::max(1u, uint32_t(std::ceil(bb.size.width)) + 2u), gh = std::max(1u, uint32_t(std::ceil(bb.size.height)) + 2u); uint32_t px = 0u, py = 0u, sh = 0u; bool did_reset = false;
+if (try_alloc_atlas_slot(atlas, gw, gh, allow_reset, did_reset, px, py, sh)) { if (did_reset) { allow_reset = false; if (!built.empty()) { restart_after_reset = true; if (fb_f) CFRelease(fb_f); break; } }
+std::vector<uint8_t> a8(size_t(gw) * gh, 0); CGContextRef ctx = CGBitmapContextCreate(a8.data(), gw, gh, 8, gw, nullptr, kCGImageAlphaOnly);
+if (ctx) { CGContextSetGrayFillColor(ctx, 1, 1); CGPoint pt{-bb.origin.x + 1, -bb.origin.y + 1}; CTFontDrawGlyphs(draw_f, &gid, &pt, 1, ctx); CGContextRelease(ctx);
+for (uint32_t ry = 0; ry < gh; ++ry) std::memcpy(atlas->alpha.data() + size_t(py + ry) * atlas->width + px, a8.data() + size_t(ry) * gw, gw);
+pk = {px, py, gw, gh, int32_t(std::floor(bb.origin.x)), int32_t(-std::ceil(bb.origin.y + bb.size.height))}; atlas->cursor_x = px + gw + 1u; atlas->cursor_y = py; atlas->shelf_h = std::max(sh, gh + 1u); atlas->cache_misses += 1; atlas->upload_epoch += 1; atlas->map.emplace(k, pk); } } }
 if (pk.w == 0u || pk.h == 0u) { run_cacheable = false; if (!is_missing) { is_missing = true; atlas->missing_glyph_count += 1; } } } }
-built.push_back({gid, uint32_t(cpos), float(adv.width) / dpi_scale, 0, 0, pk.x, pk.y, pk.w, pk.h, pk.bearing_x, pk.bearing_y, is_missing}); }
-CFRelease(ctf);
+if (fb_f) CFRelease(fb_f); built.push_back({gid, uint32_t(cpos), float(adv.width) / dpi_scale, 0, 0, pk.x, pk.y, pk.w, pk.h, pk.bearing_x, pk.bearing_y, is_missing}); } if (ctf) CFRelease(ctf);
 #else
 const float effective_px = font_size_px * dpi_scale; PangoFontDescription* desc = pango_font_description_new();
 pango_font_description_set_family(desc, std::string(fam_sv).c_str());
@@ -1099,7 +1103,7 @@ if (run_cacheable && !built.empty()) {
 if (atlas->run_cache.size() >= kova_glyph_atlas::kMaxRunCacheEntries && !atlas->run_cache_lru.empty()) {
 atlas->run_cache.erase(atlas->run_cache_lru.back());
 atlas->run_cache_lru.pop_back(); }
-atlas->run_cache_lru.push_front(rkey);
+RunCacheKey rkey{font_hash, size_q6, scale_q6, std::string(utf8_text, utf8_len)}; atlas->run_cache_lru.push_front(rkey);
 atlas->run_cache.emplace(std::move(rkey), kova_glyph_atlas::RunCacheEntry{std::move(built), atlas->run_cache_lru.begin()}); }
 return total; }
 void kova_glyph_atlas_get_stats(const kova_glyph_atlas_t* atlas, kova_glyph_atlas_stats_c_t* out_stats) { if (!atlas || !out_stats) return;
