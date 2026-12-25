@@ -65,3 +65,143 @@ fn byte_access() {
     assert((arena.read_byte(7) ?? 0) == 0)
     arena.destroy()
 }
+
+@test("ptr_at rejects unwritten offsets, negatives, OOB, and post-end_frame")
+fn ptr_at_bounds_and_lazy_buffer() {
+    let mut arena = FrameScratch.new(FrameScratchConfig { min_retain_bytes: 64 })
+    arena.begin_frame()
+    assert((arena.alloc_bytes(32, 8) ?? -1) == 0)
+    // Buffer length is still 0 before any write: must return 0, never 0 + offset
+    assert(arena.ptr_at(0) == 0)
+    assert(arena.ptr_at(16) == 0)
+    assert(arena.ptr_at(-1) == 0)
+    assert(arena.ptr_at(32) == 0)
+
+    // After writing offset 0, only offset 0 is materialized
+    assert(arena.write_byte(0, 7))
+    let base = arena.ptr_at(0)
+    assert(base != 0)
+    assert(arena.ptr_at(16) == 0)
+
+    // After pad_to(32), offsets [0..32) are materialized and contiguous
+    assert(arena.pad_to(32))
+    assert(arena.ptr_at(0) == base)
+    assert(arena.ptr_at(16) == base + 16)
+    assert(arena.ptr_at(31) == base + 31)
+    assert(arena.ptr_at(32) == 0)
+    assert(arena.ptr_at(-5) == 0)
+
+    arena.end_frame()
+    assert(arena.ptr_at(0) == 0)
+    assert(arena.ptr_at(16) == 0)
+    arena.destroy()
+}
+
+@test("write_u32_le and write_string_bytes overflow guards, gaps, and overlaps")
+fn bulk_write_overflow_gap_and_overlap() {
+    let mut arena = FrameScratch.new(FrameScratchConfig { min_retain_bytes: 128 })
+    arena.begin_frame()
+    assert((arena.alloc_bytes(64, 1) ?? -1) == 0)
+
+    // Signed arithmetic overflow rejection (must return false, never trap)
+    assert(!arena.write_u32_le(9223372036854775806, 0x12345678))
+    assert(!arena.write_string_bytes(9223372036854775806, "abcd"))
+    assert(!arena.write_string_bytes(9223372036854775807, ""))
+    assert(!arena.write_u32_le(-1, 0x11223344))
+    assert(!arena.write_string_bytes(-1, "x"))
+    assert(!arena.write_u32_le(61, 0x11223344))
+    assert(!arena.write_string_bytes(62, "abc"))
+
+    // 4B gap before write_u32_le at offset 4
+    assert(arena.write_u32_le(4, 0x12345678))
+    assert((arena.read_byte(0) ?? 255) == 0)
+    assert((arena.read_byte(1) ?? 255) == 0)
+    assert((arena.read_byte(2) ?? 255) == 0)
+    assert((arena.read_byte(3) ?? 255) == 0)
+    assert((arena.read_byte(4) ?? 0) == 0x78)
+    assert((arena.read_byte(5) ?? 0) == 0x56)
+    assert((arena.read_byte(6) ?? 0) == 0x34)
+    assert((arena.read_byte(7) ?? 0) == 0x12)
+
+    // 16B gap (offsets [8..24)) before write_string_bytes at offset 24
+    assert(arena.write_string_bytes(24, "KovaUI!"))
+    let mut g: i64 = 8
+    while g < 24 {
+        assert((arena.read_byte(g) ?? 255) == 0)
+        g += 1
+    }
+    assert((arena.read_byte(24) ?? 0) == 75)   // 'K'
+    assert((arena.read_byte(25) ?? 0) == 111)  // 'o'
+    assert((arena.read_byte(26) ?? 0) == 118)  // 'v'
+    assert((arena.read_byte(27) ?? 0) == 97)   // 'a'
+    assert((arena.read_byte(28) ?? 0) == 85)   // 'U'
+    assert((arena.read_byte(29) ?? 0) == 73)   // 'I'
+    assert((arena.read_byte(30) ?? 0) == 33)   // '!'
+
+    // In-bounds overwrite (offset < blen, fully inside blen)
+    assert(arena.write_u32_le(4, 0xAABBCCDD))
+    assert((arena.read_byte(4) ?? 0) == 0xDD)
+    assert((arena.read_byte(5) ?? 0) == 0xCC)
+    assert((arena.read_byte(6) ?? 0) == 0xBB)
+    assert((arena.read_byte(7) ?? 0) == 0xAA)
+
+    // Partial tail-straddling overwrite for write_string_bytes (blen is 31, write 6 bytes at 29..35)
+    assert(arena.write_string_bytes(29, "123456"))
+    assert((arena.read_byte(28) ?? 0) == 85)   // 'U' untouched
+    assert((arena.read_byte(29) ?? 0) == 49)   // '1'
+    assert((arena.read_byte(30) ?? 0) == 50)   // '2'
+    assert((arena.read_byte(31) ?? 0) == 51)   // '3'
+    assert((arena.read_byte(32) ?? 0) == 52)   // '4'
+    assert((arena.read_byte(33) ?? 0) == 53)   // '5'
+    assert((arena.read_byte(34) ?? 0) == 54)   // '6'
+
+    // Partial tail-straddling overwrite for write_u32_le (blen is 35, write 4 bytes at 33..37)
+    assert(arena.write_u32_le(33, 0x04030201))
+    assert((arena.read_byte(32) ?? 0) == 52)   // '4' untouched
+    assert((arena.read_byte(33) ?? 0) == 1)
+    assert((arena.read_byte(34) ?? 0) == 2)
+    assert((arena.read_byte(35) ?? 0) == 3)
+    assert((arena.read_byte(36) ?? 0) == 4)
+
+    arena.end_frame()
+    arena.destroy()
+}
+
+@test("end_frame resets grew without begin_frame, counts shrink os_alloc, and destroy resets state")
+fn end_frame_without_begin_and_destroy_reset() {
+    let mut arena = FrameScratch.new(FrameScratchConfig {
+        min_retain_bytes: 64,
+        shrink_cooldown_frames: 2,
+        ema_shift: 1,
+    })
+
+    // Frame 0: burst without calling begin_frame
+    assert((arena.alloc_bytes(1024, 8) ?? -1) == 0)
+    arena.end_frame()
+    assert(arena.stats().grow_count == 1)
+    assert(arena.stats().os_alloc_count == 1)
+    assert(arena.stats().zero_alloc_frames == 0)
+
+    // Subsequent calm frames without calling begin_frame must shrink and count zero_alloc_frames
+    let mut i: i64 = 0
+    while i < 20 {
+        assert((arena.alloc_bytes(16, 8) ?? -1) == 0)
+        arena.end_frame()
+        i += 1
+    }
+    let st = arena.stats()
+    assert(st.shrink_count >= 1)
+    assert(st.retained_cap_bytes == 64)
+    assert(st.zero_alloc_frames > 0)
+    assert(st.os_alloc_count == st.grow_count + st.shrink_count)
+
+    // Destroy mid-frame after a growth and reuse the same instance cleanly
+    assert((arena.alloc_bytes(256, 8) ?? -1) == 0)
+    arena.destroy()
+    assert(arena.stats().retained_cap_bytes == 0)
+    // Next frame should grow fresh from 0 capacity and not carry stale calm/grew state
+    assert((arena.alloc_bytes(16, 8) ?? -1) == 0)
+    arena.end_frame()
+    assert(arena.stats().retained_cap_bytes >= 16)
+    arena.destroy()
+}
