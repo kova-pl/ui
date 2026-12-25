@@ -14,12 +14,12 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.http.{
     HttpBodyReader, HttpBodyWriter, HttpClientConn, HttpErr, HttpKeepAliveConn,
-    HttpMethod, HttpRequest, HttpResponse, HttpServer, HttpStatus,
+    HttpMethod, HttpRequest, HttpResponse, HttpServer, HttpStatus, HttpTimeouts,
     ServerShutdown, SseEvent, header_value,
 }
 import std.io.{Reactor, Reader, eprintln}
-import std.sync.{Completion, Mutex, SyncErr}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.sync.{Completion, Mutex, Semaphore, SyncErr}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{contains, strip_prefix, to_lower, trim_ascii}
 import std.time.{Deadline, Duration}
 import x.app.mcp.protocol.{
@@ -39,6 +39,54 @@ pub type HttpAuthVerifier[S] = fn(S, String, String) -> Result[Principal, McpErr
 /// Optional hook invoked when an HTTP SSE response detects client disconnect during streaming.
 pub type SseDisconnectHook[S] = fn(S, String, String) -> void
 
+const MAX_I64_NS: i64 = 9223372036854775807
+const NS_PER_MS: i64 = 1000000
+const DEFAULT_SSE_PROBE_INTERVAL_MS: i64 = 25
+const SSE_CONFIRM_DELAY_NS: i64 = 1000000
+const DEFAULT_MAX_CONCURRENT_CONNS: i64 = 32
+const DEFAULT_READ_HEADER_TIMEOUT_MS: i64 = 10000
+const DEFAULT_IDLE_TIMEOUT_MS: i64 = 30000
+
+fn saturating_timeout_ms_to_ns_u64(timeout_ms: i64, default_ms: i64) -> u64 {
+    let effective_ms = if timeout_ms > 0 { timeout_ms } else { default_ms }
+    if effective_ms <= 0 {
+        return 0
+    }
+    let max_ms = MAX_I64_NS / NS_PER_MS
+    let ns_i64 = if effective_ms > max_ms {
+        MAX_I64_NS
+    } else {
+        effective_ms * NS_PER_MS
+    }
+    return builtin.lossy_to[u64](ns_i64)
+}
+
+/// Saturating monotonic deadline addition in nanoseconds.
+/// Clamps negative `now_ns` or `delta_ns` to 0 and saturates at `i64::MAX` without signed overflow.
+pub fn saturating_deadline_add_ns(now_ns: i64, delta_ns: i64) -> i64 {
+    let safe_now = if now_ns < 0 { 0 } else { now_ns }
+    if delta_ns <= 0 {
+        return safe_now
+    }
+    if delta_ns > MAX_I64_NS - safe_now {
+        return MAX_I64_NS
+    }
+    return safe_now + delta_ns
+}
+
+/// Compute the next SSE probe monotonic deadline in nanoseconds from `now_ns` and
+/// configured `interval_ms`, saturating at `i64::MAX` without signed overflow.
+/// Mirrors `compute_deadline_ns` saturation semantics before ms-to-ns multiplication.
+pub fn compute_sse_probe_deadline_ns(now_ns: i64, interval_ms: i64) -> i64 {
+    let safe_now = if now_ns < 0 { 0 } else { now_ns }
+    let effective_ms = if interval_ms > 0 { interval_ms } else { DEFAULT_SSE_PROBE_INTERVAL_MS }
+    let max_delta_ms = (MAX_I64_NS - safe_now) / NS_PER_MS
+    if effective_ms > max_delta_ms {
+        return MAX_I64_NS
+    }
+    return safe_now + effective_ms * NS_PER_MS
+}
+
 pub struct HttpMcpConfig {
     pub endpoint_path: String = "/mcp",
     pub expected_audience: String = "kova-app-mcp",
@@ -48,6 +96,12 @@ pub struct HttpMcpConfig {
     pub sse_probe_comments: i64 = 0,
     /// Interval (ms) between live SSE keep-alive/disconnect probe comments during execution.
     pub sse_probe_interval_ms: i64 = 25,
+    /// Maximum number of concurrent accepted HTTP connections served by `serve_http_loop`.
+    pub max_concurrent_conns: i64 = 32,
+    /// Maximum time (ms) to wait for HTTP request headers on a connection (<= 0 uses default 10000ms).
+    pub read_header_timeout_ms: i64 = 10000,
+    /// Maximum idle time (ms) waiting for keep-alive traffic or body progress (<= 0 uses default 30000ms).
+    pub idle_timeout_ms: i64 = 30000,
 }
 
 impl HttpMcpConfig {
@@ -58,7 +112,24 @@ impl HttpMcpConfig {
             allowed_origins: move allowed_origins,
             require_protocol_header: true,
             sse_probe_comments: 0,
-            sse_probe_interval_ms: 25,
+            sse_probe_interval_ms: DEFAULT_SSE_PROBE_INTERVAL_MS,
+            max_concurrent_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+            read_header_timeout_ms: DEFAULT_READ_HEADER_TIMEOUT_MS,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+        }
+    }
+
+    pub fn snapshot(self) -> HttpMcpConfig {
+        return HttpMcpConfig {
+            endpoint_path: self.endpoint_path,
+            expected_audience: self.expected_audience,
+            allowed_origins: self.allowed_origins.clone(),
+            require_protocol_header: self.require_protocol_header,
+            sse_probe_comments: self.sse_probe_comments,
+            sse_probe_interval_ms: self.sse_probe_interval_ms,
+            max_concurrent_conns: self.max_concurrent_conns,
+            read_header_timeout_ms: self.read_header_timeout_ms,
+            idle_timeout_ms: self.idle_timeout_ms,
         }
     }
 }
@@ -148,18 +219,14 @@ pub struct HttpEvalResult {
     pub principal_subject: String,
 }
 
-/// Run all HTTP-level and MCP transport-metadata pre-validation strictly before
-/// opening an SSE stream or dispatching any business tool.
-@io
-pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
-                                   verifier: HttpAuthVerifier[S], move req: HttpRequest) -> Result[ValidatedHttpRequest, HttpEvalResult] {
+fn prevalidate_http_head_and_token(mut config: HttpMcpConfig, method: String, path: String, headers: String) -> Result[String, HttpEvalResult] {
     // 1. Endpoint path & HTTP method check.
-    if req.path != config.endpoint_path {
-        let err = McpError.method_not_found("unknown endpoint: " + req.path)
+    if path != config.endpoint_path {
+        let err = McpError.method_not_found("unknown endpoint: " + path)
         let resp = json_error_response_with_status(404, "null", err)
         return Err(make_error_eval(move resp, err, ""))
     }
-    if req.method != "POST" {
+    if method != "POST" {
         let err = McpError.invalid_request("MCP Streamable HTTP requires POST")
         let resp = json_error_response_with_status(405, "null", err)
             .with_header("Allow", "POST")
@@ -167,7 +234,7 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
     }
 
     // 2. Origin validation (reject unknown/disallowed Origin with 403 invalidOrigin).
-    if let Some(origin_raw) = header_value(req.headers, "Origin") {
+    if let Some(origin_raw) = header_value(headers, "Origin") {
         let origin = trim_ascii(origin_raw)
         if origin == "" || !is_origin_allowed(origin, config.allowed_origins.as_slice()) {
             let err = McpError.invalid_origin("disallowed Origin header: " + origin)
@@ -175,14 +242,16 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
         }
     }
 
-    // 3. Authentication, audience, and scope verification.
-    let Some(token) = extract_bearer_token(req.headers) else {
+    // 3a. Extract Bearer token before touching host/service state.
+    let Some(token) = extract_bearer_token(headers) else {
         let err = McpError.unauthorized("missing or malformed Authorization Bearer token")
         return Err(make_error_eval(json_error_response(err), err, ""))
     }
-    let principal = verifier(host.service, token, config.expected_audience) catch err {
-        return Err(make_error_eval(json_error_response(err), err, ""))
-    }
+    return Ok(token)
+}
+
+fn prevalidate_http_after_auth(mut config: HttpMcpConfig, move principal: Principal,
+                               move req: HttpRequest) -> Result[ValidatedHttpRequest, HttpEvalResult] {
     if config.expected_audience != "" && principal.audience != config.expected_audience {
         let err = McpError.forbidden("token audience mismatch: expected " + config.expected_audience)
         return Err(make_error_eval(json_error_response(err), err, principal.subject))
@@ -284,6 +353,20 @@ pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpC
         wants_sse: wants_sse(req.headers),
         is_notification: false,
     })
+}
+
+/// Run all HTTP-level and MCP transport-metadata pre-validation strictly before
+/// opening an SSE stream or dispatching any business tool.
+@io
+pub fn prevalidate_http_request[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
+                                   verifier: HttpAuthVerifier[S], move req: HttpRequest) -> Result[ValidatedHttpRequest, HttpEvalResult] {
+    let token = prevalidate_http_head_and_token(mut config, req.method, req.path, req.headers) catch err_eval {
+        return Err(move err_eval)
+    }
+    let principal = verifier(host.service, token, config.expected_audience) catch err {
+        return Err(make_error_eval(json_error_response(err), err, ""))
+    }
+    return prevalidate_http_after_auth(mut config, move principal, move req)
 }
 
 /// Dispatch an already-validated HTTP MCP request against `AppMcpHost[S]`.
@@ -408,9 +491,7 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
     }
 
     // 4. Bind live connection probing and CancelFlag to the business execution duration.
-    let probe_interval_ms = if config.sse_probe_interval_ms > 0 { config.sse_probe_interval_ms } else { 25 }
-    let safe_probe_interval_ms = if probe_interval_ms > 9223372036854 { 9223372036854 } else { probe_interval_ms }
-    let probe_interval_ns = safe_probe_interval_ms * 1000000
+    let probe_interval_ms = config.sse_probe_interval_ms
     let stop_probe = Completion.new()
     defer stop_probe.destroy()
     let probe_disconnected = Mutex[bool].new(false)
@@ -425,7 +506,7 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
     let probe_spawned = probe_mgr.spawn(move || {
         let mut pw = probe_writer
         while true {
-            let next_deadline = Deadline.at_ns(monotonic_now_ns() + probe_interval_ns)
+            let next_deadline = Deadline.at_ns(compute_sse_probe_deadline_ns(monotonic_now_ns(), probe_interval_ms))
             match probe_stop.wait_deadline(next_deadline) {
                 Ok(_) => { break },
                 Err(SyncErr.Timeout) => {},
@@ -440,7 +521,7 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
             // Allow peer TCP stack to reply with RST on a half-closed (FIN) socket,
             // then send a lightweight follow-up comment so disconnect is observed within
             // a single probe cycle instead of waiting for a second full interval.
-            let confirm_deadline = Deadline.at_ns(monotonic_now_ns() + 1000000)
+            let confirm_deadline = Deadline.at_ns(saturating_deadline_add_ns(monotonic_now_ns(), SSE_CONFIRM_DELAY_NS))
             match probe_stop.wait_deadline(confirm_deadline) {
                 Ok(_) => { break },
                 Err(SyncErr.Timeout) => {},
@@ -503,26 +584,478 @@ pub fn handle_http_conn[S](mut host: AppMcpHost[S], mut config: HttpMcpConfig,
     writer.finish() catch {}
 }
 
+/// Serializes access to `AppMcpHost[S]` (registries, audit log, and business service `S`)
+/// across concurrent HTTP connection workers without holding a `MutexGuard` across `@io` calls.
+struct SharedHost[S] {
+    gate: Semaphore,
+    slot: Mutex[Option[AppMcpHost[S]]],
+}
+
+impl[S] SharedHost[S] {
+    @io
+    fn create(move host: AppMcpHost[S]) -> SharedHost[S] {
+        return SharedHost[S] {
+            gate: Semaphore.new(1),
+            slot: Mutex[Option[AppMcpHost[S]]].new(Some(move host)),
+        }
+    }
+
+    @io
+    fn acquire_host(self) -> Option[AppMcpHost[S]] {
+        self.gate.acquire()
+        let taken = self.slot.replace(None)
+        if taken.is_none() {
+            self.gate.release()
+            return None
+        }
+        return move taken
+    }
+
+    @io
+    fn release_host(self, move host: AppMcpHost[S]) -> void {
+        self.slot.set(Some(move host))
+        self.gate.release()
+    }
+
+    @io
+    fn take_final(self) -> Option[AppMcpHost[S]] {
+        return self.slot.replace(None)
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.gate.destroy()
+        self.slot.destroy()
+    }
+}
+
+struct LoopBudgetState {
+    max_requests: i64,
+    reserved: i64,
+    completed: i64,
+    stopped: bool,
+}
+
+struct ReserveOutcome {
+    admitted: bool,
+    reached_limit: bool,
+}
+
+struct LoopBudget {
+    state: Mutex[LoopBudgetState],
+    in_flight_done: Completion,
+}
+
+impl LoopBudget {
+    @io
+    fn create(max_requests: i64) -> LoopBudget {
+        return LoopBudget {
+            state: Mutex[LoopBudgetState].new(LoopBudgetState {
+                max_requests: max_requests,
+                reserved: 0,
+                completed: 0,
+                stopped: false,
+            }),
+            in_flight_done: Completion.new(),
+        }
+    }
+
+    @io
+    fn try_reserve(self) -> ReserveOutcome {
+        return self.state.with_lock[ReserveOutcome](|mut s: LoopBudgetState| {
+            if s.stopped || (s.max_requests > 0 && s.reserved >= s.max_requests) {
+                return ReserveOutcome { admitted: false, reached_limit: false }
+            }
+            s.reserved += 1
+            let reached = s.max_requests > 0 && s.reserved >= s.max_requests
+            if reached {
+                s.stopped = true
+            }
+            return ReserveOutcome { admitted: true, reached_limit: reached }
+        })
+    }
+
+    @io
+    fn mark_completed(self) -> bool {
+        let all_done = self.state.with_lock[bool](|mut s: LoopBudgetState| {
+            s.completed += 1
+            return s.stopped && s.completed >= s.reserved
+        })
+        if all_done {
+            self.in_flight_done.complete()
+        }
+        return all_done
+    }
+
+    @io
+    fn stop(self) -> void {
+        let all_done = self.state.with_lock[bool](|mut s: LoopBudgetState| {
+            s.stopped = true
+            return s.completed >= s.reserved
+        })
+        if all_done {
+            self.in_flight_done.complete()
+        }
+    }
+
+    @io
+    fn stop_and_wait_in_flight(self) -> void {
+        let already_done = self.state.with_lock[bool](|mut s: LoopBudgetState| {
+            s.stopped = true
+            return s.completed >= s.reserved
+        })
+        if !already_done {
+            let _ = self.in_flight_done.wait_deadline(Deadline.none())
+        }
+    }
+
+    @io
+    fn is_stopped(self) -> bool {
+        return self.state.get().stopped
+    }
+
+    @io
+    fn completed(self) -> i64 {
+        return self.state.get().completed
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.state.destroy()
+        self.in_flight_done.destroy()
+    }
+}
+
+@io
+fn invoke_sse_disconnect_synced[S](shared_host: SharedHost[S],
+                                   on_sse_disconnect: Option[SseDisconnectHook[S]],
+                                   principal_subject: String, reason: String) -> void {
+    let Some(hook) = on_sse_disconnect else { return }
+    let Some(move h) = shared_host.acquire_host() else { return }
+    hook(h.service, principal_subject, reason)
+    shared_host.release_host(move h)
+}
+
+@io
+fn serve_single_request_synced[S](shared_host: SharedHost[S], mut config: HttpMcpConfig,
+                                  verifier: HttpAuthVerifier[S], mut conn: HttpKeepAliveConn,
+                                  move req: HttpRequest,
+                                  on_sse_disconnect: Option[SseDisconnectHook[S]],
+                                  allow_keep_alive: bool) -> bool {
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+
+    // 1a. Validate path, method, Origin, and Bearer token outside the host lock.
+    let token = prevalidate_http_head_and_token(mut config, req.method, req.path, req.headers) catch err_eval {
+        let mut err_res = move err_eval
+        conn.respond(mut err_res.response, allow_keep_alive) catch { return false }
+        return allow_keep_alive
+    }
+
+    // 1b. Authenticate under serialized host access (verifier touches `host.service`).
+    let Some(move h_pre) = shared_host.acquire_host() else { return false }
+    let auth_res = verifier(h_pre.service, token, config.expected_audience)
+    shared_host.release_host(move h_pre)
+    let principal_auth = auth_res catch err {
+        let mut err_res = make_error_eval(json_error_response(err), err, "")
+        conn.respond(mut err_res.response, allow_keep_alive) catch { return false }
+        return allow_keep_alive
+    }
+
+    // 1c. Validate audience, MCP headers, UTF-8 body, and JSON-RPC metadata outside the host lock.
+    let validated = prevalidate_http_after_auth(mut config, move principal_auth, move req) catch err_eval {
+        let mut err_res = move err_eval
+        conn.respond(mut err_res.response, allow_keep_alive) catch { return false }
+        return allow_keep_alive
+    }
+
+    // 2. Non-SSE requests and notifications preserve existing JSON / 204 behavior.
+    if validated.is_notification || !validated.wants_sse {
+        let Some(move h_disp) = shared_host.acquire_host() else { return false }
+        let mut host_disp = move h_disp
+        let mut eval = dispatch_validated_http_request[S](mut host_disp, move validated, cancel)
+        shared_host.release_host(move host_disp)
+        conn.respond(mut eval.response, allow_keep_alive) catch { return false }
+        return allow_keep_alive
+    }
+
+    let mut principal = validated.principal.snapshot()
+    let body_text = validated.body_text
+    let tmeta = validated.transport_meta
+    let principal_subject = principal.subject
+
+    // 3. Open SSE response stream BEFORE business dispatch, outside the host lock.
+    let mut sse_head = HttpResponse.sse("")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("MCP-Protocol-Version", MCP_PROTOCOL_2026_07_28)
+    let mut writer = conn.begin_chunked(mut sse_head, false) catch {
+        cancel.cancel("http_sse_open_failed")
+        invoke_sse_disconnect_synced[S](shared_host, on_sse_disconnect, principal_subject, "http_sse_open_failed")
+        return false
+    }
+
+    // Optional immediate probe comments before invoking business logic.
+    let mut p_idx: i64 = 0
+    while p_idx < config.sse_probe_comments {
+        if let Err(_) = write_sse_comment(mut writer, "progress") {
+            cancel.cancel("http_sse_closed")
+            eprintln("[app-mcp-http] SSE client closed before dispatch; propagated cancellation")
+            invoke_sse_disconnect_synced[S](shared_host, on_sse_disconnect, principal_subject, "http_sse_closed")
+            return false
+        }
+        p_idx += 1
+    }
+
+    // 4. Bind live connection probing and CancelFlag to the business execution duration.
+    let probe_interval_ms = config.sse_probe_interval_ms
+    let stop_probe = Completion.new()
+    defer stop_probe.destroy()
+    let probe_disconnected = Mutex[bool].new(false)
+    defer probe_disconnected.destroy()
+    let probe_mgr = TaskMgr.isolated(1, 2)
+    defer probe_mgr.destroy()
+
+    let probe_writer = writer
+    let probe_cancel = cancel
+    let probe_stop = stop_probe
+    let probe_flag = probe_disconnected
+    let probe_spawned = probe_mgr.spawn(move || {
+        let mut pw = probe_writer
+        while true {
+            let next_deadline = Deadline.at_ns(compute_sse_probe_deadline_ns(monotonic_now_ns(), probe_interval_ms))
+            match probe_stop.wait_deadline(next_deadline) {
+                Ok(_) => { break },
+                Err(SyncErr.Timeout) => {},
+                Err(_) => { break },
+            }
+            if let Err(_) = write_sse_comment(mut pw, "progress") {
+                probe_flag.set(true)
+                probe_cancel.cancel("http_sse_closed")
+                eprintln("[app-mcp-http] SSE client closed during execution; propagated cancellation")
+                break
+            }
+            let confirm_deadline = Deadline.at_ns(saturating_deadline_add_ns(monotonic_now_ns(), SSE_CONFIRM_DELAY_NS))
+            match probe_stop.wait_deadline(confirm_deadline) {
+                Ok(_) => { break },
+                Err(SyncErr.Timeout) => {},
+                Err(_) => { break },
+            }
+            if let Err(_) = write_sse_comment(mut pw, "ping") {
+                probe_flag.set(true)
+                probe_cancel.cancel("http_sse_closed")
+                eprintln("[app-mcp-http] SSE client closed during execution; propagated cancellation")
+                break
+            }
+        }
+    }).is_ok()
+    let mut probe_joined = false
+    defer {
+        if !probe_joined {
+            stop_probe.complete()
+            if probe_spawned {
+                let _ = probe_mgr.join(Deadline.none())
+            }
+        }
+    }
+    if !probe_spawned {
+        cancel.cancel("http_sse_open_failed")
+        eprintln("[app-mcp-http] failed to spawn SSE disconnect probe task; aborting stream")
+        invoke_sse_disconnect_synced[S](shared_host, on_sse_disconnect, principal_subject, "http_sse_open_failed")
+        return false
+    }
+
+    // Execute business dispatch under serialized host access while the probe task watches for disconnect.
+    let Some(move h_exec) = shared_host.acquire_host() else {
+        stop_probe.complete()
+        let _ = probe_mgr.join(Deadline.none())
+        probe_joined = true
+        return false
+    }
+    let mut host_exec = move h_exec
+    let reply = handle_modern_request[S](mut host_exec, mut principal, body_text, cancel, Some(tmeta))
+    shared_host.release_host(move host_exec)
+
+    // Stop and join the probe task before writing the final SSE event or releasing resources.
+    stop_probe.complete()
+    if probe_spawned {
+        let _ = probe_mgr.join(Deadline.none())
+    }
+    probe_joined = true
+
+    if probe_disconnected.get() {
+        invoke_sse_disconnect_synced[S](shared_host, on_sse_disconnect, principal_subject, "http_sse_closed")
+        return false
+    }
+
+    // 5. Emit the final JSON-RPC reply event once over the already-opened SSE stream.
+    if reply.has_response {
+        if let Err(_) = write_sse_event(mut writer, "message", reply.json_body) {
+            cancel.cancel("http_sse_closed")
+            eprintln("[app-mcp-http] SSE write failed (client closed); propagated cancellation")
+            invoke_sse_disconnect_synced[S](shared_host, on_sse_disconnect, principal_subject, "http_sse_closed")
+            return false
+        }
+    }
+    writer.finish() catch {}
+    return false
+}
+
+@io
+fn wake_accept_loopback(port: u16) -> void {
+    if port == 0 { return }
+    if let Ok(wake) = HttpClientConn.connect_loopback(port) {
+        wake.close()
+    }
+}
+
+@io
+fn serve_http_conn_loop[S](shared_host: SharedHost[S], move config: HttpMcpConfig,
+                           verifier: HttpAuthVerifier[S], move conn: HttpKeepAliveConn,
+                           on_sse_disconnect: Option[SseDisconnectHook[S]],
+                           budget: LoopBudget, owned_sd: Option[ServerShutdown],
+                           server_port: u16) -> void {
+    let mut active_conn = move conn
+    defer active_conn.close()
+    let mut local_cfg = move config
+    active_conn.set_timeouts(HttpTimeouts {
+        read_header_ns: saturating_timeout_ms_to_ns_u64(
+            local_cfg.read_header_timeout_ms, DEFAULT_READ_HEADER_TIMEOUT_MS),
+        idle_ns: saturating_timeout_ms_to_ns_u64(
+            local_cfg.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS),
+    })
+    while !budget.is_stopped() {
+        let readable = active_conn.wait_readable() catch { break }
+        if !readable { break }
+        if budget.is_stopped() { break }
+        let req_opt = active_conn.next_request() catch { break }
+        let Some(move req) = req_opt else { break }
+        let res = budget.try_reserve()
+        if !res.admitted { break }
+        if res.reached_limit {
+            wake_accept_loopback(server_port)
+        }
+        let keep_alive = !res.reached_limit && !budget.is_stopped()
+        let should_continue = serve_single_request_synced[S](
+            shared_host, mut local_cfg, verifier, mut active_conn, move req,
+            on_sse_disconnect, keep_alive)
+        let all_done = budget.mark_completed()
+        if all_done {
+            if let Some(local_sd) = owned_sd {
+                local_sd.signal(Deadline.at_ns(monotonic_now_ns()))
+            }
+        }
+        if !should_continue || res.reached_limit {
+            break
+        }
+    }
+}
+
 /// Run a Streamable HTTP MCP server loop until `shutdown` is signaled or `max_requests` handled (0 = unlimited).
+/// Accepted connections are dispatched to isolated worker tasks with bounded concurrency (`config.max_concurrent_conns`),
+/// keeping the accept loop non-blocking while serializing `AppMcpHost[S]` and service access.
 @io
 pub fn serve_http_loop[S](mut server: HttpServer, mut host: AppMcpHost[S], mut config: HttpMcpConfig,
                           verifier: HttpAuthVerifier[S], shutdown: Option[ServerShutdown],
                           max_requests: i64, on_sse_disconnect: Option[SseDisconnectHook[S]]) -> i64 {
-    let mut handled: i64 = 0
-    while max_requests <= 0 || handled < max_requests {
-        let conn_opt = match shutdown {
-            Some(sd) => server.accept_until(sd) catch { break },
-            None => {
-                let c = server.accept_conn() catch { break }
-                Some(c)
-            },
-        }
-        let Some(move accepted) = conn_opt else { break }
-        let mut conn = move accepted
-        handle_http_conn[S](mut host, mut config, verifier, mut conn, on_sse_disconnect)
-        handled += 1
+    let max_conns = if config.max_concurrent_conns > 0 {
+        config.max_concurrent_conns
+    } else {
+        DEFAULT_MAX_CONCURRENT_CONNS
     }
-    return handled
+    let workers = if max_conns < 8 { max_conns } else { 8 }
+    let server_port = server.port()
+
+    let mut owned_sd: Option[ServerShutdown] = None
+    let sd = match shutdown {
+        Some(existing) => existing,
+        None => {
+            let created = ServerShutdown.create() catch { return 0 }
+            owned_sd = Some(created)
+            created
+        },
+    }
+    defer {
+        if let Some(local_sd) = owned_sd {
+            local_sd.close()
+        }
+    }
+
+    let conn_sem = Semaphore.new(max_conns)
+    defer conn_sem.destroy()
+    let budget = LoopBudget.create(max_requests)
+    defer budget.destroy()
+    let owned_host = host.take_into_owned()
+    let shared_host = SharedHost[S].create(move owned_host)
+    defer shared_host.destroy()
+    // Concurrency is strictly bounded by `conn_sem`; unlimited task slots (`0`)
+    // eliminate the tail race between `worker_sem.release()` and scheduler teardown.
+    let worker_mgr = TaskMgr.isolated(workers, 0)
+    defer worker_mgr.destroy()
+    let worker_scope = TaskScope.new(worker_mgr, Deadline.none())
+
+    let mut sd_signaled = false
+    while !budget.is_stopped() {
+        conn_sem.acquire()
+        if budget.is_stopped() {
+            conn_sem.release()
+            break
+        }
+        let conn_opt = server.accept_until(sd) catch {
+            conn_sem.release()
+            break
+        }
+        let Some(move accepted) = conn_opt else {
+            sd_signaled = true
+            conn_sem.release()
+            break
+        }
+        if budget.is_stopped() {
+            let mut extra_conn = move accepted
+            extra_conn.close()
+            conn_sem.release()
+            break
+        }
+        let worker_cfg = config.snapshot()
+        let worker_host = shared_host
+        let worker_budget = budget
+        let worker_sem = conn_sem
+        let worker_owned_sd = owned_sd
+        let spawned = worker_scope.spawn(move || {
+            defer worker_sem.release()
+            serve_http_conn_loop[S](
+                worker_host, move worker_cfg, verifier, move accepted,
+                on_sse_disconnect, worker_budget, worker_owned_sd, server_port)
+        }).is_ok()
+        if !spawned {
+            conn_sem.release()
+            break
+        }
+    }
+
+    if sd_signaled {
+        budget.stop()
+        let _ = sd.wait_drained()
+    }
+
+    // Wait for any already-reserved in-flight requests to finish responding, then cancel
+    // the worker scope so idle workers blocked in `wait_readable()` wake immediately
+    // without signaling or polluting a caller-owned external `ServerShutdown`.
+    budget.stop_and_wait_in_flight()
+    worker_scope.cancel()
+    if !sd_signaled {
+        if let Some(local_sd) = owned_sd {
+            local_sd.signal(Deadline.at_ns(monotonic_now_ns()))
+            let _ = local_sd.wait_drained()
+        }
+    }
+
+    let _ = worker_scope.join()
+    worker_scope.destroy()
+    let _ = worker_mgr.join(Deadline.none())
+    if let Some(move restored) = shared_host.take_final() {
+        host.restore_from(move restored)
+    }
+    return budget.completed()
 }
 
 // ============================================================================
