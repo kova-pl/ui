@@ -39,7 +39,7 @@ test('PR3 SDF instances carry 144-byte four-corner radii and 3-16 gradient stops
   assert.match(SDF_UBER_SHADER_WGSL, /fn sdr4\(/)
 })
 
-test('PR3 vector atlas records overflow and reuses an inactive LRU slot', () => {
+test('PR3 vector atlas records overflow cleanly without aliasing active frame slots', () => {
   const texture = { createView: () => ({}), destroy() {} }
   const device = {
     limits: { maxTextureDimension2D: 8 },
@@ -56,11 +56,16 @@ test('PR3 vector atlas records overflow and reuses an inactive LRU slot', () => 
   assert.equal(atlas.overflowedThisFrame, true)
 
   atlas.beginFrame()
-  atlas.allocate(6, 6, 'new-first')
-  const reused = atlas.allocate(6, 6, 'new-second')
+  const first = atlas.allocate(6, 6, 'new-first')
+  assert.equal(first.w, 6)
+  const reused = atlas.allocate(6, 6, 'new-first')
   assert.equal(reused.w, 6)
-  assert.equal(atlas.evictionCount, 1)
   assert.equal(atlas.overflowedThisFrame, false)
+
+  assert.equal(atlas.allocate(6, 6, 'new-second'), null)
+  assert.equal(atlas.overflowCount, 2)
+  assert.equal(atlas.evictionCount, 0)
+  assert.equal(atlas.overflowedThisFrame, true)
 })
 
 test('PR3 WebGPU readback strips the 256-byte row alignment', async () => {
