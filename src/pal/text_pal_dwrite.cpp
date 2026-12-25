@@ -292,6 +292,8 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
         const float span_sz = rdf(spans_le + i * 24 + 12);
         if (!std::isfinite(span_sz) || span_sz <= 0.f) return false;
     }
+    for (size_t i = 0; i < box_cnt; ++i) { const float bw = rdf(boxes_le + i * 16 + 4), ba = rdf(boxes_le + i * 16 + 8), bd = rdf(boxes_le + i * 16 + 12);
+        if (!std::isfinite(bw) || !std::isfinite(ba) || !std::isfinite(bd) || bw < 0.f || ba < 0.f || bd < 0.f) return false; }
     if (!deterministic) {
         try {
             std::wstring text;
