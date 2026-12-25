@@ -5,7 +5,12 @@ package x.ui.runtime.text_measure_bridge
 
 import std.collections.{Vec, HashMap}
 import std.text.{byte_len}
-import x.ui.math_util.{is_finite_f32 as tmb_finite}
+import x.ui.math_util.{
+    FNV1A_64_OFFSET_BASIS,
+    fnv1a_64_mix_u64,
+    fnv1a_64_update_str,
+    is_finite_f32 as tmb_finite,
+}
 import x.ui.layout.layout_contract.{MeasureRequestC, MeasureResultC}
 
 pub const DEFAULT_ASCII_ADVANCE_RATIO: f32 = 0.58
@@ -38,35 +43,102 @@ pub struct TextMeasurement {
 }
 
 struct MeasureCacheEntry {
+    occupied: bool,
     spec: TextMeasureSpec,
     width: f32,
+    hash: u64,
+    next_in_bucket: i64,
+    prev_fifo: i64,
+    next_fifo: i64,
     result: TextMeasurement,
 }
 
 pub struct TextMeasureRegistry {
     specs: HashMap[u64, TextMeasureSpec],
     measurements: Vec[MeasureCacheEntry],
+    bucket_heads: Vec[i64],
+    bucket_mask: u64,
+    fifo_head: i64,
+    fifo_tail: i64,
+    free_head: i64,
+    live_count: i64,
     cache_capacity: i64,
     cache_hits: u64,
     cache_misses: u64,
 }
 
+fn cache_bucket_count(capacity: i64) -> i64 {
+    let safe_cap = if capacity <= 0 { DEFAULT_CACHE_CAPACITY } else { capacity }
+    let max_buckets: i64 = 1073741824
+    if safe_cap >= max_buckets / 2 {
+        return max_buckets
+    }
+    let target = safe_cap * 2
+    let mut n: i64 = 2
+    while n < target {
+        n = n * 2
+    }
+    return n
+}
+
+fn make_bucket_heads(count: i64) -> Vec[i64] {
+    let mut heads = Vec[i64].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        heads.push(-1)
+        i = i + 1
+    }
+    return heads
+}
+
+fn empty_cache_entry(next_free: i64) -> MeasureCacheEntry {
+    return MeasureCacheEntry {
+        occupied: false,
+        spec: TextMeasureSpec {
+            node_id: 0,
+            text: "",
+            font_px: 14.0,
+            line_height_ratio: DEFAULT_LINE_HEIGHT_RATIO,
+            max_lines: 0,
+            wrap: TextWrapMode.NoWrap,
+            monospace: false,
+        },
+        width: 0.0,
+        hash: 0,
+        next_in_bucket: next_free,
+        prev_fifo: -1,
+        next_fifo: -1,
+        result: TextMeasurement {
+            width: 0.0,
+            height: 0.0,
+            line_count: 0,
+            longest_word: 0.0,
+        },
+    }
+}
+
+fn bucket_index(mask: u64, h: u64) -> i64 {
+    return builtin.lossy_to[i64](h & mask)
+}
+
 impl TextMeasureRegistry {
     pub fn new() -> TextMeasureRegistry {
-        return TextMeasureRegistry {
-            specs: HashMap[u64, TextMeasureSpec].new(),
-            measurements: Vec[MeasureCacheEntry].new(),
-            cache_capacity: DEFAULT_CACHE_CAPACITY,
-            cache_hits: 0,
-            cache_misses: 0,
-        }
+        return TextMeasureRegistry.with_cache_capacity(DEFAULT_CACHE_CAPACITY)
     }
 
     pub fn with_cache_capacity(capacity: i64) -> TextMeasureRegistry {
         let safe_capacity = if capacity <= 0 { DEFAULT_CACHE_CAPACITY } else { capacity }
+        let bucket_count = cache_bucket_count(safe_capacity)
+        let bucket_mask = builtin.lossy_to[u64](bucket_count - 1)
         return TextMeasureRegistry {
             specs: HashMap[u64, TextMeasureSpec].new(),
-            measurements: Vec[MeasureCacheEntry].new(),
+            measurements: Vec[MeasureCacheEntry].with_capacity(if safe_capacity <= 1024 { safe_capacity } else { 1024 }),
+            bucket_heads: make_bucket_heads(bucket_count),
+            bucket_mask: bucket_mask,
+            fifo_head: -1,
+            fifo_tail: -1,
+            free_head: -1,
+            live_count: 0,
             cache_capacity: safe_capacity,
             cache_hits: 0,
             cache_misses: 0,
@@ -74,23 +146,80 @@ impl TextMeasureRegistry {
     }
 
     pub fn register(mut self, spec: TextMeasureSpec) -> void {
-        let _ = self.specs.insert(spec.node_id, spec)
+        match self.specs.insert(spec.node_id, spec) {
+            None => {},
+            Some(old_spec) => {
+                let same_text = old_spec.text == spec.text
+                let mut slot: i64 = 0
+                while slot < self.measurements.len() {
+                    let entry = self.measurements.index_get(slot)
+                    if entry.occupied && entry.spec.node_id == spec.node_id {
+                        if same_text {
+                            let mut updated = entry
+                            updated.spec.text = spec.text
+                            self.measurements.index_set(slot, updated)
+                        } else {
+                            invalidate_cache_slot(mut self, slot)
+                        }
+                    }
+                    slot = slot + 1
+                }
+            },
+        }
+    }
+
+    /// Removes the registered text spec for `node_id`, releasing its stored text
+    /// and invalidating any cached measurements owned by that node.
+    pub fn unregister(mut self, node_id: u64) -> bool {
+        let removed = match self.specs.remove(node_id) {
+            Some(_) => true,
+            None => false,
+        }
+        if removed {
+            let mut slot: i64 = 0
+            while slot < self.measurements.len() {
+                let entry = self.measurements.index_get(slot)
+                if entry.occupied && entry.spec.node_id == node_id {
+                    invalidate_cache_slot(mut self, slot)
+                }
+                slot = slot + 1
+            }
+        }
+        return removed
     }
 
     pub fn spec(self, node_id: u64) -> Option[[]TextMeasureSpec] {
         return self.specs.get(node_id)
     }
 
+    pub fn spec_len(self) -> i64 { return self.specs.len() }
+
     pub fn cache_hits(self) -> u64 { return self.cache_hits }
 
     pub fn cache_misses(self) -> u64 { return self.cache_misses }
 
-    pub fn cache_len(self) -> i64 { return self.measurements.len() }
+    pub fn cache_len(self) -> i64 { return self.live_count }
 
+    /// Clears cached measurements and hit/miss counters while retaining registered node specs.
     pub fn clear(mut self) -> void {
         self.measurements.clear()
+        let mut i: i64 = 0
+        while i < self.bucket_heads.len() {
+            self.bucket_heads.index_set(i, -1)
+            i = i + 1
+        }
+        self.fifo_head = -1
+        self.fifo_tail = -1
+        self.free_head = -1
+        self.live_count = 0
         self.cache_hits = 0
         self.cache_misses = 0
+    }
+
+    /// Releases all registered node specs and clears cached measurements and counters.
+    pub fn clear_all(mut self) -> void {
+        self.specs.clear()
+        self.clear()
     }
 
     pub fn measure(mut self, req: MeasureRequestC) -> MeasureResultC {
@@ -98,6 +227,25 @@ impl TextMeasureRegistry {
     }
 }
 
+fn effective_font_px(font_px: f32) -> f32 {
+    return if tmb_finite(font_px) && font_px > 0.0 { font_px } else { 14.0 }
+}
+
+fn effective_line_height_ratio(ratio: f32) -> f32 {
+    return if tmb_finite(ratio) && ratio > 0.0 { ratio } else { DEFAULT_LINE_HEIGHT_RATIO }
+}
+
+fn normalize_measure_width(width: f32) -> f32 {
+    return if tmb_finite(width) && width > 0.0 { width } else { 0.0 }
+}
+
+fn wrap_mode_tag(wrap: TextWrapMode) -> u64 {
+    return match wrap {
+        .NoWrap => 0,
+        .WordWrap => 1,
+        .BreakWord => 2,
+    }
+}
 
 fn safe_advance_ratio(monospace: bool) -> f32 {
     return if monospace { MONOSPACE_ADVANCE_RATIO } else { DEFAULT_ASCII_ADVANCE_RATIO }
@@ -119,12 +267,9 @@ fn is_wide_scalar(cp: u32) -> bool {
 
 pub fn measure_text(spec: TextMeasureSpec, avail_width: f32, avail_height: f32) -> TextMeasurement {
     let _ = avail_height
-    let font = if tmb_finite(spec.font_px) && spec.font_px > 0.0 { spec.font_px } else { 14.0 }
-    let ratio = if tmb_finite(spec.line_height_ratio) && spec.line_height_ratio > 0.0 {
-        spec.line_height_ratio
-    } else {
-        DEFAULT_LINE_HEIGHT_RATIO
-    }
+    let font = effective_font_px(spec.font_px)
+    let ratio = effective_line_height_ratio(spec.line_height_ratio)
+    let norm_avail_width = normalize_measure_width(avail_width)
     let line_height = font * ratio
     let ascii_w = font * safe_advance_ratio(spec.monospace)
     let wide_w = font * DEFAULT_WIDE_ADVANCE_RATIO
@@ -136,7 +281,7 @@ pub fn measure_text(spec: TextMeasureSpec, avail_width: f32, avail_height: f32) 
     let mut best_w: f32 = 0.0
     let wrap = match spec.wrap {
         .NoWrap => false,
-        _ => tmb_finite(avail_width) && avail_width > 0.0,
+        _ => norm_avail_width > 0.0,
     }
     let split_words = match spec.wrap {
         .BreakWord => true,
@@ -185,7 +330,7 @@ pub fn measure_text(spec: TextMeasureSpec, avail_width: f32, avail_height: f32) 
         }
         let wide = is_wide_scalar(cp)
         let advance = if wide { wide_w } else { ascii_w }
-        if wrap && line_w + advance > avail_width {
+        if wrap && line_w + advance > norm_avail_width {
             if wide {
                 let break_w = if word_w > 0.0 {
                     line_w
@@ -214,7 +359,7 @@ pub fn measure_text(spec: TextMeasureSpec, avail_width: f32, avail_height: f32) 
                     trimmed_line_w = word_w
                     before_word = 0.0
                 }
-                if split_words && line_w > 0.0 && line_w + advance > avail_width {
+                if split_words && line_w > 0.0 && line_w + advance > norm_avail_width {
                     if trimmed_line_w > best_w { best_w = trimmed_line_w }
                     if line_index == max_lines { break }
                     line_index = line_index + 1
@@ -237,11 +382,12 @@ pub fn measure_text(spec: TextMeasureSpec, avail_width: f32, avail_height: f32) 
     }
     let final_w = if wrap { trimmed_line_w } else { line_w }
     if final_w > best_w { best_w = final_w }
+    let raw_h = line_height * builtin.lossy_to[f32](line_index)
     return TextMeasurement {
-        width: best_w,
-        height: line_height * builtin.lossy_to[f32](line_index),
+        width: normalize_measure_width(best_w),
+        height: normalize_measure_width(raw_h),
         line_count: line_index,
-        longest_word: longest,
+        longest_word: normalize_measure_width(longest),
     }
 }
 
@@ -268,28 +414,152 @@ fn tmb_decode_scalar(s: String, idx: i64) -> (u32, i64) {
 }
 
 fn same_metrics(a: TextMeasureSpec, b: TextMeasureSpec) -> bool {
-    return a.font_px == b.font_px && a.monospace == b.monospace &&
-        a.line_height_ratio == b.line_height_ratio && a.max_lines == b.max_lines &&
-        a.wrap == b.wrap && a.text == b.text
+    return effective_font_px(a.font_px) == effective_font_px(b.font_px) &&
+        a.monospace == b.monospace &&
+        effective_line_height_ratio(a.line_height_ratio) == effective_line_height_ratio(b.line_height_ratio) &&
+        a.max_lines == b.max_lines &&
+        a.wrap == b.wrap &&
+        a.text == b.text
+}
+
+fn measure_cache_hash(spec: TextMeasureSpec, norm_width: f32) -> u64 {
+    let font = effective_font_px(spec.font_px)
+    let ratio = effective_line_height_ratio(spec.line_height_ratio)
+    let mut h = FNV1A_64_OFFSET_BASIS
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](font)))
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](ratio)))
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](builtin.bitcast[u32](norm_width)))
+    h = fnv1a_64_mix_u64(h, builtin.to[u64](spec.max_lines))
+    h = fnv1a_64_mix_u64(h, wrap_mode_tag(spec.wrap))
+    h = fnv1a_64_mix_u64(h, if spec.monospace { 1 } else { 0 })
+    h = fnv1a_64_mix_u64(h, builtin.lossy_to[u64](byte_len(spec.text)))
+    h = fnv1a_64_update_str(h, spec.text)
+    return h
+}
+
+fn unlink_cache_slot(mut registry: TextMeasureRegistry, old_hash: u64, target_slot: i64) -> void {
+    let bidx = bucket_index(registry.bucket_mask, old_hash)
+    let head = registry.bucket_heads.index_get(bidx)
+    if head < 0 {
+        return
+    }
+    if head == target_slot {
+        let next_slot = registry.measurements.index_get(target_slot).next_in_bucket
+        registry.bucket_heads.index_set(bidx, next_slot)
+        return
+    }
+    let mut prev = head
+    while prev >= 0 {
+        let prev_entry = registry.measurements.index_get(prev)
+        if prev_entry.next_in_bucket == target_slot {
+            let target_next = registry.measurements.index_get(target_slot).next_in_bucket
+            let mut updated = prev_entry
+            updated.next_in_bucket = target_next
+            registry.measurements.index_set(prev, updated)
+            return
+        }
+        prev = prev_entry.next_in_bucket
+    }
+}
+
+fn unlink_fifo_slot(mut registry: TextMeasureRegistry, slot: i64) -> void {
+    let entry = registry.measurements.index_get(slot)
+    let prev = entry.prev_fifo
+    let next = entry.next_fifo
+    if prev >= 0 {
+        let mut prev_entry = registry.measurements.index_get(prev)
+        prev_entry.next_fifo = next
+        registry.measurements.index_set(prev, prev_entry)
+    } else {
+        registry.fifo_head = next
+    }
+    if next >= 0 {
+        let mut next_entry = registry.measurements.index_get(next)
+        next_entry.prev_fifo = prev
+        registry.measurements.index_set(next, next_entry)
+    } else {
+        registry.fifo_tail = prev
+    }
+}
+
+fn invalidate_cache_slot(mut registry: TextMeasureRegistry, slot: i64) -> void {
+    let entry = registry.measurements.index_get(slot)
+    if !entry.occupied {
+        return
+    }
+    unlink_cache_slot(mut registry, entry.hash, slot)
+    unlink_fifo_slot(mut registry, slot)
+    let next_free = registry.free_head
+    registry.measurements.index_set(slot, empty_cache_entry(next_free))
+    registry.free_head = slot
+    registry.live_count = registry.live_count - 1
+}
+
+fn link_cache_slot(
+    mut registry: TextMeasureRegistry,
+    slot: i64,
+    spec: TextMeasureSpec,
+    norm_width: f32,
+    h: u64,
+    result: TextMeasurement,
+) -> void {
+    let bidx = bucket_index(registry.bucket_mask, h)
+    let prev_head = registry.bucket_heads.index_get(bidx)
+    let old_tail = registry.fifo_tail
+    let entry = MeasureCacheEntry {
+        occupied: true,
+        spec: spec,
+        width: norm_width,
+        hash: h,
+        next_in_bucket: prev_head,
+        prev_fifo: old_tail,
+        next_fifo: -1,
+        result: result,
+    }
+    if slot == registry.measurements.len() {
+        registry.measurements.push(entry)
+    } else {
+        registry.measurements.index_set(slot, entry)
+    }
+    registry.bucket_heads.index_set(bidx, slot)
+    if old_tail >= 0 {
+        let mut tail_entry = registry.measurements.index_get(old_tail)
+        tail_entry.next_fifo = slot
+        registry.measurements.index_set(old_tail, tail_entry)
+    } else {
+        registry.fifo_head = slot
+    }
+    registry.fifo_tail = slot
+    registry.live_count = registry.live_count + 1
 }
 
 // Height does not affect line breaking. Apply known dimensions after lookup.
 fn cached_measure(mut registry: TextMeasureRegistry, spec: TextMeasureSpec, width: f32) -> TextMeasurement {
-    let mut i: i64 = 0
-    while i < registry.measurements.len() {
-        let entry = registry.measurements.index_get(i)
-        if entry.width == width && same_metrics(entry.spec, spec) {
+    let norm_width = normalize_measure_width(width)
+    let h = measure_cache_hash(spec, norm_width)
+    let bidx = bucket_index(registry.bucket_mask, h)
+    let mut slot = registry.bucket_heads.index_get(bidx)
+    while slot >= 0 {
+        let entry = registry.measurements.index_get(slot)
+        if entry.hash == h && entry.width == norm_width && same_metrics(entry.spec, spec) {
             registry.cache_hits = registry.cache_hits + 1
             return entry.result
         }
-        i = i + 1
+        slot = entry.next_in_bucket
     }
     registry.cache_misses = registry.cache_misses + 1
-    let result = measure_text(spec, width, 0.0)
-    if registry.measurements.len() >= registry.cache_capacity {
-        let _ = registry.measurements.remove(0)
+    let result = measure_text(spec, norm_width, 0.0)
+    if registry.live_count >= registry.cache_capacity && registry.fifo_head >= 0 {
+        invalidate_cache_slot(mut registry, registry.fifo_head)
     }
-    registry.measurements.push(MeasureCacheEntry { spec: spec, width: width, result: result })
+    let target_slot = if registry.free_head >= 0 {
+        let reused = registry.free_head
+        registry.free_head = registry.measurements.index_get(reused).next_in_bucket
+        reused
+    } else {
+        registry.measurements.len()
+    }
+    link_cache_slot(mut registry, target_slot, spec, norm_width, h, result)
     return result
 }
 
@@ -298,13 +568,14 @@ pub fn measure(mut registry: TextMeasureRegistry, req: MeasureRequestC) -> Measu
     let spec_view = registry.spec(node_id) ?? { return MeasureResultC { width: 0.0, height: 0.0 } }
     let spec = spec_view[0]
     let known_w = req.known_width.kind == 1
-    let avail = if known_w { req.known_width.value }
+    let raw_avail = if known_w { req.known_width.value }
         else if req.available_width.kind == 1 { req.available_width.value } else { 0.0 }
+    let avail = normalize_measure_width(raw_avail)
     let result = cached_measure(mut registry, spec, avail)
     let w = if known_w { avail } else { result.width }
     let h = if req.known_height.kind == 1 { req.known_height.value } else { result.height }
     return MeasureResultC {
-        width: if tmb_finite(w) && w >= 0.0 { w } else { 0.0 },
-        height: if tmb_finite(h) && h >= 0.0 { h } else { 0.0 },
+        width: normalize_measure_width(w),
+        height: normalize_measure_width(h),
     }
 }
