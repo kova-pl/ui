@@ -8,8 +8,10 @@ package x.tooling.mcp
 import std.collections.{HashMap, Vec}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64, fmt_u64}
-import x.view_backend.view_hir.{parse_json_doc, i64_to_u64}
-import x.pal.sys.{kova_pal_monotonic_ns, fs_read_text, sb_byte, sb_finish, sb_new, sb_str}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_at, byte_len}
+import x.view_backend.view_hir.{HirJsonDoc, parse_json_doc}
+import x.pal.sys.{StringBuffer, fs_read_text, sb_byte, sb_destroy, sb_finish, sb_new, sb_str}
 import x.tooling.fmt.{run_cmd, json_quote_str, write_stdout, write_stderr}
 import x.tooling.sim.{
     SimAgentSession, SimCausalRenderSample, agent_causal_samples, agent_commands_json,
@@ -22,6 +24,82 @@ extern "C" fn getchar() -> i32
 
 const FALSIFICATION_THRESHOLD_MS: i64 = 1500
 const FALSIFICATION_THRESHOLD_US: i64 = 1500000
+const MAX_FRAME_BYTES: i64 = 4194304
+const MAX_I64: i64 = 9223372036854775807
+
+pub fn clamp_nonneg_i64(v: i64) -> i64 {
+    if v < 0 { return 0 }
+    return v
+}
+
+pub fn saturating_add_nonneg_i64(a: i64, b: i64) -> i64 {
+    let sa = clamp_nonneg_i64(a)
+    let sb = clamp_nonneg_i64(b)
+    if sa >= MAX_I64 - sb { return MAX_I64 }
+    return sa + sb
+}
+
+pub fn compute_refresh_total_us(
+    edit_us: i64,
+    compile_us: i64,
+    load_us: i64,
+    layout_us: i64,
+    paint_us: i64,
+    capture_us: i64,
+) -> i64 {
+    let mut total = clamp_nonneg_i64(edit_us)
+    total = saturating_add_nonneg_i64(total, compile_us)
+    total = saturating_add_nonneg_i64(total, load_us)
+    total = saturating_add_nonneg_i64(total, layout_us)
+    total = saturating_add_nonneg_i64(total, paint_us)
+    total = saturating_add_nonneg_i64(total, capture_us)
+    return total
+}
+
+pub fn parse_clamped_edit_us(doc: HirJsonDoc, node: i64) -> i64 {
+    if !doc.is_number(node) { return 0 }
+    if let Some(v) = doc.i64_opt(node) {
+        return clamp_nonneg_i64(v)
+    }
+    let raw_num = doc.number_text(node)
+    let n = byte_len(raw_num)
+    if n == 0 { return 0 }
+    if byte_at(raw_num, 0) == 45 { return 0 }
+    let mut all_digits = true
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(raw_num, i)
+        if ch < 48 || ch > 57 {
+            all_digits = false
+            break
+        }
+        i += 1
+    }
+    if all_digits { return MAX_I64 }
+    if let Some(f) = doc.f64_opt(node) {
+        if f != f || f <= 0.0 { return 0 }
+        if f >= 9223372036854775807.0 { return MAX_I64 }
+        return clamp_nonneg_i64(builtin.lossy_to[i64](f))
+    }
+    let mut has_nonzero_mantissa = false
+    let mut neg_exp = false
+    i = 0
+    while i < n {
+        let ch = byte_at(raw_num, i)
+        if ch == 101 || ch == 69 {
+            if i + 1 < n && byte_at(raw_num, i + 1) == 45 {
+                neg_exp = true
+            }
+            break
+        }
+        if ch >= 49 && ch <= 57 {
+            has_nonzero_mantissa = true
+        }
+        i += 1
+    }
+    if !has_nonzero_mantissa || neg_exp { return 0 }
+    return MAX_I64
+}
 
 struct Options {
     path: String,
@@ -47,64 +125,46 @@ struct Live {
 }
 
 @io
-fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Live, String] {
-    let started = unsafe { kova_pal_monotonic_ns() }
-    let mut raw = ""
-    let mut compile_ns: i64 = 0
-    if opts.source {
-        // The CLI arena lives until process exit. Keep analysis and lowering
-        // allocations out of the persistent session, including on failed edits.
-        let t_comp0 = unsafe { kova_pal_monotonic_ns() }
-        let p_arg = opts.path
-        let o_arg = opts.output
-        let exe_arg = opts.executable
-        let mut argv = Vec[String].new()
-        argv.push("--mcp-compile")
-        argv.push(p_arg)
-        argv.push(o_arg)
-        let result = run_cmd(exe_arg, move argv, "")
-        let t_comp1 = unsafe { kova_pal_monotonic_ns() }
-        compile_ns = t_comp1 - t_comp0
-        if result.code != 0 {
-            if result.stderr == "" { return Err("source compilation failed") }
-            return Err(result.stderr)
-        }
-        raw = result.stdout
-    } else {
-        let Some(text) = fs_read_text(opts.path) else { return Err("cannot read ViewHIR") }
-        raw = text
-    }
-
-    let t_load0 = unsafe { kova_pal_monotonic_ns() }
+fn mount_raw(
+    raw: String,
+    sidecar_opt: Option[String],
+    is_source: bool,
+    started: i64,
+    compile_ns: i64,
+    rev: i64,
+    frame_seq: i64,
+    code_epoch: i64,
+) -> Result[Live, String] {
+    let t_load0 = monotonic_now_ns()
     let mut loaded = parse_loaded_views(raw)?
     let recs = loaded.records_slice()
     let ridx = loaded.root_idx()
-    let root_vid = recs[ridx].unit.view_id
     let root_raw = recs[ridx].raw_bytes
     let mut artifact = ""
-    if opts.source {
+    if is_source {
         // KVW1 wire inspection was retired with Track 3. Device composites
         // are identified by the SHA-256 of their emitted ViewHIR JSON document.
         let digest = sha256_hex(raw)
         artifact = digest
     }
-    let t_load1 = unsafe { kova_pal_monotonic_ns() }
+    let t_load1 = monotonic_now_ns()
 
-    let t_layout0 = unsafe { kova_pal_monotonic_ns() }
-    let session = if opts.sidecar != "" {
-        let Some(sidecar) = fs_read_text(opts.sidecar) else { return Err("cannot read sidecar") }
-        let descs = parse_sidecar_for_agent(root_raw, sidecar)?
-        create_agent_session_with_descs(mut loaded, descs.as_slice())
-    } else {
-        create_agent_session_for_root(mut loaded)
+    let t_layout0 = monotonic_now_ns()
+    let session = match sidecar_opt {
+        Some(sidecar) => {
+            let descs = parse_sidecar_for_agent(root_raw, sidecar)?
+            create_agent_session_with_descs(mut loaded, descs.as_slice())
+        },
+        None => create_agent_session_for_root(mut loaded),
     }
-    let t_layout1 = unsafe { kova_pal_monotonic_ns() }
+    let t_layout1 = monotonic_now_ns()
 
-    let finished = unsafe { kova_pal_monotonic_ns() }
+    let finished = monotonic_now_ns()
     let elapsed = finished - started
     let mut elapsed_us = elapsed / 1000
     if elapsed_us <= 0 { elapsed_us = 1 }
-    let compile_us = compile_ns / 1000
+    let mut compile_us = compile_ns / 1000
+    if compile_us < 0 { compile_us = 0 }
     let mut load_us = (t_load1 - t_load0) / 1000
     if load_us <= 0 { load_us = 1 }
     let mut layout_us = (t_layout1 - t_layout0) / 1000
@@ -126,6 +186,51 @@ fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Liv
     })
 }
 
+@io
+fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Live, String] {
+    let started = monotonic_now_ns()
+    let mut raw = ""
+    let mut compile_ns: i64 = 0
+    if opts.source {
+        // The CLI arena lives until process exit. Keep analysis and lowering
+        // allocations out of the persistent session, including on failed edits.
+        let t_comp0 = monotonic_now_ns()
+        let p_arg = opts.path
+        let o_arg = opts.output
+        let exe_arg = opts.executable
+        let mut argv = Vec[String].new()
+        argv.push("--mcp-compile")
+        argv.push(p_arg)
+        argv.push(o_arg)
+        let result = run_cmd(exe_arg, move argv, "")
+        let t_comp1 = monotonic_now_ns()
+        compile_ns = t_comp1 - t_comp0
+        if result.code != 0 {
+            if result.stderr == "" { return Err("source compilation failed") }
+            return Err(result.stderr)
+        }
+        raw = result.stdout
+    } else {
+        let Some(text) = fs_read_text(opts.path) else { return Err("cannot read ViewHIR") }
+        raw = text
+    }
+
+    let sidecar_opt: Option[String] = if opts.sidecar != "" {
+        let Some(sidecar) = fs_read_text(opts.sidecar) else { return Err("cannot read sidecar") }
+        Some(sidecar)
+    } else {
+        None
+    }
+
+    return mount_raw(raw, sidecar_opt, opts.source, started, compile_ns, rev, frame_seq, code_epoch)
+}
+
+@io
+fn mount_inline_view(view_json: String, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Live, String] {
+    let started = monotonic_now_ns()
+    return mount_raw(view_json, None, false, started, 0, rev, frame_seq, code_epoch)
+}
+
 struct DeltaOutcome {
     json: String,
     changed_ids: Vec[String],
@@ -133,7 +238,7 @@ struct DeltaOutcome {
 
 @io
 fn delta(mut old: Live, mut next: Live, edit_us: i64, include_screenshot: bool) -> DeltaOutcome {
-    let t_paint0 = unsafe { kova_pal_monotonic_ns() }
+    let t_paint0 = monotonic_now_ns()
     let a = semantic_entries(mut old.session)
     let b = semantic_entries(mut next.session)
     let mut changed_ids = Vec[String].new()
@@ -173,17 +278,17 @@ fn delta(mut old: Live, mut next: Live, edit_us: i64, include_screenshot: bool) 
         i += 1
     }
     let removed_json = sb_finish(removed_buf)
-    let t_paint1 = unsafe { kova_pal_monotonic_ns() }
+    let t_paint1 = monotonic_now_ns()
     let mut paint_us = (t_paint1 - t_paint0) / 1000
     if paint_us <= 0 { paint_us = 1 }
 
     let mut capture_us: i64 = 0
     let mut screenshot_json = "null"
     if include_screenshot {
-        let t_cap0 = unsafe { kova_pal_monotonic_ns() }
+        let t_cap0 = monotonic_now_ns()
         let snap_text = agent_snapshot_json(mut next.session)
         let cap_sha = sha256_hex(snap_text + ":" + fmt_i64(next.revision) + ":" + fmt_i64(next.frame_seq))
-        let t_cap1 = unsafe { kova_pal_monotonic_ns() }
+        let t_cap1 = monotonic_now_ns()
         capture_us = (t_cap1 - t_cap0) / 1000
         if capture_us <= 0 { capture_us = 1 }
         screenshot_json = "{\"capture_kind\":\"headless_semantic_frame\",\"state_revision\":" +
@@ -194,8 +299,15 @@ fn delta(mut old: Live, mut next: Live, edit_us: i64, include_screenshot: bool) 
             ",\"sha256\":" + json_quote_str(cap_sha) + "}"
     }
 
-    let safe_edit_us = if edit_us > 0 { edit_us } else { 0 }
-    let total_us = safe_edit_us + next.compile_us + next.load_us + next.layout_us + paint_us + capture_us
+    let safe_edit_us = clamp_nonneg_i64(edit_us)
+    let total_us = compute_refresh_total_us(
+        safe_edit_us,
+        next.compile_us,
+        next.load_us,
+        next.layout_us,
+        paint_us,
+        capture_us,
+    )
     let falsification_triggered = next.compile_us > FALSIFICATION_THRESHOLD_US
     let unchanged_count = total_nodes - changed_count
 
@@ -298,7 +410,7 @@ fn provenance_lookup(mut index: HashMap[String, String], target: String, fallbac
 @io
 fn causal_diagnostics_json(
     mut live: Live,
-    opts: Options,
+    source_path: String,
     samples: []SimCausalRenderSample,
     mut prov_index: HashMap[String, String],
 ) -> String {
@@ -328,7 +440,7 @@ fn causal_diagnostics_json(
             ",\"cpu_layout_us\":" + fmt_u64(s.cpu_layout_us) +
             ",\"cpu_raster_us\":" + fmt_u64(s.cpu_raster_us) +
             ",\"gpu_pass_us\":" + fmt_u64(s.gpu_pass_us) + "," +
-            provenance_lookup(mut prov_index, s.entity_id, opts.path) + "}")
+            provenance_lookup(mut prov_index, s.entity_id, source_path) + "}")
         count += 1
         i += 1
     }
@@ -345,7 +457,7 @@ fn causal_diagnostics_json(
         sb_str(items, "{\"last_change_id\":0,\"entity_id\":" + json_quote_str(eid) +
             ",\"ref_id\":\"\",\"signal\":\"source_edit.refresh\",\"reason\":\"SourceEditRefresh\",\"dirty\":true," +
             "\"cpu_layout_us\":" + fmt_i64(live.layout_us) + ",\"cpu_raster_us\":0,\"gpu_pass_us\":0," +
-            provenance_lookup(mut prov_index, eid, opts.path) + "}")
+            provenance_lookup(mut prov_index, eid, source_path) + "}")
         count += 1
         j += 1
     }
@@ -394,121 +506,313 @@ fn catalog() -> String {
     return sb_finish(b)
 }
 
-@io
-fn reply(id: String, body: String) -> void {
-    write_stdout("{\"jsonrpc\":\"2.0\",\"id\":" + id + "," + body + "}\n")
+fn format_reply(id: String, body: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + id + "," + body + "}\n"
+}
+
+fn format_content(id: String, msg: String, failed: bool) -> String {
+    let flag = if failed { "true" } else { "false" }
+    return format_reply(id, "\"result\":{\"isError\":" + flag +
+        ",\"content\":[{\"type\":\"text\",\"text\":" + json_quote_str(msg) + "}]}")
+}
+
+enum FramePushStatus {
+    Continue,
+    Complete,
+    TooLarge,
+}
+
+struct FrameRead {
+    raw: String,
+    byte_count: i64,
+    hit_eof: bool,
+    too_large: bool,
+    invalid_utf8: bool,
+}
+
+struct FrameAccumulator {
+    buf: StringBuffer,
+    count: i64,
+    max_bytes: i64,
+}
+
+impl FrameAccumulator {
+    fn create(max_bytes: i64) -> FrameAccumulator {
+        return FrameAccumulator {
+            buf: sb_new(),
+            count: 0,
+            max_bytes: max_bytes,
+        }
+    }
+
+    fn push_byte(mut self, c: u8) -> FramePushStatus {
+        if c == 10 {
+            return FramePushStatus.Complete
+        }
+        self.count += 1
+        if self.max_bytes < 0 || self.count > self.max_bytes {
+            sb_destroy(self.buf)
+            return FramePushStatus.TooLarge
+        }
+        sb_byte(self.buf, c)
+        return FramePushStatus.Continue
+    }
+
+    fn finish(self, hit_eof: bool) -> FrameRead {
+        let raw = sb_finish(self.buf)
+        let invalid_utf8 = self.count > 0 && raw == ""
+        return FrameRead {
+            raw: raw,
+            byte_count: self.count,
+            hit_eof: hit_eof,
+            too_large: false,
+            invalid_utf8: invalid_utf8,
+        }
+    }
 }
 
 @io
-fn content(id: String, msg: String, failed: bool) -> void {
-    let flag = if failed { "true" } else { "false" }
-    reply(id, "\"result\":{\"isError\":" + flag +
-        ",\"content\":[{\"type\":\"text\",\"text\":" + json_quote_str(msg) + "}]}")
+fn read_frame_stdio(max_bytes: i64) -> FrameRead {
+    let mut acc = FrameAccumulator.create(max_bytes)
+    while true {
+        let c = unsafe { getchar() }
+        if c < 0 {
+            return acc.finish(true)
+        }
+        match acc.push_byte(builtin.lossy_to[u8](c)) {
+            FramePushStatus.Continue => {},
+            FramePushStatus.Complete => { return acc.finish(false) },
+            FramePushStatus.TooLarge => {
+                return FrameRead {
+                    raw: "",
+                    byte_count: acc.count,
+                    hit_eof: false,
+                    too_large: true,
+                    invalid_utf8: false,
+                }
+            },
+        }
+    }
+    return acc.finish(true)
+}
+
+struct ByteFrameRead {
+    frame: FrameRead,
+    next_offset: i64,
+}
+
+fn read_frame_from_bytes(input: []u8, start: i64, max_bytes: i64) -> ByteFrameRead {
+    let mut acc = FrameAccumulator.create(max_bytes)
+    let len = input.len()
+    let mut pos = start
+    while true {
+        if pos >= len {
+            return ByteFrameRead { frame: acc.finish(true), next_offset: pos }
+        }
+        let c = input[pos]
+        pos += 1
+        match acc.push_byte(c) {
+            FramePushStatus.Continue => {},
+            FramePushStatus.Complete => {
+                return ByteFrameRead { frame: acc.finish(false), next_offset: pos }
+            },
+            FramePushStatus.TooLarge => {
+                return ByteFrameRead {
+                    frame: FrameRead {
+                        raw: "",
+                        byte_count: acc.count,
+                        hit_eof: false,
+                        too_large: true,
+                        invalid_utf8: false,
+                    },
+                    next_offset: pos,
+                }
+            },
+        }
+    }
+    return ByteFrameRead { frame: acc.finish(true), next_offset: pos }
+}
+
+@io
+fn dispatch_frame[S](
+    source_path: String,
+    mount_ctx: S,
+    mounter: fn(S, i64, i64, i64) -> Result[Live, String],
+    mut live: Live,
+    raw: String,
+) -> String {
+    let doc = parse_json_doc(raw) catch {
+        return format_reply("null", "\"error\":{\"code\":-32700,\"message\":\"Parse error\"}")
+    }
+    let request = doc.root
+    if !doc.is_object(request) {
+        return format_reply("null", "\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}")
+    }
+    let mid = doc.at(request, "id")
+    if !doc.present(mid) { return "" }
+    let id = if doc.is_string(mid) {
+        json_quote_str(doc.text(mid))
+    } else if doc.is_number(mid) {
+        doc.number_text(mid)
+    } else {
+        ""
+    }
+    if id == "" {
+        return format_reply("null", "\"error\":{\"code\":-32600,\"message\":\"Invalid Request: id must be a string or number\"}")
+    }
+    let method = doc.text(doc.at(request, "method"))
+    let params = doc.at(request, "params")
+    if method == "initialize" {
+        return format_reply(id, "\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"experimental\":{\"kova\":{\"schema\":\"kova.ui.agent.v1\",\"full_browser_compatible\":false,\"runtime_evaluate_supported\":false,\"causal_trace_hops\":1,\"dev_verbs\":[\"dev.refresh\",\"dev.replay\",\"dev.diagnose\"]}}},\"serverInfo\":{\"name\":\"kova-ui\",\"version\":\"1.0.0\"}}")
+    } else if method == "ping" {
+        return format_reply(id, "\"result\":{}")
+    } else if method == "tools/list" {
+        return format_reply(id, "\"result\":" + catalog())
+    } else if method == "tools/call" {
+        let name = doc.text(doc.at(params, "name"))
+        let args = doc.at(params, "arguments")
+        let input = doc.text(doc.at(args, "request"))
+        let after = doc.i64_opt(doc.at(args, "after")) ?? 0
+        if name == "ui.commands" {
+            return format_content(id, agent_commands_json(mut live.session), false)
+        } else if name == "ui.snapshot" {
+            return format_content(id, agent_snapshot_json(mut live.session), false)
+        } else if name == "ui.query" {
+            return format_content(id, agent_query_json(mut live.session, input), false)
+        } else if name == "ui.act" || name == "dev.replay" {
+            let receipt = if name == "dev.replay" {
+                let mut replay = mounter(mount_ctx, live.revision, live.frame_seq, live.code_epoch) catch err {
+                    return format_content(id, err, true)
+                }
+                agent_act_json_untrusted(mut replay.session, input)
+            } else {
+                agent_act_json_untrusted(mut live.session, input)
+            }
+            let parsed = parse_json_doc(receipt) catch {
+                return format_content(id, "invalid action receipt", true)
+            }
+            let ok = parsed.flag(parsed.at(parsed.root, "ok"))
+            if ok && name == "ui.act" {
+                live.revision += 1
+                live.frame_seq += 1
+            }
+            return format_content(id, receipt, !ok)
+        } else if name == "observe" {
+            return format_content(id, agent_changes_json(mut live.session, after, false), false)
+        } else if name == "dev.refresh" {
+            let include_screenshot = doc.flag(doc.at(args, "include_screenshot"))
+            let edit_us = parse_clamped_edit_us(doc, doc.at(args, "edit_us"))
+            let mut next = mounter(mount_ctx, live.revision + 1, live.frame_seq + 1, live.code_epoch + 1) catch err {
+                return format_content(id, err, true)
+            }
+            let diff = delta(mut live, mut next, edit_us, include_screenshot)
+            let DeltaOutcome { json, changed_ids: move dirty } = move diff
+            next.last_refresh_dirty = move dirty
+            live = move next
+            return format_content(id, json, false)
+        } else if name == "dev.diagnose" {
+            let target_eid = doc.text(doc.at(args, "entity_id"))
+            let samples = agent_causal_samples(mut live.session, after)
+            let mut prov_index = if target_eid != "" || samples.len() > 0 || live.last_refresh_dirty.len() > 0 {
+                build_provenance_index(live.root)
+            } else {
+                HashMap[String, String].new()
+            }
+            return format_content(id, "{\"source\":" + json_quote_str(source_path) + "," +
+                provenance_lookup(mut prov_index, target_eid, source_path) +
+                ",\"full_browser_compatible\":false" +
+                ",\"artifact_sha256\":" + json_quote_str(live.artifact) +
+                ",\"state_revision\":" + fmt_i64(live.revision) +
+                ",\"frame_seq\":" + fmt_i64(live.frame_seq) +
+                ",\"digest\":" + json_quote_str(live.digest) +
+                ",\"causal_diagnostics\":" + causal_diagnostics_json(mut live, source_path, samples.as_slice(), mut prov_index) +
+                ",\"changes\":" + agent_changes_json(mut live.session, after, false) + "}", false)
+        } else {
+            return format_reply(id, "\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}")
+        }
+    } else {
+        return format_reply(id, "\"error\":{\"code\":-32601,\"message\":\"Unknown method\"}")
+    }
+}
+
+struct FrameStepOutcome {
+    reply: String,
+    done: bool,
+    exit_code: i32,
+}
+
+@io
+fn process_frame[S](
+    source_path: String,
+    mount_ctx: S,
+    mounter: fn(S, i64, i64, i64) -> Result[Live, String],
+    mut live: Live,
+    frame: FrameRead,
+) -> FrameStepOutcome {
+    if frame.too_large {
+        return FrameStepOutcome {
+            reply: format_reply("null", "\"error\":{\"code\":-32600,\"message\":\"Request frame too large\"}"),
+            done: true,
+            exit_code: 2,
+        }
+    }
+    let reply = if frame.invalid_utf8 {
+        format_reply("null", "\"error\":{\"code\":-32700,\"message\":\"Parse error\"}")
+    } else if frame.byte_count > 0 {
+        dispatch_frame(source_path, mount_ctx, mounter, mut live, frame.raw)
+    } else {
+        ""
+    }
+    return FrameStepOutcome {
+        reply: reply,
+        done: frame.hit_eof,
+        exit_code: 0,
+    }
 }
 
 @io
 fn serve(opts: Options, move first: Live) -> i32 {
     let mut live = move first
     while true {
-        let b = sb_new()
-        let mut count: i64 = 0
-        while true {
-            let c = unsafe { getchar() }
-            if c < 0 { return 0 }
-            if c == 10 { break }
-            count += 1
-            if count > 4194304 { return 2 }
-            sb_byte(b, builtin.lossy_to[u8](c))
+        let frame = read_frame_stdio(MAX_FRAME_BYTES)
+        let step = process_frame(opts.path, opts, mount, mut live, frame)
+        if step.reply != "" {
+            write_stdout(step.reply)
         }
-        let raw = sb_finish(b)
-        if raw == "" { continue }
-        let doc = parse_json_doc(raw) catch {
-            reply("null", "\"error\":{\"code\":-32700,\"message\":\"Parse error\"}")
-            continue
-        }
-        let request = doc.root
-        let mid = doc.at(request, "id")
-        if !doc.present(mid) { continue }
-        let id = if doc.is_string(mid) { json_quote_str(doc.text(mid)) } else { doc.number_text(mid) }
-        if id == "" { continue }
-        let method = doc.text(doc.at(request, "method"))
-        let params = doc.at(request, "params")
-        if method == "initialize" {
-            reply(id, "\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"experimental\":{\"kova\":{\"schema\":\"kova.ui.agent.v1\",\"full_browser_compatible\":false,\"runtime_evaluate_supported\":false,\"causal_trace_hops\":1,\"dev_verbs\":[\"dev.refresh\",\"dev.replay\",\"dev.diagnose\"]}}},\"serverInfo\":{\"name\":\"kova-ui\",\"version\":\"1.0.0\"}}")
-        } else if method == "ping" {
-            reply(id, "\"result\":{}")
-        } else if method == "tools/list" {
-            reply(id, "\"result\":" + catalog())
-        } else if method == "tools/call" {
-            let name = doc.text(doc.at(params, "name"))
-            let args = doc.at(params, "arguments")
-            let input = doc.text(doc.at(args, "request"))
-            let after = doc.i64_opt(doc.at(args, "after")) ?? 0
-            if name == "ui.commands" {
-                content(id, agent_commands_json(mut live.session), false)
-            } else if name == "ui.snapshot" {
-                content(id, agent_snapshot_json(mut live.session), false)
-            } else if name == "ui.query" {
-                content(id, agent_query_json(mut live.session, input), false)
-            } else if name == "ui.act" || name == "dev.replay" {
-                let receipt = if name == "dev.replay" {
-                    let mut replay = mount(opts, live.revision, live.frame_seq, live.code_epoch) catch err {
-                        content(id, err, true)
-                        continue
-                    }
-                    agent_act_json_untrusted(mut replay.session, input)
-                } else {
-                    agent_act_json_untrusted(mut live.session, input)
-                }
-                let parsed = parse_json_doc(receipt) catch {
-                    content(id, "invalid action receipt", true)
-                    continue
-                }
-                let ok = parsed.flag(parsed.at(parsed.root, "ok"))
-                if ok && name == "ui.act" {
-                    live.revision += 1
-                    live.frame_seq += 1
-                }
-                content(id, receipt, !ok)
-            } else if name == "observe" {
-                content(id, agent_changes_json(mut live.session, after, false), false)
-            } else if name == "dev.refresh" {
-                let include_screenshot = doc.flag(doc.at(args, "include_screenshot"))
-                let edit_us = doc.i64_opt(doc.at(args, "edit_us")) ?? 0
-                let mut next = mount(opts, live.revision + 1, live.frame_seq + 1, live.code_epoch + 1) catch err {
-                    content(id, err, true)
-                    continue
-                }
-                let diff = delta(mut live, mut next, edit_us, include_screenshot)
-                let DeltaOutcome { json, changed_ids: move dirty } = move diff
-                next.last_refresh_dirty = move dirty
-                live = move next
-                content(id, json, false)
-            } else if name == "dev.diagnose" {
-                let target_eid = doc.text(doc.at(args, "entity_id"))
-                let samples = agent_causal_samples(mut live.session, after)
-                let mut prov_index = if target_eid != "" || samples.len() > 0 || live.last_refresh_dirty.len() > 0 {
-                    build_provenance_index(live.root)
-                } else {
-                    HashMap[String, String].new()
-                }
-                content(id, "{\"source\":" + json_quote_str(opts.path) + "," +
-                    provenance_lookup(mut prov_index, target_eid, opts.path) +
-                    ",\"full_browser_compatible\":false" +
-                    ",\"artifact_sha256\":" + json_quote_str(live.artifact) +
-                    ",\"state_revision\":" + fmt_i64(live.revision) +
-                    ",\"frame_seq\":" + fmt_i64(live.frame_seq) +
-                    ",\"digest\":" + json_quote_str(live.digest) +
-                    ",\"causal_diagnostics\":" + causal_diagnostics_json(mut live, opts, samples.as_slice(), mut prov_index) +
-                    ",\"changes\":" + agent_changes_json(mut live.session, after, false) + "}", false)
-            } else {
-                reply(id, "\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}")
-            }
-        } else {
-            reply(id, "\"error\":{\"code\":-32601,\"message\":\"Unknown method\"}")
+        if step.done {
+            return step.exit_code
         }
     }
     return 0
+}
+
+pub struct McpTestOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+}
+
+@io
+pub fn serve_view_bytes_with_limit(view_json: String, input: []u8, max_frame_bytes: i64) -> Result[McpTestOutcome, String] {
+    let mut live = mount_inline_view(view_json, 1, 1, 1)?
+    let out_buf = sb_new()
+    let mut offset: i64 = 0
+    while true {
+        let read_res = read_frame_from_bytes(input, offset, max_frame_bytes)
+        offset = read_res.next_offset
+        let step = process_frame("<inline-view>", view_json, mount_inline_view, mut live, read_res.frame)
+        if step.reply != "" {
+            sb_str(out_buf, step.reply)
+        }
+        if step.done {
+            return Ok(McpTestOutcome { exit_code: step.exit_code, stdout: sb_finish(out_buf) })
+        }
+    }
+    return Ok(McpTestOutcome { exit_code: 0, stdout: sb_finish(out_buf) })
+}
+
+@io
+pub fn serve_view_input_with_limit(view_json: String, input: String, max_frame_bytes: i64) -> Result[McpTestOutcome, String] {
+    return serve_view_bytes_with_limit(view_json, input.as_bytes(), max_frame_bytes)
 }
 
 @io
