@@ -4,20 +4,18 @@
 
 package x.infra.text.unicode_bidi
 
-import std.collections.{Vec}
-import std.text.{byte_len}
 import x.infra.text.unicode_grapheme.{
+    GCB_OTHER,
+    GCB_PREPEND,
     Uax29State,
     classify_gcb,
-    count_uax29_graphemes_str,
-    decode_utf8_at_str,
+    decode_utf8_at_bytes,
     is_east_asian_wide,
     step_uax29,
 }
 import x.infra.text.unicode_linebreak.{
     Uax14State,
     classify_lb,
-    count_uax14_line_breaks_str,
     step_uax14,
 }
 import x.pal.effects.{io}
@@ -50,32 +48,30 @@ pub struct UnicodeAnalysisC {
 @no_alloc
 @no_suspend
 pub fn classify_bidi(cp: u32) -> u8 {
-    if cp == 0x000a || cp == 0x000d || cp == 0x001c || cp == 0x001d || cp == 0x001e ||
-       cp == 0x0085 || cp == 0x2029 {
-        return BIDI_B
-    }
-    if cp == 0x0009 || cp == 0x000b || cp == 0x001f {
-        return BIDI_S
-    }
-    if cp == 0x0020 || cp == 0x000c || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
-       cp == 0x2028 || cp == 0x205f || cp == 0x3000 {
-        return BIDI_WS
-    }
-    if cp == 0x200e { return BIDI_L }
-    if cp == 0x200f || cp == 0x061c { return BIDI_R }
-    if (cp >= 0x0000 && cp <= 0x0008) || (cp >= 0x000e && cp <= 0x001b) ||
-       (cp >= 0x007f && cp <= 0x009f) || cp == 0x00ad || cp == 0x200b ||
-       cp == 0x200c || cp == 0x200d || cp == 0x2060 || cp == 0xfeff {
-        return BIDI_BN
-    }
-
+    // Fast path for ASCII
     if cp < 0x0080 {
-        if cp >= 0x0030 && cp <= 0x0039 { return BIDI_EN }
         if (cp >= 0x0041 && cp <= 0x005a) || (cp >= 0x0061 && cp <= 0x007a) { return BIDI_L }
+        if cp == 0x0020 { return BIDI_WS }
+        if cp >= 0x0030 && cp <= 0x0039 { return BIDI_EN }
+        if cp == 0x000a || cp == 0x000d || (cp >= 0x001c && cp <= 0x001e) { return BIDI_B }
+        if cp == 0x0009 || cp == 0x000b || cp == 0x001f { return BIDI_S }
+        if cp == 0x000c { return BIDI_WS }
+        if cp <= 0x001b || cp == 0x007f { return BIDI_BN }
         if cp == 0x002b || cp == 0x002d { return BIDI_ES }
         if cp == 0x0023 || cp == 0x0024 || cp == 0x0025 { return BIDI_ET }
         if cp == 0x002c || cp == 0x002e || cp == 0x002f || cp == 0x003a { return BIDI_CS }
         return BIDI_ON
+    }
+
+    if cp == 0x0085 || cp == 0x2029 { return BIDI_B }
+    if cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x205f || cp == 0x3000 {
+        return BIDI_WS
+    }
+    if cp == 0x200e { return BIDI_L }
+    if cp == 0x200f || cp == 0x061c { return BIDI_R }
+    if (cp >= 0x0080 && cp <= 0x009f) || cp == 0x00ad || cp == 0x200b ||
+       cp == 0x200c || cp == 0x200d || cp == 0x2060 || cp == 0xfeff {
+        return BIDI_BN
     }
 
     if (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x0483 && cp <= 0x0489) ||
@@ -89,7 +85,13 @@ pub fn classify_bidi(cp: u32) -> u8 {
         return BIDI_NSM
     }
 
-    if (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x066b && cp <= 0x066c) { return BIDI_AN }
+    // Arabic number signs, separators, terminators & punctuation (must precede general 0x0600..0x07BF AL block)
+    if (cp >= 0x0600 && cp <= 0x0605) || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x066b && cp <= 0x066c) {
+        return BIDI_AN
+    }
+    if cp == 0x0609 || cp == 0x060a || cp == 0x066a { return BIDI_ET }
+    if cp == 0x060c { return BIDI_CS }
+    if cp == 0x061f { return BIDI_ON }
     if cp >= 0x06f0 && cp <= 0x06f9 { return BIDI_EN }
 
     if (cp >= 0x0590 && cp <= 0x05ff) || (cp >= 0x07c0 && cp <= 0x085f) ||
@@ -371,9 +373,11 @@ pub fn reorder_uax9_visual_raw(levels_u8: usize, count: u32, out_visual_i32: usi
     }
 }
 
+/// Unified single-pass UAX #29 + UAX #14 + UAX #9 analysis with zero-allocation LTR fast path.
 @io
 pub fn analyze_uax_str(text: String) -> UnicodeAnalysisC {
-    let n = byte_len(text)
+    let bytes = text.as_bytes()
+    let n = bytes.len()
     if n == 0 {
         return UnicodeAnalysisC {
             grapheme_clusters_uax29: 0,
@@ -382,20 +386,55 @@ pub fn analyze_uax_str(text: String) -> UnicodeAnalysisC {
             has_rtl_runs: false,
         }
     }
-    let g_cnt = count_uax29_graphemes_str(text)
-    let lb_cnt = count_uax14_line_breaks_str(text)
 
-    let mut bidi_classes = Vec[u8].new()
+    // Fused single pass over UTF-8 bytes: UAX #29 + UAX #14 + RTL/AN detection
+    let mut g_st = Uax29State {}
+    let mut l_st = Uax14State {}
+    let mut g_cnt: u32 = 0
+    let mut lb_ops: u32 = 0
+    let mut cp_count_i64: i64 = 0
+    let mut has_rtl_or_an = false
     let mut idx: i64 = 0
     while idx < n {
-        let (cp, adv) = decode_utf8_at_str(text, idx)
-        if adv <= 0 { break }
-        bidi_classes.push(classify_bidi(cp))
+        let b0 = bytes[idx]
+        let mut cp: u32 = 0
+        let mut adv: i64 = 1
+        if b0 < 0x80 {
+            cp = builtin.to[u32](b0)
+            // Fast UAX #29 step for printable ASCII
+            if b0 >= 0x20 && b0 < 0x7f && g_st.prev_gcb != GCB_PREPEND {
+                g_cnt = g_cnt + 1
+                g_st = Uax29State { prev_gcb: GCB_OTHER, ep_streak: false, after_ep_zwj: false, ri_odd: false }
+            } else {
+                let (g_brk, next_g) = step_uax29(g_st, classify_gcb(cp))
+                if g_brk { g_cnt = g_cnt + 1 }
+                g_st = next_g
+            }
+        } else {
+            let (dcp, dadv) = decode_utf8_at_bytes(bytes, idx)
+            if dadv <= 0 { break }
+            cp = dcp
+            adv = dadv
+            let (g_brk, next_g) = step_uax29(g_st, classify_gcb(cp))
+            if g_brk { g_cnt = g_cnt + 1 }
+            g_st = next_g
+            if !has_rtl_or_an && cp >= 0x0590 {
+                let bc = classify_bidi(cp)
+                if bc == BIDI_R || bc == BIDI_AL || bc == BIDI_AN ||
+                   cp == 0x202b || cp == 0x202e || cp == 0x2067 {
+                    has_rtl_or_an = true
+                }
+            }
+        }
+        let (l_brk, next_l) = step_uax14(l_st, classify_lb(cp))
+        if l_brk { lb_ops = lb_ops + 1 }
+        l_st = next_l
+        cp_count_i64 = cp_count_i64 + 1
         idx = idx + adv
     }
+    let lb_cnt = lb_ops + 1
 
-    let cp_count = builtin.lossy_to[usize](bidi_classes.len())
-    if cp_count == 0 {
+    if cp_count_i64 == 0 {
         return UnicodeAnalysisC {
             grapheme_clusters_uax29: g_cnt,
             line_break_ops_uax14: lb_cnt,
@@ -404,6 +443,17 @@ pub fn analyze_uax_str(text: String) -> UnicodeAnalysisC {
         }
     }
 
+    // Zero-allocation LTR fast path: without R/AL/AN, UAX #9 resolves every scalar to level 0
+    if !has_rtl_or_an {
+        return UnicodeAnalysisC {
+            grapheme_clusters_uax29: g_cnt,
+            line_break_ops_uax14: lb_cnt,
+            bidi_visual_runs_uax9: 1,
+            has_rtl_runs: false,
+        }
+    }
+
+    let cp_count = builtin.lossy_to[usize](cp_count_i64)
     let scratch = unsafe { kova_pal_calloc(cp_count * 3, 1) }
     if scratch == 0 {
         return UnicodeAnalysisC {
@@ -416,26 +466,32 @@ pub fn analyze_uax_str(text: String) -> UnicodeAnalysisC {
     let orig_ptr = scratch
     let work_ptr = scratch.wrapping_add(cp_count)
     let lvl_ptr = scratch.wrapping_add(cp_count * 2)
+    let orig_base = builtin.lossy_to[i64](orig_ptr)
 
     let mut k: i64 = 0
-    while k < bidi_classes.len() {
-        unsafe { ptr_store[u8](builtin.lossy_to[i64](orig_ptr), k, bidi_classes.index_get(k)) }
+    idx = 0
+    while idx < n && k < cp_count_i64 {
+        let (cp, adv) = decode_utf8_at_bytes(bytes, idx)
+        if adv <= 0 { break }
+        unsafe { ptr_store[u8](orig_base, k, classify_bidi(cp)) }
         k = k + 1
+        idx = idx + adv
     }
-    let _ = resolve_uax9_levels_raw(orig_ptr, work_ptr, lvl_ptr, cp_count, false)
+    let _ = resolve_uax9_levels_raw(orig_ptr, work_ptr, lvl_ptr, builtin.lossy_to[usize](k), false)
 
     let mut runs: u32 = 0
     let mut has_rtl = false
     let mut prev_lv: u8 = 255
-    k = 0
-    while k < bidi_classes.len() {
-        let lv = unsafe { ptr_load[u8](builtin.lossy_to[i64](lvl_ptr), k) }
+    let lvl_base = builtin.lossy_to[i64](lvl_ptr)
+    let mut r: i64 = 0
+    while r < k {
+        let lv = unsafe { ptr_load[u8](lvl_base, r) }
         if (lv & 1) != 0 { has_rtl = true }
-        if k == 0 || lv != prev_lv {
+        if r == 0 || lv != prev_lv {
             runs = runs + 1
             prev_lv = lv
         }
-        k = k + 1
+        r = r + 1
     }
     unsafe { kova_pal_free(scratch) }
 
@@ -512,7 +568,8 @@ pub fn kova_uax_segment_u16(
         }
         if need_bidi {
             let bc = classify_bidi(cp)
-            if bc == BIDI_R || bc == BIDI_AL || bc == BIDI_AN {
+            if bc == BIDI_R || bc == BIDI_AL || bc == BIDI_AN ||
+               cp == 0x202b || cp == 0x202e || cp == 0x2067 {
                 has_rtl_or_an = true
             }
             unsafe { ptr_store[u8](orig_base, idx, bc) }

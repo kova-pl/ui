@@ -145,13 +145,14 @@ pub fn utf8_probe_end(s: String, max_bytes: i64) -> i64 {
 @no_alloc
 @no_suspend
 pub fn utf16_offset_to_utf8_byte(s: String, target_utf16: u32) -> i64 {
-    let n = s.len()
+    let bytes = s.as_bytes()
+    let n = bytes.len()
     let mut i: i64 = 0
     let mut u16_acc: u32 = 0
     let one: u32 = 1
     let two: u32 = 2
     while i < n && u16_acc < target_utf16 {
-        let b0 = builtin.to[i64](s[i])
+        let b0 = builtin.to[i64](bytes[i])
         if b0 < 0x80 {
             u16_acc = u16_acc + one
             i = i + 1
@@ -161,12 +162,16 @@ pub fn utf16_offset_to_utf8_byte(s: String, target_utf16: u32) -> i64 {
         } else if (b0 & 0xf0) == 0xe0 {
             u16_acc = u16_acc + one
             i = if i + 3 <= n { i + 3 } else { n }
-        } else {
+        } else if (b0 & 0xf8) == 0xf0 {
             if u16_acc + one == target_utf16 {
                 return i
             }
             u16_acc = u16_acc + two
             i = if i + 4 <= n { i + 4 } else { n }
+        } else {
+            // Invalid UTF-8 lead/continuation byte: treat as 1-byte U+FFFD (+1 UTF-16 unit)
+            u16_acc = u16_acc + one
+            i = i + 1
         }
     }
     return i
@@ -177,14 +182,15 @@ pub fn utf16_offset_to_utf8_byte(s: String, target_utf16: u32) -> i64 {
 @no_alloc
 @no_suspend
 pub fn utf8_byte_to_utf16_offset(s: String, target_byte: u32) -> u32 {
-    let n = s.len()
+    let bytes = s.as_bytes()
+    let n = bytes.len()
     let lim = if builtin.to[i64](target_byte) < n { builtin.to[i64](target_byte) } else { n }
     let mut i: i64 = 0
     let mut u16_acc: u32 = 0
     let one: u32 = 1
     let two: u32 = 2
     while i < lim {
-        let b0 = builtin.to[i64](s[i])
+        let b0 = builtin.to[i64](bytes[i])
         if b0 < 0x80 {
             u16_acc = u16_acc + one
             i = i + 1
@@ -194,9 +200,13 @@ pub fn utf8_byte_to_utf16_offset(s: String, target_byte: u32) -> u32 {
         } else if (b0 & 0xf0) == 0xe0 {
             u16_acc = u16_acc + one
             i = if i + 3 <= n { i + 3 } else { n }
-        } else {
+        } else if (b0 & 0xf8) == 0xf0 {
             u16_acc = u16_acc + two
             i = if i + 4 <= n { i + 4 } else { n }
+        } else {
+            // Invalid UTF-8 lead/continuation byte: treat as 1-byte U+FFFD (+1 UTF-16 unit)
+            u16_acc = u16_acc + one
+            i = i + 1
         }
     }
     return u16_acc
@@ -1372,10 +1382,14 @@ struct ParagraphCacheStats {
     transient_hits: u64 = 0,
 }
 
+const PURE_RETAINED_HASH_BUCKETS: i64 = 4096
+
 struct PureParagraphCacheInner {
     font: FontInstance,
     shaper: TextShaper,
     retained: Vec[PureRetainedCacheEntry],
+    retained_buckets: Vec[i32],
+    retained_next: Vec[i32],
     transient: Vec[PureTransientCacheSlot],
     retired: Vec[PureParagraph],
     stats: ParagraphCacheStats,
@@ -1426,6 +1440,16 @@ impl PureParagraphCache {
                 font: font,
                 shaper: shaper,
                 retained: Vec[PureRetainedCacheEntry].new(),
+                retained_buckets: {
+                    let mut b = Vec[i32].with_capacity(PURE_RETAINED_HASH_BUCKETS)
+                    let mut bi: i64 = 0
+                    while bi < PURE_RETAINED_HASH_BUCKETS {
+                        b.push(-1)
+                        bi = bi + 1
+                    }
+                    move b
+                },
+                retained_next: Vec[i32].new(),
                 transient: move transient,
                 retired: Vec[PureParagraph].new(),
                 stats: ParagraphCacheStats { capacity: cap },
@@ -1550,18 +1574,20 @@ impl PureParagraphCacheInner {
                 self.clock += 1
                 let tick = self.clock
 
-                let mut i: i64 = 0
-                while i < self.retained.len() {
-                    let mut e = self.retained.index_get(i)
+                let bmask: u64 = builtin.lossy_to[u64](PURE_RETAINED_HASH_BUCKETS - 1)
+                let bidx = builtin.lossy_to[i64]((th ^ style_h ^ builtin.to[u64](width_bits)) & bmask)
+                let mut cur_idx = builtin.to[i64](self.retained_buckets.index_get(bidx))
+                while cur_idx >= 0 {
+                    let mut e = self.retained.index_get(cur_idx)
                     if e.text_hash == th && e.style_hash == style_h && e.width_bits == width_bits &&
                        e.para.matches_cache_identity(text, spans.as_slice(), inline_boxes.as_slice(), strut) {
                         let hit_para = e.para
                         e.last_used_tick = tick
-                        let _ = self.retained.set(i, e)
+                        let _ = self.retained.set(cur_idx, e)
                         self.stats.retained_hits += 1
                         return Ok(hit_para)
                     }
-                    i = i + 1
+                    cur_idx = builtin.to[i64](self.retained_next.index_get(cur_idx))
                 }
 
                 self.stats.retained_misses += 1
@@ -1579,7 +1605,26 @@ impl PureParagraphCacheInner {
                         }
                         j = j + 1
                     }
-                    self.retire_gracefully(self.retained.index_get(victim_idx).para)
+                    // Unlink victim from its old hash bucket chain in O(1) average
+                    let old_e = self.retained.index_get(victim_idx)
+                    let old_bidx = builtin.lossy_to[i64]((old_e.text_hash ^ old_e.style_hash ^ builtin.to[u64](old_e.width_bits)) & bmask)
+                    let victim_i32 = builtin.lossy_to[i32](victim_idx)
+                    let mut prev_i: i64 = -1
+                    let mut walk_i = builtin.to[i64](self.retained_buckets.index_get(old_bidx))
+                    while walk_i >= 0 {
+                        let nxt = self.retained_next.index_get(walk_i)
+                        if walk_i == victim_idx {
+                            if prev_i < 0 {
+                                let _ = self.retained_buckets.set(old_bidx, nxt)
+                            } else {
+                                let _ = self.retained_next.set(prev_i, nxt)
+                            }
+                            break
+                        }
+                        prev_i = walk_i
+                        walk_i = builtin.to[i64](nxt)
+                    }
+                    self.retire_gracefully(old_e.para)
                     let shaped_keep = shaped
                     let _ = self.retained.set(victim_idx, PureRetainedCacheEntry {
                         text_hash: th,
@@ -1588,8 +1633,12 @@ impl PureParagraphCacheInner {
                         last_used_tick: tick,
                         para: shaped_keep,
                     })
+                    let head = self.retained_buckets.index_get(bidx)
+                    let _ = self.retained_next.set(victim_idx, head)
+                    let _ = self.retained_buckets.set(bidx, victim_i32)
                     self.stats.retained_evictions += 1
                 } else {
+                    let new_idx = builtin.lossy_to[i32](self.retained.len())
                     let shaped_keep = shaped
                     self.retained.push(PureRetainedCacheEntry {
                         text_hash: th,
@@ -1598,6 +1647,9 @@ impl PureParagraphCacheInner {
                         last_used_tick: tick,
                         para: shaped_keep,
                     })
+                    let head = self.retained_buckets.index_get(bidx)
+                    self.retained_next.push(head)
+                    let _ = self.retained_buckets.set(bidx, new_idx)
                     self.stats.retained_len = self.retained.len()
                 }
                 return Ok(shaped)
