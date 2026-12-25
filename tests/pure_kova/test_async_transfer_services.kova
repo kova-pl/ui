@@ -13,9 +13,9 @@ import std.collections.{BoundedVec, Vec}
 import std.mem.{UnsafeCell}
 import x.app.scope.{AppScopes}
 import x.ui.{
-    AsyncClipboardService, ClipboardBackendMode, DEFAULT_CLIPBOARD_LIMIT_BYTES,
-    Input, InputProps, MIME_TEXT, MIME_URI_LIST, PrimitiveKind, ReactiveGraph,
-    Role, Rx, TransferError, WriteCtx,
+    AsyncClipboardRequest, AsyncClipboardService, ClipboardBackendMode, ClipboardReadSpec,
+    DEFAULT_CLIPBOARD_LIMIT_BYTES, Input, InputProps, MIME_TEXT, MIME_URI_LIST, PrimitiveKind,
+    ReactiveGraph, Role, Rx, TransferError, WriteCtx,
 }
 import x.ui.desktop.{
     Availability, Backend, DesktopHostPlatform, DesktopMenuItem, DesktopServiceMatrix,
@@ -288,8 +288,129 @@ fn verify_async_clipboard_and_generic_services(write: WriteCtx, app: AppScopes) 
     assert(win2.close() && win2.detach().is_ok())
 }
 
+@io
+fn verify_async_clipboard_regressions() -> void {
+    // 1. complete_async invalid UTF-8 payload must transition entry to Failed (never stuck Pending).
+    let svc_utf8 = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc_utf8.destroy()
+    let req_utf8 = svc_utf8.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 42,
+        generation: 1,
+    }) catch { assert(false); return }
+    let bad_utf8 = "中文"[0..1]
+    match svc_utf8.complete_async(req_utf8, MIME_TEXT, bad_utf8) {
+        Err(err) => { assert(err == TransferError.InvalidData) },
+        Ok(_) => { assert(false) },
+    }
+    match svc_utf8.poll_snapshot(req_utf8, 42, 1) {
+        Err(err) => { assert(err == TransferError.InvalidData) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 2. 64 terminal reads (Ready / Failed / Cancelled) without release_request() -> 65th succeeds,
+    //    evicting the oldest terminal entry in FIFO order (StaleOwner on evicted entry).
+    let svc_evict = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc_evict.destroy()
+    let req0 = svc_evict.begin_web_clipboard_read(10, 1, MIME_TEXT, 0) catch { assert(false); return }
+    assert(svc_evict.complete_async(req0, MIME_TEXT, "first").is_ok())
+    let mut i: i64 = 1
+    while i < 64 {
+        let r = svc_evict.begin_web_clipboard_read(10, 1, MIME_TEXT, 0) catch { assert(false); return }
+        let rem = i % 3
+        if rem == 0 {
+            assert(svc_evict.complete_async(r, MIME_TEXT, "ready").is_ok())
+        } else if rem == 1 {
+            assert(svc_evict.fail_async(r, TransferError.Empty).is_err())
+        } else {
+            assert(svc_evict.cancel(r))
+        }
+        i += 1
+    }
+    let req65 = svc_evict.begin_web_clipboard_read(10, 1, MIME_TEXT, 0) catch { assert(false); return }
+    assert(svc_evict.complete_async(req65, MIME_TEXT, "slot-65").is_ok())
+    match svc_evict.poll_snapshot(req0, 10, 1) {
+        Err(err) => { assert(err == TransferError.StaleOwner) },
+        Ok(_) => { assert(false) },
+    }
+    let snap65 = (svc_evict.poll_snapshot(req65, 10, 1) catch { assert(false); return }) ?? { assert(false); return }
+    assert(snap65.text == "slot-65")
+
+    // 3. Mixed Pending-at-front + terminal behind it -> eviction must skip Pending and evict terminal only.
+    let svc_mix = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc_mix.destroy()
+    let head_pending = svc_mix.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 20,
+        generation: 1,
+    }) catch { assert(false); return }
+    let first_terminal = svc_mix.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 20,
+        generation: 1,
+    }) catch { assert(false); return }
+    assert(svc_mix.cancel(first_terminal))
+    let mut m: i64 = 2
+    while m < 64 {
+        let _ = svc_mix.begin_read(ClipboardReadSpec {
+            mime: MIME_TEXT,
+            max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+            owner_token: 20,
+            generation: 1,
+        }) catch { assert(false); return }
+        m += 1
+    }
+    let req_after_mix = svc_mix.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 20,
+        generation: 1,
+    }) catch { assert(false); return }
+    assert((svc_mix.poll_snapshot(head_pending, 20, 1) catch { assert(false); return }).is_none())
+    match svc_mix.poll_snapshot(first_terminal, 20, 1) {
+        Err(err) => { assert(err == TransferError.StaleOwner) },
+        Ok(_) => { assert(false) },
+    }
+    assert((svc_mix.poll_snapshot(req_after_mix, 20, 1) catch { assert(false); return }).is_none())
+
+    // 4. 64 Pending reads -> 65th must fail with OutOfMemory and preserve all 64 Pending entries.
+    let svc_full = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc_full.destroy()
+    let mut pending = Vec[AsyncClipboardRequest].with_capacity(64)
+    let mut p: i64 = 0
+    while p < 64 {
+        let r = svc_full.begin_read(ClipboardReadSpec {
+            mime: MIME_TEXT,
+            max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+            owner_token: 30,
+            generation: 1,
+        }) catch { assert(false); return }
+        pending.push(r)
+        p += 1
+    }
+    match svc_full.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 30,
+        generation: 1,
+    }) {
+        Err(err) => { assert(err == TransferError.OutOfMemory) },
+        Ok(_) => { assert(false) },
+    }
+    let mut q: i64 = 0
+    while q < 64 {
+        let r = pending.as_slice()[q]
+        assert((svc_full.poll_snapshot(r, 30, 1) catch { assert(false); return }).is_none())
+        q += 1
+    }
+}
+
 fn main() -> void {
     verify_three_platform_service_matrix()
+    verify_async_clipboard_regressions()
     let app = AppScopes.create(4, 4) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| verify_async_clipboard_and_generic_services(write, app))
