@@ -28,9 +28,9 @@ import x.infra.render.tape.{
     OP_STROKE_WIDTH, OP_TRANSFORM, OP_TRANSLATE, TAPE_FLAG_COLOR_TOKEN, TapeError,
     encode_literal_word, encode_slot_word, parse_svg_path_to_tape, tape_emit_fill_color_slot,
     tape_emit_op, tape_emit_op_flags, tape_emit_stroke_color_slot, tape_has_color_token_flag,
-    tape_push_u32, tape_read_u32, tape_read_u32_slice, tape_resolve_word,
+    tape_push_u32, tape_read_u32, tape_read_u32_slice, tape_resolve_word, tape_valid_op_argc,
 }
-import x.ui.{ColorToken, ThemePalette, encode_scalar_utf8, resolve_slot}
+import x.ui.{ColorToken, ThemePalette, resolve_slot}
 import x.ui.effects.{io}
 import x.ui.math_util.{
     abs_f32 as pt_abs,
@@ -357,6 +357,31 @@ fn emit_gradient_stops_to_tape(mut tape: Bytes, stops: GradientStopList) -> Resu
     return Ok(void)
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn brush_is_finite(brush: Brush) -> bool {
+    return match brush {
+        Brush.Solid(_) => true,
+        Brush.Token(_) => true,
+        Brush.LinearGradient(x0, y0, x1, y1, _) =>
+            pt_is_finite(x0) && pt_is_finite(y0) && pt_is_finite(x1) && pt_is_finite(y1),
+        Brush.RadialGradient(cx, cy, radius, _) =>
+            pt_is_finite(cx) && pt_is_finite(cy) && pt_is_finite(radius),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn paint_is_finite(paint: Paint) -> bool {
+    if !brush_is_finite(paint.brush) { return false }
+    if paint.style == PaintStyle.Stroke && (!pt_is_finite(paint.stroke_width) || paint.stroke_width <= 0.0) {
+        return false
+    }
+    return true
+}
+
 @io
 fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[void, TapeError] {
     let zero_f: f32 = 0.0
@@ -377,6 +402,9 @@ fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[
             }
         },
         Brush.LinearGradient(x0, y0, x1, y1, stops) => {
+            if !pt_is_finite(x0) || !pt_is_finite(y0) || !pt_is_finite(x1) || !pt_is_finite(y1) {
+                return Ok(void)
+            }
             let g5: [5]u64 = [
                 encode_literal_word(target_flag),
                 encode_literal_word(x0), encode_literal_word(y0), encode_literal_word(x1), encode_literal_word(y1),
@@ -385,6 +413,9 @@ fn emit_brush_to_tape(mut tape: Bytes, brush: Brush, is_stroke: bool) -> Result[
             return emit_gradient_stops_to_tape(mut tape, stops)
         },
         Brush.RadialGradient(cx, cy, radius, stops) => {
+            if !pt_is_finite(cx) || !pt_is_finite(cy) || !pt_is_finite(radius) {
+                return Ok(void)
+            }
             let rad = pt_max(zero_f, radius)
             let g7: [7]u64 = [
                 encode_literal_word(target_flag),
@@ -402,14 +433,17 @@ fn emit_paint_finish_to_tape(mut tape: Bytes, paint: Paint, rule: PathFillRule) 
     let empty: [0]u64 = []
     match paint.style {
         PaintStyle.Fill => {
+            if !brush_is_finite(paint.brush) { return Ok(void) }
             emit_brush_to_tape(mut tape, paint.brush, false)?
             let rf = fill_rule_flag(rule)
             let a1: [1]u64 = [encode_literal_word(builtin.lossy_to[f32](rf))]
             return tape_emit_op_flags(mut tape, OP_FILL, rf, a1[0..1])
         },
         PaintStyle.Stroke => {
-            let w = pt_max(0.0, paint.stroke_width)
-            if w <= 0.0 { return Ok(void) }
+            if !pt_is_finite(paint.stroke_width) || paint.stroke_width <= 0.0 || !brush_is_finite(paint.brush) {
+                return Ok(void)
+            }
+            let w = paint.stroke_width
             emit_brush_to_tape(mut tape, paint.brush, true)?
             let w1: [1]u64 = [encode_literal_word(w)]
             tape_emit_op(mut tape, OP_STROKE_WIDTH, w1[0..1])?
@@ -631,37 +665,38 @@ fn sanitize_clip_rect(rect: SurfaceRect) -> SurfaceRect {
 @pure
 @no_alloc
 @no_suspend
-fn bake_valid_op_argc(op: u32, argc: u32, flags: u32) -> bool {
-    let is_color_token = tape_has_color_token_flag(flags)
-    if is_color_token && op != OP_FILL_COLOR && op != OP_STROKE_COLOR && op != OP_COLOR_STOP && op != OP_SHADOW {
-        return false
+fn pt_rect_is_finite(r: SurfaceRect) -> bool {
+    return pt_is_finite(r.x) && pt_is_finite(r.y) && pt_is_finite(r.w) && pt_is_finite(r.h)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn encode_scalar_utf8_stack(cp: u32) -> ([4]u8, i64) {
+    let mut out: [4]u8 = [0, 0, 0, 0]
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return (out, 0)
     }
-    if op == OP_BEGIN_PATH || op == OP_CLOSE_PATH || op == OP_SAVE || op == OP_RESTORE || op == OP_STROKE || op == OP_POP_MASK {
-        return argc == 0
-    } else if op == OP_MOVE_TO || op == OP_LINE_TO || op == OP_TRANSLATE || op == OP_SCALE {
-        return argc == 2
-    } else if op == OP_QUAD_TO || op == OP_RECT || op == OP_DRAW_BITMAP || op == OP_PUSH_LINEAR_MASK {
-        return argc == 4
-    } else if op == OP_CUBIC_TO || op == OP_TRANSFORM || op == OP_DRAW_PARAGRAPH_SPAN {
-        return argc == 6
-    } else if op == OP_ARC_TO || op == OP_ROUNDED_RECT || op == OP_LINEAR_GRADIENT {
-        return argc == 5
-    } else if op == OP_ELLIPSE_TO || op == OP_RADIAL_GRADIENT {
-        return argc == 7
-    } else if op == OP_ROTATE || op == OP_STROKE_WIDTH {
-        return argc == 1
-    } else if op == OP_FILL_COLOR || op == OP_STROKE_COLOR {
-        return if is_color_token { argc == 1 } else { argc == 4 }
-    } else if op == OP_COLOR_STOP {
-        return if is_color_token { argc == 2 } else { argc == 5 }
-    } else if op == OP_SHADOW {
-        return if is_color_token { argc == 4 } else { argc == 7 }
-    } else if op == OP_CLIP || op == OP_FILL {
-        return argc == 0 || argc == 1
-    } else if op == OP_DRAW_TEXT {
-        return argc == 3
+    if cp <= 0x7F {
+        out[0] = builtin.lossy_to[u8](cp)
+        return (out, 1)
     }
-    return false
+    if cp <= 0x7FF {
+        out[0] = builtin.lossy_to[u8](0xC0 | (cp >> 6))
+        out[1] = builtin.lossy_to[u8](0x80 | (cp & 0x3F))
+        return (out, 2)
+    }
+    if cp <= 0xFFFF {
+        out[0] = builtin.lossy_to[u8](0xE0 | (cp >> 12))
+        out[1] = builtin.lossy_to[u8](0x80 | ((cp >> 6) & 0x3F))
+        out[2] = builtin.lossy_to[u8](0x80 | (cp & 0x3F))
+        return (out, 3)
+    }
+    out[0] = builtin.lossy_to[u8](0xF0 | (cp >> 18))
+    out[1] = builtin.lossy_to[u8](0x80 | ((cp >> 12) & 0x3F))
+    out[2] = builtin.lossy_to[u8](0x80 | ((cp >> 6) & 0x3F))
+    out[3] = builtin.lossy_to[u8](0x80 | (cp & 0x3F))
+    return (out, 4)
 }
 
 fn compute_subpath_tape_bounds(tape_s: []u8) -> Result[(SurfaceRect, u32), PaintError] {
@@ -1081,6 +1116,9 @@ impl PathBuilder {
     @io
     pub fn add_rrect(mut self, rrect: RRect) -> void {
         if self.built { return }
+        if !pt_rect_is_finite(rrect.rect) {
+            self.failed = true; return
+        }
         let nr = rrect.normalized()
         if nr.rect.w <= 0.0 || nr.rect.h <= 0.0 { return }
         let zero_u32: u32 = 0
@@ -1344,7 +1382,7 @@ impl PaintRecording {
             let anim_mask = (hdr >> 16) & 255
             let flags = (hdr >> 24) & 255
             pos = pos + 4
-            if argc > 7 || !bake_valid_op_argc(opcode, argc, flags) || (anim_mask >> argc) != 0 {
+            if argc > 7 || !tape_valid_op_argc(opcode, argc, flags) || (anim_mask >> argc) != 0 {
                 return Err(TapeError.InvalidTape)
             }
             let args_bytes = builtin.to[i64](argc) * 4
@@ -1757,7 +1795,9 @@ impl Painter {
         let mut me = move self
         let base_depth = me.save_depth()
         me.save()
-        if !me.is_finished() {
+        let tx_finite = pt_is_finite(tx.a) && pt_is_finite(tx.b) && pt_is_finite(tx.c) &&
+                        pt_is_finite(tx.d) && pt_is_finite(tx.tx) && pt_is_finite(tx.ty)
+        if !me.is_finished() && tx_finite {
             let a6: [6]u64 = [
                 encode_literal_word(tx.a), encode_literal_word(tx.b),
                 encode_literal_word(tx.c), encode_literal_word(tx.d),
@@ -1860,7 +1900,7 @@ impl Painter {
         let mut me = move self
         let base_depth = me.save_depth()
         me.save()
-        if !me.is_finished() {
+        if !me.is_finished() && pt_rect_is_finite(rrect.rect) {
             let nr = rrect.normalized()
             let zero_u32: u32 = 0
             let c1: [1]u64 = [encode_literal_word(0.0)]
@@ -1883,47 +1923,51 @@ impl Painter {
         let base_depth = self.save_depth()
         self.save()
         let inner_depth = self.save_depth()
-        let clamped_alpha = pt_clamp(opacity, 0.0, 1.0)
+        let clamped_alpha = if pt_is_finite(opacity) { pt_clamp(opacity, 0.0, 1.0) } else { 0.0 }
         let mut pushed_mask = false
-        if !self.is_finished() {
+        if !self.is_finished() && pt_rect_is_finite(bounds) {
             let bw = pt_max(1.0, bounds.w)
             let bh = pt_max(1.0, bounds.h)
-            let empty: [0]u64 = []
-            let zero_u32: u32 = 0
-            let c1: [1]u64 = [encode_literal_word(0.0)]
-            let a4: [4]u64 = [
-                encode_literal_word(bounds.x), encode_literal_word(bounds.y),
-                encode_literal_word(bw), encode_literal_word(bh),
-            ]
-            let m4: [4]u64 = [
-                encode_literal_word(bounds.x), encode_literal_word(bounds.y),
-                encode_literal_word(bounds.x + bw), encode_literal_word(bounds.y),
-            ]
-            let s0: [5]u64 = [
-                encode_literal_word(0.0), encode_literal_word(1.0), encode_literal_word(1.0),
-                encode_literal_word(1.0), encode_literal_word(clamped_alpha),
-            ]
-            let s1: [5]u64 = [
-                encode_literal_word(1.0), encode_literal_word(1.0), encode_literal_word(1.0),
-                encode_literal_word(1.0), encode_literal_word(clamped_alpha),
-            ]
-            let bflag = blend_mode_flag(blend)
-            let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
-                     tape_emit_op_flags(mut self.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
-                     tape_emit_op(mut self.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
-                     tape_emit_op(mut self.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
-                     tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
-                     tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
-                     tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
-            if !ok {
-                self.mark_failed()
-            } else {
-                pushed_mask = true
-                self.layer_depth_val = self.layer_depth_val + 1
-                let world_clip = self.ctm.map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
-                self.clip = intersect_surface_rect(self.clip, world_clip)
+            let x2 = bounds.x + bw
+            let y2 = bounds.y + bh
+            if pt_is_finite(bw) && pt_is_finite(bh) && pt_is_finite(x2) && pt_is_finite(y2) {
+                let empty: [0]u64 = []
+                let zero_u32: u32 = 0
+                let c1: [1]u64 = [encode_literal_word(0.0)]
+                let a4: [4]u64 = [
+                    encode_literal_word(bounds.x), encode_literal_word(bounds.y),
+                    encode_literal_word(bw), encode_literal_word(bh),
+                ]
+                let m4: [4]u64 = [
+                    encode_literal_word(bounds.x), encode_literal_word(bounds.y),
+                    encode_literal_word(x2), encode_literal_word(bounds.y),
+                ]
+                let s0: [5]u64 = [
+                    encode_literal_word(0.0), encode_literal_word(1.0), encode_literal_word(1.0),
+                    encode_literal_word(1.0), encode_literal_word(clamped_alpha),
+                ]
+                let s1: [5]u64 = [
+                    encode_literal_word(1.0), encode_literal_word(1.0), encode_literal_word(1.0),
+                    encode_literal_word(1.0), encode_literal_word(clamped_alpha),
+                ]
+                let bflag = blend_mode_flag(blend)
+                let ok = tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                         tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
+                         tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok() &&
+                         tape_emit_op_flags(mut self.tape, OP_PUSH_LINEAR_MASK, bflag, m4[0..4]).is_ok() &&
+                         tape_emit_op(mut self.tape, OP_COLOR_STOP, s0[0..5]).is_ok() &&
+                         tape_emit_op(mut self.tape, OP_COLOR_STOP, s1[0..5]).is_ok() &&
+                         tape_emit_op_flags(mut self.tape, OP_BEGIN_PATH, TAPE_FLAG_FAST_PRIMITIVE, empty[0..0]).is_ok() &&
+                         tape_emit_op(mut self.tape, OP_RECT, a4[0..4]).is_ok() &&
+                         tape_emit_op_flags(mut self.tape, OP_CLIP, zero_u32, c1[0..1]).is_ok()
+                if !ok {
+                    self.mark_failed()
+                } else {
+                    pushed_mask = true
+                    self.layer_depth_val = self.layer_depth_val + 1
+                    let world_clip = self.ctm.map_rect_bounds(SurfaceRect { x: bounds.x, y: bounds.y, w: bw, h: bh })
+                    self.clip = intersect_surface_rect(self.clip, world_clip)
+                }
             }
         }
         return (base_depth, inner_depth, pushed_mask)
@@ -1963,12 +2007,13 @@ impl Painter {
     @io
     pub fn draw_rrect(mut self, rrect: RRect, paint: Paint) -> void {
         if self.is_finished() { return }
+        if !pt_rect_is_finite(rrect.rect) { return }
+        if !paint_is_finite(paint) { return }
         let geom = match paint.style {
             PaintStyle.Fill => rrect.normalized(),
             PaintStyle.Stroke => rrect.adjusted_for_stroke(paint.stroke_width, paint.stroke_align),
         }
-        if geom.rect.w <= 0.0 || geom.rect.h <= 0.0 { return }
-        if paint.style == PaintStyle.Stroke && paint.stroke_width <= 0.0 { return }
+        if !pt_rect_is_finite(geom.rect) || geom.rect.w <= 0.0 || geom.rect.h <= 0.0 { return }
         let bflag = blend_mode_flag(paint.blend_mode)
         let ok = emit_rrect_contour_to_tape(mut self.tape, geom, true, bflag).is_ok() &&
                  emit_paint_finish_to_tape(mut self.tape, paint, PathFillRule.NonZero).is_ok()
@@ -1984,9 +2029,11 @@ impl Painter {
     @io
     pub fn draw_drrect(mut self, outer: RRect, inner: RRect, paint: Paint) -> void {
         if self.is_finished() { return }
+        if !pt_rect_is_finite(outer.rect) || !pt_rect_is_finite(inner.rect) { return }
+        if !paint_is_finite(paint) { return }
         let no = outer.normalized()
         let ni = inner.normalized()
-        if no.rect.w <= 0.0 || no.rect.h <= 0.0 { return }
+        if !pt_rect_is_finite(no.rect) || !pt_rect_is_finite(ni.rect) || no.rect.w <= 0.0 || no.rect.h <= 0.0 { return }
         let bflag = blend_mode_flag(paint.blend_mode)
         let zero_u32: u32 = 0
         let ok = emit_rrect_contour_to_tape(mut self.tape, no, true, bflag).is_ok() &&
@@ -1999,7 +2046,7 @@ impl Painter {
 
     @io
     pub fn draw_circle(mut self, cx: f32, cy: f32, radius: f32, paint: Paint) -> void {
-        if radius <= 0.0 { return }
+        if !pt_is_finite(cx) || !pt_is_finite(cy) || !pt_is_finite(radius) || radius <= 0.0 { return }
         let d = radius * 2.0
         self.draw_rrect(RRect.uniform(SurfaceRect { x: cx - radius, y: cy - radius, w: d, h: d }, radius), paint)
     }
@@ -2007,7 +2054,11 @@ impl Painter {
     @io
     pub fn draw_line(mut self, p0: PaintPoint, p1: PaintPoint, paint: Paint) -> void {
         if self.is_finished() { return }
+        if !pt_is_finite(p0.x) || !pt_is_finite(p0.y) || !pt_is_finite(p1.x) || !pt_is_finite(p1.y) || !pt_is_finite(paint.stroke_width) || !brush_is_finite(paint.brush) {
+            return
+        }
         let w = pt_max(1.0, paint.stroke_width)
+        if !pt_is_finite(w) { return }
         let empty: [0]u64 = []
         let m2: [2]u64 = [encode_literal_word(p0.x), encode_literal_word(p0.y)]
         let l2: [2]u64 = [encode_literal_word(p1.x), encode_literal_word(p1.y)]
@@ -2031,8 +2082,13 @@ impl Painter {
     @io
     pub fn draw_shadow(mut self, rrect: RRect, shadow: BoxShadow) -> void {
         if self.is_finished() { return }
+        if !pt_rect_is_finite(rrect.rect) ||
+           !pt_is_finite(shadow.offset_x) || !pt_is_finite(shadow.offset_y) ||
+           !pt_is_finite(shadow.spread_radius) || !pt_is_finite(shadow.blur_radius) {
+            return
+        }
         let nr = rrect.normalized()
-        if nr.rect.w <= 0.0 || nr.rect.h <= 0.0 { return }
+        if !pt_rect_is_finite(nr.rect) || nr.rect.w <= 0.0 || nr.rect.h <= 0.0 { return }
         let (sr, sg, sb, sa) = rgba8_to_channels(shadow.rgba8)
         if sa <= 0.0 { return }
         let sp = shadow.spread_radius
@@ -2043,7 +2099,9 @@ impl Painter {
         }
         if spread_rect.w <= 0.0 || spread_rect.h <= 0.0 { return }
         let spread_radii = if sp >= 0.0 { nr.radii.outset_nonzero(sp) } else { nr.radii.inset(0.0 - sp) }
+        if !pt_rect_is_finite(spread_rect) { return }
         let spread_rr = RRect { rect: spread_rect, radii: spread_radii }.normalized()
+        if !pt_rect_is_finite(spread_rr.rect) { return }
         let empty: [0]u64 = []
         let sh7: [7]u64 = [
             encode_literal_word(sr), encode_literal_word(sg), encode_literal_word(sb), encode_literal_word(sa),
@@ -2075,10 +2133,10 @@ impl Painter {
 
     @io
     pub fn draw_image(mut self, image_id: u32, src: Option[SurfaceRect], dst: SurfaceRect, alpha: f32) -> void {
-        if self.is_finished() || dst.w <= 0.0 || dst.h <= 0.0 { return }
+        if self.is_finished() || !pt_rect_is_finite(dst) || !pt_is_finite(alpha) || dst.w <= 0.0 || dst.h <= 0.0 { return }
         let clamped_a = pt_clamp(alpha, 0.0, 1.0)
         if clamped_a <= 0.0 { return }
-        if let Some(srect) = src { if srect.w <= 0.0 || srect.h <= 0.0 { return } }
+        if let Some(srect) = src { if !pt_rect_is_finite(srect) || srect.w <= 0.0 || srect.h <= 0.0 { return } }
         let a4: [4]u64 = [
             encode_literal_word(dst.x), encode_literal_word(dst.y),
             encode_literal_word(dst.w), encode_literal_word(dst.h),
@@ -2189,7 +2247,8 @@ impl Painter {
         let baseline_y = y + (if run_baseline_px > 0.0 { run_baseline_px } else { font_px })
         let wy = encode_literal_word(baseline_y)
         let wsz = encode_literal_word(font_px)
-        let src_len = byte_len(source_text)
+        let src_bytes = source_text.as_bytes()
+        let src_len = src_bytes.len()
         let is_rtl = run_direction == TextDirection.Rtl
         let mut pen_x = if is_rtl { x + pt_max(0.0, run_advance_px) } else { x }
         let mut drawn: u32 = 0
@@ -2202,21 +2261,15 @@ impl Painter {
             let b1 = builtin.to[i64](cl.byte_end)
             let wx = encode_literal_word(draw_x)
             let from_source = use_source && b0 >= 0 && b1 > b0 && b1 <= src_len
-            if !from_source && cl.first_scalar > 0 && cl.first_scalar < 128 {
-                // Single-byte scalar. Keep the one-byte payload on the stack.
-                let glyph: [1]u8 = [builtin.truncate[u8](cl.first_scalar)]
-                if emit_text_bytes(mut self.tape, glyph[0..1], wx, wy, wsz, run_resolved_family, true).is_err() {
+            if from_source {
+                if emit_text_bytes(mut self.tape, src_bytes[b0..b1], wx, wy, wsz, run_resolved_family, true).is_err() {
                     self.mark_failed(); return
                 }
                 drawn += 1
             } else {
-                let glyph_str = if from_source {
-                    source_text[b0..b1] + ""
-                } else {
-                    encode_scalar_utf8(cl.first_scalar)
-                }
-                if byte_len(glyph_str) > 0 {
-                    if emit_text_bytes(mut self.tape, glyph_str.as_bytes(), wx, wy, wsz, run_resolved_family, true).is_err() {
+                let (utf8_buf, n) = encode_scalar_utf8_stack(cl.first_scalar)
+                if n > 0 {
+                    if emit_text_bytes(mut self.tape, utf8_buf[0..n], wx, wy, wsz, run_resolved_family, true).is_err() {
                         self.mark_failed(); return
                     }
                     drawn += 1
@@ -2248,6 +2301,7 @@ impl Painter {
             PathFastKind.Arbitrary => {},
         }
         if self.is_finished() { return }
+        if !paint_is_finite(paint) { return }
         let zero_u32: u32 = 0
         if path.verbs == zero_u32 || path.subpath_tape.len() == 0 { return }
         let empty: [0]u64 = []

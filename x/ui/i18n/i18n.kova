@@ -186,7 +186,83 @@ fn replace_underscore_with_dash(s: String) -> String {
 /// - Singleton extension/privateuse subtags (`-u-`, `-t-`, `-x-`) and all following subtags: lowercase.
 /// - Underscores (`_`) are converted to `-` and whitespace is trimmed.
 /// - Empty input normalizes to `"en"`.
+fn is_already_normalized_locale_tag(s: String) -> bool {
+    let n = byte_len(s)
+    if n == 0 {
+        return false
+    }
+    let mut start: i64 = 0
+    let mut out_idx: i64 = 0
+    let mut in_extension = false
+    let mut seen_script = false
+    let mut seen_region = false
+    while start <= n {
+        if start == n {
+            return false
+        }
+        let mut end = start
+        let mut has_upper = false
+        let mut has_lower = false
+        let mut all_alpha = true
+        let mut all_digits = true
+        while end < n {
+            let b = byte_at(s, end)
+            if b == 45 {
+                break
+            }
+            if b == 32 || (b >= 9 && b <= 13) || b == 46 || b == 64 || b == 95 {
+                return false
+            }
+            let is_up = b >= 65 && b <= 90
+            let is_lo = b >= 97 && b <= 122
+            let is_dig = b >= 48 && b <= 57
+            if is_up { has_upper = true }
+            if is_lo { has_lower = true }
+            if !is_up && !is_lo { all_alpha = false }
+            if !is_dig { all_digits = false }
+            end += 1
+        }
+        let plen = end - start
+        if plen == 0 {
+            return false
+        }
+        if out_idx == 0 {
+            if has_upper { return false }
+            if plen == 1 { in_extension = true }
+        } else if in_extension {
+            if has_upper { return false }
+        } else if plen == 1 {
+            if has_upper { return false }
+            in_extension = true
+        } else if !seen_script && !seen_region && plen == 4 && all_alpha {
+            seen_script = true
+            let b0 = byte_at(s, start)
+            if !(b0 >= 65 && b0 <= 90) { return false }
+            let mut k = start + 1
+            while k < end {
+                let bk = byte_at(s, k)
+                if bk >= 65 && bk <= 90 { return false }
+                k += 1
+            }
+        } else if !seen_region && ((plen == 2 && all_alpha) || (plen == 3 && all_digits)) {
+            seen_region = true
+            if plen == 2 && has_lower { return false }
+        } else {
+            if has_upper { return false }
+        }
+        out_idx += 1
+        if end == n {
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
 pub fn normalize_locale_tag(raw: String) -> String {
+    if is_already_normalized_locale_tag(raw) {
+        return raw
+    }
     let trimmed = trim_ascii(strip_posix_suffix(trim_ascii(raw)))
     if byte_len(trimmed) == 0 {
         return "en"
@@ -597,8 +673,24 @@ pub fn interpolate_template(template: String, params: []MessageParam) -> String 
     return interpolate_template_impl(template, params, None)
 }
 
-fn catalog_composite_key(norm_locale: String, key: String) -> String {
-    return fmt_i64(byte_len(norm_locale)) + ":" + norm_locale + ":" + key
+@pure
+@no_alloc
+@no_suspend
+fn catalog_pair_id(locale_id: i64, key_id: i64) -> u64 {
+    return (builtin.lossy_to[u64](locale_id) << 32) | (builtin.lossy_to[u64](key_id) & 0xffffffff)
+}
+
+fn template_has_braces(template: String) -> bool {
+    let n = byte_len(template)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(template, i)
+        if b == 123 || b == 125 {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 /// Multi-locale message catalog supporting named `{param}` interpolation,
@@ -606,7 +698,9 @@ fn catalog_composite_key(norm_locale: String, key: String) -> String {
 /// (e.g. `zh-Hans-CN` -> `zh-Hans` -> `zh` -> `en`).
 pub struct MessageCatalog {
     default_locale: String,
-    index: HashMap[String, i64],
+    locale_ids: HashMap[String, i64],
+    key_ids: HashMap[String, i64],
+    index: HashMap[u64, i64],
     messages: Vec[String],
 }
 
@@ -614,7 +708,9 @@ impl MessageCatalog {
     pub fn new(default_locale: String) -> MessageCatalog {
         return MessageCatalog {
             default_locale: normalize_locale_tag(default_locale),
-            index: HashMap[String, i64].new(),
+            locale_ids: HashMap[String, i64].new(),
+            key_ids: HashMap[String, i64].new(),
+            index: HashMap[u64, i64].new(),
             messages: Vec[String].new(),
         }
     }
@@ -635,11 +731,39 @@ impl MessageCatalog {
         return self.messages.len()
     }
 
+    fn get_or_insert_locale_id(mut self, norm_locale: String) -> i64 {
+        if let Some(entry) = self.locale_ids.get(norm_locale) {
+            return entry[0]
+        }
+        let lid = self.locale_ids.len()
+        let _ = self.locale_ids.insert(norm_locale, lid)
+        return lid
+    }
+
+    fn get_or_insert_key_id(mut self, key: String) -> i64 {
+        if let Some(entry) = self.key_ids.get(key) {
+            return entry[0]
+        }
+        let kid = self.key_ids.len()
+        let _ = self.key_ids.insert(key, kid)
+        return kid
+    }
+
+    fn lookup_slot(self, locale_id: i64, key_id: i64) -> i64 {
+        let pair = catalog_pair_id(locale_id, key_id)
+        return match self.index.get(pair) {
+            Some(entry) => entry[0],
+            None => -1,
+        }
+    }
+
     /// Registers or replaces a message template for `(locale, key)`.
     pub fn set_message(mut self, locale: String, key: String, template: String) -> void {
         let norm = normalize_locale_tag(locale)
-        let ckey = catalog_composite_key(norm, key)
-        let existing_slot: i64 = match self.index.get(ckey) {
+        let lid = self.get_or_insert_locale_id(norm)
+        let kid = self.get_or_insert_key_id(key)
+        let pair = catalog_pair_id(lid, kid)
+        let existing_slot: i64 = match self.index.get(pair) {
             Some(entry) => entry[0],
             None => -1,
         }
@@ -649,7 +773,7 @@ impl MessageCatalog {
         }
         let slot = self.messages.len()
         self.messages.push(template)
-        let _ = self.index.insert(ckey, slot)
+        let _ = self.index.insert(pair, slot)
     }
 
     /// Registers plural templates (`key.zero`, `key.one`, `key.other`) for `locale`.
@@ -671,9 +795,13 @@ impl MessageCatalog {
     }
 
     fn get_exact_normalized(self, norm_locale: String, key: String) -> Option[String] {
-        let ckey = catalog_composite_key(norm_locale, key)
-        let entry = self.index.get(ckey) ?? { return None }
-        return Some(self.messages.index_get(entry[0]))
+        let lid_entry = self.locale_ids.get(norm_locale) ?? { return None }
+        let kid_entry = self.key_ids.get(key) ?? { return None }
+        let slot = self.lookup_slot(lid_entry[0], kid_entry[0])
+        if slot < 0 {
+            return None
+        }
+        return Some(self.messages.index_get(slot))
     }
 
     /// Looks up an exact `(locale, key)` template without walking fallbacks.
@@ -681,37 +809,124 @@ impl MessageCatalog {
         return self.get_exact_normalized(normalize_locale_tag(locale), key)
     }
 
-    /// Resolves the template for `key` by walking `locale_fallback_chain`.
-    pub fn resolve_template(self, locale: String, key: String) -> Option[String] {
-        let chain = locale_fallback_chain(locale, self.default_locale)
-        let mut i: i64 = 0
-        while i < chain.len() {
-            let cand = chain.index_get(i)
-            if let Some(tmpl) = self.get_exact_normalized(cand, key) {
-                return Some(tmpl)
+    fn resolve_template_in_prefixes(self, norm: String, key_id: i64) -> Option[String] {
+        let total = byte_len(norm)
+        let mut end = total
+        while end > 0 {
+            let mut dash: i64 = -1
+            let mut scan = end - 1
+            while scan >= 0 {
+                if byte_at(norm, scan) == 45 {
+                    dash = scan
+                    break
+                }
+                scan -= 1
             }
-            i += 1
+            let seg_start = if dash >= 0 { dash + 1 } else { 0 }
+            let seg_len = end - seg_start
+            if seg_len != 1 {
+                let cand = if end == total { norm } else { byte_slice(norm, 0, end) }
+                if let Some(lid_entry) = self.locale_ids.get(cand) {
+                    let slot = self.lookup_slot(lid_entry[0], key_id)
+                    if slot >= 0 {
+                        return Some(self.messages.index_get(slot))
+                    }
+                }
+            }
+            if dash < 0 {
+                break
+            }
+            end = dash
         }
         return None
+    }
+
+    fn resolve_locale_in_prefixes(self, norm: String, key_id: i64) -> Option[String] {
+        let total = byte_len(norm)
+        let mut end = total
+        while end > 0 {
+            let mut dash: i64 = -1
+            let mut scan = end - 1
+            while scan >= 0 {
+                if byte_at(norm, scan) == 45 {
+                    dash = scan
+                    break
+                }
+                scan -= 1
+            }
+            let seg_start = if dash >= 0 { dash + 1 } else { 0 }
+            let seg_len = end - seg_start
+            if seg_len != 1 {
+                let cand = if end == total { norm } else { byte_slice(norm, 0, end) }
+                if let Some(lid_entry) = self.locale_ids.get(cand) {
+                    let slot = self.lookup_slot(lid_entry[0], key_id)
+                    if slot >= 0 {
+                        return Some(cand)
+                    }
+                }
+            }
+            if dash < 0 {
+                break
+            }
+            end = dash
+        }
+        return None
+    }
+
+    fn resolve_template_normalized(self, norm_locale: String, key: String) -> Option[String] {
+        let kid_entry = self.key_ids.get(key) ?? { return None }
+        let kid = kid_entry[0]
+        if let Some(tmpl) = self.resolve_template_in_prefixes(norm_locale, kid) {
+            return Some(tmpl)
+        }
+        if norm_locale != self.default_locale {
+            return self.resolve_template_in_prefixes(self.default_locale, kid)
+        }
+        return None
+    }
+
+    fn resolve_locale_for_key_normalized(self, norm_locale: String, key: String) -> Option[String] {
+        let kid_entry = self.key_ids.get(key) ?? { return None }
+        let kid = kid_entry[0]
+        if let Some(loc) = self.resolve_locale_in_prefixes(norm_locale, kid) {
+            return Some(loc)
+        }
+        if norm_locale != self.default_locale {
+            return self.resolve_locale_in_prefixes(self.default_locale, kid)
+        }
+        return None
+    }
+
+    /// Resolves the template for `key` by walking `locale_fallback_chain`.
+    pub fn resolve_template(self, locale: String, key: String) -> Option[String] {
+        return self.resolve_template_normalized(normalize_locale_tag(locale), key)
     }
 
     /// Returns which locale in the fallback chain satisfied `key`, if any.
     pub fn resolve_locale_for_key(self, locale: String, key: String) -> Option[String] {
-        let chain = locale_fallback_chain(locale, self.default_locale)
-        let mut i: i64 = 0
-        while i < chain.len() {
-            let cand = chain.index_get(i)
-            if self.get_exact_normalized(cand, key).is_some() {
-                return Some(cand)
-            }
-            i += 1
-        }
-        return None
+        return self.resolve_locale_for_key_normalized(normalize_locale_tag(locale), key)
+    }
+
+    fn format_normalized(self, norm_locale: String, key: String) -> String {
+        return self.resolve_template_normalized(norm_locale, key) ?? key
     }
 
     /// Formats a plain message by key, returning `key` verbatim if missing in all fallbacks.
     pub fn format(self, locale: String, key: String) -> String {
-        return self.resolve_template(locale, key) ?? key
+        return self.format_normalized(normalize_locale_tag(locale), key)
+    }
+
+    fn format_with_params_normalized(
+        self,
+        norm_locale: String,
+        key: String,
+        params: []MessageParam,
+    ) -> String {
+        let tmpl = self.resolve_template_normalized(norm_locale, key) ?? { return key }
+        if !template_has_braces(tmpl) {
+            return tmpl
+        }
+        return interpolate_template(tmpl, params)
     }
 
     /// Formats a message with named `{param}` interpolation.
@@ -721,8 +936,137 @@ impl MessageCatalog {
         key: String,
         params: []MessageParam,
     ) -> String {
-        let tmpl = self.resolve_template(locale, key) ?? { return key }
-        return interpolate_template(tmpl, params)
+        return self.format_with_params_normalized(normalize_locale_tag(locale), key, params)
+    }
+
+    fn lookup_key_id_cached(self, key_str: String) -> i64 {
+        return match self.key_ids.get(key_str) {
+            Some(entry) => entry[0],
+            None => -1,
+        }
+    }
+
+    fn resolve_plural_key_id(self, current: i64, key: String, suffix: String) -> i64 {
+        if current != -2 {
+            return current
+        }
+        return self.lookup_key_id_cached(key + suffix)
+    }
+
+    fn probe_plural_in_prefixes(
+        self,
+        norm: String,
+        key: String,
+        count: i64,
+        mut zero_kid: i64,
+        mut one_kid: i64,
+        mut other_kid: i64,
+        mut plain_kid: i64,
+    ) -> (Option[String], i64, i64, i64, i64) {
+        let total = byte_len(norm)
+        let mut end = total
+        let mut z_kid = zero_kid
+        let mut o_kid = one_kid
+        let mut ot_kid = other_kid
+        let mut p_kid = plain_kid
+        while end > 0 {
+            let mut dash: i64 = -1
+            let mut scan = end - 1
+            while scan >= 0 {
+                if byte_at(norm, scan) == 45 {
+                    dash = scan
+                    break
+                }
+                scan -= 1
+            }
+            let seg_start = if dash >= 0 { dash + 1 } else { 0 }
+            let seg_len = end - seg_start
+            if seg_len != 1 {
+                let cand = if end == total { norm } else { byte_slice(norm, 0, end) }
+                if let Some(lid_entry) = self.locale_ids.get(cand) {
+                    let lid = lid_entry[0]
+                    let cat = select_plural_category_for_lang(normalized_locale_language(cand), count)
+                    if count == 0 {
+                        z_kid = self.resolve_plural_key_id(z_kid, key, ".zero")
+                        if z_kid >= 0 {
+                            let slot = self.lookup_slot(lid, z_kid)
+                            if slot >= 0 {
+                                return (Some(self.messages.index_get(slot)), z_kid, o_kid, ot_kid, p_kid)
+                            }
+                        }
+                    }
+                    let cat_code = cat.to_code()
+                    if cat_code == 0 {
+                        // PluralCategory.Zero (already probed when count == 0)
+                        if count != 0 {
+                            z_kid = self.resolve_plural_key_id(z_kid, key, ".zero")
+                            if z_kid >= 0 {
+                                let slot = self.lookup_slot(lid, z_kid)
+                                if slot >= 0 {
+                                    return (Some(self.messages.index_get(slot)), z_kid, o_kid, ot_kid, p_kid)
+                                }
+                            }
+                        }
+                    } else if cat_code == 1 {
+                        // PluralCategory.One
+                        o_kid = self.resolve_plural_key_id(o_kid, key, ".one")
+                        if o_kid >= 0 {
+                            let slot = self.lookup_slot(lid, o_kid)
+                            if slot >= 0 {
+                                return (Some(self.messages.index_get(slot)), z_kid, o_kid, ot_kid, p_kid)
+                            }
+                        }
+                    }
+                    // Probe .other once (covers both cat == .Other and fallback from .Zero/.One).
+                    ot_kid = self.resolve_plural_key_id(ot_kid, key, ".other")
+                    if ot_kid >= 0 {
+                        let slot = self.lookup_slot(lid, ot_kid)
+                        if slot >= 0 {
+                            return (Some(self.messages.index_get(slot)), z_kid, o_kid, ot_kid, p_kid)
+                        }
+                    }
+                    // Plain key fallback.
+                    if p_kid == -2 {
+                        p_kid = self.lookup_key_id_cached(key)
+                    }
+                    if p_kid >= 0 {
+                        let slot = self.lookup_slot(lid, p_kid)
+                        if slot >= 0 {
+                            return (Some(self.messages.index_get(slot)), z_kid, o_kid, ot_kid, p_kid)
+                        }
+                    }
+                }
+            }
+            if dash < 0 {
+                break
+            }
+            end = dash
+        }
+        return (None, z_kid, o_kid, ot_kid, p_kid)
+    }
+
+    fn format_plural_normalized(
+        self,
+        norm_locale: String,
+        key: String,
+        count: i64,
+        params: []MessageParam,
+    ) -> String {
+        let (first_hit, z_kid, o_kid, ot_kid, p_kid) = self.probe_plural_in_prefixes(
+            norm_locale, key, count, -2, -2, -2, -2,
+        )
+        let mut hit = first_hit
+        if hit.is_none() && norm_locale != self.default_locale {
+            let (def_hit, _, _, _, _) = self.probe_plural_in_prefixes(
+                self.default_locale, key, count, z_kid, o_kid, ot_kid, p_kid,
+            )
+            hit = def_hit
+        }
+        let tmpl = hit ?? { return key }
+        if !template_has_braces(tmpl) {
+            return tmpl
+        }
+        return interpolate_template_impl(tmpl, params, Some(fmt_i64(count)))
     }
 
     /// Formats a pluralized message using CLDR basic plural rules (`zero`/`one`/`other`).
@@ -740,38 +1084,7 @@ impl MessageCatalog {
         count: i64,
         params: []MessageParam,
     ) -> String {
-        let default_count = Some(fmt_i64(count))
-        let key_zero = key + ".zero"
-        let key_one = key + ".one"
-        let key_other = key + ".other"
-
-        let chain = locale_fallback_chain(locale, self.default_locale)
-        let mut i: i64 = 0
-        while i < chain.len() {
-            let cand = chain.index_get(i)
-            let cat = select_plural_category_for_lang(normalized_locale_language(cand), count)
-            if count == 0 {
-                if let Some(z_tmpl) = self.get_exact_normalized(cand, key_zero) {
-                    return interpolate_template_impl(z_tmpl, params, default_count)
-                }
-            }
-            let cat_key = match cat {
-                .Zero => key_zero,
-                .One => key_one,
-                .Other => key_other,
-            }
-            if let Some(c_tmpl) = self.get_exact_normalized(cand, cat_key) {
-                return interpolate_template_impl(c_tmpl, params, default_count)
-            }
-            if let Some(o_tmpl) = self.get_exact_normalized(cand, key_other) {
-                return interpolate_template_impl(o_tmpl, params, default_count)
-            }
-            if let Some(plain_tmpl) = self.get_exact_normalized(cand, key) {
-                return interpolate_template_impl(plain_tmpl, params, default_count)
-            }
-            i += 1
-        }
-        return key
+        return self.format_plural_normalized(normalize_locale_tag(locale), key, count, params)
     }
 }
 
@@ -848,9 +1161,13 @@ fn format_integer_with(nf: LocaleNumberFormat, value: i64) -> String {
     return group_unsigned_digits(raw, nf.group_sep, nf.group_size)
 }
 
+fn format_integer_normalized(norm_locale: String, value: i64) -> String {
+    return format_integer_with(number_format_for_lang(normalized_locale_language(norm_locale)), value)
+}
+
 /// Formats a signed 64-bit integer with localized thousands separators.
 pub fn format_integer(locale: String, value: i64) -> String {
-    return format_integer_with(number_format_for_locale(locale), value)
+    return format_integer_normalized(normalize_locale_tag(locale), value)
 }
 
 fn format_decimal_scaled_with(nf: LocaleNumberFormat, scaled_value: i64, fraction_digits: i64) -> String {
@@ -892,10 +1209,18 @@ fn format_decimal_scaled_with(nf: LocaleNumberFormat, scaled_value: i64, fractio
     return body
 }
 
+fn format_decimal_scaled_normalized(norm_locale: String, scaled_value: i64, fraction_digits: i64) -> String {
+    return format_decimal_scaled_with(
+        number_format_for_lang(normalized_locale_language(norm_locale)),
+        scaled_value,
+        fraction_digits,
+    )
+}
+
 /// Formats an exact fixed-point integer scaled by `10^fraction_digits`
 /// (e.g. `scaled_value = 123456, fraction_digits = 2` -> `"1,234.56"` in `en-US`).
 pub fn format_decimal_scaled(locale: String, scaled_value: i64, fraction_digits: i64) -> String {
-    return format_decimal_scaled_with(number_format_for_locale(locale), scaled_value, fraction_digits)
+    return format_decimal_scaled_normalized(normalize_locale_tag(locale), scaled_value, fraction_digits)
 }
 
 fn classify_f64_special(value: f64) -> Option[String] {
@@ -949,8 +1274,7 @@ fn scale_f64_to_i64_checked(value: f64, fraction_digits: i64) -> Result[i64, Str
     return Ok(-builtin.lossy_to[i64](rounded_abs))
 }
 
-/// Formats a floating-point number with localized thousands and decimal separators.
-pub fn format_number(locale: String, value: f64, fraction_digits: i64) -> String {
+fn format_number_normalized(norm_locale: String, value: f64, fraction_digits: i64) -> String {
     let mut frac = fraction_digits
     if frac < 0 {
         frac = 0
@@ -961,7 +1285,12 @@ pub fn format_number(locale: String, value: f64, fraction_digits: i64) -> String
         Ok(v) => v,
         Err(special) => { return special },
     }
-    return format_decimal_scaled(locale, scaled_i, frac)
+    return format_decimal_scaled_normalized(norm_locale, scaled_i, frac)
+}
+
+/// Formats a floating-point number with localized thousands and decimal separators.
+pub fn format_number(locale: String, value: f64, fraction_digits: i64) -> String {
+    return format_number_normalized(normalize_locale_tag(locale), value, fraction_digits)
 }
 
 fn currency_symbol_upper(code: String) -> String {
@@ -998,12 +1327,11 @@ fn currency_uses_suffix_for_lang(lang: String) -> bool {
            lang == "fi" || lang == "ar"
 }
 
-/// Formats an exact integer amount in currency minor units (e.g. cents) for `locale`.
-pub fn format_currency_minor(locale: String, minor_units: i64, currency_code: String) -> String {
+fn format_currency_minor_normalized(norm_locale: String, minor_units: i64, currency_code: String) -> String {
     let code = to_ascii_upper(trim_ascii(currency_code))
     let digits = currency_minor_digits_upper(code)
     let sym = currency_symbol_upper(code)
-    let lang = locale_language(locale)
+    let lang = normalized_locale_language(norm_locale)
     let nf = number_format_for_lang(lang)
     let negative = minor_units < 0
     let mut abs_formatted = format_decimal_scaled_with(nf, minor_units, digits)
@@ -1026,14 +1354,23 @@ pub fn format_currency_minor(locale: String, minor_units: i64, currency_code: St
     return sym + abs_formatted
 }
 
-/// Formats a floating-point currency amount for `locale` and ISO-4217 `currency_code`.
-pub fn format_currency(locale: String, amount: f64, currency_code: String) -> String {
+/// Formats an exact integer amount in currency minor units (e.g. cents) for `locale`.
+pub fn format_currency_minor(locale: String, minor_units: i64, currency_code: String) -> String {
+    return format_currency_minor_normalized(normalize_locale_tag(locale), minor_units, currency_code)
+}
+
+fn format_currency_normalized(norm_locale: String, amount: f64, currency_code: String) -> String {
     let digits = currency_minor_digits(currency_code)
     let minor = match scale_f64_to_i64_checked(amount, digits) {
         Ok(v) => v,
         Err(special) => { return special },
     }
-    return format_currency_minor(locale, minor, currency_code)
+    return format_currency_minor_normalized(norm_locale, minor, currency_code)
+}
+
+/// Formats a floating-point currency amount for `locale` and ISO-4217 `currency_code`.
+pub fn format_currency(locale: String, amount: f64, currency_code: String) -> String {
+    return format_currency_normalized(normalize_locale_tag(locale), amount, currency_code)
 }
 
 /// Localized date display styles.
@@ -1252,11 +1589,7 @@ fn month_name_ar(month: i64) -> String {
     return "ديسمبر"
 }
 
-/// Formats a `LocalDate` according to `locale` and `DateStyle`.
-///
-/// Defensively clamps directly-constructed out-of-range `year`/`month`/`day` fields
-/// into valid proleptic Gregorian bounds (`1..=9999`, `1..=12`, `1..=days_in_month`).
-pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String {
+fn format_date_normalized(norm: String, date: LocalDate, style: DateStyle) -> String {
     let mut year = date.year
     if year < 1 {
         year = 1
@@ -1287,7 +1620,6 @@ pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String 
             return yyyy + "-" + mm + "-" + dd
         },
         .Short => {
-            let norm = normalize_locale_tag(locale)
             let lang = normalized_locale_language(norm)
             let region = normalized_locale_region(norm)
             if lang == "zh" || lang == "ja" || lang == "ko" {
@@ -1302,7 +1634,6 @@ pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String 
             return dd + "/" + mm + "/" + yyyy
         },
         .Medium => {
-            let norm = normalize_locale_tag(locale)
             let lang = normalized_locale_language(norm)
             let region = normalized_locale_region(norm)
             if lang == "zh" || lang == "ja" {
@@ -1326,7 +1657,6 @@ pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String 
             return day_s + " " + month_name_en_short(month) + " " + yyyy
         },
         .Long => {
-            let norm = normalize_locale_tag(locale)
             let lang = normalized_locale_language(norm)
             let region = normalized_locale_region(norm)
             if lang == "zh" || lang == "ja" {
@@ -1351,6 +1681,14 @@ pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String 
         },
     }
     return yyyy + "-" + mm + "-" + dd
+}
+
+/// Formats a `LocalDate` according to `locale` and `DateStyle`.
+///
+/// Defensively clamps directly-constructed out-of-range `year`/`month`/`day` fields
+/// into valid proleptic Gregorian bounds (`1..=9999`, `1..=12`, `1..=days_in_month`).
+pub fn format_date(locale: String, date: LocalDate, style: DateStyle) -> String {
+    return format_date_normalized(normalize_locale_tag(locale), date, style)
 }
 
 /// Convenience helper that validates `(year, month, day)` and formats the date.
@@ -1471,7 +1809,7 @@ impl LocaleRuntime {
 
     /// Translates `key` from `catalog` using the active locale.
     pub fn t(self, mut catalog: MessageCatalog, key: String) -> String {
-        return catalog.format(self.locale, key)
+        return catalog.format_normalized(self.locale, key)
     }
 
     /// Translates `key` from `catalog` with named `{param}` interpolation.
@@ -1481,7 +1819,7 @@ impl LocaleRuntime {
         key: String,
         params: []MessageParam,
     ) -> String {
-        return catalog.format_with_params(self.locale, key, params)
+        return catalog.format_with_params_normalized(self.locale, key, params)
     }
 
     /// Translates a pluralized `key` from `catalog` using CLDR basic plural rules.
@@ -1492,37 +1830,37 @@ impl LocaleRuntime {
         count: i64,
         params: []MessageParam,
     ) -> String {
-        return catalog.format_plural(self.locale, key, count, params)
+        return catalog.format_plural_normalized(self.locale, key, count, params)
     }
 
     /// Formats a signed integer using the active locale.
     pub fn format_integer(self, value: i64) -> String {
-        return format_integer(self.locale, value)
+        return format_integer_normalized(self.locale, value)
     }
 
     /// Formats a scaled fixed-point decimal using the active locale.
     pub fn format_decimal_scaled(self, scaled_value: i64, fraction_digits: i64) -> String {
-        return format_decimal_scaled(self.locale, scaled_value, fraction_digits)
+        return format_decimal_scaled_normalized(self.locale, scaled_value, fraction_digits)
     }
 
     /// Formats a floating-point number using the active locale.
     pub fn format_number(self, value: f64, fraction_digits: i64) -> String {
-        return format_number(self.locale, value, fraction_digits)
+        return format_number_normalized(self.locale, value, fraction_digits)
     }
 
     /// Formats currency minor units using the active locale.
     pub fn format_currency_minor(self, minor_units: i64, currency_code: String) -> String {
-        return format_currency_minor(self.locale, minor_units, currency_code)
+        return format_currency_minor_normalized(self.locale, minor_units, currency_code)
     }
 
     /// Formats a floating-point currency amount using the active locale.
     pub fn format_currency(self, amount: f64, currency_code: String) -> String {
-        return format_currency(self.locale, amount, currency_code)
+        return format_currency_normalized(self.locale, amount, currency_code)
     }
 
     /// Formats a `LocalDate` using the active locale.
     pub fn format_date(self, date: LocalDate, style: DateStyle) -> String {
-        return format_date(self.locale, date, style)
+        return format_date_normalized(self.locale, date, style)
     }
 
     /// Disposes the backing `SignalId` in `StateRuntime`.
