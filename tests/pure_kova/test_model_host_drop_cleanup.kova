@@ -1,0 +1,167 @@
+//! Regression tests for W19 `ModelHost.drop` ReactiveGraph cleanup (FINDING-4):
+//! 1. Dropping `ModelHost` without manual `dispose_all()` under an open `UiScope`
+//!    releases its root owner, child model owners, and all lazy field signals.
+//! 2. Repeated mount/subscribe/drop cycles under a long-lived `UiScope` do not
+//!    leak `ReactiveGraph` active nodes or bindings.
+//! 3. Idempotency: manual `dispose_all()` before drop, and `scope.close()` before
+//!    drop, both complete cleanly with zero panics or double-free.
+package tests.pure_kova.test_model_host_drop_cleanup
+
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.ui.{DIRTY_PAINT, FieldPathId, ReactiveGraph, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.model.{ModelHost}
+
+struct CounterState {
+    count: i64,
+    step: i64,
+}
+
+@io
+fn test_drop_without_dispose_all_releases_lazy_signals(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(graph.active_bindings(), 0)
+
+    let hits = UnsafeCell[i64].new(0)
+    {
+        let mut host = ModelHost[CounterState].mount(scope, 1) catch {
+            assert_msg(false, "mount failed")
+            return
+        }
+        let model = host.create(CounterState { count: 10, step: 1 }) catch {
+            assert_msg(false, "create failed")
+            return
+        }
+        let count_f = model.field_at[i64](FieldPathId.of1(1), |s: CounterState| -> i64 { return s.count })
+        let step_f = model.field_at[i64](FieldPathId.of1(2), |s: CounterState| -> i64 { return s.step })
+
+        let sub1 = host.subscribe[i64](count_f, DIRTY_PAINT, |_ctx: EventCtx, _v: i64| {
+            hits.set(hits.get() + 1)
+        }) catch {
+            assert_msg(false, "subscribe count failed")
+            return
+        }
+        let sub2 = host.subscribe[i64](step_f, DIRTY_PAINT, |_ctx: EventCtx, _v: i64| {
+            hits.set(hits.get() + 1)
+        }) catch {
+            assert_msg(false, "subscribe step failed")
+            return
+        }
+
+        let _ = graph.flush_frame()
+        let before_set = hits.get()
+        assert(host.set[i64](count_f, 11, |mut s: CounterState, v: i64| { s.count = v }) catch { false })
+        let _ = graph.flush_frame()
+        assert_eq(hits.get(), before_set + 1)
+
+        // 2 lazy field signal nodes + 2 UiScope subscriber nodes = 4 active nodes.
+        assert_eq(graph.active_nodes(), 4)
+        assert_eq(graph.active_bindings(), 2)
+        let _ = sub1
+        let _ = sub2
+        // Intentionally drop `host` at scope exit without calling `host.dispose_all()`.
+    }
+
+    // ModelHost.drop must have disposed its root owner and both lazy field signals
+    // (dropping active_nodes from 4 down to the 2 UiScope subscriber nodes).
+    assert_eq(graph.active_nodes(), 2)
+
+    // Repeat 50 mount/create/subscribe/drop cycles on the same open UiScope.
+    let mut i: i64 = 0
+    while i < 50 {
+        let mut host = ModelHost[CounterState].mount(scope, builtin.lossy_to[u64](i + 10)) catch {
+            assert_msg(false, "cycle mount failed")
+            return
+        }
+        let model = host.create(CounterState { count: i, step: 1 }) catch {
+            assert_msg(false, "cycle create failed")
+            return
+        }
+        let count_f = model.field_at[i64](FieldPathId.of1(1), |s: CounterState| -> i64 { return s.count })
+        let sub = host.subscribe[i64](count_f, DIRTY_PAINT, |_ctx: EventCtx, _v: i64| {}) catch {
+            assert_msg(false, "cycle subscribe failed")
+            return
+        }
+        assert_eq(graph.active_nodes(), 4)
+        // Drop host without dispose_all(); then cancel sub.
+        host.drop()
+        assert_eq(graph.active_nodes(), 3)
+        assert(sub.cancel())
+        assert_eq(graph.active_nodes(), 2)
+        i += 1
+    }
+    assert_eq(graph.active_nodes(), 2)
+}
+
+@io
+fn test_drop_idempotent_after_manual_dispose_and_after_scope_close(write: WriteCtx) -> void {
+    let mut graph = write
+
+    // 1. Manual dispose_all() followed by Drop must be idempotent.
+    let scope1 = UiScope.mount(graph)
+    {
+        let mut host = ModelHost[CounterState].mount(scope1, 100) catch {
+            assert_msg(false, "mount scope1 failed")
+            return
+        }
+        let model = host.create(CounterState { count: 1, step: 2 }) catch {
+            assert_msg(false, "create scope1 failed")
+            return
+        }
+        let count_f = model.field_at[i64](FieldPathId.of1(1), |s: CounterState| -> i64 { return s.count })
+        let sub = host.subscribe[i64](count_f, DIRTY_PAINT, |_ctx: EventCtx, _v: i64| {}) catch {
+            assert_msg(false, "sub scope1 failed")
+            return
+        }
+        assert_eq(graph.active_nodes(), 2)
+        host.dispose_all()
+        assert_eq(graph.active_nodes(), 1)
+        assert(sub.cancel())
+        assert_eq(graph.active_nodes(), 0)
+        // Drop runs here on already-disposed manager.
+    }
+    assert_eq(graph.active_nodes(), 0)
+    scope1.close()
+
+    // 2. scope.close() before ModelHost drop must be safe (scope.write_ctx() == None).
+    let scope2 = UiScope.mount(graph)
+    {
+        let mut host = ModelHost[CounterState].mount(scope2, 101) catch {
+            assert_msg(false, "mount scope2 failed")
+            return
+        }
+        let model = host.create(CounterState { count: 5, step: 1 }) catch {
+            assert_msg(false, "create scope2 failed")
+            return
+        }
+        let count_f = model.field_at[i64](FieldPathId.of1(1), |s: CounterState| -> i64 { return s.count })
+        let _sub = host.subscribe[i64](count_f, DIRTY_PAINT, |_ctx: EventCtx, _v: i64| {}) catch {
+            assert_msg(false, "sub scope2 failed")
+            return
+        }
+        assert_eq(graph.active_nodes(), 2)
+        scope2.close()
+        assert_eq(graph.active_nodes(), 0)
+        // Drop runs here after scope2 is already closed.
+    }
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(graph.active_bindings(), 0)
+}
+
+@test("ModelHost.drop idempotently disposes ReactiveGraph owners and lazy field signals")
+@io
+fn test_model_host_drop_cleanup_suite() -> void {
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            test_drop_without_dispose_all_releases_lazy_signals(write)
+            test_drop_idempotent_after_manual_dispose_and_after_scope_close(write)
+        })
+    }
+}
