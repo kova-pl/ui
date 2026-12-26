@@ -183,6 +183,13 @@ pub struct CanvasTextMetrics {
     pub descent: f32,
 }
 
+// Caps width & height so u32 row stride (width * 4) and i64 byte size (width * height * 4) never overflow.
+const CANVAS_MAX_DIM: i32 = 0x3fffffff
+
+fn canvas_dims_valid(width: i32, height: i32) -> bool {
+    return width > 0 && height > 0 && width <= CANVAS_MAX_DIM && height <= CANVAS_MAX_DIM
+}
+
 @unique
 struct CanvasStateRaw {
     width: i32,
@@ -193,6 +200,7 @@ struct CanvasStateRaw {
     tape: Bytes,
     cur_slots: PinnedBuffer[f32],
     prev_slots: PinnedBuffer[f32],
+    clips_buf: PinnedBuffer[f32],
     anim_pool: ObjectPool[AnimSlot],
     liveness: LocalHandle[CanvasLiveness],
 }
@@ -208,6 +216,7 @@ impl Drop for CanvasStateRaw {
             tape: move _tape,
             cur_slots: move _cur,
             prev_slots: move _prev,
+            clips_buf: move _clips,
             anim_pool: move _pool,
             liveness: move liveness,
         } = move self
@@ -218,10 +227,15 @@ impl Drop for CanvasStateRaw {
 impl CanvasStateRaw {
     @io
     fn resize_buf(mut self, width: i32, height: i32) -> Result[void, CanvasError] {
+        if !canvas_dims_valid(width, height) { return Err(CanvasError.InvalidSize) }
         let px_bytes = builtin.to[i64](width) * builtin.to[i64](height) * 4
-        let new_rgba = PinnedBuffer[u8].try_zeroed(px_bytes, 0) catch { return Err(CanvasError.OutOfMemory) }
-        self.rgba.clear()
-        self.rgba.extend_from_slice(new_rgba.as_slice()) catch { return Err(CanvasError.OutOfMemory) }
+        if px_bytes <= self.rgba.capacity() {
+            self.rgba.resize(px_bytes, 0) catch { return Err(CanvasError.OutOfMemory) }
+            self.rgba.zero_fill()
+        } else {
+            let new_rgba = PinnedBuffer[u8].try_zeroed(px_bytes, 0) catch { return Err(CanvasError.OutOfMemory) }
+            self.rgba = move new_rgba
+        }
         self.width = width
         self.height = height
         self.has_painted = false
@@ -232,13 +246,16 @@ impl CanvasStateRaw {
     fn repaint_self(mut self) -> Result[i64, CanvasError] {
         let n_cur = self.cur_slots.len()
         let prev_len = self.prev_slots.len()
-        let mut prev_arr = PinnedBuffer[f32].new()
-        let mut i: i64 = 0
-        while i < n_cur {
-            let cv = self.cur_slots.get(i) ?? 0.0
-            let pv = if i < prev_len { self.prev_slots.get(i) ?? cv } else { cv }
-            prev_arr.try_push(pv) catch { return Err(CanvasError.OutOfMemory) }
-            i = i + 1
+        if prev_len < n_cur {
+            self.prev_slots.try_reserve(n_cur - prev_len) catch { return Err(CanvasError.OutOfMemory) }
+            let mut i = prev_len
+            while i < n_cur {
+                let cv = self.cur_slots.get(i) ?? 0.0
+                self.prev_slots.try_push(cv) catch { return Err(CanvasError.OutOfMemory) }
+                i = i + 1
+            }
+        } else if prev_len > n_cur {
+            self.prev_slots.resize(n_cur, 0.0) catch { return Err(CanvasError.OutOfMemory) }
         }
 
         let vp = TapeRect {
@@ -253,48 +270,47 @@ impl CanvasStateRaw {
             self.rgba.zero_fill()
             compute_initial_tape_damage_slice(self.tape.as_slice(), self.cur_slots.as_slice(), vp) catch { return Err(CanvasError.Backend) }
         } else {
-            compute_tape_damage_rects_slice(self.tape.as_slice(), prev_arr.as_slice(), self.cur_slots.as_slice(), vp) catch { return Err(CanvasError.Backend) }
+            compute_tape_damage_rects_slice(self.tape.as_slice(), self.prev_slots.as_slice(), self.cur_slots.as_slice(), vp) catch { return Err(CanvasError.Backend) }
         }
 
         let dcnt = dmg.len()
         if dcnt > 0 {
-            let mut clips = PinnedBuffer[f32].try_zeroed(dcnt * 4, 0) catch { return Err(CanvasError.OutOfMemory) }
+            let need = dcnt * 4
+            self.clips_buf.clear()
+            if self.clips_buf.capacity() < need {
+                self.clips_buf.try_reserve(need) catch { return Err(CanvasError.OutOfMemory) }
+            }
             let mut di: i64 = 0
             while di < dcnt {
                 let r = dmg.index_get(di)
-                let base = di * 4
-                clips.set(base, r.x) catch { return Err(CanvasError.Backend) }
-                clips.set(base + 1, r.y) catch { return Err(CanvasError.Backend) }
-                clips.set(base + 2, r.w) catch { return Err(CanvasError.Backend) }
-                clips.set(base + 3, r.h) catch { return Err(CanvasError.Backend) }
+                self.clips_buf.try_push(r.x) catch { return Err(CanvasError.OutOfMemory) }
+                self.clips_buf.try_push(r.y) catch { return Err(CanvasError.OutOfMemory) }
+                self.clips_buf.try_push(r.w) catch { return Err(CanvasError.OutOfMemory) }
+                self.clips_buf.try_push(r.h) catch { return Err(CanvasError.OutOfMemory) }
                 di = di + 1
             }
             let tape_addr = builtin.addr(self.tape.as_mut_ptr())
             let tape_len = builtin.lossy_to[usize](self.tape.len())
             let cur_ptr: usize = if n_cur > 0 { self.cur_slots.ptr_addr() } else { 0 }
+            let stride = builtin.lossy_to[u32](builtin.to[u64](self.width) * 4)
             let ok = pal_replay_tape_rgba(
                 self.rgba.ptr_addr(),
                 builtin.lossy_to[u32](self.width),
                 builtin.lossy_to[u32](self.height),
-                builtin.lossy_to[u32](self.width * 4),
+                stride,
                 tape_addr,
                 tape_len,
                 cur_ptr,
                 builtin.lossy_to[usize](n_cur),
-                clips.ptr_addr(),
+                self.clips_buf.ptr_addr(),
                 builtin.lossy_to[usize](dcnt),
                 true,
             )
             if !ok { return Err(CanvasError.Backend) }
         }
 
-        let mut next_prev = PinnedBuffer[f32].new()
-        let mut pi: i64 = 0
-        while pi < n_cur {
-            next_prev.try_push(self.cur_slots.get(pi) ?? 0.0) catch { return Err(CanvasError.OutOfMemory) }
-            pi = pi + 1
-        }
-        self.prev_slots = move next_prev
+        self.prev_slots.clear()
+        self.prev_slots.extend_from_slice(self.cur_slots.as_slice()) catch { return Err(CanvasError.OutOfMemory) }
         self.tape_dirty = false
         self.has_painted = true
         return Ok(dcnt)
@@ -678,7 +694,7 @@ pub struct Canvas {
 impl Canvas {
     @io
     pub fn create(width: i32, height: i32) -> Result[Canvas, CanvasError] {
-        if width <= 0 || height <= 0 { return Err(CanvasError.InvalidSize) }
+        if !canvas_dims_valid(width, height) { return Err(CanvasError.InvalidSize) }
         let px_bytes = builtin.to[i64](width) * builtin.to[i64](height) * 4
         let rgba = PinnedBuffer[u8].try_zeroed(px_bytes, 0) catch { return Err(CanvasError.OutOfMemory) }
         let tape = Bytes.try_with_capacity(256) catch { return Err(CanvasError.OutOfMemory) }
@@ -712,6 +728,7 @@ impl Canvas {
                 tape: move tape,
                 cur_slots: PinnedBuffer[f32].new(),
                 prev_slots: PinnedBuffer[f32].new(),
+                clips_buf: PinnedBuffer[f32].new(),
                 anim_pool: ObjectPool[AnimSlot].new(),
                 liveness: move liveness,
             }
@@ -723,7 +740,7 @@ impl Canvas {
 
     @io
     pub fn resize(self, width: i32, height: i32) -> Result[void, CanvasError] {
-        if width <= 0 || height <= 0 { return Err(CanvasError.InvalidSize) }
+        if !canvas_dims_valid(width, height) { return Err(CanvasError.InvalidSize) }
         let p = cv_state_ptr(self.handle)
         return unsafe { (*p).resize_buf(width, height) }
     }
