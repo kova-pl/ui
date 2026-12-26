@@ -72,17 +72,26 @@ export function decodeOffscreenRtp2(bytes) {
     ((rgba >>> 8) & 255) / 255,
     ((rgba & 255) / 255) * opacity,
   ]
+  const transformRect = (t, x, y, w, h, r) => {
+    let tx = t[0] + x * t[2], ty = t[1] + y * t[3]
+    let tw = w * t[2], th = h * t[3]
+    if (tw < 0) { tx += tw; tw = -tw }
+    if (th < 0) { ty += th; th = -th }
+    const tr = r * Math.min(Math.abs(t[2]), Math.abs(t[3]))
+    return tr ? [tx, ty, tw, th, tr] : [tx, ty, tw, th]
+  }
   const transforms = [[0, 0, 1, 1]]
   const opacities = [1]
   for (const op of frame) {
     switch (op.type) {
-      case 'PushClip':
+      case 'PushClip': {
+        const rect = transformRect(transforms[transforms.length - 1], op.x, op.y, op.width, op.height, op.cornerRadius)
         emit(OP_SAVE)
         emit(OP_BEGIN_PATH)
-        emit(op.cornerRadius ? OP_ROUNDED_RECT : OP_RECT,
-          op.cornerRadius ? [op.x, op.y, op.width, op.height, op.cornerRadius] : [op.x, op.y, op.width, op.height])
+        emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)
         emit(OP_CLIP)
         break
+      }
       case 'PopClip': emit(OP_RESTORE); break
       case 'PushOpacity':
         opacities.push(opacities[opacities.length - 1] * op.opacity)
@@ -106,11 +115,9 @@ export function decodeOffscreenRtp2(bytes) {
       case 'FillRect':
       case 'StrokeRect': {
         const t = transforms[transforms.length - 1]
-        const x = t[0] + op.x * t[2], y = t[1] + op.y * t[3]
-        const w = op.width * t[2], h = op.height * t[3]
-        const radius = op.cornerRadius * Math.min(Math.abs(t[2]), Math.abs(t[3]))
+        const rect = transformRect(t, op.x, op.y, op.width, op.height, op.cornerRadius)
         emit(OP_BEGIN_PATH)
-        emit(radius ? OP_ROUNDED_RECT : OP_RECT, radius ? [x, y, w, h, radius] : [x, y, w, h])
+        emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)
         if (op.type === 'FillRect') {
           emit(OP_FILL_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))
           emit(OP_FILL)

@@ -8,7 +8,7 @@
 
 package x.ui.command_palette
 
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.mem.{PoolMgr}
 import std.text.{byte_slice, strip_prefix, to_lower, trim}
 
@@ -369,10 +369,20 @@ struct CommandPaletteInner {
     platform: ShortcutPlatform,
     next_reg: u64,
     entries: Vec[PaletteCommandEntry],
+    id_set: HashSet[String],
     focus_path: Vec[u64],
 }
 
 impl CommandPaletteInner {
+    fn set_focus_path(mut self, path: []u64) -> void {
+        self.focus_path.clear()
+        let mut i: i64 = 0
+        while i < path.len() {
+            self.focus_path.push(path[i])
+            i += 1
+        }
+    }
+
     fn set_open(mut self, value: bool) -> void { self.open = value }
     fn set_next(mut self, value: u64) -> void { self.next_reg = value }
 }
@@ -397,6 +407,7 @@ impl CommandPaletteState {
                 platform: platform,
                 next_reg: 1,
                 entries: Vec[PaletteCommandEntry].new(),
+                id_set: HashSet[String].new(),
                 focus_path: Vec[u64].new(),
             }
         }
@@ -423,15 +434,7 @@ impl CommandPaletteState {
     }
 
     pub fn set_focus_path(self, path: []u64) -> void {
-        while unsafe { (*self.ptr).focus_path.len() } > 0 {
-            let last = unsafe { (*self.ptr).focus_path.len() } - 1
-            let _ = unsafe { (*self.ptr).focus_path.remove(last) }
-        }
-        let mut i: i64 = 0
-        while i < path.len() {
-            unsafe { (*self.ptr).focus_path.push(path[i]) }
-            i += 1
-        }
+        unsafe { (*self.ptr).set_focus_path(path) }
     }
 
     pub fn register_command(
@@ -448,17 +451,14 @@ impl CommandPaletteState {
            is_normalized_reserved_palette_shortcut(normalized_shortcut, platform) {
             return 0
         }
-        let mut i: i64 = 0
-        let count = unsafe { (*self.ptr).entries.len() }
-        while i < count {
-            if unsafe { (*self.ptr).entries.index_get(i) }.id == id {
-                return 0
-            }
-            i += 1
+        if unsafe { (*self.ptr).id_set.contains(id) } {
+            return 0
         }
         let reg = unsafe { (*self.ptr).next_reg }
         if reg == 0 { return 0 }
         unsafe { (*self.ptr).set_next(reg + 1) }
+        let id_copy = id
+        let _ = unsafe { (*self.ptr).id_set.insert(id_copy) }
         unsafe {
             (*self.ptr).entries.push(PaletteCommandEntry {
                 registration: reg,
@@ -477,7 +477,9 @@ impl CommandPaletteState {
         let mut i: i64 = 0
         let count = unsafe { (*self.ptr).entries.len() }
         while i < count {
-            if unsafe { (*self.ptr).entries.index_get(i) }.registration == registration {
+            let entry = unsafe { (*self.ptr).entries.index_get(i) }
+            if entry.registration == registration {
+                let _ = unsafe { (*self.ptr).id_set.remove(entry.id) }
                 let _ = unsafe { (*self.ptr).entries.remove(i) }
                 return true
             }
@@ -504,37 +506,81 @@ impl CommandPaletteState {
     // Returns enabled active commands matching query, stably sorted by focus depth descending.
     pub fn search(self, query: String, for_agent: bool) -> Vec[PaletteCommandEntry] {
         let mut matched = Vec[PaletteCommandEntry].new()
-        let mut depths = Vec[i64].new()
-        let mut i: i64 = 0
         let count = unsafe { (*self.ptr).entries.len() }
+        if count == 0 {
+            return matched
+        }
+        let max_depth = unsafe { (*self.ptr).focus_path.len() }
+        let num_buckets = max_depth + 1
+        let mut bucket_counts = Vec[i64].new()
+        let mut b: i64 = 0
+        while b < num_buckets {
+            bucket_counts.push(0)
+            b += 1
+        }
+        let mut match_indices = Vec[i64].new()
+        let mut match_depths = Vec[i64].new()
+        let mut i: i64 = 0
         while i < count {
             let entry = unsafe { (*self.ptr).entries.index_get(i) }
-            i += 1
             let depth = resolve_scope_depth_slice(entry.scope, unsafe { (*self.ptr).focus_path.as_slice() })
-            if depth < 0 || !entry.status.enabled { continue }
-            if for_agent && !agent_visible_policy(entry.status.policy) { continue }
-            if !contains_case_folded(entry.label, query) && !contains_case_folded(entry.id, query) {
-                continue
+            if depth >= 0 && entry.status.enabled &&
+               (!for_agent || agent_visible_policy(entry.status.policy)) &&
+               (contains_case_folded(entry.label, query) || contains_case_folded(entry.id, query)) {
+                match_indices.push(i)
+                match_depths.push(depth)
+                let cur_cnt = bucket_counts.index_get(depth)
+                let _ = bucket_counts.set(depth, cur_cnt + 1)
             }
-            // Stable insertion by descending depth preserves registration order on ties.
-            let cur_entry = entry
-            let cur_depth = depth
-            matched.push(cur_entry)
-            depths.push(cur_depth)
-            let mut pos = matched.len() - 1
-            while pos > 0 && depths.index_get(pos - 1) < depth {
-                let prev_entry = matched.index_get(pos - 1)
-                let prev_depth = depths.index_get(pos - 1)
-                let ins_entry = entry
-                let ins_depth = depth
-                let _ = matched.set(pos, prev_entry)
-                let _ = depths.set(pos, prev_depth)
-                let _ = matched.set(pos - 1, ins_entry)
-                let _ = depths.set(pos - 1, ins_depth)
-                pos -= 1
-            }
+            i += 1
         }
-        depths.drop()
+        let m = match_indices.len()
+        if m == 0 {
+            bucket_counts.drop()
+            match_indices.drop()
+            match_depths.drop()
+            return matched
+        }
+        // Prefix offsets from deepest scope down to global scope (depth 0).
+        let mut offsets = Vec[i64].new()
+        b = 0
+        while b < num_buckets {
+            offsets.push(0)
+            b += 1
+        }
+        let mut acc: i64 = 0
+        let mut d = max_depth
+        while d >= 0 {
+            let _ = offsets.set(d, acc)
+            acc += bucket_counts.index_get(d)
+            d -= 1
+        }
+        // Scatter entry indices into stable descending-depth order without copying entries.
+        let mut ordered_indices = Vec[i64].new()
+        let mut k: i64 = 0
+        while k < m {
+            ordered_indices.push(0)
+            k += 1
+        }
+        k = 0
+        while k < m {
+            let depth = match_depths.index_get(k)
+            let dst = offsets.index_get(depth)
+            let _ = ordered_indices.set(dst, match_indices.index_get(k))
+            let _ = offsets.set(depth, dst + 1)
+            k += 1
+        }
+        k = 0
+        while k < m {
+            let entry_idx = ordered_indices.index_get(k)
+            matched.push(unsafe { (*self.ptr).entries.index_get(entry_idx) })
+            k += 1
+        }
+        bucket_counts.drop()
+        offsets.drop()
+        match_indices.drop()
+        match_depths.drop()
+        ordered_indices.drop()
         return matched
     }
 

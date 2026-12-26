@@ -6,6 +6,7 @@ const compositorHooks = new Map()
 const retiredDevices = new WeakSet()
 const MAX_DYNAMIC_LAYER_RETRIES = 3
 const MAX_STATIC_LAYER_RETRIES = 1
+const builtinUniforms = new Float32Array(4)
 let animation = 0, devicePromise, activeDevice = null, deviceGeneration = 0
 
 function safeUnconfigure(context) {
@@ -191,6 +192,7 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
     return {
         device, format, pipeline, bindings, buffers,
         renderIntoPass(pass, width, height, timeSec, scale, clipRect, targetWidth = null, targetHeight = null) {
+            if (destroyed || retiredDevices.has(device)) return false
             const fw = Math.max(0, Math.floor(targetWidth ?? Math.max(1, Math.round(width * scale))))
             const fh = Math.max(0, Math.floor(targetHeight ?? Math.max(1, Math.round(height * scale))))
             if (fw <= 0 || fh <= 0) return false
@@ -213,7 +215,11 @@ export async function createCustomShaderLayer(device, format, source, uniformsHe
             } else if (typeof pass.setScissorRect === 'function') {
                 pass.setScissorRect(0, 0, fw, fh)
             }
-            device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, timeSec, scale]))
+            builtinUniforms[0] = width
+            builtinUniforms[1] = height
+            builtinUniforms[2] = timeSec
+            builtinUniforms[3] = scale
+            device.queue.writeBuffer(buffers[0], 0, builtinUniforms)
             pass.setPipeline(pipeline)
             pass.setBindGroup(0, bindings)
             pass.draw(3)
@@ -355,16 +361,24 @@ function wake(layer) {
     if (!animation && typeof requestAnimationFrame === 'function') animation = requestAnimationFrame(render)
 }
 
+function failRender(layer, error) {
+    console.error('ShaderView render failed', error)
+    releaseGpu(layer)
+    layer.revision++
+    scheduleRetry(layer)
+}
+
 function render(time) {
     animation = 0
     const work = Array.from(pending)
     pending.clear()
+    const hidden = typeof document !== 'undefined' && document.hidden
+    const active = []
     for (const layer of work) {
         try {
             const { width, height, canvas } = layer
             if (layers.get(canvas) !== layer || !layer.visible || !width || !height || !canvas.isConnected ||
-                (typeof document !== 'undefined' && document.hidden) ||
-                canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue
+                hidden || canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue
             if (!validUniforms(layer.uniforms)) {
                 layer.uniformsValid = false
                 continue
@@ -372,6 +386,15 @@ function render(time) {
             const parentStyle = canvas.parentElement ? getComputedStyle(canvas.parentElement) : null
             const radius = Math.min(width / 2, height / 2,
                 parseFloat(parentStyle?.borderTopLeftRadius) || 0)
+            active.push({ layer, radius })
+        } catch (error) {
+            failRender(layer, error)
+        }
+    }
+    const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1
+    for (const { layer, radius } of active) {
+        try {
+            const { width, height, canvas } = layer
             if (radius !== layer.radius || width !== layer.clipWidth || height !== layer.clipHeight) {
                 canvas.style.clipPath = cornerPath(width, height, radius)
                 Object.assign(layer, { radius, clipWidth: width, clipHeight: height })
@@ -386,7 +409,6 @@ function render(time) {
                 continue
             }
             const limit = device.limits?.maxTextureDimension2D || 4096
-            const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1
             const scale = Math.min(dpr, limit / width, limit / height)
             if (layer.isStatic && layer.frameWidth === width && layer.frameHeight === height &&
                 layer.scale === scale && layer.uploaded === layer.uniforms) continue
@@ -403,7 +425,11 @@ function render(time) {
             const pixelHeight = Math.max(1, Math.round(height * scale))
             if (canvas.width !== pixelWidth) canvas.width = pixelWidth
             if (canvas.height !== pixelHeight) canvas.height = pixelHeight
-            device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, time / 1000, scale]))
+            builtinUniforms[0] = width
+            builtinUniforms[1] = height
+            builtinUniforms[2] = time / 1000
+            builtinUniforms[3] = scale
+            device.queue.writeBuffer(buffers[0], 0, builtinUniforms)
             const encoder = device.createCommandEncoder()
             const view = context.getCurrentTexture().createView()
             const pass = encoder.beginRenderPass({
@@ -422,10 +448,7 @@ function render(time) {
             Object.assign(layer, { frameWidth: width, frameHeight: height, scale, retryCount: 0 })
             if (!layer.isStatic) wake(layer)
         } catch (error) {
-            console.error('ShaderView render failed', error)
-            releaseGpu(layer)
-            layer.revision++
-            scheduleRetry(layer)
+            failRender(layer, error)
         }
     }
 }

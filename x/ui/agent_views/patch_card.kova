@@ -4,9 +4,11 @@
 
 package x.ui.agent_views.patch_card
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.shared_handle.{LocalHandle}
 import std.text.{byte_at, byte_len}
+import x.infra.text.unicode_grapheme.{decode_utf8_at_bytes}
 import x.ui.effects.{io}
 import x.ui.surfaces.diff_surface.{DiffSurface, DiffSurfaceRow, DiffWordSpan}
 import x.ui.surfaces.types.{BlockDecorationSlot, SurfaceThemeTokens}
@@ -163,6 +165,59 @@ fn spc_parse_hunk_header(clean: String) -> ParsedHunkStart {
     }
 }
 
+fn spc_slice_is_valid_utf8(sl: []u8, start: i64, end: i64) -> bool {
+    let mut i = start
+    while i < end {
+        if sl[i] < 0x80 {
+            i = i + 1
+            continue
+        }
+        let (cp, adv) = decode_utf8_at_bytes(sl[0..end], i)
+        if adv <= 0 || (cp == 0xfffd && adv == 1) {
+            return false
+        }
+        i = i + adv
+    }
+    return true
+}
+
+fn spc_lossy_utf8_slice(sl: []u8) -> String {
+    let n = sl.len()
+    if n <= 0 { return "" }
+    let mut clean = Bytes.try_with_capacity(n + 8) catch { return "" }
+    let rep: [3]u8 = [0xEF, 0xBF, 0xBD]
+    let mut i: i64 = 0
+    while i < n {
+        let (cp, adv) = decode_utf8_at_bytes(sl, i)
+        if adv <= 0 { break }
+        if cp == 0xfffd && adv == 1 {
+            clean.append_bytes(rep[0..3]) catch { break }
+        } else {
+            clean.append_bytes(sl[i..i + adv]) catch { break }
+        }
+        i = i + adv
+    }
+    return clean.to_str() catch { "" }
+}
+
+fn spc_bytes_to_clean_line(buf: Bytes) -> String {
+    if buf.len() <= 0 { return "" }
+    let sl = buf.as_slice()
+    let mut end = sl.len()
+    if end > 0 && sl[end - 1] == 13 {
+        end = end - 1
+    }
+    if end <= 0 { return "" }
+    if let Ok(s) = buf.to_str() {
+        let n = byte_len(s)
+        if n > 0 && byte_at(s, n - 1) == 13 {
+            return spc_slice_str(s, 0, n - 1)
+        }
+        return s
+    }
+    return spc_lossy_utf8_slice(sl[0..end])
+}
+
 fn spc_slice_str(s: String, start: i64, end: i64) -> String {
     let n = byte_len(s)
     let lo = if start < 0 { 0 } else if start > n { n } else { start }
@@ -223,7 +278,7 @@ struct PatchState {
     hunk_ids: Vec[u64],
     hunk_headers: Vec[String],
     hunk_decisions: Vec[u8],
-    pending: String = "",
+    pending: Bytes,
     mode: DiffMode,
     next_id: u64 = 1001,
     old_line: i64 = 1,
@@ -248,6 +303,7 @@ impl StreamingPatchCard {
             hunk_ids: Vec[u64].new(),
             hunk_headers: Vec[String].new(),
             hunk_decisions: Vec[u8].new(),
+            pending: Bytes.try_with_capacity(256) catch { Bytes.new() },
             mode: mode,
         }
         return StreamingPatchCard { path: file_path, state: LocalHandle[PatchState].new(move state) }
@@ -273,14 +329,14 @@ impl StreamingPatchCard {
     }
 
     pub fn row_line_info(self, row_idx: i64) -> Option[PatchRowLineInfo] {
-        return self.state.with_mut[Option[PatchRowLineInfo]](|mut state: PatchState| {
-            return state.row_line_info(row_idx)
+        return self.state.with_mut_arg[i64, Option[PatchRowLineInfo]](row_idx, |mut state: PatchState, idx: i64| {
+            return state.row_line_info(idx)
         }) catch { None }
     }
 
     pub fn row_text(self, row_idx: i64) -> Option[String] {
-        return self.state.with_mut[Option[String]](|mut state: PatchState| {
-            return state.row_text(row_idx)
+        return self.state.with_mut_arg[i64, Option[String]](row_idx, |mut state: PatchState, idx: i64| {
+            return state.row_text(idx)
         }) catch { None }
     }
 
@@ -288,37 +344,52 @@ impl StreamingPatchCard {
         return self.state.with_ref[u32](|state: PatchState| { return state.diff_surface.cell_h_px() }) catch { 0 }
     }
 
-    /// Streams arbitrary unified-diff text chunks into the patch card.
+    /// Streams arbitrary unified-diff text chunks into the patch card in amortized O(L) time.
     @io
     pub fn append_diff_chunk(self, chunk: String) -> void {
-        let prev = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
-        let combined = prev + chunk
-        let n = byte_len(combined)
-        let mut seg_start: i64 = 0
-        let mut i: i64 = 0
-        while i < n {
-            if byte_at(combined, i) == 10 {
-                let ln = spc_slice_str(combined, seg_start, i)
-                self.ingest_line(ln)
-                seg_start = i + 1
+        if byte_len(chunk) <= 0 { return }
+        self.state.with_mut_arg[String, void](chunk, |mut state: PatchState, c: String| {
+            let chunk_bytes = c.as_bytes()
+            let chunk_len = chunk_bytes.len()
+            let mut seg_start: i64 = 0
+            let mut i: i64 = 0
+            while i < chunk_len {
+                if chunk_bytes[i] == 10 {
+                    if seg_start == 0 && state.pending.len() > 0 {
+                        if i > 0 {
+                            state.pending.append_bytes(chunk_bytes[0..i]) catch {}
+                        }
+                        let clean = spc_bytes_to_clean_line(state.pending)
+                        state.pending.clear()
+                        state.append_line(clean)
+                    } else {
+                        let end = if i > seg_start && chunk_bytes[i - 1] == 13 { i - 1 } else { i }
+                        let clean = if spc_slice_is_valid_utf8(chunk_bytes, seg_start, end) {
+                            spc_slice_str(c, seg_start, end)
+                        } else {
+                            spc_lossy_utf8_slice(chunk_bytes[seg_start..end])
+                        }
+                        state.append_line(clean)
+                    }
+                    seg_start = i + 1
+                }
+                i = i + 1
             }
-            i = i + 1
-        }
-        let rest = spc_slice_str(combined, seg_start, n)
-        self.state.with_mut[void](|mut state: PatchState| {
-            state.pending = rest
+            if seg_start < chunk_len {
+                state.pending.append_bytes(chunk_bytes[seg_start..chunk_len]) catch {}
+            }
         }) catch {}
     }
 
     @io
     pub fn seal(self) -> void {
-        let tail = self.state.with_ref[String](|state: PatchState| { return state.pending }) catch { "" }
-        if byte_len(tail) > 0 {
-            self.state.with_mut[void](|mut state: PatchState| {
-                state.pending = ""
-            }) catch {}
-            self.ingest_line(tail)
-        }
+        self.state.with_mut[void](|mut state: PatchState| {
+            if state.pending.len() > 0 {
+                let clean = spc_bytes_to_clean_line(state.pending)
+                state.pending.clear()
+                state.append_line(clean)
+            }
+        }) catch {}
     }
 
     pub fn decide_hunk(self, hunk_id: u64, decision: HunkDecision) -> bool {
@@ -338,15 +409,6 @@ impl StreamingPatchCard {
         return self.state.with_mut[Vec[PatchHunkStatus]](|mut state: PatchState| {
             return state.render(theme)
         }) catch { Vec[PatchHunkStatus].new() }
-    }
-
-    fn ingest_line(self, line: String) -> void {
-        let n = byte_len(line)
-        let clean = if n > 0 && byte_at(line, n - 1) == 13 { spc_slice_str(line, 0, n - 1) } else { line }
-
-        self.state.with_mut[void](|mut state: PatchState| {
-            state.append_line(clean)
-        }) catch { assert(false) }
     }
 }
 

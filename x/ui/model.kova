@@ -10,6 +10,8 @@
 
 package x.ui.model
 
+import std.collections.{HashMap}
+
 import x.ui.{
     FieldPathId,
     ModelId,
@@ -727,7 +729,11 @@ impl[T] ModelHost[T] {
 
 impl[T] Drop for ModelHost[T] {
     fn drop(move self) -> void {
-        let ModelHost { scope: _, manager: move manager } = move self
+        let ModelHost { scope: scope, manager: move manager } = move self
+        let mut manager = move manager
+        if let Some(write) = scope.write_ctx() {
+            manager.dispose_all(write)
+        }
         let _ = move manager
     }
 }
@@ -813,8 +819,14 @@ struct HistoryRecord {
     next: i64 = -1,
 }
 
+fn model_composite_key(type_tag: String, model_key: String) -> String {
+    return f"{type_tag.len()}:{type_tag}:{model_key}"
+}
+
 pub struct ModelStore {
     models: Vec[ModelSlot],
+    free_models: Vec[i64],
+    key_index: HashMap[String, i64],
     history: Vec[HistoryRecord],
     free_history: Vec[i64],
     default_max_undo_steps: i64 = 64,
@@ -825,6 +837,8 @@ impl ModelStore {
     pub fn new() -> ModelStore {
         return ModelStore {
             models: Vec[ModelSlot].new(),
+            free_models: Vec[i64].new(),
+            key_index: HashMap[String, i64].new(),
             history: Vec[HistoryRecord].new(),
             free_history: Vec[i64].new(),
             default_max_undo_steps: 64,
@@ -838,6 +852,8 @@ impl ModelStore {
         }
         return Ok(ModelStore {
             models: Vec[ModelSlot].new(),
+            free_models: Vec[i64].new(),
+            key_index: HashMap[String, i64].new(),
             history: Vec[HistoryRecord].new(),
             free_history: Vec[i64].new(),
             default_max_undo_steps: cap,
@@ -886,15 +902,15 @@ impl ModelStore {
         let sig = rt.create_signal_u64(1)
         let mut slot_idx: i64 = -1
         let mut slot_gen: u32 = 1
-        let mut i: i64 = 0
-        while i < self.models.len() {
-            let existing = self.models.index_get(i)
-            if !existing.alive {
-                slot_idx = i
-                slot_gen = existing.generation
-                break
+        while let Some(free_idx) = self.free_models.pop() {
+            if free_idx >= 0 && free_idx < self.models.len() {
+                let existing = self.models.index_get(free_idx)
+                if !existing.alive {
+                    slot_idx = free_idx
+                    slot_gen = existing.generation
+                    break
+                }
             }
-            i += 1
         }
 
         let target_idx = if slot_idx >= 0 { slot_idx } else { self.models.len() }
@@ -934,22 +950,26 @@ impl ModelStore {
         } else {
             self.models.push(slot)
         }
+        let _ = self.key_index.insert(model_composite_key(type_tag, model_key), target_idx)
 
         self.counters.active_models += 1
         return Ok(handle)
     }
 
     pub fn find_model(self, type_tag: String, model_key: String) -> Option[ModelHandle] {
-        let mut i: i64 = 0
-        while i < self.models.len() {
-            let slot = self.models.index_get(i)
-            if slot.alive && slot.type_tag == type_tag && slot.model_key == model_key {
-                return Some(ModelHandle {
-                    index: builtin.lossy_to[u32](i),
-                    generation: slot.generation,
-                })
-            }
-            i += 1
+        let Some(idx_ref) = self.key_index.get(model_composite_key(type_tag, model_key)) else {
+            return None
+        }
+        let idx = idx_ref[0]
+        if idx < 0 || idx >= self.models.len() {
+            return None
+        }
+        let slot = self.models.index_get(idx)
+        if slot.alive && slot.type_tag == type_tag && slot.model_key == model_key {
+            return Some(ModelHandle {
+                index: builtin.lossy_to[u32](idx),
+                generation: slot.generation,
+            })
         }
         return None
     }
@@ -1168,6 +1188,8 @@ impl ModelStore {
         let mut slot = self.models.index_get(idx)
         let sig = slot.signal_id
         let old_head = slot.hist_head
+        let old_type_tag = slot.type_tag
+        let old_model_key = slot.model_key
         slot.alive = false
         slot.generation += 1
         slot.payload = ""
@@ -1177,6 +1199,8 @@ impl ModelStore {
         slot.hist_tail = -1
         slot.hist_cursor = -1
         let _ = self.models.set(idx, slot)
+        let _ = self.key_index.remove(model_composite_key(old_type_tag, old_model_key))
+        self.free_models.push(idx)
         self.free_history_chain(old_head)
         if self.counters.active_models > 0 {
             self.counters.active_models -= 1
@@ -1282,6 +1306,12 @@ impl ModelStore {
                 let restored_rev = if entry.revision > 1 { entry.revision } else { 1 }
                 slot.revision = restored_rev
                 slot.last_label = "hot_restore"
+                if slot.hist_head >= 0 && slot.hist_head < self.history.len() {
+                    let mut head_rec = self.history.index_get(slot.hist_head)
+                    head_rec.revision = restored_rev
+                    head_rec.label = "hot_restore"
+                    let _ = self.history.set(slot.hist_head, head_rec)
+                }
                 let sig = slot.signal_id
                 let _ = self.models.set(idx, slot)
                 if restored_rev > 1 {

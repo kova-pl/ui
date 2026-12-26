@@ -6,8 +6,10 @@ package x.ui.surfaces.waveform_strip
 
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.sync.{LockSlot}
 import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
+import x.ui.math_util.{is_finite_f32}
 import x.ui.hybrid.{Extent, PaintComponent}
 import x.ui.paint.{Paint, PaintError, PaintPoint, PaintRecording, Painter, RRect}
 import x.ui.{SurfaceRect}
@@ -30,14 +32,28 @@ struct WaveformStripSurfaceInner {
 
 pub struct WaveformStripSurface {
     arena: ArenaMgr,
-    raw_ptr: *mut WaveformStripSurfaceInner,
+    // Shared copy-safe slot: holds live inner address while active, 0 once destroyed.
+    raw_addr: LockSlot[usize],
+}
+
+@no_alloc
+@no_suspend
+fn wf_empty_ax_badge() -> VirtualAxBadge {
+    return VirtualAxBadge {
+        virtual_id: 0,
+        role_code: 0,
+        stable_key: "",
+        label: "",
+        value: "",
+        local_bounds: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    }
 }
 
 impl WaveformStripSurfaceInner {
     @io
     fn create_inner(width_px: f32, height_px: f32) -> WaveformStripSurfaceInner {
-        let w = if width_px > 1.0 { width_px } else { 160.0 }
-        let h = if height_px > 1.0 { height_px } else { 32.0 }
+        let w = if is_finite_f32(width_px) && width_px > 1.0 { width_px } else { 160.0 }
+        let h = if is_finite_f32(height_px) && height_px > 1.0 { height_px } else { 32.0 }
         return WaveformStripSurfaceInner {
             alive: true,
             width: w,
@@ -201,52 +217,74 @@ impl WaveformStripSurfaceInner {
 }
 
 impl WaveformStripSurface {
+    fn inactive(arena: ArenaMgr) -> WaveformStripSurface {
+        return WaveformStripSurface { arena: arena, raw_addr: LockSlot[usize].new(0) }
+    }
+
+    @no_suspend
+    fn active_raw(self) -> Option[*mut WaveformStripSurfaceInner] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut WaveformStripSurfaceInner](addr) })
+    }
+
     @io
     pub fn create(width_px: f32, height_px: f32) -> WaveformStripSurface {
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[WaveformStripSurfaceInner]() + 4096)))
         let r = ArenaRef[WaveformStripSurfaceInner].new(arena) ?? {
-            assert(false)
-            return WaveformStripSurface { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut WaveformStripSurfaceInner](0) } }
+            arena.destroy()
+            return WaveformStripSurface.inactive(arena)
         }
-        let p = unsafe { ptr.from_addr[*mut WaveformStripSurfaceInner](r.address()) }
         let init_val = WaveformStripSurfaceInner.create_inner(width_px, height_px)
-        unsafe { *p = move init_val }
-        return WaveformStripSurface { arena: arena, raw_ptr: p }
+        let p = unsafe {
+            let raw = ptr.from_addr[*mut WaveformStripSurfaceInner](r.address())
+            *raw = move init_val
+            raw
+        }
+        return WaveformStripSurface { arena: arena, raw_addr: LockSlot[usize].new(builtin.addr(p)) }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let p = self.raw_ptr
-        if builtin.addr(p) != 0 {
-            if unsafe { (*p).try_begin_destroy() } {
-                builtin.drop_in_place[WaveformStripSurfaceInner](unsafe { *p })
-                self.arena.destroy()
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
+        unsafe {
+            let p = ptr.from_addr[*mut WaveformStripSurfaceInner](addr)
+            if (*p).try_begin_destroy() {
+                builtin.drop_in_place[WaveformStripSurfaceInner](*p)
             }
         }
+        self.arena.destroy()
     }
 
     pub fn width_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).width_px() }
+        let Some(p) = self.active_raw() else { return 0.0 }
+        return unsafe { (*p).width_px() }
     }
 
     pub fn height_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).height_px() }
+        let Some(p) = self.active_raw() else { return 0.0 }
+        return unsafe { (*p).height_px() }
     }
 
     pub fn peak_count(self) -> i64 {
-        return unsafe { (*self.raw_ptr).peak_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).peak_count() }
     }
 
     pub fn set_peaks(self, values: []f32) -> void {
-        unsafe { (*self.raw_ptr).set_peaks(values) }
+        let Some(p) = self.active_raw() else { return }
+        unsafe { (*p).set_peaks(values) }
     }
 
     pub fn load_window(self, win: WaveformSampleWindow) -> void {
-        unsafe { (*self.raw_ptr).load_window(win) }
+        let Some(p) = self.active_raw() else { return }
+        unsafe { (*p).load_window(win) }
     }
 
     pub fn virtual_ax_badges(self) -> Vec[VirtualAxBadge] {
-        return unsafe { (*self.raw_ptr).virtual_ax_badges() }
+        let Some(p) = self.active_raw() else { return Vec[VirtualAxBadge].new() }
+        return unsafe { (*p).virtual_ax_badges() }
     }
 
     @io
@@ -255,7 +293,8 @@ impl WaveformStripSurface {
         cursor_ratio: f32,
         recording: bool,
         theme: SurfaceThemeTokens,) -> u32 {
-        return unsafe { (*self.raw_ptr).paint(mut painter, cursor_ratio, recording, theme) }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).paint(mut painter, cursor_ratio, recording, theme) }
     }
 
     @io
@@ -263,6 +302,7 @@ impl WaveformStripSurface {
         cursor_ratio: f32,
         recording: bool,
         theme: SurfaceThemeTokens,) -> Result[(PaintRecording, u32), PaintError] {
+        if self.raw_addr.get() == 0 { return Err(PaintError.InvalidSize) }
         let mut painter = Painter.create(self.width_px(), self.height_px())?
         let count = self.paint(mut painter, cursor_ratio, recording, theme)
         let rec = painter.finish()?
@@ -274,12 +314,17 @@ impl WaveformStripSurface {
     }
 
     pub fn ax_badge_count(self) -> i64 {
-        return unsafe { (*self.raw_ptr).ax_badges.len() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).ax_badges.len() }
     }
 
     @no_suspend
     pub fn ax_badge_at(self, idx: i64) -> VirtualAxBadge {
-        return unsafe { (*self.raw_ptr).ax_badges.index_get(idx) }
+        let Some(p) = self.active_raw() else { return wf_empty_ax_badge() }
+        return unsafe {
+            let n = (*p).ax_badges.len()
+            if idx < 0 || idx >= n { wf_empty_ax_badge() } else { (*p).ax_badges.index_get(idx) }
+        }
     }
 
 }

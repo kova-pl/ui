@@ -1,4 +1,4 @@
-#include "kova/ffi/kova_ui_os_caps.h"
+#include "os_caps_platform.h"
 #include <stdatomic.h>
 
 static KovaOsCapStatus unsupported(const KovaOsPacket *in, KovaOsPacket *out) {

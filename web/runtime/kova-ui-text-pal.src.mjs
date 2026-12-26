@@ -1282,7 +1282,6 @@ export function createFontInstanceRegistry(options = {}) {
     const face = new FontFaceCtor(family, src, { display: 'swap' })
     rec.promise = Promise.resolve(face.load())
       .then((loadedFace) => {
-        if (env?.document?.fonts?.add) env.document.fonts.add(loadedFace)
         const bytes = Number(loadedFace?.byteLength ?? loadedFace?.size ?? 0)
         if (shardTagId === 0 && bytes > DETERMINISTIC_SUBSET_MAX_BYTES) {
           rec.state = FontLoadState.Failed
@@ -1291,6 +1290,7 @@ export function createFontInstanceRegistry(options = {}) {
           pruneStreamTickets(maxStreamTickets, ticket)
           return rec
         }
+        if (env?.document?.fonts?.add) env.document.fonts.add(loadedFace)
         rec.downloadedBytes = bytes
         totalDownloadedFontBytes += bytes
         rec.state = FontLoadState.Ready
@@ -1449,9 +1449,15 @@ export function createWebImageBridge(memBridge, options = {}) {
         const w = (bitmap.width >>> 0) || 1
         const h = (bitmap.height >>> 0) || 1
         let gpuTexture = null
-        if (gpuQueue && createGpuTexture && typeof gpuQueue.copyExternalImageToTexture === 'function') {
-          gpuTexture = createGpuTexture(w, h)
-          gpuQueue.copyExternalImageToTexture({ source: bitmap }, { texture: gpuTexture }, { width: w, height: h })
+        try {
+          if (gpuQueue && createGpuTexture && typeof gpuQueue.copyExternalImageToTexture === 'function') {
+            gpuTexture = createGpuTexture(w, h)
+            gpuQueue.copyExternalImageToTexture({ source: bitmap }, { texture: gpuTexture }, { width: w, height: h })
+          }
+        } catch (err) {
+          try { gpuTexture?.destroy?.() } catch {}
+          try { bitmap?.close?.() } catch {}
+          throw err
         }
         const handle = {
           imageId,

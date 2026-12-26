@@ -14,12 +14,15 @@
 
 package main
 
+import std.builtin
 import std.mem.{UnsafeCell}
+import std.ptr
 import x.ui.{
     OwnerHandle,
     ReactiveGraph,
     ReadCtx,
     SignalHandle,
+    TrackCtx,
     WriteCtx,
 }
 import x.ui.effects.{io}
@@ -1364,6 +1367,382 @@ fn verify_binding_registration_rollback_cleanup(write: WriteCtx) -> void {
     let _ = wm.dispose_owner(telemetry_owner)
 }
 
+
+@io
+fn verify_compute_phase_close_fence_and_rebind(w: WriteCtx) -> void {
+    let mut wm = w
+    let signal_owner = wm.push_owner()
+    let sig_a = wm.create_i64(10)
+    let sig_b = wm.create_i64(100)
+    let sig_str_a = wm.create_str("init_a")
+    let sig_str_b = wm.create_str("init_b")
+    let str_new_last = wm.create_str("")
+    let snap_a = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 1, value: 1 }, 16, 4, 256)
+    let snap_b = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 2, value: 2 }, 16, 4, 256)
+    let parent_owner = wm.push_owner()
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+
+    // --- Case 1: request_close() during compute phase fences i64 callback even when fenced_sig write is rejected ---
+    let old_hits = UnsafeCell[i64].new(0)
+    let old_unsub = UnsafeCell[i64].new(0)
+    let new_hits = UnsafeCell[i64].new(0)
+    let new_last = UnsafeCell[i64].new(0)
+
+    let mut group1 = SubscriptionOwnerGroup.new(parent_owner)
+    let info1 = group1.replace_signal_i64_with_cleanup(
+        wm,
+        sig_a,
+        41,
+        0,
+        1,
+        |_v: i64| -> SubscriptionCallbackAction {
+            old_hits.set(old_hits.get() + 1)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+        Some(|| -> bool {
+            old_unsub.set(old_unsub.get() + 1)
+            return true
+        }),
+    ) catch { assert_msg(false, "CP_CASE1_BIND_OK"); return }
+    let _ = wm.flush_frame()
+    let gen_before_close = group1.generation()
+    let old_child1 = info1.child_owner
+    let tok1 = group1.begin_callback(wm, info1.generation) ?? {
+        assert_msg(false, "CP_CASE1_BEGIN_CB")
+        return
+    }
+
+    let prev_owner1 = wm.current_owner()
+    let memo_owner1 = wm.push_owner()
+    let mut storage1 = Vec[SubscriptionOwnerGroup].with_capacity(1)
+    storage1.push(move group1)
+    let addr1 = builtin.addr(storage1.as_mut_slice().as_ptr())
+    let req_res1 = UnsafeCell[i64].new(0)
+    let req_res2 = UnsafeCell[i64].new(1)
+    let memo1 = wm.create_memo(|_tc: TrackCtx, _ctx: i64| -> i64 {
+        assert_msg(w.is_in_compute_phase(), "CP_CASE1_IN_COMPUTE")
+        let gp = unsafe { ptr.from_addr[*mut SubscriptionOwnerGroup](addr1) }
+        // First request_close in compute phase: set_bool(fenced_sig, true) silently returns false,
+        // so UnsafeCell fenced flag must synchronously fence the binding.
+        let r1 = unsafe { (*gp).request_close(w) }
+        // Second request_close is idempotent and must not bump generation again.
+        let r2 = unsafe { (*gp).request_close(w) }
+        req_res1.set(if r1 { 1 } else { 0 })
+        req_res2.set(if r2 { 1 } else { 0 })
+        return 1
+    }, 0)
+    wm.restore_owner(prev_owner1)
+    let _ = wm.refresh_memo(memo1)
+    let _ = wm.dispose_owner(memo_owner1)
+    let mut group1_back = storage1.pop() ?? { assert_msg(false, "CP_CASE1_POP"); return }
+
+    assert_msg(req_res1.get() == 1, "CP_CASE1_REQUEST_CLOSE_TRUE")
+    assert_msg(req_res2.get() == 0, "CP_CASE1_REPEAT_REQUEST_CLOSE_FALSE")
+    assert_msg(group1_back.generation() == gen_before_close + 1, "CP_CASE1_GEN_BUMPED_ONCE")
+    assert_msg(group1_back.has_pending_close(), "CP_CASE1_PENDING_CLOSE_SET")
+    assert_msg(!group1_back.is_bound(wm), "CP_CASE1_NOT_BOUND")
+    assert_msg(group1_back.begin_callback(wm, info1.generation).is_none(), "CP_CASE1_BEGIN_CB_FENCED")
+
+    // Upstream update BEFORE end_callback must NOT fire the fenced old callback
+    // (even though fenced_sig could not be written during compute phase).
+    let _ = wm.set_i64(sig_a, 20)
+    let _ = wm.flush_frame()
+    assert_msg(old_hits.get() == 0, "CP_CASE1_OLD_CB_FENCED_ZERO_HITS")
+    assert_msg(old_unsub.get() == 0, "CP_CASE1_UNSUB_DEFERRED_UNTIL_END_CB")
+
+    // Exiting callback executes deferred cleanup once; repeated close() is idempotent.
+    assert_msg(group1_back.end_callback(wm, tok1), "CP_CASE1_END_CB_COMPLETES_CLOSE")
+    assert_msg(!wm.owner_is_live(old_child1), "CP_CASE1_OLD_CHILD_DISPOSED")
+    assert_msg(old_unsub.get() == 1, "CP_CASE1_OLD_UNSUB_ONCE")
+    assert_msg(!group1_back.close(wm), "CP_CASE1_REPEAT_CLOSE_IDEMPOTENT")
+    assert_msg(old_unsub.get() == 1, "CP_CASE1_NO_DOUBLE_UNSUB")
+
+    // Rebinding via bind_signal_i64 succeeds cleanly and delivers new updates.
+    let info1_new = group1_back.bind_signal_i64(
+        wm,
+        sig_b,
+        41,
+        0,
+        1,
+        |v: i64| -> SubscriptionCallbackAction {
+            new_hits.set(new_hits.get() + 1)
+            new_last.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) catch { assert_msg(false, "CP_CASE1_REBIND_MUST_SUCCEED"); return }
+    let _ = wm.flush_frame()
+    assert_msg(group1_back.is_bound(wm) && info1_new.generation > gen_before_close + 1, "CP_CASE1_NEW_BOUND")
+
+    let _ = wm.set_i64(sig_b, 200)
+    let _ = wm.flush_frame()
+    assert_msg(new_hits.get() == 1 && new_last.get() == 200, "CP_CASE1_NEW_CB_DELIVERS")
+    assert_msg(old_hits.get() == 0, "CP_CASE1_OLD_STILL_ZERO")
+    assert_msg(group1_back.close(wm), "CP_CASE1_FINAL_CLOSE")
+    assert_msg(!group1_back.destroy(wm), "CP_CASE1_DESTROY_NOOP")
+
+    // --- Case 2: compute-phase request_close() on SnapshotSignal fences old pull and allows rebind ---
+    let snap_old_hits = UnsafeCell[i64].new(0)
+    let snap_new_hits = UnsafeCell[i64].new(0)
+    let mut group2 = SubscriptionOwnerGroup.new(parent_owner)
+    let info2 = group2.bind_snapshot[ModelSnap, ModelDelta](
+        wm,
+        snap_a,
+        4,
+        42,
+        0,
+        1,
+        |_pull: SnapshotPull[ModelSnap, ModelDelta]| -> SubscriptionCallbackAction {
+            snap_old_hits.set(snap_old_hits.get() + 1)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) catch { assert_msg(false, "CP_CASE2_BIND_SNAP_OK"); return }
+    let _ = wm.flush_frame()
+    let old_child2 = info2.child_owner
+    let tok2 = group2.begin_callback(wm, info2.generation) ?? {
+        assert_msg(false, "CP_CASE2_BEGIN_CB")
+        return
+    }
+
+    let prev_owner2 = wm.current_owner()
+    let memo_owner2 = wm.push_owner()
+    let mut storage2 = Vec[SubscriptionOwnerGroup].with_capacity(1)
+    storage2.push(move group2)
+    let addr2 = builtin.addr(storage2.as_mut_slice().as_ptr())
+    let memo2 = wm.create_memo(|_tc: TrackCtx, _ctx: i64| -> i64 {
+        assert_msg(w.is_in_compute_phase(), "CP_CASE2_IN_COMPUTE")
+        let gp = unsafe { ptr.from_addr[*mut SubscriptionOwnerGroup](addr2) }
+        assert_msg(unsafe { (*gp).request_close(w) }, "CP_CASE2_REQUEST_CLOSE_TRUE")
+        return 1
+    }, 0)
+    wm.restore_owner(prev_owner2)
+    let _ = wm.refresh_memo(memo2)
+    let _ = wm.dispose_owner(memo_owner2)
+    let mut group2_back = storage2.pop() ?? { assert_msg(false, "CP_CASE2_POP"); return }
+
+    // Publish to snap_a before end_callback: old snapshot callback must be fenced (0 hits).
+    publish_model(wm, snap_a, 1, 2)
+    let _ = wm.flush_frame()
+    assert_msg(snap_old_hits.get() == 0, "CP_CASE2_OLD_SNAP_FENCED")
+
+    assert_msg(group2_back.end_callback(wm, tok2), "CP_CASE2_END_CB_COMPLETES")
+    assert_msg(!wm.owner_is_live(old_child2), "CP_CASE2_OLD_SNAP_OWNER_DISPOSED")
+    assert_msg(snap_a.stats().active_consumers == 0, "CP_CASE2_OLD_CONSUMER_UNREGISTERED")
+
+    let _ = group2_back.bind_snapshot[ModelSnap, ModelDelta](
+        wm,
+        snap_b,
+        4,
+        42,
+        0,
+        1,
+        |_pull: SnapshotPull[ModelSnap, ModelDelta]| -> SubscriptionCallbackAction {
+            snap_new_hits.set(snap_new_hits.get() + 1)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) catch { assert_msg(false, "CP_CASE2_REBIND_SNAP_MUST_SUCCEED"); return }
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_b, 2, 3)
+    let _ = wm.flush_frame()
+    assert_msg(snap_new_hits.get() == 1, "CP_CASE2_NEW_SNAP_DELIVERS")
+    assert_msg(group2_back.close(wm), "CP_CASE2_FINAL_CLOSE")
+    assert_msg(!group2_back.destroy(wm), "CP_CASE2_DESTROY_NOOP")
+
+    // --- Case 3: callback_depth == 0 compute-phase request_close() fences i64 binding and reconcile_self_closed recovers on rebind ---
+    let c3_old_hits = UnsafeCell[i64].new(0)
+    let c3_old_unsub = UnsafeCell[i64].new(0)
+    let c3_new_hits = UnsafeCell[i64].new(0)
+    let c3_new_last = UnsafeCell[i64].new(0)
+
+    let mut group3 = SubscriptionOwnerGroup.new(parent_owner)
+    let info3 = group3.replace_signal_i64_with_cleanup(
+        wm,
+        sig_a,
+        43,
+        0,
+        1,
+        |_v: i64| -> SubscriptionCallbackAction {
+            c3_old_hits.set(c3_old_hits.get() + 1)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+        Some(|| -> bool {
+            c3_old_unsub.set(c3_old_unsub.get() + 1)
+            return true
+        }),
+    ) catch { assert_msg(false, "CP_CASE3_BIND_OK"); return }
+    let _ = wm.flush_frame()
+    let gen3_before = group3.generation()
+    let old_child3 = info3.child_owner
+    assert_msg(group3.callback_depth() == 0, "CP_CASE3_CB_DEPTH_ZERO")
+    assert_msg(!group3.request_close(wm), "CP_CASE3_OUTSIDE_COMPUTE_REQ_CLOSE_FALSE")
+
+    let prev_owner3 = wm.current_owner()
+    let memo_owner3 = wm.push_owner()
+    let mut storage3 = Vec[SubscriptionOwnerGroup].with_capacity(1)
+    storage3.push(move group3)
+    let addr3 = builtin.addr(storage3.as_mut_slice().as_ptr())
+    let close_res3_1 = UnsafeCell[i64].new(1)
+    let close_res3_2 = UnsafeCell[i64].new(1)
+    let memo3 = wm.create_memo(|_tc: TrackCtx, _ctx: i64| -> i64 {
+        assert_msg(w.is_in_compute_phase(), "CP_CASE3_IN_COMPUTE")
+        let gp = unsafe { ptr.from_addr[*mut SubscriptionOwnerGroup](addr3) }
+        // create_memo requires @no_suspend (close() is suspending due to Option[fn() -> bool]),
+        // so with callback_depth == 0 during compute phase, request_close() fences via UnsafeCell,
+        // marks pending_close, bumps generation once (true then false), and leaves disposal deferred
+        // for reconcile_self_closed() on post-compute rebind.
+        let r1 = unsafe { (*gp).request_close(w) }
+        let r2 = unsafe { (*gp).request_close(w) }
+        close_res3_1.set(if r1 { 1 } else { 0 })
+        close_res3_2.set(if r2 { 1 } else { 0 })
+        return 1
+    }, 0)
+    wm.restore_owner(prev_owner3)
+    let _ = wm.refresh_memo(memo3)
+    let _ = wm.dispose_owner(memo_owner3)
+    let mut group3_back = storage3.pop() ?? { assert_msg(false, "CP_CASE3_POP"); return }
+
+    assert_msg(close_res3_1.get() == 1, "CP_CASE3_REQ_CLOSE1_TRUE")
+    assert_msg(close_res3_2.get() == 0, "CP_CASE3_REQ_CLOSE2_FALSE")
+    assert_msg(group3_back.generation() == gen3_before + 1, "CP_CASE3_GEN_BUMPED_ONCE")
+    assert_msg(group3_back.has_pending_close(), "CP_CASE3_PENDING_CLOSE_SET")
+    assert_msg(!group3_back.is_bound(wm), "CP_CASE3_NOT_BOUND")
+    assert_msg(wm.owner_is_live(old_child3), "CP_CASE3_DISPOSE_DEFERRED")
+    assert_msg(c3_old_unsub.get() == 0, "CP_CASE3_UNSUB_DEFERRED")
+
+    // Upstream update after compute phase (without calling close()) must hit 0 times.
+    let _ = wm.set_i64(sig_a, 30)
+    let _ = wm.flush_frame()
+    assert_msg(c3_old_hits.get() == 0, "CP_CASE3_OLD_CB_FENCED_ZERO_HITS")
+    assert_msg(c3_old_unsub.get() == 0, "CP_CASE3_UNSUB_STILL_DEFERRED")
+
+    // Directly calling bind_signal_i64 triggers reconcile_self_closed, disposes old_child3,
+    // executes unsubscribe exactly once, and succeeds in rebinding.
+    let info3_new = group3_back.bind_signal_i64(
+        wm,
+        sig_b,
+        43,
+        0,
+        1,
+        |v: i64| -> SubscriptionCallbackAction {
+            c3_new_hits.set(c3_new_hits.get() + 1)
+            c3_new_last.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) catch { assert_msg(false, "CP_CASE3_REBIND_VIA_RECONCILE_MUST_SUCCEED"); return }
+    let _ = wm.flush_frame()
+    assert_msg(!wm.owner_is_live(old_child3), "CP_CASE3_OLD_CHILD_DISPOSED_BY_RECONCILE")
+    assert_msg(c3_old_unsub.get() == 1, "CP_CASE3_OLD_UNSUB_ONCE")
+    assert_msg(!group3_back.has_pending_close(), "CP_CASE3_PENDING_CLOSE_CLEARED")
+    assert_msg(group3_back.is_bound(wm) && info3_new.generation > gen3_before + 1, "CP_CASE3_NEW_BOUND")
+
+    let _ = wm.set_i64(sig_b, 300)
+    let _ = wm.flush_frame()
+    assert_msg(c3_new_hits.get() == 1 && c3_new_last.get() == 300, "CP_CASE3_NEW_CB_DELIVERS")
+    assert_msg(c3_old_hits.get() == 0, "CP_CASE3_OLD_STILL_ZERO")
+    assert_msg(c3_old_unsub.get() == 1, "CP_CASE3_NO_DOUBLE_UNSUB")
+    assert_msg(group3_back.close(wm), "CP_CASE3_FINAL_CLOSE")
+    assert_msg(!group3_back.destroy(wm), "CP_CASE3_DESTROY_NOOP")
+    assert_msg(c3_old_unsub.get() == 1, "CP_CASE3_FINAL_UNSUB_ONCE")
+
+    // --- Case 4: callback_depth == 0 compute-phase request_close() fences String signal callback and rebinds cleanly ---
+    let c4_old_hits = UnsafeCell[i64].new(0)
+    let c4_old_unsub = UnsafeCell[i64].new(0)
+    let c4_new_hits = UnsafeCell[i64].new(0)
+
+    let mut group4 = SubscriptionOwnerGroup.new(parent_owner)
+    let info4 = group4.replace_signal_str_with_cleanup(
+        wm,
+        sig_str_a,
+        44,
+        0,
+        1,
+        |_v: String| -> SubscriptionCallbackAction {
+            c4_old_hits.set(c4_old_hits.get() + 1)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+        Some(|| -> bool {
+            c4_old_unsub.set(c4_old_unsub.get() + 1)
+            return true
+        }),
+    ) catch { assert_msg(false, "CP_CASE4_BIND_STR_OK"); return }
+    let _ = wm.flush_frame()
+    let gen4_before = group4.generation()
+    let old_child4 = info4.child_owner
+    assert_msg(group4.callback_depth() == 0, "CP_CASE4_CB_DEPTH_ZERO")
+
+    let prev_owner4 = wm.current_owner()
+    let memo_owner4 = wm.push_owner()
+    let mut storage4 = Vec[SubscriptionOwnerGroup].with_capacity(1)
+    storage4.push(move group4)
+    let addr4 = builtin.addr(storage4.as_mut_slice().as_ptr())
+    let close_res4_1 = UnsafeCell[i64].new(1)
+    let close_res4_2 = UnsafeCell[i64].new(1)
+    let memo4 = wm.create_memo(|_tc: TrackCtx, _ctx: i64| -> i64 {
+        assert_msg(w.is_in_compute_phase(), "CP_CASE4_IN_COMPUTE")
+        let gp = unsafe { ptr.from_addr[*mut SubscriptionOwnerGroup](addr4) }
+        let r1 = unsafe { (*gp).request_close(w) }
+        let r2 = unsafe { (*gp).request_close(w) }
+        close_res4_1.set(if r1 { 1 } else { 0 })
+        close_res4_2.set(if r2 { 1 } else { 0 })
+        return 1
+    }, 0)
+    wm.restore_owner(prev_owner4)
+    let _ = wm.refresh_memo(memo4)
+    let _ = wm.dispose_owner(memo_owner4)
+    let mut group4_back = storage4.pop() ?? { assert_msg(false, "CP_CASE4_POP"); return }
+
+    assert_msg(close_res4_1.get() == 1, "CP_CASE4_REQ_CLOSE1_TRUE")
+    assert_msg(close_res4_2.get() == 0, "CP_CASE4_REQ_CLOSE2_FALSE")
+    assert_msg(group4_back.generation() == gen4_before + 1, "CP_CASE4_GEN_BUMPED_ONCE")
+    assert_msg(group4_back.has_pending_close(), "CP_CASE4_PENDING_CLOSE_SET")
+    assert_msg(!group4_back.is_bound(wm), "CP_CASE4_NOT_BOUND")
+
+    // Upstream String update after compute phase must hit 0 times via cleanup.fenced.get().
+    let _ = wm.set_str(sig_str_a, "fenced_a")
+    let _ = wm.flush_frame()
+    assert_msg(c4_old_hits.get() == 0, "CP_CASE4_OLD_STR_CB_FENCED_ZERO_HITS")
+    assert_msg(c4_old_unsub.get() == 0, "CP_CASE4_STR_UNSUB_DEFERRED")
+
+    // Rebind to sig_str_b: disposes old_child4 once, clears pending_close, and delivers new String updates.
+    let w_cb4 = wm
+    let info4_new = group4_back.replace_signal_str_with_cleanup(
+        wm,
+        sig_str_b,
+        44,
+        0,
+        1,
+        |v: String| -> SubscriptionCallbackAction {
+            c4_new_hits.set(c4_new_hits.get() + 1)
+            let mut w_inner = w_cb4
+            let _ = w_inner.set_str(str_new_last, v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+        None,
+    ) catch { assert_msg(false, "CP_CASE4_REBIND_STR_MUST_SUCCEED"); return }
+    let _ = wm.flush_frame()
+    assert_msg(!wm.owner_is_live(old_child4), "CP_CASE4_OLD_STR_CHILD_DISPOSED")
+    assert_msg(c4_old_unsub.get() == 1, "CP_CASE4_OLD_STR_UNSUB_ONCE")
+    assert_msg(!group4_back.has_pending_close(), "CP_CASE4_PENDING_CLOSE_CLEARED")
+    assert_msg(group4_back.is_bound(wm) && info4_new.generation > gen4_before + 1, "CP_CASE4_NEW_STR_BOUND")
+
+    let _ = wm.set_str(sig_str_b, "delivered_b")
+    let _ = wm.flush_frame()
+    assert_msg(c4_new_hits.get() == 1 && (wm.peek_str(str_new_last) ?? "") == "delivered_b", "CP_CASE4_NEW_STR_CB_DELIVERS")
+    assert_msg(c4_old_hits.get() == 0, "CP_CASE4_OLD_STR_STILL_ZERO")
+    assert_msg(group4_back.close(wm), "CP_CASE4_FINAL_CLOSE")
+    assert_msg(!group4_back.destroy(wm), "CP_CASE4_DESTROY_NOOP")
+    assert_msg(c4_old_unsub.get() == 1, "CP_CASE4_FINAL_STR_UNSUB_ONCE")
+
+    assert_msg(wm.active_owners() == owners_base, "CP_FINAL_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "CP_FINAL_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "CP_FINAL_NODES_BASELINE")
+
+    let _ = wm.dispose_owner(parent_owner)
+    let _ = wm.dispose_owner(signal_owner)
+}
+
 fn main() -> void {
     let mut graph = ReactiveGraph.create()
     graph.with_write(|w: WriteCtx| {
@@ -1378,6 +1757,7 @@ fn main() -> void {
         verify_shared_source_isolation_and_m2_wiring(w)
         verify_exact_once_cleanup_and_external_disposal(w)
         verify_binding_registration_rollback_cleanup(w)
+        verify_compute_phase_close_fence_and_rebind(w)
     })
     graph.destroy()
     println("subscription_owner_rollback PASS (KOV-1764)")

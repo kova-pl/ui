@@ -1,0 +1,670 @@
+//! Regression suite for W20 Surface lifecycle, finite geometry, chord keymap,
+//! diff gutter clamping, O(N log N) overlay ordering, and RichDocumentSurface lazy shaping.
+
+package tests.pure_kova.test_w20_surfaces_and_runtime_regressions
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.time.{Instant}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.paint.{Painter}
+import x.ui.paragraph_shaper.{
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    PureParagraphCacheTier,
+    PureTextBackend,
+}
+import x.ui.runtime.event_router.{ChordKeymapRouter, KeyStroke, KeymapMatch}
+import x.ui.runtime.overlay_portal.{OverlayLayer, OverlayPortalStack, OverlayRect, OverlaySpec}
+import x.ui.surfaces.diff_surface.{DiffSurface, DiffSurfaceRow, DiffWordSpan}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.rich_input_surface.{RichInputSurface}
+import x.ui.surfaces.types.{
+    InlineEmbedKind,
+    InlineEmbedSpec,
+    ScrollAnchorMode,
+    SurfaceRect,
+    SurfaceSelectionPoint,
+    SurfaceSelectionRange,
+    SurfaceThemeTokens,
+    ViewportWindowY,
+    WaveformSampleWindow,
+}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.waveform_strip.{WaveformStripSurface}
+import x.ui.workbench.diff_state.{DiffMode, DiffRowKind}
+
+@test
+fn test_finding1_waveform_strip_lifecycle_and_cross_copy_uaf() -> void {
+    let theme = SurfaceThemeTokens {}
+    let wf = WaveformStripSurface.create(180.0, 40.0)
+    let copy = wf
+
+    let mut peaks = Vec[f32].new()
+    peaks.push(0.4)
+    peaks.push(0.8)
+    wf.set_peaks(peaks.as_slice())
+    assert_eq(copy.peak_count(), 2)
+
+    let mut pt0 = Painter.create(180.0, 40.0) catch { assert(false); return }
+    let drawn0 = wf.paint(mut pt0, 0.5, false, theme)
+    let rec0 = pt0.finish() catch { assert(false); return }
+    rec0.destroy()
+    assert_eq(drawn0, 2)
+    assert_eq(wf.ax_badge_count(), 1)
+    assert_eq(wf.ax_badge_at(-1).virtual_id, 0)
+    assert_eq(wf.ax_badge_at(99).virtual_id, 0)
+
+    // Destroy original handle twice (idempotent).
+    wf.destroy()
+    wf.destroy()
+
+    // Cross-copy handle must see destroyed state without UAF.
+    assert_eq(copy.width_px(), 0.0)
+    assert_eq(copy.height_px(), 0.0)
+    assert_eq(copy.peak_count(), 0)
+    assert_eq(copy.ax_badge_count(), 0)
+    assert_eq(copy.ax_badge_at(0).virtual_id, 0)
+    assert_eq(copy.virtual_ax_badges().len(), 0)
+    copy.set_peaks(peaks.as_slice())
+    copy.load_window(WaveformSampleWindow { peaks_ptr: 0, sample_count: 0 })
+
+    let mut pt1 = Painter.create(180.0, 40.0) catch { assert(false); return }
+    let drawn1 = copy.paint(mut pt1, 0.5, false, theme)
+    let rec1 = pt1.finish() catch { assert(false); return }
+    rec1.destroy()
+    assert_eq(drawn1, 0)
+    assert(copy.record_painting(0.5, false, theme).is_err())
+
+    // Destroying the shallow copy after original is also a safe no-op.
+    copy.destroy()
+}
+
+@test
+fn test_finding1_rich_input_lifecycle_and_cross_copy_uaf() -> void {
+    let theme = SurfaceThemeTokens {}
+    let world = SurfaceRect { x: 0.0, y: 0.0, w: 420.0, h: 80.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+
+    let ris = RichInputSurface.create(420.0, 36.0, 144.0, 14.0, PureTextBackend.Deterministic)
+    let copy = ris
+    ris.insert_text("hello")
+    assert_eq(copy.text(), "hello")
+
+    // Destroy twice (idempotent).
+    ris.destroy()
+    ris.destroy()
+
+    // All public methods on the shallow copy must return safe defaults without UAF.
+    assert_eq(copy.text(), "")
+    assert_eq(copy.ghost_text(), "")
+    assert_eq(copy.ime_preedit(), "")
+    assert_eq(copy.chip_count(), 0)
+    assert_eq(copy.width_px(), 0.0)
+    assert_eq(copy.clamped_height_px(), 0.0)
+    assert_eq(copy.internal_scroll_y(), 0.0)
+    assert_eq(copy.caret_byte_offset(), 0)
+    assert_eq(copy.selection_start_byte(), 0)
+    assert_eq(copy.selection_end_byte(), 0)
+    assert_eq(copy.chip_id_at(0), 0)
+    assert_eq(copy.chip_byte_offset_at(0), 0)
+    assert_eq(copy.last_tape_len(), 0)
+
+    copy.insert_text("ignored")
+    copy.set_ime_composition("pre", 1)
+    copy.clear_ime_composition()
+    copy.commit_ime_composition("done")
+    assert_eq(copy.insert_atomic_chip(64, "chip", "p", 40.0), 0)
+    assert(!copy.backspace_atomic())
+    copy.set_ghost_text("ghost")
+    assert(!copy.accept_ghost_text())
+    copy.set_caret_utf16(1)
+    copy.set_selection_bytes(0, 2)
+    assert_eq(copy.hit_test_caret(10.0, 10.0), 0)
+
+    let mut pt = Painter.create(420.0, 144.0) catch { assert(false); return }
+    let snap_p = copy.paint_input(mut pt, world, vp, theme)
+    let rec = pt.finish() catch { assert(false); return }
+    rec.destroy()
+    assert_eq(snap_p.text, "")
+    assert_eq(snap_p.clamped_height_px, 0.0)
+    assert(copy.record_input(world, vp, theme).is_err())
+    let snap_lp = copy.layout_and_paint(world, vp, theme)
+    assert_eq(snap_lp.text, "")
+    let cp = copy.canvas_props()
+    assert(cp.virtual_accessibility.is_none())
+
+    copy.destroy()
+}
+
+@test
+fn test_finding1_rich_doc_lifecycle_and_cross_copy_uaf() -> void {
+    let theme = SurfaceThemeTokens {}
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 320.0, overscan_px: 32.0 }
+
+    let doc = RichDocumentSurface.create(520.0, 320, PureTextBackend.Deterministic)
+    let copy = doc
+
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(RichDocBlock.paragraph(1, "First paragraph", 14.0, true, 1))
+    doc.set_blocks(blocks.as_slice())
+    assert(doc.try_cache().is_some())
+    assert(copy.try_cache().is_some())
+    // Discard a snapshot before using the surface again.
+    if let Some(stats) = doc.try_cache() {
+        assert(stats.retained_cap() > 0)
+        assert_eq(stats.retained_hits(), 0)
+    }
+    let cold = doc.cache()
+    let fr0 = doc.render_window_slice(blocks.as_slice(), win, theme)
+    assert_eq(fr0.drawn_block_count, 1)
+    fr0.destroy()
+
+    let warm = doc.cache()
+    assert(warm.retained_hits() > cold.retained_hits())
+    // Destroy twice (idempotent).
+    doc.destroy()
+    doc.destroy()
+
+    // Cross-copy calls must all return safe defaults without UAF or null deref.
+    assert_eq(cold.retained_hits(), 0)
+    assert(warm.retained_hits() > 0)
+    assert(doc.try_cache().is_none())
+    assert(copy.try_cache().is_none())
+    assert_eq(copy.width_px(), 0.0)
+    assert_eq(copy.viewport_height_px(), 0.0)
+    assert_eq(copy.total_height_px(), 0.0)
+    assert_eq(copy.last_drawn_blocks(), 0)
+    assert_eq(copy.last_culled_blocks(), 0)
+    assert_eq(copy.last_tape_len(), 0)
+    assert_eq(copy.last_ax_count(), 0)
+    assert_eq(copy.last_ax_at(0).virtual_id, 0)
+    copy.set_selection(SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 0, utf16_offset: 5 },
+    })
+    assert(copy.selection().is_empty())
+    copy.set_blocks(blocks.as_slice())
+    assert_eq(copy.copy_selected_text_slice(blocks.as_slice()), "")
+
+    let mut pt = Painter.create(520.0, 320.0) catch { assert(false); return }
+    let fr_m = copy.paint_mounted_window(mut pt, win, theme)
+    assert_eq(fr_m.drawn_block_count, 0)
+    fr_m.destroy()
+    let fr_s = copy.paint_window_slice(mut pt, blocks.as_slice(), win, theme)
+    assert_eq(fr_s.drawn_block_count, 0)
+    fr_s.destroy()
+    let rec = pt.finish() catch { assert(false); return }
+    rec.destroy()
+
+    assert(copy.record_window_slice(blocks.as_slice(), win, theme).is_err())
+    let fr_r = copy.render_window_slice(blocks.as_slice(), win, theme)
+    assert_eq(fr_r.drawn_block_count, 0)
+    fr_r.destroy()
+    let ht = copy.hit_test_slice(blocks.as_slice(), 20.0, 20.0, theme)
+    assert_eq(ht.block_index, 0)
+    assert_eq(ht.utf16_offset, 0)
+
+    copy.destroy()
+}
+
+@test
+fn test_finding2_non_finite_geometry_guards() -> void {
+    let theme = SurfaceThemeTokens {}
+    let zero_f: f32 = 0.0
+    let one_f: f32 = 1.0
+    let pos_inf: f32 = one_f / zero_f
+    let neg_inf: f32 = -pos_inf
+    let nan_v: f32 = zero_f / zero_f
+
+    // WaveformStripSurface rejects +Inf / -Inf / NaN and falls back to 160.0 x 32.0.
+    let wf_inf = WaveformStripSurface.create(pos_inf, pos_inf)
+    defer wf_inf.destroy()
+    assert_eq(wf_inf.width_px(), 160.0)
+    assert_eq(wf_inf.height_px(), 32.0)
+    let mut peaks = Vec[f32].new()
+    peaks.push(0.5)
+    peaks.push(0.9)
+    wf_inf.set_peaks(peaks.as_slice())
+    let (rec_wf, drawn) = wf_inf.record_painting(0.0, false, theme) catch {
+        assert_msg(false, "record_painting on sanitized WaveformStripSurface must succeed")
+        return
+    }
+    assert_eq(drawn, 2)
+    assert(rec_wf.tape_len() > 0)
+    rec_wf.destroy()
+
+    let wf_nan = WaveformStripSurface.create(neg_inf, nan_v)
+    defer wf_nan.destroy()
+    assert_eq(wf_nan.width_px(), 160.0)
+    assert_eq(wf_nan.height_px(), 32.0)
+
+    // VariableVirtualList rejects +Inf on create and preserves FollowBottom on resize_viewport(+Inf).
+    let vl_inf = VariableVirtualList.create(
+        10,
+        40.0,
+        pos_inf,
+        pos_inf,
+        pos_inf,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    defer vl_inf.destroy()
+    assert_eq(vl_inf.viewport_width(), 640.0)
+    assert_eq(vl_inf.viewport_height(), 480.0)
+    assert_eq(vl_inf.overscan_px(), 128.0)
+    let cw = vl_inf.child_viewport_window(0)
+    assert(is_finite_f32(cw.overscan_px))
+    assert_eq(cw.overscan_px, 128.0)
+
+    let vl_fb = VariableVirtualList.create(
+        100,
+        40.0,
+        640.0,
+        480.0,
+        128.0,
+        32,
+        ScrollAnchorMode.FollowBottom { detach_threshold_px: 8.0 },
+    )
+    defer vl_fb.destroy()
+    assert_eq(vl_fb.scroll_y(), 3520.0)
+    vl_fb.resize_viewport(640.0, pos_inf)
+    assert_eq(vl_fb.viewport_height(), 480.0)
+    assert_eq(vl_fb.scroll_y(), 3520.0)
+    vl_fb.resize_viewport(pos_inf, nan_v)
+    assert_eq(vl_fb.viewport_width(), 640.0)
+    assert_eq(vl_fb.viewport_height(), 480.0)
+    assert_eq(vl_fb.scroll_y(), 3520.0)
+}
+
+@test
+fn test_finding3_chord_keymap_unbind_clears_orphaned_pending() -> void {
+    let mod_ctrl: u8 = 2
+    // Positive case: unbinding the only eligible editor chord for Ctrl+K clears pending state so Ctrl+S is not swallowed.
+    let mut km = ChordKeymapRouter.new(1000)
+    assert(km.bind_chord(KeyStroke.new(75, mod_ctrl), KeyStroke.new(67, mod_ctrl), "terminal", 10, "terminal.copy"))
+    assert(km.bind_chord(KeyStroke.new(75, mod_ctrl), KeyStroke.new(67, mod_ctrl), "editor", 10, "editor.comment"))
+    assert(km.bind_single(KeyStroke.new(83, mod_ctrl), "editor", 10, "file.save"))
+
+    let m1 = km.feed_key(75, mod_ctrl, 100, "editor")
+    assert(match m1 { .PendingChord => true, _ => false })
+    assert(km.is_pending_chord(120))
+
+    assert_eq(km.unbind_command("editor.comment"), 1)
+    assert(!km.is_pending_chord(150))
+
+    let m2 = km.feed_key(83, mod_ctrl, 150, "editor")
+    assert_eq(m2.matched_command() ?? "", "file.save")
+
+    // Guard case: unbinding one of two chords sharing Ctrl+K keeps pending state alive.
+    let mut km2 = ChordKeymapRouter.new(1000)
+    assert(km2.bind_chord(KeyStroke.new(75, mod_ctrl), KeyStroke.new(67, mod_ctrl), "editor", 10, "editor.comment"))
+    assert(km2.bind_chord(KeyStroke.new(75, mod_ctrl), KeyStroke.new(85, mod_ctrl), "editor", 10, "editor.uncomment"))
+
+    let m3 = km2.feed_key(75, mod_ctrl, 100, "editor")
+    assert(match m3 { .PendingChord => true, _ => false })
+    assert_eq(km2.unbind_command("editor.comment"), 1)
+    assert(km2.is_pending_chord(150))
+
+    let m4 = km2.feed_key(85, mod_ctrl, 150, "editor")
+    assert_eq(m4.matched_command() ?? "", "editor.uncomment")
+}
+
+@test
+fn test_finding4_diff_surface_narrow_gutter_clamping() -> void {
+    let theme = SurfaceThemeTokens {}
+    let ds = DiffSurface.create(24, 10, 16, 13.0, 1.0)
+    defer ds.destroy()
+
+    let mut l_spans = Vec[DiffWordSpan].new()
+    l_spans.push(DiffWordSpan { text: "old", changed: true })
+    let mut r_spans = Vec[DiffWordSpan].new()
+    r_spans.push(DiffWordSpan { text: "new", changed: true })
+    let mut rows = Vec[DiffSurfaceRow].new()
+    rows.push(DiffSurfaceRow {
+        row_index: 0,
+        kind: DiffRowKind.Modified,
+        old_line_no: 1,
+        new_line_no: 1,
+        left_spans: move l_spans,
+        right_spans: move r_spans,
+    })
+
+    // SideBySide: half_cols=12, clamped gutter_cols=6 -> left code [7..12), right code [19..24).
+    // Both old/new line numbers ("1", "1") and both left/right code ("old", "new") must render.
+    let (ok_sbs, slots_sbs) = ds.render_diff_slice(DiffMode.SideBySide, rows.as_slice(), theme)
+    assert(ok_sbs)
+    assert_eq(slots_sbs.len(), 0)
+    assert_eq(ds.last_glyph_count(), 8)
+    assert_eq(ds.last_bg_layer1_count(), 2)
+
+    // Unified: clamped gutter_cols=6 -> old_line [0..6), new_line [6..12), prefix=12, code [14..24).
+    let (ok_uni, slots_uni) = ds.render_diff_slice(DiffMode.Unified, rows.as_slice(), theme)
+    assert(ok_uni)
+    assert_eq(slots_uni.len(), 0)
+    assert_eq(ds.last_glyph_count(), 5)
+    assert_eq(ds.last_bg_layer1_count(), 1)
+}
+
+fn make_overlay(
+    id: u64,
+    layer: OverlayLayer,
+    modal_backdrop: bool,
+    parent: Option[u64],
+) -> OverlaySpec {
+    return OverlaySpec {
+        overlay_id: id,
+        root_node_id: id * 10,
+        layer: layer,
+        bounds: OverlayRect(0.0, 0.0, 100.0, 40.0),
+        modal_backdrop: modal_backdrop,
+        dismiss_on_outside_click: true,
+        dismiss_on_esc: true,
+        trap_focus: false,
+        restore_focus_node_id: None,
+        focusable_nodes: Vec[u64].new(),
+        parent_overlay_id: parent,
+    }
+}
+
+fn index_of_u64(ids: []u64, target: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < ids.len() {
+        if ids[i] == target { return i }
+        i += 1
+    }
+    return -1
+}
+
+@test
+fn test_finding5_overlay_portal_nlogn_cycles_and_large_chain() -> void {
+    // 1. Semantic equivalence across n > 16 threshold (n = 24):
+    //    direct cycle 10 <-> 11, tailed cycle 12 -> 10 <-> 11, nested Modal + Backdrop + Toast.
+    let mut stack = OverlayPortalStack.new()
+    let mut k: u64 = 1
+    while k <= 16 {
+        assert(stack.push_overlay(make_overlay(k, OverlayLayer.Popover, false, None)))
+        k += 1
+    }
+    // Cycle 100 <-> 101 with tail 102 -> 100
+    assert(stack.push_overlay(make_overlay(100, OverlayLayer.Menu, false, Some(101))))
+    assert(stack.push_overlay(make_overlay(101, OverlayLayer.Menu, false, Some(100))))
+    assert(stack.push_overlay(make_overlay(102, OverlayLayer.Popover, false, Some(100))))
+    // Nested modals + backdrop + implicit child + toast
+    assert(stack.push_overlay(make_overlay(200, OverlayLayer.Modal, true, None)))
+    assert(stack.push_overlay(make_overlay(201, OverlayLayer.Popover, false, None)))
+    assert(stack.push_overlay(make_overlay(202, OverlayLayer.Modal, true, None)))
+    assert(stack.push_overlay(make_overlay(203, OverlayLayer.Tooltip, false, Some(202))))
+    assert(stack.push_overlay(make_overlay(204, OverlayLayer.Toast, false, None)))
+
+    let ids = stack.ordered_overlay_ids()
+    assert_eq(ids.len(), 24)
+    let id_s = ids.as_slice()
+    // Tail 102 lifts above cycle entry 100; cycle 100 & 101 keep insertion order at modal_floor_z.
+    assert(index_of_u64(id_s, 100) < index_of_u64(id_s, 101))
+    assert(index_of_u64(id_s, 101) < index_of_u64(id_s, 102))
+    // Modal 200 < implicit child 201 < Modal 202 < Modal 202 child tooltip 203 < Toast 204.
+    assert(index_of_u64(id_s, 200) < index_of_u64(id_s, 201))
+    assert(index_of_u64(id_s, 201) < index_of_u64(id_s, 202))
+    assert(index_of_u64(id_s, 202) < index_of_u64(id_s, 203))
+    assert(index_of_u64(id_s, 203) < index_of_u64(id_s, 204))
+    assert_eq(id_s[23], 204)
+
+    // 2. Reverse parent chain N = 256 must complete quickly with exact topological order.
+    let t0 = Instant.now()
+    let mut big = OverlayPortalStack.new()
+    let mut i: i64 = 0
+    while i < 256 {
+        let id = builtin.lossy_to[u64](i + 1)
+        let parent: Option[u64] = if i + 1 < 256 { Some(builtin.lossy_to[u64](i + 2)) } else { None }
+        assert(big.push_overlay(make_overlay(id, OverlayLayer.Popover, false, parent)))
+        i += 1
+    }
+    let elapsed_ms = builtin.lossy_to[i64](t0.elapsed_ns()) / 1000000
+    let big_ids = big.ordered_overlay_ids()
+    assert_eq(big_ids.len(), 256)
+    assert_eq(big_ids.index_get(0), 256)
+    assert_eq(big_ids.index_get(255), 1)
+    assert_msg(elapsed_ms < 500, "256-node reverse chain push_overlay must stay O(N log N)")
+}
+
+@test
+fn test_finding6_rich_doc_2100_blocks_zero_lru_thrash_and_invalidation() -> void {
+    let theme = SurfaceThemeTokens {}
+    let surf = RichDocumentSurface.create(640.0, 480, PureTextBackend.Deterministic)
+    defer surf.destroy()
+
+    let n: i64 = 2100
+    let mut blocks = Vec[RichDocBlock].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        blocks.push(RichDocBlock.paragraph(
+            builtin.lossy_to[u64](1000 + i),
+            "Long document paragraph #" + fmt_i64(i) + " verifying zero LRU thrashing.",
+            14.0,
+            true,
+            1,
+        ))
+        i += 1
+    }
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 480.0, overscan_px: 128.0 }
+
+    // Frame 1 (cold warmup)
+    let fr0 = surf.render_window_slice(blocks.as_slice(), win, theme)
+    let h_before = fr0.total_height_px
+    assert(fr0.drawn_block_count > 0 && fr0.culled_block_count > 2000)
+    fr0.destroy()
+
+    // Frame 2 (steady-state same viewport): 0 evictions, 0 misses.
+    let ev_p0 = surf.cache().retained_evictions()
+    let ms_p0 = surf.cache().retained_misses()
+    let fr1 = surf.render_window_slice(blocks.as_slice(), win, theme)
+    assert_eq(surf.cache().retained_evictions() - ev_p0, 0)
+    assert_eq(surf.cache().retained_misses() - ms_p0, 0)
+    assert_eq(fr1.total_height_px, h_before)
+    fr1.destroy()
+
+    // Steady-state hit_test_slice: 0 evictions, 0 misses.
+    let ev_h0 = surf.cache().retained_evictions()
+    let ms_h0 = surf.cache().retained_misses()
+    let hit = surf.hit_test_slice(blocks.as_slice(), 80.0, 120.0, theme)
+    assert_eq(surf.cache().retained_evictions() - ev_h0, 0)
+    assert_eq(surf.cache().retained_misses() - ms_h0, 0)
+    assert_eq(hit.block_index, 4)
+
+    // Mutate block 0 to wrap across multiple lines -> total_height_px must grow & hit_test must shift!
+    let long_p = "Expanded multi-line paragraph content that wraps cleanly across several visual lines inside 640px width so block 0 height strictly increases and shifts downstream block Y coordinates deterministically."
+    match blocks.replace(0, RichDocBlock.paragraph(1000, long_p, 14.0, true, 2)) { Ok(_) => {}, Err(_) => {} }
+    let fr2 = surf.render_window_slice(blocks.as_slice(), win, theme)
+    assert_msg(fr2.total_height_px > h_before, "mutating block 0 must invalidate cached metric and grow total_height_px")
+    let hit_after = surf.hit_test_slice(blocks.as_slice(), 80.0, 40.0, theme)
+    assert_eq(hit_after.block_index, 0)
+    fr2.destroy()
+
+    // Switch shared surface to a different shorter document slice -> no stale cached metrics!
+    let mut short_doc = Vec[RichDocBlock].new()
+    short_doc.push(RichDocBlock.paragraph(9001, "Short replacement doc", 14.0, true, 1))
+    let fr_short = surf.render_window_slice(short_doc.as_slice(), win, theme)
+    let h_font14 = fr_short.total_height_px
+    assert_eq(fr_short.drawn_block_count, 1)
+    assert_eq(fr_short.culled_block_count, 0)
+    assert_msg(h_font14 < 100.0, "switching to shorter doc slice must reset total_height_px")
+    fr_short.destroy()
+
+    // Font-size change (14.0 -> 32.0) with same block_id/revision/text must invalidate cache.
+    match short_doc.replace(0, RichDocBlock.paragraph(9001, "Short replacement doc", 32.0, true, 1)) { Ok(_) => {}, Err(_) => {} }
+    let fr_font32 = surf.render_window_slice(short_doc.as_slice(), win, theme)
+    assert_msg(fr_font32.total_height_px > h_font14, "font_size 14.0 -> 32.0 must invalidate layout cache")
+    fr_font32.destroy()
+
+    // Same-count embed geometry change with identical block_id/revision/content_hash/text must invalidate cache.
+    let mut em_small = Vec[InlineEmbedSpec].new()
+    em_small.push(InlineEmbedSpec {
+        embed_id: 1,
+        byte_offset: 5,
+        kind: InlineEmbedKind.CitationPill,
+        label: "[1]",
+        width: 40.0,
+        ascent: 13.0,
+        descent: 3.0,
+    })
+    let mut blk_em_small = RichDocBlock.paragraph(9002, "Hello world", 14.0, true, 1)
+    blk_em_small.embeds = move em_small
+    let mut embed_doc = Vec[RichDocBlock].new()
+    embed_doc.push(move blk_em_small)
+    let fr_em_small = surf.render_window_slice(embed_doc.as_slice(), win, theme)
+    let h_em_small = fr_em_small.total_height_px
+    fr_em_small.destroy()
+
+    let mut em_tall = Vec[InlineEmbedSpec].new()
+    em_tall.push(InlineEmbedSpec {
+        embed_id: 1,
+        byte_offset: 5,
+        kind: InlineEmbedKind.CitationPill,
+        label: "[1]",
+        width: 120.0,
+        ascent: 44.0,
+        descent: 12.0,
+    })
+    let mut blk_em_tall = RichDocBlock.paragraph(9002, "Hello world", 14.0, true, 1)
+    blk_em_tall.embeds = move em_tall
+    match embed_doc.replace(0, move blk_em_tall) { Ok(_) => {}, Err(_) => {} }
+    let fr_em_tall = surf.render_window_slice(embed_doc.as_slice(), win, theme)
+    assert_msg(fr_em_tall.total_height_px > h_em_small, "embed geometry change with same count must invalidate layout cache")
+    fr_em_tall.destroy()
+
+    check_equal_length_replacement(0)
+    check_equal_length_replacement(42)
+}
+
+fn check_equal_length_replacement(hash: u64) -> void {
+    let theme = SurfaceThemeTokens {}
+    let surf = RichDocumentSurface.create(640.0, 480, PureTextBackend.Deterministic)
+    defer surf.destroy()
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 480.0, overscan_px: 0.0 }
+    let mut sp_raw1 = Vec[ParaTextSpan].new()
+    sp_raw1.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: 14 },
+        font_token: 0,
+        font_size: 14.0,
+    })
+    let mut raw_doc = Vec[RichDocBlock].new()
+    raw_doc.push(RichDocBlock {
+        block_id: 9003,
+        kind: RichBlockKind.Paragraph,
+        text: "aaaa bbbb cccc",
+        spans: move sp_raw1,
+        embeds: Vec[InlineEmbedSpec].new(),
+        immutable: true,
+        revision: 1,
+        content_hash: hash,
+    })
+    let fr_raw1 = surf.render_window_slice(raw_doc.as_slice(), win, theme)
+    let h_raw1 = fr_raw1.total_height_px
+    fr_raw1.destroy()
+
+    let mut sp_raw2 = Vec[ParaTextSpan].new()
+    sp_raw2.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: 14 },
+        font_token: 0,
+        font_size: 14.0,
+    })
+    match raw_doc.replace(0, RichDocBlock {
+        block_id: 9003,
+        kind: RichBlockKind.Paragraph,
+        text: "aaaa\nbbbb\n😀",
+        spans: move sp_raw2,
+        embeds: Vec[InlineEmbedSpec].new(),
+        immutable: true,
+        revision: 1,
+        content_hash: hash,
+    }) { Ok(_) => {}, Err(_) => {} }
+    let fr_raw2 = surf.render_window_slice(raw_doc.as_slice(), win, theme)
+    assert_msg(fr_raw2.total_height_px > h_raw1, "equal-length text swap must invalidate layout cache")
+    fr_raw2.destroy()
+}
+
+@test
+fn test_visible_mutable_paragraphs_exceed_retirement_queue() -> void {
+    let doc = RichDocumentSurface.create(520.0, 4096, PureTextBackend.Deterministic)
+    defer doc.destroy()
+    let mut blocks = Vec[RichDocBlock].new()
+    for i in 0..80 {
+        blocks.push(RichDocBlock.paragraph(builtin.lossy_to[u64](i), "Mutable " + fmt_i64(i), 14.0, false, 1))
+    }
+    doc.set_selection(SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 79, utf16_offset: 5 },
+    })
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 4096.0, overscan_px: 0.0 }
+    let frame = doc.render_window_slice(blocks.as_slice(), win, SurfaceThemeTokens {})
+    assert_eq(frame.drawn_block_count, 80)
+    assert_eq(frame.selection_rect_count, 80)
+    assert(doc.last_tape_len() >= 80)
+    frame.destroy()
+}
+
+fn raw_slot(id: u64, height: f32) -> RichDocBlock {
+    // Bypass the convenience constructor's 36px fallback.
+    let mut block = RichDocBlock.custom_slot(id, id, "custom", 36.0)
+    block.kind = RichBlockKind.CustomSlotBlock { slot_key: id, kind_tag: "custom", height_px: height }
+    return move block
+}
+
+@test
+fn test_invalid_custom_slots_preserve_visibility_and_overlay_geometry() -> void {
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(raw_slot(1, -1000.0))
+    blocks.push(raw_slot(2, one / zero))
+    blocks.push(raw_slot(3, zero / zero))
+    blocks.push(RichDocBlock.paragraph(4, "Visible", 14.0, true, 1))
+    let doc = RichDocumentSurface.create(520.0, 320, PureTextBackend.Deterministic)
+    defer doc.destroy()
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 320.0, overscan_px: 0.0 }
+    for pass in 0..2 {
+        let frame = doc.render_window_slice(blocks.as_slice(), win, SurfaceThemeTokens {})
+        assert(is_finite_f32(frame.total_height_px))
+        assert_eq(frame.drawn_block_count, 4)
+        assert_eq(frame.overlay_slots.len(), 3)
+        let mut prev: f32 = 0.0
+        for i in 0..3 {
+            let slot = frame.overlay_slots.index_get(i)
+            assert(slot.y_px >= prev)
+            assert_eq(slot.height_px, 0.0)
+            assert_eq(slot.span_rows, 1)
+            prev = slot.y_px
+        }
+        assert(frame.ax_badges.index_get(3).local_bounds.y >= prev)
+        frame.destroy()
+    }
+}
+
+@test
+fn test_selection_count_covers_culled_blocks_and_clipped_lines() -> void {
+    let doc = RichDocumentSurface.create(520.0, 320, PureTextBackend.Deterministic)
+    defer doc.destroy()
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(RichDocBlock.paragraph(1, "First\nSecond", 14.0, true, 1))
+    blocks.push(RichDocBlock.paragraph(2, "Third", 14.0, true, 1))
+    doc.set_selection(SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 1, utf16_offset: 5 },
+    })
+    let theme = SurfaceThemeTokens {}
+    let full = doc.render_window_slice(blocks.as_slice(), ViewportWindowY { top_y: 0.0, bottom_y: 320.0, overscan_px: 0.0 }, theme)
+    assert_eq(full.selection_rect_count, 3)
+    let clipped = doc.render_window_slice(blocks.as_slice(), ViewportWindowY { top_y: 0.0, bottom_y: 16.0, overscan_px: 0.0 }, theme)
+    assert_eq(clipped.drawn_block_count, 1)
+    assert_eq(clipped.selection_rect_count, full.selection_rect_count)
+    let outside = doc.render_window_slice(blocks.as_slice(), ViewportWindowY { top_y: 500.0, bottom_y: 820.0, overscan_px: 0.0 }, theme)
+    assert_eq(outside.drawn_block_count, 0)
+    assert_eq(outside.selection_rect_count, full.selection_rect_count)
+    outside.destroy()
+    clipped.destroy()
+    full.destroy()
+}

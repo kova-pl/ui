@@ -36,14 +36,14 @@ DYNAMIC_LOOKUP = re.compile(
     r"|(?:setValuesForKeys|dictionaryWithValuesForKeys))(?=\W|$)"
 )
 OBJC_DECLARATION = re.compile(r"@(?:interface|implementation)\s+(\w+)")
-OBJC_IMPORT = re.compile(r"_OBJC_(?:CLASS|METACLASS|PROTOCOL)_\$_(\w+)$")
+OBJC_IMPORT = re.compile(r"_OBJC_(?:CLASS|METACLASS|PROTOCOL|EHTYPE)_\$_(\w+)$")
 SELECTOR_STUB = re.compile(r"_objc_msgSend(?:Super2)?\$(.+)$")
 SELECTOR = re.compile(r"[A-Za-z_]\w*(?::[A-Za-z_0-9]*)*:?$")
 BUILD_VERSION = re.compile(r"\bcmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (\d+)\s+minos ([\d.]+)")
 # Clang emits these linker references for language features even when their
 # names do not have callable declarations in the SDK headers.
 COMPILER_ABI = re.compile(
-    r"(?:___cxa_[a-z_]+|___dynamic_cast|___gxx_personality_v0|__Unwind_Resume"
+    r"(?:___cxa_[a-z_]+|___dynamic_cast|___(?:gxx|objc)_personality_v0|__Unwind_Resume"
     r"|___CFConstantStringClassReference|__NSConcrete(?:Global|Stack)Block"
     r"|___(?:bzero|chkstk_darwin|mem(?:cpy|move|set)_chk|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
     r"|__Block_(?:object_assign|object_dispose)"
@@ -148,11 +148,12 @@ def declared_engine_symbols(ast, exported):
 
 
 def engine_symbols(root, clang, sdk, arch, engine_archive):
-    header = root / "include/kova/pal/kova_scene_pal.h"
-    ast = json.loads(run(*clang, "-x", "c", "-std=c11", "-fsyntax-only",
-                         "-I", root / "include", "-Xclang", "-ast-dump=json", header))
+    headers = [root / "include/kova/pal/kova_scene_pal.h"]
     if engine_archive:
         exported = nm_symbols(sdk, arch, engine_archive, "-gU")
+        if sdk == "macosx":
+            headers.extend((root / "include/kova/ffi/kova_ui_os_caps.h",
+                            root / "src/ui_host/os_caps_platform.h"))
     else:
         # Standalone XCFrameworks ship without the application engine. Require
         # a matching public Kova export, never a prefix or header token alone.
@@ -160,7 +161,12 @@ def engine_symbols(root, clang, sdk, arch, engine_archive):
             "_" + name for path in (root / "x").rglob("*.kova")
             for name in re.findall(r"(?m)^@export\s+pub fn (\w+)\s*\(", path.read_text())
         }
-    return declared_engine_symbols(ast, exported)
+    symbols = set()
+    for header in headers:
+        ast = json.loads(run(*clang, "-x", "c", "-std=c11", "-fsyntax-only",
+                             "-I", root / "include", "-Xclang", "-ast-dump=json", header))
+        symbols.update(declared_engine_symbols(ast, exported))
+    return symbols
 
 
 def inspect_slice(root, sdk, sysroot, arch, archives, sources, frameworks, platform, os_name,

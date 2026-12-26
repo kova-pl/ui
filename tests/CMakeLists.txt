@@ -241,6 +241,16 @@ add_test(NAME kova_win32_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_win32_host_contract_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
     ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+# The pinned nightly otherwise emits duplicate SharedHandle coroutine symbols
+# across code generation units for this diagnostics entry point.
+add_test(NAME kova_reactive_telemetry_diagnostics COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_reactive_telemetry_diagnostics.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_observe_r18d_telemetry COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_observe_r18d_telemetry.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_observe_destroy_alias COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_observe_destroy_alias.kova" ${kova_ui_pal_link_args})
+set_tests_properties(kova_reactive_telemetry_diagnostics kova_observe_r18d_telemetry kova_observe_destroy_alias PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180 ENVIRONMENT "KOVA_CGU_COUNT=1")
 add_test(NAME kova_hybrid_component_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_hybrid.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_hybrid_component_tests PROPERTIES
@@ -255,6 +265,10 @@ add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_diff_surface.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_w20_surfaces_runtime_regressions COMMAND "${KOVA_UI_KOVA_BIN}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w20_surfaces_and_runtime_regressions.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_r18_rich_text_runs COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_r18_rich_text_runs.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_input.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_wave2_timeline_overlay_tests COMMAND "${KOVA_UI_KOVA_BIN}" run --release
@@ -271,6 +285,8 @@ set_tests_properties(
     kova_surface_variable_list_tests
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
+    kova_w20_surfaces_runtime_regressions
+    kova_r18_rich_text_runs
     kova_surface_rich_input_tests
     kova_surface_wave2_timeline_overlay_tests
     kova_agent_md_stream_invariance_tests

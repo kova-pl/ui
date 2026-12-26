@@ -385,8 +385,6 @@ struct TelemetryState {
 struct ReactiveTelemetryLifetime {
     closed: bool,
     active_borrows: i64,
-    cleanup_in_flight: i64,
-    destroy_claimed: bool,
 }
 
 impl TelemetryState {
@@ -536,112 +534,48 @@ pub struct ReactiveObsSample {
 /// Safe, serialized per-signal and per-update reactive telemetry collector.
 /// Zero raw pointers and zero `unsafe`.
 pub struct ReactiveTelemetryCollector {
-    gate: SharedHandle[Mutex[SharedHandle[Semaphore]]],
-    borrow_done: SharedHandle[Mutex[SharedHandle[Semaphore]]],
+    // Lifetime accounting pins both semaphores until all borrows finish.
+    // Never hold a SharedHandle lock while waiting for another worker to release.
+    gate: Semaphore,
+    borrow_done: Semaphore,
     inner: SharedHandle[Mutex[SharedHandle[Mutex[Option[TelemetryState]]]]],
-    lifetime: SharedHandle[Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]],
+    lifetime: SharedHandle[ReactiveTelemetryLifetime],
 }
 
 impl ReactiveTelemetryCollector {
-    fn begin_gate_borrow(self) -> bool {
-        return self.lifetime.with_ref[bool](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-            return outer.with_lock[bool](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            return handle.with_ref[bool](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                let next = lifetime.update(|mut life: ReactiveTelemetryLifetime| {
-                    if life.closed { return life }
-                    life.active_borrows = life.active_borrows + 1
-                    return life
-                })
-                return !next.closed
-            }) catch { false }
-            })
-        }) catch { false }
-    }
-
-    fn begin_destroy_gate_borrow(self) -> void {
-        let _ = self.lifetime.with_ref[void](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            let _ = handle.with_ref[void](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                let _ = lifetime.update(|mut life: ReactiveTelemetryLifetime| {
-                    life.active_borrows = life.active_borrows + 1
-                    return life
-                })
-            })
-        })
-        })
-    }
-
-    fn end_gate_borrow(self) -> void {
-        let _ = self.lifetime.with_ref[void](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            let _ = handle.with_ref[void](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                let _ = lifetime.update(|mut life: ReactiveTelemetryLifetime| {
-                    life.active_borrows = life.active_borrows - 1
-                    life.cleanup_in_flight = life.cleanup_in_flight + 1
-                    return life
-                })
-            })
-        })
-        })
-        let _ = self.lifetime.with_ref[void](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            let _ = handle.with_ref[void](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                let _ = lifetime.with_lock[void](|mut life: ReactiveTelemetryLifetime| {
-                    let should_release = life.active_borrows == 0 && life.cleanup_in_flight == 1
-                    life.cleanup_in_flight = life.cleanup_in_flight - 1
-                    if should_release {
-                        let done = self.borrow_done.with_ref[Option[SharedHandle[Semaphore]]](|outer: Mutex[SharedHandle[Semaphore]]| {
-                            return outer.with_lock[Option[SharedHandle[Semaphore]]](|handle: SharedHandle[Semaphore]| { return Some(handle) })
-                        }) catch { None }
-                        if let Some(move done) = done {
-                            let _ = done.with_ref[void](|semaphore: Semaphore| { semaphore.release() })
-                        }
-                    }
-                })
-            })
-        })
-        })
-    }
-
-    fn active_borrows(self) -> i64 {
-        return self.lifetime.with_ref[i64](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-            return outer.with_lock[i64](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            return handle.with_ref[i64](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                return lifetime.get().active_borrows + lifetime.get().cleanup_in_flight
-            }) catch { 0 }
-            })
-        }) catch { 0 }
+    /// Share this collector with another worker. Destroy closes the shared
+    /// state for every worker, so the owner should join workers first.
+    pub fn clone_handle(self) -> ReactiveTelemetryCollector {
+        return ReactiveTelemetryCollector {
+            gate: self.gate,
+            borrow_done: self.borrow_done,
+            inner: self.inner.clone_handle(),
+            lifetime: self.lifetime.clone_handle(),
+        }
     }
 
     fn acquire_gate(self) -> bool {
-        if !self.begin_gate_borrow() { return false }
-        let Some(move gate) = self.gate.with_ref[Option[SharedHandle[Semaphore]]](|outer: Mutex[SharedHandle[Semaphore]]| {
-            return outer.with_lock[Option[SharedHandle[Semaphore]]](|handle: SharedHandle[Semaphore]| { return Some(handle) })
-        }) catch { None } else {
-            self.end_gate_borrow()
-            return false
-        }
-        let _ = gate.with_ref[void](|semaphore: Semaphore| { semaphore.acquire() })
+        let admitted = self.lifetime.with_lock[bool](|mut life: ReactiveTelemetryLifetime| {
+            if life.closed { return false }
+            life.active_borrows += 1
+            return true
+        }) catch { false }
+        if !admitted { return false }
+        self.gate.acquire()
         return true
     }
 
     fn release_gate(self) -> void {
-        let gate = self.gate.with_ref[Option[SharedHandle[Semaphore]]](|outer: Mutex[SharedHandle[Semaphore]]| {
-            return outer.with_lock[Option[SharedHandle[Semaphore]]](|handle: SharedHandle[Semaphore]| { return Some(handle) })
-        }) catch { None }
-        if let Some(move gate) = gate {
-            let _ = gate.with_ref[void](|semaphore: Semaphore| { semaphore.release() })
-        }
-        self.end_gate_borrow()
+        self.gate.release()
+        let _ = self.lifetime.with_lock[void](|mut life: ReactiveTelemetryLifetime| {
+            life.active_borrows -= 1
+            if life.closed && life.active_borrows == 0 { self.borrow_done.release() }
+        })
     }
 
     fn is_closed(self) -> bool {
-        return self.lifetime.with_ref[bool](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-            return outer.with_lock[bool](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            return handle.with_ref[bool](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                return lifetime.get().closed
-            }) catch { true }
-            })
+        return self.lifetime.with_ref[bool](|life: ReactiveTelemetryLifetime| {
+            return life.closed
         }) catch { true }
     }
 
@@ -668,14 +602,6 @@ impl ReactiveTelemetryCollector {
     }
 
     fn close_handles(self) -> void {
-        while self.active_borrows() > 0 {
-            let done = self.borrow_done.with_ref[Option[SharedHandle[Semaphore]]](|outer: Mutex[SharedHandle[Semaphore]]| {
-                return outer.with_lock[Option[SharedHandle[Semaphore]]](|handle: SharedHandle[Semaphore]| { return Some(handle) })
-            }) catch { None }
-            if let Some(move done) = done {
-                let _ = done.with_ref[void](|semaphore: Semaphore| { semaphore.acquire() })
-            }
-        }
         let _ = self.inner.with_ref[void](|outer: Mutex[SharedHandle[Mutex[Option[TelemetryState]]]]| {
         let _ = outer.with_lock[void](|mut handle: SharedHandle[Mutex[Option[TelemetryState]]]| {
             let _ = handle.with_ref[void](|inner: Mutex[Option[TelemetryState]]| {
@@ -686,94 +612,39 @@ impl ReactiveTelemetryCollector {
         return void
         })
         let _ = self.inner.with_ref[void](|outer: Mutex[SharedHandle[Mutex[Option[TelemetryState]]]]| { outer.destroy() })
-        let _ = self.lifetime.with_ref[void](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            let _ = handle.with_ref[void](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                lifetime.destroy()
-            })
-            let _ = handle.close()
-        })
-        return void
-        })
-        let _ = self.lifetime.with_ref[void](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| { outer.destroy() })
-        let _ = self.gate.with_ref[void](|outer: Mutex[SharedHandle[Semaphore]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Semaphore]| {
-            let _ = handle.with_ref[void](|semaphore: Semaphore| {
-                semaphore.destroy()
-            })
-            let _ = handle.close()
-        })
-        return void
-        })
-        let _ = self.gate.with_ref[void](|outer: Mutex[SharedHandle[Semaphore]]| { outer.destroy() })
-        let _ = self.borrow_done.with_ref[void](|outer: Mutex[SharedHandle[Semaphore]]| {
-        let _ = outer.with_lock[void](|mut handle: SharedHandle[Semaphore]| {
-            let _ = handle.with_ref[void](|semaphore: Semaphore| {
-                semaphore.destroy()
-            })
-            let _ = handle.close()
-        })
-        return void
-        })
-        let _ = self.borrow_done.with_ref[void](|outer: Mutex[SharedHandle[Semaphore]]| { outer.destroy() })
-        let _ = self.inner.close()
         let _ = self.lifetime.close()
-        let _ = self.gate.close()
-        let _ = self.borrow_done.close()
+        self.gate.destroy()
+        self.borrow_done.destroy()
+        let _ = self.inner.close()
     }
 
     @io
     pub fn create() -> ReactiveTelemetryCollector {
         let st = TelemetryState.create()
         return ReactiveTelemetryCollector {
-            gate: SharedHandle[Mutex[SharedHandle[Semaphore]]].new(Mutex[SharedHandle[Semaphore]].new(SharedHandle[Semaphore].new(Semaphore.new(1)))),
-            borrow_done: SharedHandle[Mutex[SharedHandle[Semaphore]]].new(Mutex[SharedHandle[Semaphore]].new(SharedHandle[Semaphore].new(Semaphore.new(0)))),
+            gate: Semaphore.new(1),
+            borrow_done: Semaphore.new(0),
             inner: SharedHandle[Mutex[SharedHandle[Mutex[Option[TelemetryState]]]]].new(Mutex[SharedHandle[Mutex[Option[TelemetryState]]]].new(SharedHandle[Mutex[Option[TelemetryState]]].new(Mutex[Option[TelemetryState]].new(Some(move st))))),
-            lifetime: SharedHandle[Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]].new(Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]].new(SharedHandle[Mutex[ReactiveTelemetryLifetime]].new(Mutex[ReactiveTelemetryLifetime].new(ReactiveTelemetryLifetime {
+            lifetime: SharedHandle[ReactiveTelemetryLifetime].new(ReactiveTelemetryLifetime {
                 closed: false,
                 active_borrows: 0,
-                cleanup_in_flight: 0,
-                destroy_claimed: false,
-            })))),
+            }),
         }
     }
 
     @io
     pub fn destroy(move self) -> void {
-        let should_destroy = self.lifetime.with_ref[bool](|outer: Mutex[SharedHandle[Mutex[ReactiveTelemetryLifetime]]]| {
-            return outer.with_lock[bool](|mut handle: SharedHandle[Mutex[ReactiveTelemetryLifetime]]| {
-            return handle.with_ref[bool](|lifetime: Mutex[ReactiveTelemetryLifetime]| {
-                let next = lifetime.update(|mut life: ReactiveTelemetryLifetime| {
-                    if life.closed {
-                        life.destroy_claimed = false
-                        return life
-                    }
-                    life.closed = true
-                    life.destroy_claimed = true
-                    return life
-                })
-                if next.destroy_claimed {
-                    let _ = lifetime.update(|mut life: ReactiveTelemetryLifetime| {
-                        life.destroy_claimed = false
-                        return life
-                    })
-                }
-                return next.destroy_claimed
-            }) catch { false }
-            })
-        }) catch { false }
-        if !should_destroy { return }
-        self.begin_destroy_gate_borrow()
-        {
-            let Some(move gate) = self.gate.with_ref[Option[SharedHandle[Semaphore]]](|outer: Mutex[SharedHandle[Semaphore]]| {
-                return outer.with_lock[Option[SharedHandle[Semaphore]]](|handle: SharedHandle[Semaphore]| { return Some(handle) })
-            }) catch { None } else { return }
-            let _ = gate.with_ref[void](|semaphore: Semaphore| { semaphore.acquire() })
-            if let Some(move st) = self.take_state() {
-                st.destroy()
-            }
+        // Stop admission atomically and let the final borrower signal once.
+        let pending = self.lifetime.with_lock[i64](|mut life: ReactiveTelemetryLifetime| {
+            if life.closed { return -1 }
+            life.closed = true
+            return life.active_borrows
+        }) catch { return }
+        if pending < 0 { return }
+        if pending > 0 { self.borrow_done.acquire() }
+        if let Some(move st) = self.take_state() {
+            st.destroy()
         }
-        self.release_gate()
         self.close_handles()
     }
 
@@ -1026,11 +897,10 @@ pub fn bind_observed_i64(
     ctx: i64,
 ) -> Option[BindingHandle] {
     let (s_idx, s_gen) = binding_source_identity(source)
-    let change_id = write.current_change_id()
     let mut w = write
     return w.bind_i64_suspending(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: i64, user_ctx: i64| {
         apply(slot, v, user_ctx)
-        collector.record_binding_fire(slot, change_id, s_idx, s_gen, signal_name, 0)
+        collector.record_binding_fire(slot, slot.last_change_id, s_idx, s_gen, signal_name, 0)
     }, ctx)
 }
 
@@ -1047,11 +917,10 @@ pub fn bind_observed_f64(
     ctx: i64,
 ) -> Option[BindingHandle] {
     let (s_idx, s_gen) = binding_source_identity(source)
-    let change_id = write.current_change_id()
     let mut w = write
     return w.bind_f64_suspending(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: f64, user_ctx: i64| {
         apply(slot, v, user_ctx)
-        collector.record_binding_fire(slot, change_id, s_idx, s_gen, signal_name, 0)
+        collector.record_binding_fire(slot, slot.last_change_id, s_idx, s_gen, signal_name, 0)
     }, ctx)
 }
 
@@ -1068,11 +937,10 @@ pub fn bind_observed_bool(
     ctx: i64,
 ) -> Option[BindingHandle] {
     let (s_idx, s_gen) = binding_source_identity(source)
-    let change_id = write.current_change_id()
     let mut w = write
     return w.bind_bool_suspending(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: bool, user_ctx: i64| {
         apply(slot, v, user_ctx)
-        collector.record_binding_fire(slot, change_id, s_idx, s_gen, signal_name, 0)
+        collector.record_binding_fire(slot, slot.last_change_id, s_idx, s_gen, signal_name, 0)
     }, ctx)
 }
 
@@ -1089,11 +957,10 @@ pub fn bind_observed_str(
     ctx: i64,
 ) -> Option[BindingHandle] {
     let (s_idx, s_gen) = binding_source_identity(source)
-    let change_id = write.current_change_id()
     let mut w = write
     return w.bind_str_suspending(source, target_ui_node, prop_id, dirty_tier, |slot: BindingSlot, v: String, user_ctx: i64| {
         apply(slot, v, user_ctx)
-        collector.record_binding_fire(slot, change_id, s_idx, s_gen, signal_name, 0)
+        collector.record_binding_fire(slot, slot.last_change_id, s_idx, s_gen, signal_name, 0)
     }, ctx)
 }
 

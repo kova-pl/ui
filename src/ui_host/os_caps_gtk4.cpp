@@ -1,6 +1,6 @@
 #if defined(__linux__)
 #include <gtk/gtk.h>
-#include "kova/ffi/kova_ui_os_caps.h"
+#include "os_caps_platform.h"
 
 static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
     if (!in || !in->data || !in->len || in->len > G_MAXSSIZE) return KOVA_OS_CAP_INVALID_ARG;
@@ -16,14 +16,8 @@ static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
     return status;
 }
 
-extern "C" void kova_os_caps_install_platform(const KovaOsCapsVTable *);
-
 extern "C" void kova_os_caps_init_gtk4(void) {
-    static const KovaOsCapsVTable host = [] {
-        auto table = *kova_os_caps_default();
-        table.open_external_url = open_url;
-        return table;
-    }();
+    static const auto host = platform_caps(open_url);
     kova_os_caps_install_platform(&host);
 }
 #endif
