@@ -9,7 +9,7 @@
 
 package x.ui.surfaces.viewport_session
 
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize, UnsafeCell}
 import x.app.scope.{AppScopes, ScopeError, ScopeId, ScopeKind, ScopePhase, WorkTicket}
 import x.ui.{OwnerHandle, WriteCtx}
@@ -220,6 +220,64 @@ pub fn plan_oversized_item_chunks(
 // us layout:
 // [0] max_retained_offscreen, [1] next_mount_gen, [2] next_hold_stamp,
 // [3] total_mounts, [4] total_unmounts, [5] alive
+struct OffscreenHoldCandidate {
+    protected: bool,
+    hold_stamp: u64,
+    item_key: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn offscreen_cand_greater(a: OffscreenHoldCandidate, b: OffscreenHoldCandidate) -> bool {
+    if a.protected != b.protected {
+        return a.protected
+    }
+    return a.hold_stamp > b.hold_stamp
+}
+
+fn sift_down_offscreen(mut arr: Vec[OffscreenHoldCandidate], start: i64, end: i64) -> void {
+    let mut root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        let right = left + 1
+        let mut largest = root
+        if offscreen_cand_greater(arr.index_get(left), arr.index_get(largest)) {
+            largest = left
+        }
+        if right < end && offscreen_cand_greater(arr.index_get(right), arr.index_get(largest)) {
+            largest = right
+        }
+        if largest == root {
+            return
+        }
+        let tmp = arr.index_get(root)
+        let _ = arr.set(root, arr.index_get(largest))
+        let _ = arr.set(largest, tmp)
+        root = largest
+    }
+}
+
+fn sort_offscreen_candidates(mut arr: Vec[OffscreenHoldCandidate]) -> void {
+    let n = arr.len()
+    if n <= 1 {
+        return
+    }
+    let mut start = n / 2 - 1
+    while start >= 0 {
+        sift_down_offscreen(mut arr, start, n)
+        start = start - 1
+    }
+    let mut end = n - 1
+    while end > 0 {
+        let tmp = arr.index_get(0)
+        let _ = arr.set(0, arr.index_get(end))
+        let _ = arr.set(end, tmp)
+        sift_down_offscreen(mut arr, 0, end)
+        end = end - 1
+    }
+}
+
 struct ViewportSessionManagerInner {
     app: AppScopes,
     doc_scope: ScopeId,
@@ -227,6 +285,7 @@ struct ViewportSessionManagerInner {
     view_root_owner: OwnerHandle,
     vlist: VariableVirtualList,
     mounted: Vec[MountedViewportItem],
+    mounted_index: HashMap[u64, i64],
     draining_scopes: Vec[ScopeId],
     us: Vec[u64],
     alive: bool,
@@ -276,6 +335,7 @@ impl ViewportSessionManagerInner {
             view_root_owner: view_root_owner,
             vlist: vlist,
             mounted: Vec[MountedViewportItem].new(),
+            mounted_index: HashMap[u64, i64].new(),
             draining_scopes: Vec[ScopeId].new(),
             us: move us,
         })
@@ -287,14 +347,10 @@ impl ViewportSessionManagerInner {
     fn total_unmounts(mut self) -> u64 { return self.us.index_get(4) }
 
     fn find_mounted_pos(mut self, item_key: u64) -> i64 {
-        let mut i: i64 = 0
-        while i < self.mounted.len() {
-            if self.mounted.index_get(i).item_key == item_key {
-                return i
-            }
-            i = i + 1
+        return match self.mounted_index.get(item_key) {
+            Some(pos) => pos[0],
+            None => -1,
         }
-        return -1
     }
 
     fn is_item_mounted(mut self, item_key: u64) -> bool {
@@ -371,15 +427,11 @@ impl ViewportSessionManagerInner {
     }
 
     @io
-    fn mount_single_item(mut self,
+    fn mount_single_item_unchecked(mut self,
         mut write: WriteCtx,
         item_key: u64,
         item_index: i64,
         in_vp: bool,) -> Result[i64, ViewportSessionError] {
-        let existing = self.find_mounted_pos(item_key)
-        if existing >= 0 {
-            return Ok(existing)
-        }
         let v_scope = self.app.open(self.view_root_scope, ScopeKind.Component) catch {
             return Err(ViewportSessionError.ScopeFailure)
         }
@@ -399,6 +451,7 @@ impl ViewportSessionManagerInner {
         let _ = self.us.set(1, mgen + 1)
         let _ = self.us.set(3, self.us.index_get(3) + 1)
 
+        let pos = self.mounted.len()
         self.mounted.push(MountedViewportItem {
             item_key: item_key,
             item_index: item_index,
@@ -409,7 +462,21 @@ impl ViewportSessionManagerInner {
             hold_mask: HOLD_NONE,
             hold_stamp: 0,
         })
-        return Ok(self.mounted.len() - 1)
+        let _ = self.mounted_index.insert(item_key, pos)
+        return Ok(pos)
+    }
+
+    @io
+    fn mount_single_item(mut self,
+        mut write: WriteCtx,
+        item_key: u64,
+        item_index: i64,
+        in_vp: bool,) -> Result[i64, ViewportSessionError] {
+        let existing = self.find_mounted_pos(item_key)
+        if existing >= 0 {
+            return Ok(existing)
+        }
+        return self.mount_single_item_unchecked(write, item_key, item_index, in_vp)
     }
 
     @io
@@ -422,11 +489,12 @@ impl ViewportSessionManagerInner {
         if self.app.retire(m.view_scope).is_err() {
             self.draining_scopes.push({ let __cp = m.view_scope; __cp })
         }
+        let _ = self.mounted_index.remove(m.item_key)
         let last = self.mounted.len() - 1
-        let mut k = pos
-        while k < last {
-            let _ = self.mounted.set(k, self.mounted.index_get(k + 1))
-            k = k + 1
+        if pos < last {
+            let swapped = self.mounted.index_get(last)
+            let _ = self.mounted.set(pos, swapped)
+            let _ = self.mounted_index.insert(swapped.item_key, pos)
         }
         let _ = self.mounted.pop()
         let _ = self.us.set(4, self.us.index_get(4) + 1)
@@ -437,23 +505,18 @@ impl ViewportSessionManagerInner {
         let mut i: i64 = 0
         while i < self.draining_scopes.len() {
             let sc = self.draining_scopes.index_get(i)
+            let mut remove_cur = false
             if let Some(snap) = self.app.snapshot(sc) {
                 if snap.phase == ScopePhase.Quiet && self.app.retire(sc).is_ok() {
-                    let last = self.draining_scopes.len() - 1
-                    let mut k = i
-                    while k < last {
-                        let _ = self.draining_scopes.set(k, self.draining_scopes.index_get(k + 1))
-                        k = k + 1
-                    }
-                    let _ = self.draining_scopes.pop()
-                    continue
+                    remove_cur = true
                 }
             } else {
+                remove_cur = true
+            }
+            if remove_cur {
                 let last = self.draining_scopes.len() - 1
-                let mut k = i
-                while k < last {
-                    let _ = self.draining_scopes.set(k, self.draining_scopes.index_get(k + 1))
-                    k = k + 1
+                if i < last {
+                    let _ = self.draining_scopes.set(i, self.draining_scopes.index_get(last))
                 }
                 let _ = self.draining_scopes.pop()
                 continue
@@ -586,23 +649,22 @@ impl ViewportSessionManagerInner {
         let mut unmounted_now: u32 = 0
         let mut evicted_holds: u32 = 0
 
-        // Mark current viewport membership & update indices
-        let mut i: i64 = 0
-        let mut orig_i: i64 = 0
-        while orig_i < resolved_indices.len() {
+        // Mark current viewport membership & update indices in reverse order so swap_remove
+        // only swaps from already-processed tail slots, preserving 1-to-1 alignment for [0..orig_i-1].
+        let mut orig_i: i64 = resolved_indices.len() - 1
+        while orig_i >= 0 {
             let cur_idx = resolved_indices.index_get(orig_i)
             if cur_idx >= 0 {
-                let mut m = self.mounted.index_get(i)
+                let mut m = self.mounted.index_get(orig_i)
                 m.item_index = cur_idx
                 m.in_viewport_or_overscan = cur_idx >= rng.first_index && cur_idx < rng.end_index
-                let _ = self.mounted.set(i, { let __cp = m; __cp })
-                i = i + 1
+                let _ = self.mounted.set(orig_i, { let __cp = m; __cp })
             } else {
                 // Item removed from underlying list -> unconditionally unmount
-                self.unmount_at_pos(write, i)
+                self.unmount_at_pos(write, orig_i)
                 unmounted_now = unmounted_now + 1
             }
-            orig_i = orig_i + 1
+            orig_i = orig_i - 1
         }
 
         // Mount all items in `[rng.first_index .. rng.end_index)`
@@ -611,14 +673,14 @@ impl ViewportSessionManagerInner {
             let k = visible_keys.index_get(vis_i)
             let idx = rng.first_index + vis_i
             if self.find_mounted_pos(k) < 0 {
-                let _ = self.mount_single_item(write, k, idx, true)?
+                let _ = self.mount_single_item_unchecked(write, k, idx, true)?
                 mounted_now = mounted_now + 1
             }
             vis_i = vis_i + 1
         }
 
         // Unmount off-screen items that have zero active interaction holds
-        i = 0
+        let mut i: i64 = 0
         while i < self.mounted.len() {
             let m = self.mounted.index_get(i)
             if !m.in_viewport_or_overscan && m.hold_mask == HOLD_NONE {
@@ -630,43 +692,37 @@ impl ViewportSessionManagerInner {
         }
 
         // Enforce bounded off-screen interaction retention budget (`max_retained_offscreen`):
-        // Prefer evicting oldest non-IME/non-capture holds first!
+        // Collect offscreen held items once, sort by (protected, hold_stamp) ascending,
+        // and evict the first `offscreen_cnt - max_ret` candidates in O(K log K).
         let max_ret = builtin.lossy_to[i64](self.us.index_get(0))
-        while true {
-            let mut offscreen_cnt: i64 = 0
-            let mut best_non_protected: i64 = -1
-            let mut best_non_protected_stamp: u64 = 0xffffffffffffffff
-            let mut best_any: i64 = -1
-            let mut best_any_stamp: u64 = 0xffffffffffffffff
-
-            let mut j: i64 = 0
-            while j < self.mounted.len() {
-                let m = self.mounted.index_get(j)
-                if !m.in_viewport_or_overscan {
-                    offscreen_cnt = offscreen_cnt + 1
-                    let protected = (m.hold_mask & (HOLD_IME_COMPOSITION | HOLD_POINTER_CAPTURE)) != 0
-                    if !protected && m.hold_stamp <= best_non_protected_stamp {
-                        best_non_protected_stamp = m.hold_stamp
-                        best_non_protected = j
-                    }
-                    if m.hold_stamp <= best_any_stamp {
-                        best_any_stamp = m.hold_stamp
-                        best_any = j
-                    }
+        let mut offscreen_held = Vec[OffscreenHoldCandidate].new()
+        let mut j: i64 = 0
+        while j < self.mounted.len() {
+            let m = self.mounted.index_get(j)
+            if !m.in_viewport_or_overscan {
+                let protected = (m.hold_mask & (HOLD_IME_COMPOSITION | HOLD_POINTER_CAPTURE)) != 0
+                offscreen_held.push(OffscreenHoldCandidate {
+                    protected: protected,
+                    hold_stamp: m.hold_stamp,
+                    item_key: m.item_key,
+                })
+            }
+            j = j + 1
+        }
+        if offscreen_held.len() > max_ret {
+            sort_offscreen_candidates(mut offscreen_held)
+            let to_evict = offscreen_held.len() - max_ret
+            let mut ev: i64 = 0
+            while ev < to_evict {
+                let cand = offscreen_held.index_get(ev)
+                let vpos = self.find_mounted_pos(cand.item_key)
+                if vpos >= 0 {
+                    self.unmount_at_pos(write, vpos)
+                    unmounted_now = unmounted_now + 1
+                    evicted_holds = evicted_holds + 1
                 }
-                j = j + 1
+                ev = ev + 1
             }
-
-            if offscreen_cnt <= max_ret {
-                break
-            }
-            let victim = if best_non_protected >= 0 { best_non_protected } else { best_any }
-            if victim < 0 {
-                break
-            }
-            self.unmount_at_pos(write, victim)
-            unmounted_now = unmounted_now + 1
-            evicted_holds = evicted_holds + 1
         }
 
         let mut vis_cnt: u32 = 0
