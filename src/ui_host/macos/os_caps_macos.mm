@@ -1,6 +1,6 @@
 #if defined(__APPLE__)
 #import <AppKit/AppKit.h>
-#include "kova/ffi/kova_ui_os_caps.h"
+#include "../os_caps_platform.h"
 
 static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
     @autoreleasepool {
@@ -12,7 +12,8 @@ static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
 #if !__has_feature(objc_arc)
             [text release];
 #endif
-            if (!url.host.length || ![@[@"http", @"https"] containsObject:url.scheme.lowercaseString])
+            NSString *scheme = url.scheme.lowercaseString;
+            if (!url.host.length || (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]))
                 return KOVA_OS_CAP_INVALID_ARG;
             return [[NSWorkspace sharedWorkspace] openURL:url] ? KOVA_OS_CAP_OK : KOVA_OS_CAP_DENIED;
         } @catch (NSException *) {
@@ -20,8 +21,6 @@ static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
         }
     }
 }
-
-extern "C" void kova_os_caps_install_platform(const KovaOsCapsVTable *);
 
 extern "C" void kova_os_caps_init_macos(void) {
     static const KovaOsCapsVTable host = [] {

@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
-#include "kova/ffi/kova_ui_os_caps.h"
+#include "os_caps_platform.h"
 
 static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
     if (!in || !in->data || !in->len || in->len > INT_MAX) return KOVA_OS_CAP_INVALID_ARG;
@@ -20,8 +20,6 @@ static KovaOsCapStatus open_url(const KovaOsPacket *in, KovaOsPacket *) {
         return KOVA_OS_CAP_DENIED;
     }
 }
-
-extern "C" void kova_os_caps_install_platform(const KovaOsCapsVTable *);
 
 extern "C" void kova_os_caps_init_win32(void) {
     static const KovaOsCapsVTable host = [] {

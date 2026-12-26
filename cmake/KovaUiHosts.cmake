@@ -40,7 +40,7 @@ if(APPLE)
     target_link_libraries(kova_ui PRIVATE "-framework Foundation" "-framework CoreText")
 
     add_library(kova_ui_host_macos STATIC
-        "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_macos.mm"
+        "${PROJECT_SOURCE_DIR}/src/ui_host/macos/os_caps_macos.mm"
         "${PROJECT_SOURCE_DIR}/src/ui_host/macos/macos_host.mm")
     add_library(kova::ui_host_macos ALIAS kova_ui_host_macos)
     target_compile_options(kova_ui_host_macos PRIVATE -fobjc-arc)
