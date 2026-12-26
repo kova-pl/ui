@@ -12,7 +12,7 @@ import std.text.{byte_len}
 import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
 import x.ui.hybrid.{Extent, PaintComponent}
-import x.ui.math_util.{fnv1a_64_mix_u64}
+import x.ui.math_util.{fnv1a_64_mix_u64, is_finite_f32}
 import x.ui.paint.{Paint, PaintError, PaintRecording, Painter, RRect}
 import x.ui.paragraph_shaper.{
     ParaByteRange,
@@ -143,18 +143,27 @@ fn rds_block_kind_tag(kind: RichBlockKind) -> u64 {
     }
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn rds_sanitize_nonneg_f32(v: f32) -> f32 {
+    if !is_finite_f32(v) || v < 0.0 {
+        return 0.0
+    }
+    return v
+}
+
 fn rds_custom_slot_height_bits(kind: RichBlockKind) -> u32 {
     return match kind {
-        .CustomSlotBlock(_skey, _tag, sh) => builtin.bitcast[u32](sh),
+        .CustomSlotBlock(_skey, _tag, sh) => builtin.bitcast[u32](rds_sanitize_nonneg_f32(sh)),
         _ => 0,
     }
 }
 
 fn rds_make_block_cache_key(bs: []RichDocBlock, i: i64) -> BlockCacheKey {
     let text_len = byte_len(bs[i].text)
-    let effective_content_hash = if bs[i].content_hash != 0 {
-        bs[i].content_hash
-    } else if bs[i].immutable && text_len > 0 {
+    // Always hash actual UTF-8 text bytes instead of trusting caller-supplied `content_hash`.
+    let effective_content_hash = if text_len > 0 {
         fnv1a_para_hash(bs[i].text)
     } else {
         0
@@ -184,6 +193,7 @@ struct RichDocumentSurfaceInner {
     mounted_blocks: Vec[RichDocBlock],
     cached_metrics: Vec[BlockLayoutMetric],
     cached_keys: Vec[BlockCacheKey],
+    cached_texts: Vec[String],
     cached_pad_y: Vec[f32],
     cached_width_px: f32,
     cached_padding_x: f32,
@@ -333,7 +343,7 @@ fn compute_block_box_geometry(kind: RichBlockKind, width_px: f32, padding_x: f32
 impl RichDocumentSurfaceInner {
     @io
     fn create_inner(width_px: f32, viewport_canvas_height_px: i32, backend: PureTextBackend) -> RichDocumentSurfaceInner {
-        let w = if width_px > 64.0 { width_px } else { 640.0 }
+        let w = if is_finite_f32(width_px) && width_px > 64.0 { width_px } else { 640.0 }
         let ch = if viewport_canvas_height_px > 32 { viewport_canvas_height_px } else { 480 }
         let cache = PureParagraphCache.create(PURE_RETAINED_PARAGRAPH_CACHE_CAP, backend)
         let mut fs = Vec[f32].with_capacity(5)
@@ -361,6 +371,7 @@ impl RichDocumentSurfaceInner {
             mounted_blocks: Vec[RichDocBlock].new(),
             cached_metrics: Vec[BlockLayoutMetric].new(),
             cached_keys: Vec[BlockCacheKey].new(),
+            cached_texts: Vec[String].new(),
             cached_pad_y: Vec[f32].new(),
             cached_width_px: 0.0,
             cached_padding_x: 0.0,
@@ -437,7 +448,7 @@ impl RichDocumentSurfaceInner {
         }
 
         let tier = if bs[blk_idx].immutable {
-            PureParagraphCacheTier.RetainedImmutable { precomputed_hash: bs[blk_idx].content_hash }
+            PureParagraphCacheTier.RetainedImmutable { precomputed_hash: fnv1a_para_hash(bs[blk_idx].text) }
         } else {
             PureParagraphCacheTier.TransientStream { revision: bs[blk_idx].revision, slot_hint: slot_hint }
         }
@@ -471,6 +482,7 @@ impl RichDocumentSurfaceInner {
         if n <= 0 {
             self.cached_metrics.clear()
             self.cached_keys.clear()
+            self.cached_texts.clear()
             self.cached_pad_y.clear()
             self.cached_width_px = width_px
             self.cached_padding_x = padding_x
@@ -484,6 +496,7 @@ impl RichDocumentSurfaceInner {
         while self.cached_metrics.len() > n {
             let _ = self.cached_metrics.pop()
             let _ = self.cached_keys.pop()
+            let _ = self.cached_texts.pop()
             let _ = self.cached_pad_y.pop()
         }
 
@@ -494,7 +507,8 @@ impl RichDocumentSurfaceInner {
             let is_cached = !global_dirty &&
                             i < prev_n &&
                             bs[i].immutable &&
-                            self.cached_keys.index_get(i).matches(key)
+                            self.cached_keys.index_get(i).matches(key) &&
+                            self.cached_texts.index_get(i) == bs[i].text
             if !is_cached {
                 let geom = compute_block_box_geometry(bs[i].kind, width_px, padding_x)
                 let mut bh: f32 = RDS_MIN_BLOCK_H
@@ -502,7 +516,7 @@ impl RichDocumentSurfaceInner {
                 let bkind_i = bs[i].kind
                 match bkind_i {
                     .ThematicBreak => { bh = RDS_THEMATIC_BREAK_H },
-                    .CustomSlotBlock(_skey, _tag, sh) => { bh = sh },
+                    .CustomSlotBlock(_skey, _tag, sh) => { bh = rds_sanitize_nonneg_f32(sh) },
                     _ => {
                         let opt_p = RichDocumentSurfaceInner.shape_block(
                             self.cache,
@@ -514,7 +528,7 @@ impl RichDocumentSurfaceInner {
                         )
                         if let Some(p) = opt_p {
                             let b = p.bounds()
-                            bh = b.h + geom.pad_y * 2.0
+                            bh = rds_sanitize_nonneg_f32(b.h) + rds_sanitize_nonneg_f32(geom.pad_y) * 2.0
                             if bh < RDS_MIN_BLOCK_H { bh = RDS_MIN_BLOCK_H }
                             u16_len = p.utf16_length()
                         }
@@ -534,6 +548,7 @@ impl RichDocumentSurfaceInner {
                     m.utf16_len = u16_len
                     let _ = self.cached_metrics.set(i, m)
                     let _ = self.cached_keys.set(i, key)
+                    let _ = self.cached_texts.set(i, bs[i].text)
                     let _ = self.cached_pad_y.set(i, geom.pad_y)
                 } else {
                     if i < first_y_dirty { first_y_dirty = i }
@@ -546,6 +561,7 @@ impl RichDocumentSurfaceInner {
                         utf16_len: u16_len,
                     })
                     self.cached_keys.push(key)
+                    self.cached_texts.push(bs[i].text)
                     self.cached_pad_y.push(geom.pad_y)
                 }
             }
@@ -610,17 +626,18 @@ impl RichDocumentSurfaceInner {
             let bkind_o = bs[oi].kind
             match bkind_o {
                 .CustomSlotBlock(skey, _tag, sh) => {
+                    let safe_sh = rds_sanitize_nonneg_f32(sh)
                     let bm = self.cached_metrics.index_get(oi)
                     let cell_h: u32 = 20
                     let one_u32: u32 = 1
-                    let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
+                    let span_r: u32 = builtin.lossy_to[u32]((safe_sh + 19.0) / 20.0)
                     overlay_slots.push(BlockDecorationSlot {
                         slot_key: skey,
                         anchor_row: builtin.lossy_to[u32](bm.top_y / 20.0),
                         span_rows: if span_r == 0 { one_u32 } else { span_r },
                         cell_h_px: cell_h,
                         y_px: bm.top_y,
-                        height_px: sh,
+                        height_px: safe_sh,
                     })
                 },
                 _ => {},
@@ -659,56 +676,46 @@ impl RichDocumentSurfaceInner {
         let end_vis = lo2
         let vis_count = end_vis - first_vis
 
-        // Shape strictly visible blocks in [first_vis, end_vis).
-        let mut vis_paras = Vec[Option[PureParagraph]].with_capacity(if vis_count > 0 { vis_count } else { 1 })
-        let mut vi = first_vis
-        while vi < end_vis {
-            let geom = compute_block_box_geometry(bs[vi].kind, width_px, padding_x)
-            let opt_p = RichDocumentSurfaceInner.shape_block(
-                self.cache,
-                bs,
-                vi,
-                geom.avail_w,
-                builtin.lossy_to[u8](vi & 3),
-                theme,
-            )
-            vis_paras.push(move opt_p)
-            vi = vi + 1
-        }
-
-        // Compute and draw selection rects strictly for selected blocks intersecting [first_vis, end_vis).
+        // Compute full-document selection rect count (preserving public `selection_rect_count`
+        // semantics) and draw intersecting selection rects on demand without holding transient
+        // paragraph handles across iterations.
         let mut sel_cnt: u32 = 0
-        if !cur_sel.is_empty() && vis_count > 0 {
+        if !cur_sel.is_empty() && n > 0 {
             let (start_pt, end_pt) = cur_sel.normalized()
             let s_bi = builtin.to[i64](start_pt.block_index)
             let e_bi = builtin.to[i64](end_pt.block_index)
-            let sel_lo = if s_bi > first_vis { s_bi } else { first_vis }
-            let sel_hi = if e_bi < end_vis - 1 { e_bi } else { end_vis - 1 }
-            let mut bi = sel_lo
-            while bi <= sel_hi {
+            let mut bi = if s_bi < 0 { 0 } else { s_bi }
+            let last_bi = if e_bi >= n { n - 1 } else { e_bi }
+            while bi <= last_bi {
                 let bm = self.cached_metrics.index_get(bi)
                 let u_start: u32 = if bi == s_bi { start_pt.utf16_offset } else { 0 }
                 let u_end: u32 = if bi == e_bi { end_pt.utf16_offset } else { bm.utf16_len }
                 if u_end > u_start {
-                    if let Some(opt_ps) = vis_paras.get(bi - first_vis) {
-                        if let Some(para) = opt_ps[0] {
-                            let prects = para.selection_rects(u_start, u_end)
-                            let pn = prects.len()
-                            let mut ri: i64 = 0
-                            while ri < pn {
-                                let r = prects.index_get(ri)
-                                let sy = bm.content_y + r.y
-                                if window.intersects(sy, r.h) {
-                                    painter.draw_rect(
-                                        SurfaceRect { x: bm.content_x + r.x, y: sy - window.top_y, w: r.w, h: r.h },
-                                        Paint.fill(theme.selection_rgba),
-                                    )
-                                }
-                                sel_cnt = sel_cnt + 1
-                                ri = ri + 1
+                    let geom = compute_block_box_geometry(bs[bi].kind, width_px, padding_x)
+                    if let Some(para) = RichDocumentSurfaceInner.shape_block(
+                        self.cache,
+                        bs,
+                        bi,
+                        geom.avail_w,
+                        builtin.lossy_to[u8](bi & 3),
+                        theme,
+                    ) {
+                        let prects = para.selection_rects(u_start, u_end)
+                        let pn = prects.len()
+                        let mut ri: i64 = 0
+                        while ri < pn {
+                            let r = prects.index_get(ri)
+                            let sy = bm.content_y + r.y
+                            if window.intersects(sy, r.h) {
+                                painter.draw_rect(
+                                    SurfaceRect { x: bm.content_x + r.x, y: sy - window.top_y, w: r.w, h: r.h },
+                                    Paint.fill(theme.selection_rgba),
+                                )
                             }
-                            prects.drop()
+                            sel_cnt = sel_cnt + 1
+                            ri = ri + 1
                         }
+                        prects.drop()
                     }
                 }
                 bi = bi + 1
@@ -784,40 +791,48 @@ impl RichDocumentSurfaceInner {
                 next_vid = next_vid + 1
             }
 
-            if let Some(opt_ps) = vis_paras.get(i - first_vis) {
-                if let Some(para) = opt_ps[0] {
-                    para.draw(mut painter, bm.content_x, vy_content, theme.fg_rgba)
+            // Shape and draw each visible block immediately so transient stream handles
+            // are never retained across iterations or evicted before `para.draw()`.
+            let geom_i = compute_block_box_geometry(bs[i].kind, width_px, padding_x)
+            if let Some(para) = RichDocumentSurfaceInner.shape_block(
+                self.cache,
+                bs,
+                i,
+                geom_i.avail_w,
+                builtin.lossy_to[u8](i & 3),
+                theme,
+            ) {
+                para.draw(mut painter, bm.content_x, vy_content, theme.fg_rgba)
 
-                    let em_cnt = if bs[i].embeds.len() < 16 { bs[i].embeds.len() } else { 16 }
-                    let mut ei: i64 = 0
-                    while ei < em_cnt {
-                        let em = bs[i].embeds.index_get(ei)
-                        let br = para.inline_box_rect(builtin.lossy_to[usize](ei))
-                        let bx = bm.content_x + br.x
-                        let by = vy_content + br.y
-                        let pill_rr = RRect.uniform(SurfaceRect { x: bx, y: by, w: br.w, h: br.h }, 4.0)
-                        painter.draw_rrect(pill_rr, Paint.fill(em.bg_rgba))
-                        if byte_len(em.label) > 0 {
-                            let eruns = self.cache.shaper().shape_line(em.label)
-                            let clip_depth = painter.push_clip_rect(SurfaceRect { x: bx, y: by, w: br.w, h: br.h })
-                            painter.draw_shaped_runs(move eruns, bx + 4.0, by + 1.0, em.fg_rgba)
-                            painter.pop_clip_rect(clip_depth)
-                        }
-                        if ax_badges.len() < RDS_MAX_VIRTUAL_AX {
-                            ax_badges.push(VirtualAxBadge {
-                                virtual_id: next_vid,
-                                role_code: RDS_ROLE_LINK,
-                                heading_level: 0,
-                                clickable: true,
-                                stable_key: em.label,
-                                label: em.label,
-                                value: em.target_ref,
-                                local_bounds: SurfaceRect { x: bx, y: bm.content_y + br.y, w: br.w, h: br.h },
-                            })
-                            next_vid = next_vid + 1
-                        }
-                        ei = ei + 1
+                let em_cnt = if bs[i].embeds.len() < 16 { bs[i].embeds.len() } else { 16 }
+                let mut ei: i64 = 0
+                while ei < em_cnt {
+                    let em = bs[i].embeds.index_get(ei)
+                    let br = para.inline_box_rect(builtin.lossy_to[usize](ei))
+                    let bx = bm.content_x + br.x
+                    let by = vy_content + br.y
+                    let pill_rr = RRect.uniform(SurfaceRect { x: bx, y: by, w: br.w, h: br.h }, 4.0)
+                    painter.draw_rrect(pill_rr, Paint.fill(em.bg_rgba))
+                    if byte_len(em.label) > 0 {
+                        let eruns = self.cache.shaper().shape_line(em.label)
+                        let clip_depth = painter.push_clip_rect(SurfaceRect { x: bx, y: by, w: br.w, h: br.h })
+                        painter.draw_shaped_runs(move eruns, bx + 4.0, by + 1.0, em.fg_rgba)
+                        painter.pop_clip_rect(clip_depth)
                     }
+                    if ax_badges.len() < RDS_MAX_VIRTUAL_AX {
+                        ax_badges.push(VirtualAxBadge {
+                            virtual_id: next_vid,
+                            role_code: RDS_ROLE_LINK,
+                            heading_level: 0,
+                            clickable: true,
+                            stable_key: em.label,
+                            label: em.label,
+                            value: em.target_ref,
+                            local_bounds: SurfaceRect { x: bx, y: bm.content_y + br.y, w: br.w, h: br.h },
+                        })
+                        next_vid = next_vid + 1
+                    }
+                    ei = ei + 1
                 }
             }
 
@@ -986,7 +1001,7 @@ impl RichDocumentSurface {
     }
 
     @no_suspend
-    fn is_live(self) -> bool {
+    pub fn is_live(self) -> bool {
         return self.raw_addr.get() != 0
     }
 
@@ -1070,17 +1085,12 @@ impl RichDocumentSurface {
         self.arena.destroy()
     }
 
-    pub fn try_cache(self) -> Option[PureParagraphCache] {
-        let Some(p) = self.active_raw() else { return None }
-        return Some(unsafe { (*p).cache() })
-    }
-
     pub fn cache(self) -> PureParagraphCache {
-        let Some(c) = self.try_cache() else {
-            assert_msg(false, "RichDocumentSurface.cache() called on destroyed or inactive surface; use try_cache()")
+        let Some(p) = self.active_raw() else {
+            assert_msg(false, "RichDocumentSurface.cache() called on destroyed or inactive surface")
             return self.cache()
         }
-        return c
+        return unsafe { (*p).cache() }
     }
 
     pub fn width_px(self) -> f32 {
