@@ -1,0 +1,732 @@
+//! W17 regression tests for scene/retained-recording, layout/grid FlatFlexTree,
+//! scroll_domain u32/i32 overflow safety, IME finite/overflow guards, and
+//! DrawnComponent slot_fast rollback, stage dep deduplication, and balanced AX tree.
+package main
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+import std.sync.{Mutex}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.infra.render.tape.{OP_FILL_COLOR, OP_TRANSLATE, tape_read_u32_slice}
+import x.ui.{
+    AccessibilityBounds,
+    CanvasProps,
+    Extent,
+    ImeCandidateAnchor,
+    ReactiveGraph,
+    Role,
+    SignalHandle,
+    SurfaceRect,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+    convert_ime_candidate_once,
+}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_NONE,
+    DRAWN_DIRTY_PAINT,
+    DRAWN_DIRTY_SLOT_FAST,
+    DrawnComponentInstance,
+    DrawnComponentSpec,
+    DrawnComponentStore,
+    DrawnStage,
+    ViewportSizingMode,
+}
+import x.ui.hybrid.{
+    DamageRectPx,
+    FullRepaintReason,
+    SurfaceBackendCaps,
+}
+import x.ui.layout.grid.{
+    Dimension,
+    FlatFlexTree,
+    LayoutError,
+    LayoutRect,
+}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.paint.{Paint, Painter, PaintSlot}
+import x.ui.retained_recording.{
+    RetainedRecordingArena,
+    SubtreePlacement,
+}
+import x.ui.scroll_domain.{
+    IndependentScrollDomain,
+    ScrollPlanMode,
+    clip_damage_rect,
+    damage_rects_intersect_or_touch,
+    damage_rects_strictly_intersect,
+    union_damage_rect,
+}
+import x.ui.theme.{ThemePalette}
+
+fn is_finite_f64(v: f64) -> bool {
+    return v == v && (v - v) == 0.0
+}
+
+fn f32_bits(v: f32) -> u32 {
+    return builtin.bitcast[u32](v)
+}
+
+// ============================================================================
+// FINDING-1: RetainedRecordingArena concurrent lock safety + zero drop frames
+// ============================================================================
+@io
+fn verify_finding_1_retained_recording_concurrency() -> void {
+    let arena = RetainedRecordingArena.create()
+
+    // Seed base subtree key 10 with a scalar slot
+    let mut p0 = Painter.create(200.0, 100.0) catch { assert(false); return }
+    let s0 = p0.alloc_slot(1.0) catch { assert(false); return }
+    p0.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }, Paint.fill(0x112233ff))
+    let rec0 = p0.finish() catch { assert(false); return }
+    let g0 = arena.commit_subtree(10, move rec0)
+    assert_msg(g0 == 1, "F1_SEED_GEN1")
+    let vslot = arena.bind_scalar_slot(10, s0, SurfaceRect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }) catch {
+        assert(false)
+        return
+    }
+
+    // Seed subtree key 20 that will be re-committed concurrently
+    let mut p20 = Painter.create(200.0, 100.0) catch { assert(false); return }
+    p20.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 50.0, h: 20.0 }, Paint.fill(0x445566ff))
+    let rec20 = p20.finish() catch { assert(false); return }
+    let g20 = arena.commit_subtree(20, move rec20)
+    assert_msg(g20 == 1, "F1_SEED20_GEN1")
+
+    let errs = Mutex[i64].new(0)
+    let tasks = TaskMgr.isolated(4, 16)
+
+    // Worker 1: commit_subtree on key 20 repeatedly (100 times)
+    let _ = tasks.spawn(move || {
+        let mut prev_gen: u64 = 1
+        let mut i: i64 = 0
+        while i < 100 {
+            let mut p = Painter.create(120.0, 40.0) catch {
+                errs.set(errs.get() + 1)
+                break
+            }
+            p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }, Paint.fill(0x223344ff))
+            let rec = p.finish() catch {
+                errs.set(errs.get() + 1)
+                break
+            }
+            let g = arena.commit_subtree(20, move rec)
+            if g == 0 || g <= prev_gen {
+                errs.set(errs.get() + 1)
+            }
+            prev_gen = g
+            i = i + 1
+        }
+    }) catch { assert(false); return }
+
+    // Worker 2: mutate_scalar_slot on key 10 repeatedly (150 times)
+    let _ = tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 150 {
+            let val = builtin.to[f32](i % 10) + 0.5
+            if arena.mutate_scalar_slot(vslot, val).is_err() {
+                errs.set(errs.get() + 1)
+            }
+            i = i + 1
+        }
+    }) catch { assert(false); return }
+
+    // Worker 3: compose_shared_surface_tape on keys 10 & 20 repeatedly (150 times)
+    let _ = tasks.spawn(move || {
+        let placements: [2]SubtreePlacement = [
+            SubtreePlacement { subtree_key: 10, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+            SubtreePlacement { subtree_key: 20, offset_x: 10.0, offset_y: 20.0, clip_rect: None },
+        ]
+        let mut i: i64 = 0
+        while i < 150 {
+            match arena.compose_shared_surface_tape_for_theme(placements[0..2], ThemePalette.Light) {
+                Ok(mut bytes) => {
+                    if bytes.len() <= 0 {
+                        errs.set(errs.get() + 1)
+                    }
+                    bytes.drop()
+                },
+                Err(_) => {
+                    errs.set(errs.get() + 1)
+                },
+            }
+            i = i + 1
+        }
+    }) catch { assert(false); return }
+
+    // Worker 4: stats() repeatedly (150 times)
+    let _ = tasks.spawn(move || {
+        let mut i: i64 = 0
+        while i < 150 {
+            let st = arena.stats()
+            if st.active_subtrees != 2 {
+                errs.set(errs.get() + 1)
+            }
+            i = i + 1
+        }
+    }) catch { assert(false); return }
+
+    assert_msg(tasks.join(Deadline.none()), "F1_TASKS_JOIN")
+    tasks.destroy()
+
+    let err_count = errs.get()
+    errs.destroy()
+    assert_msg(err_count == 0, "F1_ZERO_CONCURRENT_ERRORS")
+
+    let final_stats = arena.stats()
+    assert_msg(final_stats.total_commits == 102, "F1_EXACT_TOTAL_COMMITS")
+    assert_msg(final_stats.slot_fast_updates == 150, "F1_EXACT_SLOT_UPDATES")
+    assert_msg(final_stats.shared_surface_compositions == 150, "F1_EXACT_COMPOSITIONS")
+    assert_msg((arena.subtree_generation(20) ?? 0) == 101, "F1_EXACT_GEN20")
+
+    arena.destroy()
+}
+
+// ============================================================================
+// FINDING-2: FlatFlexTree non-finite gap, invalid parent_id, error recovery
+// ============================================================================
+fn verify_finding_2_flat_flex_tree() -> void {
+    let pos_inf: f64 = 1.0 / 0.0
+    let nan_val: f64 = 0.0 / 0.0
+
+    // 2a. Non-finite / negative gap must clamp to 0.0 and yield strictly finite rects
+    let mut t_gap = FlatFlexTree.with_capacity(8)
+    let r_inf = t_gap.add_node(-1, true, pos_inf, Dimension.Auto, 0.0)
+    let c1 = t_gap.add_node(r_inf, true, nan_val, Dimension.Fr(1.0), 0.0)
+    let c2 = t_gap.add_node(r_inf, true, -5.0, Dimension.Fr(1.0), 0.0)
+    assert_msg(t_gap.compute_layout(r_inf, LayoutRect { x: 0.0, y: 0.0, width: 200.0, height: 40.0 }).is_ok(), "F2_GAP_OK")
+    let rc1 = t_gap.rect_at(c1) ?? LayoutRect {}
+    let rc2 = t_gap.rect_at(c2) ?? LayoutRect {}
+    assert_msg(is_finite_f64(rc1.x) && is_finite_f64(rc1.width) && rc1.width == 100.0, "F2_GAP_C1_FINITE")
+    assert_msg(is_finite_f64(rc2.x) && is_finite_f64(rc2.width) && rc2.x == 100.0 && rc2.width == 100.0, "F2_GAP_C2_FINITE")
+
+    // 2b. Out-of-bounds parent_id (999) and self-loop parent_id (0 when id == 0) must normalize to -1
+    let mut t_par = FlatFlexTree.with_capacity(4)
+    let self_root = t_par.add_node(0, true, 0.0, Dimension.Auto, 0.0)
+    assert_msg(self_root == 0, "F2_SELF_ROOT_ID")
+    t_par.mark_dirty(self_root)
+    t_par.set_basis(self_root, Dimension.Px(120.0))
+    let oob_root = t_par.add_node(999, true, 0.0, Dimension.Auto, 0.0)
+    assert_msg(oob_root == 1, "F2_OOB_ROOT_ID")
+    t_par.mark_dirty(oob_root)
+    t_par.set_basis(oob_root, Dimension.Px(80.0))
+    assert_msg(t_par.compute_layout(self_root, LayoutRect { x: 0.0, y: 0.0, width: 120.0, height: 30.0 }).is_ok(), "F2_SELF_ROOT_LAYOUT_OK")
+    assert_msg(t_par.compute_layout(oob_root, LayoutRect { x: 0.0, y: 0.0, width: 80.0, height: 30.0 }).is_ok(), "F2_OOB_ROOT_LAYOUT_OK")
+
+    // 2c. Error recovery: compute_layout pushes [branch_a, branch_b] onto a LIFO stack, so
+    // branch_b is popped first while branch_a remains pending on scratch_stack. Failing inside
+    // branch_b exercises restoring dirty bits for both branch_b and pending sibling branch_a.
+    let mut t_err = FlatFlexTree.with_capacity(8)
+    let root = t_err.add_node(-1, true, 0.0, Dimension.Auto, 0.0)
+    let branch_a = t_err.add_node(root, false, 0.0, Dimension.Fr(1.0), 0.0)
+    let branch_b = t_err.add_node(root, false, 0.0, Dimension.Fr(1.0), 0.0)
+    let leaf_a = t_err.add_node(branch_a, true, 0.0, Dimension.Fr(1.0), 0.0)
+    let leaf_b = t_err.add_node(branch_b, true, 0.0, Dimension.Px(-10.0), 0.0)
+    let bounds = LayoutRect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }
+
+    let first_res = t_err.compute_layout(root, bounds)
+    assert_msg(first_res.is_err(), "F2_ERR_FIRST_FAILS")
+    // Verify branch_a was still pending on scratch_stack (leaf_a not yet laid out).
+    let r_la_pre = t_err.rect_at(leaf_a) ?? LayoutRect {}
+    assert_msg(r_la_pre.width == 0.0 && r_la_pre.height == 0.0, "F2_ERR_PENDING_BRANCH_A_UNLAID")
+
+    // Fix invalid leaf_b and re-run with identical bounds (root_changed == false).
+    t_err.set_basis(leaf_b, Dimension.Px(40.0))
+    let second_res = t_err.compute_layout(root, bounds)
+    assert_msg(second_res.is_ok(), "F2_ERR_RECOVERY_OK")
+    let r_la = t_err.rect_at(leaf_a) ?? LayoutRect {}
+    let r_lb = t_err.rect_at(leaf_b) ?? LayoutRect {}
+    assert_msg(r_la.x == 0.0 && r_la.y == 0.0 && r_la.width == 100.0 && r_la.height == 100.0, "F2_ERR_RECOVERY_LEAF_A")
+    assert_msg(r_lb.x == 100.0 && r_lb.y == 0.0 && r_lb.width == 100.0 && r_lb.height == 40.0, "F2_ERR_RECOVERY_LEAF_B")
+}
+
+// ============================================================================
+// FINDING-3 & FINDING-6: DrawnComponent slot_fast rollback, dep dedup, AX tree
+// ============================================================================
+struct SlotTestProps {
+    pub sig_i: SignalHandle,
+    pub sig_f: SignalHandle,
+    pub sig_b: SignalHandle,
+    pub sig_s: SignalHandle,
+    pub ax_count: i64,
+    pub read_repeats: i64,
+}
+struct SlotTestDomain { pub dummy: i64 }
+struct SlotTestLayout { pub dummy: i64 }
+
+fn read_first_fill_r_from_tape(tape: []u8) -> u32 {
+    let mut pos: i64 = 0
+    let n = tape.len()
+    while pos + 4 <= n {
+        let hdr = tape_read_u32_slice(tape, pos) catch { break }
+        let opcode = hdr & 255
+        let argc = (hdr >> 8) & 255
+        pos = pos + 4
+        if opcode == OP_FILL_COLOR && argc == 4 && pos + 16 <= n {
+            return tape_read_u32_slice(tape, pos) catch { 0 }
+        }
+        pos = pos + builtin.to[i64](argc) * 4
+    }
+    return 0
+}
+
+fn read_first_translate_x_from_tape(tape: []u8) -> u32 {
+    let mut pos: i64 = 0
+    let n = tape.len()
+    while pos + 4 <= n {
+        let hdr = tape_read_u32_slice(tape, pos) catch { break }
+        let opcode = hdr & 255
+        let argc = (hdr >> 8) & 255
+        pos = pos + 4
+        if opcode == OP_TRANSLATE && argc == 2 && pos + 8 <= n {
+            return tape_read_u32_slice(tape, pos) catch { 0 }
+        }
+        pos = pos + builtin.to[i64](argc) * 4
+    }
+    return 0
+}
+
+@io
+fn verify_finding_3_and_6_drawn_component() -> void {
+    let mem_arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer mem_arena.destroy()
+    with (mem: mem_arena) {
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|mut write: WriteCtx| {
+        let page_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+        let sig_i = write.create_i64(42)
+        let sig_f = write.create_f64(3.5)
+        let sig_b = write.create_bool(true)
+        let sig_s = write.create_str("hello")
+
+        let slot_ids = Mutex[[6]u32].new([0, 0, 0, 0, 0, 0])
+
+        let spec = DrawnComponentSpec[SlotTestProps, SlotTestDomain, SlotTestLayout] {
+            sizing_mode: ViewportSizingMode.IntrinsicContent,
+            init_domain: |_p: SlotTestProps| SlotTestDomain { dummy: 0 },
+            init_layout_cache: || SlotTestLayout { dummy: 0 },
+            on_props_updated: |_o: SlotTestProps, _n: SlotTestProps, d: SlotTestDomain| (d, DRAWN_DIRTY_PAINT),
+            measure_external: |stage: DrawnStage, _p: SlotTestProps, _d: SlotTestDomain, limit: Extent| {
+                let deps = stage.record()
+                return (move deps, Ok(limit))
+            },
+            layout_internal: |stage: DrawnStage, _p: SlotTestProps, _d: SlotTestDomain, _b: Extent, prev: SlotTestLayout| {
+                let deps = stage.record()
+                return (move deps, Ok(prev))
+            },
+            paint_stage: |stage: DrawnStage, p: SlotTestProps, _d: SlotTestDomain, _l: SlotTestLayout, _ext: Extent, mut painter: Painter| {
+                let mut deps = stage.record()
+                let mut r: i64 = 0
+                while r < p.read_repeats {
+                    let _ = deps.read_i64(p.sig_i)
+                    let _ = deps.read_f64(p.sig_f)
+                    let _ = deps.read_bool(p.sig_b)
+                    let _ = deps.read_str(p.sig_s)
+                    r = r + 1
+                }
+                let sx = painter.alloc_slot(12.5) catch { return (move deps, Err("slot_x")) }
+                let sy = painter.alloc_slot(24.5) catch { return (move deps, Err("slot_y")) }
+                let (sr, sg, sb, sa) = painter.alloc_rgba_slots(0x804020ff) catch { return (move deps, Err("slot_rgba")) }
+                slot_ids.set([sx.id(), sy.id(), sr.id(), sg.id(), sb.id(), sa.id()])
+                painter = painter.with_slot_translate(Some(sx), Some(sy), 12.5, 24.5, |mut pt: Painter| {
+                    pt.draw_rect_slot_rgba(SurfaceRect { x: 0.0, y: 0.0, w: 30.0, h: 10.0 }, sr, sg, sb, sa)
+                    move pt
+                })
+                return (move deps, Ok(move painter))
+            },
+            project_semantics: |stage: DrawnStage, p: SlotTestProps, _d: SlotTestDomain, _l: SlotTestLayout, _ext: Extent| {
+                let deps = stage.record()
+                let mut nodes = Vec[VirtualAccessNode].with_capacity(p.ax_count)
+                let mut i: i64 = 0
+                while i < p.ax_count {
+                    nodes.push(VirtualAccessNode {
+                        stable_key: "ax-node",
+                        role: Role.ListItem,
+                        label: "item",
+                        value: "v",
+                        bounds_in_surface: AccessibilityBounds {
+                            x: builtin.to[f32](i),
+                            y: builtin.to[f32](i * 10),
+                            w: 100.0,
+                            h: 10.0,
+                        },
+                    })
+                    i = i + 1
+                }
+                return (move deps, Ok(move nodes))
+            },
+            compute_ime_geometry: |stage: DrawnStage, _p: SlotTestProps, _d: SlotTestDomain, _l: SlotTestLayout, _ext: Extent| {
+                let deps = stage.record()
+                return (move deps, Ok(SurfaceRect { x: 0.0, y: 0.0, w: 2.0, h: 16.0 }))
+            },
+            on_unmount: None,
+        }
+
+        // --- FINDING-3: slot_fast atomic pre-validation & no tape tearing ---
+        let mut store = DrawnComponentStore[SlotTestProps, SlotTestDomain, SlotTestLayout].new()
+        let id = store.mount(
+            app,
+            page_scope,
+            write,
+            UiKey.Text("slot-test"),
+            1,
+            SlotTestProps { sig_i: sig_i, sig_f: sig_f, sig_b: sig_b, sig_s: sig_s, ax_count: 1, read_repeats: 1 },
+            spec,
+        ) catch { assert(false); return }
+        let _ = store.begin_frame_barrier(id, write, 1) catch { assert(false); return }
+        let _ = store.run_measure(id, write, Extent { width: 200, height: 100 }) catch { assert(false); return }
+        let _ = store.run_place_and_internal_layout(id, write, Extent { width: 200, height: 100 }) catch { assert(false); return }
+        let _ = store.run_paint(id, write) catch { assert(false); return }
+
+        let ids = slot_ids.get()
+        let sx_id = ids[0]
+        let sy_id = ids[1]
+        let sr_id = ids[2]
+        let sg_id = ids[3]
+        let sb_id = ids[4]
+        let sa_id = ids[5]
+        let invalid_slot: u32 = 99999
+
+        let mut tape_before = Bytes.with_capacity(256)
+        assert_msg(store.bake_retained_tape_into(id, mut tape_before, 0.0, 0.0, None).is_ok(), "F3_BAKE_BEFORE")
+        let orig_r_bits = read_first_fill_r_from_tape(tape_before.as_slice())
+        let orig_tx_bits = read_first_translate_x_from_tape(tape_before.as_slice())
+        tape_before.drop()
+        assert_msg(orig_tx_bits == f32_bits(12.5), "F3_ORIG_TX_BITS")
+
+        let st_before = store.stats(id) ?? { assert(false); return }
+        let runs_before = st_before.slot_fast_runs
+        let dirty_before = st_before.pending_dirty_mask
+        let latched_before = st_before.latched_dirty_mask
+
+        // Valid sr + invalid sg/sb/sa must fail without tearing sr
+        let rgba_err = store.apply_rgba_slot_fast(
+            id,
+            sr_id,
+            invalid_slot,
+            sb_id,
+            sa_id,
+            0xff0000ff,
+            SurfaceRect { x: 0.0, y: 0.0, w: 30.0, h: 10.0 },
+        )
+        assert_msg(rgba_err.is_err(), "F3_RGBA_INVALID_SG_ERR")
+        let mut tape_after_rgba = Bytes.with_capacity(256)
+        assert_msg(store.bake_retained_tape_into(id, mut tape_after_rgba, 0.0, 0.0, None).is_ok(), "F3_BAKE_AFTER_RGBA")
+        assert_msg(read_first_fill_r_from_tape(tape_after_rgba.as_slice()) == orig_r_bits, "F3_RGBA_NO_TEARING")
+        tape_after_rgba.drop()
+        let st_after_rgba = store.stats(id) ?? { assert(false); return }
+        assert_msg(st_after_rgba.slot_fast_runs == runs_before, "F3_RGBA_RUNS_UNCHANGED")
+        assert_msg(st_after_rgba.pending_dirty_mask == dirty_before && st_after_rgba.latched_dirty_mask == latched_before, "F3_RGBA_DIRTY_UNCHANGED")
+
+        // Valid sx + invalid sy must fail without tearing sx
+        let tr_err = store.apply_translate_slot_fast(
+            id,
+            sx_id,
+            invalid_slot,
+            99.0,
+            88.0,
+            SurfaceRect { x: 0.0, y: 0.0, w: 30.0, h: 10.0 },
+        )
+        assert_msg(tr_err.is_err(), "F3_TRANS_INVALID_SY_ERR")
+        let mut tape_after_tr = Bytes.with_capacity(256)
+        assert_msg(store.bake_retained_tape_into(id, mut tape_after_tr, 0.0, 0.0, None).is_ok(), "F3_BAKE_AFTER_TRANS")
+        assert_msg(read_first_translate_x_from_tape(tape_after_tr.as_slice()) == orig_tx_bits, "F3_TRANS_NO_TEARING")
+        tape_after_tr.drop()
+        let st_after_tr = store.stats(id) ?? { assert(false); return }
+        assert_msg(st_after_tr.slot_fast_runs == runs_before, "F3_TRANS_RUNS_UNCHANGED")
+        assert_msg(st_after_tr.pending_dirty_mask == dirty_before && st_after_tr.latched_dirty_mask == latched_before, "F3_TRANS_DIRTY_UNCHANGED")
+
+        // Sanity: valid calls still succeed
+        assert_msg(store.apply_rgba_slot_fast(id, sr_id, sg_id, sb_id, sa_id, 0x102030ff, SurfaceRect { x: 0.0, y: 0.0, w: 30.0, h: 10.0 }).is_ok(), "F3_RGBA_VALID_OK")
+        assert_msg(store.apply_translate_slot_fast(id, sx_id, sy_id, 50.0, 60.0, SurfaceRect { x: 0.0, y: 0.0, w: 30.0, h: 10.0 }).is_ok(), "F3_TRANS_VALID_OK")
+
+        let _ = store.unmount(id, write)
+        store.destroy_with_write(write)
+
+        // --- FINDING-6a: DrawnStageDeps deduplication (50x repeated reads == 1x bindings/nodes/owners/subs) ---
+        let bindings_base = write.active_bindings()
+        let nodes_base = write.active_nodes()
+        let owners_base = write.active_owners()
+        let sub_i_base = write.signal_subscriber_count(sig_i)
+        let sub_f_base = write.signal_subscriber_count(sig_f)
+        let sub_b_base = write.signal_subscriber_count(sig_b)
+        let sub_s_base = write.signal_subscriber_count(sig_s)
+
+        let mut c1 = DrawnComponentInstance[SlotTestProps, SlotTestDomain, SlotTestLayout].mount(
+            app,
+            page_scope,
+            write,
+            UiKey.Text("dedup-1"),
+            1,
+            SlotTestProps { sig_i: sig_i, sig_f: sig_f, sig_b: sig_b, sig_s: sig_s, ax_count: 0, read_repeats: 1 },
+            spec,
+        ) catch { assert(false); return }
+        let _ = c1.begin_frame_barrier(write, 1) catch { assert(false); return }
+        let _ = c1.run_paint(write) catch { assert(false); return }
+        let bindings_after_1x = write.active_bindings()
+        let nodes_after_1x = write.active_nodes()
+        let owners_after_1x = write.active_owners()
+        let sub_i_after_1x = write.signal_subscriber_count(sig_i)
+        let sub_f_after_1x = write.signal_subscriber_count(sig_f)
+        let sub_b_after_1x = write.signal_subscriber_count(sig_b)
+        let sub_s_after_1x = write.signal_subscriber_count(sig_s)
+
+        let d_bindings_1x = bindings_after_1x - bindings_base
+        let d_nodes_1x = nodes_after_1x - nodes_base
+        let d_owners_1x = owners_after_1x - owners_base
+        assert_msg(d_bindings_1x > 0 && d_nodes_1x > 0 && d_owners_1x > 0, "F6_DEDUP_1X_NONZERO")
+        assert_msg(sub_i_after_1x - sub_i_base == 1, "F6_DEDUP_1X_EXACT_SUB_I")
+        assert_msg(sub_f_after_1x - sub_f_base == 1, "F6_DEDUP_1X_EXACT_SUB_F")
+        assert_msg(sub_b_after_1x - sub_b_base == 1, "F6_DEDUP_1X_EXACT_SUB_B")
+        assert_msg(sub_s_after_1x - sub_s_base == 1, "F6_DEDUP_1X_EXACT_SUB_S")
+
+        let mut c50 = DrawnComponentInstance[SlotTestProps, SlotTestDomain, SlotTestLayout].mount(
+            app,
+            page_scope,
+            write,
+            UiKey.Text("dedup-50"),
+            2,
+            SlotTestProps { sig_i: sig_i, sig_f: sig_f, sig_b: sig_b, sig_s: sig_s, ax_count: 0, read_repeats: 50 },
+            spec,
+        ) catch { assert(false); return }
+        let _ = c50.begin_frame_barrier(write, 1) catch { assert(false); return }
+        let _ = c50.run_paint(write) catch { assert(false); return }
+        // Exact equality: 50x repeated reads per signal must allocate the exact same bindings, nodes,
+        // owners, and per-signal subscriber count (+1 each) as 1x reads.
+        assert_msg(write.active_bindings() - bindings_after_1x == d_bindings_1x, "F6_DEDUP_50X_EXACT_BINDINGS")
+        assert_msg(write.active_nodes() - nodes_after_1x == d_nodes_1x, "F6_DEDUP_50X_EXACT_NODES")
+        assert_msg(write.active_owners() - owners_after_1x == d_owners_1x, "F6_DEDUP_50X_EXACT_OWNERS")
+        assert_msg(write.signal_subscriber_count(sig_i) - sub_i_after_1x == 1, "F6_DEDUP_50X_EXACT_SUB_I")
+        assert_msg(write.signal_subscriber_count(sig_f) - sub_f_after_1x == 1, "F6_DEDUP_50X_EXACT_SUB_F")
+        assert_msg(write.signal_subscriber_count(sig_b) - sub_b_after_1x == 1, "F6_DEDUP_50X_EXACT_SUB_B")
+        assert_msg(write.signal_subscriber_count(sig_s) - sub_s_after_1x == 1, "F6_DEDUP_50X_EXACT_SUB_S")
+
+        // Verify updating sig_i still marks c50 dirty cleanly.
+        let _ = write.set_i64(sig_i, 99)
+        let d_next = c50.begin_frame_barrier(write, 2) catch { assert(false); return }
+        assert_msg((d_next & DRAWN_DIRTY_PAINT) != 0, "F6_DEDUP_SIGNAL_TRIGGERS_DIRTY")
+
+        let _ = c1.unmount(write)
+        c1.destroy_with_write(write)
+        let _ = c50.unmount(write)
+        c50.destroy_with_write(write)
+        assert_msg(write.active_bindings() == bindings_base, "F6_DEDUP_RECLAIM_BINDINGS")
+        assert_msg(write.active_nodes() == nodes_base, "F6_DEDUP_RECLAIM_NODES")
+        assert_msg(write.active_owners() == owners_base, "F6_DEDUP_RECLAIM_OWNERS")
+        assert_msg(write.signal_subscriber_count(sig_i) == sub_i_base, "F6_DEDUP_RECLAIM_SUB_I")
+        assert_msg(write.signal_subscriber_count(sig_f) == sub_f_base, "F6_DEDUP_RECLAIM_SUB_F")
+        assert_msg(write.signal_subscriber_count(sig_b) == sub_b_base, "F6_DEDUP_RECLAIM_SUB_B")
+        assert_msg(write.signal_subscriber_count(sig_s) == sub_s_base, "F6_DEDUP_RECLAIM_SUB_S")
+
+        // --- FINDING-6b: Balanced AX tree correctness across N = [0, 1, 7, 8, 9, 16, 64, 256] ---
+        let sizes: [8]i64 = [0, 1, 7, 8, 9, 16, 64, 256]
+        let mut si: i64 = 0
+        while si < 8 {
+            let n = sizes[si]
+            let mut ca = DrawnComponentInstance[SlotTestProps, SlotTestDomain, SlotTestLayout].mount(
+                app,
+                page_scope,
+                write,
+                UiKey.Text("ax-tree"),
+                builtin.lossy_to[u64](10 + si),
+                SlotTestProps { sig_i: sig_i, sig_f: sig_f, sig_b: sig_b, sig_s: sig_s, ax_count: n, read_repeats: 1 },
+                spec,
+            ) catch { assert(false); return }
+            let _ = ca.begin_frame_barrier(write, 1) catch { assert(false); return }
+            let got_n = ca.run_semantics(write) catch { assert(false); return }
+            assert_msg(got_n == n, "F6_AX_RUN_COUNT")
+            let ui_node = ca.to_ui_node(CanvasProps {}) catch { assert(false); return }
+            if let Some(vax) = ui_node.virtual_accessibility {
+                let items = vax()
+                assert_msg(items.len == n, "F6_AX_LEN_MATCH")
+                let mut k: i64 = 0
+                while k < n {
+                    let node = (items.at)(k)
+                    assert_msg(node.bounds_in_surface.x == builtin.to[f32](k), "F6_AX_X_EXACT")
+                    assert_msg(node.bounds_in_surface.y == builtin.to[f32](k * 10), "F6_AX_Y_EXACT")
+                    assert_msg(node.label == "item", "F6_AX_LABEL_EXACT")
+                    k = k + 1
+                }
+                // Out-of-bounds indices must return empty_ax
+                let oob_neg = (items.at)(-1)
+                let oob_end = (items.at)(n)
+                assert_msg(oob_neg.label == "" && oob_neg.bounds_in_surface.w == 0.0, "F6_AX_OOB_NEG")
+                assert_msg(oob_end.label == "" && oob_end.bounds_in_surface.w == 0.0, "F6_AX_OOB_END")
+            } else {
+                assert(false)
+            }
+            let _ = ca.unmount(write)
+            ca.destroy_with_write(write)
+            si = si + 1
+        }
+
+        slot_ids.destroy()
+        let _ = app.close(page_scope)
+        let _ = app.retire(page_scope)
+    })
+    graph.destroy()
+    let _ = app.close(app.root())
+    let _ = app.retire(app.root())
+    app.destroy()
+    }
+}
+
+// ============================================================================
+// FINDING-4: scroll_domain u32 boundary saturation & i64 clamping
+// ============================================================================
+fn verify_finding_4_scroll_domain_overflow() -> void {
+    let near_max: u32 = 4294967280 // 0xFFFFFFF0
+    let u32_max: u32 = 4294967295  // 0xFFFFFFFF
+    let big_rect = DamageRectPx { x: near_max, y: near_max, width: 64, height: 64 }
+    let other_rect = DamageRectPx { x: near_max + 4, y: near_max + 4, width: 64, height: 64 }
+
+    // 4a. clip_damage_rect near u32::MAX
+    let clipped = clip_damage_rect(big_rect, 0, 0, u32_max, u32_max)
+    assert_msg(clipped.is_some(), "F4_CLIP_SOME")
+    let cr = clipped ?? DamageRectPx {}
+    assert_msg(cr.x == near_max && cr.y == near_max && cr.width == 15 && cr.height == 15, "F4_CLIP_EXACT")
+
+    // 4b. intersect / touch near u32::MAX
+    assert_msg(damage_rects_intersect_or_touch(big_rect, other_rect), "F4_INTERSECT_TOUCH")
+    assert_msg(damage_rects_strictly_intersect(big_rect, other_rect), "F4_INTERSECT_STRICT")
+
+    // 4c. union_damage_rect saturates to u32::MAX without trapping
+    let uni = union_damage_rect(big_rect, DamageRectPx { x: 10, y: 20, width: 5, height: 5 })
+    assert_msg(uni.x == 10 && uni.y == 20 && uni.width == u32_max - 10 && uni.height == u32_max - 20, "F4_UNION_SAT")
+
+    // 4d. scroll_band_rect with pinned_header_px near u32::MAX
+    let dom_sat = IndependentScrollDomain.create(
+        1,
+        DamageRectPx { x: 0, y: near_max, width: 100, height: 64 },
+        near_max,
+        0,
+        1000,
+    )
+    let sat_band = dom_sat.scroll_band_rect()
+    assert_msg(sat_band.y == u32_max && sat_band.height == 0, "F4_BAND_SAT_ZERO_H")
+    dom_sat.destroy()
+
+    // 4e. plan_scroll_frame with large coordinates (in_band.y > i32::MAX) + overflowing pre_scroll_dirty
+    let high_y: u32 = 2147483904 // 0x80000100 (> i32::MAX)
+    let surface_w: u32 = 800
+    let surface_h: u32 = high_y + 200
+    let dom_hi = IndependentScrollDomain.create(
+        2,
+        DamageRectPx { x: 0, y: high_y, width: surface_w, height: 200 },
+        0,
+        0,
+        2000,
+    )
+    let caps = SurfaceBackendCaps {
+        partial_present: true,
+        ring_scroll: true,
+    }
+    let pre_dirty: [2]DamageRectPx = [
+        DamageRectPx { x: 10, y: high_y + 50, width: 40, height: 30 },
+        DamageRectPx { x: 0, y: near_max, width: 64, height: 64 },
+    ]
+    let empty_occ: [0]DamageRectPx = []
+    let plan = dom_hi.plan_scroll_frame(
+        20,
+        surface_w,
+        surface_h,
+        caps,
+        FullRepaintReason.None,
+        pre_dirty[0..2],
+        empty_occ[0..0],
+        8,
+    )
+    assert_msg(plan.mode == ScrollPlanMode.RingBlitExposedStrip, "F4_HIGH_Y_RING_BLIT")
+    assert_msg(plan.applied_delta_px == 20, "F4_HIGH_Y_DELTA")
+    assert_msg(plan.damage_rects.len() == 2, "F4_HIGH_Y_RECT_COUNT")
+    let shifted = plan.damage_rects.index_get(1)
+    assert_msg(shifted.x == 10 && shifted.y == high_y + 30 && shifted.width == 40 && shifted.height == 30, "F4_HIGH_Y_SHIFTED_EXACT")
+    plan.destroy()
+    dom_hi.destroy()
+}
+
+// ============================================================================
+// FINDING-5: convert_ime_candidate_once finite & overflow guards
+// ============================================================================
+fn verify_finding_5_ime_candidate_finite_guards() -> void {
+    let z_f: f32 = 0.0
+    let one_f: f32 = 1.0
+    let neg_f: f32 = -1.0
+    let nan_f: f32 = z_f / z_f
+    let inf_f: f32 = one_f / z_f
+    let ninf_f: f32 = neg_f / z_f
+
+    // Non-finite scale
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 10.0, logical_y: 20.0, logical_w: 5.0, logical_h: 16.0, scale: nan_f, converted: false }).is_none(), "F5_SCALE_NAN")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 10.0, logical_y: 20.0, logical_w: 5.0, logical_h: 16.0, scale: inf_f, converted: false }).is_none(), "F5_SCALE_INF")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 10.0, logical_y: 20.0, logical_w: 5.0, logical_h: 16.0, scale: ninf_f, converted: false }).is_none(), "F5_SCALE_NINF")
+
+    // Non-finite coordinates/extents
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: nan_f, logical_y: 0.0, logical_w: 1.0, logical_h: 1.0, scale: 2.0, converted: false }).is_none(), "F5_X_NAN")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: inf_f, logical_y: 0.0, logical_w: 1.0, logical_h: 1.0, scale: 2.0, converted: false }).is_none(), "F5_X_INF")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: ninf_f, logical_w: 1.0, logical_h: 1.0, scale: 2.0, converted: false }).is_none(), "F5_Y_NINF")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: 0.0, logical_w: inf_f, logical_h: 1.0, scale: 2.0, converted: false }).is_none(), "F5_W_INF")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: 0.0, logical_w: 1.0, logical_h: nan_f, scale: 2.0, converted: false }).is_none(), "F5_H_NAN")
+
+    // Finite inputs whose product overflows f32 to +/-Inf
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 1.0e30, logical_y: 0.0, logical_w: 1.0, logical_h: 1.0, scale: 1.0e10, converted: false }).is_none(), "F5_X_OVERFLOW")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: -1.0e30, logical_w: 1.0, logical_h: 1.0, scale: 1.0e10, converted: false }).is_none(), "F5_Y_OVERFLOW")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: 0.0, logical_w: 1.0e30, logical_h: 1.0, scale: 1.0e10, converted: false }).is_none(), "F5_W_OVERFLOW")
+    assert_msg(convert_ime_candidate_once(ImeCandidateAnchor { logical_x: 0.0, logical_y: 0.0, logical_w: 1.0, logical_h: 1.0e30, scale: 1.0e10, converted: false }).is_none(), "F5_H_OVERFLOW")
+
+    // Valid finite input still converts exactly once
+    let ok = convert_ime_candidate_once(ImeCandidateAnchor {
+        logical_x: 12.5,
+        logical_y: 25.0,
+        logical_w: 2.0,
+        logical_h: 18.0,
+        scale: 2.0,
+        converted: false,
+    })
+    assert_msg(ok.is_some(), "F5_VALID_SOME")
+    let out = ok ?? ImeCandidateAnchor {}
+    assert_msg(is_finite_f32(out.logical_x) && out.logical_x == 25.0 && out.logical_y == 50.0 && out.logical_w == 4.0 && out.logical_h == 36.0 && out.converted, "F5_VALID_EXACT")
+    assert_msg(convert_ime_candidate_once(out).is_none(), "F5_NO_DOUBLE_CONVERT")
+}
+
+@io
+fn main() -> void {
+    verify_finding_1_retained_recording_concurrency()
+    verify_finding_2_flat_flex_tree()
+    verify_finding_3_and_6_drawn_component()
+    verify_finding_4_scroll_domain_overflow()
+    verify_finding_5_ime_candidate_finite_guards()
+    println("w17_scene_layout_scroll_events_view PASS")
+}
+
+@test("W17 FINDING-1 RetainedRecordingArena concurrency")
+@io
+fn test_w17_f1() -> void {
+    verify_finding_1_retained_recording_concurrency()
+}
+
+@test("W17 FINDING-2 FlatFlexTree gap, parent_id, and error recovery")
+fn test_w17_f2() -> void {
+    verify_finding_2_flat_flex_tree()
+}
+
+@test("W17 FINDING-3 and FINDING-6 DrawnComponent slot_fast, dep dedup, and AX tree")
+@io
+fn test_w17_f3_f6() -> void {
+    verify_finding_3_and_6_drawn_component()
+}
+
+@test("W17 FINDING-4 scroll_domain u32 saturation and i64 clamp")
+fn test_w17_f4() -> void {
+    verify_finding_4_scroll_domain_overflow()
+}
+
+@test("W17 FINDING-5 IME candidate finite and overflow guards")
+fn test_w17_f5() -> void {
+    verify_finding_5_ime_candidate_finite_guards()
+}
