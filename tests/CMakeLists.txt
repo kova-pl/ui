@@ -245,7 +245,11 @@ set_tests_properties(kova_win32_host_contract_tests PROPERTIES
 # across code generation units for this diagnostics entry point.
 add_test(NAME kova_reactive_telemetry_diagnostics COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_reactive_telemetry_diagnostics.kova" ${kova_ui_pal_link_args})
-set_tests_properties(kova_reactive_telemetry_diagnostics PROPERTIES
+add_test(NAME kova_observe_r18d_telemetry COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_observe_r18d_telemetry.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_observe_destroy_alias COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_observe_destroy_alias.kova" ${kova_ui_pal_link_args})
+set_tests_properties(kova_reactive_telemetry_diagnostics kova_observe_r18d_telemetry kova_observe_destroy_alias PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180 ENVIRONMENT "KOVA_CGU_COUNT=1")
 add_test(NAME kova_hybrid_component_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_hybrid.kova" ${kova_ui_pal_link_args})
