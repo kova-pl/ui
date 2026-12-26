@@ -1529,3 +1529,158 @@ test("reparenting a connected canvas whose data-kova-wgsl was stripped tears dow
     },
   )
 })
+
+test("createCustomShaderLayer.renderIntoPass refuses draws after destroy() or resetSharedGpuDevice()", async () => {
+  const mod = await import("../../web/runtime/kova-ui-shader.mjs?case=custom-layer-guard")
+  const makeMockDevice = () => {
+    const counts = { writeBuffer: 0, setPipeline: 0, setBindGroup: 0, draw: 0, destroyed: 0 }
+    const device = {
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBuffer: ({ size }) => ({ size, destroy() { counts.destroyed++ } }),
+      createBindGroup: () => ({}),
+      queue: {
+        writeBuffer() { counts.writeBuffer++ },
+      },
+    }
+    const pass = {
+      setScissorRect() {},
+      setPipeline() { counts.setPipeline++ },
+      setBindGroup() { counts.setBindGroup++ },
+      draw() { counts.draw++ },
+    }
+    return { device, pass, counts }
+  }
+
+  // (1) After layer.destroy()
+  const a = makeMockDevice()
+  const layerA = await mod.createCustomShaderLayer(a.device, "bgra8unorm", "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }")
+  assert.equal(layerA.renderIntoPass(a.pass, 100, 50, 1.0, 2), true)
+  assert.equal(a.counts.writeBuffer, 1)
+  assert.equal(a.counts.draw, 1)
+  layerA.destroy()
+  assert.equal(a.counts.destroyed, 1)
+  assert.equal(layerA.renderIntoPass(a.pass, 100, 50, 2.0, 2), false)
+  assert.equal(a.counts.writeBuffer, 1)
+  assert.equal(a.counts.setPipeline, 1)
+  assert.equal(a.counts.setBindGroup, 1)
+  assert.equal(a.counts.draw, 1)
+
+  // (2) After resetSharedGpuDevice(device)
+  const b = makeMockDevice()
+  const layerB = await mod.createCustomShaderLayer(b.device, "bgra8unorm", "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }")
+  mod.resetSharedGpuDevice(b.device)
+  assert.equal(layerB.renderIntoPass(b.pass, 100, 50, 1.0, 2), false)
+  assert.equal(b.counts.writeBuffer, 0)
+  assert.equal(b.counts.setPipeline, 0)
+  assert.equal(b.counts.setBindGroup, 0)
+  assert.equal(b.counts.draw, 0)
+})
+
+test("ShaderView render() batches all DOM reads before writes across multiple layers and reuses builtin Float32Array", async () => {
+  const events = []
+  const writeSnapshots = []
+  const writeBufferRefs = new Set()
+
+  const makeTrackedCanvas = (id, radiusPx) => {
+    const parent = { __radius: `${radiusPx}px`, __id: id }
+    let clipPathVal = ""
+    let wVal = 0
+    let hVal = 0
+    const style = {
+      get clipPath() { return clipPathVal },
+      set clipPath(v) { events.push(`W:clipPath:${id}`); clipPathVal = v },
+    }
+    const attrs = new Map([["data-kova-wgsl", "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }"]])
+    return {
+      isConnected: true,
+      parentElement: parent,
+      style,
+      dataset: { kovaWgsl: "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }", kovaUniforms: "" },
+      get width() { return wVal },
+      set width(v) { events.push(`W:width:${id}`); wVal = v },
+      get height() { return hVal },
+      set height(v) { events.push(`W:height:${id}`); hVal = v },
+      checkVisibility() { events.push(`R:checkVisibility:${id}`); return true },
+      matches: s => s === "canvas[data-kova-wgsl]" && attrs.has("data-kova-wgsl"),
+      hasAttribute: k => attrs.has(k),
+      removeAttribute: k => attrs.delete(k),
+      getContext: () => ({
+        configure() {},
+        unconfigure() {},
+        getCurrentTexture: () => ({ createView: () => ({}) }),
+      }),
+    }
+  }
+
+  const c1 = makeTrackedCanvas("L1", 8)
+  const c2 = makeTrackedCanvas("L2", 12)
+  const c3 = makeTrackedCanvas("L3", 16)
+
+  const device = {
+    limits: { maxTextureDimension2D: 4096 },
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipelineAsync: async () => ({}),
+    createBuffer: ({ size }) => ({ size, destroy() {} }),
+    createBindGroup: () => ({}),
+    queue: {
+      writeBuffer(_buf, _off, data) {
+        writeBufferRefs.add(data)
+        writeSnapshots.push(Array.from(data))
+      },
+      submit() {},
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
+      finish: () => ({}),
+    }),
+  }
+
+  await withIsolatedShaderEnv(
+    [c1, c2, c3],
+    async () => device,
+    async env => {
+      globalThis.getComputedStyle = el => {
+        events.push(`R:getComputedStyle:${el.__id}`)
+        return { borderTopLeftRadius: el.__radius }
+      }
+      await import("../../web/runtime/kova-ui-shader.mjs?case=read-write-batch-reuse")
+      env.showAll([c1, c2, c3])
+      // Frame 1 prepares pipelines
+      await env.stepFrame(16)
+      events.length = 0
+      writeSnapshots.length = 0
+      writeBufferRefs.clear()
+
+      // Change parent radii & resize all 3 layers before Frame 2 to trigger both clipPath and canvas.width writes
+      c1.parentElement.__radius = "10px"
+      c2.parentElement.__radius = "14px"
+      c3.parentElement.__radius = "18px"
+      env.ro.callback([
+        { target: c1, contentRect: { width: 120, height: 60 } },
+        { target: c2, contentRect: { width: 140, height: 70 } },
+        { target: c3, contentRect: { width: 160, height: 80 } },
+      ])
+      await env.stepFrame(1000)
+
+      const firstWriteIdx = events.findIndex(e => e.startsWith("W:"))
+      const lastReadIdx = events.findLastIndex(e => e.startsWith("R:"))
+      assert.ok(firstWriteIdx > 0, "expected DOM writes in frame 2")
+      assert.ok(lastReadIdx >= 0, "expected DOM reads in frame 2")
+      assert.ok(lastReadIdx < firstWriteIdx, `all reads must precede all writes, got: ${events.join(", ")}`)
+
+      // Builtin Float32Array must be reused across all 3 layers (single allocation) with exact per-layer contents
+      assert.equal(writeBufferRefs.size, 1, "builtin Float32Array must be reused across all draws")
+      assert.deepEqual(writeSnapshots, [
+        [120, 60, 1, 1],
+        [140, 70, 1, 1],
+        [160, 80, 1, 1],
+      ])
+    },
+  )
+})

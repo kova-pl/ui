@@ -313,3 +313,99 @@ test("malformed, truncated, non-finite, and unbalanced RTP2 tapes fail closed wi
   badAlpha.pushOpacity(1.25); badAlpha.popOpacity()
   assert.throws(() => decodeRtp2Tape(badAlpha.build()), /invalid opacity/)
 })
+
+test("PushOpacity pooling reuses OffscreenCanvas, short-circuits opacity >= 1, evicts on resize, and stays clean on throw", () => {
+  let constructions = 0
+  const constructed = []
+  let shouldThrow = false
+
+  const makeMockCtx = (canvas) => {
+    const ctx = {
+      canvas,
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      saveDepth: 0,
+      clearCount: 0,
+      save() { this.saveDepth++ },
+      restore() { this.saveDepth-- },
+      setTransform() {},
+      clearRect() { this.clearCount++ },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      clip() {},
+      fillRect() {
+        if (shouldThrow) throw new Error("boom mid-layer")
+      },
+      strokeRect() {},
+      fill() {},
+      stroke() {},
+      fillText() {},
+      drawImage() {},
+      getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } },
+    }
+    return ctx
+  }
+
+  class MockOffscreenCanvas {
+    constructor(w, h) {
+      constructions++
+      this.width = w
+      this.height = h
+      this._ctx = makeMockCtx(this)
+      constructed.push(this)
+    }
+    getContext() { return this._ctx }
+  }
+
+  const env = { OffscreenCanvas: MockOffscreenCanvas }
+  const rootCanvas = { width: 320, height: 240 }
+  const rootCtx = makeMockCtx(rootCanvas)
+
+  // (1) PushOpacity(1.0) short-circuits with 0 OffscreenCanvas allocations
+  const noopTape = new TapeBuilder()
+  noopTape.pushOpacity(1.0)
+  noopTape.fillRect(0, 0, 10, 10, 0xffffffff, 0)
+  noopTape.popOpacity()
+  executeRtp2Tape(rootCtx, noopTape.build(), env)
+  assert.equal(constructions, 0)
+
+  // (2) 120 frames with 4 nested PushOpacity(0.5) layers constructs <= 4 canvases and clears before reuse
+  const nestedTape = new TapeBuilder()
+  for (let i = 0; i < 4; i++) nestedTape.pushOpacity(0.5)
+  nestedTape.fillRect(10, 10, 20, 20, 0x336699ff, 0)
+  for (let i = 0; i < 4; i++) nestedTape.popOpacity()
+  const nestedBytes = nestedTape.build()
+  for (let f = 0; f < 120; f++) {
+    executeRtp2Tape(rootCtx, nestedBytes, env)
+  }
+  assert.equal(constructions, 4)
+  for (const off of constructed) {
+    assert.equal(off._ctx.saveDepth, 0, "pooled offscreen save stack must stay balanced")
+    assert.equal(off._ctx.clearCount, 120, "pooled offscreen must clearRect on every reuse")
+  }
+
+  // (3) Mid-frame exception inside PushOpacity restores save stack and keeps pool clean
+  shouldThrow = true
+  assert.throws(() => executeRtp2Tape(rootCtx, nestedBytes, env), /boom mid-layer/)
+  shouldThrow = false
+  assert.equal(rootCtx.saveDepth, 0)
+  for (const off of constructed) {
+    assert.equal(off._ctx.saveDepth, 0, "finally must restore offscreen save stack on throw")
+  }
+  executeRtp2Tape(rootCtx, nestedBytes, env)
+  assert.equal(constructions, 4, "pool remains reusable after exception")
+
+  // (4) Resize evicts old pooled canvases by setting width = height = 0
+  rootCanvas.width = 640
+  rootCanvas.height = 480
+  executeRtp2Tape(rootCtx, nestedBytes, env)
+  assert.equal(constructions, 8)
+  for (let i = 0; i < 4; i++) {
+    assert.equal(constructed[i].width, 0)
+    assert.equal(constructed[i].height, 0)
+  }
+})
