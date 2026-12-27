@@ -1,0 +1,495 @@
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.damage.{compute_initial_tape_damage_slice}
+import x.infra.render.hit_test.{tape_is_point_in_path_slice, tape_is_point_in_stroke_slice}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_CUBIC_TO,
+    OP_FILL,
+    OP_MOVE_TO,
+    OP_RECT,
+    OP_SCALE,
+    OP_TRANSFORM,
+    OP_TRANSLATE,
+    TapeRect,
+    encode_literal_word,
+    tape_emit_op,
+}
+import x.infra.text.unicode_grapheme.{GraphemeStream}
+import x.ui.{FontInstance, FontSpec, Role, SurfaceRect}
+import x.ui.behaviors.focus.{TextRange}
+import x.ui.behaviors.text_input.{TextPoint}
+import x.ui.canvas.{
+    BitmapHandle,
+    Canvas,
+    CanvasColor,
+    CanvasError,
+    CanvasFont,
+    CanvasImageFormat,
+    CanvasValue,
+    FillRule,
+    OffscreenCanvas,
+    Path2D,
+    bitmap_dims_byte_len,
+}
+import x.ui.effects.{io}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.paint.{PaintError, PathBuilder, PathFillRule}
+import x.ui.paragraph_shaper.{
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    ParagraphShapeError,
+    PureParagraph,
+    PureParagraphCache,
+    PureParagraphCacheTier,
+    PureTextBackend,
+    compute_pure_box_aware_ime_geometry,
+}
+import x.ui.text_mapping.{
+    FullTextSemanticDoc,
+    MappedImeEditorBuffer,
+    SemanticDocBlock,
+    SemanticDocRange,
+}
+import x.ui.text_shaper.{TextShaper}
+
+fn pos_inf_f32() -> f32 {
+    return builtin.bitcast[f32](0x7f800000 as u32)
+}
+
+fn nan_f32() -> f32 {
+    return builtin.bitcast[f32](0x7fc00000 as u32)
+}
+
+fn is_canvas_backend_err[T](r: Result[T, CanvasError]) -> bool {
+    return match r {
+        .Err(e) => match e { .Backend => true, _ => false },
+        .Ok(_) => false,
+    }
+}
+
+fn is_para_invalid_width(r: Result[PureParagraph, ParagraphShapeError]) -> bool {
+    return match r {
+        .Err(e) => match e { .InvalidWidth => true },
+        .Ok(_) => false,
+    }
+}
+
+fn is_paint_invalid_path[T](r: Result[T, PaintError]) -> bool {
+    return match r {
+        .Err(e) => match e { .InvalidPath => true, _ => false },
+        .Ok(_) => false,
+    }
+}
+
+@test
+@io
+fn test_finding2_canvas_lifecycle_and_bitmap_overflow() -> void {
+    // 1. Bitmap dimension overflow & zero guards
+    assert(bitmap_dims_byte_len(0, 10).is_none())
+    assert(bitmap_dims_byte_len(10, 0).is_none())
+    assert(bitmap_dims_byte_len(0x80000000, 4).is_none())
+    assert(bitmap_dims_byte_len(0xffffffff, 0xffffffff).is_none())
+    let ok_nb = bitmap_dims_byte_len(16, 16) ?? { assert(false); 0 }
+    assert(ok_nb == 1024)
+
+    // 2. Produce a valid encoded PNG via OffscreenCanvas, then test OffscreenCanvas post-destroy
+    let oc = OffscreenCanvas.create(8, 8) catch { assert(false); return }
+    let octx = oc.context()
+    octx.begin_path()
+    octx.rect(CanvasValue.literal(0.0), CanvasValue.literal(0.0), CanvasValue.literal(8.0), CanvasValue.literal(8.0))
+    octx.set_fill_color(CanvasColor {
+        r: CanvasValue.literal(1.0),
+        g: CanvasValue.literal(0.0),
+        b: CanvasValue.literal(0.0),
+        a: CanvasValue.literal(1.0),
+    })
+    octx.fill(FillRule.NonZero)
+    let req = oc.export_image(CanvasImageFormat.PNG) catch { assert(false); return }
+    let png_opt = req.poll() catch { assert(false); return }
+    let png_bytes = png_opt ?? { assert(false); return }
+
+    // Destroy OffscreenCanvas twice & verify post-destroy calls fail cleanly without UAF
+    oc.destroy()
+    oc.destroy()
+    assert(is_canvas_backend_err(oc.probe_far_corner(0xff0000ff)))
+    assert(is_canvas_backend_err(oc.export_image(CanvasImageFormat.PNG)))
+    octx.reset()
+    assert(!octx.is_point_in_path(4.0, 4.0, FillRule.NonZero))
+    assert(!octx.is_point_in_stroke(4.0, 4.0))
+
+    // 3. Canvas destroyed first -> ctx methods safe no-op / Err(Backend) / None / false
+    let c1 = Canvas.create(32, 32) catch { assert(false); return }
+    let ctx1 = c1.context()
+    c1.destroy()
+    c1.destroy()
+    ctx1.reset()
+    ctx1.begin_path()
+    ctx1.rect(CanvasValue.literal(0.0), CanvasValue.literal(0.0), CanvasValue.literal(10.0), CanvasValue.literal(10.0))
+    ctx1.fill(FillRule.NonZero)
+    assert(is_canvas_backend_err(c1.resize(16, 16)))
+    assert(is_canvas_backend_err(c1.repaint()))
+    assert(c1.pixel_at(0, 0).is_none())
+    assert(is_canvas_backend_err(c1.tape_bytes_copy()))
+    assert(is_canvas_backend_err(ctx1.draw_text(
+        "hi",
+        CanvasValue.literal(0.0),
+        CanvasValue.literal(10.0),
+        CanvasFont { family: "Helvetica", size: CanvasValue.literal(12.0), tabular_nums: false },
+    )))
+    assert(is_canvas_backend_err(ctx1.measure_text(
+        "hi",
+        CanvasFont { family: "Helvetica", size: CanvasValue.literal(12.0), tabular_nums: false },
+    )))
+    assert(!ctx1.is_point_in_path(1.0, 1.0, FillRule.NonZero))
+    assert(!ctx1.is_point_in_stroke(1.0, 1.0))
+
+    // 4. Bidirectional Path2D <-> Canvas destruction & double destroy
+    let c2 = Canvas.create(32, 32) catch { assert(false); return }
+    let ctx2 = c2.context()
+    let p_a = Path2D.from_svg("M0 0 L10 10") catch { assert(false); return }
+    p_a.destroy()
+    p_a.destroy()
+    ctx2.append_path(p_a)
+    let p_b = Path2D.from_svg("M0 0 L10 10") catch { assert(false); return }
+    c2.destroy()
+    ctx2.append_path(p_b)
+    p_b.destroy()
+    p_b.destroy()
+
+    // 5. Bidirectional BitmapHandle <-> Canvas destruction & double destroy
+    let c3 = Canvas.create(32, 32) catch { assert(false); return }
+    let ctx3 = c3.context()
+    let bmp_a = BitmapHandle.decode_slice(png_bytes.as_slice()) catch { assert(false); return }
+    bmp_a.destroy()
+    bmp_a.destroy()
+    assert(is_canvas_backend_err(ctx3.draw_bitmap(
+        bmp_a,
+        CanvasValue.literal(0.0), CanvasValue.literal(0.0),
+        CanvasValue.literal(8.0), CanvasValue.literal(8.0),
+    )))
+    let bmp_b = BitmapHandle.decode_slice(png_bytes.as_slice()) catch { assert(false); return }
+    c3.destroy()
+    assert(is_canvas_backend_err(ctx3.draw_bitmap(
+        bmp_b,
+        CanvasValue.literal(0.0), CanvasValue.literal(0.0),
+        CanvasValue.literal(8.0), CanvasValue.literal(8.0),
+    )))
+    bmp_b.destroy()
+    bmp_b.destroy()
+}
+
+@test
+@io
+fn test_finding3_text_pipeline_double_destroy_and_bidirectional_ime() -> void {
+    // 1. FullTextSemanticDoc double destroy & post-destroy queries
+    let doc = FullTextSemanticDoc.create(400.0)
+    doc.push_block(SemanticDocBlock {
+        block_id: 1,
+        role: Role.Heading,
+        heading_level: Some(1),
+        logical_text: "Hello world",
+        estimated_y: 0.0,
+        estimated_h: 24.0,
+        mounted_in_viewport: true,
+    })
+    assert(doc.block_count() == 1)
+    doc.destroy()
+    doc.destroy()
+    assert(doc.block_count() == 0)
+    doc.push_block(SemanticDocBlock {
+        block_id: 2,
+        role: Role.Paragraph,
+        heading_level: None,
+        logical_text: "ignored",
+        estimated_y: 24.0,
+        estimated_h: 20.0,
+        mounted_in_viewport: false,
+    })
+    assert(doc.read_logical_range(SemanticDocRange { start_block: 0, start_utf8: 0, end_block: 0, end_utf8: 5 }) == "")
+    assert(doc.next_heading(-1, 1, 6).is_none())
+    assert(doc.prev_heading(1, 1, 6).is_none())
+    assert(doc.next_word_in_block(0, 0).is_none())
+
+    // 2. MappedImeEditorBuffer: Order A (buf destroyed first -> invoke IME surface callbacks -> destroy cache)
+    let cache_a = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+    let buf_a = MappedImeEditorBuffer.create(cache_a, "**hi** there", 300.0)
+    let surf_a = buf_a.as_text_input_surface()
+    buf_a.destroy()
+    buf_a.destroy()
+    (surf_a.replace_text)(None, "x")
+    (surf_a.set_marked_text)(None, "pre", TextRange { start: 0, end: 3 })
+    (surf_a.unmark_text)()
+    (surf_a.insert_newline)()
+    (surf_a.delete_backward)()
+    (surf_a.delete_forward)()
+    let sel_a = (surf_a.selection)()
+    assert(sel_a.anchor == 0 && sel_a.focus == 0)
+    assert((surf_a.marked_range)().is_none())
+    assert((surf_a.text_for_range)(TextRange { start: 0, end: 2 }) == "")
+    assert((surf_a.bounds_for_range)(TextRange { start: 0, end: 2 }).is_none())
+    assert((surf_a.character_index_at)(TextPoint { x: 4.0, y: 4.0 }).is_none())
+    cache_a.destroy()
+    cache_a.destroy()
+
+    // 3. MappedImeEditorBuffer: Order B (cache destroyed first -> bounds_for_range/character_index_at -> destroy buf)
+    let cache_b = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+    let buf_b = MappedImeEditorBuffer.create(cache_b, "**hi** there", 300.0)
+    let surf_b = buf_b.as_text_input_surface()
+    cache_b.destroy()
+    cache_b.destroy()
+    assert((surf_b.bounds_for_range)(TextRange { start: 0, end: 2 }).is_none())
+    assert((surf_b.character_index_at)(TextPoint { x: 4.0, y: 4.0 }).is_none())
+    buf_b.destroy()
+    buf_b.destroy()
+
+    // 4. TextShaper & GraphemeStream double destroy & post-destroy calls
+    let font = FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: Vec[String].new(),
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: false,
+    })
+    let shaper = TextShaper.create_default(font)
+    shaper.destroy()
+    shaper.destroy()
+    let empty_runs = shaper.shape_line("hello")
+    assert(empty_runs.len() == 0)
+    empty_runs.drop()
+    assert(shaper.fast_path_calls() == 0)
+    assert(shaper.slow_path_calls() == 0)
+    assert(shaper.degraded_complex_runs() == 0)
+    font.destroy()
+
+    let gs = GraphemeStream.create()
+    gs.destroy()
+    gs.destroy()
+    let mut out_clusters = Vec[String].new()
+    gs.push_chunk("abc", mut out_clusters)
+    gs.finish(mut out_clusters)
+    assert(out_clusters.len() == 0)
+    out_clusters.drop()
+}
+
+@test
+@io
+fn test_finding4_damage_floor_overflow_and_hit_test_finiteness() -> void {
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    let empty_slots: [0]f32 = []
+    let fill_nz: [1]u64 = [encode_literal_word(0.0)]
+
+    // 1. damage.kova: OP_RECT(0, 0, 3.0e9, 100) must cover full [0, 0, 100, 100]
+    let mut t1 = Bytes.new()
+    let r1: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(3000000000.0), encode_literal_word(100.0),
+    ]
+    assert(tape_emit_op(mut t1, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut t1, OP_RECT, r1[0..4]).is_ok())
+    assert(tape_emit_op(mut t1, OP_FILL, fill_nz[0..1]).is_ok())
+    let d1 = compute_initial_tape_damage_slice(t1.as_slice(), empty_slots[0..0], vp) catch { assert(false); return }
+    assert(d1.len() == 1)
+    let dr1 = d1.index_get(0)
+    assert(dr1.x == 0.0 && dr1.y == 0.0 && dr1.w == 100.0 && dr1.h == 100.0)
+    d1.drop()
+
+    // 2. damage.kova: OP_SCALE(1e8, 1.0) + OP_RECT(0, 0, 100, 100) -> [0, 0, 100, 100]
+    let mut t2 = Bytes.new()
+    let sc2: [2]u64 = [encode_literal_word(100000000.0), encode_literal_word(1.0)]
+    let r2: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(100.0), encode_literal_word(100.0),
+    ]
+    assert(tape_emit_op(mut t2, OP_SCALE, sc2[0..2]).is_ok())
+    assert(tape_emit_op(mut t2, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut t2, OP_RECT, r2[0..4]).is_ok())
+    assert(tape_emit_op(mut t2, OP_FILL, fill_nz[0..1]).is_ok())
+    let d2 = compute_initial_tape_damage_slice(t2.as_slice(), empty_slots[0..0], vp) catch { assert(false); return }
+    assert(d2.len() == 1)
+    let dr2 = d2.index_get(0)
+    assert(dr2.x == 0.0 && dr2.y == 0.0 && dr2.w == 100.0 && dr2.h == 100.0)
+    d2.drop()
+
+    // 3. damage.kova: NaN transform/coords conservatively emit clip viewport
+    let mut t3 = Bytes.new()
+    let tr_nan: [2]u64 = [encode_literal_word(nan_f32()), encode_literal_word(0.0)]
+    let r3: [4]u64 = [
+        encode_literal_word(0.0), encode_literal_word(0.0),
+        encode_literal_word(10.0), encode_literal_word(10.0),
+    ]
+    assert(tape_emit_op(mut t3, OP_TRANSLATE, tr_nan[0..2]).is_ok())
+    assert(tape_emit_op(mut t3, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut t3, OP_RECT, r3[0..4]).is_ok())
+    assert(tape_emit_op(mut t3, OP_FILL, fill_nz[0..1]).is_ok())
+    let d3 = compute_initial_tape_damage_slice(t3.as_slice(), empty_slots[0..0], vp) catch { assert(false); return }
+    assert(d3.len() == 1)
+    let dr3 = d3.index_get(0)
+    assert(dr3.x == 0.0 && dr3.y == 0.0 && dr3.w == 100.0 && dr3.h == 100.0)
+    d3.drop()
+
+    // 4. hit_test.kova: OP_SCALE(1e20, 1e20) x2 matrix overflow
+    let mut h1 = Bytes.new()
+    let sc_huge: [2]u64 = [encode_literal_word(1.0e20), encode_literal_word(1.0e20)]
+    assert(tape_emit_op(mut h1, OP_SCALE, sc_huge[0..2]).is_ok())
+    assert(tape_emit_op(mut h1, OP_SCALE, sc_huge[0..2]).is_ok())
+    assert(tape_emit_op(mut h1, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut h1, OP_RECT, r3[0..4]).is_ok())
+    assert(!tape_is_point_in_path_slice(h1.as_slice(), 5.0, 5.0, false, empty_slots[0..0]))
+    assert(!tape_is_point_in_stroke_slice(h1.as_slice(), 5.0, 5.0, empty_slots[0..0]))
+
+    // 5. hit_test.kova: OP_TRANSLATE(NaN, 0)
+    let mut h2 = Bytes.new()
+    assert(tape_emit_op(mut h2, OP_TRANSLATE, tr_nan[0..2]).is_ok())
+    assert(tape_emit_op(mut h2, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut h2, OP_RECT, r3[0..4]).is_ok())
+    assert(!tape_is_point_in_path_slice(h2.as_slice(), 5.0, 5.0, false, empty_slots[0..0]))
+    assert(!tape_is_point_in_stroke_slice(h2.as_slice(), 5.0, 5.0, empty_slots[0..0]))
+
+    // 6. hit_test.kova: OP_TRANSFORM with +Inf
+    let mut h3 = Bytes.new()
+    let xf_inf: [6]u64 = [
+        encode_literal_word(1.0), encode_literal_word(0.0),
+        encode_literal_word(0.0), encode_literal_word(1.0),
+        encode_literal_word(pos_inf_f32()), encode_literal_word(0.0),
+    ]
+    assert(tape_emit_op(mut h3, OP_TRANSFORM, xf_inf[0..6]).is_ok())
+    assert(tape_emit_op(mut h3, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut h3, OP_RECT, r3[0..4]).is_ok())
+    assert(!tape_is_point_in_path_slice(h3.as_slice(), 5.0, 5.0, false, empty_slots[0..0]))
+    assert(!tape_is_point_in_stroke_slice(h3.as_slice(), 5.0, 5.0, empty_slots[0..0]))
+
+    // 7. hit_test.kova: OP_RECT with NaN & OP_CUBIC_TO with +Inf
+    let mut h4 = Bytes.new()
+    let r_nan: [4]u64 = [
+        encode_literal_word(nan_f32()), encode_literal_word(0.0),
+        encode_literal_word(10.0), encode_literal_word(10.0),
+    ]
+    assert(tape_emit_op(mut h4, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut h4, OP_RECT, r_nan[0..4]).is_ok())
+    assert(!tape_is_point_in_path_slice(h4.as_slice(), 5.0, 5.0, false, empty_slots[0..0]))
+    assert(!tape_is_point_in_stroke_slice(h4.as_slice(), 5.0, 5.0, empty_slots[0..0]))
+
+    let mut h5 = Bytes.new()
+    let mv: [2]u64 = [encode_literal_word(0.0), encode_literal_word(0.0)]
+    let cb_inf: [6]u64 = [
+        encode_literal_word(1.0), encode_literal_word(2.0),
+        encode_literal_word(pos_inf_f32()), encode_literal_word(4.0),
+        encode_literal_word(10.0), encode_literal_word(10.0),
+    ]
+    assert(tape_emit_op(mut h5, OP_BEGIN_PATH, []).is_ok())
+    assert(tape_emit_op(mut h5, OP_MOVE_TO, mv[0..2]).is_ok())
+    assert(tape_emit_op(mut h5, OP_CUBIC_TO, cb_inf[0..6]).is_ok())
+    assert(!tape_is_point_in_path_slice(h5.as_slice(), 5.0, 5.0, false, empty_slots[0..0]))
+    assert(!tape_is_point_in_stroke_slice(h5.as_slice(), 5.0, 5.0, empty_slots[0..0]))
+}
+
+@test
+@io
+fn test_finding5_paragraph_ime_and_paint_nonfinite_guards() -> void {
+    let font = FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: Vec[String].new(),
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: false,
+    })
+    let shaper = TextShaper.create_default(font)
+    let cache = PureParagraphCache.create(16, PureTextBackend.Deterministic)
+
+    // 1. max_width = +Inf / NaN -> Err(ParagraphShapeError.InvalidWidth)
+    assert(is_para_invalid_width(PureParagraph.shape(
+        font, shaper, "hello", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(),
+        pos_inf_f32(), ParaStrutMetrics {},
+    )))
+    assert(is_para_invalid_width(PureParagraph.shape(
+        font, shaper, "hello", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(),
+        nan_f32(), ParaStrutMetrics {},
+    )))
+    assert(is_para_invalid_width(cache.shape_tiered(
+        PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+        "hello", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(),
+        pos_inf_f32(), ParaStrutMetrics {},
+    )))
+    assert(is_para_invalid_width(cache.shape_tiered(
+        PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+        "hello", Vec[ParaTextSpan].new(), Vec[ParaInlineBoxSpec].new(),
+        nan_f32(), ParaStrutMetrics {},
+    )))
+
+    // 2. Non-finite ParaInlineBoxSpec & ParaStrutMetrics -> finite non-negative layout + cache hit consistency
+    let mut boxes1 = Vec[ParaInlineBoxSpec].new()
+    boxes1.push(ParaInlineBoxSpec { byte_offset: 2, width: nan_f32(), ascent: pos_inf_f32(), descent: -5.0 })
+    let bad_strut = ParaStrutMetrics { enabled: true, min_ascent: nan_f32(), min_descent: pos_inf_f32() }
+    let p1 = cache.shape_tiered(
+        PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+        "hello world",
+        Vec[ParaTextSpan].new(),
+        move boxes1,
+        240.0,
+        bad_strut,
+    ) catch { assert(false); return }
+    let b1 = p1.bounds()
+    assert(is_finite_f32(b1.w) && is_finite_f32(b1.h) && b1.w >= 0.0 && b1.h >= 0.0)
+    let ib0 = p1.inline_box_rect(0)
+    assert(is_finite_f32(ib0.x) && is_finite_f32(ib0.y) && is_finite_f32(ib0.w) && is_finite_f32(ib0.h))
+    assert(ib0.w >= 0.0 && ib0.h >= 0.0)
+
+    // Repeat with identical non-finite strut & box -> must hit retained cache (no NaN != NaN thrashing)
+    let mut boxes2 = Vec[ParaInlineBoxSpec].new()
+    boxes2.push(ParaInlineBoxSpec { byte_offset: 2, width: nan_f32(), ascent: pos_inf_f32(), descent: -5.0 })
+    let _p2 = cache.shape_tiered(
+        PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+        "hello world",
+        Vec[ParaTextSpan].new(),
+        move boxes2,
+        240.0,
+        bad_strut,
+    ) catch { assert(false); return }
+    assert(cache.retained_hits() == 1)
+
+    // 3. hit_test(NaN, NaN) -> exact start of line 0
+    let hit = p1.hit_test(nan_f32(), nan_f32())
+    assert(hit.byte_offset == 0 && hit.utf16_offset == 0 && hit.line_index == 0 && !hit.trailing)
+
+    // 4. compute_pure_box_aware_ime_geometry with non-finite scroll & huge viewport
+    let geom = compute_pure_box_aware_ime_geometry(
+        p1,
+        0,
+        false,
+        0,
+        0,
+        pos_inf_f32(),
+        nan_f32(),
+        SurfaceRect { x: nan_f32(), y: pos_inf_f32(), w: 240.0, h: 40.0 },
+        SurfaceRect { x: 1.0e38, y: 1.0e38, w: 1.0e38, h: 1.0e38 },
+    )
+    assert(is_finite_f32(geom.ime_candidate_anchor.x))
+    assert(is_finite_f32(geom.ime_candidate_anchor.y))
+    assert(is_finite_f32(geom.ime_candidate_anchor.w))
+    assert(is_finite_f32(geom.ime_candidate_anchor.h))
+
+    // 5. PathBuilder.arc with radius = +Inf / NaN -> no-op (does NOT poison valid path)
+    let mut pb_arc = PathBuilder.create() catch { assert(false); return }
+    pb_arc.add_rect(SurfaceRect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 })
+    pb_arc.arc(10.0, 10.0, pos_inf_f32(), 0.0, 1.0)
+    pb_arc.arc(10.0, 10.0, nan_f32(), 0.0, 1.0)
+    let built_arc = pb_arc.build(PathFillRule.NonZero)
+    assert(built_arc.is_ok())
+
+    // 6. PathBuilder.add_oval with NaN / +Inf (including w == 0, x == NaN) -> Err(PaintError.InvalidPath)
+    let mut pb_oval1 = PathBuilder.create() catch { assert(false); return }
+    pb_oval1.add_oval(SurfaceRect { x: nan_f32(), y: 0.0, w: 0.0, h: 10.0 })
+    assert(is_paint_invalid_path(pb_oval1.build(PathFillRule.NonZero)))
+
+    let mut pb_oval2 = PathBuilder.create() catch { assert(false); return }
+    pb_oval2.add_oval(SurfaceRect { x: 0.0, y: 0.0, w: pos_inf_f32(), h: 10.0 })
+    assert(is_paint_invalid_path(pb_oval2.build(PathFillRule.NonZero)))
+
+    cache.destroy()
+    shaper.destroy()
+    font.destroy()
+}

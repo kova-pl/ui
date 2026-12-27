@@ -11,6 +11,7 @@ import std.collections.{Vec}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.mem.shared_handle.{LocalHandle}
+import std.sync.{LockSlot}
 import std.text.{byte_at, byte_len}
 import x.infra.text.unicode_grapheme.{
     Uax29State,
@@ -778,26 +779,40 @@ impl SemanticBlockCell {
 pub struct FullTextSemanticDoc {
     arena: ArenaMgr,
     blocks: SemanticBlockCell,
+    raw_addr: LockSlot[usize],
     surface_width: f32,
 }
 
 impl FullTextSemanticDoc {
+    @no_suspend
+    fn is_alive(self) -> bool {
+        return self.raw_addr.get() != 0
+    }
+
     pub fn create(surface_width: f32) -> FullTextSemanticDoc {
         let arena = ArenaMgr.new(ByteSize.b(1024))
         let blocks = SemanticBlockCell.new(arena)
+        let alive_val: usize = if blocks.available.get().is_some() { 1 } else { 0 }
+        if alive_val == 0 {
+            arena.destroy()
+        }
         return FullTextSemanticDoc {
             arena: arena,
             blocks: blocks,
+            raw_addr: LockSlot[usize].new(alive_val),
             surface_width: if surface_width > 16.0 { surface_width } else { 640.0 },
         }
     }
 
     pub fn destroy(self) -> void {
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
         self.blocks.destroy()
         self.arena.destroy()
     }
 
     pub fn block_count(self) -> i64 {
+        if !self.is_alive() { return 0 }
         let lease = self.blocks.borrow()
         return lease.blocks.len()
     }
@@ -809,6 +824,7 @@ impl FullTextSemanticDoc {
     }
 
     pub fn push_block(self, block: SemanticDocBlock) -> void {
+        if !self.is_alive() { return }
         let mut lease = self.blocks.borrow()
         lease.blocks.push(block)
     }
@@ -1002,6 +1018,17 @@ impl FullTextSemanticDoc {
             return ListItems[VirtualAccessNode] {
                 len: n,
                 at: |idx: i64| {
+                    if !doc.is_alive() || idx < 0 || idx >= doc.block_count() {
+                        return VirtualAccessNode {
+                            stable_key: "",
+                            role: Role.Group,
+                            heading_level: None,
+                            label: "",
+                            value: "",
+                            role_description: "",
+                            bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                        }
+                    }
                     let b = doc.block(idx)
                     let no_lvl: Option[u8] = None
                     let h_lvl: Option[u8] = if b.role == Role.Heading { b.heading_level } else { no_lvl }
@@ -1181,11 +1208,25 @@ fn tm_project_active_range_to_base(st: MappedImeState, range: TextRange) -> Text
 @thread_bound
 pub struct MappedImeEditorBuffer {
     arena: ArenaMgr,
-    slot: UnsafeCell[MappedImeState],
+    raw_addr: LockSlot[usize],
     cache: PureParagraphCache,
 }
 
 impl MappedImeEditorBuffer {
+    @no_suspend
+    fn read_state(self) -> Option[MappedImeState] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { *(ptr.from_addr[*mut MappedImeState](addr)) })
+    }
+
+    @no_suspend
+    fn write_state(self, st: MappedImeState) -> void {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return }
+        unsafe { *(ptr.from_addr[*mut MappedImeState](addr)) = st }
+    }
+
     pub fn create(cache: PureParagraphCache, initial_raw_markdown: String, wrap_width: f32) -> MappedImeEditorBuffer {
         let (disp, mapping) = project_markdown_bold_folds(1, initial_raw_markdown)
         mapping.destroy()
@@ -1204,29 +1245,62 @@ impl MappedImeEditorBuffer {
             wrap_width: if wrap_width > 32.0 { wrap_width } else { 480.0 },
         }
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[MappedImeState]() + 512)))
-        let slot = with (mem: arena) { UnsafeCell[MappedImeState].new(initial) }
+        let r = ArenaRef[MappedImeState].new(arena) ?? {
+            arena.destroy()
+            return MappedImeEditorBuffer {
+                arena: arena,
+                raw_addr: LockSlot[usize].new(0),
+                cache: cache,
+            }
+        }
+        let addr = r.address()
+        unsafe {
+            let raw = ptr.from_addr[*mut MappedImeState](addr)
+            *raw = initial
+        }
         return MappedImeEditorBuffer {
             arena: arena,
-            slot: slot,
+            raw_addr: LockSlot[usize].new(addr),
             cache: cache,
         }
     }
 
     pub fn destroy(self) -> void {
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
+        unsafe {
+            let p = ptr.from_addr[*mut MappedImeState](addr)
+            builtin.drop_in_place[MappedImeState](*p)
+        }
         self.arena.destroy()
     }
 
-    pub fn version(self) -> u64 { return self.slot.get().version }
-    pub fn raw_text(self) -> String { return self.slot.get().raw_text }
-    pub fn display_base_text(self) -> String { return self.slot.get().display_base }
+    pub fn version(self) -> u64 {
+        let Some(st) = self.read_state() else { return 0 }
+        return st.version
+    }
+
+    pub fn raw_text(self) -> String {
+        let Some(st) = self.read_state() else { return "" }
+        return st.raw_text
+    }
+
+    pub fn display_base_text(self) -> String {
+        let Some(st) = self.read_state() else { return "" }
+        return st.display_base
+    }
+
     pub fn current_mapping(self) -> VersionedOffsetMapping {
-        let st = self.slot.get()
+        let Some(st) = self.read_state() else {
+            let (_d, m) = project_markdown_bold_folds(0, "")
+            return m
+        }
         let (_d, m) = project_markdown_bold_folds(st.version, st.raw_text)
         return m
     }
 
     pub fn active_display_text(self) -> String {
-        let st = self.slot.get()
+        let Some(st) = self.read_state() else { return "" }
         if !st.has_preedit {
             return st.display_base
         }
@@ -1237,16 +1311,16 @@ impl MappedImeEditorBuffer {
     }
 
     pub fn set_caret_display(self, display_utf16: u32, affinity: MappingAffinity) -> void {
-        let mut st = self.slot.get()
+        let Some(mut st) = self.read_state() else { return }
         let snapped = tm_snap_utf16_down(st.display_base, tm_u32_min(display_utf16, tm_utf16_len(st.display_base)))
         st.selection_anchor_u16 = snapped
         st.selection_focus_u16 = snapped
         st.caret_affinity = affinity
-        self.slot.set(st)
+        self.write_state(st)
     }
 
     pub fn set_selection_display(self, anchor_utf16: u32, focus_utf16: u32, affinity: MappingAffinity) -> void {
-        let mut st = self.slot.get()
+        let Some(mut st) = self.read_state() else { return }
         let max_u16 = tm_utf16_len(st.display_base)
         let a_clamped = tm_u32_min(anchor_utf16, max_u16)
         let f_clamped = tm_u32_min(focus_utf16, max_u16)
@@ -1265,11 +1339,11 @@ impl MappedImeEditorBuffer {
         st.selection_anchor_u16 = a_snapped
         st.selection_focus_u16 = f_snapped
         st.caret_affinity = affinity
-        self.slot.set(st)
+        self.write_state(st)
     }
 
     fn apply_replace_text(self, opt_range: Option[TextRange], committed: String) -> void {
-        let mut st = self.slot.get()
+        let Some(mut st) = self.read_state() else { return }
         let base_u16_len = tm_utf16_len(st.display_base)
         let base_range = if let Some(r) = opt_range {
             tm_project_active_range_to_base(st, r)
@@ -1320,7 +1394,7 @@ impl MappedImeEditorBuffer {
         st.preedit_replace_end_u16 = 0
         st.has_preedit = false
         st.preedit_selected = TextRange { start: 0, end: 0 }
-        self.slot.set(st)
+        self.write_state(st)
     }
 
     @io
@@ -1331,7 +1405,7 @@ impl MappedImeEditorBuffer {
                 buf.apply_replace_text(opt_range, committed)
             },
             set_marked_text: |opt_range: Option[TextRange], preedit: String, selected: TextRange| {
-                let mut st = buf.slot.get()
+                let Some(mut st) = buf.read_state() else { return }
                 let base_u16_len = tm_utf16_len(st.display_base)
                 if byte_len(preedit) == 0 {
                     st.selection_anchor_u16 = tm_u32_min(st.selection_anchor_u16, base_u16_len)
@@ -1341,7 +1415,7 @@ impl MappedImeEditorBuffer {
                     st.preedit_replace_end_u16 = 0
                     st.has_preedit = false
                     st.preedit_selected = TextRange { start: 0, end: 0 }
-                    buf.slot.set(st)
+                    buf.write_state(st)
                     return
                 }
                 let base_range = if let Some(r) = opt_range {
@@ -1368,10 +1442,10 @@ impl MappedImeEditorBuffer {
                     end: tm_u32_min(selected.end, pre_u16),
                 }
                 st.has_preedit = true
-                buf.slot.set(st)
+                buf.write_state(st)
             },
             unmark_text: || {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return }
                 if !st.has_preedit { return }
                 buf.apply_replace_text(None, st.preedit_text)
             },
@@ -1379,7 +1453,7 @@ impl MappedImeEditorBuffer {
                 buf.apply_replace_text(None, "\n")
             },
             delete_backward: || {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return }
                 let base_u16_len = tm_utf16_len(st.display_base)
                 if st.has_preedit {
                     let rep_start = tm_u32_min(st.preedit_replace_start_u16, base_u16_len)
@@ -1396,7 +1470,7 @@ impl MappedImeEditorBuffer {
                     cleared.preedit_replace_end_u16 = 0
                     cleared.preedit_selected = TextRange { start: 0, end: 0 }
                     cleared.has_preedit = false
-                    buf.slot.set(cleared)
+                    buf.write_state(cleared)
                     if rep_start == 0 { return }
                     let prev_u16 = tm_prev_utf16_scalar(cleared.display_base, rep_start)
                     let end_u16 = tm_snap_utf16_up(cleared.display_base, rep_start)
@@ -1418,7 +1492,7 @@ impl MappedImeEditorBuffer {
                 }
             },
             delete_forward: || {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return }
                 let base_u16_len = tm_utf16_len(st.display_base)
                 if st.has_preedit {
                     let rep_start = tm_u32_min(st.preedit_replace_start_u16, base_u16_len)
@@ -1435,7 +1509,7 @@ impl MappedImeEditorBuffer {
                     cleared.preedit_replace_end_u16 = 0
                     cleared.preedit_selected = TextRange { start: 0, end: 0 }
                     cleared.has_preedit = false
-                    buf.slot.set(cleared)
+                    buf.write_state(cleared)
                     if rep_start >= base_u16_len { return }
                     let start_u16 = tm_snap_utf16_down(cleared.display_base, rep_start)
                     let next_u16 = tm_next_utf16_scalar(cleared.display_base, rep_start)
@@ -1457,7 +1531,9 @@ impl MappedImeEditorBuffer {
                 }
             },
             selection: || {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else {
+                    return TextSelection { anchor: 0, focus: 0 }
+                }
                 if st.has_preedit {
                     return TextSelection {
                         anchor: st.preedit_replace_start_u16 + st.preedit_selected.start,
@@ -1470,7 +1546,7 @@ impl MappedImeEditorBuffer {
                 }
             },
             marked_range: || {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return None }
                 if !st.has_preedit { return None }
                 let pre_u16 = tm_utf16_len(st.preedit_text)
                 if pre_u16 == 0 { return None }
@@ -1480,6 +1556,7 @@ impl MappedImeEditorBuffer {
                 })
             },
             text_for_range: |r: TextRange| {
+                if buf.raw_addr.get() == 0 { return "" }
                 let active = buf.active_display_text()
                 let norm = tm_normalize_range(r)
                 let b0 = utf16_offset_to_utf8_byte(active, norm.start)
@@ -1487,7 +1564,7 @@ impl MappedImeEditorBuffer {
                 return tm_slice_owned(active, b0, b1)
             },
             bounds_for_range: |r: TextRange| {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return None }
                 let active = buf.active_display_text()
                 let norm = tm_normalize_range(r)
                 let shaped = buf.cache.shape_tiered(
@@ -1529,7 +1606,7 @@ impl MappedImeEditorBuffer {
                 })
             },
             character_index_at: |pt: TextPoint| {
-                let st = buf.slot.get()
+                let Some(st) = buf.read_state() else { return None }
                 let active = buf.active_display_text()
                 let shaped = buf.cache.shape_tiered(
                     PureParagraphCacheTier.TransientStream { revision: builtin.lossy_to[u32](st.version), slot_hint: 0 },

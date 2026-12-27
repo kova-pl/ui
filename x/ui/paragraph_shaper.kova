@@ -15,6 +15,7 @@ import std.collections.{Vec}
 import std.mem.{PoolMgr}
 import std.mem.{BitwiseCopy}
 import std.mem.pinned_buffer.{PinnedBuffer}
+import std.sync.{LockSlot}
 import x.infra.text.unicode_bidi.{kova_uax_segment_u16, kova_uax_reorder_line_visual}
 import x.infra.text.unicode_grapheme.{decode_utf8_at_str, is_east_asian_wide}
 import x.infra.text.text_pal.{PalLineMetricsC, PalShapedParagraphC, pal_shape_paragraph, pal_shaped_paragraph_free}
@@ -34,6 +35,7 @@ import x.ui.effects.{io}
 import x.ui.math_util.{
     fnv1a_64_mix_u64 as ps_fnv_mix,
     fnv1a_64_str,
+    is_finite_f32,
     max_f32 as ps_max_f32,
     min_f32 as ps_min_f32,
 }
@@ -331,11 +333,42 @@ pub struct ParagraphGlyph {
     pub baseline: f32,
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ps_sanitize_nonneg(v: f32) -> f32 {
+    return if !is_finite_f32(v) || v < 0.0 { 0.0 } else { v }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_sanitize_ascent(v: f32) -> f32 {
+    if !is_finite_f32(v) || v < 0.0 { return 0.0 }
+    return ps_max_f32(2.0, v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_sanitize_strut_ascent(v: f32) -> f32 {
+    if !is_finite_f32(v) || v < 0.0 { return 0.0 }
+    return ps_max_f32(2.0, v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_sanitize_strut_descent(v: f32) -> f32 {
+    if !is_finite_f32(v) || v < 0.0 { return 0.0 }
+    return ps_max_f32(1.0, v)
+}
+
 pub struct PureParagraph {
     text: String,
     metrics: ParagraphMetrics,
     pool: PoolMgr,
-    ptr: *mut PureParagraphInner,
+    raw_addr: LockSlot[usize],
 }
 
 fn ps_resolve_span_for_byte(spans: []ParaTextSpan, b_off: u32) -> (i32, ParaTextSpan) {
@@ -478,7 +511,7 @@ impl PureParagraph {
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
-        if max_width <= 0.0 || max_width != max_width {
+        if !is_finite_f32(max_width) || max_width <= 0.0 {
             return Err(ParagraphShapeError.InvalidWidth)
         }
         let wrap_w = if max_width >= 8.0 { max_width } else { 8.0 }
@@ -497,7 +530,10 @@ impl PureParagraph {
         let mut bi_init: i64 = 0
         while bi_init < inline_boxes.len() {
             let ib = inline_boxes.index_get(bi_init)
-            box_rects.push(SurfaceRect { x: 0.0, y: 0.0, w: ib.width, h: ib.ascent + ib.descent })
+            let bx_w = ps_sanitize_nonneg(ib.width)
+            let bx_asc = ps_sanitize_ascent(ib.ascent)
+            let bx_desc = ps_sanitize_nonneg(ib.descent)
+            box_rects.push(SurfaceRect { x: 0.0, y: 0.0, w: bx_w, h: bx_asc + bx_desc })
             bi_init = bi_init + 1
         }
 
@@ -533,9 +569,9 @@ impl PureParagraph {
                     utf16_end: cur_u16,
                     first_scalar: 0xfffc,
                     cell_cols: 1,
-                    advance_px: ps_max_f32(0.0, bx.width),
-                    ascent_px: ps_max_f32(2.0, bx.ascent),
-                    descent_px: ps_max_f32(0.0, bx.descent),
+                    advance_px: ps_sanitize_nonneg(bx.width),
+                    ascent_px: ps_sanitize_ascent(bx.ascent),
+                    descent_px: ps_sanitize_nonneg(bx.descent),
                     fg_rgba: 0,
                 })
                 next_box = next_box + 1
@@ -637,9 +673,9 @@ impl PureParagraph {
                 utf16_end: cur_u16,
                 first_scalar: 0xfffc,
                 cell_cols: 1,
-                advance_px: ps_max_f32(0.0, bx.width),
-                ascent_px: ps_max_f32(2.0, bx.ascent),
-                descent_px: ps_max_f32(0.0, bx.descent),
+                advance_px: ps_sanitize_nonneg(bx.width),
+                ascent_px: ps_sanitize_ascent(bx.ascent),
+                descent_px: ps_sanitize_nonneg(bx.descent),
                 fg_rgba: 0,
             })
             next_box = next_box + 1
@@ -650,8 +686,8 @@ impl PureParagraph {
         let mut items = Vec[PlacedParagraphItem].new()
         let mut runs = Vec[PositionedShapedRun].new()
 
-        let def_asc = if strut.enabled { ps_max_f32(2.0, strut.min_ascent) } else { 12.0 }
-        let def_desc = if strut.enabled { ps_max_f32(1.0, strut.min_descent) } else { 3.5 }
+        let def_asc = if strut.enabled { ps_sanitize_strut_ascent(strut.min_ascent) } else { 12.0 }
+        let def_desc = if strut.enabled { ps_sanitize_strut_descent(strut.min_descent) } else { 3.5 }
         let line_gap: f32 = 2.0
 
         let n_tok = tokens.len()
@@ -962,10 +998,21 @@ impl PureParagraph {
             inline_box_count: box_rects.len(),
         }
 
-        let pool = PoolMgr.new(builtin.size_of[PureParagraphInner](), 1)
+        let slot_size = builtin.size_of[PureParagraphInner]()
+        let pool = PoolMgr.new(slot_size, 1)
         let slot = pool.alloc_slot()
-        let p = unsafe {
-            let ptr_inner = ptr.from_addr[*mut PureParagraphInner](builtin.lossy_to[usize](slot))
+        if slot == 0 {
+            pool.destroy()
+            return Err(ParagraphShapeError.InvalidWidth)
+        }
+        let raw_ptr = builtin.lossy_to[usize](slot)
+        unsafe {
+            let mut zi: i64 = 0
+            while zi < slot_size {
+                ptr_store[u8](slot, zi, 0)
+                zi = zi + 1
+            }
+            let ptr_inner = ptr.from_addr[*mut PureParagraphInner](raw_ptr)
             *ptr_inner = PureParagraphInner {
                 lines: move lines,
                 items: move items,
@@ -976,23 +1023,30 @@ impl PureParagraph {
                 strut: strut,
                 utf16_len: cur_u16,
             }
-            ptr_inner
         }
 
         return Ok(PureParagraph {
             text: text,
             metrics: metrics,
             pool: pool,
-            ptr: p,
+            raw_addr: LockSlot[usize].new(raw_ptr),
         })
+    }
+
+    @no_suspend
+    fn active_raw(self) -> Option[*mut PureParagraphInner] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut PureParagraphInner](addr) })
     }
 
     @io
     pub fn destroy(self) -> void {
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
         unsafe {
-            if builtin.addr(self.ptr) != 0 {
-                builtin.drop_in_place[PureParagraphInner](*self.ptr)
-            }
+            let p = ptr.from_addr[*mut PureParagraphInner](addr)
+            builtin.drop_in_place[PureParagraphInner](*p)
             self.pool.destroy()
         }
     }
@@ -1010,16 +1064,18 @@ impl PureParagraph {
 
     // Compatibility view for canvas consumers. Shaping and run ownership remain in PureParagraph.
     pub fn positioned_count(self) -> i64 {
-        return unsafe { (*self.ptr).runs.len() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).runs.len() }
     }
 
     pub fn positioned_text(self, index: i64) -> Option[ParagraphGlyph] {
-        let run_count = unsafe { (*self.ptr).runs.len() }
+        let Some(p) = self.active_raw() else { return None }
+        let run_count = unsafe { (*p).runs.len() }
         if index < 0 || index >= run_count { return None }
-        let Some(items) = unsafe { (*self.ptr).runs.get(index) } else { return None }
+        let Some(items) = unsafe { (*p).runs.get(index) } else { return None }
         let sp_idx = items[0].span_index
         let sp_i = builtin.to[i64](sp_idx)
-        let sp_slice = unsafe { (*self.ptr).spans.as_slice() }
+        let sp_slice = unsafe { (*p).spans.as_slice() }
         let (span, span_spec) = if sp_i >= 0 && sp_i < sp_slice.len() {
             (sp_idx, sp_slice[sp_i])
         } else if sp_slice.len() > 0 {
@@ -1047,9 +1103,10 @@ impl PureParagraph {
     }
 
     pub fn positioned_font_cache_key(self, index: i64) -> Option[FontCacheKey] {
-        let run_count = unsafe { (*self.ptr).runs.len() }
+        let Some(p) = self.active_raw() else { return None }
+        let run_count = unsafe { (*p).runs.len() }
         if index < 0 || index >= run_count { return None }
-        let Some(items) = unsafe { (*self.ptr).runs.get(index) } else { return None }
+        let Some(items) = unsafe { (*p).runs.get(index) } else { return None }
         return Some(items[0].run.font_cache_key)
     }
 
@@ -1057,18 +1114,21 @@ impl PureParagraph {
     pub fn outline_bytes_len(self) -> u32 { return 0 }
 
     pub fn inline_box_rect(self, index: usize) -> SurfaceRect {
-        return unsafe { (*self.ptr).inline_box_rect(index) }
+        let Some(p) = self.active_raw() else { return SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+        return unsafe { (*p).inline_box_rect(index) }
     }
 
     /// Draws all shaped runs of this paragraph into `painter` at `(origin_x, origin_y)`.
     @io
     pub fn draw(self, mut painter: Painter, origin_x: f32, origin_y: f32, default_fg_rgba: u32) -> void {
-        unsafe { (*self.ptr).draw(self.text, mut painter, origin_x, origin_y, default_fg_rgba) }
+        let Some(p) = self.active_raw() else { return }
+        unsafe { (*p).draw(self.text, mut painter, origin_x, origin_y, default_fg_rgba) }
     }
 
     /// Midpoint-affinity hit-test at local paragraph coordinates `(local_x, local_y)`.
     pub fn hit_test(self, local_x: f32, local_y: f32) -> ParagraphHitResult {
-        return unsafe { (*self.ptr).hit_test(local_x, local_y) }
+        let Some(p) = self.active_raw() else { return ParagraphHitResult {} }
+        return unsafe { (*p).hit_test(local_x, local_y) }
     }
 
     /// Convenience UTF-8 byte-offset hit-test at `(local_x, local_y)`.
@@ -1079,12 +1139,14 @@ impl PureParagraph {
     /// Computes caret rectangle & baseline for `target_utf16` (`trailing_affinity == true` places caret
     /// to the right of any zero-width `ParaInlineBoxSpec` / `AtomicChip` anchored at `target_utf16`).
     pub fn caret_metrics(self, target_utf16: u32, trailing_affinity: bool) -> ParaCaretMetrics {
-        return unsafe { (*self.ptr).caret_metrics(target_utf16, trailing_affinity) }
+        let Some(p) = self.active_raw() else { return ParaCaretMetrics {} }
+        return unsafe { (*p).caret_metrics(target_utf16, trailing_affinity) }
     }
 
     /// Computes selection highlight rectangles across UTF-16 `[utf16_start, utf16_end)`.
     pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[SurfaceRect] {
-        return unsafe { (*self.ptr).selection_rects(utf16_start, utf16_end) }
+        let Some(p) = self.active_raw() else { return Vec[SurfaceRect].new() }
+        return unsafe { (*p).selection_rects(utf16_start, utf16_end) }
     }
 
     /// Computes selection highlight rectangles across UTF-8 byte offsets `[byte_start, byte_end)`.
@@ -1104,11 +1166,8 @@ impl PureParagraph {
         if self.text != text {
             return false
         }
-        let addr = unsafe { builtin.addr(self.ptr) }
-        if addr == 0 {
-            return false
-        }
-        return unsafe { (*self.ptr).matches_cache_identity(spans, inline_boxes, strut) }
+        let Some(p) = self.active_raw() else { return false }
+        return unsafe { (*p).matches_cache_identity(spans, inline_boxes, strut) }
     }
 }
 
@@ -1143,14 +1202,16 @@ impl PureParagraphInner {
         if n_lines == 0 {
             return ParagraphHitResult {}
         }
+        let lx = if is_finite_f32(local_x) { local_x } else { 0.0 }
+        let ly = if is_finite_f32(local_y) { local_y } else { 0.0 }
         let mut chosen: i64 = n_lines - 1
-        if local_y <= 0.0 {
+        if ly <= 0.0 {
             chosen = 0
         } else {
             let mut li: i64 = 0
             while li < n_lines {
                 let ln = self.lines.index_get(li)
-                if local_y < ln.top_y + ln.height_px {
+                if ly < ln.top_y + ln.height_px {
                     chosen = li
                     break
                 }
@@ -1158,7 +1219,7 @@ impl PureParagraphInner {
             }
         }
         let ln = self.lines.index_get(chosen)
-        if local_x <= 0.0 || ln.item_begin >= ln.item_end {
+        if lx <= 0.0 || ln.item_begin >= ln.item_end {
             return ParagraphHitResult {
                 byte_offset: ln.byte_start,
                 utf16_offset: ln.utf16_start,
@@ -1170,8 +1231,8 @@ impl PureParagraphInner {
         let mut ii = ln.item_begin
         while ii < ln.item_end {
             let it = self.items.index_get(ii)
-            if local_x < it.x + it.w {
-                let rel = local_x - it.x
+            if lx < it.x + it.w {
+                let rel = lx - it.x
                 let right_half = rel >= it.w * half
                 return ParagraphHitResult {
                     byte_offset: if right_half { it.byte_end } else { it.byte_start },
@@ -1347,17 +1408,39 @@ pub fn compute_pure_box_aware_ime_geometry(
     let sel_cnt = builtin.lossy_to[u32](sel_rects.len())
     sel_rects.drop()
 
+    let cx_c = if is_finite_f32(cm.rect.x) { cm.rect.x } else { 0.0 }
+    let cy_c = if is_finite_f32(cm.rect.y) { cm.rect.y } else { 0.0 }
+    let cw_c = if is_finite_f32(cm.rect.w) { ps_max_f32(1.5, cm.rect.w) } else { 1.5 }
+    let ch_c = if is_finite_f32(cm.rect.h) && cm.rect.h >= 0.0 { cm.rect.h } else { 0.0 }
     let caret_r = SurfaceRect {
-        x: cm.rect.x,
-        y: cm.rect.y,
-        w: ps_max_f32(1.5, cm.rect.w),
-        h: cm.rect.h,
+        x: cx_c,
+        y: cy_c,
+        w: cw_c,
+        h: ch_c,
     }
-    let mut ax = content_world_bounds.x - scroll_x + caret_r.x
-    let mut ay = content_world_bounds.y - scroll_y + caret_r.y + caret_r.h
-    if viewport_bounds.w > 2.0 && viewport_bounds.h > 2.0 {
-        ax = ps_min_f32(ps_max_f32(ax, viewport_bounds.x), viewport_bounds.x + viewport_bounds.w - 2.0)
-        ay = ps_min_f32(ps_max_f32(ay, viewport_bounds.y), viewport_bounds.y + viewport_bounds.h - 2.0)
+    let sx = if is_finite_f32(scroll_x) { scroll_x } else { 0.0 }
+    let sy = if is_finite_f32(scroll_y) { scroll_y } else { 0.0 }
+    let cwx = if is_finite_f32(content_world_bounds.x) { content_world_bounds.x } else { 0.0 }
+    let cwy = if is_finite_f32(content_world_bounds.y) { content_world_bounds.y } else { 0.0 }
+    let mut ax = cwx - sx + caret_r.x
+    let mut ay = cwy - sy + caret_r.y + caret_r.h
+    if !is_finite_f32(ax) { ax = 0.0 }
+    if !is_finite_f32(ay) { ay = 0.0 }
+    if is_finite_f32(viewport_bounds.x) && is_finite_f32(viewport_bounds.y) &&
+       is_finite_f32(viewport_bounds.w) && is_finite_f32(viewport_bounds.h) &&
+       viewport_bounds.w > 2.0 && viewport_bounds.h > 2.0 {
+        let max_vx = viewport_bounds.x + viewport_bounds.w - 2.0
+        let max_vy = viewport_bounds.y + viewport_bounds.h - 2.0
+        if is_finite_f32(max_vx) {
+            ax = ps_min_f32(ps_max_f32(ax, viewport_bounds.x), max_vx)
+        } else {
+            ax = ps_max_f32(ax, viewport_bounds.x)
+        }
+        if is_finite_f32(max_vy) {
+            ay = ps_min_f32(ps_max_f32(ay, viewport_bounds.y), max_vy)
+        } else {
+            ay = ps_max_f32(ay, viewport_bounds.y)
+        }
     }
     return PureBoxAwareImeGeometry {
         paragraph_bounds: para.bounds(),
@@ -1378,6 +1461,9 @@ pub fn compute_pure_box_aware_ime_geometry(
 @no_alloc
 @no_suspend
 fn ps_f32_bits(v: f32) -> u32 {
+    if v != v {
+        return 0x7fc00000
+    }
     if v == 0.0 {
         return 0
     }
@@ -1423,9 +1509,9 @@ fn ps_boxes_equal(a: []ParaInlineBoxSpec, b: []ParaInlineBoxSpec) -> bool {
         let ba = a[i]
         let bb = b[i]
         if ba.byte_offset != bb.byte_offset ||
-           ps_f32_bits(ba.width) != ps_f32_bits(bb.width) ||
-           ps_f32_bits(ba.ascent) != ps_f32_bits(bb.ascent) ||
-           ps_f32_bits(ba.descent) != ps_f32_bits(bb.descent) {
+           ps_f32_bits(ps_sanitize_nonneg(ba.width)) != ps_f32_bits(ps_sanitize_nonneg(bb.width)) ||
+           ps_f32_bits(ps_sanitize_ascent(ba.ascent)) != ps_f32_bits(ps_sanitize_ascent(bb.ascent)) ||
+           ps_f32_bits(ps_sanitize_nonneg(ba.descent)) != ps_f32_bits(ps_sanitize_nonneg(bb.descent)) {
             return false
         }
         i = i + 1
@@ -1443,8 +1529,8 @@ fn ps_strut_equal(a: ParaStrutMetrics, b: ParaStrutMetrics) -> bool {
     if !a.enabled {
         return true
     }
-    return ps_f32_bits(a.min_ascent) == ps_f32_bits(b.min_ascent) &&
-           ps_f32_bits(a.min_descent) == ps_f32_bits(b.min_descent)
+    return ps_f32_bits(ps_sanitize_strut_ascent(a.min_ascent)) == ps_f32_bits(ps_sanitize_strut_ascent(b.min_ascent)) &&
+           ps_f32_bits(ps_sanitize_strut_descent(a.min_descent)) == ps_f32_bits(ps_sanitize_strut_descent(b.min_descent))
 }
 
 @pure
@@ -1470,14 +1556,19 @@ fn ps_hash_style_and_boxes(spans: []ParaTextSpan, boxes: []ParaInlineBoxSpec, st
     let mut bi: i64 = 0
     while bi < boxes.len() {
         let bx = boxes[bi]
-        h = ps_fnv_mix(h, (builtin.to[u64](bx.byte_offset) << 32) | builtin.to[u64](ps_f32_bits(bx.width)))
-        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(bx.ascent)) << 32) | builtin.to[u64](ps_f32_bits(bx.descent)))
+        let bw = ps_sanitize_nonneg(bx.width)
+        let ba = ps_sanitize_ascent(bx.ascent)
+        let bd = ps_sanitize_nonneg(bx.descent)
+        h = ps_fnv_mix(h, (builtin.to[u64](bx.byte_offset) << 32) | builtin.to[u64](ps_f32_bits(bw)))
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(ba)) << 32) | builtin.to[u64](ps_f32_bits(bd)))
         bi = bi + 1
     }
     h = ps_fnv_mix(h, 0x2545f4914f6cdd1d)
     if strut.enabled {
         h = ps_fnv_mix(h, 1)
-        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(strut.min_ascent)) << 32) | builtin.to[u64](ps_f32_bits(strut.min_descent)))
+        let sa = ps_sanitize_strut_ascent(strut.min_ascent)
+        let sd = ps_sanitize_strut_descent(strut.min_descent)
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(sa)) << 32) | builtin.to[u64](ps_f32_bits(sd)))
     } else {
         h = ps_fnv_mix(h, 0)
     }
@@ -1542,10 +1633,17 @@ pub struct PureParagraphCache {
     capacity: i64,
     shaper_handle: TextShaper,
     pool: PoolMgr,
-    ptr: *mut PureParagraphCacheInner,
+    raw_addr: LockSlot[usize],
 }
 
 impl PureParagraphCache {
+    @no_suspend
+    fn active_raw(self) -> Option[*mut PureParagraphCacheInner] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut PureParagraphCacheInner](addr) })
+    }
+
     @io
     pub fn create(retained_cap: i64, _backend: PureTextBackend) -> PureParagraphCache {
         let cap = if retained_cap > 4 { retained_cap } else { PURE_RETAINED_PARAGRAPH_CACHE_CAP }
@@ -1574,10 +1672,28 @@ impl PureParagraphCache {
             })
             ti = ti + 1
         }
-        let pool = PoolMgr.new(builtin.size_of[PureParagraphCacheInner](), 1)
+        let slot_size = builtin.size_of[PureParagraphCacheInner]()
+        let pool = PoolMgr.new(slot_size, 1)
         let slot = pool.alloc_slot()
-        let p = unsafe {
-            let ptr_inner = ptr.from_addr[*mut PureParagraphCacheInner](builtin.lossy_to[usize](slot))
+        if slot == 0 {
+            shaper.destroy()
+            font.destroy()
+            pool.destroy()
+            return PureParagraphCache {
+                capacity: cap,
+                shaper_handle: shaper,
+                pool: pool,
+                raw_addr: LockSlot[usize].new(0),
+            }
+        }
+        let raw_ptr = builtin.lossy_to[usize](slot)
+        unsafe {
+            let mut zi: i64 = 0
+            while zi < slot_size {
+                ptr_store[u8](slot, zi, 0)
+                zi = zi + 1
+            }
+            let ptr_inner = ptr.from_addr[*mut PureParagraphCacheInner](raw_ptr)
             *ptr_inner = PureParagraphCacheInner {
                 font: font,
                 shaper: shaper,
@@ -1598,24 +1714,30 @@ impl PureParagraphCache {
                 clock: 1,
                 alive: true,
             }
-            ptr_inner
         }
-        return PureParagraphCache { capacity: cap, shaper_handle: shaper, pool: pool, ptr: p }
+        return PureParagraphCache {
+            capacity: cap,
+            shaper_handle: shaper,
+            pool: pool,
+            raw_addr: LockSlot[usize].new(raw_ptr),
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
         unsafe {
-            if builtin.addr(self.ptr) != 0 {
-                (*self.ptr).clear()
-                builtin.drop_in_place[PureParagraphCacheInner](*self.ptr)
-            }
+            let p = ptr.from_addr[*mut PureParagraphCacheInner](addr)
+            (*p).clear()
+            builtin.drop_in_place[PureParagraphCacheInner](*p)
             self.pool.destroy()
         }
     }
 
     pub fn stats(self) -> ParagraphCacheStats {
-        return unsafe { (*self.ptr).stats }
+        let Some(p) = self.active_raw() else { return ParagraphCacheStats { capacity: self.capacity } }
+        return unsafe { (*p).stats }
     }
 
     pub fn retained_cap(self) -> i64 { return self.capacity }
@@ -1626,8 +1748,6 @@ impl PureParagraphCache {
     pub fn transient_shapes(self) -> u64 { return self.stats().transient_shapes }
     pub fn transient_hits(self) -> u64 { return self.stats().transient_hits }
     pub fn shaper(self) -> TextShaper { return self.shaper_handle }
-
-
 
     /// Shapes `text` into a `PureParagraph` routed strictly to either `RetainedImmutable(2048)` or
     /// `TransientStream(4)` so streaming tail blocks never evict immutable document blocks.
@@ -1641,7 +1761,8 @@ impl PureParagraphCache {
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
-        return unsafe { (*self.ptr).shape_tiered(tier, text, move spans, move inline_boxes, max_width, strut) }
+        let Some(p) = self.active_raw() else { return Err(ParagraphShapeError.InvalidWidth) }
+        return unsafe { (*p).shape_tiered(tier, text, move spans, move inline_boxes, max_width, strut) }
     }
 }
 
@@ -1703,7 +1824,7 @@ impl PureParagraphCacheInner {
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
-        if max_width <= 0.0 || max_width != max_width {
+        if !is_finite_f32(max_width) || max_width <= 0.0 {
             return Err(ParagraphShapeError.InvalidWidth)
         }
         let wrap_w = if max_width >= 8.0 { max_width } else { 8.0 }

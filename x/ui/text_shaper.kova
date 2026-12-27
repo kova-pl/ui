@@ -9,6 +9,7 @@ package x.ui.text_shaper
 
 import std.collections.{Vec}
 import std.mem.{PoolMgr}
+import std.sync.{LockSlot}
 import x.infra.text.unicode_grapheme.{
     GCB_OTHER,
     GCB_PREPEND,
@@ -214,7 +215,7 @@ struct CachedTierMetrics {
 
 pub struct TextShaper {
     pool: PoolMgr,
-    ptr: *mut TextShaperInner,
+    raw_addr: LockSlot[usize],
 }
 
 impl TextShaper {
@@ -238,48 +239,65 @@ impl TextShaper {
             slow_path_calls: 0,
             degraded_complex_runs: 0,
         }
-        let pool = PoolMgr.new(builtin.size_of[TextShaperInner](), 1)
+        let slot_size = builtin.size_of[TextShaperInner]()
+        let pool = PoolMgr.new(slot_size, 1)
         let slot = pool.alloc_slot()
         if slot == 0 {
-            let null_p = unsafe { ptr.from_addr[*mut TextShaperInner](0) }
-            return TextShaper { pool: pool, ptr: null_p }
+            pool.destroy()
+            return TextShaper { pool: pool, raw_addr: LockSlot[usize].new(0) }
         }
-        let p = unsafe { ptr.from_addr[*mut TextShaperInner](builtin.lossy_to[usize](slot)) }
+        let raw_ptr = builtin.lossy_to[usize](slot)
         unsafe {
+            let mut zi: i64 = 0
+            while zi < slot_size {
+                ptr_store[u8](slot, zi, 0)
+                zi = zi + 1
+            }
+            let p = ptr.from_addr[*mut TextShaperInner](raw_ptr)
             *p = TextShaperInner {
                 font: font,
                 counters: counters,
             }
         }
-        return TextShaper { pool: pool, ptr: p }
+        return TextShaper { pool: pool, raw_addr: LockSlot[usize].new(raw_ptr) }
+    }
+
+    @no_suspend
+    fn active_raw(self) -> Option[*mut TextShaperInner] {
+        let addr = self.raw_addr.get()
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut TextShaperInner](addr) })
     }
 
     @io
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[TextShaperInner](*self.ptr) }
+        let addr = self.raw_addr.replace(0)
+        if addr == 0 { return }
+        unsafe {
+            let p = ptr.from_addr[*mut TextShaperInner](addr)
+            builtin.drop_in_place[TextShaperInner](*p)
+            self.pool.destroy()
         }
-        unsafe { self.pool.destroy() }
     }
 
     pub fn policy(self) -> ComplexScriptPolicy {
-        if builtin.addr(self.ptr) == 0 { return ComplexScriptPolicy.CoreFastPathOnly }
-        return unsafe { (*self.ptr).counters.policy }
+        let Some(p) = self.active_raw() else { return ComplexScriptPolicy.CoreFastPathOnly }
+        return unsafe { (*p).counters.policy }
     }
 
     pub fn fast_path_calls(self) -> u64 {
-        if builtin.addr(self.ptr) == 0 { return 0 }
-        return unsafe { (*self.ptr).counters.fast_path_calls }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).counters.fast_path_calls }
     }
 
     pub fn slow_path_calls(self) -> u64 {
-        if builtin.addr(self.ptr) == 0 { return 0 }
-        return unsafe { (*self.ptr).counters.slow_path_calls }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).counters.slow_path_calls }
     }
 
     pub fn degraded_complex_runs(self) -> u64 {
-        if builtin.addr(self.ptr) == 0 { return 0 }
-        return unsafe { (*self.ptr).counters.degraded_complex_runs }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).counters.degraded_complex_runs }
     }
 
     @io
@@ -633,20 +651,21 @@ impl TextShaper {
     @io
     pub fn shape_line(self, text: String) -> Vec[ShapedRun] {
         let mut out = Vec[ShapedRun].new()
-        if builtin.addr(self.ptr) == 0 { return move out }
-        let st = unsafe { (*self.ptr).counters }
+        let Some(p) = self.active_raw() else { return move out }
+        let st = unsafe { (*p).counters }
+        let font = unsafe { (*p).font }
         let n = text.len()
         let (probe, prefix_ascii_only) = classify_text_fast_path_with_prefix_ascii(text)
         if probe.is_fast_path_ltr {
-            unsafe { (*self.ptr).record_fast() }
-            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, n, probe.ascii_only, false))
+            unsafe { (*p).record_fast() }
+            out.push(TextShaper.shape_fast_ltr_span(font, text, 0, n, probe.ascii_only, false))
             return move out
         }
 
         // Partition into leading fast-path LTR prefix (if any) + complex/BiDi span
         let prefix_end = probe.first_complex_byte
         if prefix_end > 0 {
-            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, prefix_end, prefix_ascii_only, false))
+            out.push(TextShaper.shape_fast_ltr_span(font, text, 0, prefix_end, prefix_ascii_only, false))
         }
 
         let complex_start_u32 = builtin.lossy_to[u32](if prefix_end > 0 { prefix_end } else { 0 })
@@ -657,8 +676,10 @@ impl TextShaper {
         }
         if allow_hook {
             if let Some(hook) = st.slow_hook {
-                if let Some(move shaped_complex) = hook(text, complex_start_u32, full_end_u32, unsafe { (*self.ptr).font }) {
-                    unsafe { (*self.ptr).record_slow() }
+                if let Some(move shaped_complex) = hook(text, complex_start_u32, full_end_u32, font) {
+                    if let Some(p_after) = self.active_raw() {
+                        unsafe { (*p_after).record_slow() }
+                    }
                     out.push(move shaped_complex)
                     return move out
                 }
@@ -666,9 +687,11 @@ impl TextShaper {
         }
 
         // Safe zero-crash UAX #29 degraded cluster fallback when no slow-path provider is attached
-        unsafe { (*self.ptr).record_degraded() }
+        if let Some(p_after) = self.active_raw() {
+            unsafe { (*p_after).record_degraded() }
+        }
         let tail_start = builtin.to[i64](complex_start_u32)
-        out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, tail_start, n, false, true))
+        out.push(TextShaper.shape_fast_ltr_span(font, text, tail_start, n, false, true))
         return move out
     }
 }
