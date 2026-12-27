@@ -183,8 +183,9 @@ struct SnapshotSignalInner[D] {
 }
 
 // SnapshotSignal is a copyable handle captured across read/write closures.
-// Keep its owned vectors in one arena slot and restore them via a lease
-// before any release callback or graph notification runs.
+// Keep its owned vectors in one arena slot guarded by an ArenaRef liveness
+// token and restore them via a lease before any release callback or graph
+// notification runs.
 struct SnapshotInnerCell[D] {
     available: UnsafeCell[Option[*mut SnapshotSignalInner[D]]],
 }
@@ -283,6 +284,7 @@ pub struct SnapshotSignal[S, D] {
     owner: OwnerHandle,
     epoch_sig: SignalHandle,
     arena: ArenaMgr,
+    alive: Option[ArenaRef[u8]],
     state: UnsafeCell[SnapshotSignalState[S]],
     inner: SnapshotInnerCell[D],
 }
@@ -333,6 +335,7 @@ impl[S, D] SnapshotSignal[S, D] {
 
         let size = builtin.size_of[SnapshotSignalInner[D]]() + builtin.size_of[SnapshotSignalState[S]]() + 4096
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](size)))
+        let alive = ArenaRef[u8].new(arena)
         let state = with (mem: arena) {
             UnsafeCell[SnapshotSignalState[S]].new(SnapshotSignalState[S] {
                 current_snapshot: initial,
@@ -359,15 +362,27 @@ impl[S, D] SnapshotSignal[S, D] {
             owner: owner,
             epoch_sig: sig,
             arena: arena,
+            alive: alive,
             state: state,
             inner: inner,
         }
+    }
+
+    @no_suspend
+    fn is_valid(self) -> bool {
+        if let Some(tok) = self.alive {
+            return tok.is_valid()
+        }
+        return false
     }
 
     pub fn owner_handle(self) -> OwnerHandle { return self.owner }
     pub fn epoch_signal(self) -> SignalHandle { return self.epoch_sig }
 
     pub fn stats(self) -> SnapshotRingStats {
+        if !self.is_valid() {
+            return SnapshotRingStats {}
+        }
         let lease = self.inner.borrow()
         return lease.inner.stats[S](self.state.get())
     }
@@ -378,6 +393,9 @@ impl[S, D] SnapshotSignal[S, D] {
         self,
         default_reset_chunk_units: u32,
     ) -> Result[SnapshotConsumerId, SnapshotSignalError] {
+        if !self.is_valid() {
+            return Err(SnapshotSignalError.Disposed)
+        }
         if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
@@ -386,6 +404,9 @@ impl[S, D] SnapshotSignal[S, D] {
     }
 
     pub fn unregister_consumer(self, consumer: SnapshotConsumerId) -> bool {
+        if !self.is_valid() {
+            return false
+        }
         let mut lease = self.inner.borrow()
         return lease.inner.unregister(consumer)
     }
@@ -394,6 +415,9 @@ impl[S, D] SnapshotSignal[S, D] {
     @io
     @no_suspend
     pub fn validated_epoch_word(self, write: WriteCtx) -> Result[i64, SnapshotSignalError] {
+        if !self.is_valid() {
+            return Err(SnapshotSignalError.Disposed)
+        }
         if write.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
@@ -462,6 +486,9 @@ impl[S, D] SnapshotSignal[S, D] {
     @io
     @no_suspend
     pub fn track_epoch(self, track: TrackCtx) -> Result[u64, SnapshotSignalError] {
+        if !self.is_valid() {
+            return Err(SnapshotSignalError.Disposed)
+        }
         if track.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
@@ -484,6 +511,9 @@ impl[S, D] SnapshotSignal[S, D] {
     @io
     @no_suspend
     pub fn peek_epoch(self, read: ReadCtx) -> Result[u64, SnapshotSignalError] {
+        if !self.is_valid() {
+            return Err(SnapshotSignalError.Disposed)
+        }
         if read.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
@@ -515,6 +545,9 @@ impl[S, D] SnapshotSignal[S, D] {
         live_epoch: u64,
         consumer: SnapshotConsumerId,
     ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
+        if !self.is_valid() {
+            return Err(SnapshotSignalError.Disposed)
+        }
         let mut lease = self.inner.borrow()
         return lease.inner.pull[S](self.state.get(), live_epoch, consumer)
     }
@@ -556,6 +589,9 @@ impl[S, D] SnapshotSignal[S, D] {
     /// retained snapshot `S`, clears the delta ring, and fences any subsequent `publish`/`pull`.
     @io
     pub fn dispose(self, write: WriteCtx) -> bool {
+        if !self.is_valid() {
+            return false
+        }
         if write.graph_instance() != self.graph_instance {
             return false
         }
@@ -594,8 +630,11 @@ impl[S, D] SnapshotSignal[S, D] {
         return disposed_ok
     }
 
-    /// Releases heap containers owned by the `SnapshotSignal` handle.
+    /// Releases heap containers owned by the `SnapshotSignal` handle. Idempotent across aliases.
     pub fn destroy(self) -> void {
+        if !self.is_valid() {
+            return
+        }
         self.inner.destroy()
         self.arena.destroy()
     }

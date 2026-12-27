@@ -14,8 +14,7 @@
 package x.ui.scroll_domain
 
 import std.collections.{Vec}
-import std.bytes.bytesize.{ByteSize}
-import std.mem.{ArenaMgr, PoolMgr, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef}
 import x.ui.effects.{io}
 import x.ui.math_util.{
     clamp_i32 as sd_i32_clamp,
@@ -261,16 +260,28 @@ pub struct DamageRegionAccumulator {
     surface_w_px: u32,
     surface_h_px: u32,
     max_rects: i64,
-    pool: PoolMgr,
+    arena: ArenaMgr,
+    alive: Option[ArenaRef[u8]],
     ptr: *mut DamageRegionAccumulatorInner,
 }
 
 impl DamageRegionAccumulator {
     pub fn create(surface_w_px: u32, surface_h_px: u32, max_rects: u32) -> DamageRegionAccumulator {
         let cap = normalize_max_damage_rects(max_rects)
-        let pool = PoolMgr.new(builtin.size_of[DamageRegionAccumulatorInner](), 1)
-        let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut DamageRegionAccumulatorInner](builtin.lossy_to[usize](slot)) }
+        let arena = ArenaMgr.unbounded()
+        let alive = ArenaRef[u8].new(arena)
+        let slot = ArenaRef[DamageRegionAccumulatorInner].new(arena) ?? {
+            assert(false)
+            return DamageRegionAccumulator {
+                surface_w_px: surface_w_px,
+                surface_h_px: surface_h_px,
+                max_rects: cap,
+                arena: arena,
+                alive: None,
+                ptr: unsafe { ptr.from_addr[*mut DamageRegionAccumulatorInner](0) },
+            }
+        }
+        let p = unsafe { ptr.from_addr[*mut DamageRegionAccumulatorInner](slot.address()) }
         unsafe {
             *p = DamageRegionAccumulatorInner {
                 rects: Vec[DamageRectPx].new(),
@@ -280,35 +291,65 @@ impl DamageRegionAccumulator {
             surface_w_px: surface_w_px,
             surface_h_px: surface_h_px,
             max_rects: cap,
-            pool: pool,
+            arena: arena,
+            alive: alive,
             ptr: p,
         }
     }
 
-    pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[DamageRegionAccumulatorInner](*self.ptr) }
+    @no_suspend
+    fn is_valid(self) -> bool {
+        if builtin.addr(self.ptr) == 0 {
+            return false
         }
-        unsafe { self.pool.destroy() }
+        if let Some(tok) = self.alive {
+            return tok.is_valid()
+        }
+        return false
+    }
+
+    pub fn destroy(self) -> void {
+        if !self.is_valid() {
+            return
+        }
+        unsafe { builtin.drop_in_place[DamageRegionAccumulatorInner](*self.ptr) }
+        self.arena.destroy()
     }
 
     pub fn clear(self) -> void {
+        if !self.is_valid() {
+            return
+        }
         unsafe { (*self.ptr).rects.clear() }
     }
 
-    pub fn rect_count(self) -> i64 { return unsafe { (*self.ptr).rects.len() } }
+    pub fn rect_count(self) -> i64 {
+        if !self.is_valid() {
+            return 0
+        }
+        return unsafe { (*self.ptr).rects.len() }
+    }
 
     pub fn total_area_px(self) -> u64 {
+        if !self.is_valid() {
+            return 0
+        }
         return unsafe { damage_rects_total_area_px((*self.ptr).rects.as_slice()) }
     }
 
     pub fn push_surface_rect(self, rect: SurfaceRect) -> void {
+        if !self.is_valid() {
+            return
+        }
         if let Some(px) = damage_rect_px_from_surface_rect(rect, self.surface_w_px, self.surface_h_px) {
             self.push_px(px)
         }
     }
 
     pub fn push_px(self, raw_rect: DamageRectPx) -> void {
+        if !self.is_valid() {
+            return
+        }
         unsafe {
             push_damage_rect_bounded(
                 mut (*self.ptr).rects,
@@ -321,6 +362,9 @@ impl DamageRegionAccumulator {
     }
 
     pub fn clone_rects(self) -> Vec[DamageRectPx] {
+        if !self.is_valid() {
+            return Vec[DamageRectPx].new()
+        }
         let mut out = Vec[DamageRectPx].with_capacity(unsafe { (*self.ptr).rects.len() })
         let mut i: i64 = 0
         while i < unsafe { (*self.ptr).rects.len() } {
@@ -340,13 +384,52 @@ struct ScrollDomainState {
     scroll_y_px: i32,
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn scroll_band_rect_of(st: ScrollDomainState) -> DamageRectPx {
+    let y0_u64 = sd_u32_add_u64(st.viewport_px.y, st.pinned_header_px)
+    let y1_raw_u64 = sd_u32_add_u64(st.viewport_px.y, st.viewport_px.height)
+    let footer_u64 = builtin.to[u64](st.pinned_footer_px)
+    let y1_u64 = if y1_raw_u64 > footer_u64 { y1_raw_u64 - footer_u64 } else { y0_u64 }
+    let h_u64 = if y1_u64 > y0_u64 { y1_u64 - y0_u64 } else { 0 }
+    let y0 = if y0_u64 > SD_U32_MAX_U64 {
+        builtin.lossy_to[u32](SD_U32_MAX_U64)
+    } else {
+        builtin.lossy_to[u32](y0_u64)
+    }
+    let h = if h_u64 > SD_U32_MAX_U64 {
+        builtin.lossy_to[u32](SD_U32_MAX_U64)
+    } else {
+        builtin.lossy_to[u32](h_u64)
+    }
+    return DamageRectPx {
+        x: st.viewport_px.x,
+        y: y0,
+        width: st.viewport_px.width,
+        height: h,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn clamp_content_height_state(mut st: ScrollDomainState, content_height_px: u32) -> ScrollDomainState {
+    st.content_height_px = content_height_px
+    let band = scroll_band_rect_of(st)
+    let max_scroll = compute_max_scroll_px(content_height_px, band.height)
+    st.scroll_y_px = sd_i32_clamp(st.scroll_y_px, 0, max_scroll)
+    return st
+}
+
 /// Independent scroll domain controller with pinned header/footer exclusions, floating overlay
 /// hazard detection, and automatic host capability downgrade (`KOV-1685`).
-/// UI-thread aliases share the state arena. Destroy once after the last use.
+/// UI-thread aliases share the state arena; `destroy()` is idempotent and post-destroy reads are safe.
 @thread_bound
 pub struct IndependentScrollDomain {
     arena: ArenaMgr,
-    slot: UnsafeCell[ScrollDomainState],
+    slot: Option[ArenaRef[ScrollDomainState]],
+    ptr: *mut ScrollDomainState,
 }
 
 impl IndependentScrollDomain {
@@ -365,51 +448,67 @@ impl IndependentScrollDomain {
             content_height_px: content_height_px,
             scroll_y_px: 0,
         }
-        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](builtin.size_of[ScrollDomainState]() + 512)))
-        let s = with (mem: arena) { UnsafeCell[ScrollDomainState].new(initial) }
-        return IndependentScrollDomain { arena: arena, slot: s }
+        let arena = ArenaMgr.unbounded()
+        let slot = ArenaRef[ScrollDomainState].new(arena) ?? {
+            assert(false)
+            return IndependentScrollDomain {
+                arena: arena,
+                slot: None,
+                ptr: unsafe { ptr.from_addr[*mut ScrollDomainState](0) },
+            }
+        }
+        let p = unsafe { ptr.from_addr[*mut ScrollDomainState](slot.address()) }
+        unsafe { *p = initial }
+        return IndependentScrollDomain {
+            arena: arena,
+            slot: Some(slot),
+            ptr: p,
+        }
+    }
+
+    @no_suspend
+    fn is_valid(self) -> bool {
+        if builtin.addr(self.ptr) == 0 {
+            return false
+        }
+        if let Some(s) = self.slot {
+            return s.is_valid()
+        }
+        return false
     }
 
     pub fn destroy(self) -> void {
+        if !self.is_valid() {
+            return
+        }
         self.arena.destroy()
     }
 
-    pub fn domain_id(self) -> u64 { return self.slot.get().domain_id }
-    pub fn scroll_y_px(self) -> i32 { return self.slot.get().scroll_y_px }
-    pub fn viewport_px(self) -> DamageRectPx { return self.slot.get().viewport_px }
+    pub fn domain_id(self) -> u64 {
+        if !self.is_valid() { return 0 }
+        return unsafe { (*self.ptr).domain_id }
+    }
+
+    pub fn scroll_y_px(self) -> i32 {
+        if !self.is_valid() { return 0 }
+        return unsafe { (*self.ptr).scroll_y_px }
+    }
+
+    pub fn viewport_px(self) -> DamageRectPx {
+        if !self.is_valid() { return DamageRectPx {} }
+        return unsafe { (*self.ptr).viewport_px }
+    }
 
     pub fn scroll_band_rect(self) -> DamageRectPx {
-        let st = self.slot.get()
-        let y0_u64 = sd_u32_add_u64(st.viewport_px.y, st.pinned_header_px)
-        let y1_raw_u64 = sd_u32_add_u64(st.viewport_px.y, st.viewport_px.height)
-        let footer_u64 = builtin.to[u64](st.pinned_footer_px)
-        let y1_u64 = if y1_raw_u64 > footer_u64 { y1_raw_u64 - footer_u64 } else { y0_u64 }
-        let h_u64 = if y1_u64 > y0_u64 { y1_u64 - y0_u64 } else { 0 }
-        let y0 = if y0_u64 > SD_U32_MAX_U64 {
-            builtin.lossy_to[u32](SD_U32_MAX_U64)
-        } else {
-            builtin.lossy_to[u32](y0_u64)
-        }
-        let h = if h_u64 > SD_U32_MAX_U64 {
-            builtin.lossy_to[u32](SD_U32_MAX_U64)
-        } else {
-            builtin.lossy_to[u32](h_u64)
-        }
-        return DamageRectPx {
-            x: st.viewport_px.x,
-            y: y0,
-            width: st.viewport_px.width,
-            height: h,
-        }
+        if !self.is_valid() { return DamageRectPx {} }
+        let st = unsafe { *self.ptr }
+        return scroll_band_rect_of(st)
     }
 
     pub fn set_content_height(self, content_height_px: u32) -> void {
-        let mut st = self.slot.get()
-        st.content_height_px = content_height_px
-        let band = self.scroll_band_rect()
-        let max_scroll = compute_max_scroll_px(content_height_px, band.height)
-        st.scroll_y_px = sd_i32_clamp(st.scroll_y_px, 0, max_scroll)
-        self.slot.set(st)
+        if !self.is_valid() { return }
+        let st = clamp_content_height_state(unsafe { *self.ptr }, content_height_px)
+        unsafe { *self.ptr = st }
     }
 
     pub fn set_viewport(
@@ -418,12 +517,13 @@ impl IndependentScrollDomain {
         pinned_header_px: u32,
         pinned_footer_px: u32,
     ) -> void {
-        let mut st = self.slot.get()
+        if !self.is_valid() { return }
+        let mut st = unsafe { *self.ptr }
         st.viewport_px = viewport_px
         st.pinned_header_px = pinned_header_px
         st.pinned_footer_px = pinned_footer_px
-        self.slot.set(st)
-        self.set_content_height(st.content_height_px)
+        st = clamp_content_height_state(st, st.content_height_px)
+        unsafe { *self.ptr = st }
     }
 
     /// Plans a frame's `ScrollBlitDesc` and bounded `DamageRectPx` list for a requested scroll delta,
@@ -439,8 +539,19 @@ impl IndependentScrollDomain {
         overlay_occluders: []DamageRectPx,
         max_damage_rects: u32,
     ) -> ScrollFramePlan {
-        let mut st = self.slot.get()
-        let band = self.scroll_band_rect()
+        if !self.is_valid() {
+            return ScrollFramePlan {
+                mode: ScrollPlanMode.NoScroll,
+                overlay_occluded: false,
+                scroll_blit: ScrollBlitDesc {},
+                damage_rects: Vec[DamageRectPx].new(),
+                total_damage_area_px: 0,
+                clamped_scroll_y_px: 0,
+                applied_delta_px: 0,
+            }
+        }
+        let mut st = unsafe { *self.ptr }
+        let band = scroll_band_rect_of(st)
         let has_band = band.height > 0 && band.width > 0
         let prev_scroll = st.scroll_y_px
         let mut next_scroll = prev_scroll
@@ -450,7 +561,7 @@ impl IndependentScrollDomain {
             next_scroll = clamp_next_scroll_px(prev_scroll, requested_delta_y_px, max_scroll)
             delta_px = next_scroll - prev_scroll
             st.scroll_y_px = next_scroll
-            self.slot.set(st)
+            unsafe { *self.ptr = st }
         }
 
         let max_rects = normalize_max_damage_rects(max_damage_rects)
