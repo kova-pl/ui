@@ -1,0 +1,509 @@
+//! Regression suite for w23 reactive, scroll-domain, snapshot-signal, IME & A11y fixes.
+package tests.pure_kova.test_w23_reactive_layout_a11y_regressions
+
+import rt.atomic.{atomic_fetch_add_usize}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.sync.{Channel}
+import std.task.{TaskScope}
+import x.app.scope.{OwnerJob}
+import x.infra.layout.contract.{LayoutBoxC}
+import x.ui.{
+    AccessibilityBounds,
+    ReactiveGraph,
+    ReadCtx,
+    SurfaceRect,
+    TrackCtx,
+    WriteCtx,
+    bounds_intersects_viewport,
+}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.hybrid.{DamageRectPx, FullRepaintReason, SurfaceBackendCaps}
+import x.ui.ime_a11y_closure.{compute_clamped_candidate_rect}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.refresh.{Refresh, RefreshHost, RefreshTrigger}
+import x.ui.runtime.a11y_projection.{
+    A11yMetaRegistry,
+    A11yNodeMeta,
+    A11yRole,
+    project_a11y_tree_from_boxes,
+}
+import x.ui.scroll_domain.{
+    DamageRegionAccumulator,
+    IndependentScrollDomain,
+    ScrollPlanMode,
+}
+import x.ui.store.snapshot_signal.{
+    SnapshotConsumerId,
+    SnapshotSignal,
+    SnapshotSignalError,
+}
+
+@unique
+struct DropCountJob {
+    value: i64,
+    drops: usize,
+}
+
+impl Drop for DropCountJob {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_usize(self.drops, 1)
+    }
+}
+
+impl OwnerJob for DropCountJob {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.value)
+    }
+}
+
+fn f32_nan() -> f32 {
+    return builtin.bitcast[f32](0x7fc00000 as u32)
+}
+
+fn f32_pos_inf() -> f32 {
+    return builtin.bitcast[f32](0x7f800000 as u32)
+}
+
+fn f32_neg_inf() -> f32 {
+    return builtin.bitcast[f32](0xff800000 as u32)
+}
+
+fn is_disposed_err[T](move res: Result[T, SnapshotSignalError]) -> bool {
+    return match move res {
+        Ok(_) => false,
+        Err(err) => match err {
+            .Disposed => true,
+            _ => false,
+        },
+    }
+}
+
+// ============================================================================
+// FINDING-1: RefreshHost bidirectional teardown & inert post-destroy triggers
+// ============================================================================
+
+@io
+fn test_finding1_graph_destroyed_before_refresh_host() -> void {
+    let mut counter = Vec[usize].new()
+    counter.push(0)
+    let drop_addr = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut host = RefreshHost[i64].new(1, 4)
+    let mut graph = ReactiveGraph.create()
+    let scope_cell = UnsafeCell[Option[UiScope]].new(None)
+    graph.with_write(|w: WriteCtx| {
+        scope_cell.set(Some(UiScope.mount(w)))
+    })
+    let scope = scope_cell.get() ?? { assert(false); host.destroy(); graph.destroy(); return }
+    let target = host.bind(scope, 10)
+    let trig = target.trigger[DropCountJob]()
+    let enqueued = scope.dispatch(|ctx: EventCtx| {
+        let ok = ctx.run_latest_refresh(trig, DropCountJob { value: 42, drops: drop_addr })
+        assert_msg(ok, "F1A_ENQUEUE_LIVE")
+    })
+    assert_msg(enqueued, "F1A_DISPATCH_LIVE")
+    assert_msg(host.queued() == 1, "F1A_QUEUED_1")
+
+    // Destroy ReactiveGraph + UiScope FIRST while a @unique job is queued.
+    graph.destroy()
+
+    // Host frame/shutdown/destroy must not UAF graph_arena and must drop the queued job exactly once.
+    let _ = host.frame(8)
+    assert_msg(atomic_fetch_add_usize(drop_addr, 0) == 1, "F1A_DROPPED_ONCE_ON_FRAME_RETIRE")
+    assert_msg(host.shutdown(1000000000), "F1A_SHUTDOWN_OK")
+    host.destroy()
+    assert_msg(atomic_fetch_add_usize(drop_addr, 0) == 1, "F1A_DROP_COUNT_STABLE_AFTER_DESTROY")
+}
+
+@io
+fn test_finding1_host_destroyed_before_graph_and_inert_triggers() -> void {
+    let mut counter = Vec[usize].new()
+    counter.push(0)
+    let drop_addr = builtin.addr(counter.as_mut_slice().as_ptr())
+
+    let mut host = RefreshHost[i64].new(1, 4)
+    let mut graph = ReactiveGraph.create()
+
+    let scope_cell = UnsafeCell[Option[UiScope]].new(None)
+    graph.with_write(|w: WriteCtx| {
+        scope_cell.set(Some(UiScope.mount(w)))
+    })
+    let scope = scope_cell.get() ?? { assert(false); host.destroy(); graph.destroy(); return }
+    let target = host.bind(scope, 5)
+    let old_trig = target.trigger[DropCountJob]()
+    let ok = scope.dispatch(|ctx: EventCtx| {
+        assert_msg(
+            ctx.run_latest_refresh(old_trig, DropCountJob { value: 77, drops: drop_addr }),
+            "F1B_ENQUEUE_BEFORE_DESTROY",
+        )
+    })
+    assert_msg(ok, "F1B_DISPATCH_OK")
+
+    // Directly destroy RefreshHost WITHOUT calling shutdown() first.
+    host.destroy()
+    assert_msg(atomic_fetch_add_usize(drop_addr, 0) == 1, "F1B_QUEUED_JOB_DROPPED_ON_DIRECT_DESTROY")
+
+    assert_msg(!target.is_open(), "F1B_TARGET_CLOSED_AFTER_HOST_DESTROY")
+    assert_msg(!target.has_pending_submit(), "F1B_NO_PENDING_AFTER_HOST_DESTROY")
+
+    let inert_trig = target.trigger[DropCountJob]()
+    let inert_custom = target.trigger_with_launcher[DropCountJob](|_t: TaskScope, _r: Channel[i64], move job: DropCountJob| -> Result[void, DropCountJob] {
+        return Err(move job)
+    })
+
+    let dispatched = scope.dispatch(|ctx: EventCtx| {
+        let r1 = ctx.run_latest_refresh(old_trig, DropCountJob { value: 1, drops: drop_addr })
+        assert_msg(!r1, "F1B_OLD_TRIG_REJECTED")
+        let r2 = ctx.run_latest_refresh(inert_trig, DropCountJob { value: 2, drops: drop_addr })
+        assert_msg(!r2, "F1B_INERT_TRIG_REJECTED")
+        let r3 = ctx.run_latest_refresh(inert_custom, DropCountJob { value: 3, drops: drop_addr })
+        assert_msg(!r3, "F1B_INERT_CUSTOM_REJECTED")
+    })
+    assert_msg(dispatched, "F1B_SCOPE_STILL_LIVE")
+    assert_msg(atomic_fetch_add_usize(drop_addr, 0) == 4, "F1B_ALL_REJECTED_JOBS_IMMEDIATELY_DROPPED")
+
+    // Destroy graph AFTER host was already destroyed.
+    graph.destroy()
+}
+
+// ============================================================================
+// FINDING-2: DamageRegionAccumulator & IndependentScrollDomain alias safety
+// ============================================================================
+
+fn test_finding2_scroll_domain_and_damage_accumulator_aliases() -> void {
+    // 2A. DamageRegionAccumulator
+    let acc = DamageRegionAccumulator.create(640, 480, 4)
+    let acc_alias = acc
+    acc.push_px(DamageRectPx { x: 10, y: 20, width: 30, height: 40 })
+    assert_msg(acc_alias.rect_count() == 1, "F2A_ALIAS_SEES_PUSH")
+    assert_msg(acc_alias.total_area_px() == 1200, "F2A_ALIAS_AREA")
+
+    acc.destroy()
+    acc_alias.destroy() // idempotent second destroy: zero double-free
+
+    acc_alias.push_px(DamageRectPx { x: 0, y: 0, width: 10, height: 10 })
+    acc_alias.push_surface_rect(SurfaceRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 })
+    acc_alias.clear()
+    assert_msg(acc_alias.rect_count() == 0, "F2A_POST_DESTROY_COUNT_0")
+    assert_msg(acc_alias.total_area_px() == 0, "F2A_POST_DESTROY_AREA_0")
+    let cloned = acc_alias.clone_rects()
+    assert_msg(cloned.len() == 0, "F2A_POST_DESTROY_CLONE_EMPTY")
+
+    // 2B. IndependentScrollDomain
+    let vp = DamageRectPx { x: 0, y: 0, width: 640, height: 480 }
+    let dom = IndependentScrollDomain.create(99, vp, 40, 20, 2000)
+    let dom_alias = dom
+    assert_msg(dom_alias.domain_id() == 99, "F2B_ALIAS_ID")
+
+    dom.destroy()
+    dom_alias.destroy() // idempotent second destroy: zero double-free
+
+    assert_msg(dom_alias.domain_id() == 0, "F2B_POST_DESTROY_ID_0")
+    assert_msg(dom_alias.scroll_y_px() == 0, "F2B_POST_DESTROY_SCROLL_0")
+    let dvp = dom_alias.viewport_px()
+    assert_msg(dvp.x == 0 && dvp.y == 0 && dvp.width == 0 && dvp.height == 0, "F2B_POST_DESTROY_VP_ZERO")
+    let dband = dom_alias.scroll_band_rect()
+    assert_msg(dband.x == 0 && dband.y == 0 && dband.width == 0 && dband.height == 0, "F2B_POST_DESTROY_BAND_ZERO")
+
+    dom_alias.set_viewport(vp, 10, 10)
+    dom_alias.set_content_height(4000)
+
+    let empty_dirty = Vec[DamageRectPx].new()
+    let empty_occ = Vec[DamageRectPx].new()
+    let caps = SurfaceBackendCaps { partial_present: true, ring_scroll: true }
+    let plan = dom_alias.plan_scroll_frame(
+        32,
+        640,
+        480,
+        caps,
+        FullRepaintReason.None,
+        empty_dirty.as_slice(),
+        empty_occ.as_slice(),
+        4,
+    )
+    assert_msg(plan.mode == ScrollPlanMode.NoScroll, "F2B_POST_DESTROY_PLAN_NOSCROLL")
+    assert_msg(plan.damage_rects.len() == 0, "F2B_POST_DESTROY_PLAN_EMPTY_RECTS")
+    assert_msg(plan.total_damage_area_px == 0, "F2B_POST_DESTROY_PLAN_AREA_0")
+    assert_msg(plan.clamped_scroll_y_px == 0, "F2B_POST_DESTROY_PLAN_CLAMP_0")
+    assert_msg(plan.applied_delta_px == 0, "F2B_POST_DESTROY_PLAN_DELTA_0")
+    plan.destroy()
+}
+
+// ============================================================================
+// FINDING-3: SnapshotSignal alias safety, bidirectional teardown & reentry
+// ============================================================================
+
+@io
+fn test_finding3_snapshot_signal_alias_and_teardown() -> void {
+    let mut graph = ReactiveGraph.create()
+    let hook_stats_epoch = UnsafeCell[u64].new(0)
+    let hook_peek_epoch = UnsafeCell[u64].new(0)
+    let sig_cell = UnsafeCell[Option[SnapshotSignal[i64, i64]]].new(None)
+    let track_checked = UnsafeCell[bool].new(false)
+
+    graph.with_write(|w: WriteCtx| {
+        let snap = SnapshotSignal[i64, i64].create_with_release(
+            w,
+            100,
+            16,
+            8,
+            1024,
+            Some(|_old: i64| {
+                if let Some(live) = sig_cell.get() {
+                    let st = live.stats()
+                    hook_stats_epoch.set(st.current_epoch)
+                    w.with_read(|r: ReadCtx| {
+                        if let Ok(ep) = live.peek_epoch(r) {
+                            hook_peek_epoch.set(ep)
+                        }
+                    })
+                }
+            }),
+        )
+        sig_cell.set(Some(snap))
+        let alias = snap
+        let cid = snap.register_consumer(4) catch { assert(false); return }
+        let e2 = snap.publish(w, 200, 1, 16, 16) catch { assert(false); 0 }
+        assert_msg(e2 == 2, "F3_PUBLISH_E2")
+        assert_msg(hook_stats_epoch.get() == 2, "F3_HOOK_REENTRANT_STATS")
+        assert_msg(hook_peek_epoch.get() == 2, "F3_HOOK_REENTRANT_PEEK")
+
+        assert_msg(snap.dispose(w), "F3_DISPOSE_OK")
+        snap.destroy()
+        alias.destroy() // idempotent second destroy
+
+        let st = alias.stats()
+        assert_msg(
+            st.current_epoch == 0 && st.buffered_deltas == 0 && st.buffered_bytes == 0 && st.active_consumers == 0,
+            "F3_ALIAS_STATS_EMPTY",
+        )
+        assert_msg(is_disposed_err(alias.register_consumer(4)), "F3_ALIAS_REGISTER_DISPOSED")
+        assert_msg(!alias.unregister_consumer(cid), "F3_ALIAS_UNREGISTER_FALSE")
+        assert_msg(is_disposed_err(alias.validated_epoch_word(w)), "F3_ALIAS_VALIDATED_DISPOSED")
+        assert_msg(is_disposed_err(alias.publish(w, 300, 2, 16, 16)), "F3_ALIAS_PUBLISH_DISPOSED")
+        let pw = alias.pull_for_write(w, cid)
+        assert_msg(is_disposed_err(move pw), "F3_ALIAS_PULL_WRITE_DISPOSED")
+        assert_msg(!alias.dispose(w), "F3_ALIAS_DISPOSE_FALSE")
+
+        w.with_read(|r: ReadCtx| {
+            assert_msg(is_disposed_err(alias.peek_epoch(r)), "F3_ALIAS_PEEK_EPOCH_DISPOSED")
+            assert_msg(is_disposed_err(alias.peek_snapshot(r)), "F3_ALIAS_PEEK_SNAP_DISPOSED")
+            let pr = alias.pull(r, cid)
+            assert_msg(is_disposed_err(move pr), "F3_ALIAS_PULL_DISPOSED")
+        })
+        let mut wm = w
+        let mh = wm.create_memo(|t: TrackCtx, _arg: i64| -> i64 {
+            assert_msg(is_disposed_err(alias.track_epoch(t)), "F3_ALIAS_TRACK_DISPOSED")
+            track_checked.set(true)
+            return 1
+        }, 0)
+        let v = wm.refresh_memo(mh) ?? 0
+        assert_msg(v == 1, "F3_MEMO_TRACK_VALUE")
+        assert_msg(track_checked.get(), "F3_EFFECT_TRACK_EVALUATED")
+    })
+    graph.destroy()
+
+    // Bidirectional teardown order: ReactiveGraph destroyed FIRST -> snap.destroy() AFTER
+    let mut g2 = ReactiveGraph.create()
+    let snap2_cell = UnsafeCell[Option[SnapshotSignal[i64, i64]]].new(None)
+    g2.with_write(|w: WriteCtx| {
+        let s2 = SnapshotSignal[i64, i64].create(w, 1, 8, 4, 256)
+        snap2_cell.set(Some(s2))
+    })
+    g2.destroy()
+    if let Some(s2) = snap2_cell.get() {
+        s2.destroy()
+        s2.destroy()
+    }
+
+    // Bidirectional teardown order: snap.destroy() FIRST -> ReactiveGraph destroyed AFTER
+    let mut g3 = ReactiveGraph.create()
+    g3.with_write(|w: WriteCtx| {
+        let s3 = SnapshotSignal[i64, i64].create(w, 1, 8, 4, 256)
+        s3.destroy()
+    })
+    g3.destroy()
+}
+
+// ============================================================================
+// FINDING-4: compute_clamped_candidate_rect non-finite & f64 overflow guards
+// ============================================================================
+
+fn assert_bounds_finite(b: AccessibilityBounds, tag: String) -> void {
+    assert_msg(
+        is_finite_f32(b.x) && is_finite_f32(b.y) && is_finite_f32(b.w) && is_finite_f32(b.h),
+        tag,
+    )
+}
+
+fn test_finding4_ime_candidate_rect_guards() -> void {
+    let nan = f32_nan()
+    let pinf = f32_pos_inf()
+
+    // 1. viewport_w = NaN with finite candidate_w and +Inf candidate_w
+    let r1a = compute_clamped_candidate_rect(30.0, 25.0, 10.0, 0.0, 0.0, 1.0, nan, 100.0, 80.0, 50.0)
+    assert_bounds_finite(r1a, "F4_1A_FINITE")
+    assert_msg(r1a.x == 0.0 && r1a.w == 0.0, "F4_1A_EXACT")
+
+    let r1b = compute_clamped_candidate_rect(30.0, 25.0, 10.0, 0.0, 0.0, 1.0, nan, 100.0, pinf, 50.0)
+    assert_bounds_finite(r1b, "F4_1B_FINITE")
+    assert_msg(r1b.x == 0.0 && r1b.w == 0.0, "F4_1B_EXACT")
+
+    // 2. viewport_w = +Inf, candidate_w = +Inf, caret_x = +Inf
+    let r2 = compute_clamped_candidate_rect(pinf, 0.0, 10.0, 0.0, 0.0, 1.0, pinf, 100.0, pinf, 50.0)
+    assert_bounds_finite(r2, "F4_2_FINITE")
+    assert_msg(r2.x == 0.0 && r2.w == 0.0, "F4_2_EXACT")
+
+    // 3. caret_h = NaN on valid 200x100 viewport -> caret_h normalized to 0.0, y == 20.0
+    let r3 = compute_clamped_candidate_rect(10.0, 20.0, nan, 0.0, 0.0, 1.0, 200.0, 100.0, 40.0, 30.0)
+    assert_bounds_finite(r3, "F4_3_FINITE")
+    assert_msg(r3.x == 10.0 && r3.y == 20.0 && r3.w == 40.0 && r3.h == 30.0, "F4_3_EXACT")
+
+    // 4. scale = -2.0 and scale = +Inf -> scale normalized to 0.0, x == 0.0, y == 0.0
+    let r4a = compute_clamped_candidate_rect(50.0, 60.0, 10.0, 0.0, 0.0, -2.0, 200.0, 100.0, 40.0, 30.0)
+    assert_bounds_finite(r4a, "F4_4A_FINITE")
+    assert_msg(r4a.x == 0.0 && r4a.y == 0.0 && r4a.w == 40.0 && r4a.h == 30.0, "F4_4A_EXACT")
+
+    let r4b = compute_clamped_candidate_rect(50.0, 60.0, 10.0, 0.0, 0.0, pinf, 200.0, 100.0, 40.0, 30.0)
+    assert_bounds_finite(r4b, "F4_4B_FINITE")
+    assert_msg(r4b.x == 0.0 && r4b.y == 0.0 && r4b.w == 40.0 && r4b.h == 30.0, "F4_4B_EXACT")
+
+    // 5. f32 subtraction overflow: caret_y = 2.0e38, scroll_y = -2.0e38, scale = 1.0
+    let r5 = compute_clamped_candidate_rect(10.0, 2.0e38, 12.0, 0.0, -2.0e38, 1.0, 200.0, 100.0, 40.0, 30.0)
+    assert_bounds_finite(r5, "F4_5_FINITE")
+    assert_msg(r5.y >= 0.0 && r5.y <= 70.0 && r5.w == 40.0 && r5.h == 30.0, "F4_5_CLAMPED")
+    assert_msg(r5.y == 70.0, "F4_5_EXACT_BOTTOM_CLAMP")
+}
+
+// ============================================================================
+// FINDING-5: bounds_intersects_viewport & a11y_projection non-finite + ULP
+// ============================================================================
+
+fn make_layout_box(id: u32, parent: u32, x: f32, y: f32, w: f32, h: f32, flags: u32) -> LayoutBoxC {
+    return LayoutBoxC {
+        node_id: id,
+        parent_id: parent,
+        x: x,
+        y: y,
+        width: w,
+        height: h,
+        content_x: x,
+        content_y: y,
+        content_width: w,
+        content_height: h,
+        flags: flags,
+    }
+}
+
+fn test_finding5_a11y_nonfinite_and_ulp_precision() -> void {
+    let nan = f32_nan()
+    let pinf = f32_pos_inf()
+    let ninf = f32_neg_inf()
+
+    // 5A. bounds_intersects_viewport non-finite counterexamples -> exact false
+    assert_msg(!bounds_intersects_viewport(AccessibilityBounds { x: 0.0, y: 0.0, w: pinf, h: 10.0 }, 0.0, 0.0, 100.0, 100.0), "F5A_W_INF")
+    assert_msg(!bounds_intersects_viewport(AccessibilityBounds { x: nan, y: 0.0, w: 10.0, h: 10.0 }, 0.0, 0.0, 100.0, 100.0), "F5A_X_NAN")
+    assert_msg(!bounds_intersects_viewport(AccessibilityBounds { x: 10.0, y: 10.0, w: 10.0, h: 10.0 }, ninf, 0.0, pinf, 100.0), "F5A_V_INF")
+    assert_msg(!bounds_intersects_viewport(AccessibilityBounds { x: 10.0, y: 10.0, w: 10.0, h: 10.0 }, 0.0, 0.0, 100.0, nan), "F5A_VH_NAN")
+
+    // 5B. bounds_intersects_viewport real f32 ULP absorption counterexamples (1.0e8 + 1.0 == 1.0e8 in f32)
+    assert_msg(
+        bounds_intersects_viewport(AccessibilityBounds { x: 1.0e8, y: 0.0, w: 1.0, h: 10.0 }, 1.0e8, 0.0, 10.0, 10.0),
+        "F5B_ULP_X_BOUNDS",
+    )
+    assert_msg(
+        bounds_intersects_viewport(AccessibilityBounds { x: 0.0, y: 1.0e8, w: 10.0, h: 1.0 }, 0.0, 1.0e8, 10.0, 10.0),
+        "F5B_ULP_Y_BOUNDS",
+    )
+    assert_msg(
+        bounds_intersects_viewport(AccessibilityBounds { x: 1.0e8, y: 0.0, w: 10.0, h: 10.0 }, 1.0e8, 0.0, 1.0, 10.0),
+        "F5B_ULP_X_VIEWPORT",
+    )
+    assert_msg(
+        !bounds_intersects_viewport(AccessibilityBounds { x: 1.0e8 + 16.0, y: 0.0, w: 1.0, h: 10.0 }, 1.0e8, 0.0, 10.0, 10.0),
+        "F5B_ULP_DISJOINT_STILL_FALSE",
+    )
+
+    // 5C. a11y_projection end-to-end ULP precision counterexample
+    let mut boxes = HashMap[u32, LayoutBoxC].new()
+    // Clipping container (flags = 3: visible | clip) at large coordinate 1.0e8
+    let _ = boxes.insert(1, make_layout_box(1, 0, 1.0e8, 0.0, 100.0, 100.0, 3))
+    // Child inside container whose f32 sum 1.0e8 + 1.0 would absorb to 1.0e8 and falsely clip
+    let _ = boxes.insert(2, make_layout_box(2, 1, 1.0e8, 10.0, 1.0, 20.0, 1))
+    // Child genuinely outside container (x >= 1.0e8 + 100.0)
+    let _ = boxes.insert(3, make_layout_box(3, 1, 1.0e8 + 128.0, 10.0, 10.0, 20.0, 1))
+
+    let mut reg = A11yMetaRegistry.new()
+    let _ = reg.insert(1, A11yNodeMeta { role: A11yRole.Generic, label: "ClipParent" })
+    let _ = reg.insert(2, A11yNodeMeta { role: A11yRole.Button, label: "SmallAtLargeCoord" })
+    let _ = reg.insert(3, A11yNodeMeta { role: A11yRole.Button, label: "OutsideChild" })
+
+    let tree = project_a11y_tree_from_boxes(mut boxes, move reg, None)
+    assert_msg(tree.contains(1), "F5C_PARENT_PRESENT")
+    assert_msg(tree.contains(2), "F5C_ULP_CHILD_NOT_FALSELY_CLIPPED")
+    assert_msg(!tree.contains(3), "F5C_OUTSIDE_CHILD_CLIPPED")
+    assert_msg(tree.len() == 2, "F5C_EXACT_COUNT_2")
+
+    // 5D. Zero-area clipping container must clip straddling children (content_width == 0 or content_height == 0)
+    let mut zero_boxes = HashMap[u32, LayoutBoxC].new()
+    let _ = zero_boxes.insert(10, LayoutBoxC {
+        node_id: 10,
+        parent_id: 0,
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        content_x: 50.0,
+        content_y: 0.0,
+        content_width: 0.0,
+        content_height: 100.0,
+        flags: 3,
+    })
+    let _ = zero_boxes.insert(11, make_layout_box(11, 10, 40.0, 10.0, 20.0, 20.0, 1))
+    let _ = zero_boxes.insert(20, LayoutBoxC {
+        node_id: 20,
+        parent_id: 0,
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        content_x: 0.0,
+        content_y: 50.0,
+        content_width: 100.0,
+        content_height: 0.0,
+        flags: 3,
+    })
+    let _ = zero_boxes.insert(21, make_layout_box(21, 20, 10.0, 40.0, 20.0, 20.0, 1))
+
+    let mut zero_reg = A11yMetaRegistry.new()
+    let _ = zero_reg.insert(10, A11yNodeMeta { role: A11yRole.Generic, label: "ZeroWidthClipParent" })
+    let _ = zero_reg.insert(11, A11yNodeMeta { role: A11yRole.Button, label: "StraddlingXChild" })
+    let _ = zero_reg.insert(20, A11yNodeMeta { role: A11yRole.Generic, label: "ZeroHeightClipParent" })
+    let _ = zero_reg.insert(21, A11yNodeMeta { role: A11yRole.Button, label: "StraddlingYChild" })
+
+    let zero_tree = project_a11y_tree_from_boxes(mut zero_boxes, move zero_reg, None)
+    assert_msg(zero_tree.contains(10), "F5D_ZERO_W_PARENT_PRESENT")
+    assert_msg(!zero_tree.contains(11), "F5D_ZERO_W_STRADDLING_CHILD_CLIPPED")
+    assert_msg(zero_tree.contains(20), "F5D_ZERO_H_PARENT_PRESENT")
+    assert_msg(!zero_tree.contains(21), "F5D_ZERO_H_STRADDLING_CHILD_CLIPPED")
+    assert_msg(zero_tree.len() == 2, "F5D_EXACT_COUNT_2")
+}
+
+@io
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        test_finding1_graph_destroyed_before_refresh_host()
+        test_finding1_host_destroyed_before_graph_and_inert_triggers()
+        test_finding2_scroll_domain_and_damage_accumulator_aliases()
+        test_finding3_snapshot_signal_alias_and_teardown()
+        test_finding4_ime_candidate_rect_guards()
+        test_finding5_a11y_nonfinite_and_ulp_precision()
+    }
+    println("w23_reactive_layout_a11y_regressions PASS")
+}
