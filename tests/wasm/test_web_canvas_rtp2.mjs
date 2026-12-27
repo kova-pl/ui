@@ -10,6 +10,7 @@ import {
   loadVirtualAccessibility,
   dispose,
 } from "../../web/runtime/kova-ui-canvas.mjs"
+import { decodeOffscreenRtp2 } from "../../web/runtime/kova-ui-offscreen.mjs"
 
 const RTP2_MAGIC = 0x52545032
 const encoder = new TextEncoder()
@@ -408,4 +409,94 @@ test("PushOpacity pooling reuses OffscreenCanvas, short-circuits opacity >= 1, e
     assert.equal(constructed[i].width, 0)
     assert.equal(constructed[i].height, 0)
   }
+})
+
+test("decodeOffscreenRtp2 rejects overflowing nested PushTransform and f32-overflowing rect/stroke args", () => {
+  // 2 nested PushTransform(0, 0, 1e30, 1e30) overflows f32 (1e60 -> Infinity)
+  const overflowFill = new TapeBuilder()
+  overflowFill.pushTransform(0, 0, 1e30, 1e30)
+  overflowFill.pushTransform(0, 0, 1e30, 1e30)
+  overflowFill.fillRect(1, 1, 10, 10, 0xFFFFFFFF, 0)
+  overflowFill.popTransform()
+  overflowFill.popTransform()
+  assert.equal(decodeOffscreenRtp2(overflowFill.build()), null)
+
+  const overflowStroke = new TapeBuilder()
+  overflowStroke.pushTransform(0, 0, 1e30, 1e30)
+  overflowStroke.pushTransform(0, 0, 1e30, 1e30)
+  overflowStroke.strokeRect(1, 1, 10, 10, 0xFFFFFFFF, 2, 0)
+  overflowStroke.popTransform()
+  overflowStroke.popTransform()
+  assert.equal(decodeOffscreenRtp2(overflowStroke.build()), null)
+
+  // Single valid transform where strokeWidth * scale overflows f32 in emit(OP_STROKE_WIDTH, ...)
+  const overflowStrokeWidth = new TapeBuilder()
+  overflowStrokeWidth.pushTransform(0, 0, 1e20, 1e20)
+  overflowStrokeWidth.strokeRect(0, 0, 1, 1, 0xFFFFFFFF, 1e20, 0)
+  overflowStrokeWidth.popTransform()
+  assert.equal(decodeOffscreenRtp2(overflowStrokeWidth.build()), null)
+})
+
+test("executeRtp2Tape throws RangeError on overflowing nested PushTransform and cleans up ctx + opacity layers", () => {
+  let constructions = 0
+  const constructed = []
+  const makeMockCtx = (canvas) => ({
+    canvas,
+    globalAlpha: 1,
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    saveDepth: 0,
+    save() { this.saveDepth++ },
+    restore() { this.saveDepth-- },
+    setTransform() {},
+    clearRect() {},
+    beginPath() {},
+    rect() {},
+    roundRect() {},
+    clip() {},
+    fillRect() {},
+    strokeRect() {},
+    fill() {},
+    stroke() {},
+    fillText() {},
+    drawImage() {},
+    getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } },
+  })
+  class MockOffscreenCanvas {
+    constructor(w, h) {
+      constructions++
+      this.width = w
+      this.height = h
+      this._ctx = makeMockCtx(this)
+      constructed.push(this)
+    }
+    getContext() { return this._ctx }
+  }
+
+  const env = { OffscreenCanvas: MockOffscreenCanvas }
+  const rootCtx = makeMockCtx({ width: 128, height: 128 })
+
+  // 11 nested PushTransform(0, 0, 1e30, 1e30) inside PushOpacity(0.5) overflows f64 (> 1.8e308)
+  const tb = new TapeBuilder()
+  tb.pushOpacity(0.5)
+  for (let i = 0; i < 11; i++) tb.pushTransform(0, 0, 1e30, 1e30)
+  tb.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  for (let i = 0; i < 11; i++) tb.popTransform()
+  tb.popOpacity()
+
+  assert.throws(() => executeRtp2Tape(rootCtx, tb.build(), env), RangeError)
+  assert.equal(rootCtx.saveDepth, 0, "finally must balance root ctx.restore() on non-finite transform")
+  assert.equal(constructions, 1)
+  assert.equal(constructed[0]._ctx.saveDepth, 0, "finally must release offscreen opacity layer cleanly")
+
+  // Pool remains reusable with 0 leaked layers
+  const okTape = new TapeBuilder()
+  okTape.pushOpacity(0.5)
+  okTape.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  okTape.popOpacity()
+  executeRtp2Tape(rootCtx, okTape.build(), env)
+  assert.equal(constructions, 1, "offscreen opacity layer returned to pool without leak")
+  assert.equal(rootCtx.saveDepth, 0)
 })

@@ -65,7 +65,13 @@ export function decodeOffscreenRtp2(bytes) {
   try { frame = decodeOffscreenRtp2Tape(bytes) } catch { return null }
   if (!frame) return null
   const ops = []
-  const emit = (opcode, args = []) => ops.push({ opcode, argc: args.length, animMask: 0, flags: 0, args: new Float32Array(args) })
+  const emit = (opcode, args = []) => {
+    for (let i = 0; i < args.length; i++) {
+      if (!Number.isFinite(Math.fround(args[i]))) return false
+    }
+    ops.push({ opcode, argc: args.length, animMask: 0, flags: 0, args: new Float32Array(args) })
+    return true
+  }
   const color = (rgba, opacity) => [
     ((rgba >>> 24) & 255) / 255,
     ((rgba >>> 16) & 255) / 255,
@@ -88,7 +94,7 @@ export function decodeOffscreenRtp2(bytes) {
         const rect = transformRect(transforms[transforms.length - 1], op.x, op.y, op.width, op.height, op.cornerRadius)
         emit(OP_SAVE)
         emit(OP_BEGIN_PATH)
-        emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)
+        if (!emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)) return null
         emit(OP_CLIP)
         break
       }
@@ -100,14 +106,18 @@ export function decodeOffscreenRtp2(bytes) {
         if (opacities.length <= 1) return null
         opacities.pop()
         break
-      case 'PushTransform':
-        transforms.push([
-          transforms[transforms.length - 1][0] + op.translateX * transforms[transforms.length - 1][2],
-          transforms[transforms.length - 1][1] + op.translateY * transforms[transforms.length - 1][3],
-          transforms[transforms.length - 1][2] * op.scaleX,
-          transforms[transforms.length - 1][3] * op.scaleY,
-        ])
+      case 'PushTransform': {
+        const prev = transforms[transforms.length - 1]
+        const next = [
+          prev[0] + op.translateX * prev[2],
+          prev[1] + op.translateY * prev[3],
+          prev[2] * op.scaleX,
+          prev[3] * op.scaleY,
+        ]
+        if (!next.every(v => Number.isFinite(Math.fround(v)))) return null
+        transforms.push(next)
         break
+      }
       case 'PopTransform':
         if (transforms.length <= 1) return null
         transforms.pop()
@@ -117,13 +127,13 @@ export function decodeOffscreenRtp2(bytes) {
         const t = transforms[transforms.length - 1]
         const rect = transformRect(t, op.x, op.y, op.width, op.height, op.cornerRadius)
         emit(OP_BEGIN_PATH)
-        emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)
+        if (!emit(rect.length === 5 ? OP_ROUNDED_RECT : OP_RECT, rect)) return null
         if (op.type === 'FillRect') {
-          emit(OP_FILL_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))
+          if (!emit(OP_FILL_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))) return null
           emit(OP_FILL)
         } else {
-          emit(OP_STROKE_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))
-          emit(OP_STROKE_WIDTH, [op.strokeWidth * Math.min(Math.abs(t[2]), Math.abs(t[3]))])
+          if (!emit(OP_STROKE_COLOR, color(op.colorRgba, opacities[opacities.length - 1]))) return null
+          if (!emit(OP_STROKE_WIDTH, [op.strokeWidth * Math.min(Math.abs(t[2]), Math.abs(t[3]))])) return null
           emit(OP_STROKE)
         }
         break

@@ -355,10 +355,12 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
           }
           break
         }
-        case 8:
-          tStack.push(m)
-          m = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
+        case 8: {
+          const next = [m[0] * op.scaleX, m[1] * op.scaleX, m[2] * op.scaleY, m[3] * op.scaleY,
                m[4] + m[0] * op.translateX + m[2] * op.translateY, m[5] + m[1] * op.translateX + m[3] * op.translateY]
+          if (!next.every(Number.isFinite)) throw new RangeError("kova: rtp2 non-finite transform")
+          tStack.push(m)
+          m = next
           if (canSync) {
             cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
           } else {
@@ -367,6 +369,7 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
             if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
           }
           break
+        }
         case 9:
           m = tStack.pop()
           if (canSync) cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
