@@ -1,0 +1,412 @@
+//! Regression suite for W21 Pure-Kova Surface & Runtime bugfixes:
+//! - FINDING-2: TimelineLaneSurface LockSlot[usize] lifecycle hardening & dual-destroy order
+//! - FINDING-3: ViewportWindowY & document binary-search non-finite / negative / inverted normalization
+//! - FINDING-4: ChordKeymapRouter cross-scope pending_scope validation
+//! - FINDING-5: RichDocumentSurface & RichInputSurface +Inf dimension/font-size guards
+
+package tests.pure_kova.test_w21_surfaces_and_runtime_regressions
+
+import std.collections.{Vec}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.paint.{Painter}
+import x.ui.paragraph_shaper.{PureParagraph, PureTextBackend}
+import x.ui.runtime.event_router.{ChordKeymapRouter, KeyStroke, KeymapMatch}
+import x.ui.surfaces.doc_selection.{BlockLayoutMetric, hit_test_document_point}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.rich_input_surface.{RichInputSurface}
+import x.ui.surfaces.timeline_lane.{
+    TIMELINE_DIRTY_NONE,
+    TimelineDependencyEdge,
+    TimelineIntervalSpan,
+    TimelineLaneDef,
+    TimelineLaneSurface,
+}
+import x.ui.surfaces.types.{
+    SurfaceRect,
+    SurfaceSelectionPoint,
+    SurfaceSelectionRange,
+    SurfaceThemeTokens,
+    TimelineSpanItem,
+    ViewportWindowY,
+}
+
+fn make_doc_blocks() -> Vec[RichDocBlock] {
+    let mut blocks = Vec[RichDocBlock].new()
+    blocks.push(RichDocBlock {
+        block_id: 1,
+        kind: RichBlockKind.Paragraph,
+        text: "First paragraph block for viewport and hit-test checks.",
+    })
+    blocks.push(RichDocBlock {
+        block_id: 2,
+        kind: RichBlockKind.Paragraph,
+        text: "Second paragraph block in the middle.",
+    })
+    blocks.push(RichDocBlock {
+        block_id: 3,
+        kind: RichBlockKind.Paragraph,
+        text: "Third paragraph block at the end.",
+    })
+    return move blocks
+}
+
+@test
+fn test_w21_finding2_timeline_lane_cross_copy_and_arena_isolation() -> void {
+    let theme = SurfaceThemeTokens {}
+    let tl = TimelineLaneSurface.create(800.0, 400.0, 0.0, 1000.0)
+    let copy = tl
+
+    let mut lanes = Vec[TimelineLaneDef].new()
+    lanes.push(TimelineLaneDef { lane_id: 1, title: "Main" })
+    tl.set_lanes(lanes.as_slice())
+
+    let mut spans = Vec[TimelineIntervalSpan].new()
+    spans.push(TimelineIntervalSpan {
+        span_id: 10,
+        lane_id: 1,
+        start_us: 100.0,
+        end_us: Some(400.0),
+        label: "work",
+    })
+    tl.set_spans(spans.as_slice(), 500.0)
+    assert_eq(copy.viewport_width(), 800.0)
+    assert_eq(copy.span_count(), 1)
+    assert_eq(copy.lane_len(), 1)
+
+    // Destroy original handle twice (idempotent).
+    tl.destroy()
+    tl.destroy()
+
+    // Allocate a new live instance that may reuse the freed arena memory.
+    let other = TimelineLaneSurface.create(640.0, 320.0, 0.0, 500.0)
+    other.set_lanes(lanes.as_slice())
+    other.set_spans(spans.as_slice(), 500.0)
+
+    // Every public method on the destroyed shallow copy must safely degrade and never mutate `other`.
+    assert_eq(copy.viewport_width(), 0.0)
+    assert_eq(copy.viewport_height(), 0.0)
+    assert_eq(copy.gutter_width(), 0.0)
+    assert_eq(copy.view_start_us(), 0.0)
+    assert_eq(copy.view_duration_us(), 0.0)
+    assert_eq(copy.dirty_tree_total(), 0)
+    assert_eq(copy.draw_commands().len(), 0)
+    assert_eq(copy.virtual_ax_badges().len(), 0)
+    assert_eq(copy.span_count(), 0)
+    assert_eq(copy.lane_len(), 0)
+    let empty_lane = copy.lane_at(0)
+    assert_eq(empty_lane.lane_id, 0)
+    assert_eq(empty_lane.title, "")
+    assert(!copy.is_lane_hidden(lanes.index_get(0)))
+    assert_eq(copy.ax_badge_count(), 0)
+    assert_eq(copy.ax_badge_at(0).virtual_id, 0)
+
+    copy.set_lanes(lanes.as_slice())
+    copy.set_lane_collapsed(1, true)
+    let mut edges = Vec[TimelineDependencyEdge].new()
+    edges.push(TimelineDependencyEdge { from_span_id: 10, to_span_id: 11 })
+    copy.set_dependency_edges(edges.as_slice())
+    copy.set_spans(spans.as_slice(), 600.0)
+    copy.append_span(spans.index_get(0), 650.0)
+    copy.append_spans(spans.as_slice(), 700.0)
+    assert(!copy.close_span(10, 750.0))
+    copy.append_dependency_edge(TimelineDependencyEdge { from_span_id: 10, to_span_id: 12 })
+    copy.set_frozen_span_items(Vec[TimelineSpanItem].new())
+    assert_eq(copy.advance_live_clock(800.0), 0)
+    copy.zoom_at_pointer(100.0, 2.0)
+    copy.pan_by_pixels(50.0)
+    assert_eq(copy.set_crosshair_scrub(120.0, true), 0.0)
+
+    let cull_stats = copy.cull_and_build_commands(true)
+    assert_eq(cull_stats.total_spans, 0)
+    assert_eq(cull_stats.dirty_flags, TIMELINE_DIRTY_NONE)
+
+    let mut pt = Painter.create(640.0, 320.0) catch { assert(false); return }
+    let paint_stats = copy.paint(mut pt, theme, None)
+    let rec = pt.finish() catch { assert(false); return }
+    rec.destroy()
+    assert_eq(paint_stats.total_spans, 0)
+    assert_eq(paint_stats.dirty_flags, TIMELINE_DIRTY_NONE)
+
+    assert(copy.record_painting(theme, None).is_err())
+
+    // Verify `other` was not tampered with by any call on `copy`.
+    assert_eq(other.viewport_width(), 640.0)
+    assert_eq(other.viewport_height(), 320.0)
+    assert_eq(other.view_duration_us(), 500.0)
+    assert_eq(other.span_count(), 1)
+    assert_eq(other.lane_len(), 1)
+
+    let rec_ok = other.record_painting(theme, None) catch { assert(false); return }
+    let (other_rec, other_stats) = move rec_ok
+    assert_eq(other_stats.total_spans, 1)
+    other_rec.destroy()
+
+    // Destroying the shallow copy is also idempotent.
+    copy.destroy()
+    other.destroy()
+    other.destroy()
+}
+
+@test
+fn test_w21_finding2_timeline_lane_dual_destroy_order() -> void {
+    let theme = SurfaceThemeTokens {}
+    // Order 1: A destroyed first, then use B, then destroy B.
+    let a = TimelineLaneSurface.create(500.0, 200.0, 0.0, 1000.0)
+    let b = TimelineLaneSurface.create(700.0, 300.0, 100.0, 2000.0)
+    a.destroy()
+    a.destroy()
+    assert_eq(a.viewport_width(), 0.0)
+    assert_eq(b.viewport_width(), 700.0)
+    assert_eq(b.view_duration_us(), 2000.0)
+    b.zoom_at_pointer(200.0, 0.5)
+    let rec_b = b.record_painting(theme, None) catch { assert(false); return }
+    let (rb, _sb) = move rec_b
+    rb.destroy()
+    b.destroy()
+    b.destroy()
+
+    // Order 2: D destroyed first, then use C, then destroy C.
+    let c = TimelineLaneSurface.create(420.0, 240.0, 50.0, 1500.0)
+    let d = TimelineLaneSurface.create(900.0, 360.0, 0.0, 3000.0)
+    d.destroy()
+    d.destroy()
+    assert_eq(d.viewport_width(), 0.0)
+    assert_eq(c.viewport_width(), 420.0)
+    assert_eq(c.view_start_us(), 50.0)
+    c.pan_by_pixels(20.0)
+    let rec_c = c.record_painting(theme, None) catch { assert(false); return }
+    let (rc, _sc) = move rec_c
+    rc.destroy()
+    c.destroy()
+    c.destroy()
+}
+
+@test
+fn test_w21_finding3_viewport_window_and_doc_hittest_nonfinite() -> void {
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let neg_one: f32 = -1.0
+    let nan_v: f32 = z / z
+    let pos_inf: f32 = one / z
+    let neg_inf: f32 = neg_one / z
+
+    // NaN / +Inf / -Inf in top_y, bottom_y, overscan_px
+    let w_nan_top = ViewportWindowY { top_y: nan_v, bottom_y: 320.0, overscan_px: 32.0 }
+    assert(is_finite_f32(w_nan_top.expanded_top()))
+    assert(is_finite_f32(w_nan_top.expanded_bottom()))
+    assert(!w_nan_top.intersects(0.0, 40.0))
+
+    let w_inf_bot = ViewportWindowY { top_y: 0.0, bottom_y: pos_inf, overscan_px: 32.0 }
+    assert(is_finite_f32(w_inf_bot.expanded_top()))
+    assert(is_finite_f32(w_inf_bot.expanded_bottom()))
+    assert(!w_inf_bot.intersects(0.0, 40.0))
+
+    let w_ninf_top = ViewportWindowY { top_y: neg_inf, bottom_y: 320.0, overscan_px: nan_v }
+    assert(is_finite_f32(w_ninf_top.expanded_top()))
+    assert(is_finite_f32(w_ninf_top.expanded_bottom()))
+    assert(!w_ninf_top.intersects(0.0, 40.0))
+
+    // Negative overscan_px must normalize to 0.0 instead of inverting the window
+    let w_neg_over = ViewportWindowY { top_y: 100.0, bottom_y: 200.0, overscan_px: -80.0 }
+    assert_eq(w_neg_over.expanded_top(), 100.0)
+    assert_eq(w_neg_over.expanded_bottom(), 200.0)
+    assert(w_neg_over.intersects(150.0, 10.0))
+    assert(!w_neg_over.intersects(50.0, 20.0))
+
+    // Non-finite overscan_px with valid top/bottom normalizes overscan to 0.0
+    let w_inf_over = ViewportWindowY { top_y: 100.0, bottom_y: 200.0, overscan_px: pos_inf }
+    assert_eq(w_inf_over.expanded_top(), 100.0)
+    assert_eq(w_inf_over.expanded_bottom(), 200.0)
+    assert(w_inf_over.intersects(120.0, 20.0))
+
+    // Inverted interval top_y > bottom_y must not intersect even with large overscan
+    let w_inv = ViewportWindowY { top_y: 200.0, bottom_y: 100.0, overscan_px: 128.0 }
+    assert(is_finite_f32(w_inv.expanded_top()))
+    assert(is_finite_f32(w_inv.expanded_bottom()))
+    assert(!w_inv.intersects(150.0, 10.0))
+
+    // Non-finite or negative item heights must not intersect
+    let w_ok = ViewportWindowY { top_y: 0.0, bottom_y: 320.0, overscan_px: 32.0 }
+    assert(!w_ok.intersects(nan_v, 20.0))
+    assert(!w_ok.intersects(10.0, pos_inf))
+    assert(!w_ok.intersects(150.0, -50.0))
+    assert(!w_ok.intersects(10.0, -0.1))
+    assert(w_ok.intersects(150.0, 0.0))
+
+    // RichDocumentSurface paint_window_slice & record_window_slice with non-finite / inverted windows
+    let theme = SurfaceThemeTokens {}
+    let doc = RichDocumentSurface.create(480.0, 320, PureTextBackend.Deterministic)
+    let blocks = make_doc_blocks()
+    doc.set_selection(SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 2, utf16_offset: 10 },
+    })
+
+    let mut pt1 = Painter.create(480.0, 320.0) catch { assert(false); return }
+    let st_nan = doc.paint_window_slice(mut pt1, blocks.as_slice(), w_nan_top, theme)
+    let rec1 = pt1.finish() catch { assert(false); return }
+    rec1.destroy()
+    assert_eq(st_nan.drawn_block_count, 0)
+    assert_eq(st_nan.selection_rect_count, 0)
+
+    let rec_inv_res = doc.record_window_slice(blocks.as_slice(), w_inv, theme) catch { assert(false); return }
+    let (rec_inv, st_inv) = move rec_inv_res
+    assert_eq(st_inv.drawn_block_count, 0)
+    assert_eq(st_inv.selection_rect_count, 0)
+    rec_inv.destroy()
+
+    // hit_test_slice with NaN / +Inf / -Inf must return (0, 0)
+    let ht_nan_y = doc.hit_test_slice(blocks.as_slice(), 10.0, nan_v, theme)
+    assert_eq(ht_nan_y.block_index, 0)
+    assert_eq(ht_nan_y.utf16_offset, 0)
+
+    let ht_nan_x = doc.hit_test_slice(blocks.as_slice(), nan_v, 20.0, theme)
+    assert_eq(ht_nan_x.block_index, 0)
+    assert_eq(ht_nan_x.utf16_offset, 0)
+
+    let ht_inf_y = doc.hit_test_slice(blocks.as_slice(), 10.0, pos_inf, theme)
+    assert_eq(ht_inf_y.block_index, 0)
+    assert_eq(ht_inf_y.utf16_offset, 0)
+
+    let ht_ninf_x = doc.hit_test_slice(blocks.as_slice(), neg_inf, 20.0, theme)
+    assert_eq(ht_ninf_x.block_index, 0)
+    assert_eq(ht_ninf_x.utf16_offset, 0)
+
+    // hit_test_document_point with NaN / ±Inf must return (0, 0)
+    let mut metrics = Vec[BlockLayoutMetric].new()
+    metrics.push(BlockLayoutMetric { block_index: 0, top_y: 0.0, height_px: 30.0, content_x: 16.0, content_y: 4.0, utf16_len: 20 })
+    metrics.push(BlockLayoutMetric { block_index: 1, top_y: 40.0, height_px: 30.0, content_x: 16.0, content_y: 44.0, utf16_len: 20 })
+    let mut paras = Vec[Option[PureParagraph]].new()
+    paras.push(None)
+    paras.push(None)
+
+    let dp_nan = hit_test_document_point(metrics.as_slice(), paras.as_slice(), 10.0, nan_v)
+    assert_eq(dp_nan.block_index, 0)
+    assert_eq(dp_nan.utf16_offset, 0)
+
+    let dp_inf = hit_test_document_point(metrics.as_slice(), paras.as_slice(), pos_inf, 50.0)
+    assert_eq(dp_inf.block_index, 0)
+    assert_eq(dp_inf.utf16_offset, 0)
+
+    let dp_ninf = hit_test_document_point(metrics.as_slice(), paras.as_slice(), 10.0, neg_inf)
+    assert_eq(dp_ninf.block_index, 0)
+    assert_eq(dp_ninf.utf16_offset, 0)
+
+    doc.destroy()
+}
+
+@test
+fn test_w21_finding4_chord_keymap_cross_scope_pending_validation() -> void {
+    let ctrl: u8 = 2
+    let key_k: u32 = 75
+    let key_s: u32 = 83
+    let key_x: u32 = 88
+    let key_g: u32 = 71
+
+    // Fault A: cross-scope chord hijack must not fire terminal's chord after editor's prefix
+    let mut km_a = ChordKeymapRouter.new(1000)
+    assert(km_a.bind_chord(KeyStroke { key_code: key_k, mods: ctrl }, KeyStroke { key_code: key_s, mods: ctrl }, "editor", 10, "cmd.editor_save"))
+    assert(km_a.bind_chord(KeyStroke { key_code: key_k, mods: ctrl }, KeyStroke { key_code: key_x, mods: ctrl }, "terminal", 10, "cmd.term_chord"))
+
+    match km_a.feed_key(key_k, ctrl, 100, "editor") {
+        .PendingChord => {},
+        _ => assert_msg(false, "expected PendingChord in editor"),
+    }
+    assert(km_a.is_pending_chord(150))
+
+    match km_a.feed_key(key_x, ctrl, 200, "terminal") {
+        .None => {},
+        _ => assert_msg(false, "terminal chord must not be hijacked across scopes"),
+    }
+    assert(!km_a.is_pending_chord(200))
+
+    // Fault B: switching scope must not swallow new scope's single-stroke shortcut
+    let mut km_b = ChordKeymapRouter.new(1000)
+    assert(km_b.bind_chord(KeyStroke { key_code: key_k, mods: ctrl }, KeyStroke { key_code: key_s, mods: ctrl }, "editor", 10, "cmd.editor_save"))
+    assert(km_b.bind_single(KeyStroke { key_code: key_x, mods: ctrl }, "terminal", 10, "cmd.term_single"))
+
+    match km_b.feed_key(key_k, ctrl, 100, "editor") {
+        .PendingChord => {},
+        _ => assert_msg(false, "expected PendingChord in editor"),
+    }
+    match km_b.feed_key(key_x, ctrl, 200, "terminal") {
+        .Matched(cmd) => assert_eq(cmd, "cmd.term_single"),
+        _ => assert_msg(false, "expected terminal single-stroke shortcut to match"),
+    }
+    assert(!km_b.is_pending_chord(200))
+
+    // Positive guard: global chord continues across scope switch, while target-local chord is rejected
+    let mut km_c = ChordKeymapRouter.new(1000)
+    assert(km_c.bind_chord(KeyStroke { key_code: key_k, mods: ctrl }, KeyStroke { key_code: key_g, mods: ctrl }, "", 5, "cmd.global_chord"))
+    assert(km_c.bind_chord(KeyStroke { key_code: key_k, mods: ctrl }, KeyStroke { key_code: key_x, mods: ctrl }, "terminal", 10, "cmd.term_local"))
+
+    match km_c.feed_key(key_k, ctrl, 100, "editor") {
+        .PendingChord => {},
+        _ => assert_msg(false, "expected PendingChord for global chord"),
+    }
+    match km_c.feed_key(key_g, ctrl, 200, "terminal") {
+        .Matched(cmd) => assert_eq(cmd, "cmd.global_chord"),
+        _ => assert_msg(false, "expected global chord to continue across scopes"),
+    }
+    assert(!km_c.is_pending_chord(200))
+
+    match km_c.feed_key(key_k, ctrl, 300, "editor") {
+        .PendingChord => {},
+        _ => assert_msg(false, "expected PendingChord in editor"),
+    }
+    match km_c.feed_key(key_x, ctrl, 400, "terminal") {
+        .None => {},
+        _ => assert_msg(false, "terminal local chord must not fire after editor prefix"),
+    }
+    assert(!km_c.is_pending_chord(400))
+}
+
+@test
+fn test_w21_finding5_rich_surfaces_pos_inf_dimension_guards() -> void {
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let pos_inf: f32 = one / z
+    let theme = SurfaceThemeTokens {}
+
+    // RichDocumentSurface with +Inf width falls back to 640.0 and records cleanly.
+    let doc = RichDocumentSurface.create(pos_inf, 320, PureTextBackend.Deterministic)
+    assert_eq(doc.width_px(), 640.0)
+    let blocks = make_doc_blocks()
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 320.0, overscan_px: 32.0 }
+    let doc_rec_res = doc.record_window_slice(blocks.as_slice(), win, theme) catch { assert(false); return }
+    let (doc_rec, doc_stats) = move doc_rec_res
+    assert(doc_stats.drawn_block_count > 0)
+    doc_rec.destroy()
+    doc.destroy()
+
+    // RichInputSurface with +Inf dimensions/font falls back to finite defaults and records cleanly.
+    let ris = RichInputSurface.create(pos_inf, pos_inf, pos_inf, pos_inf, PureTextBackend.Deterministic)
+    assert_eq(ris.width_px(), 480.0)
+    assert_eq(ris.clamped_height_px(), 36.0)
+    ris.insert_text("hello ")
+    let cid = ris.insert_atomic_chip(64, "file.kova", "payload", pos_inf)
+    assert(cid > 0)
+    assert_eq(ris.chip_count(), 1)
+    let world = SurfaceRect { x: 0.0, y: 0.0, w: 480.0, h: 64.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+    let ris_rec_res = ris.record_input(world, vp, theme) catch { assert(false); return }
+    let (ris_rec, ris_snap) = move ris_rec_res
+    assert(is_finite_f32(ris_snap.clamped_height_px))
+    assert(is_finite_f32(ris_snap.content_height_px))
+    ris_rec.destroy()
+    ris.destroy()
+
+    // Huge finite min_height_px with +Inf max_height_px must not overflow min_h * 4.0 to +Inf.
+    let huge_min_h: f32 = 1.0e38
+    let ris_huge = RichInputSurface.create(480.0, huge_min_h, pos_inf, 14.0, PureTextBackend.Deterministic)
+    assert_eq(ris_huge.width_px(), 480.0)
+    assert(is_finite_f32(ris_huge.clamped_height_px()))
+    assert_eq(ris_huge.clamped_height_px(), huge_min_h)
+    let ris_huge_res = ris_huge.record_input(world, vp, theme) catch { assert(false); return }
+    let (ris_huge_rec, ris_huge_snap) = move ris_huge_res
+    assert(is_finite_f32(ris_huge_snap.clamped_height_px))
+    assert(is_finite_f32(ris_huge_snap.content_height_px))
+    ris_huge_rec.destroy()
+    ris_huge.destroy()
+}
