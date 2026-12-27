@@ -267,6 +267,8 @@ add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_w20_surfaces_runtime_regressions COMMAND "${KOVA_UI_KOVA_BIN}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w20_surfaces_and_runtime_regressions.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_w21_surfaces_runtime_regressions COMMAND "${KOVA_UI_KOVA_BIN}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w21_surfaces_and_runtime_regressions.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_r18_rich_text_runs COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_r18_rich_text_runs.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -286,6 +288,7 @@ set_tests_properties(
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
     kova_w20_surfaces_runtime_regressions
+    kova_w21_surfaces_runtime_regressions
     kova_r18_rich_text_runs
     kova_surface_rich_input_tests
     kova_surface_wave2_timeline_overlay_tests
