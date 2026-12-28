@@ -104,9 +104,6 @@ add_test(NAME kova_pure_cdp_document_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_pure_cdp_focus_press_guard_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_focus_press_guard.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
-add_test(NAME kova_w25_workbench_and_tree_view_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_workbench_and_tree_view_purefix.kova"
-    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_w25_cdp_and_ws_http_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_cdp_and_ws_http_purefix.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -146,7 +143,6 @@ set_tests_properties(
     kova_pure_cdp_dev_host_tests
     kova_pure_cdp_document_tests
     kova_pure_cdp_focus_press_guard_tests
-    kova_w25_workbench_and_tree_view_purefix_tests
     kova_w25_cdp_and_ws_http_purefix_tests
     kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
@@ -275,6 +271,8 @@ add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_w20_surfaces_runtime_regressions COMMAND "${KOVA_UI_KOVA_BIN}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w20_surfaces_and_runtime_regressions.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_w25_workbench_and_tree_view_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_workbench_and_tree_view_purefix.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_r18_rich_text_runs COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_r18_rich_text_runs.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -294,6 +292,7 @@ set_tests_properties(
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
     kova_w20_surfaces_runtime_regressions
+    kova_w25_workbench_and_tree_view_purefix_tests
     kova_r18_rich_text_runs
     kova_surface_rich_input_tests
     kova_surface_wave2_timeline_overlay_tests
