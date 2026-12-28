@@ -105,7 +105,8 @@ add_test(NAME kova_pure_cdp_focus_press_guard_tests COMMAND "${KOVA_UI_KOVA_BIN}
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_focus_press_guard.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_w25_workbench_and_tree_view_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_workbench_and_tree_view_purefix.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_workbench_and_tree_view_purefix.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_w25_cdp_and_ws_http_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w25_cdp_and_ws_http_purefix.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
