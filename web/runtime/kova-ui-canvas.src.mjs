@@ -248,7 +248,8 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
   const baseAlpha = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1
   let fallbackAlpha = 1
   let cur = ctx
-  const clipStack = [], tStack = [], ls = []
+  const clipStack = [], tStack = [], ls = [], unwind = []
+  const dropUnwind = (v) => { const i = unwind.lastIndexOf(v); if (i >= 0) unwind.splice(i, 1) }
 
   const pathRect = (c, x, y, w, h, r) => {
     c.beginPath()
@@ -274,14 +275,14 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
       switch (op.opcode) {
         case 1:
           clipStack.push({m: m.slice(), x: op.x, y: op.y, width: op.width, height: op.height, cornerRadius: op.cornerRadius})
-          if (!canSync) cur.save()
+          if (!canSync) { cur.save(); unwind.push(0) }
           pathRect(cur, op.x, op.y, op.width, op.height, op.cornerRadius)
           cur.clip()
           break
         case 2:
           clipStack.pop()
           if (canSync) syncCtx(cur)
-          else cur.restore()
+          else { dropUnwind(0); cur.restore() }
           break
         case 3:
           cur.fillStyle = rgbaCss(op.colorRgba)
@@ -324,6 +325,7 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
             fallbackAlpha *= op.opacity
             cur.globalAlpha = state.globalAlpha * op.opacity
             ls.push({p: null, state})
+            if (!canSync) unwind.push(state)
           }
           break
         }
@@ -346,6 +348,7 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
               releaseOpacityLayer(ctx, l.off)
             }
           } else {
+            if (!canSync) dropUnwind(l.state)
             fallbackAlpha = l.state.fallbackAlpha
             cur.globalAlpha = l.state.globalAlpha
             cur.fillStyle = l.state.fillStyle
@@ -365,6 +368,7 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
             cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
           } else {
             cur.save()
+            unwind.push(0)
             cur.translate(op.translateX, op.translateY)
             if ((op.scaleX !== 1 || op.scaleY !== 1) && cur.scale) cur.scale(op.scaleX, op.scaleY)
           }
@@ -373,7 +377,7 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
         case 9:
           m = tStack.pop()
           if (canSync) cur.setTransform(m[0], m[1], m[2], m[3], m[4], m[5])
-          else cur.restore()
+          else { dropUnwind(0); cur.restore() }
           break
       }
     }
@@ -385,18 +389,18 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
       }
       ctx.restore()
     } else {
-      if (typeof ctx.restore === "function") {
-        for (let i = tStack.length + clipStack.length; i > 0; i--) ctx.restore()
-      }
-      while (ls.length) {
-        const l = ls.pop()
-        if (l.state) {
-          fallbackAlpha = l.state.fallbackAlpha
-          ctx.globalAlpha = l.state.globalAlpha
-          ctx.fillStyle = l.state.fillStyle
-          ctx.strokeStyle = l.state.strokeStyle
-          ctx.lineWidth = l.state.lineWidth
-          ctx.font = l.state.font
+      const canRestore = typeof ctx.restore === "function"
+      while (unwind.length) {
+        const u = unwind.pop()
+        if (u === 0) {
+          if (canRestore) ctx.restore()
+        } else {
+          fallbackAlpha = u.fallbackAlpha
+          ctx.globalAlpha = u.globalAlpha
+          ctx.fillStyle = u.fillStyle
+          ctx.strokeStyle = u.strokeStyle
+          ctx.lineWidth = u.lineWidth
+          ctx.font = u.font
         }
       }
     }

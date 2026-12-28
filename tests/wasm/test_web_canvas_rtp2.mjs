@@ -541,4 +541,62 @@ test("executeRtp2Tape unwinds save stack and fallback opacity state on RangeErro
   assert.throws(() => executeRtp2Tape(mock2.ctx, tb2.build()), RangeError)
   assert.equal(mock2.stack.length, 0, "!canSync save stack must unwind to 0 when PushOpacity wraps PushClip")
   assert.equal(mock2.ctx.globalAlpha, 1, "!canSync globalAlpha must stay restored to 1 after ctx.restore()")
+
+  // Case 3: PushClip -> draw ops mutating fillStyle/strokeStyle/lineWidth/font -> PushOpacity(0.5) -> 11x PushTransform(1e30)
+  // Verifies LIFO unwind restores PushOpacity before outer PushClip ctx.restore() so dirty paint props are not written back.
+  const tb3 = new TapeBuilder()
+  tb3.pushClip(0, 0, 100, 100, 0)
+  tb3.fillRect(0, 0, 10, 10, 0xFF0000FF, 0)
+  tb3.strokeRect(2, 2, 8, 8, 0x00FF00FF, 7, 0)
+  tb3.drawText(4, 12, 0x0000FFFF, 18, "dirty")
+  tb3.pushOpacity(0.5)
+  for (let i = 0; i < 11; i++) tb3.pushTransform(0, 0, 1e30, 1e30)
+  tb3.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  for (let i = 0; i < 11; i++) tb3.popTransform()
+  tb3.popOpacity()
+  tb3.popClip()
+
+  const mock3 = createMockCanvas2d({withRoundRect: true})
+  mock3.ctx.fillStyle = "#111"
+  mock3.ctx.strokeStyle = "#222"
+  mock3.ctx.lineWidth = 3
+  mock3.ctx.font = "12px monospace"
+  assert.throws(() => executeRtp2Tape(mock3.ctx, tb3.build()), RangeError)
+  assert.equal(mock3.stack.length, 0, "!canSync save stack must unwind to 0 on interleaved PushClip -> draw -> PushOpacity")
+  assert.equal(mock3.ctx.globalAlpha, 1, "!canSync globalAlpha must be restored to 1")
+  assert.equal(mock3.ctx.fillStyle, "#111", "!canSync fillStyle must not be clobbered by inner PushOpacity state")
+  assert.equal(mock3.ctx.strokeStyle, "#222", "!canSync strokeStyle must not be clobbered by inner PushOpacity state")
+  assert.equal(mock3.ctx.lineWidth, 3, "!canSync lineWidth must not be clobbered by inner PushOpacity state")
+  assert.equal(mock3.ctx.font, "12px monospace", "!canSync font must not be clobbered by inner PushOpacity state")
+
+  // Case 4: Multi-layer alternating nesting (PushOpacity -> PushClip -> draw -> PushOpacity -> draw -> PushTransform -> 11x PushTransform)
+  const tb4 = new TapeBuilder()
+  tb4.pushOpacity(0.5)
+  tb4.pushClip(0, 0, 80, 80, 0)
+  tb4.fillRect(0, 0, 10, 10, 0xFF0000FF, 0)
+  tb4.pushOpacity(0.5)
+  tb4.strokeRect(1, 1, 5, 5, 0x00FF00FF, 9, 0)
+  tb4.pushTransform(4, 4, 2, 2)
+  tb4.drawText(0, 10, 0x0000FFFF, 24, "nested")
+  for (let i = 0; i < 11; i++) tb4.pushTransform(0, 0, 1e30, 1e30)
+  tb4.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  for (let i = 0; i < 11; i++) tb4.popTransform()
+  tb4.popTransform()
+  tb4.popOpacity()
+  tb4.popClip()
+  tb4.popOpacity()
+
+  const mock4 = createMockCanvas2d({withRoundRect: true})
+  mock4.ctx.globalAlpha = 0.8
+  mock4.ctx.fillStyle = "#aaa"
+  mock4.ctx.strokeStyle = "#bbb"
+  mock4.ctx.lineWidth = 2
+  mock4.ctx.font = "10px serif"
+  assert.throws(() => executeRtp2Tape(mock4.ctx, tb4.build()), RangeError)
+  assert.equal(mock4.stack.length, 0, "!canSync save stack must unwind to 0 on multi-layer alternating nesting")
+  assert.equal(mock4.ctx.globalAlpha, 0.8, "!canSync globalAlpha must be restored to caller initial value")
+  assert.equal(mock4.ctx.fillStyle, "#aaa")
+  assert.equal(mock4.ctx.strokeStyle, "#bbb")
+  assert.equal(mock4.ctx.lineWidth, 2)
+  assert.equal(mock4.ctx.font, "10px serif")
 })
