@@ -378,11 +378,28 @@ export function executeRtp2Tape(ctx, bytes, env = globalThis) {
       }
     }
   } finally {
-    while (ls.length) {
-      const l = ls.pop()
-      if (l.off) releaseOpacityLayer(ctx, l.off)
+    if (canSync) {
+      while (ls.length) {
+        const l = ls.pop()
+        if (l.off) releaseOpacityLayer(ctx, l.off)
+      }
+      ctx.restore()
+    } else {
+      if (typeof ctx.restore === "function") {
+        for (let i = tStack.length + clipStack.length; i > 0; i--) ctx.restore()
+      }
+      while (ls.length) {
+        const l = ls.pop()
+        if (l.state) {
+          fallbackAlpha = l.state.fallbackAlpha
+          ctx.globalAlpha = l.state.globalAlpha
+          ctx.fillStyle = l.state.fillStyle
+          ctx.strokeStyle = l.state.strokeStyle
+          ctx.lineWidth = l.state.lineWidth
+          ctx.font = l.state.font
+        }
+      }
     }
-    if (canSync) ctx.restore()
   }
   return frame
 }

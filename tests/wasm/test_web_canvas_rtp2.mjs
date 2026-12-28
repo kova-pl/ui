@@ -500,3 +500,45 @@ test("executeRtp2Tape throws RangeError on overflowing nested PushTransform and 
   assert.equal(constructions, 1, "offscreen opacity layer returned to pool without leak")
   assert.equal(rootCtx.saveDepth, 0)
 })
+
+test("executeRtp2Tape unwinds save stack and fallback opacity state on RangeError in !canSync ctx", () => {
+  // Case 1: PushClip -> PushOpacity(0.5) -> FillRect -> 11x PushTransform(0, 0, 1e30, 1e30)
+  const tb1 = new TapeBuilder()
+  tb1.pushClip(0, 0, 100, 100, 0)
+  tb1.pushOpacity(0.5)
+  tb1.fillRect(0, 0, 10, 10, 0xFF0000FF, 0)
+  for (let i = 0; i < 11; i++) tb1.pushTransform(0, 0, 1e30, 1e30)
+  tb1.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  for (let i = 0; i < 11; i++) tb1.popTransform()
+  tb1.popOpacity()
+  tb1.popClip()
+
+  const mock1 = createMockCanvas2d({withRoundRect: true})
+  mock1.ctx.fillStyle = "#111"
+  mock1.ctx.strokeStyle = "#222"
+  mock1.ctx.lineWidth = 3
+  mock1.ctx.font = "12px monospace"
+  assert.throws(() => executeRtp2Tape(mock1.ctx, tb1.build()), RangeError)
+  assert.equal(mock1.stack.length, 0, "!canSync save stack must unwind to 0 on RangeError")
+  assert.equal(mock1.ctx.globalAlpha, 1, "!canSync globalAlpha must be restored to 1")
+  assert.equal(mock1.ctx.fillStyle, "#111")
+  assert.equal(mock1.ctx.strokeStyle, "#222")
+  assert.equal(mock1.ctx.lineWidth, 3)
+  assert.equal(mock1.ctx.font, "12px monospace")
+
+  // Case 2: PushOpacity(0.5) outside PushClip -> 11x PushTransform(0, 0, 1e30, 1e30)
+  // Verifies ctx.restore() unwinding does not clobber globalAlpha back to 0.5.
+  const tb2 = new TapeBuilder()
+  tb2.pushOpacity(0.5)
+  tb2.pushClip(0, 0, 100, 100, 0)
+  for (let i = 0; i < 11; i++) tb2.pushTransform(0, 0, 1e30, 1e30)
+  tb2.fillRect(0, 0, 10, 10, 0xFFFFFFFF, 0)
+  for (let i = 0; i < 11; i++) tb2.popTransform()
+  tb2.popClip()
+  tb2.popOpacity()
+
+  const mock2 = createMockCanvas2d({withRoundRect: true})
+  assert.throws(() => executeRtp2Tape(mock2.ctx, tb2.build()), RangeError)
+  assert.equal(mock2.stack.length, 0, "!canSync save stack must unwind to 0 when PushOpacity wraps PushClip")
+  assert.equal(mock2.ctx.globalAlpha, 1, "!canSync globalAlpha must stay restored to 1 after ctx.restore()")
+})
