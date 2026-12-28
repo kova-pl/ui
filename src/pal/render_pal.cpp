@@ -538,7 +538,7 @@ PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr;
 #endif
 }; extern "C" { kova_pal_mono_font_t* kova_pal_mono_font_create_fallback( const char* primary_family_utf8,
 const char* const* fallback_families_utf8, uint32_t fallback_count, float font_px, float dpi_scale) {
-if (!std::isfinite(font_px) || !std::isfinite(dpi_scale) || font_px <= 0.0f || dpi_scale <= 0.0f || !std::isfinite(font_px * dpi_scale)) return nullptr; auto* font = new kova_pal_mono_font();
+const float eff_px_chk = font_px * dpi_scale; if (!std::isfinite(font_px) || !std::isfinite(dpi_scale) || font_px <= 0.0f || dpi_scale <= 0.0f || !std::isfinite(eff_px_chk) || eff_px_chk <= 0.0f || eff_px_chk > 4096.0f) return nullptr; auto* font = new kova_pal_mono_font();
 font->family = (primary_family_utf8 && primary_family_utf8[0] != '\0') ? primary_family_utf8 : "monospace"; font->font_px = font_px; font->dpi_scale = dpi_scale;
 font->alpha_slab.reserve(65536); font->color_slab.reserve(16384); const float eff_px = font_px * dpi_scale;
 build_normalized_fallback_chain(font->family, fallback_families_utf8, fallback_count, font->fallback_chain);
@@ -670,44 +670,41 @@ const size_t clen = strnlen(cluster, max_rem); const uint64_t key = (fnv1a_64({c
 const auto it = font->cluster_cache.find(key); if (it != font->cluster_cache.end()) { cached = it->second; } else {
 cached = rasterize_mono_utf8(font, style, cluster, clen); font->cluster_cache.emplace(key, cached); } }
 kova_ui_rgba_c_t fg = unpack_rgba8_be(gl.fg_rgba8); if ((gl.style_flags & 8u) != 0) {
-fg.a = static_cast<uint8_t>((static_cast<uint32_t>(fg.a) * 165u) / 255u); } const float cell_x = pad + static_cast<float>(gl.col) * cell_w;
-const float cell_y = pad + static_cast<float>(gl.row) * cell_h; const int row_y0 = std::max(0, static_cast<int>(std::floor(cell_y)));
-const int row_y1 = std::min(static_cast<int>(height_px), static_cast<int>(std::ceil(cell_y + cell_h))); if (!cached.empty && cached.w > 0 && cached.h > 0) {
-if (cached.is_color) { const float span_w = static_cast<float>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
-const float scale = std::min(1.0f, std::min(span_w / static_cast<float>(cached.w), cell_h / static_cast<float>(cached.h)));
-const float dw = std::max(1.0f, static_cast<float>(cached.w) * scale); const float dh = std::max(1.0f, static_cast<float>(cached.h) * scale);
-const float cx0 = cell_x + std::max(0.0f, (span_w - dw) * 0.5f); const float cy0 = cell_y + std::max(0.0f, (cell_h - dh) * 0.5f);
-const int clip_x0 = std::max(0, static_cast<int>(std::floor(cell_x)));
-const int clip_x1 = std::min(static_cast<int>(width_px), static_cast<int>(std::ceil(cell_x + span_w)));
-const int dx0 = std::max(clip_x0, static_cast<int>(std::floor(cx0))); const int dy0 = std::max(row_y0, static_cast<int>(std::floor(cy0)));
-const int dx1 = std::min(clip_x1, static_cast<int>(std::ceil(cx0 + dw)));
-const int dy1 = std::min(row_y1, static_cast<int>(std::ceil(cy0 + dh)));
+fg.a = static_cast<uint8_t>((static_cast<uint32_t>(fg.a) * 165u) / 255u); } const double cell_x_d = static_cast<double>(pad) + static_cast<double>(gl.col) * cell_w;
+const double cell_y_d = static_cast<double>(pad) + static_cast<double>(gl.row) * cell_h; const double span_w_d = static_cast<double>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
+const int row_y0 = clamp_dim_i(std::floor(cell_y_d), height_px), row_y1 = clamp_dim_i(std::ceil(cell_y_d + cell_h), height_px); if (row_y1 <= row_y0 || cell_x_d + span_w_d + 4096.0 < 0.0 || cell_x_d - 4096.0 > static_cast<double>(width_px)) continue; if (!cached.empty && cached.w > 0 && cached.h > 0) {
+if (cached.is_color) { const double scale = std::min(1.0, std::min(span_w_d / static_cast<double>(cached.w), static_cast<double>(cell_h) / static_cast<double>(cached.h)));
+const double dw = std::max(1.0, static_cast<double>(cached.w) * scale), dh = std::max(1.0, static_cast<double>(cached.h) * scale);
+const double cx0 = cell_x_d + std::max(0.0, (span_w_d - dw) * 0.5), cy0 = cell_y_d + std::max(0.0, (static_cast<double>(cell_h) - dh) * 0.5);
+const int clip_x0 = clamp_dim_i(std::floor(cell_x_d), width_px), clip_x1 = clamp_dim_i(std::ceil(cell_x_d + span_w_d), width_px);
+const int dx0 = std::max(clip_x0, clamp_dim_i(std::floor(cx0), width_px)), dy0 = std::max(row_y0, clamp_dim_i(std::floor(cy0), height_px));
+const int dx1 = std::min(clip_x1, clamp_dim_i(std::ceil(cx0 + dw), width_px)), dy1 = std::min(row_y1, clamp_dim_i(std::ceil(cy0 + dh), height_px));
 const uint8_t* cslab = font->color_slab.data() + cached.slab_offset; for (int y = dy0; y < dy1; ++y) {
-const float v = ((static_cast<float>(y) + 0.5f) - cy0) / dh; if (v < 0.0f || v >= 1.0f) continue; const int py = ring.active ? ring.phys_y(y) : y; if (py < 0 || py >= static_cast<int>(height_px)) continue;
-const uint32_t sy = std::min<uint32_t>(cached.h - 1u, static_cast<uint32_t>(v * static_cast<float>(cached.h)));
+const double v = ((static_cast<double>(y) + 0.5) - cy0) / dh; if (!(v >= 0.0 && v < 1.0)) continue; const int py = ring.active ? ring.phys_y(y) : y; if (py < 0 || py >= static_cast<int>(height_px)) continue;
+const uint32_t sy = std::min<uint32_t>(cached.h - 1u, static_cast<uint32_t>(v * static_cast<double>(cached.h)));
 const uint8_t* srow = cslab + static_cast<size_t>(sy) * cached.w * 4u; uint8_t* drow = rgba_pixels + static_cast<size_t>(py) * stride_bytes; for (int x = dx0; x < dx1; ++x) {
-const float u = ((static_cast<float>(x) + 0.5f) - cx0) / dw; if (u < 0.0f || u >= 1.0f) continue;
-const uint32_t sx = std::min<uint32_t>(cached.w - 1u, static_cast<uint32_t>(u * static_cast<float>(cached.w)));
+const double u = ((static_cast<double>(x) + 0.5) - cx0) / dw; if (!(u >= 0.0 && u < 1.0)) continue;
+const uint32_t sx = std::min<uint32_t>(cached.w - 1u, static_cast<uint32_t>(u * static_cast<double>(cached.w)));
 const uint8_t* sp = srow + static_cast<size_t>(sx) * 4u; if (sp[3] != 0u) {
 blend_pixel_fast(drow + static_cast<size_t>(x) * 4u, {sp[0], sp[1], sp[2], sp[3]}, 255u); } } }
-} else { const int gx0 = static_cast<int>(std::round(cell_x)) + cached.bearing_x;
-const int gy0 = static_cast<int>(std::round(cell_y + baseline)) + cached.bearing_y;
-const int ry_begin = std::max(0, row_y0 - gy0); const int ry_end = std::min(static_cast<int>(cached.h), row_y1 - gy0);
-const int rx_begin = std::max(0, -gx0); const int rx_end = std::min(static_cast<int>(cached.w), static_cast<int>(width_px) - gx0);
-if (rx_begin < rx_end && ry_begin < ry_end) { const int dst_x0 = gx0 + rx_begin; const uint8_t* slab = font->alpha_slab.data() + cached.slab_offset; const uint32_t fg_a = fg.a;
+} else { const double gx0_d = std::round(cell_x_d) + cached.bearing_x, gy0_d = std::round(cell_y_d + baseline) + cached.bearing_y;
+if (gx0_d + cached.w > 0.0 && gx0_d < static_cast<double>(width_px) && gy0_d + cached.h > static_cast<double>(row_y0) && gy0_d < static_cast<double>(row_y1)) {
+const int64_t gx0 = static_cast<int64_t>(gx0_d), gy0 = static_cast<int64_t>(gy0_d);
+const int ry_begin = static_cast<int>(std::max<int64_t>(0, int64_t(row_y0) - gy0)), ry_end = static_cast<int>(std::min<int64_t>(cached.h, int64_t(row_y1) - gy0));
+const int rx_begin = static_cast<int>(std::max<int64_t>(0, -gx0)), rx_end = static_cast<int>(std::min<int64_t>(cached.w, int64_t(width_px) - gx0));
+if (rx_begin < rx_end && ry_begin < ry_end) { const int dst_x0 = static_cast<int>(gx0 + rx_begin); const uint8_t* slab = font->alpha_slab.data() + cached.slab_offset; const uint32_t fg_a = fg.a;
 const uint32_t fg_r = fg.r, fg_g = fg.g, fg_b = fg.b; for (int ry = ry_begin; ry < ry_end; ++ry) {
-const int ly = gy0 + ry; const int py = ring.active ? ring.phys_y(ly) : ly; if (py < 0 || py >= static_cast<int>(height_px)) continue;
+const int ly = static_cast<int>(gy0 + ry); const int py = ring.active ? ring.phys_y(ly) : ly; if (py < 0 || py >= static_cast<int>(height_px)) continue;
 const uint8_t* srow = slab + static_cast<size_t>(ry) * cached.w; uint8_t* drow = rgba_pixels + static_cast<size_t>(py) * stride_bytes + static_cast<size_t>(dst_x0) * 4u;
 if (fg_a == 255u) { for (int rx = rx_begin; rx < rx_end; ++rx) { const uint32_t a = srow[rx]; if (a == 0u) continue; uint8_t* p = drow + static_cast<size_t>(rx - rx_begin) * 4u; if (a == 255u) {
 p[0] = static_cast<uint8_t>(fg_r); p[1] = static_cast<uint8_t>(fg_g); p[2] = static_cast<uint8_t>(fg_b); p[3] = 255u; } else if (p[3] == 255u) {
 const uint32_t inv = 255u - a; p[0] = static_cast<uint8_t>((fg_r * a + p[0] * inv + 128u) >> 8u);
 p[1] = static_cast<uint8_t>((fg_g * a + p[1] * inv + 128u) >> 8u);
 p[2] = static_cast<uint8_t>((fg_b * a + p[2] * inv + 128u) >> 8u); } else { blend_pixel_fast(p, fg, a);
-} } } else { for (int rx = rx_begin; rx < rx_end; ++rx) { const uint8_t a = srow[rx]; if (a != 0) blend_pixel_fast(drow + static_cast<size_t>(rx - rx_begin) * 4u, fg, a); } } } } } }
-if ((gl.style_flags & 4u) != 0) { const float span_w = static_cast<float>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
-const int uy = static_cast<int>(std::round(cell_y + baseline + 2.0f));
-if (uy >= 0 && uy < static_cast<int>(height_px)) { const int puy = ring.active ? ring.phys_y(uy) : uy; fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes,
-static_cast<int>(std::floor(cell_x)), puy, static_cast<int>(std::ceil(cell_x + span_w)), puy + 1, fg); } } } } if (batch->images) {
+} } } else { for (int rx = rx_begin; rx < rx_end; ++rx) { const uint8_t a = srow[rx]; if (a != 0) blend_pixel_fast(drow + static_cast<size_t>(rx - rx_begin) * 4u, fg, a); } } } } } } }
+if ((gl.style_flags & 4u) != 0) { const double uy_d = std::round(cell_y_d + baseline + 2.0);
+if (uy_d >= 0.0 && uy_d < static_cast<double>(height_px)) { const int uy = static_cast<int>(uy_d); const int puy = ring.active ? ring.phys_y(uy) : uy; fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes,
+clamp_dim_i(std::floor(cell_x_d), width_px), puy, clamp_dim_i(std::ceil(cell_x_d + span_w_d), width_px), puy + 1, fg); } } } } if (batch->images) {
 for (uint32_t i = 0; i < batch->image_count; ++i) { const auto& im = batch->images[i]; if (im.z_index >= 0 && im.rgba_ptr) {
 blit_rgba_on_buffer_ring(rgba_pixels, width_px, height_px, stride_bytes, im.dst_px, im.rgba_ptr, im.width_px, im.height_px, ring); } } }
 for (uint32_t i = 0; i < l1_count; ++i) draw_one_span(batch->bg_spans[l1_stack[i]]);
@@ -719,13 +716,13 @@ kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const kova_mo
 constexpr uint32_t kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max()); if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || width_px > kMaxDim || height_px > kMaxDim || width_px > stride_bytes / 4u) return false;
 const bool is_full = batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0;
 if (!is_full && scroll && scroll->scroll_delta_rows != 0 && batch->rows > 0) {
-const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
+const float cell_h = (std::isfinite(batch->cell_h_px) && batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
 const uint32_t vp_start = std::min(scroll->viewport_row_start, batch->rows); const uint32_t vp_max = batch->rows - vp_start;
 const uint32_t vp_rows = (scroll->viewport_rows > 0) ? std::min(scroll->viewport_rows, vp_max) : vp_max;
 const int64_t abs_d = scroll->scroll_delta_rows >= 0 ? int64_t(scroll->scroll_delta_rows) : -int64_t(scroll->scroll_delta_rows);
-if (vp_rows > 0 && abs_d < int64_t(vp_rows) && cell_h >= 1.0f) { const uint32_t cell_h_u = static_cast<uint32_t>(std::round(cell_h));
-const uint32_t y0 = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(batch->padding_px + vp_start * cell_h))));
-const uint32_t y1 = std::min(height_px, static_cast<uint32_t>(std::ceil(batch->padding_px + (vp_start + vp_rows) * cell_h)));
+if (vp_rows > 0 && abs_d < int64_t(vp_rows) && std::isfinite(batch->padding_px) && std::isfinite(cell_h) && cell_h >= 1.0f && cell_h <= static_cast<float>(height_px)) { const uint32_t cell_h_u = static_cast<uint32_t>(std::round(cell_h));
+const uint32_t y0 = static_cast<uint32_t>(clamp_dim_i(std::floor(static_cast<double>(batch->padding_px) + static_cast<double>(vp_start) * cell_h), height_px));
+const uint32_t y1 = static_cast<uint32_t>(clamp_dim_i(std::ceil(static_cast<double>(batch->padding_px) + static_cast<double>(vp_start + vp_rows) * cell_h), height_px));
 apply_linear_scroll_memmove(rgba_pixels, height_px, stride_bytes, y0, y1, scroll->scroll_delta_rows, cell_h_u); } }
 RingRowMap identity{}; return draw_mono_grid_impl(rgba_pixels, width_px, height_px, stride_bytes, font, batch, identity); }
 bool kova_pal_draw_mono_grid_rgba(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
@@ -740,10 +737,10 @@ bool kova_pal_draw_mono_grid_to_texture_scroll(kova_gpu_device_t* dev, kova_gpu_
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch,
 const kova_mono_grid_scroll_c_t* scroll) { auto* rec = lookup_texture(dev, tex); if (!rec || !font || !batch) return false;
 const bool is_full = batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0;
-const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px; const float pad = batch->padding_px;
-const bool exact_int_rows = (std::fabs(pad - std::round(pad)) < 1e-4f) && (std::fabs(cell_h - std::round(cell_h)) < 1e-4f) &&
-(pad >= 0.0f) && (cell_h >= 1.0f); const uint32_t pad_u = static_cast<uint32_t>(std::max(0, static_cast<int>(std::round(pad))));
-const uint32_t cell_h_u = static_cast<uint32_t>(std::max(1, static_cast<int>(std::round(cell_h)))); auto ring_geom_ok = [&](const TextureRecord* r) -> bool { if (!r->ring_active) return true;
+const float cell_h = (std::isfinite(batch->cell_h_px) && batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px; const float pad = batch->padding_px; const bool geom_ok = std::isfinite(pad) && std::isfinite(cell_h);
+const bool exact_int_rows = geom_ok && (pad >= 0.0f) && (pad <= static_cast<float>(rec->height)) && (cell_h >= 1.0f) && (cell_h <= static_cast<float>(rec->height)) && (std::fabs(pad - std::round(pad)) < 1e-4f) && (std::fabs(cell_h - std::round(cell_h)) < 1e-4f);
+const uint32_t pad_u = exact_int_rows ? static_cast<uint32_t>(std::round(pad)) : 0u;
+const uint32_t cell_h_u = (geom_ok && cell_h >= 1.0f && cell_h <= static_cast<float>(rec->height)) ? static_cast<uint32_t>(std::round(cell_h)) : 0u; auto ring_geom_ok = [&](const TextureRecord* r) -> bool { if (!r->ring_active) return true;
 if (!exact_int_rows || r->ring_band_y0 >= r->ring_band_y1 || r->ring_band_y1 > r->height || r->ring_band_y0 < pad_u) return false;
 return ((r->ring_band_y0 - pad_u) % cell_h_u == 0u) && ((r->ring_band_y1 - r->ring_band_y0) % cell_h_u == 0u) && (r->ring_origin_y % cell_h_u == 0u); }; if (is_full) { reset_texture_ring(rec);
 } else if (scroll && scroll->scroll_delta_rows != 0 && batch->rows > 0) {
@@ -755,10 +752,10 @@ if (exact_int_rows && band_y1_64 <= rec->height) { const uint32_t band_y0 = uint
 materialize_texture_ring(rec); } const uint32_t band_h = band_y1 - band_y0; if (delta > 0) {
 const uint32_t shift_px = uint32_t(uint64_t(abs_d) * cell_h_u % band_h); rec->ring_origin_y = (rec->ring_origin_y + shift_px) % band_h; } else { const uint32_t shift_px = uint32_t(uint64_t(abs_d) * cell_h_u % band_h);
 rec->ring_origin_y = (rec->ring_origin_y + band_h - shift_px) % band_h; } rec->ring_band_y0 = band_y0;
-rec->ring_band_y1 = band_y1; rec->ring_active = (rec->ring_origin_y != 0u); } else { materialize_texture_ring(rec);
-const uint32_t y0 = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(pad + vp_start * cell_h))));
-const uint32_t y1 = std::min(rec->height, static_cast<uint32_t>(std::ceil(pad + (vp_start + vp_rows) * cell_h)));
-apply_linear_scroll_memmove(rec->rgba.data(), rec->height, rec->width * 4u, y0, y1, delta, cell_h_u); } }
+rec->ring_band_y1 = band_y1; rec->ring_active = (rec->ring_origin_y != 0u); } else { materialize_texture_ring(rec); if (geom_ok && cell_h_u > 0u) {
+const uint32_t y0 = static_cast<uint32_t>(clamp_dim_i(std::floor(static_cast<double>(pad) + static_cast<double>(vp_start) * cell_h), rec->height));
+const uint32_t y1 = static_cast<uint32_t>(clamp_dim_i(std::ceil(static_cast<double>(pad) + static_cast<double>(vp_start + vp_rows) * cell_h), rec->height));
+apply_linear_scroll_memmove(rec->rgba.data(), rec->height, rec->width * 4u, y0, y1, delta, cell_h_u); } } }
 } if (!is_full && rec->ring_active && !ring_geom_ok(rec)) { materialize_texture_ring(rec); } RingRowMap ring{};
 if (rec->ring_active && rec->ring_origin_y != 0 && rec->ring_band_y0 < rec->ring_band_y1 && rec->ring_band_y1 <= rec->height) {
 ring.origin_y = rec->ring_origin_y; ring.band_y0 = rec->ring_band_y0; ring.band_y1 = rec->ring_band_y1;
