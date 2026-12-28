@@ -552,6 +552,12 @@ set_tests_properties(kova_ui_py_retire_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
+add_test(NAME kova_w28_behaviors_pal_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w28_behaviors_pal_purefix.kova" ${kova_ui_pal_link_args})
+set_tests_properties(kova_w28_behaviors_pal_purefix_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
 # Tier 2B: Backend-agnostic Image Codecs (`x.ui.image`), SVG Rasterizer (`x.ui.svg`), and Modern i18n (`x.ui.i18n`).
 set(_kova_tier2b_san_args "")
 if(UNIX)
