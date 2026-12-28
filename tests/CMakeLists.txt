@@ -545,6 +545,12 @@ set_tests_properties(kova_pure_shared_device_lifecycle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
+add_test(NAME kova_w29_scene_store_theme_infra_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w29_scene_store_theme_infra_purefix.kova")
+set_tests_properties(kova_w29_scene_store_theme_infra_purefix_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
 add_test(NAME kova_ui_py_retire_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_py_retire.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
