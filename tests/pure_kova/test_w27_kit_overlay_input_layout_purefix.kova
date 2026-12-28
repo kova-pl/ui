@@ -1,0 +1,609 @@
+//! Regression tests for W27 pure-Kova hardening (`x.ui.{agent_views,kit,surfaces}`):
+//! - FINDING-1: `KovaStreamMarkdown` & `StreamingMarkdownView` cross-copy `LockSlot[usize]`
+//!   lifecycle guards, bidirectional destroy order (view/parser/surface) under `--sanitize=mem`,
+//!   and non-finite font-size fallback.
+//! - FINDING-2: `KitMarkdownEditor.commit_text()` & `set_read_only(true)` clear active IME state.
+//! - FINDING-3: `violation_overlay` non-finite viewport/bounds/pitch/guide_aux/opacity guards.
+//! - FINDING-4: `SceneAnnotationOverlay` `norm_to_screen_rect` f64 projection & radius sanitization.
+//! - FINDING-5: `KitSplitPane` f64 ratio/min_px accumulation preventing +Inf collapse.
+//! - FINDING-6: `draw_kit_chart` non-finite/large-span handling & `KitSplit` `.Ratio(NaN/+Inf)` guard.
+
+package main
+
+import std.collections.{Vec}
+import x.infra.layout.contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.{
+    Align, ListItems, PointerCaptureTable, SurfaceRect,
+    UiEventKind, UiNode, View, ViewProps,
+}
+import x.ui.agent_views.markdown_view.{StreamingMarkdownView}
+import x.ui.agent_views.md_stream.{KovaStreamMarkdown}
+import x.ui.effects.{io}
+import x.ui.hybrid.{Extent}
+import x.ui.kit.composites.{ChartSeriesStyle, KitChartProps, draw_kit_chart}
+import x.ui.kit.diagnostics.{AestheticCode, AestheticDiagnostic, DiagnosticSeverity}
+import x.ui.kit.markdown_editor.{
+    KitMarkdownEditor, MarkdownEditorError, RichTextAction,
+}
+import x.ui.kit.primitives.{
+    KitSplit, KitSplitProps, SplitAxis as PrimSplitAxis, SplitSizing,
+}
+import x.ui.kit.tokens.{DesignArchetype, KitSpace, ThemePalette, resolve_kit_theme}
+import x.ui.kit.violation_overlay.{
+    OverlayBuildMode, ViolationOverlayConfig, render_violation_overlay,
+}
+import x.ui.kit.workspace_ux_v2.{
+    DEFAULT_SPLIT_DIVIDER_PX, KitSplitPane, SplitAxis as UxSplitAxis,
+}
+import x.ui.math_util.{abs_f32, is_finite_f32}
+import x.ui.paint.{Painter}
+import x.ui.paragraph_shaper.{PureTextBackend}
+import x.ui.runtime.event_router.{EventRouter}
+import x.ui.state.{ModelStore, StateRuntime}
+import x.ui.surfaces.annotation_overlay.{
+    AnnotationBoxItem, OverlayViewportTransform, SceneAnnotationOverlay, SpotlightCutout,
+}
+import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.types.{SurfaceThemeTokens, ViewportWindowY}
+
+fn f32_nan() -> f32 {
+    return builtin.bitcast[f32](0x7fc00000 as u32)
+}
+
+fn f32_pos_inf() -> f32 {
+    return builtin.bitcast[f32](0x7f800000 as u32)
+}
+
+fn f32_neg_inf() -> f32 {
+    return builtin.bitcast[f32](0xff800000 as u32)
+}
+
+fn unwrap_str(res: Result[String, MarkdownEditorError]) -> String {
+    return match res {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn build_editor_snap(ed: KitMarkdownEditor) -> LayoutSnapshot {
+    let mut snap = LayoutSnapshot.new()
+    let root_u32 = builtin.lossy_to[u32](ed.root_node_id)
+    let body_u32 = builtin.lossy_to[u32](ed.body_node_id)
+    let src_u32 = builtin.lossy_to[u32](ed.source_node_id)
+    let _ = snap.push(LayoutBoxC {
+        node_id: root_u32,
+        parent_id: 0,
+        flags: 1,
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+        content_width: 800.0,
+        content_height: 600.0,
+    })
+    let _ = snap.push(LayoutBoxC {
+        node_id: body_u32,
+        parent_id: root_u32,
+        flags: 1,
+        x: 0.0,
+        y: 48.0,
+        width: 800.0,
+        height: 552.0,
+        content_width: 800.0,
+        content_height: 552.0,
+    })
+    let _ = snap.push(LayoutBoxC {
+        node_id: src_u32,
+        parent_id: body_u32,
+        flags: 1,
+        x: 0.0,
+        y: 48.0,
+        width: 400.0,
+        height: 552.0,
+        content_width: 400.0,
+        content_height: 552.0,
+    })
+    return move snap
+}
+
+// ============================================================================
+// FINDING-1: KovaStreamMarkdown & StreamingMarkdownView lifecycle + font guard
+// ============================================================================
+
+@test("FINDING-1: KovaStreamMarkdown non-finite font fallback and cross-copy idempotent destroy")
+fn test_md_stream_font_and_lifecycle() -> void {
+    let md = KovaStreamMarkdown.create(f32_pos_inf(), f32_nan())
+    let md_copy = md
+    md.feed_str("hello world\n")
+    md.finalize()
+    assert(md.block_count() == 1)
+    let blks = md.blocks()
+    assert(blks.len() == 1)
+    let sp = blks.index_get(0).spans.index_get(0)
+    assert(is_finite_f32(sp.font_size))
+    assert(abs_f32(sp.font_size - 14.0) < 0.01)
+
+    // Cross-copy idempotent destroy and post-destroy no-op safety
+    md.destroy()
+    md.destroy()
+    md_copy.destroy()
+    md_copy.feed_str("after destroy\n")
+    md_copy.finalize()
+    assert(md_copy.block_count() == 0)
+    assert(md_copy.carry_len() == 0)
+    assert(md_copy.immutable_block_count() == 0)
+    assert(md_copy.blocks().len() == 0)
+}
+
+@test("FINDING-1: StreamingMarkdownView bidirectional destroy orders (owned and shared)")
+fn test_streaming_markdown_view_bidirectional_destroy() -> void {
+    let theme = SurfaceThemeTokens {}
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 320.0 }
+
+    // Order A: view.destroy() first (owned surface), then repeated view/parser/surface operations
+    let view_a = StreamingMarkdownView.create(600.0, 320, theme, PureTextBackend.Deterministic)
+    let view_a_copy = view_a
+    let parser_a = view_a.parser()
+    let surface_a = view_a.surface()
+    view_a.append_chunk_str("# Heading\n\nParagraph text\n")
+    view_a.seal()
+    let fr_a = view_a.render_window(win, theme)
+    assert(fr_a.drawn_block_count >= 1)
+    assert(view_a.total_height_px() > 0.0)
+
+    view_a.destroy()
+    view_a.destroy()
+    view_a_copy.destroy()
+    view_a_copy.append_chunk_str("ignored\n")
+    view_a_copy.seal()
+    assert(view_a_copy.total_height_px() == 0.0)
+    assert(view_a_copy.copy_selected_text() == "")
+    let fr_dead = view_a_copy.render_window(win, theme)
+    assert(fr_dead.drawn_block_count == 0 && fr_dead.total_height_px == 0.0)
+    parser_a.feed_str("ignored\n")
+    parser_a.destroy()
+    surface_a.destroy()
+
+    // Order B: parser.destroy() first, then view ops and view.destroy()
+    let view_b = StreamingMarkdownView.create(600.0, 320, theme, PureTextBackend.Deterministic)
+    let parser_b = view_b.parser()
+    view_b.append_chunk_str("hello\n")
+    parser_b.destroy()
+    view_b.append_chunk_str("after parser destroy\n")
+    let fr_b = view_b.render_window(win, theme)
+    assert(fr_b.drawn_block_count == 0)
+    view_b.destroy()
+
+    // Order C: surface.destroy() first, then view ops and view.destroy()
+    let view_c = StreamingMarkdownView.create(600.0, 320, theme, PureTextBackend.Deterministic)
+    let surface_c = view_c.surface()
+    view_c.append_chunk_str("hello\n")
+    surface_c.destroy()
+    view_c.append_chunk_str("more\n")
+    let fr_c = view_c.render_window(win, theme)
+    assert(fr_c.drawn_block_count == 0)
+    view_c.destroy()
+
+    // Order D: shared surface — view.destroy() must NOT destroy shared surface,
+    // and destroying shared surface before view.destroy() must be safe.
+    let shared_surf = RichDocumentSurface.create(600.0, 320, PureTextBackend.Deterministic)
+    let view_d1 = StreamingMarkdownView.create_with_shared_surface(shared_surf, theme)
+    let view_d2 = StreamingMarkdownView.create_with_shared_surface(shared_surf, theme)
+    view_d1.append_chunk_str("turn 1\n")
+    view_d1.destroy()
+    view_d2.append_chunk_str("turn 2\n")
+    view_d2.seal()
+    let fr_d2 = view_d2.render_window(win, theme)
+    assert(fr_d2.drawn_block_count >= 1)
+    shared_surf.destroy()
+    let fr_d2_after = view_d2.render_window(win, theme)
+    assert(fr_d2_after.drawn_block_count == 0)
+    view_d2.destroy()
+}
+
+// ============================================================================
+// FINDING-2: MarkdownEditor commit_text & set_read_only clear active IME state
+// ============================================================================
+
+@test("FINDING-2: MarkdownEditor commit_text and set_read_only clear active IME state")
+fn test_markdown_editor_ime_cleared_on_commit_and_readonly() -> void {
+    let mut rt = StateRuntime.new()
+    let mut store = ModelStore.new()
+    let mut ed = KitMarkdownEditor.new(mut rt, mut store, 300, "ime-w27", "hello world") catch {
+        assert(false)
+        return
+    }
+    let router = EventRouter.new()
+    let mut snap = build_editor_snap(ed)
+
+    // Activate IME composition at offset 6 ("hello |world")
+    let _ = ed.set_selection(store, 6, 6)
+    let r_start = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "n", 1) catch {
+        assert(false)
+        return
+    }
+    assert(r_start.active)
+    let r_upd = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionUpdate, "ni", 2) catch {
+        assert(false)
+        return
+    }
+    assert(r_upd.active)
+    assert(unwrap_str(ed.display_text(store)) == "hello niworld")
+
+    // Execute commit_text path via insert_text; IME must be cleared
+    let _ = ed.insert_text(mut rt, mut store, "X") catch {
+        assert(false)
+        return
+    }
+    assert(unwrap_str(ed.text(store)) == "hello Xworld")
+    assert(unwrap_str(ed.display_text(store)) == "hello Xworld")
+
+    // Subsequent ImeCompositionCommit must insert at current selection without corrupting old offsets
+    let _ = ed.set_selection(store, 12, 12)
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionCommit, "你", 3) catch {
+        assert(false)
+        return
+    }
+    assert(unwrap_str(ed.text(store)) == "hello Xworld你")
+    assert(unwrap_str(ed.display_text(store)) == "hello Xworld你")
+
+    // Activate IME again and apply toolbar Bold action
+    let _ = ed.set_selection(store, 0, 5)
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "x", 1) catch {
+        assert(false)
+        return
+    }
+    let _ = ed.apply_action(mut rt, mut store, RichTextAction.Bold) catch {
+        assert(false)
+        return
+    }
+    assert(unwrap_str(ed.display_text(store)) == unwrap_str(ed.text(store)))
+
+    // Activate IME again and execute delete_backward
+    let _ = ed.set_selection(store, 2, 2)
+    let _ = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "y", 1) catch {
+        assert(false)
+        return
+    }
+    let _ = ed.delete_backward(mut rt, mut store) catch {
+        assert(false)
+        return
+    }
+    assert(unwrap_str(ed.display_text(store)) == unwrap_str(ed.text(store)))
+
+    // Activate IME again and switch to read_only(true); IME must be cleared
+    let _ = ed.set_selection(store, 0, 0)
+    let r_ro = ed.handle_ime_event(mut rt, mut store, router, mut snap, UiEventKind.ImeCompositionStart, "z", 1) catch {
+        assert(false)
+        return
+    }
+    assert(r_ro.active)
+    let _ = ed.set_read_only(store, true) catch {
+        assert(false)
+        return
+    }
+    assert(unwrap_str(ed.display_text(store)) == unwrap_str(ed.text(store)))
+}
+
+// ============================================================================
+// FINDING-3: violation_overlay non-finite viewport/bounds/pitch/opacity guards
+// ============================================================================
+
+@test("FINDING-3: violation_overlay rejects non-finite viewport, bounds, and sanitizes pitch")
+fn test_violation_overlay_non_finite_guards() -> void {
+    let mut diags = Vec[AestheticDiagnostic].new()
+    diags.push(AestheticDiagnostic {
+        code: AestheticCode.W1301,
+        severity: DiagnosticSeverity.Error,
+        node_id: 1,
+        parent_id: 0,
+        bounds: SurfaceRect { x: 10.0, y: 10.0, w: 120.0, h: 40.0 },
+        measured_value: 20.0,
+        threshold_value: 44.0,
+        guide_aux_px: 4.0,
+        message: "small target",
+        remediation: "grow",
+    })
+
+    // 1. Non-finite viewport -> 0 boxes drawn and 0 recorded ops
+    if let Ok(move p0) = Painter.create(800.0, 600.0) {
+        let mut p = move p0
+        let st_nan = render_violation_overlay(
+            mut p, f32_nan(), 600.0, diags.as_slice(),
+            ViolationOverlayConfig { mode: OverlayBuildMode.DevEnabled }, None,
+        )
+        assert(st_nan.boxes_drawn == 0 && st_nan.hatch_lines_drawn == 0)
+        let st_inf = render_violation_overlay(
+            mut p, 800.0, f32_pos_inf(), diags.as_slice(),
+            ViolationOverlayConfig { mode: OverlayBuildMode.DevEnabled }, None,
+        )
+        assert(st_inf.boxes_drawn == 0 && st_inf.hatch_lines_drawn == 0)
+        if let Ok(move rec) = p.finish() {
+            assert(rec.tape_len() == 0)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // 2. Non-finite / negative / overflowing diag.bounds safely skipped
+    let mut bad_diags = Vec[AestheticDiagnostic].new()
+    bad_diags.push(AestheticDiagnostic {
+        code: AestheticCode.W1302,
+        severity: DiagnosticSeverity.Warning,
+        node_id: 2,
+        parent_id: 0,
+        bounds: SurfaceRect { x: f32_nan(), y: 0.0, w: 50.0, h: 50.0 },
+        measured_value: 1.0,
+        threshold_value: 2.0,
+        guide_aux_px: f32_nan(),
+        message: "nan x",
+        remediation: "fix",
+    })
+    bad_diags.push(AestheticDiagnostic {
+        code: AestheticCode.W1303,
+        severity: DiagnosticSeverity.Warning,
+        node_id: 3,
+        parent_id: 0,
+        bounds: SurfaceRect { x: 0.0, y: 0.0, w: f32_pos_inf(), h: 50.0 },
+        measured_value: 1.0,
+        threshold_value: 2.0,
+        guide_aux_px: f32_pos_inf(),
+        message: "inf w",
+        remediation: "fix",
+    })
+    bad_diags.push(AestheticDiagnostic {
+        code: AestheticCode.W1304,
+        severity: DiagnosticSeverity.Warning,
+        node_id: 4,
+        parent_id: 0,
+        bounds: SurfaceRect { x: 3.0e38, y: 0.0, w: 3.0e38, h: 50.0 },
+        measured_value: 1.0,
+        threshold_value: 2.0,
+        guide_aux_px: 0.0,
+        message: "overflow bounds",
+        remediation: "fix",
+    })
+    if let Ok(move p1) = Painter.create(800.0, 600.0) {
+        let mut p = move p1
+        let st_bad = render_violation_overlay(
+            mut p, 800.0, 600.0, bad_diags.as_slice(),
+            ViolationOverlayConfig {
+                mode: OverlayBuildMode.DevEnabled,
+                layer_opacity: f32_nan(),
+                stripe_pitch_px: f32_nan(),
+            },
+            None,
+        )
+        assert(st_bad.boxes_drawn == 0)
+        let _ = p.finish()
+    } else {
+        assert(false)
+    }
+
+    // 3. Valid diag with NaN / +Inf stripe_pitch_px falls back to 6.0 and draws hatch lines
+    if let Ok(move p2) = Painter.create(800.0, 600.0) {
+        let mut p = move p2
+        let st_pitch = render_violation_overlay(
+            mut p, 800.0, 600.0, diags.as_slice(),
+            ViolationOverlayConfig {
+                mode: OverlayBuildMode.DevEnabled,
+                layer_opacity: f32_pos_inf(),
+                stripe_pitch_px: f32_nan(),
+            },
+            None,
+        )
+        assert(st_pitch.boxes_drawn == 1)
+        assert(st_pitch.hatch_lines_drawn > 0)
+        let _ = p.finish()
+    } else {
+        assert(false)
+    }
+}
+
+// ============================================================================
+// FINDING-4: SceneAnnotationOverlay norm_to_screen_rect & radius sanitization
+// ============================================================================
+
+@test("FINDING-4: SceneAnnotationOverlay projection overflow/phantom-width and radius sanitization")
+fn test_annotation_overlay_projection_and_radius() -> void {
+    let xf = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 800.0,
+        height_px: 600.0,
+        dpi_scale: 1.0,
+    }
+
+    // 1. Negative x + NaN w must NOT produce phantom positive width
+    let r_phantom = xf.norm_to_screen_rect(SurfaceRect { x: -0.5, y: 0.1, w: f32_nan(), h: 0.2 })
+    assert(is_finite_f32(r_phantom.x) && is_finite_f32(r_phantom.y))
+    assert(r_phantom.w == 0.0 && r_phantom.h == 0.0)
+
+    // 2. +Inf width must return zero width
+    let r_inf = xf.norm_to_screen_rect(SurfaceRect { x: 0.1, y: 0.1, w: f32_pos_inf(), h: 0.2 })
+    assert(r_inf.w == 0.0 && r_inf.h == 0.0)
+
+    // 3. Large finite values (3e38 + 3e38) with tiny width_px must NOT overflow to +Inf or collapse to 0
+    let xf_tiny = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 1.0e-35,
+        height_px: 600.0,
+        dpi_scale: 1.0,
+    }
+    let r_big = xf_tiny.norm_to_screen_rect(SurfaceRect { x: 3.0e38, y: 0.0, w: 3.0e38, h: 0.5 })
+    assert(is_finite_f32(r_big.x) && is_finite_f32(r_big.w))
+    assert(r_big.w > 2000.0 && r_big.h > 200.0)
+
+    // 4. Paint with non-finite / negative radius_px on spotlight & boxes produces finite positive AX bounds
+    let ov = SceneAnnotationOverlay.create()
+    ov.set_spotlight(SpotlightCutout {
+        enabled: true,
+        norm_focus_rect: SurfaceRect { x: 0.1, y: 0.1, w: 0.5, h: 0.5 },
+        radius_px: f32_nan(),
+    })
+    ov.add_box(AnnotationBoxItem {
+        item_id: 1,
+        badge_number: 1,
+        norm_rect: SurfaceRect { x: 0.2, y: 0.2, w: 0.3, h: 0.3 },
+        label: "NaN radius box",
+        radius_px: f32_nan(),
+    })
+    ov.add_box(AnnotationBoxItem {
+        item_id: 2,
+        badge_number: 2,
+        norm_rect: SurfaceRect { x: 0.5, y: 0.2, w: 0.3, h: 0.3 },
+        label: "Neg radius box",
+        radius_px: -5.0,
+    })
+    ov.trigger_click_ripple(10, 0.4, 0.4, "Click", 0x3b82f6ff)
+
+    if let Ok(move p0) = Painter.create(800.0, 600.0) {
+        let mut p = move p0
+        let drawn = ov.paint(mut p, xf, None)
+        assert(drawn >= 4)
+        let badges = ov.virtual_ax_badges()
+        assert(badges.len() >= 3)
+        let mut bi: i64 = 0
+        while bi < badges.len() {
+            let b = badges.index_get(bi)
+            assert(is_finite_f32(b.local_bounds.x) && is_finite_f32(b.local_bounds.y))
+            assert(is_finite_f32(b.local_bounds.w) && is_finite_f32(b.local_bounds.h))
+            assert(b.local_bounds.w > 0.0 && b.local_bounds.h > 0.0)
+            bi += 1
+        }
+        let _ = p.finish()
+    } else {
+        assert(false)
+    }
+    ov.destroy()
+}
+
+// ============================================================================
+// FINDING-5: KitSplitPane f64 ratio & min_px overflow protection
+// ============================================================================
+
+@test("FINDING-5: KitSplitPane prevents f32 overflow collapse in normalize, reset, and drag")
+fn test_kit_split_pane_f64_overflow_guards() -> void {
+    // 1. Two panes with default_ratio = 3.0e38 normalize to 0.5 / 0.5 (not 0.0 / 0.0)
+    let mut split1 = KitSplitPane.new(1, UxSplitAxis.Horizontal, DEFAULT_SPLIT_DIVIDER_PX)
+    assert(split1.add_pane(1, 10, 3.0e38, 100.0, false))
+    assert(split1.add_pane(1, 11, 3.0e38, 100.0, false))
+    split1.normalize_group(1)
+    let r10 = split1.pane_ratio(10) ?? { assert(false); return }
+    let r11 = split1.pane_ratio(11) ?? { assert(false); return }
+    assert(is_finite_f32(r10) && is_finite_f32(r11))
+    assert(abs_f32(r10 - 0.5) < 0.01 && abs_f32(r11 - 0.5) < 0.01)
+
+    // 2. Three-pane group (A/B default_ratio = 3.0e38, C normal) reset_divider_to_default
+    let mut split2 = KitSplitPane.new(2, UxSplitAxis.Horizontal, DEFAULT_SPLIT_DIVIDER_PX)
+    assert(split2.add_pane(2, 20, 3.0e38, 50.0, true))
+    assert(split2.add_pane(2, 21, 3.0e38, 50.0, true))
+    assert(split2.add_pane(2, 22, 0.25, 50.0, false))
+    assert(split2.reset_divider_to_default(2, 0))
+    let r20 = split2.pane_ratio(20) ?? { assert(false); return }
+    let r21 = split2.pane_ratio(21) ?? { assert(false); return }
+    assert(is_finite_f32(r20) && is_finite_f32(r21))
+    assert(r20 > 0.4 && r21 > 0.4)
+
+    // 3. Two non-collapsible panes with min_px = 3.0e38 during divider drag
+    let mut split3 = KitSplitPane.new(3, UxSplitAxis.Horizontal, DEFAULT_SPLIT_DIVIDER_PX)
+    assert(split3.add_pane(3, 30, 0.5, 3.0e38, false))
+    assert(split3.add_pane(3, 31, 0.5, 3.0e38, false))
+    let mut captures = PointerCaptureTable.new()
+    assert(split3.on_divider_pointer_down(mut captures, 1, 3, 0, 500.0, 1000.0, 100))
+    assert(split3.on_divider_pointer_move(mut captures, 1, 600.0))
+    let r30 = split3.pane_ratio(30) ?? { assert(false); return }
+    let r31 = split3.pane_ratio(31) ?? { assert(false); return }
+    assert(is_finite_f32(r30) && is_finite_f32(r31))
+    assert(abs_f32(r30 - 0.5) < 0.02 && abs_f32(r31 - 0.5) < 0.02)
+}
+
+// ============================================================================
+// FINDING-6: draw_kit_chart non-finite/large-span & KitSplit Ratio(NaN/+Inf)
+// ============================================================================
+
+fn verify_chart_case(props: KitChartProps) -> void {
+    let sz = Extent { width: 280, height: 120 }
+    if let Ok(move p0) = Painter.create(280.0, 120.0) {
+        let mut p = move p0
+        draw_kit_chart(props, sz, mut p)
+        if let Ok(move rec) = p.finish() {
+            assert(rec.tape_len() > 0)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+}
+
+@test("FINDING-6: draw_kit_chart handles leading NaN, all-non-finite, and huge spans")
+fn test_draw_kit_chart_non_finite_and_large_span() -> void {
+    let theme = resolve_kit_theme(DesignArchetype.DataCommand, ThemePalette.Dark)
+    let leading_nan = ListItems[f32].from_array[3]([f32_nan(), 10.0, 20.0])
+    let all_bad = ListItems[f32].from_array[2]([f32_nan(), f32_pos_inf()])
+    let huge_span = ListItems[f32].from_array[2]([-3.0e38, 3.0e38])
+    let single_val = ListItems[f32].from_array[1]([42.0])
+
+    verify_chart_case(KitChartProps { title: "nan-bar", values: leading_nan, style_kind: ChartSeriesStyle.BarColumns, theme: theme })
+    verify_chart_case(KitChartProps { title: "all-bad-bar", values: all_bad, style_kind: ChartSeriesStyle.BarColumns, theme: theme })
+    verify_chart_case(KitChartProps { title: "huge-bar", values: huge_span, style_kind: ChartSeriesStyle.BarColumns, theme: theme })
+
+    verify_chart_case(KitChartProps { title: "nan-spark", values: leading_nan, style_kind: ChartSeriesStyle.SparklineArea, theme: theme })
+    verify_chart_case(KitChartProps { title: "all-bad-spark", values: all_bad, style_kind: ChartSeriesStyle.SparklineArea, theme: theme })
+    verify_chart_case(KitChartProps { title: "huge-spark", values: huge_span, style_kind: ChartSeriesStyle.SparklineArea, theme: theme })
+    verify_chart_case(KitChartProps { title: "one-spark", values: single_val, style_kind: ChartSeriesStyle.SparklineArea, theme: theme })
+}
+
+@test("FINDING-6: KitSplit Ratio(NaN) and Ratio(+Inf) normalize to 0.5 / 0.5")
+fn test_kit_split_ratio_non_finite() -> void {
+    let p_node = View(ViewProps {})
+    let s_node = View(ViewProps {})
+    let split_nan = KitSplit(KitSplitProps {
+        axis: PrimSplitAxis.Horizontal,
+        sizing: SplitSizing.Ratio(f32_nan()),
+        gap: KitSpace.Sm,
+        align: Align.Stretch,
+        primary: p_node,
+        secondary: s_node,
+    })
+    assert(split_nan.children.len() == 2)
+    let c0 = split_nan.children.get(0) ?? { assert(false); return }
+    let c1 = split_nan.children.get(1) ?? { assert(false); return }
+    assert(is_finite_f32(c0.style.flex) && is_finite_f32(c0.style.flex_grow))
+    assert(is_finite_f32(c1.style.flex) && is_finite_f32(c1.style.flex_grow))
+    assert(abs_f32(c0.style.flex - 0.5) < 0.001 && abs_f32(c0.style.flex_grow - 0.5) < 0.001)
+    assert(abs_f32(c1.style.flex - 0.5) < 0.001 && abs_f32(c1.style.flex_grow - 0.5) < 0.001)
+
+    let split_inf = KitSplit(KitSplitProps {
+        axis: PrimSplitAxis.Vertical,
+        sizing: SplitSizing.Ratio(f32_pos_inf()),
+        gap: KitSpace.Sm,
+        align: Align.Stretch,
+        primary: p_node,
+        secondary: s_node,
+    })
+    assert(split_inf.children.len() == 2)
+    let i0 = split_inf.children.get(0) ?? { assert(false); return }
+    let i1 = split_inf.children.get(1) ?? { assert(false); return }
+    assert(abs_f32(i0.style.flex - 0.5) < 0.001 && abs_f32(i0.style.flex_grow - 0.5) < 0.001)
+    assert(abs_f32(i1.style.flex - 0.5) < 0.001 && abs_f32(i1.style.flex_grow - 0.5) < 0.001)
+
+    let split_neg_inf = KitSplit(KitSplitProps {
+        axis: PrimSplitAxis.Horizontal,
+        sizing: SplitSizing.Ratio(f32_neg_inf()),
+        gap: KitSpace.Sm,
+        align: Align.Stretch,
+        primary: p_node,
+        secondary: s_node,
+    })
+    let n0 = split_neg_inf.children.get(0) ?? { assert(false); return }
+    let n1 = split_neg_inf.children.get(1) ?? { assert(false); return }
+    assert(abs_f32(n0.style.flex - 0.5) < 0.001 && abs_f32(n1.style.flex - 0.5) < 0.001)
+}

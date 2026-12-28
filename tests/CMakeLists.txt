@@ -605,3 +605,10 @@ if(KOVA_UI_ENABLE_I18N_NATIVE AND TARGET kova_ui_i18n_backend)
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
         ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 endif()
+
+# W27 pure-Kova hardening regressions (agent_views, kit, surfaces)
+add_test(NAME kova_w27_kit_overlay_input_layout_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w27_kit_overlay_input_layout_purefix.kova")
+set_tests_properties(kova_w27_kit_overlay_input_layout_purefix_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
