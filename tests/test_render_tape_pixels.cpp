@@ -256,6 +256,13 @@ int main() {
                    slots,slot_count,nullptr,0,false) &&
                std::all_of(image.begin(),image.end(),[](uint8_t b){ return b == 0x5a; });
     };
+#ifdef __APPLE__
+    // At 2x, the logical clip [4,8) must cover physical columns [8,16).
+    uint32_t scaled[]{14 | 2 << 8, f(2), f(2), 0, 7 | 4 << 8, f(4), 0, f(4), f(8), 23,
+                      0, 7 | 4 << 8, 0, 0, f(16), f(8), 24};
+    if (!draw(scaled, sizeof(scaled)) || image[7*4+3] || image[8*4+3] != 255 ||
+        image[15*4+3] != 255 || image[16*4+3]) return 81;
+#endif
     if (!draw(bitmap,sizeof(bitmap),true) || image[3] || image[4]!=255 || image[7]!=255 || image[11]) return 4;
     if (!reject_untouched(bitmap,sizeof(bitmap)-1)) return 5;
     uint32_t semi[]{28 | 4 << 8,0,0,f(2),f(2),1,1,0x800080ff};

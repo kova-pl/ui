@@ -170,7 +170,13 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
             agrad->stops.clear(); agrad->gm = st.m; for (int i = 0; i < argc; ++i) agrad->g[i] = v[i]; break;
         case 21: if (!agrad || !agrad->grad_kind) { ok = false; break; } agrad->stops.push_back({CGFloat(std::clamp(v[0], 0., 1.)), clamp_c(v + 1)}); break;
         case 22: st.shadow = {clamp_c(v), CGFloat(v[4]), CGFloat(v[5]), CGFloat(std::max(0., v[6]))}; break;
-        case 23: if (!CGPathIsEmpty(path.ref)) { CGContextBeginPath(ctx.ref); CGContextAddPath(ctx.ref, path.ref);
+        case 23: if (!CGPathIsEmpty(path.ref)) {
+            // Path points already include st.m. Restore the CTM before clipping
+            // because the clip must survive until the matching tape restore.
+            CGContextSaveGState(ctx.ref);
+            CGContextConcatCTM(ctx.ref, CGAffineTransformInvert(st.m));
+            CGContextBeginPath(ctx.ref); CGContextAddPath(ctx.ref, path.ref);
+            CGContextRestoreGState(ctx.ref);
             if ((fl & 1) || v[0] != 0) CGContextEOClip(ctx.ref); else CGContextClip(ctx.ref); } break;
         case 24: CGContextSaveGState(ctx.ref); CGContextConcatCTM(ctx.ref, CGAffineTransformInvert(st.m));
             if (!draw_paint_path(ctx.ref, cs.ref, path.ref, false, (fl & 1) || v[0] != 0, st)) ok = false;
