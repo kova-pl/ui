@@ -194,9 +194,9 @@ static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
     NSDictionary* props = @{
         (__bridge id)kIOSurfaceWidth: @(w),
         (__bridge id)kIOSurfaceHeight: @(h),
-        (__bridge id)kIOSurfaceBytesPerElement: @(4),
+        (__bridge id)kIOSurfaceBytesPerElement: [NSNumber numberWithInt:4],
         (__bridge id)kIOSurfaceBytesPerRow: @((uint64_t)w * 4ull),
-        (__bridge id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+        (__bridge id)kIOSurfacePixelFormat: [NSNumber numberWithUnsignedInt:kCVPixelFormatType_32BGRA],
     };
     for (uint32_t i = 0; i < kova_win_shell::kSurfaceCount; ++i) {
         win->surfaces[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);

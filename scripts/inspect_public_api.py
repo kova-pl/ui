@@ -152,7 +152,8 @@ def engine_symbols(root, clang, sdk, arch, engine_archive):
     if engine_archive:
         exported = nm_symbols(sdk, arch, engine_archive, "-gU")
         if sdk == "macosx":
-            headers.extend((root / "include/kova/ffi/kova_ui_os_caps.h",
+            headers.extend((root / "include/kova/pal/kova_sys_pal.h",
+                            root / "include/kova/ffi/kova_ui_os_caps.h",
                             root / "src/ui_host/os_caps_platform.h"))
     else:
         # Standalone XCFrameworks ship without the application engine. Require
