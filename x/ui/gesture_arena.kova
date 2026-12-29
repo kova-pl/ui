@@ -1,0 +1,278 @@
+//! Replay in input order using a monotonic virtual clock. No host timers.
+package x.ui.gesture_arena
+
+import std.collections.{Vec}
+
+pub enum GestureKind { Tap, DoubleTap, LongPress, Drag, Marquee, PanScroll }
+pub enum GestureCandidateState { Pending, Won, Cancelled, Disposed }
+pub enum GestureEventKind { Down, Move, Up, Tick, Cancel, FocusBlur, TargetUnmount }
+
+pub struct GesturePointerInput {
+    pub pointer_id: u32,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub button: u32 = 0,
+    pub time_ms: u64,
+    pub kind: GestureEventKind,
+    pub unmounted_target_id: u64 = 0,
+}
+
+pub struct GestureCandidate {
+    pub candidate_id: u64,
+    pub target_id: u64,
+    pub target_gen: u32,
+    pub kind: GestureKind,
+    pub drag_slop_px: f32 = 6.0,
+    pub long_press_ms: u64 = 500,
+    pub double_tap_window_ms: u64 = 300,
+    pub state: GestureCandidateState = GestureCandidateState.Pending,
+}
+
+pub struct GestureTransition {
+    pub pointer_id: u32,
+    pub candidate_id: u64,
+    pub target_id: u64,
+    pub kind: GestureKind,
+    pub won: bool,
+    pub cancelled: bool,
+    pub committed: bool,
+    pub time_ms: u64,
+}
+
+fn motion(kind: GestureKind) -> bool {
+    return kind == GestureKind.Drag || kind == GestureKind.Marquee || kind == GestureKind.PanScroll
+}
+
+fn beyond(origin: GesturePointerInput, ev: GesturePointerInput, slop: f32) -> bool {
+    let dx = ev.x - origin.x
+    let dy = ev.y - origin.y
+    return dx * dx + dy * dy > slop * slop
+}
+
+struct Contest {
+    down: GesturePointerInput,
+    candidates: Vec[GestureCandidate],
+    waiting: bool = false,
+    second: bool = false,
+    first_up: u64 = 0,
+    resolved: bool = false,
+}
+
+impl Contest {
+    fn contains_target(self, id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.candidates.len() {
+            let c = self.candidates.index_get(i)
+            if c.target_id == id && (c.state == GestureCandidateState.Pending || c.state == GestureCandidateState.Won) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn tap(self) -> i64 {
+        let mut i: i64 = 0
+        while i < self.candidates.len() {
+            let c = self.candidates.index_get(i)
+            if c.kind == GestureKind.Tap && c.state == GestureCandidateState.Pending { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    fn within(self, c: GestureCandidate, now: u64) -> bool {
+        return now >= self.first_up && now - self.first_up <= c.double_tap_window_ms
+    }
+
+    fn accepts_second(self, c: GestureCandidate, ev: GesturePointerInput, offered: []GestureCandidate) -> bool {
+        if ev.button != self.down.button || !self.within(c, ev.time_ms) { return false }
+        if beyond(self.down, ev, c.drag_slop_px) { return false }
+        let mut j: i64 = 0
+        while j < offered.len() {
+            let other = offered[j]
+            if other.kind == c.kind && other.candidate_id == c.candidate_id &&
+                other.target_id == c.target_id && other.target_gen == c.target_gen { return true }
+            j += 1
+        }
+        return false
+    }
+}
+
+pub struct GestureArena {
+    contests: Vec[Contest],
+    pub transitions: Vec[GestureTransition],
+}
+
+impl GestureArena {
+    pub fn new() -> GestureArena {
+        return GestureArena{contests: Vec[Contest].new(), transitions: Vec[GestureTransition].new()}
+    }
+
+    pub fn capture_count(self) -> i64 {
+        let mut count: i64 = 0
+        let mut i: i64 = 0
+        while i < self.contests.len() {
+            if !self.contests.as_slice()[i].waiting { count += 1 }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn timer_count(self) -> i64 {
+        let mut count: i64 = 0
+        let mut i: i64 = 0
+        while i < self.contests.len() {
+            let timing = self.contests.as_slice()[i].waiting || self.contests.as_slice()[i].second
+            let mut j: i64 = 0
+            while j < self.contests.as_slice()[i].candidates.len() {
+                let c = self.contests.as_slice()[i].candidates.index_get(j)
+                if c.state == GestureCandidateState.Pending &&
+                    (c.kind == GestureKind.LongPress || (c.kind == GestureKind.DoubleTap && timing)) {
+                    count += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+        return count
+    }
+
+    fn emit(mut self, pointer: u32, c: GestureCandidate, won: bool, now: u64) -> void {
+        self.transitions.push(GestureTransition{pointer_id: pointer, candidate_id: c.candidate_id,
+            target_id: c.target_id, kind: c.kind, won: won, cancelled: !won, committed: won, time_ms: now})
+    }
+
+    fn cancel(mut self, index: i64, j: i64, now: u64) -> void {
+        let mut c = self.contests.as_slice()[index].candidates.index_get(j)
+        if c.state == GestureCandidateState.Cancelled || c.state == GestureCandidateState.Disposed { return }
+        self.emit(self.contests.as_slice()[index].down.pointer_id, c, false, now)
+        c.state = GestureCandidateState.Cancelled
+        self.contests.as_mut_slice()[index].candidates.index_set(j, c)
+    }
+
+    // Cancel in registration order before committing. A move/tick winner
+    // keeps capture until Up or explicit cancellation, without another commit.
+    fn decide(mut self, index: i64, winner: i64, now: u64, release: bool) -> void {
+        let mut j: i64 = 0
+        while j < self.contests.as_slice()[index].candidates.len() {
+            if j != winner { self.cancel(index, j, now) }
+            j += 1
+        }
+        if winner >= 0 {
+            let mut c = self.contests.as_slice()[index].candidates.index_get(winner)
+            c.state = GestureCandidateState.Won
+            self.contests.as_mut_slice()[index].candidates.index_set(winner, c)
+            self.contests.as_mut_slice()[index].resolved = true
+            self.emit(self.contests.as_slice()[index].down.pointer_id, c, true, now)
+        }
+        if release { let _ = self.contests.remove(index) }
+    }
+
+    // Validate each recognizer independently. A matching parent must never
+    // revive an unmounted child or a recycled target generation.
+    fn continue_tap(mut self, index: i64, ev: GesturePointerInput, offered: []GestureCandidate) -> bool {
+        let mut matched = false
+        let mut j: i64 = 0
+        while j < self.contests.as_slice()[index].candidates.len() {
+            let c = self.contests.as_slice()[index].candidates.index_get(j)
+            if c.kind == GestureKind.DoubleTap && c.state == GestureCandidateState.Pending {
+                if self.contests.as_slice()[index].accepts_second(c, ev, offered) {
+                    matched = true
+                } else {
+                    self.cancel(index, j, ev.time_ms)
+                }
+            }
+            j += 1
+        }
+        return matched
+    }
+
+    // Supply candidates on Down only. A matching second press continues
+    // the original contest. The double-tap interval is inclusive, Up to Up.
+    pub fn handle(mut self, ev: GesturePointerInput, candidates: []GestureCandidate) -> void {
+        let mut index: i64 = 0
+        while index < self.contests.len() {
+            if ev.kind == GestureEventKind.FocusBlur ||
+                (ev.kind == GestureEventKind.TargetUnmount && self.contests.as_slice()[index].contains_target(ev.unmounted_target_id)) {
+                self.decide(index, -1, ev.time_ms, true)
+                continue
+            }
+            if self.contests.as_slice()[index].down.pointer_id == ev.pointer_id && ev.kind != GestureEventKind.TargetUnmount { break }
+            index += 1
+        }
+        if ev.kind == GestureEventKind.Down {
+            if index < self.contests.len() {
+                if self.contests.as_slice()[index].waiting && self.continue_tap(index, ev, candidates) {
+                    self.contests.as_mut_slice()[index].waiting = false
+                    self.contests.as_mut_slice()[index].second = true
+                    self.contests.as_mut_slice()[index].down = ev
+                    return
+                }
+                let mut fallback: i64 = -1
+                if self.contests.as_slice()[index].waiting { fallback = self.contests.as_slice()[index].tap() }
+                self.decide(index, fallback, ev.time_ms, true)
+            }
+            if candidates.len() == 0 { return }
+            let mut fresh = Contest{down: ev, candidates: Vec[GestureCandidate].new()}
+            let mut j: i64 = 0
+            while j < candidates.len() {
+                let mut c = candidates[j]
+                c.state = GestureCandidateState.Pending
+                fresh.candidates.push(c)
+                j += 1
+            }
+            self.contests.push(fresh)
+            return
+        }
+        if index == self.contests.len() { return }
+
+        if ev.kind == GestureEventKind.Cancel {
+            self.decide(index, -1, ev.time_ms, true)
+            return
+        }
+        let down = self.contests.as_slice()[index].down
+        let waiting = self.contests.as_slice()[index].waiting
+        let second = self.contests.as_slice()[index].second
+        let up = ev.kind == GestureEventKind.Up
+        if up && ev.button != down.button { return }
+        if self.contests.as_slice()[index].resolved {
+            if up { let _ = self.contests.remove(index) }
+            return
+        }
+        if waiting && ev.kind != GestureEventKind.Tick { return }
+        let mut winner: i64 = -1
+        let mut pending: i64 = 0
+        let mut double_pending = false
+        let mut j: i64 = 0
+        while j < self.contests.as_slice()[index].candidates.len() {
+            let c = self.contests.as_slice()[index].candidates.index_get(j)
+            if c.state == GestureCandidateState.Pending {
+                let moved = (ev.kind == GestureEventKind.Move || up) && beyond(down, ev, c.drag_slop_px)
+                let expired = c.kind == GestureKind.DoubleTap && (waiting || second) &&
+                    !self.contests.as_slice()[index].within(c, ev.time_ms)
+                if expired || (moved && !motion(c.kind)) || (up && !moved && (motion(c.kind) || c.kind == GestureKind.LongPress)) {
+                    self.cancel(index, j, ev.time_ms)
+                } else {
+                    pending += 1
+                    let held = c.kind == GestureKind.LongPress && ev.kind == GestureEventKind.Tick &&
+                        ev.time_ms >= down.time_ms && ev.time_ms - down.time_ms >= c.long_press_ms
+                    if c.kind == GestureKind.DoubleTap { double_pending = true }
+                    if winner < 0 && (held || (moved && motion(c.kind)) || (up && second && c.kind == GestureKind.DoubleTap)) {
+                        winner = j
+                    }
+                }
+            }
+            j += 1
+        }
+        if winner >= 0 || pending == 0 {
+            self.decide(index, winner, ev.time_ms, up || pending == 0)
+        } else if up && double_pending {
+            self.contests.as_mut_slice()[index].waiting = true
+            self.contests.as_mut_slice()[index].first_up = ev.time_ms
+        } else if up || (waiting && !double_pending) {
+            let fallback = self.contests.as_slice()[index].tap()
+            self.decide(index, fallback, ev.time_ms, true)
+        }
+    }
+}

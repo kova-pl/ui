@@ -1,0 +1,240 @@
+package tests.pure_kova.test_phase_boundary_and_stability
+
+import x.ui.{DIRTY_COMPOSITE, DIRTY_PAINT, DIRTY_LAYOUT, DIRTY_TREE}
+import x.ui.phase_boundary.{BoundaryPolicy, PhaseConsumerNode, PhaseBoundaryTracker, ReadPhase}
+import x.ui.versioned_commit.{
+    VersionedFieldStore, FieldValue, CommitProposal, CommitOutcome, MergePolicy,
+    DerivedValueCache, DerivedThresholdGate, GroupKey, StabilityGroupIndex, SkipDecision,
+}
+
+fn rigid() -> BoundaryPolicy {
+    return BoundaryPolicy {
+        relayout_boundary: true, constraints_stable: true, parent_uses_size: false,
+        baseline_stable: true, repaint_boundary: true,
+    }
+}
+
+fn tree() -> PhaseBoundaryTracker {
+    let mut tracker = PhaseBoundaryTracker.new()
+    assert(tracker.register_node(PhaseConsumerNode { node_id: 1 }))
+    assert(tracker.register_node(PhaseConsumerNode { node_id: 2, parent_id: 1, boundary: rigid() }))
+    assert(tracker.register_node(PhaseConsumerNode { node_id: 3, parent_id: 2 }))
+    assert(tracker.subscribe_phase(3, 10, ReadPhase.Paint, false, false))
+    assert(tracker.subscribe_phase(3, 11, ReadPhase.Composite, true, false))
+    assert(tracker.subscribe_phase(3, 12, ReadPhase.Layout, false, false))
+    tracker.begin_batch()
+    return tracker
+}
+
+@test
+fn color_and_translation() -> void {
+    let mut tracker = tree()
+    tracker.notify_signal(10)
+    tracker.notify_signal(10)
+    let paint = tracker.flush_batch()
+    let Some(color) = paint.find(3) else { assert(false); return }
+    assert(color.dirty_tier == DIRTY_PAINT && color.stopped_at_boundary_id == 2)
+    assert(!color.hit_dirty && !color.semantics_dirty)
+    assert(paint.paint_only == 2 && paint.layout_triggered == 0 && paint.build_triggered == 0)
+    tracker.notify_signal(11)
+    let batch = tracker.flush_batch()
+    let Some(move_item) = batch.find(3) else { assert(false); return }
+    assert(move_item.dirty_tier == DIRTY_COMPOSITE && move_item.hit_dirty && move_item.semantics_dirty)
+    assert(batch.composite_only == 1 && batch.nodes.len() == 1 && batch.propagated_ancestors == 0)
+    assert(tracker.flush_batch().nodes.len() == 0)
+}
+
+@test
+fn font_and_unknown() -> void {
+    let mut tracker = tree()
+    tracker.notify_signal(11)
+    tracker.notify_signal(12)
+    tracker.notify_signal(10)
+    let batch = tracker.flush_batch()
+    let Some(font) = batch.find(3) else { assert(false); return }
+    assert(font.dirty_tier == DIRTY_LAYOUT && font.stopped_at_boundary_id == 2)
+    assert(font.hit_dirty && font.semantics_dirty)
+    assert(batch.layout_triggered == 2 && batch.propagated_ancestors == 1 && batch.nodes.len() == 2)
+    tracker.notify_unknown_dependency(3)
+    tracker.notify_signal(10)
+    let full = tracker.flush_batch()
+    let Some(root) = full.find(1) else { assert(false); return }
+    assert(root.dirty_tier == DIRTY_TREE && root.hit_dirty && root.semantics_dirty)
+    assert(full.build_triggered == 3 && full.propagated_ancestors == 2)
+}
+
+@test
+fn incomplete_layout_proof() -> void {
+    assert(rigid().can_stop_layout_propagation())
+    for i in 0..4 {
+        let mut policy = rigid()
+        if i == 0 { policy.constraints_stable = false }
+        if i == 1 { policy.parent_uses_size = true }
+        if i == 2 { policy.baseline_stable = false }
+        if i == 3 { policy.relayout_boundary = false }
+        assert(!policy.can_stop_layout_propagation())
+        let mut tracker = tree()
+        assert(tracker.register_node(PhaseConsumerNode { node_id: 2, parent_id: 1, boundary: policy }))
+        tracker.notify_signal(12)
+        assert(tracker.flush_batch().layout_triggered == 3)
+    }
+}
+
+@test
+fn generation_and_rebind() -> void {
+    let mut tracker = tree()
+    tracker.notify_signal(12)
+    assert(tracker.unregister_node(3))
+    assert(!tracker.subscribe_phase(3, 10, ReadPhase.Build, false, false))
+    assert(tracker.register_node(PhaseConsumerNode { node_id: 3, parent_id: 2, generation: 2 }))
+    tracker.notify_signal(12)
+    assert(tracker.flush_batch().nodes.len() == 0)
+    assert(!tracker.register_node(PhaseConsumerNode { node_id: 1, parent_id: 3 }))
+    assert(tracker.subscribe_phase(3, 12, ReadPhase.Build, false, true))
+    tracker.notify_signal(12)
+    let batch = tracker.flush_batch()
+    let Some(item) = batch.find(3) else { assert(false); return }
+    assert(item.semantics_dirty && !item.hit_dirty && batch.build_triggered == 3)
+}
+
+@test
+fn reject_rename_and_keep_other_field() -> void {
+    let mut store = VersionedFieldStore.new()
+    assert(store.define(1, FieldValue.Text("before")))
+    assert(store.define(2, FieldValue.Int(9)))
+    let mut winner = CommitProposal.new(0)
+    winner.expect(1, 0)
+    winner.write(1, FieldValue.Text("winner"))
+    let CommitOutcome.Committed(epoch) = store.try_commit(winner) else { assert(false); return }
+    assert(epoch == 1)
+    let mut stale = CommitProposal.new(0)
+    stale.expect(2, 0)
+    stale.expect(1, 0)
+    stale.write(2, FieldValue.Int(10))
+    stale.write(1, FieldValue.Text("loser"))
+    match store.try_commit(stale) {
+        .Conflict(id, expected, actual) => { assert(id == 1 && expected == 0 && actual == 1) }
+        _ => { assert(false) }
+    }
+    let mut blind = CommitProposal.new(0)
+    blind.write(1, FieldValue.Text("blind"))
+    let CommitOutcome.Conflict(_, _, _) = store.try_commit(blind) else { assert(false); return }
+    let Some(name) = store.read(1) else { assert(false); return }
+    let FieldValue.Text(text) = name.value else { assert(false); return }
+    assert(text == "winner" && name.version == 1)
+    let Some(other) = store.read(2) else { assert(false); return }
+    let FieldValue.Int(number) = other.value else { assert(false); return }
+    assert(number == 9 && other.version == 0 && store.store_epoch == 1)
+    let mut unrelated = CommitProposal.new(0)
+    unrelated.expect(2, 0)
+    unrelated.write(2, FieldValue.Int(11))
+    let CommitOutcome.Committed(next) = store.try_commit(unrelated) else { assert(false); return }
+    assert(next == 2)
+}
+
+@test
+fn failed_staging_is_atomic() -> void {
+    let mut store = VersionedFieldStore.new()
+    assert(store.define(1, FieldValue.Int(4)))
+    assert(store.define_with_policy(2, FieldValue.Int(9223372036854775807), MergePolicy.SumDelta))
+    let mut edit = CommitProposal.new(0)
+    for i in 0..5 {
+        edit.field_writes.clear()
+        edit.write(1, FieldValue.Int(7))
+        if i == 0 { edit.write(2, FieldValue.Int(1)) }
+        if i == 1 { edit.write(2, FieldValue.Text("invalid")) }
+        if i == 2 { edit.write(3, FieldValue.Int(1)) }
+        if i == 3 { edit.write(1, FieldValue.Int(1)) }
+        if i == 4 { edit.base_epoch = 1 }
+        let CommitOutcome.ValidationFailed(_) = store.try_commit(edit) else { assert(false); return }
+        let Some(first) = store.read(1) else { assert(false); return }
+        let FieldValue.Int(value) = first.value else { assert(false); return }
+        assert(value == 4 && first.version == 0 && store.store_epoch == 0)
+    }
+}
+
+@test
+fn merge_only_explicit_writes() -> void {
+    let mut store = VersionedFieldStore.new()
+    assert(!store.define_with_policy(1, FieldValue.Text("bad"), MergePolicy.SumDelta))
+    assert(store.define_with_policy(1, FieldValue.Int(5), MergePolicy.SumDelta))
+    assert(store.define_with_policy(2, FieldValue.Text("old"), MergePolicy.LastWriteWins))
+    let mut edit = CommitProposal.new(0)
+    edit.expect(1, 0)
+    edit.expect(2, 0)
+    for i in 0..2 {
+        edit.field_writes.clear()
+        edit.write(1, FieldValue.Int(2))
+        if i == 0 { edit.write(2, FieldValue.Text("first")) }
+        else { edit.write(2, FieldValue.Text("second")) }
+        let CommitOutcome.Committed(_) = store.try_commit(edit) else { assert(false); return }
+    }
+    let Some(counter) = store.read(1) else { assert(false); return }
+    let FieldValue.Int(value) = counter.value else { assert(false); return }
+    let Some(name) = store.read(2) else { assert(false); return }
+    let FieldValue.Text(text) = name.value else { assert(false); return }
+    assert(value == 9 && text == "second" && counter.version == 2 && name.version == 2)
+    let mut stale = CommitProposal.new(0)
+    stale.expect(1, 0)
+    stale.write(2, FieldValue.Text("derived"))
+    let CommitOutcome.Conflict(_, _, _) = store.try_commit(stale) else { assert(false); return }
+    assert(store.store_epoch == 2)
+}
+
+@test
+fn derived_output_equality() -> void {
+    let mut cache = DerivedValueCache[i64].new()
+    assert(cache.update(0))
+    assert(!cache.update(0))
+    assert(cache.update(1))
+    let mut gate = DerivedThresholdGate.new(10)
+    assert(gate.update(1))
+    assert(!gate.update(9))
+    assert(gate.update(10))
+    assert(!gate.update(11))
+    assert(gate.update(0))
+}
+
+@test
+fn stability_evidence() -> void {
+    let mut index = StabilityGroupIndex.new()
+    let key = GroupKey { parent_scope: 1, callsite_id: 2, business_key: 3 }
+    assert(index.evaluate_group(key, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(key, 1, 1, 1, true, false) == SkipDecision.SkipCached)
+    assert(index.evaluate_group(key, 1, 2, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(key, 1, 2, 2, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(key, 1, 2, 2, false, false) == SkipDecision.ForcedUnstable)
+    assert(index.evaluate_group(key, 1, 2, 2, true, true) == SkipDecision.ForcedUnstable)
+    assert(index.evaluate_group(key, 1, 2, 2, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(key, 2, 2, 2, true, false) == SkipDecision.ColdBuildSchemaMismatch)
+    assert(index.evaluate_group(key, 2, 2, 2, true, false) == SkipDecision.SkipCached)
+    let Some(group) = index.record(key) else { assert(false); return }
+    let Some(previous) = group.previous_schema else { assert(false); return }
+    assert(previous == 1 && group.skip_count == 2 && group.rebuild_count == 7)
+    assert(index.skipped_total == 2 && index.rebuilt_total == 7 && index.cold_builds == 1)
+}
+
+@test
+fn branch_lifetime_and_identity() -> void {
+    let mut index = StabilityGroupIndex.new()
+    let a = GroupKey { parent_scope: 1, callsite_id: 2, business_key: 3 }
+    let b = GroupKey { parent_scope: 2, callsite_id: 2, business_key: 3 }
+    let c = GroupKey { parent_scope: 1, callsite_id: 3, business_key: 3 }
+    let d = GroupKey { parent_scope: 1, callsite_id: 2, business_key: 4 }
+    index.begin_pass()
+    assert(index.evaluate_group(a, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(b, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(c, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(d, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.reclaim_unvisited_groups() == 0)
+    index.begin_pass()
+    assert(index.evaluate_group(d, 1, 1, 1, true, false) == SkipDecision.SkipCached)
+    assert(index.evaluate_group(a, 1, 1, 1, true, false) == SkipDecision.SkipCached)
+    assert(index.evaluate_group(a, 1, 1, 1, true, false) == SkipDecision.ForcedUnstable)
+    assert(index.reclaim_unvisited_groups() == 2 && index.evicted_branches == 2)
+    assert(index.record(b).is_none() && index.record(c).is_none())
+    index.begin_pass()
+    assert(index.evaluate_group(b, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.evaluate_group(a, 1, 1, 1, true, false) == SkipDecision.RebuildChanged)
+    assert(index.reclaim_unvisited_groups() == 1)
+}

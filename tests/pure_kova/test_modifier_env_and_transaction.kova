@@ -1,0 +1,234 @@
+package main
+
+import x.ui.{SurfaceRect}
+import x.ui.effects.{io}
+import x.ui.paint.{Painter}
+import x.ui.modifier_env.{
+    ModifierChain, evaluate_modifier_chain, paint_modifier_chain, paint_modifier_chain_owned,
+    EnvironmentScope, EnvironmentOverrides, PreferenceStore, PreferenceValue,
+}
+import x.ui.motion.transaction.{
+    AnimationTransaction, MotionPolicy, MotionTrackStore, RetainedLayerBudget,
+    RetainedLayerKey, expand_damage_union,
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> SurfaceRect {
+    return SurfaceRect { x: x, y: y, w: w, h: h }
+}
+
+fn same(a: SurfaceRect, b: SurfaceRect) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+@io
+@test("modifier and transaction order")
+fn test_order() -> void {
+    let red: u32 = 0xff0000ff
+    let outer = rect(0.0, 0.0, 100.0, 80.0)
+    let inset = rect(12.0, 12.0, 76.0, 56.0)
+    let a = ModifierChain.empty().padding(12.0).background(red, 4.0).clickable(7)
+    let b = ModifierChain.empty().background(red, 4.0).clickable(7).padding(12.0)
+    let inner = evaluate_modifier_chain(a, outer)
+    let full = evaluate_modifier_chain(b, outer)
+    assert(same(inner.content_rect, inset) && same(full.content_rect, inset))
+    assert(same(inner.paint_boxes.as_slice()[0].rect, inset))
+    assert(same(full.paint_boxes.as_slice()[0].rect, outer))
+    assert(!inner.hit_rects.as_slice()[0].contains(11.0, 12.0))
+    assert(inner.hit_rects.as_slice()[0].contains(12.0, 12.0))
+    assert(!inner.hit_rects.as_slice()[0].contains(88.0, 12.0))
+    assert(full.hit_rects.as_slice()[0].contains(11.0, 12.0))
+
+    let chain = ModifierChain.empty().background(red, 0.0).padding_xy(2.0, 3.0).clip_rrect(5.0)
+        .offset(10.0, -1.0).clickable(3).offset(-1.0, 2.0).background(red, 2.0).semantics("Open")
+    let e = evaluate_modifier_chain(chain, outer)
+    assert(e.paint_boxes.len() == 3 && e.paint_boxes.as_slice()[1].depth == 2)
+    assert(same(e.paint_boxes.as_slice()[1].rect, rect(2.0, 3.0, 96.0, 74.0)))
+    assert(same(e.content_rect, rect(11.0, 4.0, 96.0, 74.0)))
+    assert(e.semantics_label == "Open")
+    assert(e.hit_rects.as_slice()[0].contains(12.0, 2.0))
+    assert(!e.hit_rects.as_slice()[0].contains(11.0, 2.0))
+    assert((e.hit_test(12.0, 2.0) ?? 0) == 0)
+    assert((e.hit_test(12.0, 4.0) ?? 0) == 3)
+    let rounded = ModifierChain.empty().clip_rrect(12.0).clickable(9).background(red, 0.0)
+    let corners = evaluate_modifier_chain(rounded, outer)
+    assert((corners.hit_test(0.0, 0.0) ?? 0) == 0)
+    assert((corners.hit_test(12.0, 0.0) ?? 0) == 9)
+    let mut borrowed = Painter.create(120.0, 100.0) catch { assert(false); return }
+    paint_modifier_chain(mut borrowed, e)
+    assert(borrowed.slow_path_ops() > 0)
+    paint_modifier_chain(mut borrowed, corners)
+    assert(borrowed.save_depth() == 0)
+    let borrowed_recording = borrowed.finish() catch { assert(false); return }
+    assert(borrowed_recording.tape_len() > 0)
+    let painter = Painter.create(120.0, 100.0) catch { assert(false); return }
+    let mut p = paint_modifier_chain_owned(move painter, e)
+    assert(p.save_depth() == 0)
+    let recording = p.finish() catch { assert(false); return }
+    assert(recording.tape_len() > 0)
+}
+
+@test("modifier and transaction scope")
+fn test_scope() -> void {
+    let mut env = EnvironmentScope.new()
+    assert(env.mount(1, 0, EnvironmentOverrides { density: Some(2), dark_mode: Some(true), locale: Some("zh") }))
+    assert(env.mount(2, 1, EnvironmentOverrides { density: Some(3), dark_mode: Some(false) }))
+    assert(env.mount(3, 1, EnvironmentOverrides {}))
+    assert(env.mount(4, 2, EnvironmentOverrides { reduced_motion: Some(true) }))
+    assert(!env.mount(1, 4, EnvironmentOverrides {}))
+    assert(env.set_custom_str(1, "name", "root"))
+    assert(env.set_custom_str(2, "name", "child"))
+    assert((env.custom_str(4, "name") ?? "") == "child")
+    assert((env.custom_str(3, "name") ?? "") == "root")
+    let origin = env.capture_origin(4) ?? { assert(false); return }
+    let menu = env.resolve_origin(origin) ?? { assert(false); return }
+    assert(menu.density == 3 && !menu.dark_mode && menu.locale == "zh" && menu.reduced_motion)
+    let sibling = env.resolve(3) ?? { assert(false); return }
+    assert(sibling.density == 2 && sibling.dark_mode && !sibling.reduced_motion)
+    assert(env.update(1, EnvironmentOverrides { accent_rgba: Some(42) }))
+    let changed = env.resolve_origin(origin) ?? { assert(false); return }
+    assert(changed.accent_rgba == 42 && changed.density == 3)
+    env.unmount(2)
+    if let Some(_) = env.resolve_origin(origin) { assert(false) }
+    assert(env.mount(4, 3, EnvironmentOverrides {}))
+    if let Some(_) = env.resolve_origin(origin) { assert(false) }
+    assert((env.custom_str(4, "name") ?? "") == "root")
+}
+
+@test("modifier and transaction preferences")
+fn test_preferences() -> void {
+    let mut prefs = PreferenceStore.new()
+    prefs.register_contribution(2, "size", 9, PreferenceValue.Number(8.0))
+    prefs.register_contribution(1, "size", 2, PreferenceValue.Number(4.0))
+    prefs.register_contribution(1, "size", 1, PreferenceValue.Number(5.0))
+    assert(prefs.reduce_sum("size") == 13.0)
+    let last = prefs.reduce_last("size") ?? { assert(false); return }
+    if let .Number(n) = last { assert(n == 8.0) } else { assert(false) }
+    prefs.register_contribution(2, "bounds", 9, PreferenceValue.Bounds(rect(-2.0, 2.0, 7.0, 4.0)))
+    prefs.register_contribution(1, "bounds", 1, PreferenceValue.Bounds(rect(1.0, 1.0, 9.0, 2.0)))
+    let both = prefs.reduce_bounds("bounds") ?? { assert(false); return }
+    assert(same(both, rect(-2.0, 1.0, 12.0, 5.0)))
+    prefs.withdraw_owner(2)
+    assert(prefs.reduce_sum("size") == 5.0)
+    let left = prefs.reduce_bounds("bounds") ?? { assert(false); return }
+    assert(same(left, rect(1.0, 1.0, 9.0, 2.0)))
+    prefs.withdraw_owner(1)
+    if let Some(_) = prefs.reduce_last("size") { assert(false) }
+}
+
+fn frame(ms: u64) -> AnimationTransaction {
+    return AnimationTransaction { tx_id: 1, sample_time_ms: ms, policy: MotionPolicy.Spring(220.0, 26.0) }
+}
+
+@test("modifier and transaction motion")
+fn test_motion() -> void {
+    let mut store = MotionTrackStore.new()
+    assert(store.register_track(1, 7, 0.0))
+    assert(store.register_track(2, 7, 0.0))
+    assert(store.register_track(3, 8, 0.0))
+    let tx = frame(100)
+    let linear = tx.with_child_override(MotionPolicy.Linear(100), false, false)
+    assert(store.retarget(1, 100.0, tx))
+    assert(store.retarget(2, 100.0, tx))
+    assert(store.retarget(3, 100.0, linear))
+    store.step_transaction(frame(116))
+    // Track 2 is the uninterrupted reference at the exact time of reversal.
+    assert(store.retarget(1, -50.0, frame(125)))
+    store.step_transaction(frame(125))
+    let a = store.track(1) ?? { assert(false); return }
+    let b = store.track(2) ?? { assert(false); return }
+    let c = store.track(3) ?? { assert(false); return }
+    assert(a.value > 0.0 && a.velocity > 0.0 && a.active)
+    assert(a.value == b.value && a.velocity == b.velocity && a.target == -50.0)
+    assert(c.value == 25.0 && c.sample_time_ms == a.sample_time_ms)
+    store.step_transaction(frame(125))
+    let repeat = store.track(1) ?? { assert(false); return }
+    assert(repeat.slot_version == a.slot_version)
+    store.step_transaction(frame(200))
+    let reversed = store.track(1) ?? { assert(false); return }
+    assert(reversed.velocity < 0.0)
+    let snap = frame(200).with_child_override(tx.policy, true, false)
+    assert(store.retarget(1, 99.0, snap))
+    let rest = store.track(1) ?? { assert(false); return }
+    assert(rest.value == 99.0 && rest.velocity == 0.0 && !rest.active)
+    assert(!tx.snaps() && snap.with_child_override(tx.policy, false, false).snaps())
+    store.step_transaction(frame(201).with_child_override(tx.policy, false, true))
+    let stopped = store.track(2) ?? { assert(false); return }
+    assert(!stopped.active && stopped.value == 100.0)
+    store.cancel_owner(7)
+    if let Some(_) = store.track(1) { assert(false) }
+    if let Some(_) = store.track(2) { assert(false) }
+    let other = store.track(3) ?? { assert(false); return }
+    assert(other.value == 100.0 && !other.active)
+}
+
+fn key(id: u64) -> RetainedLayerKey {
+    return RetainedLayerKey { node_id: id, content_version: 1, scale_milli: 1000, effect_hash: 7 }
+}
+
+@test("modifier and transaction budget")
+fn test_budget() -> void {
+    let mut cache = RetainedLayerBudget.new(100)
+    assert(cache.retain(key(1), 40, 1))
+    assert(cache.retain(key(2), 50, 2))
+    assert(cache.touch(key(1), 3))
+    assert(cache.retain(key(3), 60, 4))
+    assert(!cache.touch(key(2), 5) && cache.used_bytes() == 100)
+    assert(!cache.retain(key(4), 101, 5))
+    assert(cache.retain(key(1), 30, 6))
+    assert(cache.used_bytes() == 90 && cache.len() == 2)
+    cache.evict_to_budget(50)
+    assert(cache.used_bytes() == 30 && cache.touch(key(1), 7))
+    cache.invalidate_all_device_lost()
+    assert(cache.used_bytes() == 0 && cache.len() == 0 && !cache.touch(key(1), 8))
+    let a = rect(0.0, 10.0, 10.0, 20.0)
+    let b = rect(20.0, 0.0, 10.0, 10.0)
+    assert(same(expand_damage_union(a, b, 0.0, 0.0, 0.0, 0.0), rect(0.0, 0.0, 30.0, 30.0)))
+    assert(same(expand_damage_union(a, b, 2.0, 3.0, -5.0, 7.0), rect(-14.0, -6.0, 50.0, 52.0)))
+}
+
+@test("linear updates, stale samples, immediate policies and live cancellation")
+fn test_track_lifecycle() -> void {
+    let mut store = MotionTrackStore.new()
+    let linear = MotionPolicy.Linear(100)
+    assert(store.register_track(1, 10, 0.0))
+    assert(!store.register_track(1, 11, 2.0))
+    assert(store.retarget(1, 100.0, frame(0).with_child_override(linear, false, false)))
+    assert(store.retarget(1, 100.0, frame(50).with_child_override(linear, false, false)))
+    assert(!store.retarget(1, -1.0, frame(40)))
+    store.step_transaction(frame(100))
+    let end = store.track(1) ?? { assert(false); return }
+    assert(!end.active && end.value == 100.0)
+    assert(store.retarget(1, 0.0, frame(100).with_child_override(MotionPolicy.Immediate, false, false)))
+    let instant = store.track(1) ?? { assert(false); return }
+    assert(!instant.active && instant.value == 0.0)
+    assert(store.retarget(1, 10.0, frame(100)))
+    store.step_transaction(frame(120))
+    let flying = store.track(1) ?? { assert(false); return }
+    assert(flying.active && flying.velocity > 0.0)
+    store.cancel_owner(10)
+    store.step_transaction(frame(150))
+    if let Some(_) = store.track(1) { assert(false) }
+    assert(store.register_track(1, 11, 42.0))
+    let fresh = store.track(1) ?? { assert(false); return }
+    assert(fresh.value == 42.0 && fresh.velocity == 0.0)
+}
+
+@test("retained layer identity, equal-frame eviction and zero capacity")
+fn test_layer_identity() -> void {
+    let mut cache = RetainedLayerBudget.new(20)
+    assert(cache.retain(key(1), 10, 2))
+    let mut variant = key(1)
+    variant.scale_milli = 2000
+    assert(!cache.touch(variant, 2))
+    assert(cache.retain(variant, 10, 2))
+    variant.effect_hash = 8
+    assert(!cache.touch(variant, 2))
+    assert(cache.retain(variant, 10, 2))
+    assert(!cache.touch(key(1), 2))
+    variant.content_version = 2
+    assert(!cache.touch(variant, 2))
+    cache.evict_to_budget(0)
+    assert(cache.len() == 0 && !cache.retain(variant, 1, 3))
+    let b = rect(0.0, 0.0, 10.0, 10.0)
+    assert(same(expand_damage_union(b, b, 0.0, 1.0, 5.0, 0.0), rect(-2.0, -3.0, 20.0, 16.0)))
+}

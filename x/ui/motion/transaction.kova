@@ -1,0 +1,286 @@
+//! A transaction supplies one absolute clock sample for every property.
+package x.ui.motion.transaction
+
+import std.collections.{Vec}
+import x.ui.{SurfaceRect}
+import x.ui.motion.spring.{SpringSpec, ReducedMotion}
+
+pub enum MotionPolicy {
+    Immediate,
+    Spring(f32, f32), // stiffness, damping
+    Linear(u64), // duration in milliseconds
+}
+
+pub struct AnimationTransaction {
+    pub tx_id: u64,
+    pub sample_time_ms: u64,
+    pub policy: MotionPolicy,
+    pub reduce_motion: bool = false,
+    pub disables_animations: bool = false,
+}
+
+impl AnimationTransaction {
+    pub fn with_child_override(self, policy: MotionPolicy, reduce_motion: bool, disables_animations: bool) -> AnimationTransaction {
+        return AnimationTransaction {
+            tx_id: self.tx_id, sample_time_ms: self.sample_time_ms, policy: policy,
+            reduce_motion: self.reduce_motion || reduce_motion,
+            disables_animations: self.disables_animations || disables_animations,
+        }
+    }
+
+    pub fn snaps(self) -> bool {
+        if self.reduce_motion || self.disables_animations { return true }
+        return match self.policy {
+            .Immediate => true,
+            .Linear(ms) => ms == 0,
+            .Spring(_, _) => false,
+        }
+    }
+}
+
+pub struct MotionTrack {
+    pub track_id: u64,
+    pub owner_id: u64,
+    pub value: f64,
+    pub target: f64,
+    pub velocity: f64 = 0.0,
+    pub slot_version: u64 = 0,
+    pub active: bool = false,
+    pub sample_time_ms: u64,
+    policy: MotionPolicy,
+    remaining_ms: u64 = 0,
+}
+
+impl MotionTrack {
+    fn finish(mut self) -> void {
+        self.value = self.target
+        self.velocity = 0.0
+        self.active = false
+        self.remaining_ms = 0
+    }
+
+    fn advance(mut self, now: u64, snap: bool) -> void {
+        if now < self.sample_time_ms { return }
+        let elapsed = now - self.sample_time_ms
+        self.sample_time_ms = now
+        if !self.active || (elapsed == 0 && !snap) { return }
+        let before = self.value
+        if snap {
+            self.finish()
+        } else {
+            match self.policy {
+                .Immediate => { self.finish() },
+                .Linear(_) => {
+                    if elapsed >= self.remaining_ms {
+                        self.finish()
+                    } else {
+                        let slope = (self.target - self.value) / builtin.lossy_to[f64](self.remaining_ms)
+                        self.velocity = slope * 1000.0
+                        self.value += slope * builtin.lossy_to[f64](elapsed)
+                        self.remaining_ms -= elapsed
+                    }
+                },
+                .Spring(k, c) => {
+                    let spec = SpringSpec { stiffness: k as f64, damping: c as f64 }
+                    let state = spec.step_state(self.value, self.velocity, self.target,
+                        builtin.lossy_to[f64](elapsed) * 0.001, ReducedMotion.Animate)
+                    self.value = state.value
+                    self.velocity = state.velocity
+                    self.active = !state.at_rest
+                },
+            }
+        }
+        if self.value != before { self.slot_version += 1 }
+    }
+}
+
+pub struct MotionTrackStore {
+    tracks: Vec[MotionTrack],
+}
+
+impl MotionTrackStore {
+    pub fn new() -> MotionTrackStore {
+        return MotionTrackStore { tracks: Vec[MotionTrack].new() }
+    }
+
+    fn index(self, id: u64) -> i64 {
+        let mut i = 0
+        while i < self.tracks.len() {
+            if self.tracks.as_slice()[i].track_id == id { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn track(self, id: u64) -> Option[MotionTrack] {
+        let i = self.index(id)
+        if i < 0 { return None }
+        return Some(self.tracks.as_slice()[i])
+    }
+
+    pub fn register_track(mut self, track_id: u64, owner_id: u64, value: f64) -> bool {
+        if self.index(track_id) >= 0 { return false }
+        self.tracks.push(MotionTrack {
+            track_id: track_id, owner_id: owner_id, value: value, target: value,
+            sample_time_ms: 0, policy: MotionPolicy.Immediate,
+        })
+        return true
+    }
+
+    pub fn retarget(mut self, id: u64, target: f64, tx: AnimationTransaction) -> bool {
+        let i = self.index(id)
+        if i < 0 { return false }
+        let mut t = self.tracks.as_slice()[i]
+        if tx.sample_time_ms < t.sample_time_ms { return false }
+        // Sample the outgoing curve at the interruption, even between frames.
+        t.advance(tx.sample_time_ms, false)
+        // Recommitting an unchanged linear target must not restart its duration.
+        if !tx.snaps() && t.target == target {
+            if let .Linear(old_ms) = t.policy {
+                if let .Linear(new_ms) = tx.policy {
+                    if new_ms == old_ms {
+                        self.tracks.as_mut_slice()[i] = t
+                        return true
+                    }
+                }
+            }
+        }
+        t.target = target
+        t.policy = tx.policy
+        t.active = t.value != target || t.velocity != 0.0
+        if let .Linear(ms) = tx.policy { t.remaining_ms = ms }
+        if tx.snaps() { t.advance(tx.sample_time_ms, true) }
+        self.tracks.as_mut_slice()[i] = t
+        return true
+    }
+
+    pub fn step_transaction(mut self, tx: AnimationTransaction) -> void {
+        let mut i = 0
+        while i < self.tracks.len() {
+            self.tracks.as_mut_slice()[i].advance(tx.sample_time_ms, tx.snaps())
+            i += 1
+        }
+    }
+
+    pub fn cancel_owner(mut self, owner_id: u64) -> void {
+        let mut i = self.tracks.len()
+        while i > 0 {
+            i -= 1
+            if self.tracks.as_slice()[i].owner_id == owner_id { let _ = self.tracks.remove(i) }
+        }
+    }
+}
+
+pub struct RetainedLayerKey {
+    pub node_id: u64,
+    pub content_version: u64,
+    pub scale_milli: u32,
+    pub effect_hash: u64,
+}
+
+impl RetainedLayerKey {
+    fn matches(self, other: RetainedLayerKey) -> bool {
+        return self.node_id == other.node_id && self.content_version == other.content_version &&
+            self.scale_milli == other.scale_milli && self.effect_hash == other.effect_hash
+    }
+}
+
+struct Layer {
+    key: RetainedLayerKey,
+    byte_size: u64,
+    last_used_frame: u64,
+}
+
+pub struct RetainedLayerBudget {
+    layers: Vec[Layer],
+    bytes: u64,
+    limit: u64,
+}
+
+impl RetainedLayerBudget {
+    pub fn new(max_bytes: u64) -> RetainedLayerBudget {
+        return RetainedLayerBudget { layers: Vec[Layer].new(), bytes: 0, limit: max_bytes }
+    }
+
+    pub fn used_bytes(self) -> u64 { return self.bytes }
+    pub fn max_bytes(self) -> u64 { return self.limit }
+    pub fn len(self) -> i64 { return self.layers.len() }
+
+    fn index(self, key: RetainedLayerKey) -> i64 {
+        let mut i = 0
+        while i < self.layers.len() {
+            if self.layers.as_slice()[i].key.matches(key) { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn touch(mut self, key: RetainedLayerKey, frame: u64) -> bool {
+        let i = self.index(key)
+        if i < 0 { return false }
+        if frame > self.layers.as_slice()[i].last_used_frame {
+            self.layers.as_mut_slice()[i].last_used_frame = frame
+        }
+        return true
+    }
+
+    fn discard(mut self, i: i64) -> void {
+        self.bytes -= self.layers.as_slice()[i].byte_size
+        let _ = self.layers.remove(i)
+    }
+
+    // Equal frame numbers evict in insertion order.
+    fn trim(mut self, limit: u64) -> void {
+        while self.bytes > limit {
+            let mut oldest = 0
+            let mut i = 1
+            while i < self.layers.len() {
+                if self.layers.as_slice()[i].last_used_frame < self.layers.as_slice()[oldest].last_used_frame {
+                    oldest = i
+                }
+                i += 1
+            }
+            self.discard(oldest)
+        }
+    }
+
+    pub fn retain(mut self, key: RetainedLayerKey, byte_size: u64, frame: u64) -> bool {
+        if byte_size > self.limit || byte_size == 0 { return false }
+        let existing = self.index(key)
+        if existing >= 0 { self.discard(existing) }
+        // Reserve before addition to prevent overflowing the running byte total.
+        self.trim(self.limit - byte_size)
+        self.layers.push(Layer { key: key, byte_size: byte_size, last_used_frame: frame })
+        self.bytes += byte_size
+        return true
+    }
+
+    pub fn evict_to_budget(mut self, max_bytes: u64) -> void {
+        self.limit = max_bytes
+        self.trim(max_bytes)
+    }
+
+    pub fn invalidate_all_device_lost(mut self) -> void {
+        self.layers.clear()
+        self.bytes = 0
+    }
+}
+
+fn low(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+fn high(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+pub fn expand_damage_union(old_rect: SurfaceRect, new_rect: SurfaceRect, blur_radius: f32,
+    shadow_spread: f32, shadow_dx: f32, shadow_dy: f32) -> SurfaceRect {
+    let blur = high(0.0, blur_radius)
+    let spread = high(0.0, shadow_spread)
+    // Painter.draw_shadow reserves two blur radii plus an antialias fringe.
+    let halo = if blur > 0.0 { blur * 2.0 + 2.0 } else { 0.0 }
+    let shadow = spread > 0.0 || shadow_dx != 0.0 || shadow_dy != 0.0
+    let extent = if shadow { spread + blur * 2.0 + 2.0 } else { halo }
+    let base = if shadow { high(halo, spread + 1.0) } else { halo }
+    let x = low(old_rect.x, new_rect.x) + low(-base, shadow_dx - extent)
+    let y = low(old_rect.y, new_rect.y) + low(-base, shadow_dy - extent)
+    let r = high(old_rect.x + old_rect.w, new_rect.x + new_rect.w) + high(base, shadow_dx + extent)
+    let b = high(old_rect.y + old_rect.h, new_rect.y + new_rect.h) + high(base, shadow_dy + extent)
+    return SurfaceRect { x: x, y: y, w: r - x, h: b - y }
+}

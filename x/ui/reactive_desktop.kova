@@ -1,0 +1,782 @@
+//! UI-thread host. Keep the graph, scope and callback captures alive for the
+//! entire run. Close the scope after the host goes out of use.
+package x.ui.reactive_desktop
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+import x.ui.{
+    BindingSlot, BindingSource, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT,
+    KeyEvent, Rx, RxBinding, SignalHandle, UiNode, WheelEvent, WheelPhase,
+}
+import x.ui.binding.{UiScope}
+import x.ui.desktop_app.{
+    DesktopAppConfig, DesktopAppEvent, desktop_event, desktop_size_valid, encode_desktop_tape,
+}
+import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot, LayoutStyleC}
+import x.ui.layout.taffy_bridge.{
+    BOX_FLAG_CLIPS_CHILDREN, BOX_FLAG_POINTER_NONE, BOX_FLAG_VISIBLE, dim_pct, dim_px,
+}
+import x.ui.math_util.{is_finite_f32}
+import x.ui.runtime.app_loop.{AppFrameLoop, AppFrameReport}
+import x.infra.compositor.scene_core.{DamageRect, NodePaintStyle, SceneGraph}
+import x.infra.render.tape.{PaintClip, PaintRect, RenderTape, RenderOp}
+import x.infra.render.tape_pal.{pal_replay_tape_rgba}
+import x.ui.window_shell.{
+    WIN_BACKDROP_NONE, WIN_EV_CLOSE, WIN_EV_FOCUS, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN,
+    WIN_EV_MOUSE_LEAVE, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_UP, WIN_EV_NONE, WIN_EV_RESIZE,
+    WIN_EV_TEXT, WIN_EV_WHEEL, create, destroy, wait_events, poll_event, poll_resize,
+    set_appearance, win_save_png, kova_win_monotonic_ms, kova_win_sleep_ms,
+    kova_win_present_rgba_dirty,
+}
+
+pub struct ReactiveDesktopStats {
+    pub total_frames: u64 = 0,
+    pub rendered_frames: u64 = 0,
+    pub idle_frames_skipped: u64 = 0,
+    pub incremental_frames: u64 = 0,
+    pub full_frames: u64 = 0,
+    pub layout_passes: u64 = 0,
+    pub layout_skipped_frames: u64 = 0,
+    pub total_damage_pixels: u64 = 0,
+    pub total_possible_pixels: u64 = 0,
+}
+
+impl ReactiveDesktopStats {
+    // Denominator includes idle ticks, each of which saves a whole viewport.
+    pub fn pixel_savings_permille(self) -> u64 {
+        let n = self.total_possible_pixels
+        if n == 0 { return 0 }
+        return builtin.lossy_to[u64](builtin.lossy_to[f64](n - self.total_damage_pixels) * 1000.0 / builtin.lossy_to[f64](n))
+    }
+}
+
+pub struct PixelClip {
+    pub x: u32 = 0,
+    pub y: u32 = 0,
+    pub w: u32 = 0,
+    pub h: u32 = 0,
+}
+
+fn edge(v: f32, limit: u32, upper: bool) -> u32 {
+    if !(v > 0.0) { return 0 }
+    if v >= builtin.lossy_to[f32](limit) { return limit }
+    let n = builtin.lossy_to[u32](v)
+    if upper && builtin.lossy_to[f32](n) < v { return n + 1 }
+    return n
+}
+
+pub fn damage_pixels(d: DamageRect, scale: f32, w: u32, h: u32) -> PixelClip {
+    if d.is_empty() || !is_finite_f32(scale) || scale <= 0.0 { return PixelClip {} }
+    let x = edge(d.x * scale, w, false)
+    let y = edge(d.y * scale, h, false)
+    let r = edge((d.x + d.width) * scale, w, true)
+    let b = edge((d.y + d.height) * scale, h, true)
+    if r <= x || b <= y { return PixelClip {} }
+    return PixelClip { x: x, y: y, w: r - x, h: b - y }
+}
+
+struct Hit {
+    id: u64 = 0,
+    z: i32 = 0,
+}
+
+fn pick(snapshot: LayoutSnapshot, scene: SceneGraph, id: u64, x: f32, y: f32) -> Hit {
+    let n = scene.get_node(id) ?? { return Hit {} }
+    let b = snapshot.get(builtin.truncate[u32](id)) ?? { return Hit {} }
+    if !n.visible || n.opacity <= 0.0 || (b.flags & BOX_FLAG_VISIBLE) == 0 { return Hit {} }
+    let clips = n.clips_children || (b.flags & BOX_FLAG_CLIPS_CHILDREN) != 0
+    let content = DamageRect.from_xywh(b.content_x, b.content_y, b.content_width, b.content_height)
+    let mut best = Hit {}
+    if !clips || content.contains_point(x, y) {
+        let mut child = n.first_child_id
+        while child != 0 {
+            let candidate = pick(snapshot, scene, child, x + n.scroll_x, y + n.scroll_y)
+            if candidate.id != 0 && (best.id == 0 || candidate.z >= best.z) { best = candidate }
+            let c = scene.get_node(child) ?? { break }
+            child = c.next_sibling_id
+        }
+    }
+    let z = if n.has_explicit_z { n.z_order } else { b.z_index }
+    if best.id != 0 { return Hit { id: best.id, z: z } }
+    if (b.flags & BOX_FLAG_POINTER_NONE) == 0 &&
+        DamageRect.from_xywh(b.x, b.y, b.width, b.height).contains_point(x, y) {
+        return Hit { id: id, z: z }
+    }
+    return Hit {}
+}
+
+pub fn hit_test_snapshot(snapshot: LayoutSnapshot, scene: SceneGraph,
+                         logical_x: f32, logical_y: f32) -> Option[u64] {
+    let roots = scene.root_ids()
+    let mut best = Hit {}
+    for i in 0..roots.len() {
+        let hit = pick(snapshot, scene, roots.index_get(i), logical_x, logical_y)
+        if hit.id != 0 && (best.id == 0 || hit.z >= best.z) { best = hit }
+    }
+    if best.id == 0 { return None }
+    return Some(best.id)
+}
+
+// Canvas commands are in box-local logical coordinates. The host owns the
+// surrounding clip and transform so a callback cannot pop either.
+pub struct Painter {
+    tape: RenderTape,
+    failed: bool = false,
+}
+
+impl Painter {
+    pub fn new() -> Painter { return Painter { tape: RenderTape.new() } }
+
+    pub fn fill(mut self, rect: PaintRect) -> void {
+        self.tape.fill_rect(rect) catch { self.failed = true }
+    }
+}
+
+pub trait CustomCanvas: NoDrop {
+    fn draw(self, bounds: LayoutBoxC) -> Painter
+}
+
+struct EmptyCanvas {}
+
+impl CustomCanvas for EmptyCanvas {
+    fn draw(self, bounds: LayoutBoxC) -> Painter { return Painter.new() }
+}
+
+fn noop_key(event: KeyEvent) -> bool { return false }
+fn noop_wheel(event: WheelEvent) -> bool { return false }
+
+pub struct ReactiveNodeBuilder {
+    pub layout: LayoutStyleC,
+    pub paint: NodePaintStyle = NodePaintStyle {},
+    pub flags: u32 = BOX_FLAG_VISIBLE,
+    pub z_index: i32 = 0,
+    pub hover_color: Option[u32] = None,
+    pub on_click: Option[fn() -> void] = None,
+    pub on_hover: fn(bool) -> void = |_v: bool| {},
+    pub on_input: Option[fn(String) -> void] = None,
+    pub on_key: fn(KeyEvent) -> bool = |_e: KeyEvent| false,
+    pub on_wheel: fn(WheelEvent) -> bool = |_e: WheelEvent| false,
+    canvas: dyn CustomCanvas = EmptyCanvas {},
+    is_canvas: bool = false,
+}
+
+impl ReactiveNodeBuilder {
+    pub fn with_canvas(self, canvas: dyn CustomCanvas) -> ReactiveNodeBuilder {
+        let mut node = self
+        node.canvas = canvas
+        node.is_canvas = true
+        return node
+    }
+}
+
+pub struct MountableNode {
+    pub id: u64,
+    pub parent: u64,
+    pub builder: ReactiveNodeBuilder,
+    placeholder: String = "",
+    marker: String = "",
+}
+
+struct Change {
+    next: i64 = -1,
+    text: Option[String] = None,
+    color: Option[u32] = None,
+    tier: u8 = DIRTY_COMPOSITE,
+}
+
+// One-based list of pending subscriptions. Graph callbacks capture cells,
+// never a reference to the host or a vector element that can move on mount.
+struct Watch {
+    id: u64,
+    index: i64,
+    head: UnsafeCell[i64],
+    value: UnsafeCell[Change],
+}
+
+impl Watch {
+    @no_suspend
+    @io
+    fn enqueue(self, change: Change) {
+        let mut update = change
+        let old = self.value.get()
+        if old.next == -1 {
+            update.next = self.head.get()
+            self.head.set(self.index)
+        } else { update.next = old.next }
+        self.value.set(update)
+    }
+}
+
+pub struct ReactiveTree {
+    nodes: Vec[MountableNode],
+    watches: Vec[Watch],
+    pending: UnsafeCell[i64],
+    snapshot: LayoutSnapshot,
+}
+
+@unique
+pub struct ReactiveDesktopHost {
+    pub app_loop: AppFrameLoop,
+    pub scope: UiScope,
+    pub tree: ReactiveTree,
+    pub stats: ReactiveDesktopStats = ReactiveDesktopStats {},
+    pub hovered_node: Option[u64] = None,
+    pub pressed_node: Option[u64] = None,
+    pub focused_node: Option[u64] = None,
+    pub last_clip: PixelClip = PixelClip {},
+    pixels: Bytes,
+    width: u32 = 0,
+    height: u32 = 0,
+    scale: f32 = 1.0,
+    force_full_frame: bool = true,
+    button: u32 = 0,
+}
+
+impl ReactiveDesktopHost {
+    @io
+    pub fn new(scope: UiScope) -> ReactiveDesktopHost {
+        return ReactiveDesktopHost {
+            app_loop: AppFrameLoop.new(0.0, 0.0), scope: scope, pixels: Bytes.new(),
+            tree: ReactiveTree { nodes: Vec[MountableNode].new(), watches: Vec[Watch].new(),
+                snapshot: LayoutSnapshot.new(), pending: UnsafeCell[i64].new(0) },
+        }
+    }
+
+    pub fn rgba(self) -> []u8 { return self.pixels.as_slice() }
+
+    @io
+    pub fn resize(mut self, w: u32, h: u32, scale: f32) -> Result[void, String] {
+        if !desktop_size_valid(w, h) || !is_finite_f32(scale) || scale <= 0.0 {
+            return Err("invalid desktop viewport")
+        }
+        if w == self.width && h == self.height && scale == self.scale { return Ok(void) }
+        let lw = builtin.lossy_to[f32](w) / scale
+        let lh = builtin.lossy_to[f32](h) / scale
+        if !is_finite_f32(lw) || !is_finite_f32(lh) { return Err("invalid logical viewport") }
+        self.pixels.resize(builtin.to[i64](w * h) * 4) catch { return Err("RGBA allocation") }
+        self.width = w
+        self.height = h
+        self.scale = scale
+        self.force_full_frame = true
+        self.app_loop.set_viewport(lw, lh)
+        return Ok(void)
+    }
+
+    // IDs are dense, stable and one-based for the lifetime of this tree.
+    @io
+    pub fn mount(mut self, parent: u64, builder: ReactiveNodeBuilder) -> Result[u64, String] {
+        let id = builtin.lossy_to[u64](self.tree.nodes.len()) + 1
+        if parent == 0 && id != 1 { return Err("desktop already has a root") }
+        let mut node = MountableNode { id: id, parent: parent, builder: builder }
+        if builder.is_canvas {
+            // A retained text run reserves the exact scene paint position,
+            // inheriting culling, opacity, scroll and ancestor clips. Replace
+            // it before encoding. No marker glyph reaches the PAL.
+            node.marker = f"\ncanvas:{id}\n"
+            node.builder.paint.text = node.marker
+            node.builder.paint.font_size = 0.0
+            node.builder.paint.text_color_rgba = 255
+        }
+        self.app_loop.register_node(id, parent, builder.layout, node.builder.paint)?
+        self.app_loop.set_node_meta(id, builder.flags, builder.z_index) catch {
+            let _ = self.app_loop.remove_node(id)
+            return Err("node metadata")
+        }
+        self.tree.nodes.push(node)
+        return Ok(id)
+    }
+
+    pub fn hit_test(self, x: f32, y: f32) -> Option[u64] {
+        return hit_test_snapshot(self.tree.snapshot, self.app_loop.scene, x, y)
+    }
+}
+
+fn source_of(binding: RxBinding) -> Result[BindingSource, String] {
+    return match binding {
+        .Signal(s) => Ok(BindingSource.Signal(s)),
+        .LivePaint(s) => Ok(BindingSource.Signal(s)),
+        .LiveComposite(s) => Ok(BindingSource.Signal(s)),
+        .Selected(sel, key) => Ok(BindingSource.Selected { selector: sel, key: key }),
+        _ => Err("expected a graph signal or selector"),
+    }
+}
+
+@io
+fn deliver_hover(callback: fn(bool) -> void, entered: bool) { callback(entered) }
+
+@io
+fn deliver_key(callback: fn(KeyEvent) -> bool, event: KeyEvent) { let _ = callback(event) }
+
+@io
+fn deliver_wheel(callback: fn(WheelEvent) -> bool, event: WheelEvent) { let _ = callback(event) }
+
+@io
+fn deliver_text(callback: fn(String) -> void, text: String) { callback(text) }
+
+fn paint_tier(binding: RxBinding) -> u8 {
+    return match binding {
+        .LiveComposite(_) => DIRTY_COMPOSITE,
+        _ => DIRTY_PAINT,
+    }
+}
+
+impl ReactiveDesktopHost {
+    @io
+    fn watch(self, id: u64) -> Watch {
+        return Watch { id: id, index: self.tree.watches.len() + 1,
+            head: self.tree.pending, value: UnsafeCell[Change].new(Change {}) }
+    }
+
+    fn index(self, id: u64) -> Result[i64, String] {
+        if id == 0 || id > builtin.lossy_to[u64](self.tree.nodes.len()) { return Err("unknown desktop node") }
+        return Ok(builtin.lossy_to[i64](id) - 1)
+    }
+
+    fn refresh(mut self, node: MountableNode) -> Result[void, String] {
+        let mut paint = node.builder.paint
+        if (self.hovered_node ?? 0) == node.id {
+            paint.background_rgba = node.builder.hover_color ?? paint.background_rgba
+        }
+        if paint.text == "" { paint.text = node.placeholder }
+        self.app_loop.update_paint(node.id, paint)?
+        let _ = self.tree.nodes.set(builtin.lossy_to[i64](node.id) - 1, node)
+        return Ok(void)
+    }
+
+    // ModelHost.rx / rx_paint fields use the same graph-local handles as State.rx.
+    @io
+    pub fn bind_text(mut self, id: u64, rx: Rx[String]) -> Result[void, String] {
+        let i = self.index(id)?
+        let mut node = self.tree.nodes.index_get(i)
+        if node.builder.is_canvas { return Err("canvas cannot also be a text node") }
+        if !rx.is_const() {
+            let mut graph = self.scope.write_ctx() ?? { return Err("scope closed") }
+            let prev = graph.current_owner()
+            let _ = graph.push_owner_under(self.scope.owner_handle()) ?? { return Err("binding owner") }
+            defer { graph.restore_owner(prev) }
+            let watch = self.watch(id)
+            let tier = paint_tier(rx.binding)
+            let _ = graph.bind_str(source_of(rx.binding)?, builtin.truncate[u32](id), 1, tier,
+                |_slot: BindingSlot, v: String, _ctx: i64| {
+                    watch.enqueue(Change { text: Some(v), tier: tier })
+                }, 0) ?? { return Err("text binding") }
+            self.tree.watches.push(watch)
+        }
+        node.builder.paint.text = rx.initial
+        return self.refresh(node)
+    }
+
+    // The graph's integer slab stores packed RGBA as an i64.
+    @io
+    pub fn bind_color(mut self, id: u64, rx: Rx[u32]) -> Result[void, String] {
+        let i = self.index(id)?
+        let mut node = self.tree.nodes.index_get(i)
+        if !rx.is_const() {
+            let mut graph = self.scope.write_ctx() ?? { return Err("scope closed") }
+            let prev = graph.current_owner()
+            let _ = graph.push_owner_under(self.scope.owner_handle()) ?? { return Err("binding owner") }
+            defer { graph.restore_owner(prev) }
+            let watch = self.watch(id)
+            let tier = paint_tier(rx.binding)
+            let _ = graph.bind_i64(source_of(rx.binding)?, builtin.truncate[u32](id), 2, tier,
+                |_slot: BindingSlot, v: i64, _ctx: i64| {
+                    watch.enqueue(Change { color: Some(builtin.lossy_to[u32](v)), tier: tier })
+                }, 0) ?? { return Err("RGBA binding") }
+            self.tree.watches.push(watch)
+        }
+        node.builder.paint.background_rgba = rx.initial
+        return self.refresh(node)
+    }
+
+    // Accepts Selection.selected_rx and Collection.selected_rx as well as State[bool].
+    @io
+    pub fn bind_selected(mut self, id: u64, rx: Rx[bool], off: u32, on: u32) -> Result[void, String] {
+        let i = self.index(id)?
+        let mut node = self.tree.nodes.index_get(i)
+        if !rx.is_const() {
+            let mut graph = self.scope.write_ctx() ?? { return Err("scope closed") }
+            let prev = graph.current_owner()
+            let _ = graph.push_owner_under(self.scope.owner_handle()) ?? { return Err("binding owner") }
+            defer { graph.restore_owner(prev) }
+            let watch = self.watch(id)
+            let tier = paint_tier(rx.binding)
+            let _ = graph.bind_bool(source_of(rx.binding)?, builtin.truncate[u32](id), 3, tier,
+                |_slot: BindingSlot, v: bool, _ctx: i64| {
+                    watch.enqueue(Change { color: Some(if v { on } else { off }), tier: tier })
+                }, 0) ?? { return Err("selection binding") }
+            self.tree.watches.push(watch)
+        }
+        node.builder.paint.background_rgba = if rx.initial { on } else { off }
+        return self.refresh(node)
+    }
+
+    // Invalidate on a raw signal (including a ModelHost.version_signal).
+    @io
+    pub fn bind_signal(mut self, id: u64, handle: SignalHandle, tier: u8) -> Result[void, String] {
+        let _ = self.index(id)?
+        if tier > DIRTY_LAYOUT { return Err("invalid dirty tier") }
+        let mut graph = self.scope.write_ctx() ?? { return Err("scope closed") }
+        let prev = graph.current_owner()
+        let _ = graph.push_owner_under(self.scope.owner_handle()) ?? { return Err("binding owner") }
+        defer { graph.restore_owner(prev) }
+        let watch = self.watch(id)
+        let src = BindingSource.Signal(handle)
+        let target = builtin.truncate[u32](id)
+        let sub = if graph.peek_i64(handle).is_some() {
+            graph.bind_i64(src, target, 4, tier, |_s: BindingSlot, _v: i64, _c: i64| {
+                watch.enqueue(Change { tier: tier })
+            }, 0)
+        } else if graph.peek_bool(handle).is_some() {
+            graph.bind_bool(src, target, 4, tier, |_s: BindingSlot, _v: bool, _c: i64| {
+                watch.enqueue(Change { tier: tier })
+            }, 0)
+        } else if graph.peek_str(handle).is_some() {
+            graph.bind_str(src, target, 4, tier, |_s: BindingSlot, _v: String, _c: i64| {
+                watch.enqueue(Change { tier: tier })
+            }, 0)
+        } else {
+            graph.bind_f64(src, target, 4, tier, |_s: BindingSlot, _v: f64, _c: i64| {
+                watch.enqueue(Change { tier: tier })
+            }, 0)
+        }
+        if sub.is_none() { return Err("invalid signal") }
+        self.tree.watches.push(watch)
+        return Ok(void)
+    }
+
+    @io
+    fn flush(mut self) -> Result[void, String] {
+        let mut graph = self.scope.write_ctx() ?? { return Err("scope closed") }
+        let _ = graph.settle()?
+        while self.tree.pending.get() > 0 {
+            let watch = self.tree.watches.index_get(self.tree.pending.get() - 1)
+            let change = watch.value.get()
+            let idx = self.index(watch.id)?
+            let mut node = self.tree.nodes.index_get(idx)
+            if let Some(text) = change.text { node.builder.paint.text = text }
+            if let Some(color) = change.color { node.builder.paint.background_rgba = color }
+            if change.tier == DIRTY_LAYOUT {
+                self.app_loop.mark_layout_dirty(watch.id)?
+            } else if change.text.is_some() || change.color.is_some() {
+                self.refresh(node)?
+            } else {
+                // AppFrameLoop has no independent compositing surface. Both
+                // non-layout tiers require a clipped replay on the RGBA target.
+                self.app_loop.mark_paint_dirty(watch.id)?
+            }
+            self.tree.pending.set(change.next)
+            watch.value.set(Change {})
+        }
+        return Ok(void)
+    }
+
+    @io
+    fn hover(mut self, target: Option[u64]) -> Result[void, String] {
+        let old = self.hovered_node
+        if (old ?? 0) == (target ?? 0) { return Ok(void) }
+        self.hovered_node = target
+        if let Some(id) = old {
+            let i = self.index(id)?
+            let node = self.tree.nodes.index_get(i)
+            self.refresh(node)?
+            deliver_hover(node.builder.on_hover, false)
+        }
+        if let Some(id) = target {
+            let i = self.index(id)?
+            let node = self.tree.nodes.index_get(i)
+            self.refresh(node)?
+            deliver_hover(node.builder.on_hover, true)
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn dispatch(mut self, ev: DesktopAppEvent) -> Result[void, String] {
+        let raw = ev.raw
+        let k = ev.kind
+        if k == WIN_EV_RESIZE {
+            if raw.width_px == 0 || raw.height_px == 0 { return Ok(void) }
+            return self.resize(raw.width_px, raw.height_px, raw.scale)
+        }
+        if k == WIN_EV_FOCUS && raw.key_code == 0 {
+            self.focused_node = None
+            self.pressed_node = None
+            return self.hover(None)
+        }
+        if k == WIN_EV_MOUSE_LEAVE { return self.hover(None) }
+        if k == WIN_EV_TEXT || k == WIN_EV_KEYDOWN {
+            let id = self.focused_node ?? { return Ok(void) }
+            let i = self.index(id)?
+            let node = self.tree.nodes.index_get(i)
+            if k == WIN_EV_TEXT {
+                if let Some(cb) = node.builder.on_input { deliver_text(cb, ev.text) }
+            } else {
+                deliver_key(node.builder.on_key, KeyEvent { key: raw.key_code, code: 0, mods: builtin.truncate[u8](raw.mods),
+                    repeat: false, timestamp_ms: 0 })
+            }
+            return Ok(void)
+        }
+        if k != WIN_EV_MOUSE_MOVE && k != WIN_EV_MOUSE_DOWN && k != WIN_EV_MOUSE_UP &&
+            k != WIN_EV_WHEEL { return Ok(void) }
+        let target = self.hit_test(raw.mouse_x, raw.mouse_y)
+        if k == WIN_EV_WHEEL {
+            if let Some(id) = target {
+                let i = self.index(id)?
+                let node = self.tree.nodes.index_get(i)
+                deliver_wheel(node.builder.on_wheel, WheelEvent { dx: builtin.lossy_to[f32](raw.delta_x),
+                        dy: builtin.lossy_to[f32](raw.delta_y), precise: false, phase: WheelPhase.Update,
+                        mods: builtin.truncate[u8](raw.mods), x: raw.mouse_x, y: raw.mouse_y })
+            }
+            return Ok(void)
+        }
+        self.hover(target)?
+        if k == WIN_EV_MOUSE_DOWN {
+            self.pressed_node = target
+            self.focused_node = target
+            self.button = raw.mouse_button
+        } else if k == WIN_EV_MOUSE_UP && self.button == raw.mouse_button {
+            let pressed = self.pressed_node
+            self.pressed_node = None
+            if let Some(id) = target {
+                if (pressed ?? 0) == id {
+                    let i = self.index(id)?
+                    let node = self.tree.nodes.index_get(i)
+                    if let Some(cb) = node.builder.on_click { cb() }
+                }
+            }
+        }
+        return Ok(void)
+    }
+}
+
+fn number(n: i32) -> f32 { return builtin.lossy_to[f32](n) }
+
+@io
+pub fn mount_view(mut host: ReactiveDesktopHost, parent: u64, view: UiNode) -> Result[u64, String] {
+    let s = view.style
+    let row = match s.direction { .Row => true, .RowReverse => true, _ => false }
+    let mut layout = LayoutStyleC {
+        display: 2, flex_dir: if row { 0 } else { 1 },
+        flex_grow: if s.flex_grow > 0.0 { s.flex_grow } else { s.flex },
+        gap_x: number(s.gap), gap_y: number(s.gap),
+        padding: [number(s.padding.top), number(s.padding.right), number(s.padding.bottom), number(s.padding.left)],
+        margin: [number(s.margin.top), number(s.margin.right), number(s.margin.bottom), number(s.margin.left)],
+    }
+    let leaf = view.text.is_some() || view.value.is_some()
+    if s.width >= 0 { layout.width = dim_px(number(s.width)) }
+    else if parent == 0 { layout.width = dim_pct(1.0) }
+    else if leaf { layout.min_width = dim_px(88.0) }
+    if s.height >= 0 { layout.height = dim_px(number(s.height)) }
+    else if parent == 0 { layout.height = dim_pct(1.0) }
+    else if leaf { layout.height = dim_px(32.0) }
+    let mut flags = BOX_FLAG_VISIBLE
+    if view.on_click.is_none() && view.on_input.is_none() && view.on_key.is_none() && view.on_wheel.is_none() {
+        flags = flags | BOX_FLAG_POINTER_NONE
+    }
+    match s.overflow {
+        .Visible => {},
+        _ => { flags = flags | BOX_FLAG_CLIPS_CHILDREN },
+    }
+    let mut bg = s.bg.rgba()
+    if bg == 0 && (view.on_input.is_some() || view.on_click.is_some()) { bg = 0xe7eefaff }
+    let id = host.mount(parent, ReactiveNodeBuilder {
+        layout: layout, flags: flags, on_click: view.on_click, on_input: view.on_input,
+        on_wheel: view.on_wheel ?? noop_wheel, on_key: view.on_key ?? noop_key,
+        paint: NodePaintStyle { background_rgba: bg, corner_radius: number(s.radius),
+            border_width: number(s.border_width), border_rgba: s.border_color.rgba(),
+            text_color_rgba: view.color.rgba(), text_offset_x: 6.0, text_offset_y: 21.0 },
+    })?
+    if s.opacity != 1.0 { host.app_loop.set_opacity(id, s.opacity)? }
+    if let Some(rx) = view.text { host.bind_text(id, rx)? }
+    if let Some(rx) = view.value {
+        let idx = host.index(id)?
+        let mut node = host.tree.nodes.index_get(idx)
+        node.placeholder = view.placeholder
+        let _ = host.tree.nodes.set(idx, node)
+        host.bind_text(id, rx)?
+    }
+    let mut children = view.children
+    while let Some(pair) = children.uncons() {
+        let (child, rest) = pair
+        let _ = mount_view(mut host, id, child)?
+        children = rest
+    }
+    return Ok(id)
+}
+
+@io
+pub fn mount_ui_node(mut app: ReactiveDesktopHost, root_node: UiNode) -> Result[u64, String] {
+    return mount_view(mut app, 0, root_node)
+}
+
+impl ReactiveDesktopHost {
+    @io
+    fn expand_canvas(self, mut tape: RenderTape, marker: String) -> Result[void, String] {
+        for i in 0..self.tree.nodes.len() {
+            let n = self.tree.nodes.index_get(i)
+            if n.marker != marker { continue }
+            let b = self.app_loop.get_layout_box(n.id) ?? { return Err("missing canvas bounds") }
+            tape.push_clip(PaintClip { x: b.x, y: b.y, width: b.width, height: b.height })
+                catch { return Err("canvas clip") }
+            tape.push_transform(b.x, b.y, 1.0, 1.0) catch { return Err("canvas origin") }
+            let painter = n.builder.canvas.draw(b)
+            if painter.failed { return Err("invalid canvas geometry") }
+            for j in 0..painter.tape.op_count() {
+                let op = painter.tape.get_op(j) ?? { return Err("missing canvas op") }
+                match op {
+                    .FillRect(r) => {
+                        let visible = DamageRect.from_xywh(0.0, 0.0, b.width, b.height)
+                        let area = visible.intersect(DamageRect.from_xywh(r.x, r.y, r.width, r.height))
+                        if area.is_empty() { continue }
+                        tape.fill_rect(PaintRect { x: area.x, y: area.y, width: area.width,
+                            height: area.height, color_rgba: r.color_rgba, corner_radius: r.corner_radius })
+                            catch { return Err("canvas op") }
+                    },
+                    _ => { tape.push_op(op) catch { return Err("canvas op") } },
+                }
+            }
+            tape.pop_transform() catch { return Err("canvas transform stack") }
+            tape.pop_clip() catch { return Err("canvas clip stack") }
+            return Ok(void)
+        }
+        return Err("unknown canvas marker")
+    }
+
+    @io
+    fn replay(mut self, clip: PixelClip, full: bool, win: usize) -> Result[void, String] {
+        let mut tape = RenderTape.new()
+        if self.scale != 1.0 {
+            tape.push_transform(0.0, 0.0, self.scale, self.scale) catch { return Err("DPI transform") }
+        }
+        for i in 0..self.app_loop.last_op_count() {
+            let op = self.app_loop.last_render_op(i) ?? { return Err("missing retained op") }
+            match op {
+                .DrawTextRun(t) => {
+                    if t.font_size == 0.0 && t.color_rgba == 255 {
+                        self.expand_canvas(mut tape, t.text)?
+                        continue
+                    }
+                },
+                _ => {},
+            }
+            tape.push_op(op) catch { return Err("invalid retained op") }
+        }
+        if self.scale != 1.0 { tape.pop_transform() catch { return Err("DPI stack") } }
+        let wire = encode_desktop_tape(tape) catch { return Err("desktop tape encoding") }
+        let bytes = wire.as_slice()
+        let p: usize = if bytes.len() == 0 { 0 } else { builtin.addr(bytes.as_ptr()) }
+        let rect: [4]f32 = [builtin.lossy_to[f32](clip.x), builtin.lossy_to[f32](clip.y),
+            builtin.lossy_to[f32](clip.w), builtin.lossy_to[f32](clip.h)]
+        let w = self.width
+        let h = self.height
+        let mut buf = self.pixels.as_mut_slice()
+        let rgba = builtin.addr(buf.as_mut_ptr())
+        if !pal_replay_tape_rgba(rgba, w, h, w * 4, p, builtin.lossy_to[usize](bytes.len()),
+            0, 0, builtin.addr(rect[0..4].as_ptr()), 1, full) { return Err("PAL replay") }
+        if win != 0 {
+            let ok = unsafe { kova_win_present_rgba_dirty(win, rgba, w, h, clip.y, clip.y + clip.h) }
+            if !ok { return Err("dirty present") }
+        }
+        return Ok(void)
+    }
+
+    @io
+    fn step(mut self, win: usize) -> Result[AppFrameReport, String] {
+        if self.width == 0 { return Err("resize before first frame") }
+        self.flush()?
+        // A forced replay must never use a damage-only tape, even when the
+        // logical viewport stayed the same across a monitor/DPI transition.
+        if self.force_full_frame { self.app_loop.mark_layout_dirty(self.app_loop.root_id())? }
+        let report = self.app_loop.tick_frame()?
+        if report.layout_recomputed {
+            let mut snap = LayoutSnapshot.new()
+            for i in 0..self.tree.nodes.len() {
+                let id = self.tree.nodes.index_get(i).id
+                let b = self.app_loop.get_layout_box(id) ?? { return Err("missing layout box") }
+                if !snap.push(b) { return Err("invalid layout box") }
+            }
+            self.tree.snapshot = move snap
+            self.stats.layout_passes += 1
+        } else { self.stats.layout_skipped_frames += 1 }
+        self.stats.total_frames += 1
+        self.stats.total_possible_pixels += builtin.to[u64](self.width * self.height)
+        self.last_clip = PixelClip {}
+        if !self.force_full_frame && !report.state_changed && !report.layout_recomputed &&
+            !report.incremental_repaint {
+            self.stats.idle_frames_skipped += 1
+            return Ok(report)
+        }
+        let mut clip = PixelClip { w: self.width, h: self.height }
+        if report.incremental_repaint && !self.force_full_frame {
+            clip = damage_pixels(report.damage_rect, self.scale, self.width, self.height)
+            if clip.w == 0 || clip.h == 0 { return Ok(report) }
+        }
+        let full = clip.w == self.width && clip.h == self.height
+        self.force_full_frame = true
+        self.replay(clip, full, win)?
+        self.force_full_frame = false
+        self.last_clip = clip
+        self.stats.rendered_frames += 1
+        if full { self.stats.full_frames += 1 } else { self.stats.incremental_frames += 1 }
+        self.stats.total_damage_pixels += builtin.to[u64](clip.w * clip.h)
+        return Ok(report)
+    }
+
+    @io
+    pub fn step_once_headless(mut self, events: []DesktopAppEvent) -> Result[AppFrameReport, String] {
+        for i in 0..events.len() { self.dispatch(events[i])? }
+        return self.step(0)
+    }
+
+    @io
+    fn run(mut self, cfg: DesktopAppConfig, win: usize) -> Result[ReactiveDesktopStats, String] {
+        self.resize(cfg.width_px, cfg.height_px, 1.0)?
+        self.force_full_frame = true
+        let start = unsafe { kova_win_monotonic_ms() }
+        let fps = if cfg.fps_target == 0 { 60 } else { cfg.fps_target }
+        let mut first = true
+        while true {
+            let now = unsafe { kova_win_monotonic_ms() }
+            if !first && cfg.auto_exit_ms > 0 && now - start >= cfg.auto_exit_ms { break }
+            let delay: u32 = if first { 0 } else if fps > 1000 { 1 } else { 1000 / fps }
+            if win != 0 {
+                let _ = wait_events(win, delay)
+                // Keep startup input queued until there are committed boxes to hit.
+                if !first {
+                    for i in 0..256 {
+                        let ev = poll_event(win)
+                        if ev.kind == WIN_EV_NONE { break }
+                        if ev.kind == WIN_EV_CLOSE { return Ok(self.stats) }
+                        self.dispatch(desktop_event(ev))?
+                    }
+                }
+                if let Some(size) = poll_resize(win) {
+                    if size.width_px > 0 && size.height_px > 0 {
+                        self.resize(size.width_px, size.height_px, size.scale)?
+                    }
+                }
+            } else if delay > 0 { unsafe { kova_win_sleep_ms(delay) } }
+            let _ = self.step(win)?
+            if first && cfg.screenshot_path != "" {
+                if !win_save_png(builtin.addr(self.pixels.as_slice().as_ptr()), self.width, self.height,
+                    cfg.screenshot_path) { return Err("save screenshot") }
+            }
+            first = false
+            if cfg.headless && cfg.auto_exit_ms == 0 { break }
+        }
+        return Ok(self.stats)
+    }
+}
+
+@io
+pub fn run_reactive_desktop_app(mut app: ReactiveDesktopHost,
+    cfg: DesktopAppConfig) -> Result[ReactiveDesktopStats, String] {
+    if !desktop_size_valid(cfg.width_px, cfg.height_px) { return Err("invalid window size") }
+    if cfg.headless { return app.run(cfg, 0) }
+    let win = create(cfg.title, cfg.width_px, cfg.height_px)
+    if win == 0 { return Err("create window") }
+    defer destroy(win)
+    set_appearance(win, cfg.dark_mode, WIN_BACKDROP_NONE)
+    return app.run(cfg, win)
+}

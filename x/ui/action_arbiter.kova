@@ -1,0 +1,287 @@
+//! Window-local capability resolution. Contexts are ordered leaf to root.
+package x.ui.action_arbiter
+
+import std.collections.{Vec}
+import x.ui.kit.input_bindings.{InputBindingRegistry, InputTrigger, TriggerKind, capture_from_event}
+import x.ui.window_shell.{WinEventC, WIN_EV_FOCUS, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_UP, WIN_EV_KEYDOWN}
+
+pub enum ActionSource { Shortcut, MouseButton, Wheel, Menu, CommandPalette, Agent, Programmatic }
+pub enum ActionDisableReason {
+    None, UnknownAction, ScopeClosed, StaleTarget, FocusChanged, PermissionDenied,
+    PredicateDisabled, ChordCancelled,
+}
+
+pub struct ActionIntent {
+    pub capability_id: String,
+    pub target_node_id: u64,
+    pub target_generation: u32,
+    pub focus_version: u64,
+    pub source: ActionSource,
+    pub payload: String = "",
+}
+
+pub struct ActionDescriptor {
+    pub capability_id: String,
+    pub label: String,
+    pub category: String = "",
+    pub context: String = "",
+    pub required_permission: String = "",
+    pub enabled_flag: bool = true,
+    pub scope_open: bool = true,
+    // Zero ID binds to the current focus target.
+    pub target_node_id: u64 = 0,
+    pub target_generation: u32 = 0,
+}
+
+pub struct ActionQueryResult {
+    pub capability_id: String,
+    pub label: String = "",
+    pub shortcut_hint: String = "",
+    pub enabled: bool = false,
+    pub reason: ActionDisableReason = ActionDisableReason.UnknownAction,
+    pub resolved_context: String = "",
+    pub target_node_id: u64,
+    pub target_generation: u32,
+    pub focus_version: u64,
+}
+
+impl ActionQueryResult {
+    pub fn intent(self, source: ActionSource, payload: String) -> ActionIntent {
+        return ActionIntent{capability_id: self.capability_id, source: source, payload: payload,
+            target_node_id: self.target_node_id, target_generation: self.target_generation,
+            focus_version: self.focus_version}
+    }
+}
+
+pub struct ActionDispatchOutcome {
+    pub capability_id: String = "",
+    pub invoked: bool = false,
+    pub reason: ActionDisableReason = ActionDisableReason.UnknownAction,
+    pub waiting: bool = false,
+}
+
+struct Chord {
+    prefix: InputTrigger,
+    suffix: InputTrigger,
+    capability_id: String,
+}
+
+fn same_trigger(a: InputTrigger, b: InputTrigger) -> bool {
+    return a.kind == b.kind && a.code == b.code && a.mods == b.mods &&
+        a.click_count == b.click_count && a.wheel_dir == b.wheel_dir
+}
+
+fn position(items: []String, value: String) -> i64 {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == value { return i }
+        i += 1
+    }
+    return -1
+}
+
+pub fn claim_wheel(scroll_containers_innermost_first: []u64, can_scroll_flags: []bool) -> Option[u64] {
+    let mut i: i64 = 0
+    while i < scroll_containers_innermost_first.len() && i < can_scroll_flags.len() {
+        if can_scroll_flags[i] { return Some(scroll_containers_innermost_first[i]) }
+        i += 1
+    }
+    return None
+}
+
+pub struct ActionArbiter {
+    pub bindings: InputBindingRegistry,
+    pub focus_stack: Vec[String],
+    pub focus_version: u64 = 0,
+    pub pending_chord: Option[InputTrigger] = None,
+    pub pressed_buttons_mask: u64 = 0,
+    pub invocations: Vec[ActionIntent],
+    pub last_outcome: ActionDispatchOutcome = ActionDispatchOutcome{},
+    target_id: u64 = 0,
+    target_gen: u32 = 0,
+    actions: Vec[ActionDescriptor],
+    permissions: Vec[String],
+    chords: Vec[Chord],
+}
+
+impl ActionArbiter {
+    pub fn new() -> ActionArbiter {
+        return ActionArbiter{bindings: InputBindingRegistry.with_desktop_defaults(),
+            focus_stack: Vec[String].new(), permissions: Vec[String].new(),
+            actions: Vec[ActionDescriptor].new(), chords: Vec[Chord].new(),
+            invocations: Vec[ActionIntent].new()}
+    }
+
+    pub fn register(mut self, action: ActionDescriptor) -> void {
+        if action.capability_id == "" { return }
+        let mut i: i64 = 0
+        while i < self.actions.len() {
+            if self.actions.index_get(i).capability_id == action.capability_id {
+                self.actions.index_set(i, action)
+                return
+            }
+            i += 1
+        }
+        self.actions.push(action)
+    }
+
+    pub fn grant(mut self, permission: String) -> void {
+        if position(self.permissions.as_slice(), permission) < 0 { self.permissions.push(permission) }
+    }
+
+    pub fn revoke(mut self, permission: String) -> void {
+        let i = position(self.permissions.as_slice(), permission)
+        if i >= 0 { let _ = self.permissions.remove(i) }
+    }
+
+    pub fn bind_chord(mut self, prefix: InputTrigger, suffix: InputTrigger, id: String) -> void {
+        if prefix.kind == TriggerKind.Key && suffix.kind == TriggerKind.Key {
+            self.chords.push(Chord{prefix: prefix, suffix: suffix, capability_id: id})
+        }
+    }
+
+    pub fn set_focus_chain(mut self, contexts: []String, target_id: u64, target_gen: u32) -> void {
+        self.focus_stack.clear()
+        let mut i: i64 = 0
+        while i < contexts.len() {
+            self.focus_stack.push(contexts[i])
+            i += 1
+        }
+        self.target_id = target_id
+        self.target_gen = target_gen
+        self.focus_version += 1
+        if self.pending_chord.is_some() {
+            self.pending_chord = None
+            self.last_outcome = ActionDispatchOutcome{reason: ActionDisableReason.ChordCancelled}
+        }
+    }
+
+    fn depth(self, context: String) -> i64 {
+        if context == "" || context == "global" { return self.focus_stack.len() }
+        return position(self.focus_stack.as_slice(), context)
+    }
+
+    // Rank exact scopes before global fallback. Within a scope user overrides
+    // beat defaults and later registrations break ties, as in resolve_event.
+    fn resolve(self, trigger: InputTrigger) -> String {
+        let mut best = self.focus_stack.len() + 1
+        let mut overridden = false
+        let mut id = ""
+        let mut i: i64 = 0
+        while i < self.bindings.bindings.len() {
+            let b = self.bindings.bindings.index_get(i)
+            i += 1
+            if !b.enabled || !same_trigger(b.trigger, trigger) { continue }
+            let depth = self.depth(b.context)
+            if depth < 0 || depth > best { continue }
+            if depth == best && overridden && !b.user_override { continue }
+            best = depth
+            overridden = b.user_override
+            id = b.capability
+        }
+        return id
+    }
+
+    fn hint(self, id: String) -> String {
+        let mut fallback = ""
+        let mut i: i64 = 0
+        while i < self.bindings.bindings.len() {
+            let b = self.bindings.bindings.index_get(i)
+            i += 1
+            if b.capability == id && b.enabled && self.resolve(b.trigger) == id {
+                if b.trigger.kind == TriggerKind.Key { return b.trigger.format_label() }
+                fallback = b.trigger.format_label()
+            }
+        }
+        return fallback
+    }
+
+    pub fn query_action(self, capability_id: String, expected_focus_version: u64) -> ActionQueryResult {
+        let mut q = ActionQueryResult{capability_id: capability_id, target_node_id: self.target_id,
+            target_generation: self.target_gen, focus_version: self.focus_version}
+        let mut i: i64 = 0
+        while i < self.actions.len() {
+            let a = self.actions.index_get(i)
+            i += 1
+            if a.capability_id != capability_id { continue }
+            q.label = a.label
+            q.shortcut_hint = self.hint(capability_id)
+            q.resolved_context = a.context
+            if expected_focus_version != self.focus_version {
+                q.reason = ActionDisableReason.FocusChanged
+            } else if !a.scope_open || self.depth(a.context) < 0 {
+                q.reason = ActionDisableReason.ScopeClosed
+            } else if a.target_node_id != 0 && (a.target_node_id != self.target_id || a.target_generation != self.target_gen) {
+                q.reason = ActionDisableReason.StaleTarget
+            } else if a.required_permission != "" && position(self.permissions.as_slice(), a.required_permission) < 0 {
+                q.reason = ActionDisableReason.PermissionDenied
+            } else if !a.enabled_flag {
+                q.reason = ActionDisableReason.PredicateDisabled
+            } else {
+                q.reason = ActionDisableReason.None
+                q.enabled = true
+            }
+            return q
+        }
+        return q
+    }
+
+    pub fn dispatch_intent(mut self, intent: ActionIntent) -> ActionDispatchOutcome {
+        let q = self.query_action(intent.capability_id, intent.focus_version)
+        let mut reason = q.reason
+        if q.enabled && (intent.target_node_id != q.target_node_id || intent.target_generation != q.target_generation) {
+            reason = ActionDisableReason.StaleTarget
+        }
+        let ok = reason == ActionDisableReason.None
+        if ok { self.invocations.push(intent) }
+        self.last_outcome = ActionDispatchOutcome{capability_id: q.capability_id, invoked: ok, reason: reason}
+        return self.last_outcome
+    }
+
+    pub fn resolve_and_dispatch(mut self, ev: WinEventC, source: ActionSource) -> ActionDispatchOutcome {
+        self.last_outcome = ActionDispatchOutcome{}
+        if ev.kind == WIN_EV_FOCUS && ev.key_code == 0 {
+            self.pressed_buttons_mask = 0
+            self.set_focus_chain([], 0, 0)
+        }
+        if ev.mouse_button < 64 && (ev.kind == WIN_EV_MOUSE_DOWN || ev.kind == WIN_EV_MOUSE_UP) {
+            let bit = builtin.to[u64](1) << builtin.to[u64](ev.mouse_button)
+            if ev.kind == WIN_EV_MOUSE_DOWN {
+                self.pressed_buttons_mask = self.pressed_buttons_mask | bit
+            } else {
+                self.pressed_buttons_mask = self.pressed_buttons_mask & ~bit
+            }
+        }
+        let trigger = capture_from_event(ev) ?? { return self.last_outcome }
+        let mut id = self.resolve(trigger)
+        if ev.kind == WIN_EV_KEYDOWN {
+            let pending = self.pending_chord
+            let mut matched = false
+            self.pending_chord = None
+            let mut i = self.chords.len()
+            while i > 0 {
+                i -= 1
+                let c = self.chords.index_get(i)
+                if pending.is_some() {
+                    let first = pending ?? { continue }
+                    if same_trigger(first, c.prefix) && same_trigger(trigger, c.suffix) {
+                        id = c.capability_id
+                        matched = true
+                        break
+                    }
+                } else if same_trigger(trigger, c.prefix) {
+                    self.pending_chord = Some(trigger)
+                    self.last_outcome = ActionDispatchOutcome{waiting: true, reason: ActionDisableReason.None}
+                    return self.last_outcome
+                }
+            }
+            if pending.is_some() && !matched {
+                self.last_outcome = ActionDispatchOutcome{reason: ActionDisableReason.ChordCancelled}
+                return self.last_outcome
+            }
+        }
+        let intent = ActionIntent{capability_id: id, target_node_id: self.target_id,
+            target_generation: self.target_gen, focus_version: self.focus_version, source: source}
+        return self.dispatch_intent(intent)
+    }
+}

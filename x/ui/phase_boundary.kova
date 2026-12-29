@@ -1,0 +1,253 @@
+//! Single-owner subscriptions. Zero is reserved for the root's absent parent.
+package x.ui.phase_boundary
+
+import std.collections.{Vec}
+import x.ui.{DIRTY_COMPOSITE, DIRTY_PAINT, DIRTY_LAYOUT, DIRTY_TREE}
+
+pub enum ReadPhase {
+    Composite,
+    Paint,
+    Layout,
+    Build,
+}
+
+impl ReadPhase {
+    pub fn tier(self) -> u8 {
+        return match self {
+            .Composite => DIRTY_COMPOSITE,
+            .Paint => DIRTY_PAINT,
+            .Layout => DIRTY_LAYOUT,
+            .Build => DIRTY_TREE,
+        }
+    }
+}
+
+pub struct BoundaryPolicy {
+    pub repaint_boundary: bool = false,
+    pub relayout_boundary: bool = false,
+    pub constraints_stable: bool = false,
+    pub parent_uses_size: bool = true,
+    pub baseline_stable: bool = false,
+}
+
+impl BoundaryPolicy {
+    pub fn can_stop_layout_propagation(self) -> bool {
+        return self.relayout_boundary && self.constraints_stable &&
+            !self.parent_uses_size && self.baseline_stable
+    }
+
+    fn stops(self, tier: u8) -> bool {
+        if tier == DIRTY_PAINT { return self.repaint_boundary }
+        return tier == DIRTY_LAYOUT && self.can_stop_layout_propagation()
+    }
+}
+
+pub struct PhaseConsumerNode {
+    pub node_id: u64,
+    pub parent_id: u64 = 0,
+    pub generation: u32 = 1,
+    pub boundary: BoundaryPolicy = BoundaryPolicy {},
+    pub affects_hit_geometry: bool = false,
+    pub affects_semantics_geometry: bool = false,
+}
+
+pub struct PhaseSubscription {
+    pub consumer_id: u64,
+    pub consumer_gen: u32,
+    pub signal_id: u64,
+    pub phase: ReadPhase,
+    pub affects_hit: bool,
+    pub affects_semantics: bool,
+}
+
+pub struct PhaseInvalidation {
+    pub node_id: u64,
+    pub dirty_tier: u8,
+    pub hit_dirty: bool,
+    pub semantics_dirty: bool,
+    pub stopped_at_boundary_id: u64 = 0,
+    pub propagated: bool = false,
+}
+
+pub struct PhaseInvalidationBatch {
+    pub nodes: Vec[PhaseInvalidation],
+    pub composite_only: u64 = 0,
+    pub paint_only: u64 = 0,
+    pub layout_triggered: u64 = 0,
+    pub build_triggered: u64 = 0,
+    pub propagated_ancestors: u64 = 0,
+}
+
+impl PhaseInvalidationBatch {
+    pub fn find(self, id: u64) -> Option[PhaseInvalidation] {
+        for i in 0..self.nodes.len() {
+            let item = self.nodes.index_get(i)
+            if item.node_id == id { return Some(item) }
+        }
+        return None
+    }
+
+    fn merge(mut self, item: PhaseInvalidation) -> void {
+        for i in 0..self.nodes.len() {
+            let mut old = self.nodes.index_get(i)
+            if old.node_id == item.node_id {
+                if item.dirty_tier > old.dirty_tier {
+                    old.dirty_tier = item.dirty_tier
+                    old.stopped_at_boundary_id = item.stopped_at_boundary_id
+                }
+                old.hit_dirty = old.hit_dirty || item.hit_dirty
+                old.semantics_dirty = old.semantics_dirty || item.semantics_dirty
+                old.propagated = old.propagated || item.propagated
+                let _ = self.nodes.set(i, old)
+                return
+            }
+        }
+        self.nodes.push(item)
+    }
+}
+
+pub struct PhaseBoundaryTracker {
+    nodes: Vec[PhaseConsumerNode],
+    bindings: Vec[PhaseSubscription],
+    pending: PhaseInvalidationBatch,
+}
+
+impl PhaseBoundaryTracker {
+    pub fn new() -> PhaseBoundaryTracker {
+        return PhaseBoundaryTracker {
+            nodes: Vec[PhaseConsumerNode].new(),
+            bindings: Vec[PhaseSubscription].new(),
+            pending: PhaseInvalidationBatch { nodes: Vec[PhaseInvalidation].new() },
+        }
+    }
+
+    fn lookup(self, id: u64) -> Option[PhaseConsumerNode] {
+        for i in 0..self.nodes.len() {
+            let node = self.nodes.index_get(i)
+            if node.node_id == id { return Some(node) }
+        }
+        return None
+    }
+
+    pub fn register_node(mut self, node: PhaseConsumerNode) -> bool {
+        if node.node_id == 0 { return false }
+        let mut parent = node.parent_id
+        while parent != 0 {
+            if parent == node.node_id { return false }
+            let Some(above) = self.lookup(parent) else { break }
+            parent = above.parent_id
+        }
+        let _ = self.unregister_node(node.node_id)
+        self.nodes.push(node)
+        return true
+    }
+
+    // Retire the entire generation, including queued work, even on same-ID reuse.
+    pub fn unregister_node(mut self, id: u64) -> bool {
+        let Some(_) = self.lookup(id) else { return false }
+        let mut live = Vec[PhaseConsumerNode].new()
+        for i in 0..self.nodes.len() {
+            let node = self.nodes.index_get(i)
+            if node.node_id != id { live.push(node) }
+        }
+        self.nodes = live
+        let mut kept = Vec[PhaseSubscription].new()
+        for i in 0..self.bindings.len() {
+            let sub = self.bindings.index_get(i)
+            if sub.consumer_id != id { kept.push(sub) }
+        }
+        self.bindings = kept
+        let mut queued = Vec[PhaseInvalidation].new()
+        for i in 0..self.pending.nodes.len() {
+            let item = self.pending.nodes.index_get(i)
+            if item.node_id != id { queued.push(item) }
+        }
+        self.pending.nodes = queued
+        return true
+    }
+
+    pub fn subscribe_phase(mut self, consumer_id: u64, signal_id: u64, phase: ReadPhase,
+                           affects_hit: bool, affects_semantics: bool) -> bool {
+        let Some(node) = self.lookup(consumer_id) else { return false }
+        let mut sub = PhaseSubscription {
+            consumer_id: consumer_id, consumer_gen: node.generation, signal_id: signal_id,
+            phase: phase, affects_hit: affects_hit, affects_semantics: affects_semantics,
+        }
+        for i in 0..self.bindings.len() {
+            let old = self.bindings.index_get(i)
+            if old.consumer_id == consumer_id && old.signal_id == signal_id &&
+                old.phase.tier() == phase.tier() {
+                sub.affects_hit = affects_hit || old.affects_hit
+                sub.affects_semantics = affects_semantics || old.affects_semantics
+                let _ = self.bindings.set(i, sub)
+                return true
+            }
+        }
+        self.bindings.push(sub)
+        return true
+    }
+
+    pub fn begin_batch(mut self) -> void {
+        self.pending.nodes.clear()
+    }
+
+    pub fn notify_signal(mut self, signal_id: u64) -> void {
+        for i in 0..self.bindings.len() {
+            let sub = self.bindings.index_get(i)
+            if sub.signal_id != signal_id { continue }
+            let Some(node) = self.lookup(sub.consumer_id) else { continue }
+            if node.generation != sub.consumer_gen { continue }
+            let tier = sub.phase.tier()
+            let hit = sub.affects_hit || node.affects_hit_geometry
+            self.pending.merge(PhaseInvalidation {
+                node_id: node.node_id, dirty_tier: tier, hit_dirty: hit,
+                semantics_dirty: sub.affects_semantics || node.affects_semantics_geometry ||
+                    (tier == DIRTY_COMPOSITE && hit),
+            })
+        }
+    }
+
+    pub fn notify_unknown_dependency(mut self, consumer_id: u64) -> void {
+        let Some(_) = self.lookup(consumer_id) else { return }
+        self.pending.merge(PhaseInvalidation {
+            node_id: consumer_id, dirty_tier: DIRTY_TREE, hit_dirty: true, semantics_dirty: true,
+        })
+    }
+
+    // Walk only the strongest direct request. A paint layer cannot contain layout.
+    pub fn flush_batch(mut self) -> PhaseInvalidationBatch {
+        let mut batch = PhaseInvalidationBatch { nodes: Vec[PhaseInvalidation].new() }
+        for i in 0..self.pending.nodes.len() {
+            let mut item = self.pending.nodes.index_get(i)
+            let mut id = item.node_id
+            while id != 0 && item.dirty_tier != DIRTY_COMPOSITE {
+                let Some(node) = self.lookup(id) else { break }
+                if node.boundary.stops(item.dirty_tier) {
+                    item.stopped_at_boundary_id = id
+                    break
+                }
+                id = node.parent_id
+            }
+            while item.node_id != 0 {
+                let Some(node) = self.lookup(item.node_id) else { break }
+                item.hit_dirty = item.hit_dirty || node.affects_hit_geometry
+                item.semantics_dirty = item.semantics_dirty || node.affects_semantics_geometry
+                batch.merge(item)
+                if item.dirty_tier == DIRTY_COMPOSITE || item.node_id == item.stopped_at_boundary_id ||
+                    node.parent_id == 0 { break }
+                item.node_id = node.parent_id
+                item.propagated = true
+            }
+        }
+        self.begin_batch()
+        for i in 0..batch.nodes.len() {
+            let item = batch.nodes.index_get(i)
+            if item.propagated { batch.propagated_ancestors += 1 }
+            if item.dirty_tier == DIRTY_COMPOSITE { batch.composite_only += 1 }
+            else if item.dirty_tier == DIRTY_PAINT { batch.paint_only += 1 }
+            else if item.dirty_tier == DIRTY_LAYOUT { batch.layout_triggered += 1 }
+            else { batch.build_triggered += 1 }
+        }
+        return batch
+    }
+}

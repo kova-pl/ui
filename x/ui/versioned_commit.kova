@@ -1,0 +1,357 @@
+//! Synchronous owner-side commit, derived output filtering and group reuse.
+package x.ui.versioned_commit
+
+import std.collections.{Vec}
+
+pub enum MergePolicy {
+    RejectOnConflict,
+    LastWriteWins,
+    SumDelta,
+}
+
+pub enum FieldValue {
+    Text(String),
+    Int(i64),
+}
+
+pub struct VersionedField {
+    pub field_id: u64,
+    pub version: u64,
+    pub value: FieldValue,
+    pub policy: MergePolicy,
+    pub changed_at: u64,
+}
+
+pub struct FieldVersionCheck {
+    pub field_id: u64,
+    pub expected: u64,
+}
+
+pub struct FieldWriteOp {
+    pub field_id: u64,
+    // SumDelta always interprets the operand as a delta, including fresh writes.
+    pub value: FieldValue,
+}
+
+pub struct CommitProposal {
+    pub base_epoch: u64,
+    pub field_reads: Vec[FieldVersionCheck],
+    pub field_writes: Vec[FieldWriteOp],
+}
+
+impl CommitProposal {
+    pub fn new(base_epoch: u64) -> CommitProposal {
+        return CommitProposal {
+            base_epoch: base_epoch, field_reads: Vec[FieldVersionCheck].new(),
+            field_writes: Vec[FieldWriteOp].new(),
+        }
+    }
+
+    pub fn expect(mut self, field_id: u64, version: u64) -> void {
+        self.field_reads.push(FieldVersionCheck { field_id: field_id, expected: version })
+    }
+
+    pub fn write(mut self, field_id: u64, value: FieldValue) -> void {
+        self.field_writes.push(FieldWriteOp { field_id: field_id, value: value })
+    }
+
+    fn writes(self, id: u64) -> bool {
+        for i in 0..self.field_writes.len() {
+            if self.field_writes.index_get(i).field_id == id { return true }
+        }
+        return false
+    }
+}
+
+pub enum CommitOutcome {
+    Committed(u64),
+    Conflict(u64, u64, u64),
+    ValidationFailed(String),
+}
+
+struct StagedField {
+    index: i64,
+    field: VersionedField,
+}
+
+pub struct VersionedFieldStore {
+    pub store_epoch: u64 = 0,
+    fields: Vec[VersionedField],
+}
+
+impl VersionedFieldStore {
+    pub fn new() -> VersionedFieldStore {
+        return VersionedFieldStore { fields: Vec[VersionedField].new() }
+    }
+
+    fn index_of(self, id: u64) -> i64 {
+        for i in 0..self.fields.len() {
+            if self.fields.index_get(i).field_id == id { return i }
+        }
+        return -1
+    }
+
+    pub fn read(self, id: u64) -> Option[VersionedField] {
+        let index = self.index_of(id)
+        if index < 0 { return None }
+        return Some(self.fields.index_get(index))
+    }
+
+    pub fn define(mut self, id: u64, value: FieldValue) -> bool {
+        return self.define_with_policy(id, value, MergePolicy.RejectOnConflict)
+    }
+
+    // Initial schema is sealed by the first successful publication.
+    pub fn define_with_policy(mut self, id: u64, value: FieldValue, policy: MergePolicy) -> bool {
+        if self.store_epoch != 0 || self.index_of(id) >= 0 { return false }
+        if policy == MergePolicy.SumDelta {
+            let FieldValue.Int(_) = value else { return false }
+        }
+        self.fields.push(VersionedField {
+            field_id: id, version: 0, value: value, policy: policy, changed_at: 0,
+        })
+        return true
+    }
+
+    pub fn try_commit(mut self, proposal: CommitProposal) -> CommitOutcome {
+        if proposal.base_epoch > self.store_epoch || proposal.field_writes.len() == 0 {
+            return CommitOutcome.ValidationFailed("future epoch or empty write set")
+        }
+        let Some(epoch) = self.store_epoch.checked_add(1) else {
+            return CommitOutcome.ValidationFailed("epoch exhausted")
+        }
+        for i in 0..proposal.field_reads.len() {
+            let check = proposal.field_reads.index_get(i)
+            let Some(field) = self.read(check.field_id) else {
+                return CommitOutcome.ValidationFailed("unknown read field")
+            }
+            for j in 0..i {
+                if proposal.field_reads.index_get(j).field_id == check.field_id {
+                    return CommitOutcome.ValidationFailed("duplicate read")
+                }
+            }
+            // A merge law covers only its own write, never a read-only dependency.
+            if check.expected != field.version && (check.expected > field.version ||
+                field.policy == MergePolicy.RejectOnConflict || !proposal.writes(check.field_id)) {
+                return CommitOutcome.Conflict(check.field_id, check.expected, field.version)
+            }
+        }
+
+        let mut staged = Vec[StagedField].new()
+        for i in 0..proposal.field_writes.len() {
+            let op = proposal.field_writes.index_get(i)
+            let index = self.index_of(op.field_id)
+            if index < 0 { return CommitOutcome.ValidationFailed("unknown write field") }
+            for j in 0..staged.len() {
+                if staged.index_get(j).index == index {
+                    return CommitOutcome.ValidationFailed("duplicate write")
+                }
+            }
+            let mut field = self.fields.index_get(index)
+            // Blind writes use the last publication epoch as their precondition.
+            if field.policy == MergePolicy.RejectOnConflict && field.changed_at > proposal.base_epoch {
+                return CommitOutcome.Conflict(op.field_id, proposal.base_epoch, field.changed_at)
+            }
+            match field.value {
+                .Text(_) => {
+                    let FieldValue.Text(_) = op.value else {
+                        return CommitOutcome.ValidationFailed("expected text")
+                    }
+                    field.value = op.value
+                }
+                .Int(current) => {
+                    let FieldValue.Int(number) = op.value else {
+                        return CommitOutcome.ValidationFailed("expected integer")
+                    }
+                    if field.policy == MergePolicy.SumDelta {
+                        let Some(sum) = current.checked_add(number) else {
+                            return CommitOutcome.ValidationFailed("delta overflow")
+                        }
+                        field.value = FieldValue.Int(sum)
+                    } else {
+                        field.value = op.value
+                    }
+                }
+            }
+            let Some(version) = field.version.checked_add(1) else {
+                return CommitOutcome.ValidationFailed("version exhausted")
+            }
+            field.version = version
+            field.changed_at = epoch
+            staged.push(StagedField { index: index, field: field })
+        }
+        // No callbacks, allocations or structural edits during publication.
+        for i in 0..staged.len() {
+            let entry = staged.index_get(i)
+            let _ = self.fields.set(entry.index, entry.field)
+        }
+        self.store_epoch = epoch
+        return CommitOutcome.Committed(epoch)
+    }
+}
+
+pub struct DerivedValueCache[T] {
+    last: Option[T],
+}
+
+impl[T] DerivedValueCache[T] {
+    pub fn new() -> DerivedValueCache[T] {
+        return DerivedValueCache[T] { last: None }
+    }
+
+    /// True on first publication or a change in derived output.
+    pub fn update(mut self, value: T) -> bool {
+        if let Some(old) = self.last {
+            if old == value { return false }
+        }
+        self.last = Some(value)
+        return true
+    }
+}
+
+pub struct DerivedThresholdGate {
+    threshold: i64,
+    cache: DerivedValueCache[bool],
+}
+
+impl DerivedThresholdGate {
+    pub fn new(threshold: i64) -> DerivedThresholdGate {
+        return DerivedThresholdGate {
+            threshold: threshold, cache: DerivedValueCache[bool].new(),
+        }
+    }
+
+    pub fn update(mut self, input: i64) -> bool {
+        return self.cache.update(input >= self.threshold)
+    }
+}
+
+pub struct GroupKey {
+    pub parent_scope: u64,
+    pub callsite_id: u64,
+    pub business_key: i64,
+}
+
+impl GroupKey {
+    fn same(self, other: GroupKey) -> bool {
+        return self.parent_scope == other.parent_scope && self.callsite_id == other.callsite_id &&
+            self.business_key == other.business_key
+    }
+}
+
+pub struct GroupRecord {
+    pub key: GroupKey,
+    pub schema_version: u32,
+    pub input_fingerprint: u64,
+    pub deps_version: u64,
+    pub stable_inputs: bool,
+    pub has_side_effects: bool,
+    pub alive: bool = true,
+    pub skip_count: u64 = 0,
+    pub rebuild_count: u64 = 0,
+    pub previous_schema: Option[u32] = None,
+    visited: bool = true,
+}
+
+pub enum SkipDecision {
+    SkipCached,
+    RebuildChanged,
+    ColdBuildSchemaMismatch,
+    ForcedUnstable,
+}
+
+pub struct StabilityGroupIndex {
+    groups: Vec[GroupRecord],
+    in_pass: bool = false,
+    pub skipped_total: u64 = 0,
+    pub rebuilt_total: u64 = 0,
+    pub cold_builds: u64 = 0,
+    pub evicted_branches: u64 = 0,
+}
+
+impl StabilityGroupIndex {
+    pub fn new() -> StabilityGroupIndex {
+        return StabilityGroupIndex { groups: Vec[GroupRecord].new() }
+    }
+
+    fn index_of(self, key: GroupKey) -> i64 {
+        for i in 0..self.groups.len() {
+            if self.groups.index_get(i).key.same(key) { return i }
+        }
+        return -1
+    }
+
+    pub fn record(self, key: GroupKey) -> Option[GroupRecord] {
+        let index = self.index_of(key)
+        if index < 0 { return None }
+        return Some(self.groups.index_get(index))
+    }
+
+    /// Bracket a traversal to detect duplicate identities and collect exited branches.
+    pub fn begin_pass(mut self) -> void {
+        self.in_pass = true
+        for i in 0..self.groups.len() {
+            let mut group = self.groups.index_get(i)
+            group.visited = false
+            let _ = self.groups.set(i, group)
+        }
+    }
+
+    pub fn evaluate_group(mut self, key: GroupKey, schema_version: u32, input_fingerprint: u64,
+                          deps_version: u64, stable_inputs: bool, has_side_effects: bool) -> SkipDecision {
+        let index = self.index_of(key)
+        let mut group = GroupRecord {
+            key: key, schema_version: schema_version, input_fingerprint: input_fingerprint,
+            deps_version: deps_version, stable_inputs: stable_inputs, has_side_effects: has_side_effects,
+        }
+        let mut decision = SkipDecision.RebuildChanged
+        if !stable_inputs || has_side_effects { decision = SkipDecision.ForcedUnstable }
+        if index >= 0 {
+            let old = self.groups.index_get(index)
+            group.skip_count = old.skip_count
+            group.rebuild_count = old.rebuild_count
+            group.previous_schema = old.previous_schema
+            if self.in_pass && old.visited {
+                group.stable_inputs = false
+                decision = SkipDecision.ForcedUnstable
+            }
+            if old.schema_version != schema_version {
+                group.previous_schema = Some(old.schema_version)
+                decision = SkipDecision.ColdBuildSchemaMismatch
+                self.cold_builds += 1
+            } else if group.stable_inputs && !has_side_effects && old.alive &&
+                old.stable_inputs && !old.has_side_effects && old.input_fingerprint == input_fingerprint &&
+                old.deps_version == deps_version {
+                decision = SkipDecision.SkipCached
+            }
+        }
+        if decision == SkipDecision.SkipCached {
+            group.skip_count += 1
+            self.skipped_total += 1
+        } else {
+            group.rebuild_count += 1
+            self.rebuilt_total += 1
+        }
+        if index < 0 { self.groups.push(group) }
+        else { let _ = self.groups.set(index, group) }
+        return decision
+    }
+
+    pub fn reclaim_unvisited_groups(mut self) -> u64 {
+        let mut kept = Vec[GroupRecord].new()
+        let mut removed: u64 = 0
+        for i in 0..self.groups.len() {
+            let mut group = self.groups.index_get(i)
+            if group.visited {
+                group.visited = false
+                kept.push(group)
+            } else {
+                removed += 1
+            }
+        }
+        self.groups = kept
+        self.evicted_branches += removed
+        self.in_pass = false
+        return removed
+    }
+}
