@@ -223,7 +223,7 @@ if(WIN32)
     list(APPEND kova_ui_pal_link_args "--link-lib=d2d1.lib" "--link-lib=dwrite.lib"
         "--link-lib=windowscodecs.lib" "--link-lib=ole32.lib")
 elseif(APPLE)
-    list(APPEND kova_ui_pal_link_args "--link-lib=-framework" "--link-lib=Foundation" "--link-lib=-framework" "--link-lib=CoreText" "--link-lib=-framework" "--link-lib=CoreGraphics" "--link-lib=-framework" "--link-lib=ImageIO" "--link-lib=-lc++")
+    list(APPEND kova_ui_pal_link_args "--link-lib=-framework" "--link-lib=Foundation" "--link-lib=-framework" "--link-lib=CoreText" "--link-lib=-framework" "--link-lib=CoreGraphics" "--link-lib=-framework" "--link-lib=ImageIO" "--link-lib=-framework" "--link-lib=CoreImage" "--link-lib=-lc++")
     if(KOVA_UI_ENABLE_WEBP)
         foreach(_lib IN LISTS KOVA_WEBP_LINK_LIBRARIES)
             list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")

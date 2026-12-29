@@ -395,7 +395,7 @@ elseif(APPLE)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(src/pal/gpu_offscreen_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
-        PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" "-framework Metal" ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" "-framework CoreImage" "-framework Metal" ${CMAKE_DL_LIBS})
 else()
     target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_pango.cpp)
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"

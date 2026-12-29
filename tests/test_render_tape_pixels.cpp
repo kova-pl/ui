@@ -262,6 +262,23 @@ int main() {
                       0, 7 | 4 << 8, 0, 0, f(16), f(8), 24};
     if (!draw(scaled, sizeof(scaled)) || image[7*4+3] || image[8*4+3] != 255 ||
         image[15*4+3] != 255 || image[16*4+3]) return 81;
+    // Blur a white edge over black. Only the rounded material may change.
+    uint32_t blur[]{7 | 4 << 8, 0, 0, f(64), f(32), 24, 0,
+                    16 | 4 << 8, f(1), f(1), f(1), f(1), 7 | 4 << 8, 0, 0, f(32), f(32), 24,
+                    32 | 6 << 8, f(24), f(4), f(16), f(20), f(8), f(4), 0x0000ff40};
+    if (!draw(blur, sizeof(blur))) return 82;
+    const auto* edge = image.data() + (12*64+32)*4;
+    if (!edge[0] || edge[0] >= 128 || edge[2] <= edge[0] || edge[3] != 255 ||
+        image[(4*64+24)*4] != 255 || image[(28*64+32)*4]) return 83;
+    const auto full = image;
+    image.fill(0x5a);
+    kova_ui_rect_c_t damage{32, 12, 1, 1};
+    if (!kova_pal_render_tape_replay_rgba(image.data(), 64, 32, 256,
+            reinterpret_cast<const uint8_t*>(blur), sizeof(blur), nullptr, 0, &damage, 1, true) ||
+        std::memcmp(edge, full.data() + (12*64+32)*4, 4) || edge[-1] != 0x5a || edge[4] != 0x5a) return 86;
+    if (!reject_untouched(blur, sizeof(blur)-1)) return 84;
+    blur[std::size(blur)-2] = f(251);
+    if (!reject_untouched(blur, sizeof(blur))) return 85;
 #endif
     if (!draw(bitmap,sizeof(bitmap),true) || image[3] || image[4]!=255 || image[7]!=255 || image[11]) return 4;
     if (!reject_untouched(bitmap,sizeof(bitmap)-1)) return 5;

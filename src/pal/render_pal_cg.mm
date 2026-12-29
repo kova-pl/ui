@@ -2,6 +2,7 @@
 #if defined(__APPLE__)
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
+#import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <atomic>
@@ -96,13 +97,44 @@ void unpremul_rgba(const uint8_t* src, uint8_t* dst, uint32_t d_str, uint32_t w,
         }
     }
 }
+bool draw_backdrop(CGContextRef ctx, const double* v, uint32_t tint) {
+    const CGRect rect = CGRectMake(v[0], v[1], v[2], v[3]);
+    const CGFloat radius = std::min(v[4], std::min(v[2], v[3]) * 0.5);
+    ScopedRef<CGPathRef, CGPathRelease> shape(CGPathCreateWithRoundedRect(rect, radius, radius, nullptr));
+    if (!shape) return false;
+    CGContextSaveGState(ctx);
+    CGContextBeginPath(ctx);
+    CGContextAddPath(ctx, shape.ref);
+    CGContextClip(ctx);
+    if (v[5] > 0 && (tint & 255) != 255 && !CGRectIsEmpty(CGContextGetClipBoundingBox(ctx))) {
+        // The snapshot and Gaussian sigma are in backing pixels. Render only
+        // the clipped output, sampling the uncut backdrop across its edges.
+        ScopedRef<CGImageRef, CGImageRelease> snapshot(CGBitmapContextCreateImage(ctx));
+        if (!snapshot) { CGContextRestoreGState(ctx); return false; }
+        static CIContext* const filters = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace: NSNull.null}];
+        CIImage* source = [CIImage imageWithCGImage:snapshot.ref];
+        CIImage* blurred = [[source imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:v[5]];
+        CGContextConcatCTM(ctx, CGAffineTransformInvert(CGContextGetCTM(ctx)));
+        const CGRect area = CGRectIntegral(CGContextGetClipBoundingBox(ctx));
+        ScopedRef<CGImageRef, CGImageRelease> result([filters createCGImage:blurred fromRect:area]);
+        if (!result) { CGContextRestoreGState(ctx); return false; }
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, area, result.ref);
+        CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+    }
+    CGContextSetRGBFillColor(ctx, (tint >> 24) / 255., ((tint >> 16) & 255) / 255.,
+                             ((tint >> 8) & 255) / 255., (tint & 255) / 255.);
+    CGContextFillRect(ctx, CGContextGetClipBoundingBox(ctx));
+    CGContextRestoreGState(ctx);
+    return true;
+}
 bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
-    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
+    const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips, bool full_backdrop = false) {
     auto clamp_i = [](double val, uint32_t lim) { return int(std::clamp(val, 0.0, double(lim))); };
     int bx0 = 0, by0 = 0, bx1 = int(width), by1 = int(height); bool all_int_clips = true;
     std::vector<CGRect> rs;
-    if (clip_rects && clip_count > 0) { bx0 = int(width); by0 = int(height); bx1 = 0; by1 = 0; rs.reserve(clip_count);
+    if (!full_backdrop && clip_rects && clip_count > 0) { bx0 = int(width); by0 = int(height); bx1 = 0; by1 = 0; rs.reserve(clip_count);
         for (size_t i = 0; i < clip_count; ++i) { const auto& c = clip_rects[i]; const double x_end = double(c.x) + double(c.w), y_end = double(c.y) + double(c.h);
             if (!(c.w > 0 && c.h > 0) || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(x_end) || !std::isfinite(y_end)) continue;
             rs.push_back(CGRectMake(c.x, c.y, c.w, c.h));
@@ -118,7 +150,7 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
     ScopedRef<CGColorSpaceRef, CGColorSpaceRelease> cs(CGColorSpaceCreateDeviceRGB()); if (!cs) return false;
     ScopedRef<CGContextRef, CGContextRelease> ctx(CGBitmapContextCreate(pm.get(), sw, sh, 8, size_t(sw) * 4u, cs.ref, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)); if (!ctx) return false;
     CGContextTranslateCTM(ctx.ref, 0, sh); CGContextScaleCTM(ctx.ref, 1, -1); if (!empty_clip) CGContextTranslateCTM(ctx.ref, -CGFloat(bx0), -CGFloat(by0));
-    if (empty_clip) CGContextClipToRect(ctx.ref, CGRectZero); else if (clip_rects && clip_count > 0) { if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size()); else CGContextClipToRect(ctx.ref, CGRectZero); }
+    if (empty_clip) CGContextClipToRect(ctx.ref, CGRectZero); else if (!full_backdrop && clip_rects && clip_count > 0) { if (!rs.empty()) CGContextClipToRects(ctx.ref, rs.data(), rs.size()); else CGContextClipToRect(ctx.ref, CGRectZero); }
     if (!empty_clip && clear_clips && !all_int_clips) CGContextClearRect(ctx.ref, CGRectMake(bx0, by0, sw, sh));
     ScopedRef<CGMutablePathRef, CGPathRelease> path(CGPathCreateMutable());
     if (!path) return false;
@@ -131,7 +163,7 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
     while (p < end && ok) {
         uint32_t hdr = 0; if (!rd_u32(p, end, hdr)) { ok = false; break; }
         const uint8_t op = hdr & 0xffu, argc = (hdr >> 8) & 0xffu, am = (hdr >> 16) & 0xffu, fl = (hdr >> 24) & 0xffu;
-        const bool argc_ok = (op <= 30) && ((op == 23 || op == 24) ? (argc <= 1) : (argc == kArity[op]));
+        const bool argc_ok = op == 32 ? (argc == 6 && !fl) : (op <= 30) && ((op == 23 || op == 24) ? (argc <= 1) : (argc == kArity[op]));
         if (!argc_ok || (fl & 0x10u) != 0 || (am >> argc) != 0 || size_t(end - p) < size_t(argc) * 4u) { ok = false; break; }
         double v[7]{};
         for (uint8_t i = 0; i < argc; ++i) {
@@ -242,6 +274,22 @@ bool replay_cg_impl(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t str
                 CGContextDrawLinearGradient(ctx.ref, gr.ref, CGPointMake(g[1], g[2]), CGPointMake(g[3], g[4]), kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
             } else ok = false;
             st = std::move(masks.back().sv); masks.pop_back(); CGContextEndTransparencyLayer(ctx.ref); break;
+        case 32: {
+            uint32_t tint;
+            if (!rd_u32(p, end, tint) || v[2] < 0 || v[3] < 0 || v[4] < 0 || v[5] < 0 || v[5] > 250) {
+                ok = false; break;
+            }
+            if (!st.valid || !v[2] || !v[3] || empty_clip) break;
+            if (!full_backdrop && clip_rects && clip_count && v[5] > 0 && (tint & 255) != 255 &&
+                !(rs.size() == 1 && CGRectContainsRect(rs.front(), CGRectMake(0, 0, width, height)))) {
+                // Damage bounds restrict writes, but a blur reads adjacent pixels.
+                // Replay once without the damage clip, retaining clipped writeback.
+                return replay_cg_impl(rgba, width, height, stride, tape_bytes, tape_len,
+                                      anim_slots, slot_count, clip_rects, clip_count, clear_clips, true);
+            }
+            ok = draw_backdrop(ctx.ref, v, tint);
+            break;
+        }
         default: ok = false; break;
         }
     }
