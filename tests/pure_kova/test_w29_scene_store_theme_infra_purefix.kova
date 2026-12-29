@@ -1,0 +1,594 @@
+//! Regression tests for w29 pure-Kova infra & devtools fixes:
+//! - FINDING-1 (`x.infra.platform.input_ime_router`): non-finite/overflow guards in
+//!   `map_web_ime_anchor_to_screen` and `point_inside_viewport`
+//! - FINDING-2 (`x.ui.devtools.inspector`): non-finite/overflow f64 sanitization in
+//!   `expand`, `query_box_model`, `write_rect`, and `KovaDevtools.getBoxModel`
+//! - FINDING-3 (`x.infra.platform.surface_slot`): bounds.x/bounds.y finiteness check in
+//!   `create_surface_slot`, `relocate_or_resize_slot`, and `recreate_slot_after_device_lost`
+//! - FINDING-5 (`x.infra.headless.capture_provenance`): u64 saturating arithmetic in
+//!   `ControllableUiClock.step_by` and `advance_to`
+//! - FINDING-6 (`x.infra.graphics.shared_device`): `device_epoch` exhaustion -> `Disposed`
+//!   after slot invalidation, and `u32::MAX` generation saturation + slot retirement
+
+package tests.pure_kova.test_w29_scene_store_theme_infra_purefix
+
+import std.collections.{Vec}
+import x.infra.graphics.shared_device.{
+    DeviceLostReason,
+    GpuDeviceError,
+    GpuDeviceState,
+    GpuTextureHandle,
+    GpuTextureSlot,
+    INVALID_DEVICE_EPOCH,
+    SharedHostGpuDevice,
+}
+import x.infra.headless.capture_provenance.{
+    CaptureHonestyError,
+    ControllableUiClock,
+}
+import x.infra.platform.input_ime_router.{
+    WebImeAnchorPx,
+    map_web_ime_anchor_to_screen,
+    point_inside_viewport,
+}
+import x.infra.platform.surface_slot.{
+    DesktopHostKind,
+    SurfaceOwnershipMode,
+    SurfaceSlot,
+    SurfaceSlotError,
+    SurfaceSlotPhase,
+    create_surface_slot,
+    recreate_slot_after_device_lost,
+    relocate_or_resize_slot,
+}
+import x.infra.render.{RectF}
+import x.ui.dev_fast_refresh.{ViewTree}
+import x.ui.devtools.cdp_extension.{dispatch}
+import x.ui.devtools.inspector.{
+    BoxModelSnapshot,
+    Insets,
+    LayoutNode,
+    ReactiveGraphSnapshot,
+    Rect,
+    query_box_model,
+}
+import x.ui.effects.{io}
+import x.ui.obs_bridge.{UiObsRecorder}
+
+const U32_MAX: u32 = 4294967295
+const U64_MAX: u64 = 18446744073709551615
+
+fn f32_nan() -> f32 {
+    let bits: u32 = 0x7fc00000
+    return builtin.bitcast[f32](bits)
+}
+
+fn f32_pos_inf() -> f32 {
+    let bits: u32 = 0x7f800000
+    return builtin.bitcast[f32](bits)
+}
+
+fn f32_neg_inf() -> f32 {
+    let bits: u32 = 0xff800000
+    return builtin.bitcast[f32](bits)
+}
+
+fn f64_nan() -> f64 {
+    let bits: u64 = 0x7ff8000000000000
+    return builtin.bitcast[f64](bits)
+}
+
+fn f64_pos_inf() -> f64 {
+    let bits: u64 = 0x7ff0000000000000
+    return builtin.bitcast[f64](bits)
+}
+
+fn f64_neg_inf() -> f64 {
+    let bits: u64 = 0xfff0000000000000
+    return builtin.bitcast[f64](bits)
+}
+
+fn is_finite_f32(v: f32) -> bool {
+    let d: f32 = v - v
+    return d == 0.0
+}
+
+fn assert_anchor_eq(actual: WebImeAnchorPx, sx: f32, sy: f32, w: f32, h: f32, label: String) -> void {
+    assert_msg(is_finite_f32(actual.screen_x), label + " screen_x finite")
+    assert_msg(is_finite_f32(actual.screen_y), label + " screen_y finite")
+    assert_msg(is_finite_f32(actual.width), label + " width finite")
+    assert_msg(is_finite_f32(actual.height), label + " height finite")
+    assert_msg(actual.screen_x == sx, label + " screen_x exact")
+    assert_msg(actual.screen_y == sy, label + " screen_y exact")
+    assert_msg(actual.width == w, label + " width exact")
+    assert_msg(actual.height == h, label + " height exact")
+}
+
+fn assert_slot_err(
+    res: Result[SurfaceSlot, SurfaceSlotError],
+    expected: SurfaceSlotError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn assert_tex_err(
+    res: Result[GpuTextureHandle, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn assert_submit_err(
+    res: Result[u64, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn assert_void_err(
+    res: Result[void, GpuDeviceError],
+    expected: GpuDeviceError,
+    label: String,
+) -> void {
+    match res {
+        Err(err) => { assert_msg(err == expected, label) },
+        Ok(_) => { assert_msg(false, label) },
+    }
+}
+
+fn count_alive_slots(dev: SharedHostGpuDevice) -> u32 {
+    let mut alive_count: u32 = 0
+    let mut i: i64 = 0
+    while i < dev.slots.len() {
+        let cur = dev.slots.index_get(i)
+        if cur.alive {
+            alive_count = alive_count + 1
+        }
+        i = i + 1
+    }
+    return alive_count
+}
+
+// --- FINDING-1: x/infra/platform/input_ime_router.kova ---
+
+@test
+fn test_finding1_ime_anchor_and_viewport() -> void {
+    let nan = f32_nan()
+    let pinf = f32_pos_inf()
+    let ninf = f32_neg_inf()
+    let vp_valid = RectF { x: 10.0, y: 20.0, w: 800.0, h: 600.0 }
+    let vp_none = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+    // scale_x = +Inf / NaN / -1.0 falls back to 1.0
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(50.0, 60.0, 4.0, 16.0, 0.0, 0.0, 0.0, 0.0, pinf, 1.0, vp_valid),
+        50.0, 60.0, 4.0, 16.0, "scale_x +Inf fallback",
+    )
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(50.0, 60.0, 4.0, 16.0, 0.0, 0.0, 0.0, 0.0, nan, -1.0, vp_valid),
+        50.0, 60.0, 4.0, 16.0, "scale_x NaN and scale_y -1.0 fallback",
+    )
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(50.0, 60.0, 4.0, 16.0, 0.0, 0.0, 0.0, 0.0, -1.0, pinf, vp_valid),
+        50.0, 60.0, 4.0, 16.0, "scale_x -1.0 and scale_y +Inf fallback",
+    )
+
+    // anchor_x = NaN / -Inf falls back to viewport.x (when valid) or 0.0 (when invalid)
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(nan, ninf, nan, pinf, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, vp_valid),
+        10.0, 20.0, 1.5, 16.0, "non-finite anchor with valid viewport",
+    )
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(ninf, nan, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, vp_none),
+        0.0, 0.0, 1.5, 16.0, "non-finite anchor without viewport",
+    )
+
+    // Large finite product overflowing f32: unclipped branch falls back to 0.0 / 1.5 / 16.0
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(3.0e38, 3.0e38, 3.0e38, 3.0e38, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, vp_none),
+        0.0, 0.0, 1.5, 16.0, "f32 overflow unclipped branch",
+    )
+    // Large finite product overflowing f32: clipped branch with normal viewport clamps x/y to max_x/max_y
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(3.0e38, 3.0e38, 3.0e38, 3.0e38, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, vp_valid),
+        808.0, 618.0, 1.5, 16.0, "f32 overflow clipped normal viewport",
+    )
+    // viewport.w = +Inf disables clamping and keeps finite values
+    let vp_inf = RectF { x: 10.0, y: 20.0, w: pinf, h: 600.0 }
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(50.0, 60.0, 4.0, 16.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, vp_inf),
+        50.0, 60.0, 4.0, 16.0, "viewport.w +Inf skips clamping",
+    )
+    // Huge viewport where viewport.x + viewport.w overflows f32: clamped f64 overflows f32 -> falls back to viewport.x
+    let vp_huge = RectF { x: 3.0e38, y: 0.0, w: 1.0e38, h: 600.0 }
+    assert_anchor_eq(
+        map_web_ime_anchor_to_screen(3.0e38, 50.0, 4.0, 16.0, 0.0, 0.0, 0.0, 0.0, 10.0, 1.0, vp_huge),
+        3.0e38, 50.0, 40.0, 16.0, "huge viewport f32 overflow fallback to min_x",
+    )
+
+    // point_inside_viewport: NaN / +/-Inf / non-positive extent rejected
+    assert_msg(!point_inside_viewport(nan, 50.0, vp_valid), "pt_x NaN")
+    assert_msg(!point_inside_viewport(50.0, pinf, vp_valid), "pt_y +Inf")
+    assert_msg(!point_inside_viewport(50.0, ninf, vp_valid), "pt_y -Inf")
+    assert_msg(!point_inside_viewport(50.0, 50.0, vp_inf), "viewport.w +Inf")
+    assert_msg(!point_inside_viewport(50.0, 50.0, RectF { x: nan, y: 0.0, w: 100.0, h: 100.0 }), "viewport.x NaN")
+    assert_msg(!point_inside_viewport(50.0, 50.0, RectF { x: 0.0, y: 0.0, w: 0.0, h: 100.0 }), "viewport.w == 0")
+    assert_msg(!point_inside_viewport(50.0, 50.0, RectF { x: 0.0, y: 0.0, w: -10.0, h: 100.0 }), "viewport.w < 0")
+
+    // point_inside_viewport: large-extent overflow-safe upper-bound checks
+    assert_msg(
+        !point_inside_viewport(3.3e38, 0.0, RectF { x: 3.0e38, y: 0.0, w: pinf, h: 100.0 }),
+        "viewport.w +Inf rejected for 3.3e38",
+    )
+    assert_msg(
+        !point_inside_viewport(3.3e38, 0.0, RectF { x: 2.0e38, y: 0.0, w: 1.0e38, h: 100.0 }),
+        "3.3e38 outside [2.0e38, 3.0e38)",
+    )
+    assert_msg(
+        point_inside_viewport(3.3e38, 0.0, RectF { x: 3.0e38, y: 0.0, w: 1.0e38, h: 100.0 }),
+        "3.3e38 inside [3.0e38, 4.0e38) without f32 overflow",
+    )
+    // Large base + small width precision boundary (f32 1.0e8 + 1.0 rounds to 1.0e8)
+    assert_msg(
+        point_inside_viewport(1.0e8, 0.0, RectF { x: 1.0e8, y: 0.0, w: 1.0, h: 10.0 }),
+        "large base small width precision boundary inside",
+    )
+    assert_msg(
+        !point_inside_viewport(1.0e8 + 8.0, 0.0, RectF { x: 1.0e8, y: 0.0, w: 1.0, h: 10.0 }),
+        "large base small width outside",
+    )
+}
+
+// --- FINDING-2: x/ui/devtools/inspector.kova ---
+
+@test
+fn test_finding2_devtools_box_model_json_sanitize() -> void {
+    let nan = f64_nan()
+    let pinf = f64_pos_inf()
+    let ninf = f64_neg_inf()
+
+    let mut nodes = Vec[LayoutNode].new()
+    // Node 1: NaN / +Inf / -Inf directly in content and insets
+    nodes.push(LayoutNode {
+        node_id: 1,
+        content: Rect { x: nan, y: pinf, width: ninf, height: 10.0 },
+        padding: Insets { top: pinf, right: nan, bottom: 2.0, left: ninf },
+        border: Insets { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 },
+        margin: Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+        style_summary: "bad-nonfinite",
+    })
+    // Node 2: finite inputs whose expansion overflows f64 (1.0e308 + 1.0e308 and (-1.0e308) - 1.0e308)
+    nodes.push(LayoutNode {
+        node_id: 2,
+        content: Rect { x: -1.0e308, y: 0.0, width: 1.0e308, height: 10.0 },
+        padding: Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 1.0e308 },
+        border: Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+        margin: Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+        style_summary: "overflow-expand",
+    })
+
+    let box1 = query_box_model(nodes.as_slice(), 1) ?? {
+        assert_msg(false, "node 1 must exist")
+        return
+    }
+    let expected1 = "{\"node_id\":1,\"content\":{\"x\":0,\"y\":0,\"width\":0,\"height\":10},\"padding\":{\"x\":0,\"y\":0,\"width\":0,\"height\":12},\"border\":{\"x\":-1,\"y\":-1,\"width\":2,\"height\":14},\"margin\":{\"x\":-1,\"y\":-1,\"width\":2,\"height\":14},\"style_summary\":\"bad-nonfinite\"}"
+    assert_eq(box1.to_json(), expected1)
+
+    let box2 = query_box_model(nodes.as_slice(), 2) ?? {
+        assert_msg(false, "node 2 must exist")
+        return
+    }
+    let expected2 = "{\"node_id\":2,\"content\":{\"x\":-1e+308,\"y\":0,\"width\":1e+308,\"height\":10},\"padding\":{\"x\":0,\"y\":0,\"width\":0,\"height\":10},\"border\":{\"x\":0,\"y\":0,\"width\":0,\"height\":10},\"margin\":{\"x\":0,\"y\":0,\"width\":0,\"height\":10},\"style_summary\":\"overflow-expand\"}"
+    assert_eq(box2.to_json(), expected2)
+
+    // Directly constructed BoxModelSnapshot with non-finite fields must never panic in to_json()
+    let direct = BoxModelSnapshot {
+        node_id: 99,
+        content: Rect { x: nan, y: pinf, width: ninf, height: 4.0 },
+        padding: Rect { x: pinf, y: ninf, width: nan, height: 6.0 },
+        border: Rect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 },
+        margin: Rect { x: ninf, y: nan, width: pinf, height: 8.0 },
+        style_summary: "direct",
+    }
+    let expected_direct = "{\"node_id\":99,\"content\":{\"x\":0,\"y\":0,\"width\":0,\"height\":4},\"padding\":{\"x\":0,\"y\":0,\"width\":0,\"height\":6},\"border\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4},\"margin\":{\"x\":0,\"y\":0,\"width\":0,\"height\":8},\"style_summary\":\"direct\"}"
+    assert_eq(direct.to_json(), expected_direct)
+
+    // Full CDP dispatch path for KovaDevtools.getBoxModel
+    let graph = ReactiveGraphSnapshot.new()
+    let recorder = UiObsRecorder.new(16, true)
+    let mut live = ViewTree.new()
+    let cdp_req1 = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"KovaDevtools.getBoxModel\",\"params\":{\"node_id\":1}}"
+    let cdp_resp1 = dispatch(cdp_req1, nodes.as_slice(), graph, recorder, mut live)
+    assert_eq(cdp_resp1, "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":" + expected1 + "}")
+
+    let cdp_req2 = "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"KovaDevtools.getBoxModel\",\"params\":{\"node_id\":2}}"
+    let cdp_resp2 = dispatch(cdp_req2, nodes.as_slice(), graph, recorder, mut live)
+    assert_eq(cdp_resp2, "{\"jsonrpc\":\"2.0\",\"id\":43,\"result\":" + expected2 + "}")
+}
+
+// --- FINDING-3: x/infra/platform/surface_slot.kova ---
+
+@test
+fn test_finding3_surface_slot_bounds_xy_finiteness() -> void {
+    let nan = f32_nan()
+    let pinf = f32_pos_inf()
+    let ninf = f32_neg_inf()
+
+    // 1. create_surface_slot rejects non-finite x and y
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: nan, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create x NaN",
+    )
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: pinf, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create x +Inf",
+    )
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: ninf, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create x -Inf",
+    )
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: 0.0, y: nan, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create y NaN",
+    )
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: 0.0, y: pinf, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create y +Inf",
+    )
+    assert_slot_err(
+        create_surface_slot(1, DesktopHostKind.LinuxGtk4Wayland, SurfaceOwnershipMode.SharedTextureInNativeHost,
+            RectF { x: 0.0, y: ninf, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "create y -Inf",
+    )
+
+    // Positive multi-monitor negative finite coordinates
+    let neg_slot = create_surface_slot(
+        7,
+        DesktopHostKind.MacOsAppKitNsView,
+        SurfaceOwnershipMode.SharedTextureInNativeHost,
+        RectF { x: -1920.0, y: -480.0, w: 1280.0, h: 720.0 },
+        2.0,
+    ) catch {
+        assert_msg(false, "negative finite bounds must succeed")
+        return
+    }
+    assert_msg(neg_slot.logical_bounds.x == -1920.0, "create preserves negative x")
+    assert_msg(neg_slot.logical_bounds.y == -480.0, "create preserves negative y")
+    assert_eq(neg_slot.pixel_width, 2560)
+    assert_eq(neg_slot.pixel_height, 1440)
+
+    // 2. relocate_or_resize_slot rejects non-finite x and y
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: nan, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate x NaN",
+    )
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: pinf, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate x +Inf",
+    )
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: ninf, y: 0.0, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate x -Inf",
+    )
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: 0.0, y: nan, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate y NaN",
+    )
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: 0.0, y: pinf, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate y +Inf",
+    )
+    assert_slot_err(
+        relocate_or_resize_slot(neg_slot, RectF { x: 0.0, y: ninf, w: 320.0, h: 180.0 }, 1.0),
+        SurfaceSlotError.InvalidViewportExtent, "relocate y -Inf",
+    )
+
+    // 3. recreate_slot_after_device_lost rejects non-finite x and y on corrupted slot
+    let mut bad_x_slot = neg_slot
+    bad_x_slot.phase = SurfaceSlotPhase.DeviceLost
+    bad_x_slot.logical_bounds = RectF { x: nan, y: -480.0, w: 320.0, h: 180.0 }
+    assert_slot_err(
+        recreate_slot_after_device_lost(bad_x_slot),
+        SurfaceSlotError.InvalidViewportExtent, "recreate x NaN",
+    )
+    bad_x_slot.logical_bounds = RectF { x: pinf, y: -480.0, w: 320.0, h: 180.0 }
+    assert_slot_err(
+        recreate_slot_after_device_lost(bad_x_slot),
+        SurfaceSlotError.InvalidViewportExtent, "recreate x +Inf",
+    )
+    bad_x_slot.logical_bounds = RectF { x: -1920.0, y: ninf, w: 320.0, h: 180.0 }
+    assert_slot_err(
+        recreate_slot_after_device_lost(bad_x_slot),
+        SurfaceSlotError.InvalidViewportExtent, "recreate y -Inf",
+    )
+
+    // Positive recreate with negative finite bounds
+    let mut lost_neg_slot = neg_slot
+    lost_neg_slot.phase = SurfaceSlotPhase.DeviceLost
+    let recreated = recreate_slot_after_device_lost(lost_neg_slot) catch {
+        assert_msg(false, "recreate with negative finite bounds must succeed")
+        return
+    }
+    assert_msg(recreated.logical_bounds.x == -1920.0, "recreate preserves negative x")
+    assert_msg(recreated.logical_bounds.y == -480.0, "recreate preserves negative y")
+    assert_msg(recreated.phase == SurfaceSlotPhase.Active, "recreate activates slot")
+}
+
+// --- FINDING-5: x/infra/headless/capture_provenance.kova ---
+
+@test
+fn test_finding5_controllable_ui_clock_saturation() -> void {
+    let mut clock = ControllableUiClock { now_ms: U64_MAX - 5, step_seq: 10 }
+    let after = clock.step_by(10)
+    assert_eq(after, U64_MAX)
+    assert_eq(clock.now_ms, U64_MAX)
+    assert_eq(clock.step_seq, 11)
+
+    // Backward step after saturation must fail with BackwardClockStep
+    match clock.advance_to(U64_MAX - 1) {
+        Err(err) => { assert_msg(err == CaptureHonestyError.BackwardClockStep, "backward after saturation") },
+        Ok(_) => { assert_msg(false, "advance_to backward must fail") },
+    }
+    assert_eq(clock.now_ms, U64_MAX)
+    assert_eq(clock.step_seq, 11)
+
+    // step_seq saturation on both step_by and advance_to
+    clock.step_seq = U64_MAX
+    let still_max = clock.step_by(0)
+    assert_eq(still_max, U64_MAX)
+    assert_eq(clock.step_seq, U64_MAX)
+
+    let adv_same = clock.advance_to(clock.now_ms) catch {
+        assert_msg(false, "advance_to same timestamp must succeed")
+        return
+    }
+    assert_eq(adv_same, U64_MAX)
+    assert_eq(clock.step_seq, U64_MAX)
+}
+
+// --- FINDING-6: x/infra/graphics/shared_device.kova ---
+
+@test
+@io
+fn test_finding6_shared_device_epoch_and_generation_saturation() -> void {
+    // Part A: device_epoch == U32_MAX in DeviceLost (with alive slot) -> recover() invalidates slots & enters Disposed
+    let mut dev = SharedHostGpuDevice.create(10, 0) catch {
+        assert_msg(false, "create shared device must succeed")
+        return
+    }
+    defer dev.destroy()
+
+    let tex1 = dev.allocate_texture(128, 128) catch {
+        assert_msg(false, "allocate_texture must succeed")
+        return
+    }
+    assert_eq(dev.active_textures, 1)
+    assert_eq(count_alive_slots(dev), 1)
+
+    // Simulate DeviceLost at U32_MAX epoch while an alive slot still exists
+    dev.device_epoch = U32_MAX
+    dev.state = GpuDeviceState.DeviceLost
+    dev.lost_reason = DeviceLostReason.DriverReset
+
+    let epoch_after = dev.recover()
+    assert_eq(epoch_after, INVALID_DEVICE_EPOCH)
+    assert_msg(dev.state == GpuDeviceState.Disposed, "epoch exhaustion enters Disposed")
+    assert_eq(dev.device_epoch, U32_MAX)
+    assert_eq(dev.active_textures, 0)
+    assert_eq(count_alive_slots(dev), 0)
+
+    assert_tex_err(
+        dev.allocate_texture(64, 64),
+        GpuDeviceError.DeviceDisposed,
+        "allocate after epoch-exhaustion Disposed",
+    )
+    assert_submit_err(
+        dev.submit_offscreen_pass(tex1),
+        GpuDeviceError.DeviceDisposed,
+        "submit after epoch-exhaustion Disposed",
+    )
+
+    // Part B: slot generation == U32_MAX on release_texture saturates & retires slot
+    let mut dev2 = SharedHostGpuDevice.create(11, 0) catch {
+        assert_msg(false, "create dev2 must succeed")
+        return
+    }
+    defer dev2.destroy()
+
+    let _ = dev2.allocate_texture(64, 64) catch {
+        assert_msg(false, "alloc slot 0 must succeed")
+        return
+    }
+    let _ = dev2.slots.set(0, GpuTextureSlot {
+        generation: U32_MAX,
+        device_epoch: dev2.device_epoch,
+        width: 64,
+        height: 64,
+        alive: true,
+        submitted_frames: 0,
+    })
+    let max_gen_handle = GpuTextureHandle {
+        slot: 0,
+        generation: U32_MAX,
+        device_epoch: dev2.device_epoch,
+        width: 64,
+        height: 64,
+    }
+    dev2.release_texture(max_gen_handle) catch {
+        assert_msg(false, "release_texture at U32_MAX generation must succeed")
+        return
+    }
+    assert_eq(dev2.active_textures, 0)
+    assert_eq(dev2.slots.index_get(0).generation, U32_MAX)
+    assert_msg(!dev2.slots.index_get(0).alive, "released slot 0 is not alive")
+    assert_submit_err(
+        dev2.submit_offscreen_pass(max_gen_handle),
+        GpuDeviceError.StaleTextureHandle,
+        "released U32_MAX handle rejected as stale",
+    )
+    assert_void_err(
+        dev2.release_texture(max_gen_handle),
+        GpuDeviceError.StaleTextureHandle,
+        "double release U32_MAX handle rejected as stale",
+    )
+
+    // Subsequent allocate_texture must skip retired slot 0 and allocate slot 1 with generation 1
+    let fresh = dev2.allocate_texture(32, 32) catch {
+        assert_msg(false, "allocate after slot retirement must succeed")
+        return
+    }
+    assert_eq(fresh.slot, 1)
+    assert_eq(fresh.generation, 1)
+    assert_eq(dev2.slots.index_get(0).generation, U32_MAX)
+    assert_msg(!dev2.slots.index_get(0).alive, "retired slot 0 remains dead")
+
+    // Part C: slot generation == U32_MAX on mark_device_lost saturates & retires slot across recover
+    let _ = dev2.slots.set(1, GpuTextureSlot {
+        generation: U32_MAX,
+        device_epoch: dev2.device_epoch,
+        width: 32,
+        height: 32,
+        alive: true,
+        submitted_frames: 0,
+    })
+    let lost_count = dev2.mark_device_lost(DeviceLostReason.OutOfDeviceMemory)
+    assert_eq(lost_count, 1)
+    assert_eq(dev2.slots.index_get(1).generation, U32_MAX)
+    assert_msg(!dev2.slots.index_get(1).alive, "slot 1 invalidated on device lost")
+
+    let next_epoch = dev2.recover()
+    assert_eq(next_epoch, 2)
+    let fresh2 = dev2.allocate_texture(16, 16) catch {
+        assert_msg(false, "allocate after recover with retired slots must succeed")
+        return
+    }
+    assert_eq(fresh2.slot, 2)
+    assert_eq(fresh2.generation, 1)
+}
+
+@io
+fn main() -> void {
+    test_finding1_ime_anchor_and_viewport()
+    test_finding2_devtools_box_model_json_sanitize()
+    test_finding3_surface_slot_bounds_xy_finiteness()
+    test_finding5_controllable_ui_clock_saturation()
+    test_finding6_shared_device_epoch_and_generation_saturation()
+    println("test_w29_scene_store_theme_infra_purefix: PASS")
+}
