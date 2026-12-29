@@ -148,7 +148,6 @@ struct kova_win_shell {
     NSCursor* cursor = NSCursor.arrowCursor;
     EvRing queue;
     IOSurfaceRef surfaces[kSurfaceCount] = {NULL, NULL, NULL};
-    std::shared_ptr<const GpuSurface> wrapped_surfaces[kSurfaceCount];
     uint32_t last_surf_idx = 0;
     uint32_t surf_w = 0;
     uint32_t surf_h = 0;
@@ -185,7 +184,6 @@ static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
     }
     if (all_ready) return true;
     for (uint32_t i = 0; i < kova_win_shell::kSurfaceCount; ++i) {
-        win->wrapped_surfaces[i].reset();
         if (win->surfaces[i]) { CFRelease(win->surfaces[i]); win->surfaces[i] = NULL; }
         win->surf_initialized[i] = false;
         win->pending_y0[i] = 0;
@@ -202,7 +200,6 @@ static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
         win->surfaces[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
         if (!win->surfaces[i]) {
             for (uint32_t j = 0; j < i; ++j) {
-                win->wrapped_surfaces[j].reset();
                 CFRelease(win->surfaces[j]);
                 win->surfaces[j] = NULL;
             }
@@ -210,7 +207,6 @@ static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
             win->surf_h = 0;
             return false;
         }
-        win->wrapped_surfaces[i] = kova::ui_host::macos_gpu_surface(win->surfaces[i]);
     }
     win->surf_w = w;
     win->surf_h = h;
@@ -519,7 +515,6 @@ void kova_win_destroy(kova_win_shell_t* win) {
         win->gpu_host.reset();
         win->window = nil;
         for (uint32_t i = 0; i < kova_win_shell::kSurfaceCount; ++i) {
-            win->wrapped_surfaces[i].reset();
             if (win->surfaces[i]) { CFRelease(win->surfaces[i]); win->surfaces[i] = NULL; }
         }
         delete win;
@@ -670,8 +665,7 @@ bool kova_win_present_subrect_dirty(kova_win_shell_t* win, const uint8_t* fb_rgb
         bool picked = false;
         for (uint32_t k = 1u; k <= kova_win_shell::kSurfaceCount; ++k) {
             const uint32_t cand = (win->last_surf_idx + k) % kova_win_shell::kSurfaceCount;
-            if (win->wrapped_surfaces[cand] && win->wrapped_surfaces[cand].use_count() == 1 &&
-                !IOSurfaceIsInUse(win->surfaces[cand])) {
+            if (!IOSurfaceIsInUse(win->surfaces[cand])) {
                 idx = cand;
                 picked = true;
                 break;
@@ -743,7 +737,9 @@ bool kova_win_present_subrect_dirty(kova_win_shell_t* win, const uint8_t* fb_rgb
             }
         }
 
-        win->gpu_renderer->publish_surface(win->wrapped_surfaces[idx]);
+        // MacGpuSurface increments the IOSurface use count. Only published frames
+        // may own a wrapper, or the ring would permanently mark every slot busy.
+        win->gpu_renderer->publish_surface(kova::ui_host::macos_gpu_surface(surf));
         win->gpu_host->request_frame();
         (void)win->host->present_gpu_frames();
         return true;
