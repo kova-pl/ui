@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include "kova/pal/kova_window_shell.h"
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include <vector>
 #include <string>
@@ -71,6 +72,14 @@ uint32_t mods() {
 uint32_t key(UINT vk) {
     if (vk >= VK_F1 && vk <= VK_F12) return KOVA_WIN_VKEY_F1 + (vk - VK_F1);
     switch (vk) {
+    case VK_BROWSER_BACK: return KOVA_WIN_VKEY_BROWSER_BACK;
+    case VK_BROWSER_FORWARD: return KOVA_WIN_VKEY_BROWSER_FORWARD;
+    case VK_BROWSER_REFRESH: return KOVA_WIN_VKEY_BROWSER_REFRESH;
+    case VK_BROWSER_SEARCH: return KOVA_WIN_VKEY_BROWSER_SEARCH;
+    case VK_BROWSER_HOME: return KOVA_WIN_VKEY_BROWSER_HOME;
+    case VK_MEDIA_PLAY_PAUSE: return KOVA_WIN_VKEY_MEDIA_PLAY_PAUSE;
+    case VK_MEDIA_NEXT_TRACK: return KOVA_WIN_VKEY_MEDIA_NEXT_TRACK;
+    case VK_MEDIA_PREV_TRACK: return KOVA_WIN_VKEY_MEDIA_PREV_TRACK;
     case VK_RETURN: return KOVA_WIN_VKEY_ENTER;
     case VK_TAB: return KOVA_WIN_VKEY_TAB;
     case VK_ESCAPE: return KOVA_WIN_VKEY_ESC;
@@ -256,6 +265,8 @@ struct kova_win_shell {
     POINT last_click{};
     DWORD last_time = 0;
     UINT last_button = UINT_MAX;
+    UINT side_command = 0;
+    LONG side_message_time = 0;
 
     ~kova_win_shell() {
         gpu.reset();
@@ -419,6 +430,27 @@ struct kova_win_shell {
                 composing = false;
             }
             break;
+        case WM_APPCOMMAND:
+            // Some drivers also send a mouse command for the same X-button message.
+            // Keep standalone mouse commands (including remapped buttons) usable.
+            if (GET_DEVICE_LPARAM(lp) == FAPPCOMMAND_MOUSE && side_command &&
+                GET_APPCOMMAND_LPARAM(lp) == side_command && GetMessageTime() == side_message_time) {
+                side_command = 0;
+                return TRUE;
+            }
+            switch (GET_APPCOMMAND_LPARAM(lp)) {
+            case APPCOMMAND_BROWSER_BACKWARD: e.key_code = KOVA_WIN_VKEY_BROWSER_BACK; break;
+            case APPCOMMAND_BROWSER_FORWARD: e.key_code = KOVA_WIN_VKEY_BROWSER_FORWARD; break;
+            case APPCOMMAND_BROWSER_REFRESH: e.key_code = KOVA_WIN_VKEY_BROWSER_REFRESH; break;
+            case APPCOMMAND_BROWSER_SEARCH: e.key_code = KOVA_WIN_VKEY_BROWSER_SEARCH; break;
+            case APPCOMMAND_BROWSER_HOME: e.key_code = KOVA_WIN_VKEY_BROWSER_HOME; break;
+            case APPCOMMAND_MEDIA_PLAY_PAUSE: e.key_code = KOVA_WIN_VKEY_MEDIA_PLAY_PAUSE; break;
+            case APPCOMMAND_MEDIA_NEXTTRACK: e.key_code = KOVA_WIN_VKEY_MEDIA_NEXT_TRACK; break;
+            case APPCOMMAND_MEDIA_PREVIOUSTRACK: e.key_code = KOVA_WIN_VKEY_MEDIA_PREV_TRACK; break;
+            default: return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            e.kind = KOVA_WIN_EV_KEYDOWN;
+            break;
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
             e.key_code = key(UINT(wp));
             if (!composing && e.key_code) e.kind = KOVA_WIN_EV_KEYDOWN;
@@ -473,8 +505,17 @@ struct kova_win_shell {
             e.mouse_x = p.x / scale;
             e.mouse_y = p.y / scale;
             bool side = msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
-            e.mouse_button = side ? (GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? KOVA_WIN_MOUSE_X1 : KOVA_WIN_MOUSE_X2)
-                                  : msg >= WM_MBUTTONDOWN ? 2 : msg >= WM_RBUTTONDOWN ? 1 : 0;
+            if (side) {
+                unsigned mask = GET_XBUTTON_WPARAM(wp);
+                if (!std::has_single_bit(mask)) return DefWindowProcW(hwnd, msg, wp, lp);
+                e.mouse_button = KOVA_WIN_MOUSE_X1 + std::countr_zero(mask);
+                side_command = mask == XBUTTON1 ? APPCOMMAND_BROWSER_BACKWARD :
+                               mask == XBUTTON2 ? APPCOMMAND_BROWSER_FORWARD : 0;
+                side_message_time = GetMessageTime();
+            } else {
+                e.mouse_button = msg >= WM_MBUTTONDOWN ? KOVA_WIN_MOUSE_MIDDLE :
+                                 msg >= WM_RBUTTONDOWN ? KOVA_WIN_MOUSE_RIGHT : KOVA_WIN_MOUSE_LEFT;
+            }
             if (msg == WM_MOUSEMOVE) {
                 if (!tracking) {
                     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -501,7 +542,10 @@ struct kova_win_shell {
         }
         }
         if (e.kind) { e.mods = mods(); push(e); }
-        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) return TRUE;
+        // DefWindowProc synthesizes WM_APPCOMMAND for X buttons and extended keys.
+        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_APPCOMMAND) return TRUE;
+        if (e.key_code >= KOVA_WIN_VKEY_BROWSER_BACK && e.key_code <= KOVA_WIN_VKEY_MEDIA_PREV_TRACK)
+            return 0;
         if (e.kind == KOVA_WIN_EV_WHEEL) return 0;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }

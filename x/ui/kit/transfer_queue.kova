@@ -1,0 +1,187 @@
+package x.ui.kit.transfer_queue
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.ui.{SurfaceRect}
+import x.ui.math_util.{min_f32, clamp_i64}
+import x.ui.kit.breadcrumb_bar.{append_text}
+import x.ui.effects.{io}
+import x.ui.paint.{Painter, Paint, RRect}
+import x.ui.kit.context_menu.{DesktopInk, box_at, row_at}
+
+pub enum TransferState { Pending, Running, Paused, Conflict, Done, Cancelled, Failed }
+pub enum ConflictPolicy { Ask, Overwrite, Skip, KeepBoth }
+
+pub struct TransferJob {
+    pub id: i64,
+    pub kind: String = "",
+    pub label: String = "",
+    pub bytes_done: i64 = 0,
+    pub bytes_total: i64 = 0,
+    pub items_done: i64 = 0,
+    pub items_total: i64 = 0,
+    pub speed_bps: i64 = 0,
+    pub state: TransferState = TransferState.Pending,
+    pub conflict_path: String = "",
+    pub policy: ConflictPolicy = ConflictPolicy.Ask,
+}
+
+impl TransferJob {
+    pub fn terminal(self) -> bool {
+        return self.state == TransferState.Done || self.state == TransferState.Cancelled || self.state == TransferState.Failed
+    }
+}
+
+/// Event-driven model. Workers own I/O and report completion explicitly.
+/// Use a fresh queue per batch. apply_all remembers a policy for this batch.
+pub struct TransferQueue {
+    pub jobs: Vec[TransferJob],
+    pub policy: ConflictPolicy = ConflictPolicy.Ask,
+}
+
+impl TransferQueue {
+    pub fn create() -> TransferQueue { return TransferQueue { jobs: Vec[TransferJob].new() } }
+
+    pub fn find(self, id: i64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.jobs.len() {
+            if self.jobs.index_get(i).id == id { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn enqueue(mut self, job: TransferJob) -> bool {
+        if self.find(job.id) >= 0 || job.state != TransferState.Pending { return false }
+        if job.bytes_total < 0 || job.items_total < 0 { return false }
+        self.jobs.push(job)
+        return true
+    }
+
+    pub fn update_progress(mut self, id: i64, bytes: i64, items: i64, speed: i64) -> void {
+        let i = self.find(id)
+        if i < 0 || bytes < 0 || items < 0 || speed < 0 { return }
+        let mut j = self.jobs.index_get(i)
+        if j.state != TransferState.Pending && j.state != TransferState.Running { return }
+        j.state = TransferState.Running
+        j.bytes_done = if j.bytes_total > 0 { clamp_i64(bytes, 0, j.bytes_total) } else { bytes }
+        j.items_done = if j.items_total > 0 { clamp_i64(items, 0, j.items_total) } else { items }
+        j.speed_bps = speed
+        self.jobs.index_set(i, j)
+    }
+
+    fn transition(mut self, id: i64, state: TransferState) -> void {
+        let i = self.find(id)
+        if i < 0 { return }
+        let mut j = self.jobs.index_get(i)
+        if j.terminal() { return }
+        if state == TransferState.Running && j.state != TransferState.Paused && j.state != TransferState.Pending { return }
+        if state == TransferState.Paused && j.state == TransferState.Conflict { return }
+        if state == TransferState.Done {
+            if j.state != TransferState.Running { return }
+            if j.bytes_total > 0 { j.bytes_done = j.bytes_total }
+            if j.items_total > 0 { j.items_done = j.items_total }
+        }
+        j.state = state
+        j.speed_bps = 0
+        j.conflict_path = ""
+        self.jobs.index_set(i, j)
+    }
+
+    pub fn pause(mut self, id: i64) -> void { self.transition(id, TransferState.Paused) }
+    pub fn resume(mut self, id: i64) -> void { self.transition(id, TransferState.Running) }
+    pub fn cancel(mut self, id: i64) -> void { self.transition(id, TransferState.Cancelled) }
+    pub fn complete(mut self, id: i64) -> void { self.transition(id, TransferState.Done) }
+    pub fn fail(mut self, id: i64) -> void { self.transition(id, TransferState.Failed) }
+
+    /// Ask suspends the job. Other policies are returned directly to the worker.
+    pub fn conflict(mut self, id: i64, path: String) -> ConflictPolicy {
+        let i = self.find(id)
+        if i < 0 { return ConflictPolicy.Ask }
+        let mut j = self.jobs.index_get(i)
+        if j.state != TransferState.Running { return ConflictPolicy.Ask }
+        j.policy = self.policy
+        if self.policy == ConflictPolicy.Ask {
+            j.state = TransferState.Conflict
+            j.speed_bps = 0
+            j.conflict_path = path
+        }
+        self.jobs.index_set(i, j)
+        return self.policy
+    }
+
+    pub fn resolve_conflict(mut self, id: i64, choice: ConflictPolicy, apply_all: bool) -> void {
+        let i = self.find(id)
+        if i < 0 || choice == ConflictPolicy.Ask { return }
+        if self.jobs.index_get(i).state != TransferState.Conflict { return }
+        if apply_all { self.policy = choice }
+        let mut k: i64 = 0
+        while k < self.jobs.len() {
+            let mut j = self.jobs.index_get(k)
+            if (k == i || apply_all) && j.state == TransferState.Conflict {
+                j.state = TransferState.Running
+                j.conflict_path = ""
+                j.policy = choice
+                self.jobs.index_set(k, j)
+            }
+            k += 1
+        }
+    }
+
+    /// Exclude failed/cancelled work. Fall back to item counts when bytes are unknown.
+    /// Returns (percent, estimated seconds), with -1 for unavailable ETA.
+    pub fn aggregate(self) -> (f32, f64) {
+        let mut total: f64 = 0.0
+        let mut done: f64 = 0.0
+        let mut speed: f64 = 0.0
+        let mut items: f64 = 0.0
+        let mut finished: f64 = 0.0
+        let mut unknown = false
+        let mut i: i64 = 0
+        while i < self.jobs.len() {
+            let j = self.jobs.index_get(i)
+            i += 1
+            if j.state == TransferState.Cancelled || j.state == TransferState.Failed { continue }
+            if j.bytes_total == 0 { unknown = true }
+            total += builtin.lossy_to[f64](j.bytes_total)
+            if j.bytes_total > 0 { done += builtin.lossy_to[f64](j.bytes_done) }
+            if j.state == TransferState.Running { speed += builtin.lossy_to[f64](j.speed_bps) }
+            if j.items_total > 0 {
+                items += builtin.lossy_to[f64](j.items_total)
+                finished += builtin.lossy_to[f64](j.items_done)
+            } else {
+                items += 1.0
+                if j.state == TransferState.Done { finished += 1.0 }
+            }
+        }
+        if items == 0.0 { return (0.0, -1.0) }
+        if unknown { total = items; done = finished }
+        let pct = builtin.lossy_to[f32](100.0 * done / total)
+        if done >= total { return (100.0, 0.0) }
+        if unknown || speed <= 0.0 { return (pct, -1.0) }
+        return (pct, (total - done) / speed)
+    }
+
+    @io
+    pub fn paint(self, mut p: Painter, view: SurfaceRect, ink: DesktopInk) -> void {
+        if view.w < 96.0 || view.h < 64.0 { return }
+        let mut i: i64 = 0
+        while i < self.jobs.len() && self.jobs.index_get(i).terminal() { i += 1 }
+        if i == self.jobs.len() { return }
+        let j = self.jobs.index_get(i)
+        let (pct, _) = self.aggregate()
+        let w = min_f32(320.0, view.w - 24.0)
+        let r = box_at(view.x + view.w - w - 12.0, view.y + view.h - 56.0, w, 44.0)
+        let t = ink.theme
+        p.draw_rrect(RRect.uniform(r, 22.0), Paint.fill(t.surface_elevated))
+        let label = if j.state == TransferState.Conflict { "Conflict" } else if j.state == TransferState.Paused { "Paused" } else { j.label }
+        ink.label(mut p, box_at(r.x + 16.0, r.y + 3.0, w - 80.0, 26.0), label, t.text_primary)
+        ink.label(mut p, box_at(r.x + w - 60.0, r.y + 3.0, 50.0, 26.0),
+            append_text(fmt_i64(row_at(pct)), "%"), t.text_muted)
+        let track = box_at(r.x + 16.0, r.y + 31.0, w - 32.0, 4.0)
+        p.draw_rrect(RRect.uniform(track, 2.0), Paint.fill(t.border))
+        if pct > 0.0 {
+            p.draw_rrect(RRect.uniform(box_at(track.x, track.y, track.w * pct / 100.0, 4.0), 2.0), Paint.fill(t.accent))
+        }
+    }
+}

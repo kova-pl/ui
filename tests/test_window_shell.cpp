@@ -143,16 +143,56 @@ int main(int argc, char** argv) {
     }
     kova_win_set_cursor(s, KOVA_WIN_CURSOR_DEFAULT);
     while (kova_win_poll_event(s, &queued)) {}
-    for (auto button : {XBUTTON1, XBUTTON2}) {
+    for (unsigned bit = 0; bit < 16; ++bit) {
+        unsigned button = 1u << bit;
         SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(3, 4));
         CHECK(SendMessageW(hwnd, WM_XBUTTONDOWN, MAKEWPARAM(0, button), 0));
         CHECK(SendMessageW(hwnd, WM_XBUTTONUP, MAKEWPARAM(0, button), 0));
+        if (bit < 2) {
+            auto command = bit == 0 ? APPCOMMAND_BROWSER_BACKWARD : APPCOMMAND_BROWSER_FORWARD;
+            CHECK(SendMessageW(hwnd, WM_APPCOMMAND, WPARAM(hwnd), MAKELPARAM(0, FAPPCOMMAND_MOUSE | command)));
+        }
         SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
         CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_MOVE);
-        unsigned expected = button == XBUTTON1 ? KOVA_WIN_MOUSE_X1 : KOVA_WIN_MOUSE_X2;
+        unsigned expected = 3 + bit;
         CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_DOWN && queued.mouse_button == expected);
         CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_UP && queued.mouse_button == expected);
         CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_LEAVE);
+    }
+    static_assert(KOVA_WIN_MOUSE_LEFT == 0 && KOVA_WIN_MOUSE_RIGHT == 1 &&
+                  KOVA_WIN_MOUSE_MIDDLE == 2 && KOVA_WIN_MOUSE_X1 == 3 &&
+                  KOVA_WIN_MOUSE_X2 == 4 && KOVA_WIN_MOUSE_EXTRA_BASE == 5);
+    static_assert(sizeof(kova_win_event_c_t) == 152);
+    POINT wheelPoint{12, 18};
+    CHECK(ClientToScreen(hwnd, &wheelPoint));
+    for (int sign : {-1, 1}) {
+        for (int i = 0; i < 2; ++i)
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, MAKEWPARAM(0, sign * WHEEL_DELTA / 2),
+                         MAKELPARAM(wheelPoint.x, wheelPoint.y));
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_WHEEL);
+        CHECK(queued.delta_x == sign && queued.delta_y == 0);
+        CHECK(queued.mouse_x == 12/scale && queued.mouse_y == 18/scale);
+        CHECK(!kova_win_poll_event(s, &queued));
+    }
+    const struct { UINT vk, command, code; } shortcuts[] = {
+        {VK_BROWSER_BACK, APPCOMMAND_BROWSER_BACKWARD, KOVA_WIN_VKEY_BROWSER_BACK},
+        {VK_BROWSER_FORWARD, APPCOMMAND_BROWSER_FORWARD, KOVA_WIN_VKEY_BROWSER_FORWARD},
+        {VK_BROWSER_REFRESH, APPCOMMAND_BROWSER_REFRESH, KOVA_WIN_VKEY_BROWSER_REFRESH},
+        {VK_BROWSER_SEARCH, APPCOMMAND_BROWSER_SEARCH, KOVA_WIN_VKEY_BROWSER_SEARCH},
+        {VK_BROWSER_HOME, APPCOMMAND_BROWSER_HOME, KOVA_WIN_VKEY_BROWSER_HOME},
+        {VK_MEDIA_PLAY_PAUSE, APPCOMMAND_MEDIA_PLAY_PAUSE, KOVA_WIN_VKEY_MEDIA_PLAY_PAUSE},
+        {VK_MEDIA_NEXT_TRACK, APPCOMMAND_MEDIA_NEXTTRACK, KOVA_WIN_VKEY_MEDIA_NEXT_TRACK},
+        {VK_MEDIA_PREV_TRACK, APPCOMMAND_MEDIA_PREVIOUSTRACK, KOVA_WIN_VKEY_MEDIA_PREV_TRACK},
+    };
+    unsigned code = 0x110020;
+    for (auto shortcut : shortcuts) {
+        CHECK(shortcut.code == code++);
+        SendMessageW(hwnd, WM_KEYDOWN, shortcut.vk, 1);
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_KEYDOWN && queued.key_code == shortcut.code);
+        CHECK(!kova_win_poll_event(s, &queued));
+        CHECK(SendMessageW(hwnd, WM_APPCOMMAND, WPARAM(hwnd), MAKELPARAM(0, shortcut.command)));
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_KEYDOWN && queued.key_code == shortcut.code);
+        CHECK(!kova_win_poll_event(s, &queued));
     }
     CHECK(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES);
     const std::wstring second = L"D:\\" + std::wstring(140, L'x') + L".txt";

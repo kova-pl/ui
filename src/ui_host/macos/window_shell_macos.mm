@@ -337,6 +337,9 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                     kova_win_event_c_t ev{};
                     ev.kind = KOVA_WIN_EV_WHEEL;
                     ev.mods = translate_mods(e.modifierFlags);
+                    NSPoint p = root ? [root convertPoint:e.locationInWindow fromView:nil] : e.locationInWindow;
+                    ev.mouse_x = (float)p.x;
+                    ev.mouse_y = (float)p.y;
                     ev.delta_x = (int32_t)llround(e.scrollingDeltaX);
                     ev.delta_y = (int32_t)llround(e.scrollingDeltaY);
                     win->queue.push(ev);
@@ -350,15 +353,15 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                     NSPoint p = root ? [root convertPoint:e.locationInWindow fromView:nil] : e.locationInWindow;
                     kova_win_event_c_t ev{};
                     if (e.type == NSEventTypeOtherMouseDown || e.type == NSEventTypeOtherMouseUp) {
-                        if (e.buttonNumber < 2 || e.buttonNumber > 4) return e;
+                        if (e.buttonNumber < KOVA_WIN_MOUSE_MIDDLE) return e;
                         ev.kind = e.type == NSEventTypeOtherMouseDown ? KOVA_WIN_EV_MOUSE_DOWN : KOVA_WIN_EV_MOUSE_UP;
                         ev.mouse_button = uint32_t(e.buttonNumber);
                     }
-                    else if (e.type == NSEventTypeLeftMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = 0; }
-                    else if (e.type == NSEventTypeRightMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = 1; }
-                    else if (e.type == NSEventTypeRightMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = 1; }
-                    else if (e.type == NSEventTypeLeftMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = 0; }
-                    else { ev.kind = KOVA_WIN_EV_MOUSE_MOVE; ev.mouse_button = 0; }
+                    else if (e.type == NSEventTypeLeftMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = KOVA_WIN_MOUSE_LEFT; }
+                    else if (e.type == NSEventTypeRightMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = KOVA_WIN_MOUSE_RIGHT; }
+                    else if (e.type == NSEventTypeRightMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = KOVA_WIN_MOUSE_RIGHT; }
+                    else if (e.type == NSEventTypeLeftMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = KOVA_WIN_MOUSE_LEFT; }
+                    else { ev.kind = KOVA_WIN_EV_MOUSE_MOVE; ev.mouse_button = KOVA_WIN_MOUSE_LEFT; }
                     ev.mods = translate_mods(e.modifierFlags);
                     ev.mouse_x = (float)p.x;
                     ev.mouse_y = (float)p.y;

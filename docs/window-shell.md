@@ -51,8 +51,72 @@ at most capacity bytes without adding a terminator.
 
 ## Pointer and file events
 
-Mouse buttons are left 0, right 1, middle 2, Back (WIN_MOUSE_X1) 3 and Forward
-(WIN_MOUSE_X2) 4. Handle WIN_EV_MOUSE_LEAVE (12) even when no further move arrives.
+The C constants use the same names with a KOVA_ prefix. The event layout is unchanged.
+
+| Button | mouse_button |
+| --- | --- |
+| WIN_MOUSE_LEFT | 0 |
+| WIN_MOUSE_RIGHT | 1 |
+| WIN_MOUSE_MIDDLE | 2 |
+| WIN_MOUSE_X1 | 3 |
+| WIN_MOUSE_X2 | 4 |
+| WIN_MOUSE_EXTRA_BASE | 5 (first extra) |
+
+The binding layer accepts every button from 0 through 31 and preserves higher
+native numbers. macOS passes through AppKit button numbers. On Windows a
+single XBUTTON bit at position n (zero-based) yields 3 + n on press and
+release. The 16-bit field can carry IDs through 18. Most Windows drivers
+send only X1 and X2. Further buttons need driver support or a mapping to
+a keyboard shortcut or application command. The shell does not register Raw Input.
+
+WIN_EV_WHEEL carries logical client coordinates and modifiers. Positive delta_x
+means right and positive delta_y means up. Windows accumulates fractions of
+120 independently per axis and emits whole steps. macOS rounds scrollingDeltaX
+and scrollingDeltaY. Capture uses the larger absolute delta, prefers vertical
+on ties and ignores zero movement.
+
+Windows delivers the following virtual keys and corresponding WM_APPCOMMAND
+messages as WIN_EV_KEYDOWN. The shell consumes X buttons and mapped virtual
+keys before default processing can generate another command.
+
+| Key | Code |
+| --- | --- |
+| WIN_VKEY_BROWSER_BACK | 0x110020 |
+| WIN_VKEY_BROWSER_FORWARD | 0x110021 |
+| WIN_VKEY_BROWSER_REFRESH | 0x110022 |
+| WIN_VKEY_BROWSER_SEARCH | 0x110023 |
+| WIN_VKEY_BROWSER_HOME | 0x110024 |
+| WIN_VKEY_MEDIA_PLAY_PAUSE | 0x110025 |
+| WIN_VKEY_MEDIA_NEXT_TRACK | 0x110026 |
+| WIN_VKEY_MEDIA_PREV_TRACK | 0x110027 |
+
+### Capability bindings
+
+Use [InputBindingRegistry.with_desktop_defaults()](../x/ui/kit/input_bindings.kova)
+or start empty with InputBindingRegistry.new(). Dispatch the ID returned by
+resolve_event(ev, context). For example, Mouse X1, Alt+Left and BrowserBack
+all resolve to nav.back. For settings, call capture_from_event(ev), display
+trigger.format_label(), check find_conflicts(trigger, context), then call
+rebind_user(capability, trigger, context). Plugin IDs are ordinary strings.
+
+An empty context and "global" are equivalent. Resolution checks local user,
+global user, local default and global default in that order. The last bind
+wins ties. Matching uses exact modifiers and click counts (zero clicks on a
+mouse press means one). An override replaces the previous user assignment
+for that trigger and scope. reset_user_overrides() restores the defaults.
+unbind(capability, trigger) removes matching assignments across scopes.
+triggers_for lists enabled assignments across contexts, including shadowed
+defaults. A global conflict query checks every scope.
+
+serialize_user_overrides() writes one line per enabled override in insertion
+order, e.g. `plugin.tabs.jump=mouse,6,0,1,editor`. Fields are kind, code or
+direction, modifier bits, clicks and context. IDs and contexts are percent
+encoded. load_user_overrides(text) replaces the user layer and skips malformed
+records. Applications own the storage.
+
+### Pointer tracking
+
+Handle WIN_EV_MOUSE_LEAVE (12) even when no further move arrives.
 Pass a WIN_CURSOR_ constant to set_cursor or kova_win_set_cursor. DEFAULT (0),
 POINTER (1), TEXT (2), RESIZE_EW (3), RESIZE_NS (4), MOVE (5) and NOT_ALLOWED (6)
 select system cursors. Windows keeps non-client resize and caption cursors native.
