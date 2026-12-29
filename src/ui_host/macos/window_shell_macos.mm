@@ -132,6 +132,8 @@ struct kova_win_shell {
     ShellGpuRenderer* gpu_renderer = nullptr; /* owned by gpu_host */
     NSWindow* window = nil;
     id local_monitor = nil;
+    NSTrackingArea* tracking = nil;
+    NSCursor* cursor = NSCursor.arrowCursor;
     EvRing queue;
     IOSurfaceRef surfaces[kSurfaceCount] = {NULL, NULL, NULL};
     std::shared_ptr<const GpuSurface> wrapped_surfaces[kSurfaceCount];
@@ -305,12 +307,32 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
             win->host->focus_text_input(shell::canvas);
 
             /* Bridge raw desktop events (arrows/Tab/Esc/Ctrl/Cmd shortcuts, mouse, wheel) not yet in MacOsEventKind. */
-            NSEventMask mask = NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+            NSView* trackedView = (__bridge NSView*)win->host->native_view();
+            win->tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                        NSTrackingInVisibleRect | NSTrackingEnabledDuringMouseDrag
+                owner:trackedView userInfo:nil];
+            [trackedView addTrackingArea:win->tracking];
+            NSEventMask mask = NSEventMaskMouseExited | NSEventMaskMouseEntered |
+                               NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged |
+                               NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
                                NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
                                NSEventMaskScrollWheel;
             win->local_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* e) {
                 if (!win || !win->window || e.window != win->window) return e;
                 NSView* root = (__bridge NSView*)win->host->native_view();
+                if (e.type == NSEventTypeMouseExited || e.type == NSEventTypeMouseEntered) {
+                    if (e.trackingArea != win->tracking) return e;
+                    if (e.type == NSEventTypeMouseExited) {
+                        kova_win_event_c_t leave{};
+                        leave.kind = KOVA_WIN_EV_MOUSE_LEAVE;
+                        win->queue.push(leave);
+                        [NSCursor.arrowCursor set];
+                    } else {
+                        [win->cursor set];
+                    }
+                    return e;
+                }
                 if (e.type == NSEventTypeScrollWheel) {
                     kova_win_event_c_t ev{};
                     ev.kind = KOVA_WIN_EV_WHEEL;
@@ -323,10 +345,16 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                 if (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp ||
                     e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseUp ||
                     e.type == NSEventTypeRightMouseDragged || e.type == NSEventTypeMouseMoved ||
-                    e.type == NSEventTypeLeftMouseDragged) {
+                    e.type == NSEventTypeOtherMouseDown || e.type == NSEventTypeOtherMouseUp ||
+                    e.type == NSEventTypeOtherMouseDragged || e.type == NSEventTypeLeftMouseDragged) {
                     NSPoint p = root ? [root convertPoint:e.locationInWindow fromView:nil] : e.locationInWindow;
                     kova_win_event_c_t ev{};
-                    if (e.type == NSEventTypeLeftMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = 0; }
+                    if (e.type == NSEventTypeOtherMouseDown || e.type == NSEventTypeOtherMouseUp) {
+                        if (e.buttonNumber < 2 || e.buttonNumber > 4) return e;
+                        ev.kind = e.type == NSEventTypeOtherMouseDown ? KOVA_WIN_EV_MOUSE_DOWN : KOVA_WIN_EV_MOUSE_UP;
+                        ev.mouse_button = uint32_t(e.buttonNumber);
+                    }
+                    else if (e.type == NSEventTypeLeftMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = 0; }
                     else if (e.type == NSEventTypeRightMouseDown) { ev.kind = KOVA_WIN_EV_MOUSE_DOWN; ev.mouse_button = 1; }
                     else if (e.type == NSEventTypeRightMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = 1; }
                     else if (e.type == NSEventTypeLeftMouseUp) { ev.kind = KOVA_WIN_EV_MOUSE_UP; ev.mouse_button = 0; }
@@ -387,6 +415,11 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
 void kova_win_destroy(kova_win_shell_t* win) {
     if (!win) return;
     @autoreleasepool {
+        if (win->tracking && win->host) {
+            NSView* view = (__bridge NSView*)win->host->native_view();
+            [view removeTrackingArea:win->tracking];
+            win->tracking = nil;
+        }
         if (win->local_monitor) {
             [NSEvent removeMonitor:win->local_monitor];
             win->local_monitor = nil;
@@ -673,4 +706,20 @@ size_t kova_win_clipboard_paste(uint8_t* out_buf, size_t cap) {
         memcpy(out_buf, utf8, n);
         return n;
     }
+}
+
+void kova_win_set_cursor(kova_win_shell_t* win, uint32_t kind) {
+    if (!win) return;
+    switch (kind) {
+    case KOVA_WIN_CURSOR_POINTER: win->cursor = NSCursor.pointingHandCursor; break;
+    case KOVA_WIN_CURSOR_TEXT: win->cursor = NSCursor.IBeamCursor; break;
+    case KOVA_WIN_CURSOR_RESIZE_EW: win->cursor = NSCursor.resizeLeftRightCursor; break;
+    case KOVA_WIN_CURSOR_RESIZE_NS: win->cursor = NSCursor.resizeUpDownCursor; break;
+    case KOVA_WIN_CURSOR_MOVE: win->cursor = NSCursor.openHandCursor; break;
+    case KOVA_WIN_CURSOR_NOT_ALLOWED: win->cursor = NSCursor.operationNotAllowedCursor; break;
+    default: win->cursor = NSCursor.arrowCursor; break;
+    }
+    NSView* root = (__bridge NSView*)win->host->native_view();
+    NSPoint point = [root convertPoint:win->window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (NSPointInRect(point, root.bounds)) [win->cursor set];
 }

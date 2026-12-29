@@ -51,14 +51,23 @@ endif()
 
 # Keep the C shell in the exported platform archive (KovaUI::Desktop).
 if(WIN32)
-    target_sources(kova_ui_host_win32 PRIVATE src/ui_host/window_shell.cpp
-        src/ui_host/win32/window_shell_win32.cpp)
-    # Isolate private scene_core Kova symbols from downstream Kova executables.
-    add_library(kova_window_shell SHARED src/ui_host/win32/window_shell.def)
-    set_target_properties(kova_window_shell PROPERTIES LINKER_LANGUAGE CXX)
-    target_link_libraries(kova_window_shell PRIVATE kova_ui_host_win32)
-    install(TARGETS kova_window_shell RUNTIME DESTINATION bin COMPONENT DesktopSDK
-        ARCHIVE DESTINATION lib COMPONENT DesktopSDK)
+    add_library(kova_window_shell STATIC src/ui_host/window_shell.cpp
+        src/ui_host/win32/window_shell_win32.cpp
+        src/ui_host/win32/window_files_win32.cpp)
+    target_include_directories(kova_window_shell PUBLIC
+        "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
+    target_compile_features(kova_window_shell PRIVATE cxx_std_20)
+    target_link_libraries(kova_window_shell PUBLIC kova_pal_sys user32 gdi32
+        d2d1 d3d11 dcomp dwmapi imm32 shell32 ole32 uuid)
+    if(MSVC)
+        set_property(TARGET kova_window_shell PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+        target_compile_options(kova_window_shell PRIVATE /Gy /Gw)
+        target_link_options(kova_window_shell INTERFACE /OPT:REF /OPT:ICF)
+    else()
+        target_compile_options(kova_window_shell PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(kova_window_shell INTERFACE -Wl,--gc-sections)
+    endif()
+    target_link_libraries(kova_ui_host_win32 PUBLIC kova_window_shell)
 elseif(APPLE)
     target_sources(kova_ui_host_macos PRIVATE src/ui_host/window_shell.cpp
         src/ui_host/macos/window_shell_macos.mm)

@@ -1,11 +1,16 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
-#include "kova/ui_host/win32_host.hpp"
-#include "../window_scene.hpp"
-
+#include "kova/pal/kova_window_shell.h"
+#include <algorithm>
+#include <memory>
+#include <vector>
+#include <string>
+#include <string_view>
 #include <windows.h>
 #include <windowsx.h>
-#include <commctrl.h>
 #include <imm.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -18,7 +23,18 @@
 #include <deque>
 #include <cstring>
 
-using namespace kova::ui_host;
+#ifdef _MSC_VER
+// Kova links COFF archives directly, without CMake's transitive link interface.
+#pragma comment(lib, "user32")
+#pragma comment(lib, "gdi32")
+#pragma comment(lib, "d2d1")
+#pragma comment(lib, "d3d11")
+#pragma comment(lib, "dcomp")
+#pragma comment(lib, "dwmapi")
+#pragma comment(lib, "imm32")
+#pragma comment(lib, "shell32")
+#endif
+
 
 namespace {
 std::wstring wide(const uint8_t* p, size_t len) {
@@ -210,7 +226,8 @@ struct Ime {
 }
 
 struct kova_win_shell {
-    Win32NativeHost host;
+    bool tracking = false;
+    HCURSOR cursor = LoadCursorW(nullptr, IDC_ARROW);
     HWND hwnd = nullptr;
     std::deque<kova_win_event_c_t> queue;
     std::deque<std::string> dropped;
@@ -219,8 +236,6 @@ struct kova_win_shell {
     uint32_t width = 0, height = 0;
     float scale = 1;
     bool pending = false, composing = false;
-    // Host scene commits and DPI changes reapply the host defaults.
-    // Leave those untouched until a caller explicitly overrides them.
     int dark_override = -1;
     int backdrop_override = -1;
     void apply_appearance() const {
@@ -242,11 +257,9 @@ struct kova_win_shell {
     DWORD last_time = 0;
     UINT last_button = UINT_MAX;
 
-    explicit kova_win_shell(Win32HostOptions options) : host(std::move(options)) {}
     ~kova_win_shell() {
-        if (hwnd) RemoveWindowSubclass(hwnd, proc, 1);
         gpu.reset();
-        host.close_window();
+        if (hwnd) DestroyWindow(hwnd);
     }
 
     void push(kova_win_event_c_t e) {
@@ -259,10 +272,11 @@ struct kova_win_shell {
     void resize() {
         RECT r{};
         if (!GetClientRect(hwnd, &r) || !r.right || !r.bottom || IsIconic(hwnd)) return;
-        if (width == uint32_t(r.right) && height == uint32_t(r.bottom) && scale == host.dpi_scale()) return;
+        const float dpi_scale = GetDpiForWindow(hwnd) / 96.f;
+        if (width == uint32_t(r.right) && height == uint32_t(r.bottom) && scale == dpi_scale) return;
         width = r.right;
         height = r.bottom;
-        scale = host.dpi_scale();
+        scale = dpi_scale;
         pending = true;
         kova_win_event_c_t e{KOVA_WIN_EV_RESIZE};
         e.width_px = width;
@@ -322,10 +336,16 @@ struct kova_win_shell {
         software = true;
         return ok;
     }
-    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto* self = reinterpret_cast<kova_win_shell*>(data);
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<kova_win_shell*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(h, msg, wp, lp);
+        if (msg == WM_NCDESTROY) {
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            self->hwnd = nullptr;
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         try { return self->dispatch(msg, wp, lp); }
-        catch (...) { return msg == WM_DROPFILES ? 0 : DefSubclassProc(h, msg, wp, lp); }
+        catch (...) { return msg == WM_DROPFILES ? 0 : DefWindowProcW(h, msg, wp, lp); }
     }
 
     LRESULT dispatch(UINT msg, WPARAM wp, LPARAM lp) {
@@ -373,13 +393,23 @@ struct kova_win_shell {
                 BitBlt(reinterpret_cast<HDC>(wp), 0, 0, width, height, frame.dc, 0, 0, SRCCOPY);
             return 0;
         }
-        case WM_SIZE: case WM_DPICHANGED: {
-            auto result = DefSubclassProc(hwnd, msg, wp, lp);
-            if (msg == WM_DPICHANGED) apply_appearance();
+        case WM_DPICHANGED: {
+            auto r = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right-r->left, r->bottom-r->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            apply_appearance();
             resize();
-            return result;
+            return 0;
         }
-        case WM_CLOSE: e.kind = KOVA_WIN_EV_CLOSE; break;
+        case WM_SIZE: resize(); return 0;
+        case WM_CLOSE: push({KOVA_WIN_EV_CLOSE}); return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) { SetCursor(cursor); return TRUE; }
+            break;
+        case WM_MOUSELEAVE:
+            tracking = false;
+            e.kind = KOVA_WIN_EV_MOUSE_LEAVE;
+            break;
         case WM_SETFOCUS: case WM_KILLFOCUS:
             e.kind = KOVA_WIN_EV_FOCUS;
             e.key_code = msg == WM_SETFOCUS;
@@ -436,14 +466,23 @@ struct kova_win_shell {
             e.mouse_y = p.y / scale;
             break;
         }
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP:
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_MOUSEMOVE: {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             e.mouse_x = p.x / scale;
             e.mouse_y = p.y / scale;
-            e.mouse_button = msg >= WM_MBUTTONDOWN ? 2 : msg >= WM_RBUTTONDOWN ? 1 : 0;
-            if (msg == WM_MOUSEMOVE) e.kind = KOVA_WIN_EV_MOUSE_MOVE;
-            else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
+            bool side = msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
+            e.mouse_button = side ? (GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? KOVA_WIN_MOUSE_X1 : KOVA_WIN_MOUSE_X2)
+                                  : msg >= WM_MBUTTONDOWN ? 2 : msg >= WM_RBUTTONDOWN ? 1 : 0;
+            if (msg == WM_MOUSEMOVE) {
+                if (!tracking) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    tracking = TrackMouseEvent(&tme);
+                }
+                e.kind = KOVA_WIN_EV_MOUSE_MOVE;
+            } else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+                       msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN) {
                 e.kind = KOVA_WIN_EV_MOUSE_DOWN;
                 auto now = GetTickCount();
                 bool twice = last_button == e.mouse_button && now-last_time <= GetDoubleClickTime() &&
@@ -462,34 +501,38 @@ struct kova_win_shell {
         }
         }
         if (e.kind) { e.mods = mods(); push(e); }
+        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) return TRUE;
         if (e.kind == KOVA_WIN_EV_WHEEL) return 0;
-        return DefSubclassProc(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 };
 
 bool kova_win_supported() { return true; }
-bool kova_win_uses_kova_ui_host() { return true; }
+bool kova_win_uses_kova_ui_host() { return false; }
 
 kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, uint32_t h) try {
     if (!w || !h || w > 16384 || h > 16384 || (!title && len)) return nullptr;
-    Win32HostOptions opts;
-    opts.width = w;
-    opts.height = h;
-    if (len) opts.title.assign(reinterpret_cast<const char*>(title), len);
-    auto s = std::make_unique<kova_win_shell>(opts);
-    if (!s->host.create_window()) return nullptr;
-    s->hwnd = static_cast<HWND>(s->host.native_window_handle());
-    if (!SetWindowSubclass(s->hwnd, s->proc, 1, DWORD_PTR(s.get()))) return nullptr;
+    auto s = std::make_unique<kova_win_shell>();
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = kova_win_shell::proc;
+    wc.lpszClassName = L"Kova.WindowShell";
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    auto caption = wide(title, len);
+    s->hwnd = CreateWindowExW(0, wc.lpszClassName, caption.c_str(), WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, int(w), int(h), nullptr, nullptr, wc.hInstance, nullptr);
+    if (!s->hwnd) return nullptr;
+    SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, LONG_PTR(s.get()));
     DragAcceptFiles(s->hwnd, TRUE);
-    // Host options are logical. Correct the client size to requested physical pixels.
+    // Include the non-client frame at the actual monitor DPI.
     RECT r{}, c{};
     GetWindowRect(s->hwnd, &r);
     GetClientRect(s->hwnd, &c);
     SetWindowPos(s->hwnd, nullptr, 0, 0, r.right-r.left-c.right+int(w),
                  r.bottom-r.top-c.bottom+int(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     s->resize();
-    shell::layout(s->host, s->width/s->scale, s->height/s->scale, true);
-    if (!s->host.show_window()) return nullptr;
+    ShowWindow(s->hwnd, SW_SHOW);
     return s.release();
 } catch (...) { return nullptr; }
 
@@ -500,10 +543,9 @@ void kova_win_set_title(kova_win_shell_t* s, const uint8_t* title, size_t len) t
 } catch (...) {}
 
 void kova_win_set_backdrop(kova_win_shell_t* s, uint32_t kind) {
-    constexpr WinBackdrop materials[] = {WinBackdrop::None, WinBackdrop::Mica,
-                                         WinBackdrop::MicaAlt, WinBackdrop::Acrylic};
+    constexpr int materials[] = {1, 2, 4, 3}; // DWMSBT_NONE, MAINWINDOW, TABBEDWINDOW, TRANSIENTWINDOW
     if (!s || kind >= std::size(materials)) return;
-    s->backdrop_override = dwm_system_backdrop_type(materials[kind]);
+    s->backdrop_override = materials[kind];
     s->apply_appearance();
 }
 
@@ -528,18 +570,28 @@ void kova_win_sync_generic_chrome(kova_win_shell_t* s, float w, float h, bool da
                                   const uint8_t* title, size_t len) try {
     if (!s || (!title && len) || len > INT_MAX || !(w > 0 && h > 0) ||
         !std::isfinite(w) || !std::isfinite(h)) return;
-    kova::ui::FrameArena arena(4096 + len);
-    shell::generic_layout(arena, w, h, dark, title, len);
-    s->host.apply(arena.seal());
     s->dark_override = dark;
     s->apply_appearance();
     InvalidateRect(s->hwnd, nullptr, FALSE);
     kova_win_set_title(s, title, len);
 } catch (...) {}
 
-uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* s) try {
-    return s ? uint32_t(s->host.nodes().size()) : 0;
-} catch (...) { return 0; }
+// A framebuffer HWND has no retained scene.
+uint32_t kova_win_host_scene_node_count(const kova_win_shell_t*) { return 0; }
+
+void kova_win_set_cursor(kova_win_shell_t* s, uint32_t kind) {
+    if (!s) return;
+    const LPCWSTR ids[] = {IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDC_SIZENS, IDC_SIZEALL, IDC_NO};
+    s->cursor = LoadCursorW(nullptr, ids[kind < std::size(ids) ? kind : 0]);
+    POINT pt{};
+    RECT client{};
+    if (GetCursorPos(&pt) && WindowFromPoint(pt) == s->hwnd && ScreenToClient(s->hwnd, &pt) &&
+        GetClientRect(s->hwnd, &client) && PtInRect(&client, pt)) SetCursor(s->cursor);
+}
+
+void shell_release_drag_capture(kova_win_shell_t* win) {
+    if (GetCapture() == win->hwnd) ReleaseCapture();
+}
 
 bool kova_win_wake(kova_win_shell_t* s) {
     return s && PostMessageW(s->hwnd, kWakeMsg, 0, 0);
@@ -549,11 +601,14 @@ bool kova_win_wait_events(kova_win_shell_t* s, uint32_t ms) try {
     if (!s) return false;
     if (s->queue.empty() && ms)
         MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    int count = s->host.pump_messages(false);
-    // The subclass records normalized input in dispatch order. Consume the
-    // parallel native lifecycle stream so it cannot accumulate between frames.
-    while (s->host.next_desktop_event()) {}
-    if (count < 0) s->push({KOVA_WIN_EV_CLOSE});
+    MSG message{};
+    unsigned count = 0;
+    while (count < 256 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        ++count;
+        if (message.message == WM_QUIT) { s->push({KOVA_WIN_EV_CLOSE}); break; }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
     return count || !s->queue.empty();
 } catch (...) { return false; }
 
@@ -653,7 +708,7 @@ size_t kova_win_clipboard_paste(uint8_t* out, size_t cap) try {
     return n;
 } catch (...) { return 0; }
 
-// Native tests link the static host. Keep these diagnostics out of the DLL ABI.
+// Native presentation diagnostics.
 unsigned shell_present_count(kova_win_shell_t* s) {
     if (!s->gpu) return 0;
     UINT count = 0;

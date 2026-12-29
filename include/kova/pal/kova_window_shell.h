@@ -19,6 +19,19 @@ extern "C" {
 typedef struct kova_win_shell kova_win_shell_t;
 
 enum {
+    KOVA_WIN_EV_MOUSE_LEAVE = 12,
+    KOVA_WIN_MOUSE_X1 = 3,
+    KOVA_WIN_MOUSE_X2 = 4,
+    KOVA_WIN_CURSOR_DEFAULT = 0,
+    KOVA_WIN_CURSOR_POINTER = 1,
+    KOVA_WIN_CURSOR_TEXT = 2,
+    KOVA_WIN_CURSOR_RESIZE_EW = 3,
+    KOVA_WIN_CURSOR_RESIZE_NS = 4,
+    KOVA_WIN_CURSOR_MOVE = 5,
+    KOVA_WIN_CURSOR_NOT_ALLOWED = 6,
+};
+
+enum {
     KOVA_WIN_EV_NONE = 0,
     KOVA_WIN_EV_KEYDOWN = 1,
     KOVA_WIN_EV_TEXT = 2,
@@ -137,6 +150,14 @@ bool kova_win_save_png_rgba(const uint8_t* rgba, uint32_t width_px, uint32_t hei
 uint64_t kova_win_monotonic_ms(void);
 uint64_t kova_win_monotonic_ns(void);
 void kova_win_sleep_ms(uint32_t ms);
+void kova_win_set_cursor(kova_win_shell_t* win, uint32_t cursor_kind);
+/* UTF-8 absolute paths separated by NUL. Final NUL optional on input.
+ * get returns required size including one NUL per path, no partial writes.
+ * Drag runs an OLE modal loop and returns true only on a completed drop. */
+bool kova_win_begin_file_drag(kova_win_shell_t* win, const uint8_t* paths_nul_sep,
+                              size_t total_len, bool allow_move);
+bool kova_win_clipboard_set_files(const uint8_t* paths_nul_sep, size_t total_len, bool is_cut);
+size_t kova_win_clipboard_get_files(uint8_t* out_buf, size_t cap, bool* out_is_cut);
 void kova_win_clipboard_copy(const uint8_t* utf8, size_t len);
 size_t kova_win_clipboard_paste(uint8_t* out_buf, size_t cap);
 

@@ -10,7 +10,7 @@
 #include <windows.h>
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef __APPLE__
 #include "window_scene.hpp"
 
 namespace kova::ui_host::shell {
@@ -37,6 +37,15 @@ void generic_layout(ui::FrameArena& arena, float w, float h, bool dark,
 #endif
 
 #ifndef _WIN32
+bool kova_win_begin_file_drag(kova_win_shell_t*, const uint8_t*, size_t, bool) { return false; }
+bool kova_win_clipboard_set_files(const uint8_t*, size_t, bool) { return false; }
+size_t kova_win_clipboard_get_files(uint8_t*, size_t, bool* cut) {
+    if (cut) *cut = false;
+    return 0;
+}
+#ifndef __APPLE__
+void kova_win_set_cursor(kova_win_shell_t*, uint32_t) {}
+#endif
 void kova_win_set_appearance(kova_win_shell_t*, bool, uint32_t) {}
 void kova_win_set_backdrop(kova_win_shell_t*, uint32_t) {}
 size_t kova_win_poll_dropped_file(kova_win_shell_t*, uint8_t*, size_t) { return 0; }

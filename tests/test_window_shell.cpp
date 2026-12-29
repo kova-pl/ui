@@ -10,8 +10,10 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wrl/client.h>
+IDataObject* shell_file_data(const uint8_t*, size_t);
 #include <string>
-// Internal C++ probes, not part of the DLL ABI.
+// Internal C++ probes, not part of the public ABI.
 unsigned shell_present_count(kova_win_shell_t*);
 COLORREF shell_gpu_pixel(kova_win_shell_t*, UINT, UINT);
 void shell_force_software(kova_win_shell_t*);
@@ -19,7 +21,61 @@ void shell_force_software(kova_win_shell_t*);
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
 
-int main() {
+#ifdef _WIN32
+// Run in a separate process and station so a real EmptyClipboard cannot
+// replace the interactive user's clipboard, even if an assertion fails.
+static int test_clipboard() {
+    auto station = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    CHECK(station && SetProcessWindowStation(station));
+    auto desktop = CreateDesktopW(L"ClipboardTest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    CHECK(desktop && SetThreadDesktop(desktop));
+    const uint8_t paths[] = "C:\\a b.txt\0D:\\\xe6\x96\x87.txt";
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDataObject> data;
+    data.Attach(shell_file_data(paths, sizeof(paths)));
+    CHECK(data);
+    ComPtr<IDropSource> source;
+    CHECK(SUCCEEDED(data.As(&source)));
+    CHECK(source->QueryContinueDrag(TRUE, MK_LBUTTON) == DRAGDROP_S_CANCEL);
+    CHECK(source->QueryContinueDrag(FALSE, MK_LBUTTON) == S_OK);
+    CHECK(source->QueryContinueDrag(FALSE, 0) == DRAGDROP_S_DROP);
+    ComPtr<IEnumFORMATETC> formats;
+    CHECK(data->EnumFormatEtc(DATADIR_GET, &formats) == S_OK);
+    FORMATETC format{};
+    CHECK(formats->Next(1, &format, nullptr) == S_OK && format.cfFormat == CF_HDROP);
+    CHECK(data->QueryGetData(&format) == S_OK);
+    for (int i = 0; i < 2; ++i) {
+        STGMEDIUM medium{};
+        CHECK(data->GetData(&format, &medium) == S_OK && medium.tymed == TYMED_HGLOBAL);
+        auto drop = static_cast<HDROP>(medium.hGlobal);
+        CHECK(DragQueryFileW(drop, UINT_MAX, nullptr, 0) == 2);
+        wchar_t path[32]{};
+        CHECK(DragQueryFileW(drop, 1, path, 32) && !wcscmp(path, L"D:\\\u6587.txt"));
+        ReleaseStgMedium(&medium);
+    }
+    format.tymed = TYMED_ISTREAM;
+    CHECK(data->QueryGetData(&format) == DV_E_TYMED);
+    for (bool cut : {false, true}) {
+        CHECK(kova_win_clipboard_set_files(paths, sizeof(paths)-1, cut));
+        CHECK(IsClipboardFormatAvailable(CF_HDROP));
+        CHECK(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Preferred DropEffect")));
+        bool actual = !cut;
+        CHECK(kova_win_clipboard_get_files(nullptr, 0, &actual) == sizeof(paths) && actual == cut);
+        uint8_t buf[sizeof(paths)]{};
+        CHECK(kova_win_clipboard_get_files(buf, sizeof(buf)-1, nullptr) == sizeof(paths) && !buf[0]);
+        CHECK(kova_win_clipboard_get_files(buf, sizeof(buf), &actual) == sizeof(paths));
+        CHECK(!memcmp(buf, paths, sizeof(paths)) && actual == cut);
+    }
+    CHECK(!kova_win_clipboard_set_files(nullptr, 0, false));
+    CHECK(kova_win_clipboard_get_files(nullptr, 0, nullptr) == sizeof(paths));
+    return 0;
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--clipboard")) return test_clipboard();
+#endif
     static_assert(sizeof(kova_win_event_c_t) == 152);
     uint8_t a[] = {1, 2, 3, 4, 0, 5, 6, 7, 8};
     kova_win_rgba_to_bgra_rows(a, 5, a, 5, 1, 2);
@@ -39,7 +95,7 @@ int main() {
     CHECK(f.read(reinterpret_cast<char*>(sig), 8) && !std::memcmp(sig, "\211PNG\r\n\032\n", 8));
     f.close();
 #if defined(_WIN32) || defined(__APPLE__)
-    CHECK(kova_win_supported() && kova_win_uses_kova_ui_host());
+    CHECK(kova_win_supported());
     auto s = kova_win_create(nullptr, 0, w, h);
     CHECK(s);
     const uint8_t title[] = "Kova Window Shell Test";
@@ -75,8 +131,29 @@ int main() {
     std::printf("wait %.3f ms, wake latency %.3f ms\n", (stopped-started)/1e6, (stopped-sent)/1e6);
     CHECK(posted && woke && stopped >= sent && stopped-started < 200000000);
 #ifdef _WIN32
-    HWND hwnd = FindWindowW(L"Kova.Win32NativeHost", L"Kova Window Shell Test");
+    HWND hwnd = FindWindowW(L"Kova.WindowShell", L"Kova Window Shell Test");
     CHECK(hwnd && IsWindowVisible(hwnd) && cw == w && ch == h);
+    CHECK(!kova_win_uses_kova_ui_host());
+    CHECK(!kova_win_begin_file_drag(s, nullptr, 0, false));
+    const int ids[] = {32512, 32649, 32513, 32644, 32645, 32646, 32648};
+    for (unsigned i = 0; i < std::size(ids); ++i) {
+        kova_win_set_cursor(s, i);
+        CHECK(SendMessageW(hwnd, WM_SETCURSOR, WPARAM(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)));
+        CHECK(GetCursor() == LoadCursorW(nullptr, MAKEINTRESOURCEW(ids[i])));
+    }
+    kova_win_set_cursor(s, KOVA_WIN_CURSOR_DEFAULT);
+    while (kova_win_poll_event(s, &queued)) {}
+    for (auto button : {XBUTTON1, XBUTTON2}) {
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(3, 4));
+        CHECK(SendMessageW(hwnd, WM_XBUTTONDOWN, MAKEWPARAM(0, button), 0));
+        CHECK(SendMessageW(hwnd, WM_XBUTTONUP, MAKEWPARAM(0, button), 0));
+        SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_MOVE);
+        unsigned expected = button == XBUTTON1 ? KOVA_WIN_MOUSE_X1 : KOVA_WIN_MOUSE_X2;
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_DOWN && queued.mouse_button == expected);
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_UP && queued.mouse_button == expected);
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_LEAVE);
+    }
     CHECK(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES);
     const std::wstring second = L"D:\\" + std::wstring(140, L'x') + L".txt";
     std::wstring paths = L"C:\\\u6587.txt";
@@ -213,13 +290,13 @@ int main() {
     kova_win_set_backdrop(s, KOVA_WIN_BACKDROP_NONE);
     const uint8_t generic[] = "Files";
     kova_win_sync_generic_chrome(s, cw/scale, ch/scale, false, generic, sizeof(generic)-1);
-    CHECK(kova_win_host_scene_node_count(s) == 1);
+    CHECK(kova_win_host_scene_node_count(s) == unsigned(kova_win_uses_kova_ui_host()));
 #ifdef _WIN32
     wchar_t caption[32]{};
     CHECK(GetWindowTextW(hwnd, caption, 32) == 5 && !wcscmp(caption, L"Files"));
 #endif
     kova_win_sync_generic_chrome(s, cw/scale, ch/scale, true, generic, sizeof(generic)-1);
-    CHECK(kova_win_host_scene_node_count(s) == 1);
+    CHECK(kova_win_host_scene_node_count(s) == unsigned(kova_win_uses_kova_ui_host()));
     kova_win_destroy(s);
 #ifdef _WIN32
     CHECK(!IsWindow(hwnd));
