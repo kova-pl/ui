@@ -2,10 +2,20 @@
 // terminal window bridge. Application commands and layout stay in Kova.
 #import <Cocoa/Cocoa.h>
 #import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
+
+@interface KovaShellTick : NSObject
+@property(nonatomic) BOOL fired;
+- (void)tick:(CADisplayLink*)link;
+@end
+@implementation KovaShellTick
+- (void)tick:(CADisplayLink*)link { self.fired = YES; }
+@end
 #import <IOSurface/IOSurface.h>
 #include "kova/ui_host/macos_host.hpp"
 #include "../window_scene.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -132,6 +142,8 @@ struct kova_win_shell {
     ShellGpuRenderer* gpu_renderer = nullptr; /* owned by gpu_host */
     NSWindow* window = nil;
     id local_monitor = nil;
+    id colors_monitor = nil;
+    id accessibility_monitor = nil;
     NSTrackingArea* tracking = nil;
     NSCursor* cursor = NSCursor.arrowCursor;
     EvRing queue;
@@ -208,6 +220,60 @@ static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
 
 
 bool kova_win_supported(void) { return true; }
+
+bool kova_win_system_dark_mode(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            NSAppearance* appearance = NSApp.effectiveAppearance ?: NSAppearance.currentAppearance;
+            return [[appearance bestMatchFromAppearancesWithNames:
+                @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+        }
+        return false;
+    }
+}
+
+bool kova_win_system_reduced_motion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+
+uint32_t kova_win_system_accent_rgba(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            NSColor* c = [NSColor.controlAccentColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            auto channel = [](CGFloat x) { return uint32_t(std::lround(std::clamp(x, 0., 1.) * 255)); };
+            if (c) return (channel(c.redComponent) << 24) | (channel(c.greenComponent) << 16) |
+                          (channel(c.blueComponent) << 8) | 255u;
+        }
+        return 0x3B82F6FFu;
+    }
+}
+
+uint32_t kova_win_refresh_rate_hz(kova_win_shell_t* win) {
+    if (@available(macOS 12.0, *)) {
+        if (win && win->window.screen.maximumFramesPerSecond > 0)
+            return uint32_t(win->window.screen.maximumFramesPerSecond);
+    }
+    return 60;
+}
+
+bool kova_win_wait_vblank(kova_win_shell_t* win) {
+    if (!win || !win->window.screen || win->window.miniaturized) return false;
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            KovaShellTick* tick = [KovaShellTick new];
+            CADisplayLink* link = [win->window.screen displayLinkWithTarget:tick selector:@selector(tick:)];
+            NSRunLoop* loop = NSRunLoop.currentRunLoop;
+            NSString* mode = @"KovaShellFrameWait";
+            [link addToRunLoop:loop forMode:mode];
+            NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:0.1];
+            while (!tick.fired && deadline.timeIntervalSinceNow > 0 &&
+                   [loop runMode:mode beforeDate:deadline]) {}
+            [link invalidate];
+            return tick.fired;
+        }
+        return false;
+    }
+}
 bool kova_win_uses_kova_ui_host(void) { return true; }
 
 uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* win) {
@@ -407,6 +473,19 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
             win->height_px = (uint32_t)std::max(1L, std::lround(bounds.size.height * actual_sc));
             win->scale = (float)actual_sc;
             win->resize_pending = true;
+            auto changed = ^(NSNotification*) {
+                auto& q = win->queue;
+                for (auto i=q.tail; i!=q.head; i=(i+1)%kEvCap)
+                    if (q.items[i].kind == KOVA_WIN_EV_THEME_CHANGE) return;
+                q.push({KOVA_WIN_EV_THEME_CHANGE});
+                kova_win_wake(win);
+            };
+            win->colors_monitor = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSSystemColorsDidChangeNotification object:nil
+                queue:NSOperationQueue.mainQueue usingBlock:changed];
+            win->accessibility_monitor = [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil
+                queue:NSOperationQueue.mainQueue usingBlock:changed];
             return win;
         } catch (...) {
             kova_win_destroy(win);
@@ -418,6 +497,9 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
 void kova_win_destroy(kova_win_shell_t* win) {
     if (!win) return;
     @autoreleasepool {
+        if (win->colors_monitor) [NSNotificationCenter.defaultCenter removeObserver:win->colors_monitor];
+        if (win->accessibility_monitor)
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:win->accessibility_monitor];
         if (win->tracking && win->host) {
             NSView* view = (__bridge NSView*)win->host->native_view();
             [view removeTrackingArea:win->tracking];

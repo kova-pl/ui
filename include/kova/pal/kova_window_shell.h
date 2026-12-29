@@ -20,6 +20,7 @@ typedef struct kova_win_shell kova_win_shell_t;
 
 enum {
     KOVA_WIN_EV_MOUSE_LEAVE = 12,
+    KOVA_WIN_EV_THEME_CHANGE = 13, /* re-read system preferences */
     KOVA_WIN_MOUSE_LEFT = 0,
     KOVA_WIN_MOUSE_RIGHT = 1,
     KOVA_WIN_MOUSE_MIDDLE = 2,
@@ -119,6 +120,12 @@ typedef struct kova_win_event_c {
 } kova_win_event_c_t;
 
 bool kova_win_supported(void);
+bool kova_win_system_dark_mode(void);
+bool kova_win_system_reduced_motion(void);
+uint32_t kova_win_system_accent_rgba(void); /* 0xRRGGBBFF */
+uint32_t kova_win_refresh_rate_hz(kova_win_shell_t* win); /* fallback 60 */
+/* Optional compositor wait. False means use the caller's timed fallback. */
+bool kova_win_wait_vblank(kova_win_shell_t* win);
 kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                                   uint32_t width_px, uint32_t height_px);
 void kova_win_destroy(kova_win_shell_t* win);

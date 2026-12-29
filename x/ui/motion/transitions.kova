@@ -1,0 +1,484 @@
+//! Presentation state sampled on the caller's monotonic animation clock.
+package x.ui.motion.transitions
+
+import std.collections.{Vec}
+import std.math.{FloatMath}
+import x.ui.{SurfaceRect}
+import x.ui.motion.spring.{SpringSpec, ReducedMotion}
+import x.ui.motion.transaction.{AnimationTransaction, MotionPolicy}
+
+pub struct InteractionFlags {
+    pub hovered: bool = false,
+    pub pressed: bool = false,
+    pub focused: bool = false,
+    pub selected: bool = false,
+    pub disabled: bool = false,
+}
+
+enum InteractionSlot {
+    Normal,
+    Hover,
+    Pressed,
+    Focused,
+    Selected,
+    Disabled,
+}
+
+impl InteractionFlags {
+    fn slot(self) -> InteractionSlot {
+        if self.disabled { return InteractionSlot.Disabled }
+        if self.pressed { return InteractionSlot.Pressed }
+        if self.hovered { return InteractionSlot.Hover }
+        if self.focused { return InteractionSlot.Focused }
+        if self.selected { return InteractionSlot.Selected }
+        return InteractionSlot.Normal
+    }
+}
+
+pub struct StateColorSet {
+    pub normal: u32,
+    pub hover: u32,
+    pub pressed: u32,
+    pub focused: u32,
+    pub selected: u32,
+    pub disabled: u32,
+}
+
+impl StateColorSet {
+    pub fn resolve(self, flags: InteractionFlags) -> u32 {
+        return match flags.slot() {
+            .Hover => self.hover,
+            .Pressed => self.pressed,
+            .Focused => self.focused,
+            .Selected => self.selected,
+            .Disabled => self.disabled,
+            .Normal => self.normal,
+        }
+    }
+}
+
+pub struct StateFloatSet {
+    pub normal: f32,
+    pub hover: f32,
+    pub pressed: f32,
+    pub focused: f32,
+    pub selected: f32,
+    pub disabled: f32,
+}
+
+impl StateFloatSet {
+    pub fn resolve(self, flags: InteractionFlags) -> f32 {
+        return match flags.slot() {
+            .Hover => self.hover,
+            .Pressed => self.pressed,
+            .Focused => self.focused,
+            .Selected => self.selected,
+            .Disabled => self.disabled,
+            .Normal => self.normal,
+        }
+    }
+}
+
+fn clamp01(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    return if v >= 1.0 { 1.0 } else { v }
+}
+
+fn transaction(now: u64, policy: MotionPolicy, reduce: bool) -> AnimationTransaction {
+    return AnimationTransaction { tx_id: 0, sample_time_ms: now, policy: policy, reduce_motion: reduce }
+}
+
+pub struct AnimatedFloat {
+    pub value: f64,
+    pub target: f64,
+    pub velocity: f64 = 0.0,
+    pub active: bool = false,
+    sampled: u64 = 0,
+    remaining: u64 = 0,
+    policy: MotionPolicy,
+}
+
+impl AnimatedFloat {
+    pub fn new(value: f64) -> AnimatedFloat {
+        return AnimatedFloat { value: value, target: value, policy: MotionPolicy.Immediate }
+    }
+
+    fn finish(mut self) -> void {
+        self.value = self.target
+        self.velocity = 0.0
+        self.active = false
+        self.remaining = 0
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> f64 {
+        if now_ms < self.sampled { return self.value }
+        let dt = now_ms - self.sampled
+        self.sampled = now_ms
+        if reduce_motion {
+            self.finish()
+        } else if self.active && dt > 0 {
+            match self.policy {
+                .Immediate => { self.finish() },
+                .Linear(_) => {
+                    if dt >= self.remaining {
+                        self.finish()
+                    } else {
+                        let slope = (self.target - self.value) / builtin.lossy_to[f64](self.remaining)
+                        self.value += slope * builtin.lossy_to[f64](dt)
+                        self.velocity = slope * 1000.0
+                        self.remaining -= dt
+                    }
+                },
+                .Spring(k, c) => {
+                    let spec = SpringSpec { stiffness: k as f64, damping: c as f64 }
+                    let s = spec.step_state(self.value, self.velocity, self.target,
+                        builtin.lossy_to[f64](dt) * 0.001, ReducedMotion.Animate)
+                    self.value = s.value
+                    self.velocity = s.velocity
+                    self.active = !s.at_rest
+                },
+            }
+        }
+        return self.value
+    }
+
+    pub fn set_target(mut self, new_target: f64, now_ms: u64, policy: MotionPolicy, reduce_motion: bool) -> void {
+        self.retarget(new_target, transaction(now_ms, policy, reduce_motion))
+    }
+
+    pub fn retarget(mut self, next: f64, tx: AnimationTransaction) -> void {
+        if tx.sample_time_ms < self.sampled { return }
+        let _ = self.sample(tx.sample_time_ms, false)
+        if tx.snaps() {
+            self.target = next
+            self.finish()
+            return
+        }
+        if let .Linear(ms) = tx.policy {
+            if let .Linear(old) = self.policy {
+                if old == ms && next == self.target { return }
+            }
+            self.remaining = ms
+            self.velocity = (next - self.value) * 1000.0 / builtin.lossy_to[f64](ms)
+        }
+        self.target = next
+        self.policy = tx.policy
+        self.active = self.value != next || self.velocity != 0.0
+    }
+}
+
+// Packed 0xRRGGBBAA. Keep premultiplied linear channels until the final byte conversion.
+fn channel(color: u32, shift: u32) -> f64 {
+    return builtin.lossy_to[f64]((color >> shift) & 255) / 255.0
+}
+
+fn decode(color: u32, shift: u32) -> f64 {
+    let v = channel(color, shift)
+    let light = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    return light * channel(color, 0)
+}
+
+fn quantize(v: f64) -> u32 {
+    return builtin.lossy_to[u32](clamp01(v) * 255.0 + 0.5)
+}
+
+fn encode(v: f64) -> u32 {
+    if v <= 0.0031308 { return quantize(12.92 * v) }
+    return quantize(1.055 * v.powf(1.0 / 2.4) - 0.055)
+}
+
+fn pack(r: f64, g: f64, b: f64, a: f64) -> u32 {
+    if a <= 0.0 { return 0 }
+    return (encode(r / a) << 24) | (encode(g / a) << 16) | (encode(b / a) << 8) | quantize(a)
+}
+
+fn blend(a: u32, b: u32, shift: u32, p: f64) -> f64 {
+    return decode(a, shift) * (1.0 - p) + decode(b, shift) * p
+}
+
+pub fn lerp_rgba_linear(a: u32, b: u32, t: f32) -> u32 {
+    let p = clamp01(t as f64)
+    if p == 0.0 { return a }
+    if p == 1.0 { return b }
+    return pack(blend(a, b, 24, p), blend(a, b, 16, p), blend(a, b, 8, p),
+        channel(a, 0) * (1.0 - p) + channel(b, 0) * p)
+}
+
+pub struct AnimatedColor {
+    pub value: u32,
+    pub target: u32,
+    r: AnimatedFloat,
+    g: AnimatedFloat,
+    b: AnimatedFloat,
+    a: AnimatedFloat,
+}
+
+impl AnimatedColor {
+    pub fn new(color: u32) -> AnimatedColor {
+        return AnimatedColor {
+            value: color, target: color,
+            r: AnimatedFloat.new(decode(color, 24)), g: AnimatedFloat.new(decode(color, 16)),
+            b: AnimatedFloat.new(decode(color, 8)), a: AnimatedFloat.new(channel(color, 0)),
+        }
+    }
+
+    pub fn active(self) -> bool {
+        return self.r.active || self.g.active || self.b.active || self.a.active
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> u32 {
+        let r = self.r.sample(now_ms, reduce_motion)
+        let g = self.g.sample(now_ms, reduce_motion)
+        let b = self.b.sample(now_ms, reduce_motion)
+        let a = self.a.sample(now_ms, reduce_motion)
+        self.value = if self.active() { pack(r, g, b, a) } else { self.target }
+        return self.value
+    }
+
+    pub fn set_target(mut self, new_target: u32, now_ms: u64, policy: MotionPolicy, reduce_motion: bool) -> void {
+        if now_ms < self.a.sampled { return }
+        let tx = transaction(now_ms, policy, reduce_motion)
+        self.target = new_target
+        self.r.retarget(decode(new_target, 24), tx)
+        self.g.retarget(decode(new_target, 16), tx)
+        self.b.retarget(decode(new_target, 8), tx)
+        self.a.retarget(channel(new_target, 0), tx)
+        let _ = self.sample(now_ms, reduce_motion)
+    }
+}
+
+pub enum PresencePhase {
+    Entering,
+    Present,
+    Exiting,
+    Gone,
+}
+
+pub struct ExitPresenceTracker {
+    pub phase: PresencePhase,
+    pub pointer_enabled: bool = false,
+    pub opacity: f64 = 0.0,
+    pub scale: f64 = 0.98,
+    pub generation: u64 = 0,
+    pub ready_to_unmount: bool = false,
+    fade: AnimatedFloat,
+}
+
+impl ExitPresenceTracker {
+    pub fn new() -> ExitPresenceTracker {
+        return ExitPresenceTracker { phase: PresencePhase.Gone, fade: AnimatedFloat.new(0.0) }
+    }
+
+    pub fn set_open(mut self, open: bool, tx: AnimationTransaction) -> u64 {
+        if tx.sample_time_ms < self.fade.sampled { return self.generation }
+        if open != self.pointer_enabled {
+            self.generation += 1
+            self.ready_to_unmount = false
+            self.pointer_enabled = open
+            self.phase = if open { PresencePhase.Entering } else { PresencePhase.Exiting }
+        }
+        self.fade.retarget(if open { 1.0 } else { 0.0 }, tx)
+        self.sample(tx.sample_time_ms, tx.snaps())
+        return self.generation
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> void {
+        self.opacity = clamp01(self.fade.sample(now_ms, reduce_motion))
+        self.scale = 0.98 + 0.02 * self.opacity
+        if !self.fade.active {
+            if let .Exiting = self.phase {
+                self.phase = PresencePhase.Gone
+                self.ready_to_unmount = true
+            } else if self.pointer_enabled {
+                self.phase = PresencePhase.Present
+            }
+        }
+    }
+
+    pub fn take_unmount(mut self, generation: u64) -> bool {
+        if self.generation != generation || !self.ready_to_unmount { return false }
+        self.ready_to_unmount = false
+        return true
+    }
+}
+
+// Positions must share a coordinate space with scrolling removed.
+pub struct LayoutItem {
+    pub item_id: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+struct Placement {
+    item: LayoutItem,
+    dx: AnimatedFloat,
+    dy: AnimatedFloat,
+}
+
+pub struct LayoutReorderAnimator {
+    pub max_animated_items: u32,
+    items: Vec[Placement],
+    sampled: u64 = 0,
+}
+
+impl LayoutReorderAnimator {
+    pub fn new(limit: u32) -> LayoutReorderAnimator {
+        return LayoutReorderAnimator { max_animated_items: limit, items: Vec[Placement].new() }
+    }
+
+    fn index(self, id: u64) -> i64 {
+        let mut i = 0
+        while i < self.items.len() {
+            if self.items.as_slice()[i].item.item_id == id { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    // Submit one complete visible snapshot with unique keys. Missing keys retire
+    // immediately. Insertions start at their final position.
+    pub fn update(mut self, layout: []LayoutItem, tx: AnimationTransaction) -> bool {
+        if tx.sample_time_ms < self.sampled { return false }
+        self.sampled = tx.sample_time_ms
+        if layout.len() > self.max_animated_items as i64 {
+            self.items.clear()
+            return false
+        }
+        let mut next = Vec[Placement].with_capacity(layout.len())
+        let zero = AnimatedFloat.new(0.0)
+        let mut i = 0
+        while i < layout.len() {
+            let item = layout[i]
+            let mut dx = zero
+            let mut dy = zero
+            let j = self.index(item.item_id)
+            if j >= 0 && !tx.snaps() {
+                let old = self.items.as_slice()[j]
+                dx = old.dx
+                dy = old.dy
+                let _ = dx.sample(self.sampled, false)
+                let _ = dy.sample(self.sampled, false)
+                // Rebase the live presentation on the new layout before playing.
+                if old.item.x != item.x {
+                    dx.value += (old.item.x as f64) - (item.x as f64)
+                    dx.policy = MotionPolicy.Immediate
+                }
+                if old.item.y != item.y {
+                    dy.value += (old.item.y as f64) - (item.y as f64)
+                    dy.policy = MotionPolicy.Immediate
+                }
+                dx.retarget(0.0, tx)
+                dy.retarget(0.0, tx)
+            }
+            next.push(Placement { item: item, dx: dx, dy: dy })
+            i += 1
+        }
+        self.items = next
+        return true
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> bool {
+        if now_ms < self.sampled { return false }
+        self.sampled = now_ms
+        let mut active = false
+        let mut i = 0
+        while i < self.items.len() {
+            let mut p = self.items.as_slice()[i]
+            let _ = p.dx.sample(now_ms, reduce_motion)
+            let _ = p.dy.sample(now_ms, reduce_motion)
+            active = active || p.dx.active || p.dy.active
+            self.items.as_mut_slice()[i] = p
+            i += 1
+        }
+        return active
+    }
+
+    pub fn offset(self, item_id: u64) -> LayoutItem {
+        let i = self.index(item_id)
+        if i < 0 { return LayoutItem { item_id: item_id, x: 0.0, y: 0.0 } }
+        let p = self.items.as_slice()[i]
+        return LayoutItem { item_id: item_id, x: builtin.lossy_to[f32](p.dx.value), y: builtin.lossy_to[f32](p.dy.value) }
+    }
+}
+
+pub struct MatchedGeometryTracker {
+    x: AnimatedFloat,
+    y: AnimatedFloat,
+    w: AnimatedFloat,
+    h: AnimatedFloat,
+}
+
+impl MatchedGeometryTracker {
+    pub fn new(rect: SurfaceRect) -> MatchedGeometryTracker {
+        return MatchedGeometryTracker {
+            x: AnimatedFloat.new(rect.x as f64), y: AnimatedFloat.new(rect.y as f64),
+            w: AnimatedFloat.new(rect.w as f64), h: AnimatedFloat.new(rect.h as f64),
+        }
+    }
+
+    pub fn set_target(mut self, rect: SurfaceRect, tx: AnimationTransaction) -> void {
+        self.x.retarget(rect.x as f64, tx)
+        self.y.retarget(rect.y as f64, tx)
+        self.w.retarget(rect.w as f64, tx)
+        self.h.retarget(rect.h as f64, tx)
+    }
+
+    pub fn active(self) -> bool {
+        return self.x.active || self.y.active || self.w.active || self.h.active
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> SurfaceRect {
+        let x = self.x.sample(now_ms, reduce_motion)
+        let y = self.y.sample(now_ms, reduce_motion)
+        let w = self.w.sample(now_ms, reduce_motion)
+        let h = self.h.sample(now_ms, reduce_motion)
+        return SurfaceRect {
+            x: builtin.lossy_to[f32](x), y: builtin.lossy_to[f32](y),
+            w: if w > 0.0 { builtin.lossy_to[f32](w) } else { 0.0 },
+            h: if h > 0.0 { builtin.lossy_to[f32](h) } else { 0.0 },
+        }
+    }
+}
+
+pub struct ShimmerPulse {
+    pub start_ms: u64,
+    pub delay_ms: u64 = 150,
+    pub period_ms: u64 = 1200,
+}
+
+impl ShimmerPulse {
+    pub fn active(self, now_ms: u64, reduce_motion: bool) -> bool {
+        return !reduce_motion && self.period_ms > 0 && now_ms >= self.start_ms &&
+            now_ms - self.start_ms >= self.delay_ms
+    }
+
+    pub fn phase(self, now_ms: u64, reduce_motion: bool) -> f64 {
+        if !self.active(now_ms, reduce_motion) { return 0.0 }
+        let elapsed = (now_ms - self.start_ms - self.delay_ms) % self.period_ms
+        let p = builtin.lossy_to[f64](elapsed) / builtin.lossy_to[f64](self.period_ms)
+        return if p < 1.0 { p } else { 0.9999999999999999 }
+    }
+}
+
+// Use a new instance for each task. Ignore regressing reports within a task.
+pub struct SmoothProgress {
+    track: AnimatedFloat,
+}
+
+impl SmoothProgress {
+    pub fn new() -> SmoothProgress {
+        return SmoothProgress { track: AnimatedFloat.new(0.0) }
+    }
+
+    pub fn set_target(mut self, fraction: f64, now_ms: u64, reduce_motion: bool) -> void {
+        let p = clamp01(fraction)
+        let goal = if p > self.track.target { p } else { self.track.target }
+        self.track.set_target(goal, now_ms, MotionPolicy.Linear(120), reduce_motion || goal == 1.0)
+    }
+
+    pub fn sample(mut self, now_ms: u64, reduce_motion: bool) -> f64 {
+        return self.track.sample(now_ms, reduce_motion)
+    }
+
+    pub fn active(self) -> bool { return self.track.active }
+}

@@ -1,0 +1,255 @@
+package main
+
+import std.collections.{Vec}
+import x.ui.{SurfaceRect}
+import x.ui.motion.transaction.{AnimationTransaction, MotionPolicy}
+import x.ui.motion.curves.{
+    CubicBezier, ease_standard, ease_apple, ease_linear_ui, ease_linear, ease_in_out,
+    ease_emphasized_decel, ease_emphasized_accel, KeyframeTrack, KeyframeStop,
+    DecayPhysics, ScrollMotionState, rubber_band_offset, MotionClockDriver,
+}
+import x.ui.motion.transitions.{
+    InteractionFlags, StateFloatSet, StateColorSet, AnimatedFloat, AnimatedColor,
+    lerp_rgba_linear, ExitPresenceTracker, LayoutItem, LayoutReorderAnimator,
+    MatchedGeometryTracker, ShimmerPulse, SmoothProgress,
+}
+
+fn tx(now: u64) -> AnimationTransaction {
+    return AnimationTransaction { tx_id: 1, sample_time_ms: now, policy: MotionPolicy.Linear(100) }
+}
+
+fn monotonic(c: CubicBezier) -> void {
+    assert(c.sample(-1.0) == 0.0 && c.sample(0.0) == 0.0)
+    assert(c.sample(1.0) == 1.0 && c.sample(2.0) == 1.0)
+    let mut prev: f32 = 0.0
+    for i in 1..101 {
+        let y = c.sample(builtin.lossy_to[f32](i) / 100.0)
+        assert(y >= prev && y <= 1.0)
+        prev = y
+    }
+}
+
+@test("Bezier inversion, presets and flat derivative fallback")
+fn curves() -> void {
+    monotonic(ease_standard())
+    monotonic(ease_apple())
+    monotonic(ease_linear_ui())
+    monotonic(ease_in_out())
+    monotonic(ease_emphasized_decel())
+    monotonic(ease_emphasized_accel())
+    let y = ease_apple().sample(0.5)
+    assert(y > 0.802 && y < 0.803)
+    let flat = CubicBezier { x1: 0.0, y1: 1.0, x2: 0.0, y2: 1.0 }
+    let z = flat.sample(0.000001)
+    assert(z > 0.029 && z < 0.030)
+    let nan: u32 = 0x7fc00000
+    assert(flat.sample(builtin.bitcast[f32](nan)) == 0.0)
+}
+
+@test("Ordered keyframes with per-segment easing")
+fn keyframes() -> void {
+    let mut k = KeyframeTrack.new()
+    let middle = KeyframeStop { fraction: 0.25, value: 8.0, curve: ease_apple() }
+    assert(!k.push(middle))
+    assert(k.push(KeyframeStop { fraction: 0.0, value: 2.0, curve: ease_linear() }))
+    assert(k.push(middle))
+    assert(!k.push(middle) && !k.complete())
+    assert(k.push(KeyframeStop { fraction: 1.0, value: 0.0, curve: ease_linear() }))
+    assert(k.complete())
+    assert(k.sample(0.125) == 5.0 && k.sample(0.25) == 8.0)
+    assert(k.sample(0.625) > 1.57 && k.sample(0.625) < 1.59)
+    assert(k.sample(1.5) == 0.0)
+}
+
+@test("Wheel distance, cancellation and exponential rest")
+fn decay() -> void {
+    let p = DecayPhysics { deceleration_rate: 0.995 }
+    let rest = p.projected_rest_offset(0.0, 1000.0)
+    assert(rest > 199.49 && rest < 199.51)
+    let mut s = ScrollMotionState { offset: 20.0, min_offset: 0.0, max_offset: 300.0, dimension: 100.0, physics: p }
+    s.add_wheel_impulse(50.0)
+    s.add_wheel_impulse(40.0)
+    s.add_wheel_impulse(-10.0)
+    assert(s.projected_rest_offset() > 99.99 && s.projected_rest_offset() < 100.01)
+    let x = s.step(100.0, false)
+    assert(x > 51.0 && x < 52.0 && s.active())
+    let end = s.step(2000.0, false)
+    assert(end > 99.99 && end < 100.01 && !s.active())
+    s.add_wheel_impulse(400.0)
+    assert(s.step(0.0, true) == 300.0 && !s.active())
+}
+
+@test("Resisted visual position and spring return")
+fn bounce() -> void {
+    assert(rubber_band_offset(-100.0, 100.0) == -50.0)
+    assert(rubber_band_offset(100000.0, 100.0) < 100.0)
+    let mut s = ScrollMotionState { offset: 0.0, min_offset: 0.0, max_offset: 200.0, dimension: 100.0, physics: DecayPhysics {} }
+    s.release(300.0, 40.0)
+    assert(s.content_offset() == 200.0 && s.offset == 250.0 && s.velocity == 10.0)
+    let mid = s.step(50.0, false)
+    assert(mid > 200.0 && mid < 250.0)
+    assert(s.step(2000.0, false) == 200.0 && !s.active())
+    s.release(-80.0, 0.0)
+    assert(s.step(0.0, true) == 0.0)
+}
+
+@test("Active frame timing, missed periods, slow motion and idle waits")
+fn clock_driver() -> void {
+    let mut d = MotionClockDriver { refresh_hz: 120 }
+    assert(d.next_wait_timeout_ms(60000) == 60000)
+    assert(d.step(5000.0) == 0.0 && d.frames_stepped == 0)
+    d.active_count = 1
+    assert(d.next_wait_timeout_ms(60000) == 8)
+    assert(d.step(100.0) == 50.0 && d.dropped_frames == 11)
+    d.refresh_hz = 240
+    d.slow_mo_scale = 0.25
+    assert(d.next_wait_timeout_ms(60000) == 4)
+    assert(d.step(100.0) == 12.5 && d.dropped_frames == 34)
+    assert(d.step(4.0) == 1.0 && d.frames_stepped == 3)
+    d.reduce_motion = true
+    assert(d.step(25.0) == 0.0 && d.active_count == 0)
+    assert(d.next_wait_timeout_ms(999) == 999 && d.idle_sleep_polls == 2)
+}
+
+@test("Interaction priority and linear-light premultiplied RGBA")
+fn colors() -> void {
+    let palette = StateColorSet { normal: 0x000000ff, hover: 0xffffffff, pressed: 3, focused: 4, selected: 5, disabled: 6 }
+    let sizes = StateFloatSet { normal: 1.0, hover: 2.0, pressed: 3.0, focused: 4.0, selected: 5.0, disabled: 6.0 }
+    let mut f = InteractionFlags { selected: true }
+    assert(palette.resolve(f) == 5)
+    f.focused = true
+    assert(sizes.resolve(f) == 4.0)
+    f.hovered = true
+    let white = palette.resolve(f)
+    assert(white == 0xffffffff)
+    f.pressed = true
+    assert(palette.resolve(f) == 3)
+    f.disabled = true
+    assert(sizes.resolve(f) == 6.0 && palette.resolve(f) == 6)
+    assert(lerp_rgba_linear(palette.normal, white, 0.5) == 0xbcbcbcff)
+    assert(lerp_rgba_linear(0xff000000, 0x0000ffff, 0.5) == 0x0000ff80)
+    let mut c = AnimatedColor.new(palette.normal)
+    let linear = MotionPolicy.Linear(100)
+    c.set_target(white, 0, linear, false)
+    c.set_target(palette.normal, 50, linear, false)
+    assert(c.value == 0xbcbcbcff)
+    let mid = c.sample(60, false)
+    c.set_target(white, 60, linear, false)
+    assert(c.value == mid && mid < 0xbcbcbcff)
+    assert(c.sample(61, true) == white && !c.active())
+}
+
+@test("Spring momentum, stale timestamps and instant convergence")
+fn scalar() -> void {
+    let mut a = AnimatedFloat.new(0.0)
+    let spring = MotionPolicy.Spring(200.0, 22.0)
+    a.set_target(10.0, 0, spring, false)
+    let x = a.sample(40, false)
+    let v = a.velocity
+    a.set_target(0.0, 40, spring, false)
+    assert(x > 0.0 && v > 0.0 && a.value == x && a.velocity == v)
+    a.set_target(20.0, 39, spring, false)
+    assert(a.target == 0.0)
+    assert(a.sample(40, true) == 0.0 && !a.active)
+}
+
+@test("Exit removes hits immediately and unmount is generation guarded")
+fn presence() -> void {
+    let mut p = ExitPresenceTracker.new()
+    let _ = p.set_open(true, tx(0))
+    p.sample(100, false)
+    assert(p.opacity == 1.0 && p.pointer_enabled)
+    let stale = p.set_open(false, tx(100))
+    assert(!p.pointer_enabled && !p.ready_to_unmount)
+    let _ = p.set_open(true, tx(150))
+    assert(p.opacity == 0.5 && p.pointer_enabled && p.scale == 0.99)
+    p.sample(250, false)
+    assert(!p.take_unmount(stale) && p.opacity == 1.0)
+    let close = p.set_open(false, tx(250))
+    p.sample(349, false)
+    assert(!p.ready_to_unmount && !p.pointer_enabled)
+    p.sample(350, false)
+    assert(p.opacity == 0.0 && p.ready_to_unmount)
+    assert(!p.take_unmount(stale))
+    assert(p.take_unmount(close))
+    assert(!p.take_unmount(close))
+}
+
+@test("Keyed FLIP rebases during interruption and opts out above limit")
+fn reorder() -> void {
+    let mut list = LayoutReorderAnimator.new(2)
+    let mut rows = Vec[LayoutItem].new()
+    rows.push(LayoutItem { item_id: 7, x: 0.0, y: 0.0 })
+    rows.push(LayoutItem { item_id: 9, x: 0.0, y: 20.0 })
+    assert(list.update(rows.as_slice(), tx(0)))
+    rows.as_mut_slice()[0].item_id = 9
+    rows.as_mut_slice()[1].item_id = 7
+    assert(list.update(rows.as_slice(), tx(10)))
+    assert(list.offset(7).y == -20.0 && list.offset(9).y == 20.0)
+    assert(list.sample(60, false))
+    assert(list.offset(7).y == -10.0)
+    rows.as_mut_slice()[0].item_id = 8
+    rows.as_mut_slice()[1].y = 40.0
+    assert(list.update(rows.as_slice(), tx(60)))
+    assert(list.offset(7).y == -30.0 && list.offset(8).y == 0.0 && list.offset(9).y == 0.0)
+    assert(!list.sample(160, false) && list.offset(7).y == 0.0)
+    rows.push(LayoutItem { item_id: 9, x: 10.0, y: 20.0 })
+    assert(!list.update(rows.as_slice(), tx(170)))
+    assert(!list.sample(180, false))
+}
+
+@test("Matched pill reverses between samples")
+fn indicator() -> void {
+    let a = SurfaceRect { x: 0.0, y: 2.0, w: 40.0, h: 8.0 }
+    let b = SurfaceRect { x: 80.0, y: 6.0, w: 60.0, h: 12.0 }
+    let mut pill = MatchedGeometryTracker.new(a)
+    pill.set_target(b, tx(0))
+    pill.set_target(a, tx(50))
+    let mid = pill.sample(50, false)
+    assert(mid.x == 40.0 && mid.y == 4.0 && mid.w == 50.0 && mid.h == 10.0)
+    assert(pill.sample(100, false).x == 20.0)
+    assert(pill.sample(150, false).x == 0.0 && !pill.active())
+}
+
+@test("Delayed shimmer wraps and progress catches up monotonically")
+fn micro() -> void {
+    let pulse = ShimmerPulse { start_ms: 100, period_ms: 1000 }
+    assert(!pulse.active(249, false))
+    assert(pulse.phase(750, false) == 0.5 && pulse.phase(1250, false) == 0.0)
+    assert(!pulse.active(750, true) && pulse.phase(750, true) == 0.0)
+    let mut p = SmoothProgress.new()
+    p.set_target(0.8, 0, false)
+    let mid = p.sample(60, false)
+    assert(mid > 0.39 && mid < 0.41)
+    p.set_target(0.2, 60, false)
+    assert(p.sample(120, false) == 0.8)
+    p.set_target(1.0, 121, false)
+    assert(p.sample(121, false) == 1.0 && !p.active())
+}
+
+@test("Reverse wheel takes over during overscroll without losing distance")
+fn reverse_wheel() -> void {
+    let mut s = ScrollMotionState { offset: 0.0, min_offset: 0.0, max_offset: 200.0, dimension: 100.0, physics: DecayPhysics {} }
+    s.release(300.0, 50.0)
+    s.add_wheel_impulse(-30.0)
+    assert(s.offset == 250.0)
+    let x = s.step(10.0, false)
+    assert(x < 250.0 && x > 240.0)
+    let end = s.step(5000.0, false)
+    assert(end > 169.99 && end < 170.01 && !s.active())
+}
+
+@test("Reduced motion completes exiting and in-flight geometry on the same tick")
+fn reduced() -> void {
+    let mut p = ExitPresenceTracker.new()
+    let _ = p.set_open(true, tx(0))
+    p.sample(100, false)
+    let close = p.set_open(false, tx(100))
+    p.sample(100, true)
+    assert(!p.pointer_enabled && p.take_unmount(close))
+    let a = SurfaceRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    let b = SurfaceRect { x: 80.0, y: 6.0, w: 60.0, h: 12.0 }
+    let mut pill = MatchedGeometryTracker.new(a)
+    pill.set_target(b, tx(100))
+    assert(pill.sample(100, true).x == 80.0 && !pill.active())
+}

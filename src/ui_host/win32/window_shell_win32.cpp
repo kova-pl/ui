@@ -32,6 +32,7 @@
 #pragma comment(lib, "d3d11")
 #pragma comment(lib, "dcomp")
 #pragma comment(lib, "dwmapi")
+#pragma comment(lib, "advapi32")
 #pragma comment(lib, "imm32")
 #pragma comment(lib, "shell32")
 #endif
@@ -362,6 +363,16 @@ struct kova_win_shell {
     LRESULT dispatch(UINT msg, WPARAM wp, LPARAM lp) {
         kova_win_event_c_t e{};
         switch (msg) {
+        case WM_SETTINGCHANGE:
+            if (wp != SPI_SETCLIENTAREAANIMATION && wp != SPI_GETCLIENTAREAANIMATION &&
+                wp != SPI_SETHIGHCONTRAST && wp != SPI_GETHIGHCONTRAST &&
+                (!lp || _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet"))) break;
+            [[fallthrough]];
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            if (std::none_of(queue.begin(), queue.end(), [](const auto& item) {
+                    return item.kind == KOVA_WIN_EV_THEME_CHANGE;
+                })) push({KOVA_WIN_EV_THEME_CHANGE});
+            return 0;
         case WM_DROPFILES: {
             struct Drop {
                 HDROP handle;
@@ -552,6 +563,43 @@ struct kova_win_shell {
 };
 
 bool kova_win_supported() { return true; }
+
+bool kova_win_system_dark_mode() {
+    DWORD light = 1, size = sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+        LR"(Software\Microsoft\Windows\CurrentVersion\Themes\Personalize)",
+        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) == ERROR_SUCCESS && !light;
+}
+
+bool kova_win_system_reduced_motion() {
+    BOOL animate = TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && !animate;
+}
+
+uint32_t kova_win_system_accent_rgba() {
+    DWORD argb;
+    BOOL opaque;
+    return SUCCEEDED(DwmGetColorizationColor(&argb, &opaque)) ? (argb << 8) | 255u : 0x3B82F6FFu;
+}
+
+uint32_t kova_win_refresh_rate_hz(kova_win_shell_t* win) {
+    if (!win || !win->hwnd) return 60;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST), &info) &&
+        EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+        return mode.dmDisplayFrequency;
+    return 60;
+}
+
+bool kova_win_wait_vblank(kova_win_shell_t* win) {
+    BOOL enabled = FALSE;
+    return win && win->hwnd && !IsIconic(win->hwnd) &&
+           SUCCEEDED(DwmIsCompositionEnabled(&enabled)) && enabled && SUCCEEDED(DwmFlush());
+}
+
 bool kova_win_uses_kova_ui_host() { return false; }
 
 kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, uint32_t h) try {

@@ -1,0 +1,313 @@
+//! Screen-space decoration, semantic colors and grapheme-budgeted labels.
+package x.ui.kit.visual_craft
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.math.{FloatMath}
+import std.text.{byte_len, byte_slice}
+import x.ui.{SurfaceRect, segment_graphemes}
+import x.ui.kit.tokens.{composite_fg_over_bg_rgba8, wcag_contrast_ratio as contrast}
+import x.ui.math_util.{clamp01_f32, is_finite_f32, max_f32, min_f32}
+import x.ui.paint.{
+    BoxShadow, Brush, GradientStop, GradientStopList, Paint, PaintError, PaintStyle,
+    Painter, Path, PathBuilder, PathFillRule, RRect,
+}
+
+fn scale_or_one(s: f32) -> f32 {
+    return if is_finite_f32(s) && s > 0.0 { s } else { 1.0 }
+}
+
+fn nearest(v: f32) -> f32 { return (v + 0.5).floor() }
+
+// Width in DIP. Pass 1 / scale for a single device pixel at every DPI.
+pub fn snap_hairline_width(logical_w: f32, dpi_scale: f32) -> f32 {
+    let s = scale_or_one(dpi_scale)
+    return max_f32(1.0, nearest(logical_w * s)) / s
+}
+
+// stroke_px is already in physical pixels.
+pub fn snap_stroke_coord(logical_pos: f32, stroke_px: f32, dpi_scale: f32) -> f32 {
+    let s = scale_or_one(dpi_scale)
+    let w = max_f32(1.0, nearest(stroke_px))
+    let pos = logical_pos * s
+    if w > (w * 0.5).floor() * 2.0 { return (pos.floor() + 0.5) / s }
+    return nearest(pos) / s
+}
+
+pub fn snap_rect_px(rect: SurfaceRect, dpi_scale: f32) -> SurfaceRect {
+    let s = scale_or_one(dpi_scale)
+    let x = nearest(rect.x * s)
+    let y = nearest(rect.y * s)
+    return SurfaceRect {
+        x: x / s, y: y / s,
+        w: (nearest((rect.x + rect.w) * s) - x) / s,
+        h: (nearest((rect.y + rect.h) * s) - y) / s,
+    }
+}
+
+pub fn concentric_inner_radius(outer_r: f32, inset: f32) -> f32 {
+    return max_f32(0.0, outer_r - max_f32(0.0, inset))
+}
+
+pub enum ElevationLevel { Flat, Card, Popover, Modal, FloatingPill }
+
+pub fn paint_elevation_surface(mut p: Painter, rect: SurfaceRect, radius: f32,
+    level: ElevationLevel, is_dark: bool, bg_rgba: u32, border_rgba: u32, dpi_scale: f32) -> void {
+    let r = snap_rect_px(rect, dpi_scale)
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let px: f32 = 1.0 / scale_or_one(dpi_scale)
+    let shape = RRect.uniform(r, radius).normalized()
+    let lift: f32 = match level {
+        .Flat => 0.0, .Card => 0.5, .Popover => 1.0, .Modal => 1.5, .FloatingPill => 0.75,
+    }
+    // A translucent surface cannot hide the shadow interior on this backend.
+    if lift > 0.0 && (bg_rgba & 255) == 255 {
+        p.draw_shadow(shape, BoxShadow { offset_y: 8.0 * lift, blur_radius: 24.0 * lift,
+            rgba8: if is_dark { 0x00000052 } else { 0x0000001a } })
+        p.draw_shadow(shape, BoxShadow { offset_y: 1.0, blur_radius: 3.0,
+            rgba8: if is_dark { 0x00000042 } else { 0x00000014 } })
+    }
+    p.draw_rrect(shape, Paint.fill(bg_rgba))
+    let pad = max_f32(px, shape.radii.top_left)
+    if r.w > pad * 2.0 && r.h >= px * 3.0 {
+        p.draw_rect(SurfaceRect { x: r.x + pad, y: r.y + px, w: r.w - pad * 2.0, h: px },
+            Paint.fill(if is_dark { 0xffffff1a } else { 0xffffff66 }))
+    }
+    p.draw_rrect(shape, Paint.stroke_inside(border_rgba, px))
+}
+
+pub fn paint_gradient_border(mut p: Painter, rect: SurfaceRect, radius: f32,
+    top_rgba: u32, bottom_rgba: u32, stroke_w: f32, dpi_scale: f32) -> void {
+    let r = snap_rect_px(rect, dpi_scale)
+    if r.w <= 0.0 || r.h <= 0.0 || stroke_w <= 0.0 { return }
+    let stops = [GradientStop { offset: 0.0, rgba8: top_rgba }, GradientStop { offset: 1.0, rgba8: bottom_rgba }]
+    p.draw_rrect(RRect.uniform(r, radius), Paint {
+        brush: Brush.LinearGradient { x0: r.x, y0: r.y, x1: r.x, y1: r.y + r.h,
+            stops: GradientStopList.from_slice(stops[0..2]) },
+        style: PaintStyle.Stroke, stroke_width: snap_hairline_width(stroke_w, dpi_scale),
+    })
+}
+
+// Rotate the normalized corner using incoming unit tangent (u,v) and its
+// clockwise normal (-v,u). Collinear controls give zero curvature at the
+// straight edges. Mirrored handles meet at the superellipse diagonal.
+fn corner(mut b: PathBuilder, x: f32, y: f32, u: f32, v: f32, r: f32, t: f32) -> void {
+    let d = r * (0.29289322 - 0.13378964 * t)
+    let q = r * (0.19 - 0.06 * t)
+    let a = r - 4.0 * q
+    let mx = x + u * (r - d) - v * d
+    let my = y + v * (r - d) + u * d
+    let ex = x + (u - v) * r
+    let ey = y + (v + u) * r
+    b.line_to(x, y)
+    b.cubic_to(x + u * a, y + v * a, mx - (u - v) * q, my - (u + v) * q, mx, my)
+    b.cubic_to(mx + (u - v) * q, my + (u + v) * q, ex + v * a, ey - u * a, ex, ey)
+}
+
+pub fn build_squircle_path(rect: SurfaceRect, radius: f32, smoothness: f32) -> Result[Path, PaintError] {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return Err(PaintError.InvalidGeometry) }
+    let mut b = PathBuilder.create()?
+    let r = min_f32(max_f32(0.0, radius), min_f32(rect.w, rect.h) * 0.5)
+    if r < 1.0 {
+        b.add_rrect(RRect.uniform(rect, r))
+    } else {
+        let t = clamp01_f32(smoothness)
+        let right = rect.x + rect.w
+        let bottom = rect.y + rect.h
+        b.move_to(rect.x + r, rect.y)
+        corner(mut b, right - r, rect.y, 1.0, 0.0, r, t)
+        corner(mut b, right, bottom - r, 0.0, 1.0, r, t)
+        corner(mut b, rect.x + r, bottom, -1.0, 0.0, r, t)
+        corner(mut b, rect.x, rect.y + r, 0.0, -1.0, r, t)
+        b.close()
+    }
+    return b.build(PathFillRule.NonZero)
+}
+
+pub fn paint_squircle(mut p: Painter, rect: SurfaceRect, radius: f32, smoothness: f32, paint: Paint) -> void {
+    let path = build_squircle_path(rect, radius, smoothness) catch { return }
+    p.draw_path(path, paint)
+}
+
+// Convert only the selected cluster boundaries back to UTF-8 byte offsets.
+fn boundary(parts: Vec[String], count: i64) -> i64 {
+    let mut i: i64 = 0
+    let mut n: i64 = 0
+    while i < count {
+        n = n + byte_len(parts.index_get(i))
+        i = i + 1
+    }
+    return n
+}
+
+pub fn truncate_text_end(text: String, max_chars: i64) -> String {
+    if max_chars <= 0 { return "" }
+    if byte_len(text) <= max_chars { return text }
+    let parts = segment_graphemes(text)
+    if parts.len() <= max_chars { return text }
+    return byte_slice(text, 0, boundary(parts, max_chars - 1)) + "…"
+}
+
+fn separator(s: String) -> bool { return s == "/" || s == "\\" }
+
+fn next_component(parts: Vec[String], start: i64) -> i64 {
+    let mut i = start
+    while i < parts.len() {
+        if separator(parts.index_get(i)) { return i + 1 }
+        i = i + 1
+    }
+    return parts.len()
+}
+
+pub fn truncate_path_middle(path: String, max_chars: i64) -> String {
+    if max_chars <= 0 { return "" }
+    if byte_len(path) <= max_chars { return path }
+    let parts = segment_graphemes(path)
+    let n = parts.len()
+    if n <= max_chars { return path }
+    let mut tail = n - 1
+    while tail > 0 && !separator(parts.index_get(tail)) { tail = tail - 1 }
+    let mut root: i64 = 0
+    if separator(parts.index_get(0)) {
+        root = 1
+        if separator(parts.index_get(1)) {
+            root = next_component(parts, next_component(parts, 2))
+        }
+    } else if n >= 3 && parts.index_get(1) == ":" && separator(parts.index_get(2)) {
+        root = 3
+    }
+    // Prefer complete components, then a compact mark, then the filename alone.
+    let room = max_chars - (n - tail)
+    if room == root && root > 0 && tail >= root {
+        return byte_slice(path, 0, boundary(parts, root)) + "…" + byte_slice(path, boundary(parts, tail + 1), byte_len(path))
+    }
+    if room <= root || tail == 0 {
+        if n - tail - 1 == max_chars && separator(parts.index_get(tail)) {
+            return byte_slice(path, boundary(parts, tail + 1), byte_len(path))
+        }
+        return "…" + byte_slice(path, boundary(parts, n - max_chars + 1), byte_len(path))
+    }
+    let mark: i64 = if room < root + 3 { 1 } else { 3 }
+    let dots = if mark == 1 { "…" } else { "..." }
+    let mut head = root
+    let first = next_component(parts, root)
+    if first + mark <= room { head = first }
+    let mut i = tail - 1
+    while i >= 0 && head + mark + n - i <= max_chars {
+        if separator(parts.index_get(i)) { tail = i }
+        i = i - 1
+    }
+    return byte_slice(path, 0, boundary(parts, head)) + dots + byte_slice(path, boundary(parts, tail), byte_len(path))
+}
+
+fn decimal_column(tenths: u64, negative: bool, width: i64) -> String {
+    let mut s = fmt_u64(tenths / 10) + "." + fmt_u64(tenths % 10)
+    if negative { s = "-" + s }
+    if byte_len(s) < width { return byte_slice("      ", 0, width - byte_len(s)) + s }
+    return s
+}
+
+// Reserve the sign through -100.0%. Larger magnitudes expand without clipping.
+pub fn format_tabular_pct(value_tenths: i64) -> String {
+    if value_tenths < 0 {
+        return decimal_column(builtin.to[u64](-(value_tenths + 1)) + 1, true, 6) + "%"
+    }
+    return decimal_column(builtin.to[u64](value_tenths), false, 6) + "%"
+}
+
+pub fn format_tabular_rate(bytes_per_sec: u64) -> String {
+    let units = ["  B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s", "EiB/s"]
+    let mut idx: i64 = 0
+    let mut divisor: u64 = 1
+    while idx < 6 && bytes_per_sec / divisor >= 1024 {
+        divisor = divisor * 1024
+        idx = idx + 1
+    }
+    let mut tenths = (bytes_per_sec / divisor) * 10 + ((bytes_per_sec % divisor) * 10 + divisor / 2) / divisor
+    if tenths == 10240 && idx < 6 {
+        idx = idx + 1
+        tenths = 10
+    }
+    return decimal_column(tenths, false, 6) + " " + units[idx]
+}
+
+pub struct SurfaceScale {
+    pub base: u32,
+    pub raised: u32,
+    pub overlay: u32,
+    pub floating: u32,
+    pub border_subtle: u32,
+    pub border_strong: u32,
+    pub highlight_top: u32,
+}
+
+pub struct SemanticTriad {
+    pub soft_bg: u32,
+    pub border: u32,
+    pub fg: u32,
+}
+
+pub enum DensityProfile { Compact, Comfortable, Spacious }
+
+impl DensityProfile {
+    pub fn row_height(self) -> f32 {
+        return match self { .Compact => 28.0, .Comfortable => 36.0, .Spacious => 44.0 }
+    }
+    pub fn padding_x(self) -> f32 { return (self.row_height() - 12.0) * 0.5 }
+    pub fn padding_y(self) -> f32 { return (self.row_height() - 20.0) * 0.5 }
+    pub fn radius(self) -> f32 { return self.padding_x() * 0.5 }
+}
+
+pub fn wcag_contrast_ratio(fg_rgba: u32, bg_rgba: u32) -> f32 {
+    return builtin.lossy_to[f32](contrast(fg_rgba, bg_rgba))
+}
+
+// For unattainable thresholds return the higher-contrast endpoint.
+pub fn ensure_readable_fg(bg_rgba: u32, preferred_fg: u32, min_ratio: f32) -> u32 {
+    if wcag_contrast_ratio(preferred_fg, bg_rgba) >= min_ratio { return preferred_fg }
+    if contrast(0xffffffff, bg_rgba) > contrast(0x000000ff, bg_rgba) { return 0xffffffff }
+    return 0x000000ff
+}
+
+fn triad(base: u32, hue: u32) -> SemanticTriad {
+    let soft = composite_fg_over_bg_rgba8((hue & 0xffffff00) | 32, base)
+    return SemanticTriad { soft_bg: soft, border: ensure_readable_fg(base, hue, 3.0),
+        fg: ensure_readable_fg(soft, hue, 4.5) }
+}
+
+pub struct DesignTokensV2 {
+    pub surface: SurfaceScale,
+    pub text: u32,
+    pub accent: SemanticTriad,
+    pub info: SemanticTriad,
+    pub success: SemanticTriad,
+    pub warning: SemanticTriad,
+    pub danger: SemanticTriad,
+    pub blur_enabled: bool,
+}
+
+impl DesignTokensV2 {
+    pub fn dark(accent_rgba: u32) -> DesignTokensV2 {
+        let s = SurfaceScale { base: 0x141416ff, raised: 0x1d1d20ff, overlay: 0x252529ff,
+            floating: 0x303036ff, border_subtle: 0x35353aff, border_strong: 0x595960ff, highlight_top: 0xffffff1a }
+        return DesignTokensV2 { surface: s, text: 0xf4f4f5ff, blur_enabled: true,
+            accent: triad(s.base, accent_rgba), info: triad(s.base, 0x93c5fdff),
+            success: triad(s.base, 0x6ee7b7ff), warning: triad(s.base, 0xfcd34dff), danger: triad(s.base, 0xfda4afff) }
+    }
+
+    pub fn light(accent_rgba: u32) -> DesignTokensV2 {
+        let s = SurfaceScale { base: 0xf4f4f5ff, raised: 0xfafafaff, overlay: 0xffffffff,
+            floating: 0xffffffff, border_subtle: 0xe4e4e7ff, border_strong: 0xa1a1aaff, highlight_top: 0xffffff66 }
+        return DesignTokensV2 { surface: s, text: 0x18181bff, blur_enabled: true,
+            accent: triad(s.base, accent_rgba), info: triad(s.base, 0x1e40afff),
+            success: triad(s.base, 0x065f46ff), warning: triad(s.base, 0x92400eff), danger: triad(s.base, 0x9f1239ff) }
+    }
+
+    pub fn high_contrast() -> DesignTokensV2 {
+        let s = SurfaceScale { base: 0x000000ff, raised: 0x000000ff, overlay: 0x000000ff,
+            floating: 0x000000ff, border_subtle: 0xffffffff, border_strong: 0xffffffff, highlight_top: 0 }
+        return DesignTokensV2 { surface: s, text: 0xffffffff, blur_enabled: false,
+            accent: triad(s.base, 0xffff00ff), info: triad(s.base, 0x00ffffff),
+            success: triad(s.base, 0x80ff80ff), warning: triad(s.base, 0xffcf70ff), danger: triad(s.base, 0xff9090ff) }
+    }
+}

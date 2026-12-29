@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--clipboard")) return test_clipboard();
 #endif
     static_assert(sizeof(kova_win_event_c_t) == 152);
+    static_assert(KOVA_WIN_EV_THEME_CHANGE == 13);
     uint8_t a[] = {1, 2, 3, 4, 0, 5, 6, 7, 8};
     kova_win_rgba_to_bgra_rows(a, 5, a, 5, 1, 2);
     CHECK(a[0] == 3 && a[2] == 1 && a[4] == 0 && a[5] == 7 && a[8] == 8);
@@ -98,6 +99,14 @@ int main(int argc, char** argv) {
     CHECK(kova_win_supported());
     auto s = kova_win_create(nullptr, 0, w, h);
     CHECK(s);
+    const auto hz = kova_win_refresh_rate_hz(s);
+    const auto accent = kova_win_system_accent_rgba();
+    const bool dark = kova_win_system_dark_mode(), reduced = kova_win_system_reduced_motion();
+    CHECK(hz >= 30 && kova_win_refresh_rate_hz(nullptr) == 60);
+    CHECK((accent & 255) == 255 && !kova_win_wait_vblank(nullptr));
+    CHECK(dark == kova_win_system_dark_mode() && reduced == kova_win_system_reduced_motion());
+    std::printf("dark=%d reduced=%d accent=%08x hz=%u wait=%d\n",
+                dark, reduced, accent, hz, kova_win_wait_vblank(s));
     const uint8_t title[] = "Kova Window Shell Test";
     kova_win_set_title(s, title, sizeof(title)-1);
     uint32_t cw = 0, ch = 0;
@@ -134,6 +143,21 @@ int main(int argc, char** argv) {
     HWND hwnd = FindWindowW(L"Kova.WindowShell", L"Kova Window Shell Test");
     CHECK(hwnd && IsWindowVisible(hwnd) && cw == w && ch == h);
     CHECK(!kova_win_uses_kova_ui_host());
+    BOOL animate;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0)) CHECK(reduced == !animate);
+    while (kova_win_poll_event(s, &queued)) {}
+    SendMessageW(hwnd, WM_SETTINGCHANGE, 0, 0);
+    CHECK(!kova_win_poll_event(s, &queued));
+    SendMessageW(hwnd, WM_SETTINGCHANGE, 0, LPARAM(L"ImmersiveColorSet"));
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0);
+    SendMessageW(hwnd, WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
+    CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_THEME_CHANGE);
+    CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_MOUSE_MOVE);
+    CHECK(!kova_win_poll_event(s, &queued));
+    for (auto action : {SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, 0}) {
+        SendMessageW(hwnd, action ? WM_SETTINGCHANGE : WM_DWMCOLORIZATIONCOLORCHANGED, action, 0);
+        CHECK(kova_win_poll_event(s, &queued) && queued.kind == KOVA_WIN_EV_THEME_CHANGE);
+    }
     CHECK(!kova_win_begin_file_drag(s, nullptr, 0, false));
     const int ids[] = {32512, 32649, 32513, 32644, 32645, 32646, 32648};
     for (unsigned i = 0; i < std::size(ids); ++i) {

@@ -38,6 +38,10 @@ pub const OP_DRAW_PARAGRAPH_SPAN: u32 = 27
 pub const OP_DRAW_BITMAP: u32 = 28
 pub const OP_PUSH_LINEAR_MASK: u32 = 29
 pub const OP_POP_MASK: u32 = 30
+// 31 reserved. Extension payloads follow the fixed (animatable) f32 arguments.
+pub const OP_BACKDROP_BLUR: u32 = 32
+pub const OP_INNER_SHADOW: u32 = 33
+pub const OP_CONIC_GRADIENT: u32 = 34
 
 /// Header flag (`bits 24..31`) marking symbolic `ColorToken` slot IDs in color opcodes
 /// (`OP_FILL_COLOR` argc=1, `OP_STROKE_COLOR` argc=1, `OP_COLOR_STOP` argc=2, `OP_SHADOW` argc=4)
@@ -141,6 +145,9 @@ pub fn tape_has_color_token_flag(flags: u32) -> bool {
 @no_alloc
 @no_suspend
 pub fn tape_valid_op_argc(op: u32, argc: u32, flags: u32) -> bool {
+    if op == OP_BACKDROP_BLUR { return flags == 0 && argc == 6 }
+    if op == OP_INNER_SHADOW { return flags == 0 && argc == 7 }
+    if op == OP_CONIC_GRADIENT { return flags == 0 && argc == 3 }
     let is_color_token = tape_has_color_token_flag(flags)
     if is_color_token && op != OP_FILL_COLOR && op != OP_STROKE_COLOR && op != OP_COLOR_STOP && op != OP_SHADOW {
         return false
@@ -171,6 +178,68 @@ pub fn tape_valid_op_argc(op: u32, argc: u32, flags: u32) -> bool {
         return argc == 3
     }
     return false
+}
+
+@no_alloc
+@no_suspend
+fn valid_material_rect(rect: TapeRect, radius: f32, sigma: f32) -> bool {
+    return tape_is_finite_f32(rect.x) && tape_is_finite_f32(rect.y) &&
+        rect.w >= 0.0 && rect.h >= 0.0 && tape_is_finite_f32(rect.x + rect.w) &&
+        tape_is_finite_f32(rect.y + rect.h) && radius >= 0.0 && tape_is_finite_f32(radius) &&
+        sigma >= 0.0 && sigma <= 250.0
+}
+
+pub struct TapeConicStop {
+    pub offset: f32,
+    pub rgba: u32,
+}
+
+@io
+pub fn tape_emit_backdrop_blur(mut buf: Bytes, rect: TapeRect, radius_px: f32, blur_sigma: f32, tint_rgba: u32) -> Result[void, TapeError] {
+    if !valid_material_rect(rect, radius_px, blur_sigma) { return Err(TapeError.InvalidTape) }
+    let args: [6]u64 = [encode_literal_word(rect.x), encode_literal_word(rect.y),
+        encode_literal_word(rect.w), encode_literal_word(rect.h), encode_literal_word(radius_px), encode_literal_word(blur_sigma)]
+    tape_emit_op(mut buf, OP_BACKDROP_BLUR, args[0..6])?
+    return tape_push_u32(mut buf, tint_rgba)
+}
+
+@io
+pub fn tape_emit_inner_shadow(mut buf: Bytes, rect: TapeRect, radius_px: f32, dx: f32, dy: f32, blur_sigma: f32, color_rgba: u32) -> Result[void, TapeError] {
+    if !valid_material_rect(rect, radius_px, blur_sigma) || !tape_is_finite_f32(dx) || !tape_is_finite_f32(dy) {
+        return Err(TapeError.InvalidTape)
+    }
+    let args: [7]u64 = [encode_literal_word(rect.x), encode_literal_word(rect.y),
+        encode_literal_word(rect.w), encode_literal_word(rect.h), encode_literal_word(radius_px),
+        encode_literal_word(dx), encode_literal_word(dy)]
+    tape_emit_op(mut buf, OP_INNER_SHADOW, args[0..7])?
+    tape_push_u32(mut buf, builtin.bitcast[u32](blur_sigma))?
+    return tape_push_u32(mut buf, color_rgba)
+}
+
+@io
+pub fn tape_emit_conic_gradient(mut buf: Bytes, cx: f32, cy: f32, start_angle_rad: f32, stops: []TapeConicStop) -> Result[void, TapeError] {
+    if stops.len() < 2 || stops.len() > 4294967295 || !tape_is_finite_f32(cx) ||
+        !tape_is_finite_f32(cy) || !tape_is_finite_f32(start_angle_rad) {
+        return Err(TapeError.InvalidTape)
+    }
+    let mut i: i64 = 0
+    let mut last: f32 = 0.0
+    while i < stops.len() {
+        let t = stops[i].offset
+        if !(t >= last && t <= 1.0) { return Err(TapeError.InvalidTape) }
+        last = t
+        i = i + 1
+    }
+    let args: [3]u64 = [encode_literal_word(cx), encode_literal_word(cy), encode_literal_word(start_angle_rad)]
+    tape_emit_op(mut buf, OP_CONIC_GRADIENT, args[0..3])?
+    tape_push_u32(mut buf, builtin.lossy_to[u32](stops.len()))?
+    i = 0
+    while i < stops.len() {
+        tape_push_u32(mut buf, builtin.bitcast[u32](stops[i].offset))?
+        tape_push_u32(mut buf, stops[i].rgba)?
+        i = i + 1
+    }
+    return Ok(void)
 }
 
 @io
@@ -577,6 +646,25 @@ fn tape_var_payload_total_len(s: []u8, pos: i64, opcode: u32) -> Result[i64, Tap
     let n = s.len()
     if pos < 0 || pos > n { return Err(TapeError.InvalidTape) }
     let rem_all = n - pos
+    if opcode == OP_BACKDROP_BLUR { return Ok(4) }
+    if opcode == OP_INNER_SHADOW {
+        let sigma = builtin.bitcast[f32](tape_read_u32_slice(s, pos)?)
+        if !(sigma >= 0.0 && sigma <= 250.0) { return Err(TapeError.InvalidTape) }
+        return Ok(8)
+    }
+    if opcode == OP_CONIC_GRADIENT {
+        let count = builtin.to[i64](tape_read_u32_slice(s, pos)?)
+        if count < 2 || count > (rem_all - 4) / 8 { return Err(TapeError.InvalidTape) }
+        let mut i: i64 = 0
+        let mut last: f32 = 0.0
+        while i < count {
+            let t = builtin.bitcast[f32](tape_read_u32_slice(s, pos + 4 + i * 8)?)
+            if !(t >= last && t <= 1.0) { return Err(TapeError.InvalidTape) }
+            last = t
+            i = i + 1
+        }
+        return Ok(4 + count * 8)
+    }
     if opcode == OP_DRAW_TEXT {
         if rem_all < 8 { return Err(TapeError.InvalidTape) }
         let tlen = builtin.to[i64](tape_read_u32_slice(s, pos)?)
@@ -641,7 +729,8 @@ impl TapeReader {
             anim_mask: (hdr >> 16) & 255,
             args: [0, 0, 0, 0, 0, 0, 0],
         }
-        if op.argc > 7 {
+        if op.argc > 7 || (op.opcode >= OP_BACKDROP_BLUR && op.opcode <= OP_CONIC_GRADIENT &&
+            (!tape_valid_op_argc(op.opcode, op.argc, op.flags) || (op.anim_mask >> op.argc) != 0)) {
             self.pos = n
             return None
         }

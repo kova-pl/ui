@@ -39,8 +39,52 @@ kova_win_clipboard_copy            kova_win_clipboard_paste
 kova_win_monotonic_ms              kova_win_monotonic_ns
 kova_win_sleep_ms                  kova_win_wake
 kova_win_set_appearance            kova_win_set_backdrop
-kova_win_poll_dropped_file
+kova_win_poll_dropped_file         kova_win_system_dark_mode
+kova_win_system_reduced_motion     kova_win_system_accent_rgba
+kova_win_refresh_rate_hz           kova_win_wait_vblank
 ```
+
+### Live preferences and frame timing
+
+The v1 event remains 152 bytes. Read `system_dark_mode()`, `system_reduced_motion()`
+and `system_accent_rgba()` at startup and again on `WIN_EV_THEME_CHANGE` (13).
+A window queues at most one such notification until it is consumed. The event
+has no payload. Apply the values together and honor explicit app overrides.
+Windows reads AppsUseLightTheme, client area animation and DWM colorization.
+The accent is opaque 0xRRGGBBFF with fallback 0x3B82F6FF. A high contrast
+notification also invalidates the snapshot. Use the desktop accessibility
+settings for the high contrast value itself.
+
+Query `refresh_rate_hz(win)` again after moving between screens. It returns
+the Windows display mode or the macOS screen maximum (fallback 60 Hz).
+Use `wait_vblank(win)` only for active, otherwise unpaced frames. It requests
+a compositor wait via DwmFlush or a one-shot macOS 14+ display link. On false,
+use a timed event wait until the next deadline. A successful wait does not
+measure physical scanout. Avoid adding it to the synchronized DXGI Present1
+path. When idle, block in `wait_events` and use `wake` for work from other threads.
+
+### Direct2D tape extensions
+
+Use these commands only with a matching Direct2D replay backend. Opcodes 0–30
+are unchanged and 31 stays reserved. Each command has flags zero. The argument
+count covers the fixed f32 slots only. Trailing words are little endian, with
+straight colors packed as 0xRRGGBBAA.
+
+| Opcode | Fixed f32 arguments | Trailing payload |
+| --- | --- | --- |
+| 32 backdrop blur | x, y, w, h, radius, sigma | tint u32 (zero for none) |
+| 33 inner shadow | x, y, w, h, radius, dx, dy | sigma f32, color u32 |
+| 34 conic gradient | cx, cy, start angle in radians | count u32, then (offset f32, color u32) pairs |
+
+Sigma is in device pixels from 0 through 250. Draw the backdrop before panel
+content. It samples the current frame with a three-sigma margin. A backdrop
+resolves pending layers and resumes their clips for subsequent drawing.
+Conic fills the current clip clockwise from the positive X axis plus the
+start angle. Supply at least two nondecreasing stops in [0,1]. Match the first
+and last colors for a continuous seam. Clip to a ring or gauge before drawing.
+Use an ordinary solid surface for unsupported backends or high contrast.
+
+### Framebuffer and clipboard
 
 Use tightly packed RGBA8, physical pixels and source-relative half-open dirty rows.
 A subrect is the source viewport, presented at the canvas origin. Supply the full source
@@ -150,7 +194,7 @@ final NUL. Avoid empty entries. The Kova helpers accept one length-delimited Str
 * **Windows** links the static kova_window_shell.lib and libkova_pal_sys.a from
   build/window/sdk/lib. The exported CMake target is KovaUI::kova_window_shell.
   The shell uses user32.lib, gdi32.lib, d2d1.lib, d3d11.lib, dcomp.lib, dwmapi.lib,
-  imm32.lib, shell32.lib, ole32.lib and uuid.lib. The sys PAL adds ws2_32.lib.
+  advapi32.lib, imm32.lib, shell32.lib, ole32.lib and uuid.lib. The sys PAL adds ws2_32.lib.
   MSVC-compatible builds embed the linker directives and use the static CRT.
   The Kova application supplies its normal runtime and Windows defaults.
   No shell DLL, scene object, render tape backend or additional Kova runtime

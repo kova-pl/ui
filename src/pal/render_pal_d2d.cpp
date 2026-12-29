@@ -5,7 +5,9 @@
 #endif
 #include "kova/pal/detail/render_tape.hpp"
 #include <windows.h>
-#include <d2d1.h>
+#include <initguid.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
 #include <dwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -339,6 +341,207 @@ bool blurred_shadow(IWICImagingFactory* wic, ID2D1Factory* factory, ID2D1RenderT
     return true;
 }
 
+// Extension headers retain the seven-float slot limit. Packed colors, stop
+// arrays and the inset sigma live in the trailing payload, never in float slots.
+bool command(Reader& r, unsigned& op, unsigned& flags, float (&v)[7],
+             const float* slots, size_t count) {
+    if (!r.left || *r.p < 32) return r.command(op,flags,v,slots,count);
+    uint32_t hdr;
+    if (!r.word(hdr)) return false;
+    op = hdr & 255;
+    flags = hdr >> 24;
+    const unsigned n = op == 32 ? 6 : op == 33 ? 7 : 3;
+    unsigned mask = (hdr >> 16) & 255;
+    if (op > 34 || flags || ((hdr >> 8) & 255) != n || (mask >> n)) return false;
+    for (unsigned i=0; i<n; ++i) {
+        uint32_t w;
+        if (!r.word(w)) return false;
+        if (mask & (1u << i)) {
+            if (!w || w > count) return false;
+            v[i] = slots[w-1];
+        } else v[i] = std::bit_cast<float>(w);
+        if (!std::isfinite(v[i])) return false;
+    }
+    return true;
+}
+
+D2D1_COLOR_F unpack(uint32_t rgba) {
+    return D2D1::ColorF(rgba >> 8, (rgba & 255)/255.f);
+}
+
+struct Drawing {
+    ID2D1RenderTarget* rt;
+    struct Clip {
+        Matrix transform;
+        D2D1_RECT_F rect{};
+        ComPtr<ID2D1Layer> layer;
+        ComPtr<ID2D1Geometry> path;
+        ComPtr<ID2D1Brush> opacity;
+    };
+    std::vector<Clip> layers;
+
+    void push(const Clip& clip) {
+        rt->SetTransform(clip.transform);
+        if (clip.layer) rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),clip.path.Get(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,Matrix::Identity(),1,clip.opacity.Get()),clip.layer.Get());
+        else rt->PushAxisAlignedClip(clip.rect,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    // CopyFromRenderTarget requires a resolved target with no outstanding layers.
+    void resolve() {
+        for (auto it=layers.rbegin(); it!=layers.rend(); ++it) {
+            if (it->layer) rt->PopLayer();
+            else rt->PopAxisAlignedClip();
+        }
+    }
+    void pop(size_t depth) {
+        while (layers.size() > depth) {
+            if (layers.back().layer) rt->PopLayer();
+            else rt->PopAxisAlignedClip();
+            layers.pop_back();
+        }
+    }
+    bool layer(ID2D1Geometry* path, ID2D1Brush* opacity) {
+        ComPtr<ID2D1Layer> layer;
+        if (FAILED(rt->CreateLayer(&layer))) return false;
+        layers.push_back({Matrix::Identity(),{},layer,path,opacity});
+        push(layers.back());
+        return true;
+    }
+    ~Drawing() { if (rt) { pop(0); rt->EndDraw(); } }
+};
+
+bool material(Reader& r, ID2D1Factory* factory, Drawing& drawing,
+              Matrix transform, const float* v, bool inset) {
+    auto rt = drawing.rt;
+    uint32_t bits, rgba;
+    if (inset && !r.word(bits)) return false;
+    float sigma = inset ? std::bit_cast<float>(bits) : v[5];
+    if (!r.word(rgba) || !(sigma >= 0 && sigma <= 250) || v[4]<0 || v[2]<0 || v[3]<0)
+        return false;
+    if (!v[2] || !v[3] || (inset && !(rgba & 255))) return true;
+    float radius = std::min(v[4], .5f*std::min(v[2],v[3]));
+    D2D1_ROUNDED_RECT rect{{v[0],v[1],v[0]+v[2],v[1]+v[3]},radius,radius};
+    ComPtr<ID2D1RoundedRectangleGeometry> shape;
+    D2D1_RECT_F bounds;
+    if (FAILED(factory->CreateRoundedRectangleGeometry(rect,&shape)) ||
+        FAILED(shape->GetBounds(transform,&bounds))) return false;
+    auto size = rt->GetPixelSize();
+    float pad = std::ceil(3*sigma);
+    // The inverse mask extends beyond the surface to preserve offscreen edges.
+    float extra = inset ? pad : 0;
+    float x = std::max(-extra,std::floor(bounds.left)-pad);
+    float y = std::max(-extra,std::floor(bounds.top)-pad);
+    float right = std::min(size.width+extra,std::ceil(bounds.right)+pad);
+    float bottom = std::min(size.height+extra,std::ceil(bounds.bottom)+pad);
+    if (x>=right || y>=bottom) return true;
+    auto extent = D2D1::SizeU(UINT32(right-x),UINT32(bottom-y));
+    ComPtr<ID2D1DeviceContext> dc;
+    ComPtr<ID2D1Effect> blur;
+    ComPtr<ID2D1Bitmap> input;
+    ComPtr<ID2D1SolidColorBrush> tint;
+    if (FAILED(rt->QueryInterface(IID_PPV_ARGS(&dc))) ||
+        FAILED(dc->CreateEffect(CLSID_D2D1GaussianBlur,&blur)) ||
+        FAILED(blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,sigma)) ||
+        FAILED(blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD)) ||
+        FAILED(rt->CreateSolidColorBrush(unpack(rgba),&tint))) return false;
+    if (inset) {
+        ComPtr<ID2D1BitmapRenderTarget> mask;
+        ComPtr<ID2D1PathGeometry> inverse;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(rt->CreateCompatibleRenderTarget(nullptr,&extent,nullptr,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,&mask)) ||
+            FAILED(factory->CreatePathGeometry(&inverse)) || FAILED(inverse->Open(&sink))) return false;
+        sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+        Figures f{sink.Get()};
+        f.rectangle({{0,0,right-x,bottom-y},0,0},Matrix::Identity());
+        f.rectangle(rect,transform * Matrix::Translation(v[5]-x,v[6]-y));
+        if (FAILED(sink->Close())) return false;
+        mask->BeginDraw();
+        mask->Clear();
+        mask->FillGeometry(inverse.Get(),tint.Get());
+        if (FAILED(mask->EndDraw()) || FAILED(mask->GetBitmap(&input))) return false;
+    } else {
+        drawing.resolve();
+        D2D1_RECT_U src{UINT32(x),UINT32(y),UINT32(right),UINT32(bottom)};
+        if (FAILED(rt->CreateBitmap(extent,D2D1::BitmapProperties(rt->GetPixelFormat()),&input)) ||
+            FAILED(input->CopyFromRenderTarget(nullptr,rt,&src))) {
+            drawing.layers.clear();
+            return false;
+        }
+        for (const auto& clip : drawing.layers) drawing.push(clip);
+        rt->SetTransform(transform);
+    }
+    blur->SetInput(0,input.Get());
+    dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),shape.Get()),nullptr);
+    dc->SetTransform(Matrix::Identity());
+    dc->DrawImage(blur.Get(),D2D1::Point2F(x,y));
+    if (!inset && (rgba & 255)) dc->FillRectangle({x,y,right,bottom},tint.Get());
+    dc->PopLayer();
+    dc->SetTransform(transform);
+    return true;
+}
+
+// Fill the current clip clockwise from +X. Adjacent aliased triangles
+// share identical endpoints so coverage is exactly once even with alpha.
+bool conic(Reader& r, ID2D1RenderTarget* rt, Matrix transform, const float* v) {
+    uint32_t count;
+    if (!r.word(count) || count < 2 || count > r.left/8) return false;
+    std::vector<D2D1_GRADIENT_STOP> stops(count);
+    float last = 0;
+    for (auto& stop : stops) {
+        uint32_t bits, rgba;
+        if (!r.word(bits) || !r.word(rgba)) return false;
+        float t = std::bit_cast<float>(bits);
+        if (!(t >= last && t <= 1)) return false;
+        stop = {t,unpack(rgba)};
+        last = t;
+    }
+    Matrix inverse = transform;
+    if (!inverse.Invert()) return true;
+    auto size = rt->GetSize();
+    Point center{v[0],v[1]};
+    float radius = 0;
+    for (float x : {0.f,size.width}) for (float y : {0.f,size.height}) {
+        auto p = inverse.TransformPoint({x,y});
+        radius = std::max(radius,std::hypot(p.x-center.x,p.y-center.y));
+    }
+    radius += radius*.001f+1;
+    if (!std::isfinite(radius)) return false;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(stops[0].color,&brush))) return false;
+    // Transform a single unit triangle instead of allocating a mesh per sector.
+    ComPtr<ID2D1Mesh> mesh;
+    ComPtr<ID2D1TessellationSink> sink;
+    if (FAILED(rt->CreateMesh(&mesh)) || FAILED(mesh->Open(&sink))) return false;
+    D2D1_TRIANGLE triangle{{0,0},{1,0},{0,1}};
+    sink->AddTriangles(&triangle,1);
+    if (FAILED(sink->Close())) return false;
+    const auto previous = rt->GetAntialiasMode();
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    constexpr int sectors = 2048;
+    auto point = [&](int i) {
+        double angle = v[2] + 2*std::numbers::pi*i/sectors;
+        return Point{radius*float(std::cos(angle)),radius*float(std::sin(angle))};
+    };
+    Point first = point(0), from = first;
+    size_t j = 0;
+    for (int i=0; i<sectors; ++i) {
+        float t = (i+.5f)/sectors;
+        while (j+1<count && stops[j+1].position<=t) ++j;
+        auto a = stops[j], b = stops[std::min(j+1,stops.size()-1)];
+        float u = b.position>a.position ? unit((t-a.position)/(b.position-a.position)) : 0;
+        brush->SetColor({std::lerp(a.color.r,b.color.r,u),std::lerp(a.color.g,b.color.g,u),
+                         std::lerp(a.color.b,b.color.b,u),std::lerp(a.color.a,b.color.a,u)});
+        Point to = i+1==sectors ? first : point(i+1);
+        rt->SetTransform(Matrix(from.x,from.y,to.x,to.y,center.x,center.y) * transform);
+        rt->FillMesh(mesh.Get(),brush.Get());
+        from = to;
+    }
+    rt->SetTransform(transform);
+    rt->SetAntialiasMode(previous);
+    return true;
+}
+
 struct State {
     Matrix transform = Matrix::Identity();
     Paint fill, stroke;
@@ -354,26 +557,6 @@ struct Mask {
 };
 
 // D2D requires strict LIFO across both kinds of clip, even on decode errors.
-struct Drawing {
-    ID2D1RenderTarget* rt;
-    std::vector<bool> layers;
-    void pop(size_t depth) {
-        while (layers.size() > depth) {
-            if (layers.back()) rt->PopLayer();
-            else rt->PopAxisAlignedClip();
-            layers.pop_back();
-        }
-    }
-    bool layer(ID2D1Geometry* path, ID2D1Brush* opacity) {
-        ComPtr<ID2D1Layer> layer;
-        if (FAILED(rt->CreateLayer(&layer))) return false;
-        layers.push_back(true);
-        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),path,
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,Matrix::Identity(),1,opacity),layer.Get());
-        return true;
-    }
-    ~Drawing() { if (rt) { pop(0); rt->EndDraw(); } }
-};
 } // namespace
 
 extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
@@ -412,7 +595,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     while (r.left) {
         unsigned op, flags; float v[7]{};
-        if (!r.command(op, flags, v, anim_slots, slot_count)) return false;
+        if (!command(r, op, flags, v, anim_slots, slot_count)) return false;
         // A mask's stops immediately follow its header. Push the layer once
         // its opacity brush is complete, before any enclosed drawing or save.
         if (!masks.empty() && masks.back().pending && op != 21) {
@@ -471,8 +654,8 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
                     rt->SetTransform(path.front().transform);
                     rect = path.front().rectangle().rect;
                 }
-                drawing.layers.push_back(false);
-                rt->PushAxisAlignedClip(rect,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                drawing.layers.push_back({axis ? path.front().transform : st.transform,rect});
+                drawing.push(drawing.layers.back());
             } else {
                 ComPtr<ID2D1PathGeometry> clip;
                 rt->SetTransform(Matrix::Identity());
@@ -576,6 +759,12 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             if (v[2] > 0 && v[3] > 0) rt->DrawBitmap(image.Get(), D2D1::RectF(v[0],v[1],v[0]+v[2],v[1]+v[3]));
             break;
         }
+        case 32: case 33:
+            if (!material(r,factory.Get(),drawing,st.transform,v,op==33)) return false;
+            break;
+        case 34:
+            if (!conic(r,rt.Get(),st.transform,v)) return false;
+            break;
         case 29:
             if (masks.size() >= 16) return false;
             masks.push_back({st,stack.size()});

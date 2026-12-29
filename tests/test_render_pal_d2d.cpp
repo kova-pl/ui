@@ -1,10 +1,13 @@
 #include "kova/pal/kova_render_pal.h"
 #include <bit>
 #include <cstdio>
+#include <cmath>
 #include <initializer_list>
 #include <vector>
 
 // Standalone Windows pixel test. Link kova_ui.lib, d2d1, dwrite, windowscodecs and ole32.
+// From a VS developer prompt in the checkout root (Release, static CRT):
+// cl /std:c++20 /EHsc /MT /Iinclude tests/test_render_pal_d2d.cpp build/window/kova_ui.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib
 namespace {
 constexpr int width = 128, height = 80;
 std::vector<uint8_t> tape, pixels(width * height * 4);
@@ -20,6 +23,14 @@ bool replay() {
         tape.data(), tape.size(), nullptr, 0, nullptr, 0, true);
 }
 uint8_t* at(int x, int y) { return pixels.data() + (y*width+x)*4; }
+bool repeat_frame(const char* name) {
+    auto first = pixels;
+    if (!replay() || first != pixels) return false;
+    uint64_t hash = 14695981039346656037ull;
+    for (auto b : pixels) hash = (hash ^ b) * 1099511628211ull;
+    std::printf("%s 128x80 RGBA fnv1a=%016llx\n",name,static_cast<unsigned long long>(hash));
+    return true;
+}
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 }
 
@@ -98,5 +109,83 @@ int main() {
     CHECK(!replay() && pixels == saved);
     tape.clear(); op(0); op(7,{0,0,8,8}); op(24,{0});
     CHECK(replay() && at(4,4)[3] && !at(20,20)[3]);
+    // Cover the remaining legacy transform, paragraph outline and bitmap commands.
+    tape.clear();
+    op(10); op(13,{0}); op(14,{2,2}); op(15,{1,0,0,1,4,4});
+    op(28,{0,0,8,8}); word(1); word(1); word(0xff00ff00);
+    op(11);
+    op(27,{32,8,1,0,0,1}); word(28);
+    auto vertex = [](unsigned verb, float x, float y) {
+        tape.push_back(uint8_t(verb));
+        word(std::bit_cast<uint32_t>(x)); word(std::bit_cast<uint32_t>(y));
+    };
+    vertex(0,0,0); vertex(1,16,0); vertex(1,0,16); tape.push_back(3);
+    CHECK(replay() && at(18,18)[1]==255 && !at(4,4)[3] && at(35,11)[0]==255);
+
+    float first = 0;
+    for (int digit : {'1','8'}) {
+        tape.clear();
+        op(16,{1,1,1,1}); op(26,{0,45,24},1); word(6); word(0);
+        for (int i=0; i<6; ++i) tape.push_back(i==3 ? '.' : digit);
+        float advance, asc, desc;
+        CHECK(kova_pal_measure_canvas_text(tape.data()+tape.size()-6,6,nullptr,0,24,1,&advance,&asc,&desc));
+        if (digit == '1') first = advance;
+        CHECK(advance > 0 && advance == first && replay());
+        const uint32_t span[]{0,6,0,std::bit_cast<uint32_t>(24.f),400,4};
+        kova_pal_shaped_paragraph_c_t shaped{};
+        CHECK(kova_pal_shape_paragraph(tape.data()+tape.size()-6,6,
+            reinterpret_cast<const uint8_t*>(span),1,nullptr,0,width,0,&shaped));
+        const float shapedWidth = shaped.bounds_w;
+        kova_pal_shaped_paragraph_free(&shaped);
+        CHECK(std::abs(shapedWidth-advance)<.01f);
+        std::printf("tnum %c: %.4f px\n", digit, advance);
+    }
+
+    tape.clear();
+    for (int x=0; x<width; x+=4) {
+        float c = (x/4)%2;
+        op(16,{c,c,c,1}); op(0); op(7,{float(x),0,4,height}); op(24,{0});
+    }
+    op(32,{16,8,96,64,16,4}); word(0);
+    CHECK(replay());
+    std::printf("blur: %u %u outside %u %u\n",at(62,40)[0],at(66,40)[0],at(6,40)[0],at(10,40)[0]);
+    for (int x=24; x<104; ++x) CHECK(at(x,40)[0]>110 && at(x,40)[0]<145);
+    CHECK(at(6,40)[0]==255 && !at(10,40)[0] && !at(16,8)[0]);
+    CHECK(repeat_frame("blur"));
+    op(10); op(0); op(8,{0,0,32,32,6}); op(23,{0});
+    op(32,{0,0,32,32,0,2}); word(0xff000080); op(11);
+    CHECK(replay());
+    CHECK(at(8,12)[0]>at(8,12)[1]+120);
+
+    tape.clear();
+    op(16,{1,1,1,1}); op(0); op(7,{0,0,width,height}); op(24,{0});
+    op(33,{16,8,96,64,12,0,3}); word(std::bit_cast<uint32_t>(4.f)); word(0x000000ff);
+    CHECK(replay());
+    std::printf("inner: %u %u center %u outside %u\n",at(64,9)[0],at(64,15)[0],at(64,40)[0],at(64,7)[0]);
+    CHECK(at(64,9)[0]<120 && at(64,15)[0]>150 && at(64,40)[0]==255);
+    CHECK(at(64,7)[0]==255 && at(16,8)[0]==255 && at(15,40)[0]==255);
+    CHECK(repeat_frame("inner"));
+
+    tape.clear();
+    op(34,{64,40,0}); word(3);
+    word(0); word(0xff0000ff);
+    word(std::bit_cast<uint32_t>(.5f)); word(0x0000ffff);
+    word(std::bit_cast<uint32_t>(1.f)); word(0xff0000ff);
+    CHECK(replay());
+    std::printf("conic red: %u %u %u\n",at(96,40)[0],at(64,72)[0],at(32,40)[0]);
+    CHECK(at(96,40)[0]>245 && at(32,40)[2]>245 && at(64,72)[0]>120 && at(64,72)[0]<136);
+    for (int x=1; x<width; ++x) {
+        CHECK(at(x,60)[3]==255 && std::abs(int(at(x,60)[0])-at(x-1,60)[0])<8);
+    }
+    CHECK(repeat_frame("conic"));
+    auto sweep = pixels;
+    tape.pop_back();
+    CHECK(!replay() && pixels==sweep);
+    tape.clear(); op(32,{0,0,1,1,0,-1}); word(0);
+    CHECK(!replay() && pixels==sweep);
+    tape.clear(); op(33,{0,0,20,20,0,1,1}); word(0x7fc00000); word(0xff);
+    CHECK(!replay() && pixels==sweep);
+    tape.clear(); op(34,{0,0,0}); word(0xffffffff);
+    CHECK(!replay() && pixels==sweep);
     std::puts("Direct2D RGBA checks passed");
 }
