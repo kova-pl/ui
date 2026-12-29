@@ -1,0 +1,439 @@
+//! Regression tests for w25 Pure-Kova workbench handle liveness, diff surface
+//! height saturation, tree_view bounds/menu truncation, and dock rect finiteness.
+
+import std.collections.{Vec}
+import x.ui.{ListItems, OverlayPortalStack, PrimitiveKind, Style, Text, TextProps, Rx, UiNode}
+import x.ui.kit.tree_view.{
+    KitTreeView,
+    KitTreeViewConfig,
+    TreeAction,
+    TreeContextMenuItem,
+}
+import x.ui.math_util.{is_finite_f32, is_finite_f64}
+import x.ui.surfaces.types.{BlockDecorationSlot, LazyTreeNode, TreeNodeKey}
+import x.ui.workbench.diff_state.{DiffMode, snap_hunk_decoration_slot}
+import x.ui.workbench.diff_view.{DiffRow, DiffViewMonoSurface, DiffViewProps}
+import x.ui.workbench.dock_model.{
+    DockAxis,
+    DockCloseDecision,
+    DockCloseIntent,
+    DockRect,
+    PublicDockWorkspace,
+    TabGroupState,
+    split_dock_rect,
+}
+import x.ui.workbench.window.{VirtualRowItem, VirtualWorkbenchError, VirtualWorkbenchList}
+
+@io
+fn test_tab_group_state_external_liveness() -> void {
+    // Order 1: A destroys -> B accesses & double-destroys
+    let a = TabGroupState.create()
+    let b = a
+    assert_eq(a.open_tab(101), 0)
+    assert_eq(b.open_tab(202), 1)
+    assert_eq(a.count(), 2)
+    assert_eq(b.tab_at(0), 101)
+    assert_eq(b.tab_at(1), 202)
+
+    a.destroy()
+    assert_eq(b.count(), 0)
+    assert_eq(b.active_index(), -1)
+    assert_eq(b.tab_at(0), 0)
+    assert_eq(b.open_tab(303), -1)
+    assert(!b.activate(101))
+    assert(!b.close_tab(101))
+    b.destroy()
+    a.destroy()
+
+    // Order 2: B destroys -> A accesses & double-destroys
+    let c = TabGroupState.create()
+    let d = c
+    assert_eq(c.open_tab(404), 0)
+    d.destroy()
+    assert_eq(c.count(), 0)
+    assert_eq(c.active_index(), -1)
+    assert_eq(c.tab_at(0), 0)
+    assert_eq(c.open_tab(505), -1)
+    c.destroy()
+}
+
+@io
+fn test_public_dock_workspace_external_liveness_and_reentrant() -> void {
+    // Order 1: A destroys -> B accesses & double-destroys
+    let a = PublicDockWorkspace.create(DockAxis.Horizontal, 0.4)
+    let b = a
+    assert(a.register_content(10, "doc"))
+    assert(b.mount_in_slot(1, 10))
+    assert_eq(a.active_content(1) ?? 0, 10)
+
+    a.destroy()
+    assert(!b.is_content_registered(10))
+    assert(!b.register_content(20, "late"))
+    assert(!b.mount_in_slot(1, 10))
+    assert(b.active_content(1).is_none())
+    assert_eq(b.event_count(), 0)
+    assert(b.last_event().is_none())
+    assert(!b.sash_captured())
+    assert_eq(b.focused_slot(), 1)
+    b.destroy()
+    a.destroy()
+
+    // Order 2: B destroys -> A accesses
+    let c = PublicDockWorkspace.create(DockAxis.Vertical, 0.6)
+    let d = c
+    assert(c.register_content(30, "panel"))
+    d.destroy()
+    assert(!c.is_content_registered(30))
+    assert_eq(c.event_count(), 0)
+    c.destroy()
+
+    // Reentrant destroy inside request_close callback invalidates aliases after unwind
+    let e = PublicDockWorkspace.create(DockAxis.Horizontal, 0.5)
+    let f = e
+    assert(e.register_content(11, "reentrant"))
+    assert(e.mount_in_slot(1, 11))
+    let dec = e.request_close(1, 11, |_: DockCloseIntent| {
+        f.destroy()
+        assert(!e.is_content_registered(11))
+        return DockCloseDecision.AllowDetachLayout
+    })
+    assert(dec == DockCloseDecision.VetoKeepOpen)
+    assert(!e.is_content_registered(11))
+    assert(!f.is_content_registered(11))
+    assert(e.active_content(1).is_none())
+    e.destroy()
+    f.destroy()
+}
+
+@io
+fn test_virtual_workbench_list_external_liveness() -> void {
+    // Order 1: A frees -> B accesses & double-frees
+    let a = match VirtualWorkbenchList.create(100, 24.0, 400.0, 200.0, 2) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let b = a
+    assert(a.scroll_to(48.0).is_ok())
+    a.free_storage()
+    assert(b.scroll_to(10.0).is_err())
+    assert(b.scrollbar_metrics().is_err())
+    assert(b.anchor_key().is_none())
+    assert(b.focused_key().is_none())
+    b.destroy_list()
+    b.free_storage()
+    a.free_storage()
+
+    // Order 2: B frees -> A accesses
+    let c = match VirtualWorkbenchList.create(50, 20.0, 300.0, 120.0, 1) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let d = c
+    d.free_storage()
+    assert(c.scroll_to(0.0).is_err())
+    assert(c.anchor_key().is_none())
+    c.free_storage()
+}
+
+@io
+fn test_virtual_workbench_list_reentrant_callbacks() -> void {
+    // 1. Reentrant free_storage inside layout_window callback
+    let a = match VirtualWorkbenchList.create(20, 24.0, 400.0, 120.0, 2) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let b = a
+    let r_layout_free = a.layout_window(|idx: i64, rk: u64| {
+        b.free_storage()
+        assert(a.scroll_to(0.0).is_err())
+        assert(b.anchor_key().is_none())
+        return VirtualRowItem { key: rk, label: "row", badge: "" }
+    })
+    match r_layout_free {
+        Err(VirtualWorkbenchError.Destroyed) => {},
+        _ => assert(false),
+    }
+    assert(a.scroll_to(0.0).is_err())
+    assert(b.scrollbar_metrics().is_err())
+    assert(a.anchor_key().is_none())
+    assert(b.focused_key().is_none())
+    a.free_storage()
+    b.free_storage()
+
+    // 2. Reentrant destroy_list inside layout_window callback
+    let c = match VirtualWorkbenchList.create(20, 24.0, 400.0, 120.0, 2) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let d = c
+    let r_layout_destroy = c.layout_window(|idx: i64, rk: u64| {
+        d.destroy_list()
+        return VirtualRowItem { key: rk, label: "row", badge: "" }
+    })
+    match r_layout_destroy {
+        Err(VirtualWorkbenchError.Destroyed) => {},
+        _ => assert(false),
+    }
+    assert(c.scroll_to(0.0).is_err())
+    assert(d.scrollbar_metrics().is_err())
+    c.free_storage()
+    d.free_storage()
+
+    // 3. Reentrant free_storage inside project_virtual_ax callback
+    let e = match VirtualWorkbenchList.create(20, 24.0, 400.0, 120.0, 2) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let f = e
+    let _ = e.update_badge_by_key(100000, "hot")
+    let r_ax_free = e.project_virtual_ax(|idx: i64, rk: u64| {
+        f.free_storage()
+        assert(e.scroll_to(0.0).is_err())
+        return "ax_row"
+    })
+    match r_ax_free {
+        Err(VirtualWorkbenchError.Destroyed) => {},
+        _ => assert(false),
+    }
+    assert(e.scroll_to(0.0).is_err())
+    assert(f.scrollbar_metrics().is_err())
+    e.free_storage()
+    f.free_storage()
+
+    // 4. Reentrant destroy_list inside project_virtual_ax callback
+    let g = match VirtualWorkbenchList.create(20, 24.0, 400.0, 120.0, 2) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let h = g
+    let r_ax_destroy = g.project_virtual_ax(|idx: i64, rk: u64| {
+        h.destroy_list()
+        return "ax_row"
+    })
+    match r_ax_destroy {
+        Err(VirtualWorkbenchError.Destroyed) => {},
+        _ => assert(false),
+    }
+    assert(g.scroll_to(0.0).is_err())
+    assert(h.scrollbar_metrics().is_err())
+    g.free_storage()
+    h.free_storage()
+
+    // 5. Nested callback: layout_window -> project_virtual_ax -> free_storage
+    let m = match VirtualWorkbenchList.create(20, 24.0, 400.0, 120.0, 2) {
+        Ok(v) => v,
+        Err(_) => { assert(false); return },
+    }
+    let n = m
+    let r_nested = m.layout_window(|idx: i64, rk: u64| {
+        let inner = n.project_virtual_ax(|_: i64, _: u64| {
+            n.free_storage()
+            return "inner"
+        })
+        match inner {
+            Err(VirtualWorkbenchError.Destroyed) => {},
+            _ => assert(false),
+        }
+        return VirtualRowItem { key: rk, label: "outer", badge: "" }
+    })
+    match r_nested {
+        Err(VirtualWorkbenchError.Destroyed) => {},
+        _ => assert(false),
+    }
+    assert(m.scroll_to(0.0).is_err())
+    assert(n.anchor_key().is_none())
+    m.free_storage()
+    n.free_storage()
+}
+
+@no_suspend
+fn dummy_hunk_bar(sl: BlockDecorationSlot) -> UiNode {
+    return Text(TextProps { text: Rx.const ("hunk") })
+}
+
+@io
+fn test_diff_snap_and_mono_surface_height() -> void {
+    let z32: f32 = 0.0
+    let one32: f32 = 1.0
+    let neg_one32: f32 = -1.0
+    let nan_f32: f32 = z32 / z32
+    let inf_f32: f32 = one32 / z32
+    let neg_inf_f32: f32 = neg_one32 / z32
+
+    let s_nan = snap_hunk_decoration_slot(1, 0, nan_f32, 20)
+    assert_eq(s_nan.span_rows, 1)
+    assert(s_nan.height_px == 20.0)
+
+    let s_neg = snap_hunk_decoration_slot(2, 0, -50.0, 20)
+    assert_eq(s_neg.span_rows, 1)
+
+    let s_neg_inf = snap_hunk_decoration_slot(3, 0, neg_inf_f32, 20)
+    assert_eq(s_neg_inf.span_rows, 1)
+
+    let s_inf = snap_hunk_decoration_slot(4, 0, inf_f32, 20)
+    assert(s_inf.span_rows >= 1)
+    assert(builtin.lossy_to[i64](s_inf.span_rows) * 20 <= 2147483647)
+
+    let s_huge = snap_hunk_decoration_slot(5, 0, 1.0e20, 20)
+    assert_eq(s_huge.span_rows, 107374182)
+    assert(builtin.lossy_to[i64](s_huge.span_rows) * 20 <= 2147483647)
+
+    let empty_rows = ListItems[DiffRow] { len: 10, at: |idx| DiffRow { index: idx } }
+    let huge_slots = ListItems[BlockDecorationSlot] {
+        len: 2,
+        at: |idx| BlockDecorationSlot {
+            slot_key: builtin.lossy_to[u64](idx + 1),
+            anchor_row: 0,
+            span_rows: 2000000000,
+            cell_h_px: 20,
+            height_px: 40000000.0,
+        },
+    }
+    let props = DiffViewProps {
+        unified: empty_rows,
+        side_by_side: empty_rows,
+        mode: DiffMode.Unified,
+        first_row: 0,
+        row_count: 10,
+        row_height: 20,
+        style: Style {},
+    }
+    let node = DiffViewMonoSurface(props, huge_slots, dummy_hunk_bar)
+    assert(node.kind == PrimitiveKind.View)
+    assert(node.children.len() >= 1)
+    let c0 = node.children.get(0) ?? { assert(false); return }
+    let canvas_h = c0.style.height
+    assert(canvas_h > 0)
+    assert(canvas_h <= 2147483647)
+}
+
+@io
+fn test_tree_view_context_menu_clamping_and_scroll_bounds() -> void {
+    let mut cfg = KitTreeViewConfig {}
+    cfg.viewport_height = 240.0
+    cfg.row_height = 24.0
+    let mut roots = Vec[LazyTreeNode].new()
+    roots.push(LazyTreeNode {
+        key: TreeNodeKey { value: 1 },
+        depth: 0,
+        label: "root_a",
+        has_children: true,
+        expanded: false,
+        children_loaded: true,
+    })
+    roots.push(LazyTreeNode {
+        key: TreeNodeKey { value: 2 },
+        depth: 0,
+        label: "root_b",
+        has_children: false,
+        expanded: false,
+        children_loaded: true,
+    })
+    let mut tv = KitTreeView.create(move roots, 2, cfg)
+
+    // 35 context menu items must be truncated to TREE_MAX_CONTEXT_MENU_ITEMS (24)
+    let mut menu_items = Vec[TreeContextMenuItem].new()
+    let mut i: i64 = 0
+    while i < 35 {
+        menu_items.push(TreeContextMenuItem {
+            id: "item",
+            label: "item",
+            disabled: false,
+        })
+        i += 1
+    }
+    let mut portal = OverlayPortalStack.new()
+    let act = tv.open_context_menu(portal, 0, 10.0, 10.0, 600.0, 400.0, move menu_items)
+    match act {
+        TreeAction.ContextMenuOpened(_, _) => {},
+        _ => assert(false),
+    }
+    assert_eq(tv.context_menu.items.len(), 24)
+    let row0_id = tv.row_node_id(0)
+    let mut mi: i64 = 0
+    while mi < tv.context_menu.items.len() {
+        assert(tv.context_menu_item_node_id(mi) != row0_id)
+        mi += 1
+    }
+
+    // Extreme tiny row_height / non-finite scroll_y / huge pointer_y
+    let mut tiny_cfg = KitTreeViewConfig {}
+    tiny_cfg.viewport_height = 1.0e30
+    tiny_cfg.row_height = 1.0e-30
+    let mut r2 = Vec[LazyTreeNode].new()
+    r2.push(LazyTreeNode {
+        key: TreeNodeKey { value: 10 },
+        depth: 0,
+        label: "a",
+        has_children: false,
+        expanded: false,
+        children_loaded: true,
+    })
+    r2.push(LazyTreeNode {
+        key: TreeNodeKey { value: 20 },
+        depth: 0,
+        label: "b",
+        has_children: false,
+        expanded: false,
+        children_loaded: true,
+    })
+    let mut tiny_tv = KitTreeView.create(move r2, 2, tiny_cfg)
+    assert(tiny_tv.page_rows() >= 1)
+    assert_eq(tiny_tv.row_index_at_y(1.0e30), -1)
+
+    let z32b: f32 = 0.0
+    let nan_f32: f32 = z32b / z32b
+    tiny_tv.scroll_y = nan_f32
+    tiny_tv.ensure_row_visible(1)
+    assert(is_finite_f32(tiny_tv.scroll_y))
+    assert(tiny_tv.scroll_y >= 0.0)
+
+    assert(tiny_tv.begin_drag(0))
+    let _ = tiny_tv.update_drag(1.0e30)
+    assert(tiny_tv.drag.target_index == -1 || (tiny_tv.drag.target_index >= 0 && tiny_tv.drag.target_index < 2))
+}
+
+fn test_split_dock_rect_non_finite_and_negative_bounds() -> void {
+    let nan_f64: f64 = 0.0 / 0.0
+    let pos_inf: f64 = 1.0 / 0.0
+    let neg_inf: f64 = -1.0 / 0.0
+
+    let p1 = split_dock_rect(
+        DockRect { x: nan_f64, y: pos_inf, w: -100.0, h: neg_inf },
+        DockAxis.Horizontal,
+        0.5,
+        pos_inf,
+    )
+    assert(is_finite_f64(p1.first.x) && is_finite_f64(p1.first.w) && p1.first.w == 0.0)
+    assert(is_finite_f64(p1.divider.w) && p1.divider.w == 0.0)
+    assert(is_finite_f64(p1.second.w) && p1.second.w == 0.0)
+
+    let p2 = split_dock_rect(
+        DockRect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 },
+        DockAxis.Horizontal,
+        0.5,
+        250.0,
+    )
+    assert(p2.first.w == 0.0)
+    assert(p2.divider.w == 100.0)
+    assert(p2.second.w == 0.0)
+    assert(p2.divider.x == 10.0)
+    assert(p2.second.x == 110.0)
+}
+
+@io
+fn main() -> void {
+    test_tab_group_state_external_liveness()
+    test_public_dock_workspace_external_liveness_and_reentrant()
+    test_virtual_workbench_list_external_liveness()
+    test_virtual_workbench_list_reentrant_callbacks()
+    test_diff_snap_and_mono_surface_height()
+    test_tree_view_context_menu_clamping_and_scroll_bounds()
+    test_split_dock_rect_non_finite_and_negative_bounds()
+}
