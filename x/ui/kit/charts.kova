@@ -1,0 +1,351 @@
+//! Rolling charts. Logical sample zero is oldest. Shorter series align at the newest edge.
+//! Feed a gap for each missing interval. A stack needs every component at that interval.
+package x.ui.kit.charts
+
+import std.collections.{Vec}
+import x.ui.{SurfaceRect, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ESCAPE}
+import x.ui.effects.{io}
+import x.ui.math_util.{clamp_f32, min_f32, max_f32, clamp_i64}
+import x.ui.paint.{Painter, Paint}
+import x.ui.kit.context_menu.{DesktopInk, inside, box_at, px, row_at}
+import x.ui.paint.{PathBuilder, PathFillRule, PaintPoint, PaintError}
+import x.ui.math_util.{is_finite_f32}
+
+pub enum SampleGap { Pause, Sleep, Missing }
+
+pub struct ChartPoint {
+    pub value: f32 = 0.0,
+    pub valid: bool = false,
+    pub gap: SampleGap = SampleGap.Missing,
+}
+
+pub struct ChartSeries {
+    pub color: u32,
+    capacity: i64,
+    head: i64 = 0,
+    points: Vec[ChartPoint],
+}
+
+impl ChartSeries {
+    pub fn create(capacity: i64, color: u32) -> ChartSeries {
+        let n: i64 = if capacity > 0 { capacity } else { 1 }
+        return ChartSeries { color: color, capacity: n, points: Vec[ChartPoint].with_capacity(n) }
+    }
+
+    pub fn len(self) -> i64 { return self.points.len() }
+
+    pub fn point(self, i: i64) -> ChartPoint {
+        if i < 0 || i >= self.len() { return ChartPoint {} }
+        return self.points.index_get((self.head + i) % self.capacity)
+    }
+
+    fn append(mut self, point: ChartPoint) -> void {
+        if self.len() < self.capacity { self.points.push(point); return }
+        let _ = self.points.set(self.head, point)
+        self.head = (self.head + 1) % self.capacity
+    }
+
+    pub fn push(mut self, value: f32) -> void {
+        if is_finite_f32(value) { self.append(ChartPoint { value: value, valid: true }) }
+        else { self.push_gap(SampleGap.Missing) }
+    }
+
+    pub fn push_gap(mut self, reason: SampleGap) -> void {
+        self.append(ChartPoint { gap: reason })
+    }
+
+    pub fn min_max(self) -> (f32, f32) {
+        let mut lo: f32 = 0.0
+        let mut hi: f32 = 0.0
+        let mut found = false
+        let mut i: i64 = 0
+        while i < self.len() {
+            let a = self.point(i)
+            if a.valid {
+                lo = if found { min_f32(lo, a.value) } else { a.value }
+                hi = if found { max_f32(hi, a.value) } else { a.value }
+                found = true
+            }
+            i += 1
+        }
+        return (lo, hi)
+    }
+}
+
+fn channel(a: f32, b: f32, t: f32) -> u32 {
+    return builtin.lossy_to[u32](a + (b - a) * t + 0.5)
+}
+
+pub fn thermal_color(load: f32) -> u32 {
+    let v = if is_finite_f32(load) { clamp_f32(load, 0.0, 1.0) } else { 0.0 }
+    if v <= 0.5 {
+        let t = v * 2.0
+        return (channel(48.0, 255.0, t) << 24) | (channel(196.0, 184.0, t) << 16) | (channel(124.0, 48.0, t) << 8) | 255
+    }
+    let t = v * 2.0 - 1.0
+    return 0xff0000ff | (channel(184.0, 88.0, t) << 16) | (channel(48.0, 80.0, t) << 8)
+}
+
+pub struct MeterBar {
+    pub load: f32 = 0.0,
+}
+
+impl MeterBar {
+    pub fn set(mut self, value: f32) -> void {
+        self.load = if is_finite_f32(value) { clamp_f32(value, 0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn click(mut self, r: SurfaceRect, x: f32, y: f32) -> void {
+        if inside(r, x, y) { self.set((x - r.x) / r.w) }
+    }
+
+    pub fn key(mut self, k: u32) -> void {
+        if k == KEY_ARROW_LEFT { self.set(self.load - 0.05) }
+        if k == KEY_ARROW_RIGHT { self.set(self.load + 0.05) }
+    }
+
+    @io
+    pub fn paint(self, mut p: Painter, r: SurfaceRect, ink: DesktopInk) -> void {
+        p.draw_rect(r, Paint.fill(ink.theme.border))
+        let w = r.w * clamp_f32(self.load, 0.0, 1.0)
+        if w > 0.0 { p.draw_rect(box_at(r.x, r.y, w, r.h), Paint.fill(thermal_color(self.load))) }
+    }
+}
+
+pub struct ChartCursor {
+    pub index: i64 = -1,
+}
+
+impl ChartCursor {
+    pub fn hover(mut self, r: SurfaceRect, x: f32, y: f32, n: i64) -> i64 {
+        self.index = -1
+        if inside(r, x, y) && n > 0 { self.index = row_at((x - r.x) / r.w * px(n - 1) + 0.5) }
+        return self.index
+    }
+
+    pub fn key(mut self, k: u32, n: i64) -> void {
+        if k == KEY_ESCAPE || n <= 0 { self.index = -1; return }
+        if k == KEY_ARROW_LEFT { self.index = if self.index < 0 { n - 1 } else { clamp_i64(self.index - 1, 0, n - 1) } }
+        if k == KEY_ARROW_RIGHT { self.index = clamp_i64(self.index + 1, 0, n - 1) }
+    }
+
+    @io
+    fn line(self, mut p: Painter, r: SurfaceRect, n: i64, color: u32) -> void {
+        if self.index < 0 || self.index >= n { return }
+        let x = sample_x(r, self.index, n)
+        p.draw_line(PaintPoint { x: x, y: r.y }, PaintPoint { x: x, y: r.y + r.h }, Paint.stroke_center(color, 1.0))
+    }
+}
+
+fn sample_x(r: SurfaceRect, i: i64, n: i64) -> f32 {
+    if n <= 1 { return r.x + r.w * 0.5 }
+    return r.x + px(i) / px(n - 1) * r.w
+}
+
+struct Band {
+    x: f32,
+    top: f32,
+    bottom: f32,
+    valid: bool,
+}
+
+// Horizontal tangents avoid overshoot. Adjacent layers share exactly the same curve.
+@io
+fn edge(mut path: PathBuilder, a: Band, b: Band, lower: bool) -> void {
+    let mid = (a.x + b.x) * 0.5
+    let y0 = if lower { a.bottom } else { a.top }
+    let y1 = if lower { b.bottom } else { b.top }
+    path.cubic_to(mid, y0, mid, y1, b.x, y1)
+}
+
+@io
+fn draw_band(mut p: Painter, data: []Band, color: u32, fill: bool) -> Result[void, PaintError] {
+    let mut i: i64 = 0
+    while i < data.len() {
+        if !data[i].valid { i += 1; continue }
+        let start = i
+        while i + 1 < data.len() && data[i + 1].valid { i += 1 }
+        if start == i {
+            p.draw_circle(data[i].x, data[i].top, 1.4, Paint.fill(color))
+        } else {
+            let mut stroke = PathBuilder.create()?
+            stroke.move_to(data[start].x, data[start].top)
+            let mut j = start
+            while j < i { edge(mut stroke, data[j], data[j + 1], false); j += 1 }
+            if fill {
+                let mut area = PathBuilder.create()?
+                area.move_to(data[start].x, data[start].top)
+                j = start
+                while j < i { edge(mut area, data[j], data[j + 1], false); j += 1 }
+                area.line_to(data[i].x, data[i].bottom)
+                while j > start { edge(mut area, data[j], data[j - 1], true); j -= 1 }
+                area.close()
+                let shape = area.build(PathFillRule.NonZero)?
+                p.draw_path(shape, Paint.fill((color & 0xffffff00) | 72))
+                shape.destroy()
+            }
+            let line = stroke.build(PathFillRule.NonZero)?
+            p.draw_path(line, Paint.stroke_center(color, 1.5))
+            line.destroy()
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+@io
+fn clipped_band(mut p: Painter, r: SurfaceRect, data: []Band, color: u32, fill: bool) -> Result[void, PaintError] {
+    let clip = p.push_clip_rect(r)
+    let result = draw_band(mut p, data, color, fill)
+    p.pop_clip_rect(clip)
+    return result
+}
+
+pub struct Sparkline {
+    pub width: f32 = 40.0,
+    pub height: f32 = 18.0,
+}
+
+impl Sparkline {
+    @io
+    pub fn paint(self, mut p: Painter, x: f32, y: f32, series: ChartSeries) -> Result[void, PaintError] {
+        let r = box_at(x, y, self.width, self.height)
+        let (lo, hi) = series.min_max()
+        let mut data = Vec[Band].with_capacity(series.len())
+        let mut i: i64 = 0
+        while i < series.len() {
+            let a = series.point(i)
+            let v = if hi > lo { (a.value - lo) / (hi - lo) } else { 0.5 }
+            data.push(Band { x: sample_x(r, i, series.len()), top: y + 1.0 + (1.0 - v) * (r.h - 2.0),
+                bottom: y + r.h, valid: a.valid })
+            i += 1
+        }
+        return clipped_band(mut p, r, data.as_slice(), series.color, false)
+    }
+}
+
+pub fn sample_count(series: []ChartSeries) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < series.len() {
+        if series[i].len() > n { n = series[i].len() }
+        i += 1
+    }
+    return n
+}
+
+fn total_at(series: []ChartSeries, n: i64, i: i64, stacked: bool) -> ChartPoint {
+    let mut sum = ChartPoint {}
+    let mut j: i64 = 0
+    while j < series.len() {
+        let a = series[j].point(i + series[j].len() - n)
+        if stacked && !a.valid { return a }
+        if a.valid {
+            sum.valid = true
+            sum.value = if stacked { sum.value + max_f32(0.0, a.value) } else { max_f32(sum.value, a.value) }
+        }
+        j += 1
+    }
+    return sum
+}
+
+pub fn stack_at(series: []ChartSeries, i: i64) -> ChartPoint {
+    return total_at(series, sample_count(series), i, true)
+}
+
+@io
+fn layers(mut p: Painter, r: SurfaceRect, series: []ChartSeries, stacked: bool, ceiling: f32) -> Result[void, PaintError] {
+    let n = sample_count(series)
+    let mut data = Vec[Band].with_capacity(n)
+    let mut peak: f32 = 0.0
+    let base = r.y + r.h
+    let mut i: i64 = 0
+    while i < n {
+        let a = total_at(series, n, i, stacked)
+        if a.valid { peak = max_f32(peak, a.value) }
+        data.push(Band { x: sample_x(r, i, n), top: base, bottom: base, valid: a.valid })
+        i += 1
+    }
+    let scale = if ceiling > 0.0 { ceiling } else { max_f32(0.000001, peak) }
+    let mut j: i64 = 0
+    while j < series.len() {
+        i = 0
+        while i < n {
+            let a = series[j].point(i + series[j].len() - n)
+            let mut b = data.index_get(i)
+            if stacked { b.bottom = b.top } else { b.valid = a.valid }
+            b.top = b.bottom - max_f32(0.0, a.value) / scale * r.h
+            let _ = data.set(i, b)
+            i += 1
+        }
+        clipped_band(mut p, r, data.as_slice(), series[j].color, true)?
+        j += 1
+    }
+    return Ok(void)
+}
+
+pub struct AreaChart {
+    pub cursor: ChartCursor = ChartCursor {},
+    /// Zero auto-scales non-negative samples.
+    pub ceiling: f32 = 0.0,
+}
+
+impl AreaChart {
+    @io
+    pub fn paint(self, mut p: Painter, r: SurfaceRect, ink: DesktopInk, series: []ChartSeries) -> Result[void, PaintError] {
+        layers(mut p, r, series, false, self.ceiling)?
+        self.cursor.line(mut p, r, sample_count(series), ink.theme.text_muted)
+        return Ok(void)
+    }
+}
+
+pub struct StackedAreaChart {
+    pub cursor: ChartCursor = ChartCursor {},
+    /// Zero auto-scales non-negative samples.
+    pub ceiling: f32 = 0.0,
+}
+
+impl StackedAreaChart {
+    @io
+    pub fn paint(self, mut p: Painter, r: SurfaceRect, ink: DesktopInk, series: []ChartSeries) -> Result[void, PaintError] {
+        layers(mut p, r, series, true, self.ceiling)?
+        self.cursor.line(mut p, r, sample_count(series), ink.theme.text_muted)
+        return Ok(void)
+    }
+}
+
+pub struct MirroredChart {
+    pub cursor: ChartCursor = ChartCursor {},
+    pub upper_max: f32 = 0.0,
+    pub lower_max: f32 = 0.0,
+}
+
+impl MirroredChart {
+    @io
+    pub fn paint(self, mut p: Painter, r: SurfaceRect, ink: DesktopInk, up: ChartSeries, down: ChartSeries) -> Result[void, PaintError] {
+        let n = if up.len() > down.len() { up.len() } else { down.len() }
+        let half = r.h * 0.5
+        let mid = r.y + half
+        self.side(mut p, r, up, n, -half, self.upper_max)?
+        self.side(mut p, r, down, n, half, self.lower_max)?
+        p.draw_rect(box_at(r.x, mid - 0.5, r.w, 1.0), Paint.fill(ink.theme.border))
+        self.cursor.line(mut p, r, n, ink.theme.text_muted)
+        return Ok(void)
+    }
+
+    @io
+    fn side(self, mut p: Painter, r: SurfaceRect, series: ChartSeries, n: i64, span: f32, ceiling: f32) -> Result[void, PaintError] {
+        let (lo, hi) = series.min_max()
+        let scale = if ceiling > 0.0 { ceiling } else { max_f32(0.000001, hi) }
+        let mid = r.y + r.h * 0.5
+        let mut data = Vec[Band].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            let a = series.point(i + series.len() - n)
+            data.push(Band { x: sample_x(r, i, n), top: mid + max_f32(0.0, a.value) / scale * span,
+                bottom: mid, valid: a.valid })
+            i += 1
+        }
+        return clipped_band(mut p, r, data.as_slice(), series.color, true)
+    }
+}

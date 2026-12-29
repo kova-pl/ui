@@ -1,0 +1,303 @@
+//! UI-thread desktop runner. Callbacks borrow small snapshots. The host owns
+//! the window and pixels, and the caller owns application and theme state.
+package x.ui.desktop_app
+
+import std.bytes.{Bytes}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, ptr_to_string_len}
+import x.ui.window_shell.{
+    WinEventC, WIN_EV_NONE, WIN_EV_CLOSE, WIN_EV_TEXT, WIN_EV_IME_PREEDIT,
+    create, destroy, wait_events, poll_event, poll_resize, win_save_png,
+    set_appearance, WIN_BACKDROP_NONE, WIN_EV_DROP_FILES, poll_dropped_file,
+    kova_win_monotonic_ms, kova_win_sleep_ms, kova_win_present_rgba_dirty,
+}
+import x.infra.render.tape_pal.{pal_replay_tape_rgba}
+import x.infra.render.tape.{
+    RenderTape, TapeError, encode_literal_word as word, tape_emit_op, tape_push_u32,
+    OP_BEGIN_PATH, OP_ROUNDED_RECT, OP_SAVE, OP_RESTORE, OP_TRANSLATE, OP_SCALE,
+    OP_FILL_COLOR, OP_STROKE_COLOR, OP_STROKE_WIDTH, OP_FILL, OP_STROKE, OP_CLIP, OP_DRAW_TEXT,
+}
+
+pub struct DesktopAppConfig {
+    pub title: String = "Kova",
+    pub width_px: u32 = 960,
+    pub height_px: u32 = 640,
+    pub fps_target: u32 = 60,
+    pub headless: bool = false,
+    pub auto_exit_ms: u64 = 0,
+    pub screenshot_path: String = "",
+    pub dark_mode: bool = false,
+}
+
+pub enum DesktopAppError {
+    InvalidSize, Window, Allocation, Encoding, Replay, Present, Screenshot,
+}
+
+pub struct DesktopAppFrame {
+    pub index: u64 = 0,
+    pub elapsed_ms: u64 = 0,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: f32 = 1.0,
+    pub resized: bool = true,
+    pub dark_mode: bool = false,
+}
+
+impl DesktopAppFrame {
+    pub fn logical_width(self) -> f32 { return builtin.lossy_to[f32](self.width_px) / self.scale }
+    pub fn logical_height(self) -> f32 { return builtin.lossy_to[f32](self.height_px) / self.scale }
+
+    pub fn dirty_rows(self, first: u32, end: u32) -> (u32, u32) {
+        let limit = if end > self.height_px { self.height_px } else { end }
+        if self.resized || self.index == 0 || first >= limit { return (0, self.height_px) }
+        return (first, limit)
+    }
+}
+
+// Mouse positions are already logical in the shell. Keep key, wheel, focus,
+// click and IME fields intact, including the byte offset of the IME cursor.
+pub struct DesktopAppEvent {
+    pub kind: u32,
+    pub text: String,
+    pub dropped_file: Option[String] = None,
+    pub raw: WinEventC,
+}
+
+@io
+pub fn desktop_event(ev: WinEventC) -> DesktopAppEvent {
+    let mut text = ""
+    if (ev.kind == WIN_EV_TEXT || ev.kind == WIN_EV_IME_PREEDIT) && ev.utf8_len > 0 && ev.utf8_len <= 96 {
+        text = ptr_to_string_len(builtin.addr(ev.utf8_bytes[0..96].as_ptr()), builtin.to[usize](ev.utf8_len))
+    }
+    return DesktopAppEvent { kind: ev.kind, text: text, raw: ev }
+}
+
+pub struct DesktopAppScene {
+    pub tape: RenderTape,
+    pub dirty_y0_px: u32 = 0,
+    pub dirty_y1_px: u32 = 0,
+    pub exit_after_present: bool = false,
+}
+
+// RenderTape stores retained operations. The PAL consumes little-endian
+// wire commands, never the retained object or its scratch digest.
+@io
+fn color(mut buf: Bytes, op: u32, rgba: u32, opacity: f32) -> Result[void, TapeError] {
+    let channels: [4]u64 = [
+        word(builtin.lossy_to[f32](rgba >> 24) / 255.0),
+        word(builtin.lossy_to[f32]((rgba >> 16) & 255) / 255.0),
+        word(builtin.lossy_to[f32]((rgba >> 8) & 255) / 255.0),
+        word(builtin.lossy_to[f32](rgba & 255) / 255.0 * opacity),
+    ]
+    return tape_emit_op(mut buf, op, channels[0..4])
+}
+
+@io
+fn rectangle(mut buf: Bytes, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Result[void, TapeError] {
+    let args: [5]u64 = [word(x), word(y), word(w), word(h), word(radius)]
+    tape_emit_op(mut buf, OP_BEGIN_PATH, args[0..0])?
+    return tape_emit_op(mut buf, OP_ROUNDED_RECT, args[0..5])
+}
+
+@io
+pub fn encode_desktop_tape(tape: RenderTape) -> Result[Bytes, TapeError] {
+    if tape.clip_depth() != 0 || tape.opacity_depth() != 0 || tape.transform_depth() != 0 {
+        return Err(TapeError.InvalidTape)
+    }
+    let mut buf = Bytes.try_with_capacity(256) catch { return Err(TapeError.OutOfMemory) }
+    let zero: [1]u64 = [0]
+    let mut alpha: f32 = 1.0
+    let mut saved: [64]f32 = [1.0; 64]
+    let mut layers: [64]u32 = [0; 64]
+    let mut depth: i64 = 0
+    for i in 0..tape.op_count() {
+        let op = tape.get_op(i) ?? { return Err(TapeError.InvalidTape) }
+        let mut push: u32 = 0
+        let mut pop: u32 = 0
+        match op {
+            .FillRect(r) => {
+                color(mut buf, OP_FILL_COLOR, r.color_rgba, alpha)?
+                rectangle(mut buf, r.x, r.y, r.width, r.height, r.corner_radius)?
+                tape_emit_op(mut buf, OP_FILL, zero[0..1])?
+            },
+            .StrokeRect(r) => {
+                color(mut buf, OP_STROKE_COLOR, r.color_rgba, alpha)?
+                let width: [1]u64 = [word(r.stroke_width)]
+                tape_emit_op(mut buf, OP_STROKE_WIDTH, width[0..1])?
+                rectangle(mut buf, r.x, r.y, r.width, r.height, r.corner_radius)?
+                tape_emit_op(mut buf, OP_STROKE, zero[0..0])?
+            },
+            .DrawTextRun(t) => {
+                color(mut buf, OP_FILL_COLOR, t.color_rgba, alpha)?
+                let args: [3]u64 = [word(t.x), word(t.y), word(t.font_size)]
+                tape_emit_op(mut buf, OP_DRAW_TEXT, args[0..3])?
+                tape_push_u32(mut buf, builtin.lossy_to[u32](t.text.as_bytes().len()))?
+                tape_push_u32(mut buf, 0)?
+                buf.append_str(t.text) catch { return Err(TapeError.OutOfMemory) }
+            },
+            .PushClip(c) => {
+                push = 1
+                tape_emit_op(mut buf, OP_SAVE, zero[0..0])?
+                rectangle(mut buf, c.x, c.y, c.width, c.height, c.corner_radius)?
+                tape_emit_op(mut buf, OP_CLIP, zero[0..1])?
+            },
+            .PushTransform(t) => {
+                push = 2
+                let xy: [2]u64 = [word(t.translate_x), word(t.translate_y)]
+                let scale: [2]u64 = [word(t.scale_x), word(t.scale_y)]
+                tape_emit_op(mut buf, OP_SAVE, zero[0..0])?
+                tape_emit_op(mut buf, OP_TRANSLATE, xy[0..2])?
+                tape_emit_op(mut buf, OP_SCALE, scale[0..2])?
+            },
+            .PushOpacity(l) => {
+                push = 3
+                if depth >= 64 { return Err(TapeError.InvalidTape) }
+                saved[depth] = alpha
+                alpha = alpha * l.opacity
+            },
+            .PopClip => { pop = 1 },
+            .PopTransform => { pop = 2 },
+            .PopOpacity => { pop = 3 },
+        }
+        if push != 0 {
+            if depth >= 64 { return Err(TapeError.InvalidTape) }
+            layers[depth] = push
+            depth += 1
+        }
+        if pop != 0 {
+            if depth == 0 || layers[depth - 1] != pop { return Err(TapeError.InvalidTape) }
+            depth -= 1
+            if pop == 3 { alpha = saved[depth] }
+            else { tape_emit_op(mut buf, OP_RESTORE, zero[0..0])? }
+        }
+    }
+    return Ok(move buf)
+}
+
+pub fn desktop_size_valid(w: u32, h: u32) -> bool {
+    // WIC accepts a 32-bit byte count, including the row stride.
+    return w > 0 && h > 0 && w <= 1073741823 / h
+}
+
+struct DesktopAppHost {
+    win: usize,
+    rgba: usize = 0,
+    frame: DesktopAppFrame,
+}
+
+impl DesktopAppHost {
+    @io
+    fn resize(mut self, w: u32, h: u32, scale: f32) -> Result[void, DesktopAppError] {
+        if !desktop_size_valid(w, h) || !(scale > 0.0) { return Err(DesktopAppError.InvalidSize) }
+        if self.rgba == 0 || self.frame.width_px != w || self.frame.height_px != h {
+            let next = unsafe { kova_pal_calloc(builtin.to[usize](w * h), 4) }
+            if next == 0 { return Err(DesktopAppError.Allocation) }
+            if self.rgba != 0 { unsafe { kova_pal_free(self.rgba) } }
+            self.rgba = next
+            self.frame.width_px = w
+            self.frame.height_px = h
+            self.frame.resized = true
+        }
+        if self.frame.scale != scale {
+            self.frame.scale = scale
+            self.frame.resized = true
+        }
+        return Ok(void)
+    }
+
+    @io
+    fn present(mut self, scene: DesktopAppScene) -> Result[void, DesktopAppError] {
+        let wire = encode_desktop_tape(scene.tape) catch { return Err(DesktopAppError.Encoding) }
+        let bytes = wire.as_slice()
+        let ptr: usize = if bytes.len() == 0 { 0 } else { builtin.addr(bytes.as_ptr()) }
+        let w = self.frame.width_px
+        let h = self.frame.height_px
+        if !pal_replay_tape_rgba(self.rgba, w, h, w * 4, ptr, builtin.lossy_to[usize](bytes.len()), 0, 0, 0, 0, true) {
+            return Err(DesktopAppError.Replay)
+        }
+        if self.win != 0 {
+            let (first, end) = self.frame.dirty_rows(scene.dirty_y0_px, scene.dirty_y1_px)
+            let ok = unsafe { kova_win_present_rgba_dirty(self.win, self.rgba, w, h, first, end) }
+            if !ok { return Err(DesktopAppError.Present) }
+        }
+        return Ok(void)
+    }
+
+    @io
+    fn run(mut self, cfg: DesktopAppConfig, on_event: fn(DesktopAppEvent) -> void,
+           draw: fn(DesktopAppFrame) -> DesktopAppScene) -> Result[u64, DesktopAppError] {
+        let start = unsafe { kova_win_monotonic_ms() }
+        let fps = builtin.to[u64](cfg.fps_target)
+        // Carry fractional milliseconds across frames (e.g. 16/17 ms at 60 Hz).
+        let mut remainder: u64 = 0
+        let mut due = start
+        while true {
+            let now = unsafe { kova_win_monotonic_ms() }
+            let elapsed = now - start
+            if cfg.auto_exit_ms > 0 && elapsed >= cfg.auto_exit_ms { break }
+            let mut delay: u64 = if due > now { due - now } else { 0 }
+            if cfg.auto_exit_ms > 0 && delay > cfg.auto_exit_ms - elapsed {
+                delay = cfg.auto_exit_ms - elapsed
+            }
+            let ms = builtin.lossy_to[u32](delay)
+            if self.win != 0 {
+                let _ = wait_events(self.win, ms)
+                // Bound each drain so continuous input cannot starve drawing.
+                for i in 0..256 {
+                    let ev = poll_event(self.win)
+                    if ev.kind == WIN_EV_NONE { break }
+                    let mut event = desktop_event(ev)
+                    if ev.kind == WIN_EV_DROP_FILES { event.dropped_file = poll_dropped_file(self.win) }
+                    on_event(event)
+                    if ev.kind == WIN_EV_CLOSE { return Ok(self.frame.index) }
+                }
+                if let Some(size) = poll_resize(self.win) {
+                    self.resize(size.width_px, size.height_px, size.scale)?
+                }
+            } else if ms > 0 {
+                unsafe { kova_win_sleep_ms(ms) }
+            }
+            let tick = unsafe { kova_win_monotonic_ms() }
+            if tick < due { continue }
+            self.frame.elapsed_ms = tick - start
+            if cfg.auto_exit_ms > 0 && self.frame.elapsed_ms >= cfg.auto_exit_ms { break }
+            if self.rgba == 0 { self.resize(cfg.width_px, cfg.height_px, 1.0)? }
+            let scene = draw(self.frame)
+            self.present(scene)?
+            if self.frame.index == 0 && cfg.screenshot_path != "" {
+                if !win_save_png(self.rgba, self.frame.width_px, self.frame.height_px, cfg.screenshot_path) {
+                    return Err(DesktopAppError.Screenshot)
+                }
+            }
+            self.frame.index += 1
+            self.frame.resized = false
+            if scene.exit_after_present { break }
+            if fps > 0 {
+                remainder += 1000
+                due = tick + remainder / fps
+                remainder = remainder % fps
+            }
+        }
+        return Ok(self.frame.index)
+    }
+}
+
+// One cleanup path for normal close, timeout, callback exit and all PAL errors.
+@io
+pub fn run_desktop_app(cfg: DesktopAppConfig, on_event: fn(DesktopAppEvent) -> void,
+                       draw: fn(DesktopAppFrame) -> DesktopAppScene) -> Result[u64, DesktopAppError] {
+    if !desktop_size_valid(cfg.width_px, cfg.height_px) { return Err(DesktopAppError.InvalidSize) }
+    let mut win: usize = 0
+    if !cfg.headless {
+        win = create(cfg.title, cfg.width_px, cfg.height_px)
+        if win == 0 { return Err(DesktopAppError.Window) }
+        set_appearance(win, cfg.dark_mode, WIN_BACKDROP_NONE)
+    }
+    let mut host = DesktopAppHost {
+        win: win,
+        frame: DesktopAppFrame { width_px: cfg.width_px, height_px: cfg.height_px, dark_mode: cfg.dark_mode },
+    }
+    let result = host.run(cfg, on_event, draw)
+    if host.rgba != 0 { unsafe { kova_pal_free(host.rgba) } }
+    if win != 0 { destroy(win) }
+    return result
+}

@@ -1,0 +1,269 @@
+//! Stable insertion ids, parent-before-child ingestion and iterative preorder projection.
+//! Append a batch then rebuild once. Painting and hit testing only use the flat projection.
+package x.ui.kit.tree_data_grid
+
+import std.collections.{Vec}
+import x.ui.{SurfaceRect, KEY_ARROW_UP, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT}
+import x.ui.effects.{io}
+import x.ui.math_util.{clamp_f32, min_f32, max_f32, clamp_i64}
+import x.ui.paint.{Painter, Paint}
+import x.ui.kit.context_menu.{DesktopInk, inside, box_at, px, row_at}
+import std.fmt.{fmt_f64}
+import x.ui.math_util.{is_finite_f32}
+
+pub struct GridBranch {
+    pub label: String,
+    pub parent: i64,
+    pub depth: i64,
+    pub expanded: bool = false,
+    pub first: i64 = -1,
+    pub next: i64 = -1,
+    pub row: i64 = -1,
+}
+
+pub struct GridSort {
+    pub column: i64,
+    pub descending: bool = false,
+}
+
+pub struct TreeDataGrid {
+    pub nodes: Vec[GridBranch],
+    pub visible: Vec[i64],
+    pub sort_keys: Vec[GridSort],
+    pub columns: i64,
+    own: Vec[f32],
+    totals: Vec[f32],
+    order: Vec[i64],
+    root: i64 = -1,
+    pub focus: i64 = -1,
+    pub view: SurfaceRect,
+    pub scroll_y: f32 = 0.0,
+    pub heat_max: f32 = 100.0,
+}
+
+impl TreeDataGrid {
+    pub fn create(view: SurfaceRect, columns: i64) -> TreeDataGrid {
+        return TreeDataGrid { view: view, columns: if columns > 0 { columns } else { 1 },
+            nodes: Vec[GridBranch].new(), visible: Vec[i64].new(), sort_keys: Vec[GridSort].new(),
+            own: Vec[f32].new(), totals: Vec[f32].new(), order: Vec[i64].new() }
+    }
+
+    /// Values are exclusive of children. Use zeros for a synthetic family.
+    pub fn append(mut self, parent: i64, label: String, values: []f32) -> i64 {
+        let id = self.nodes.len()
+        if parent < -1 || parent >= id || values.len() != self.columns { return -1 }
+        let depth = if parent < 0 { 0 } else { self.nodes.index_get(parent).depth + 1 }
+        self.nodes.push(GridBranch { parent: parent, depth: depth, label: label })
+        self.order.push(id)
+        let mut i: i64 = 0
+        while i < self.columns {
+            self.own.push(if is_finite_f32(values[i]) { values[i] } else { 0.0 })
+            self.totals.push(0.0)
+            i += 1
+        }
+        return id
+    }
+
+    pub fn value(self, id: i64, col: i64) -> f32 {
+        if id < 0 || id >= self.nodes.len() || col < 0 || col >= self.columns { return 0.0 }
+        return self.totals.index_get(id * self.columns + col)
+    }
+
+    pub fn set_value(mut self, id: i64, col: i64, v: f32) -> bool {
+        if id < 0 || id >= self.nodes.len() || col < 0 || col >= self.columns || !is_finite_f32(v) { return false }
+        return self.own.set(id * self.columns + col, v)
+    }
+
+    fn before(self, a: i64, b: i64) -> bool {
+        let pa = self.nodes.index_get(a).parent
+        let pb = self.nodes.index_get(b).parent
+        if pa != pb { return pa < pb }
+        let mut k: i64 = 0
+        while k < self.sort_keys.len() {
+            let key = self.sort_keys.index_get(k)
+            let x = self.value(a, key.column)
+            let y = self.value(b, key.column)
+            if x != y { return if key.descending { x > y } else { x < y } }
+            k += 1
+        }
+        return a < b
+    }
+
+    fn sift(mut self, start: i64, n: i64) -> void {
+        let mut i = start
+        while i * 2 + 1 < n {
+            let mut j = i * 2 + 1
+            if j + 1 < n && self.before(self.order.index_get(j), self.order.index_get(j + 1)) { j += 1 }
+            if !self.before(self.order.index_get(i), self.order.index_get(j)) { return }
+            let _ = self.order.swap(i, j)
+            i = j
+        }
+    }
+
+    pub fn rebuild(mut self) -> void {
+        self.totals.clear()
+        self.totals.extend_from_slice(self.own.as_slice())
+        let n = self.nodes.len()
+        let mut i = n
+        while i > 0 {
+            i -= 1
+            let mut node = self.nodes.index_get(i)
+            node.first = -1
+            node.next = -1
+            let _ = self.nodes.set(i, node)
+            if node.parent >= 0 {
+                let mut c: i64 = 0
+                while c < self.columns {
+                    let sum = self.value(node.parent, c) + self.value(i, c)
+                    let _ = self.totals.set(node.parent * self.columns + c, sum)
+                    c += 1
+                }
+            }
+        }
+        // Sort ids only. Link each sibling group in reverse so parents retain stable ids.
+        i = n / 2
+        while i > 0 { i -= 1; self.sift(i, n) }
+        i = n
+        while i > 1 { i -= 1; let _ = self.order.swap(0, i); self.sift(0, i) }
+        self.root = -1
+        i = n
+        while i > 0 {
+            i -= 1
+            let id = self.order.index_get(i)
+            let mut node = self.nodes.index_get(id)
+            if node.parent < 0 {
+                node.next = self.root
+                self.root = id
+            } else {
+                let mut parent = self.nodes.index_get(node.parent)
+                node.next = parent.first
+                parent.first = id
+                let _ = self.nodes.set(node.parent, parent)
+            }
+            let _ = self.nodes.set(id, node)
+        }
+        self.project()
+    }
+
+    fn project(mut self) -> void {
+        self.visible.clear()
+        let mut id = self.root
+        while id >= 0 {
+            let mut node = self.nodes.index_get(id)
+            node.row = self.visible.len()
+            let _ = self.nodes.set(id, node)
+            self.visible.push(id)
+            if node.expanded && node.first >= 0 {
+                id = node.first
+            } else {
+                while node.next < 0 && node.parent >= 0 { node = self.nodes.index_get(node.parent) }
+                id = node.next
+            }
+        }
+        if self.focus < 0 { self.focus = self.root }
+        self.scroll_to(self.scroll_y)
+    }
+
+    pub fn toggle(mut self, id: i64) -> bool {
+        if id < 0 || id >= self.nodes.len() { return false }
+        let mut node = self.nodes.index_get(id)
+        if node.first < 0 || self.position(id) < 0 { return false }
+        node.expanded = !node.expanded
+        let _ = self.nodes.set(id, node)
+        self.focus = id
+        self.project()
+        return true
+    }
+
+    pub fn scroll_to(mut self, y: f32) -> void {
+        self.scroll_y = clamp_f32(y, 0.0, max_f32(0.0, px(self.visible.len()) * 26.0 - self.view.h))
+    }
+
+    pub fn visible_range(self) -> (i64, i64) {
+        let a = row_at(self.scroll_y / 26.0)
+        let bottom = self.scroll_y + self.view.h
+        let mut b = row_at(bottom / 26.0)
+        if px(b) * 26.0 < bottom { b += 1 }
+        return (a, clamp_i64(b, a, self.visible.len()))
+    }
+
+    // Hidden descendants can retain an old row. Verify its reverse mapping.
+    fn position(self, id: i64) -> i64 {
+        let i = self.nodes.index_get(id).row
+        if i < 0 || i >= self.visible.len() || self.visible.index_get(i) != id { return -1 }
+        return i
+    }
+
+    pub fn key(mut self, k: u32) -> void {
+        if self.focus < 0 { return }
+        let node = self.nodes.index_get(self.focus)
+        if k == KEY_ARROW_LEFT {
+            if node.expanded { let _ = self.toggle(self.focus) }
+            else if node.parent >= 0 { self.focus = node.parent }
+        }
+        if k == KEY_ARROW_RIGHT {
+            if node.expanded { self.focus = node.first }
+            else { let _ = self.toggle(self.focus) }
+        }
+        let mut i = self.position(self.focus)
+        if i < 0 { return }
+        if k == KEY_ARROW_UP && i > 0 { i -= 1 }
+        if k == KEY_ARROW_DOWN && i + 1 < self.visible.len() { i += 1 }
+        self.focus = self.visible.index_get(i)
+        let top = px(i) * 26.0
+        self.scroll_to(clamp_f32(self.scroll_y, top - max_f32(0.0, self.view.h - 26.0), top))
+    }
+
+    pub fn hit(self, x: f32, y: f32) -> i64 {
+        if !inside(self.view, x, y) { return -1 }
+        let i = row_at((y - self.view.y + self.scroll_y) / 26.0)
+        return if i < self.visible.len() { self.visible.index_get(i) } else { -1 }
+    }
+
+    fn indent(self, id: i64) -> f32 {
+        return self.view.x + min_f32(px(self.nodes.index_get(id).depth) * 16.0, max_f32(0.0, self.view.w * 0.45 - 38.0))
+    }
+
+    pub fn click(mut self, x: f32, y: f32) -> i64 {
+        let id = self.hit(x, y)
+        if id >= 0 {
+            self.focus = id
+            let left = self.indent(id)
+            if x >= left && x < left + 18.0 { let _ = self.toggle(id) }
+        }
+        return id
+    }
+
+    @io
+    pub fn paint(self, mut p: Painter, ink: DesktopInk) -> void {
+        let r = self.view
+        let clip = p.push_clip_rect(r)
+        let t = ink.theme
+        let split = r.x + r.w * 0.45
+        let w = r.w * 0.55 / px(self.columns)
+        let (first, last) = self.visible_range()
+        let mut i = first
+        while i < last {
+            let id = self.visible.index_get(i)
+            let node = self.nodes.index_get(id)
+            let y = r.y + px(i) * 26.0 - self.scroll_y
+            let x = self.indent(id)
+            if id == self.focus { p.draw_rect(box_at(r.x, y, r.w, 26.0), Paint.fill((t.accent & 0xffffff00) | 48)) }
+            if node.first >= 0 {
+                ink.label(mut p, box_at(x, y, 18.0, 26.0), if node.expanded { "⌄" } else { "›" }, t.text_primary)
+            }
+            ink.label(mut p, box_at(x + 18.0, y, split - x - 18.0, 26.0), node.label, t.text_primary)
+            let mut c: i64 = 0
+            while c < self.columns {
+                let b = box_at(split + px(c) * w, y, w, 26.0)
+                let v = self.value(id, c)
+                let heat = clamp_f32(v / max_f32(0.001, self.heat_max), 0.0, 1.0)
+                p.draw_rect(b, Paint.fill((t.warning & 0xffffff00) | builtin.lossy_to[u32](heat * 144.0)))
+                ink.label(mut p, b, fmt_f64(builtin.lossy_to[f64](v)), t.text_primary)
+                c += 1
+            }
+            i += 1
+        }
+        p.pop_clip_rect(clip)
+    }
+}

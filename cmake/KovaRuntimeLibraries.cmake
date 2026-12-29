@@ -32,3 +32,8 @@ find_library(KOVA_SDK_CRYPTO_RUNTIME
 if(KOVA_SDK_CRYPTO_RUNTIME)
     list(APPEND KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_CRYPTO_RUNTIME}")
 endif()
+
+if(WIN32)
+    # WaitOnAddress and WakeByAddress* in the SDK scheduler.
+    list(APPEND KOVA_SDK_RUNTIME_LIBS synchronization)
+endif()

@@ -1,0 +1,740 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include "kova/ui_host/win32_host.hpp"
+#include "../window_scene.hpp"
+
+namespace kova::ui_host::shell {
+void generic_layout(ui::FrameArena&, bool, float, float, bool, const uint8_t*, size_t);
+}
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <imm.h>
+#include <shellapi.h>
+#include <dwmapi.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d2d1_1.h>
+#include <dcomp.h>
+#include <wrl/client.h>
+#include <tuple>
+#include <cmath>
+#include <deque>
+#include <cstring>
+
+using namespace kova::ui_host;
+
+namespace {
+std::wstring wide(const uint8_t* p, size_t len) {
+    if (!p || !len || len > INT_MAX) return {};
+    auto src = reinterpret_cast<const char*>(p);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, int(len), nullptr, 0);
+    std::wstring s(n, 0);
+    if (n) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, int(len), s.data(), n);
+    return s;
+}
+
+std::string utf8(std::wstring_view s) {
+    if (s.empty() || s.size() > INT_MAX) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+size_t prefix(std::string_view s, size_t cap) {
+    if (s.size() <= cap) return s.size();
+    while (cap && (s[cap] & 0xc0) == 0x80) --cap;
+    return cap;
+}
+
+uint32_t mods() {
+    auto down = [](int key) { return GetKeyState(key) < 0; };
+    return (down(VK_SHIFT) ? KOVA_WIN_MOD_SHIFT : 0) |
+           (down(VK_CONTROL) ? KOVA_WIN_MOD_CTRL : 0) |
+           (down(VK_MENU) ? KOVA_WIN_MOD_ALT : 0) |
+           (down(VK_LWIN) || down(VK_RWIN) ? KOVA_WIN_MOD_SUPER : 0);
+}
+
+uint32_t key(UINT vk) {
+    switch (vk) {
+    case VK_RETURN: return KOVA_WIN_VKEY_ENTER;
+    case VK_TAB: return KOVA_WIN_VKEY_TAB;
+    case VK_ESCAPE: return KOVA_WIN_VKEY_ESC;
+    case VK_BACK: return KOVA_WIN_VKEY_BACKSPACE;
+    case VK_DELETE: return KOVA_WIN_VKEY_DELETE;
+    case VK_HOME: return KOVA_WIN_VKEY_HOME;
+    case VK_END: return KOVA_WIN_VKEY_END;
+    case VK_PRIOR: return KOVA_WIN_VKEY_PAGE_UP;
+    case VK_NEXT: return KOVA_WIN_VKEY_PAGE_DOWN;
+    case VK_LEFT: return KOVA_WIN_VKEY_LEFT;
+    case VK_RIGHT: return KOVA_WIN_VKEY_RIGHT;
+    case VK_UP: return KOVA_WIN_VKEY_UP;
+    case VK_DOWN: return KOVA_WIN_VKEY_DOWN;
+    default:
+        if (vk >= 'A' && vk <= 'Z') return vk + 32;
+        auto ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR);
+        return ch >= 32 && ch <= 126 ? ch : 0;
+    }
+}
+
+using Microsoft::WRL::ComPtr;
+constexpr UINT kWakeMsg = WM_APP + 0x531;
+
+struct Dib {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    uint8_t* data = nullptr;
+    LONG width = 0, height = 0;
+
+    Dib() = default;
+    Dib(const Dib&) = delete;
+    ~Dib() {
+        if (dc) DeleteDC(dc);
+        if (bitmap) DeleteObject(bitmap);
+    }
+    bool ensure(LONG w, LONG h) {
+        if (w == width && h == height) return true;
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        if (!dc) dc = CreateCompatibleDC(nullptr);
+        if (!dc) return false;
+        auto next = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!next || !SelectObject(dc, next)) {
+            if (next) DeleteObject(next);
+            return false;
+        }
+        if (bitmap) DeleteObject(bitmap);
+        bitmap = next;
+        data = static_cast<uint8_t*>(bits);
+        width = w;
+        height = h;
+        return true;
+    }
+};
+
+struct Presenter {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID2D1DeviceContext> context;
+    ComPtr<IDXGISwapChain1> chain;
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> visual;
+    ComPtr<ID2D1Bitmap1> source;
+    bool fresh = true;
+
+    // A composition visual leaves the HWND's GDI redirection surface available
+    // for an atomic software fallback, even after a successful flip.
+    bool init(HWND hwnd, UINT w, UINT h) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        ComPtr<ID2D1Device> d2d;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                &device, nullptr, nullptr)) ||
+            FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) ||
+            FAILED(D2D1CreateDevice(dxgi.Get(), nullptr, &d2d)) ||
+            FAILED(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context)))
+            return false;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        return SUCCEEDED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain)) &&
+            SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition))) &&
+            SUCCEEDED(composition->CreateTargetForHwnd(hwnd, TRUE, &target)) &&
+            SUCCEEDED(composition->CreateVisual(&visual)) &&
+            SUCCEEDED(visual->SetContent(chain.Get())) && SUCCEEDED(target->SetRoot(visual.Get()));
+    }
+
+    bool present(const Dib& frame, RECT dirty) {
+        const UINT w = frame.width, h = frame.height;
+        if (source && (source->GetPixelSize().width != w || source->GetPixelSize().height != h)) {
+            context->SetTarget(nullptr);
+            source.Reset();
+            if (FAILED(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0))) return false;
+            fresh = true;
+        }
+        if (!source) {
+            ComPtr<IDXGISurface> surface;
+            ComPtr<ID2D1Bitmap1> back;
+            auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+            auto props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format);
+            if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&surface))) ||
+                FAILED(context->CreateBitmapFromDxgiSurface(surface.Get(), &props, &back)) ||
+                FAILED(context->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, format), &source)))
+                return false;
+            context->SetTarget(back.Get());
+            context->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        }
+        if (fresh) dirty = {0, 0, frame.width, frame.height};
+        auto band = D2D1::RectU(dirty.left, dirty.top, dirty.right, dirty.bottom);
+        auto pixels = frame.data + (size_t(dirty.top)*w + dirty.left)*4;
+        if (FAILED(source->CopyFromMemory(&band, pixels, w*4))) return false;
+        auto rect = D2D1::RectF(float(dirty.left), float(dirty.top), float(dirty.right), float(dirty.bottom));
+        context->BeginDraw();
+        context->DrawBitmap(source.Get(), &rect, 1.f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &rect);
+        if (FAILED(context->EndDraw())) return false;
+        DXGI_PRESENT_PARAMETERS params{};
+        if (!fresh) {
+            params.DirtyRectsCount = 1;
+            params.pDirtyRects = &dirty;
+        }
+        HRESULT hr = chain->Present1(1, 0, &params);
+        if (FAILED(hr) || (fresh && FAILED(composition->Commit()))) return false;
+        fresh = hr != S_OK;
+        return true;
+    }
+};
+
+std::string label(const uint8_t* p, size_t n) {
+    return p ? std::string(reinterpret_cast<const char*>(p), n) : std::string{};
+}
+
+// Compare values, including borrowed UTF-8 content, never ABI padding or addresses.
+auto chrome_key(const kova_win_chrome_state_c_t& c) {
+    return std::make_tuple(c.logical_w, c.logical_h, c.titlebar_h, c.drawer_w,
+        c.is_dark, c.drawer_open, c.palette_open, c.palette_idx, c.mode_tone,
+        label(c.tab_utf8, c.tab_len), label(c.badge_utf8, c.badge_len),
+        label(c.palette_query_utf8, c.palette_query_len), label(c.drawer_body_utf8, c.drawer_body_len));
+}
+
+struct Ime {
+    HWND hwnd;
+    HIMC ctx = ImmGetContext(hwnd);
+    ~Ime() { if (ctx) ImmReleaseContext(hwnd, ctx); }
+    std::wstring read(DWORD field) {
+        LONG n = ImmGetCompositionStringW(ctx, field, nullptr, 0);
+        if (n <= 0 || n % 2) return {};
+        std::wstring s(n/2, 0);
+        if (ImmGetCompositionStringW(ctx, field, s.data(), n) != n) return {};
+        return s;
+    }
+};
+}
+
+struct kova_win_shell {
+    Win32NativeHost host;
+    HWND hwnd = nullptr;
+    std::deque<kova_win_event_c_t> queue;
+    std::deque<std::string> dropped;
+    std::vector<uint8_t> pixels;
+    LONG canvas_width = 0, canvas_height = 0;
+    uint32_t width = 0, height = 0;
+    float scale = 1, top = 0;
+    bool pending = false, composing = false, chrome = false;
+    // Host scene commits and DPI changes reapply the host defaults.
+    // Leave those untouched until a caller explicitly overrides them.
+    int dark_override = -1;
+    int backdrop_override = -1;
+    void apply_appearance() const {
+        // DWMWA_USE_IMMERSIVE_DARK_MODE and DWMWA_SYSTEMBACKDROP_TYPE.
+        // Unsupported attributes fail harmlessly on older versions.
+        if (dark_override >= 0)
+            (void)DwmSetWindowAttribute(hwnd, 20, &dark_override, sizeof(BOOL));
+        if (backdrop_override >= 0)
+            (void)DwmSetWindowAttribute(hwnd, 38, &backdrop_override, sizeof(int));
+    }
+
+    wchar_t high = 0;
+    int wheel_x = 0, wheel_y = 0;
+    uint32_t origin_x = 0, origin_y = 0;
+    Dib frame, header;
+    LONG frame_top = 0;
+    std::unique_ptr<Presenter> gpu;
+    decltype(chrome_key({})) last_chrome{};
+    bool painted = false, software = false, reset_frame = true;
+    POINT last_click{};
+    DWORD last_time = 0;
+    UINT last_button = UINT_MAX;
+
+    explicit kova_win_shell(Win32HostOptions options) : host(std::move(options)) {}
+    ~kova_win_shell() {
+        if (hwnd) RemoveWindowSubclass(hwnd, proc, 1);
+        gpu.reset();
+        host.close_window();
+    }
+
+    void push(kova_win_event_c_t e) {
+        if (!queue.empty() && queue.back().kind == e.kind &&
+            (e.kind == KOVA_WIN_EV_MOUSE_MOVE || e.kind == KOVA_WIN_EV_RESIZE))
+            queue.back() = e;
+        else queue.push_back(e);
+    }
+
+    void resize() {
+        RECT r{};
+        if (!GetClientRect(hwnd, &r) || !r.right || !r.bottom || IsIconic(hwnd)) return;
+        if (width == uint32_t(r.right) && height == uint32_t(r.bottom) && scale == host.dpi_scale()) return;
+        width = r.right;
+        height = r.bottom;
+        scale = host.dpi_scale();
+        pending = true;
+        kova_win_event_c_t e{KOVA_WIN_EV_RESIZE};
+        e.width_px = width;
+        e.height_px = height;
+        e.scale = scale;
+        push(e);
+    }
+
+    void text(uint32_t kind, std::string_view s, size_t cursor = 0) {
+        do {
+            kova_win_event_c_t e{kind};
+            e.utf8_len = uint32_t(prefix(s, sizeof e.utf8_bytes));
+            e.preedit_cursor = uint32_t(std::min<size_t>(cursor, e.utf8_len));
+            if (e.utf8_len) memcpy(e.utf8_bytes, s.data(), e.utf8_len);
+            push(e);
+            s.remove_prefix(e.utf8_len);
+        } while (!s.empty() && kind == KOVA_WIN_EV_TEXT);
+    }
+
+    LONG top_px() const { return LONG(std::lround(std::min(top*scale, float(height)))); }
+
+    bool compose(RECT& dirty) {
+        const LONG w = LONG(width), h = LONG(height), offset = top_px();
+        if (!w || !h) return false;
+        if (frame.width != w || frame.height != h || offset != frame_top || reset_frame)
+            dirty = {0, 0, w, h};
+        if (!frame.ensure(w, h)) return false;
+        // Even a host that clears its entire DC cannot touch the terminal.
+        if (dirty.top < offset) {
+            if (!header.ensure(w, offset)) return false;
+            DefSubclassProc(hwnd, WM_PRINTCLIENT, WPARAM(header.dc), PRF_CLIENT);
+            if (!BitBlt(frame.dc, 0, 0, w, offset, header.dc, 0, 0, SRCCOPY)) return false;
+        }
+        GdiFlush();
+
+        for (LONG row = std::max(offset, dirty.top); row < dirty.bottom; ++row) {
+            auto dst = frame.data + size_t(row)*w*4;
+            LONG count = row-offset < canvas_height ? std::min(w, canvas_width) : 0;
+            if (count) memcpy(dst, pixels.data() + size_t(row-offset)*canvas_width*4, count*4);
+            if (count < w) memset(dst + count*4, 0, (w-count)*4);
+        }
+
+        return true;
+    }
+
+    bool paint(HDC dc, RECT dirty) {
+        RECT requested = dirty;
+        if (!dc || !compose(dirty)) return false;
+        frame_top = top_px();
+        reset_frame = false;
+        if (!software && !gpu) {
+            gpu.reset(new (std::nothrow) Presenter);
+            if (!gpu || !gpu->init(hwnd, width, height)) {
+                gpu.reset();
+                software = true;
+            }
+        }
+        if (gpu && gpu->present(frame, dirty)) return true;
+        // BeginPaint clips the single blit to the actual update region. On
+        // device loss populate the whole underlying DC before dropping the visual.
+        HDC fallback = (gpu || !EqualRect(&requested, &dirty)) ? GetDC(hwnd) : nullptr;
+        bool ok = BitBlt(fallback ? fallback : dc, 0, 0, width, height, frame.dc, 0, 0, SRCCOPY);
+        if (fallback) ReleaseDC(hwnd, fallback);
+        gpu.reset();
+        software = true;
+        return ok;
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto* self = reinterpret_cast<kova_win_shell*>(data);
+        try { return self->dispatch(msg, wp, lp); }
+        catch (...) { return msg == WM_DROPFILES ? 0 : DefSubclassProc(h, msg, wp, lp); }
+    }
+
+    LRESULT dispatch(UINT msg, WPARAM wp, LPARAM lp) {
+        kova_win_event_c_t e{};
+        switch (msg) {
+        case WM_DROPFILES: {
+            struct Drop {
+                HDROP handle;
+                ~Drop() { DragFinish(handle); }
+            } drop{reinterpret_cast<HDROP>(wp)};
+            if (!drop.handle) return 0;
+            POINT point{};
+            DragQueryPoint(drop.handle, &point);
+            e.kind = KOVA_WIN_EV_DROP_FILES;
+            e.mouse_x = point.x / scale;
+            e.mouse_y = point.y / scale;
+            e.mods = mods();
+            const UINT count = DragQueryFileW(drop.handle, UINT_MAX, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                const UINT n = DragQueryFileW(drop.handle, i, nullptr, 0);
+                if (!n || n > INT_MAX) continue;
+                std::wstring path(n + 1, 0);
+                if (DragQueryFileW(drop.handle, i, path.data(), n + 1) != n) continue;
+                path.resize(n);
+                auto bytes = utf8(path);
+                if (bytes.empty()) continue;
+                dropped.push_back(std::move(bytes));
+                try { push(e); }
+                catch (...) { dropped.pop_back(); return 0; }
+            }
+            return 0;
+        }
+        case kWakeMsg: return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            auto dc = BeginPaint(hwnd, &ps);
+            painted = IsRectEmpty(&ps.rcPaint) || paint(dc, ps.rcPaint);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_PRINTCLIENT: {
+            RECT all{0, 0, LONG(width), LONG(height)};
+            if (wp && compose(all))
+                BitBlt(reinterpret_cast<HDC>(wp), 0, 0, width, height, frame.dc, 0, 0, SRCCOPY);
+            return 0;
+        }
+        case WM_SIZE: case WM_DPICHANGED: {
+            auto result = DefSubclassProc(hwnd, msg, wp, lp);
+            if (msg == WM_DPICHANGED) apply_appearance();
+            resize();
+            return result;
+        }
+        case WM_CLOSE: e.kind = KOVA_WIN_EV_CLOSE; break;
+        case WM_SETFOCUS: case WM_KILLFOCUS:
+            e.kind = KOVA_WIN_EV_FOCUS;
+            e.key_code = msg == WM_SETFOCUS;
+            if (!e.key_code) {
+                high = 0;
+                if (composing) text(KOVA_WIN_EV_IME_PREEDIT, {});
+                composing = false;
+            }
+            break;
+        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+            e.key_code = key(UINT(wp));
+            if (!composing && e.key_code) e.kind = KOVA_WIN_EV_KEYDOWN;
+            break;
+        case WM_CHAR: {
+            wchar_t c = wchar_t(wp);
+            if (IS_HIGH_SURROGATE(c)) { high = c; return 0; }
+            wchar_t pair[] = {high, c};
+            if (c >= 32 && c != 127)
+                text(KOVA_WIN_EV_TEXT, utf8(high && IS_LOW_SURROGATE(c) ?
+                    std::wstring_view(pair, 2) : std::wstring_view(&c, 1)));
+            high = 0;
+            return 0;
+        }
+        case WM_IME_STARTCOMPOSITION: composing = true; return 0;
+        case WM_IME_ENDCOMPOSITION:
+            composing = false;
+            text(KOVA_WIN_EV_IME_PREEDIT, {});
+            return 0;
+        case WM_IME_COMPOSITION: {
+            Ime ime{hwnd};
+            if (!ime.ctx) break;
+            if (lp & GCS_RESULTSTR) {
+                text(KOVA_WIN_EV_IME_PREEDIT, {});
+                auto result = utf8(ime.read(GCS_RESULTSTR));
+                if (!result.empty()) text(KOVA_WIN_EV_TEXT, result);
+            }
+            if (lp & (GCS_COMPSTR | GCS_CURSORPOS)) {
+                auto s = ime.read(GCS_COMPSTR);
+                auto pos = ImmGetCompositionStringW(ime.ctx, GCS_CURSORPOS, nullptr, 0);
+                text(KOVA_WIN_EV_IME_PREEDIT, utf8(s), utf8(s.substr(0, std::max(0L, pos))).size());
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+            e.kind = KOVA_WIN_EV_WHEEL;
+            auto& residual = msg == WM_MOUSEWHEEL ? wheel_y : wheel_x;
+            residual += GET_WHEEL_DELTA_WPARAM(wp);
+            if (abs(residual) < WHEEL_DELTA) return 0;
+            (msg == WM_MOUSEWHEEL ? e.delta_y : e.delta_x) = residual / WHEEL_DELTA;
+            residual %= WHEEL_DELTA;
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &p);
+            e.mouse_x = p.x / scale;
+            e.mouse_y = p.y / scale;
+            break;
+        }
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_MOUSEMOVE: {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            e.mouse_x = p.x / scale;
+            e.mouse_y = p.y / scale;
+            e.mouse_button = msg >= WM_MBUTTONDOWN ? 2 : msg >= WM_RBUTTONDOWN ? 1 : 0;
+            if (msg == WM_MOUSEMOVE) e.kind = KOVA_WIN_EV_MOUSE_MOVE;
+            else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
+                e.kind = KOVA_WIN_EV_MOUSE_DOWN;
+                auto now = GetTickCount();
+                bool twice = last_button == e.mouse_button && now-last_time <= GetDoubleClickTime() &&
+                    abs(p.x-last_click.x)*2 <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                    abs(p.y-last_click.y)*2 <= GetSystemMetrics(SM_CYDOUBLECLK);
+                e.click_count = twice ? 2 : 1;
+                last_button = twice ? UINT_MAX : e.mouse_button;
+                last_time = now;
+                last_click = p;
+                SetCapture(hwnd);
+            } else {
+                e.kind = KOVA_WIN_EV_MOUSE_UP;
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            break;
+        }
+        }
+        if (e.kind) { e.mods = mods(); push(e); }
+        if (e.kind == KOVA_WIN_EV_WHEEL) return 0;
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+};
+
+bool kova_win_supported() { return true; }
+bool kova_win_uses_kova_ui_host() { return true; }
+
+kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, uint32_t h) try {
+    if (!w || !h || w > 16384 || h > 16384 || (!title && len)) return nullptr;
+    Win32HostOptions opts;
+    opts.width = w;
+    opts.height = h;
+    if (len) opts.title.assign(reinterpret_cast<const char*>(title), len);
+    auto s = std::make_unique<kova_win_shell>(opts);
+    if (!s->host.create_window()) return nullptr;
+    s->hwnd = static_cast<HWND>(s->host.native_window_handle());
+    if (!SetWindowSubclass(s->hwnd, s->proc, 1, DWORD_PTR(s.get()))) return nullptr;
+    DragAcceptFiles(s->hwnd, TRUE);
+    // Host options are logical. Correct the client size to requested physical pixels.
+    RECT r{}, c{};
+    GetWindowRect(s->hwnd, &r);
+    GetClientRect(s->hwnd, &c);
+    SetWindowPos(s->hwnd, nullptr, 0, 0, r.right-r.left-c.right+int(w),
+                 r.bottom-r.top-c.bottom+int(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    s->resize();
+    shell::layout(s->host, s->width/s->scale, s->height/s->scale, nullptr, true, false);
+    if (!s->host.show_window()) return nullptr;
+    return s.release();
+} catch (...) { return nullptr; }
+
+void kova_win_destroy(kova_win_shell_t* s) { delete s; }
+
+void kova_win_set_title(kova_win_shell_t* s, const uint8_t* title, size_t len) try {
+    if (s && (title || !len)) SetWindowTextW(s->hwnd, wide(title, len).c_str());
+} catch (...) {}
+
+void kova_win_set_backdrop(kova_win_shell_t* s, uint32_t kind) {
+    constexpr WinBackdrop materials[] = {WinBackdrop::None, WinBackdrop::Mica,
+                                         WinBackdrop::MicaAlt, WinBackdrop::Acrylic};
+    if (!s || kind >= std::size(materials)) return;
+    s->backdrop_override = dwm_system_backdrop_type(materials[kind]);
+    s->apply_appearance();
+}
+
+void kova_win_set_appearance(kova_win_shell_t* s, bool dark, uint32_t kind) {
+    if (!s || kind > KOVA_WIN_BACKDROP_ACRYLIC) return;
+    s->dark_override = dark;
+    kova_win_set_backdrop(s, kind);
+}
+
+size_t kova_win_poll_dropped_file(kova_win_shell_t* s, uint8_t* out, size_t cap) {
+    if (!s || s->dropped.empty()) return 0;
+    const auto& path = s->dropped.front();
+    const size_t n = path.size();
+    if (out && cap >= n) {
+        std::memcpy(out, path.data(), n);
+        s->dropped.pop_front();
+    }
+    return n;
+}
+
+void kova_win_sync_generic_chrome(kova_win_shell_t* s, float w, float h, bool dark,
+                                  const uint8_t* title, size_t len) try {
+    if (!s || (!title && len) || len > INT_MAX || !(w > 0 && h > 0) ||
+        !std::isfinite(w) || !std::isfinite(h)) return;
+    kova::ui::FrameArena arena(4096 + len);
+    shell::generic_layout(arena, s->chrome, w, h, dark, title, len);
+    s->host.apply(arena.seal());
+    s->chrome = false;
+    s->top = 0;
+    s->dark_override = dark;
+    s->apply_appearance();
+    InvalidateRect(s->hwnd, nullptr, FALSE);
+    kova_win_set_title(s, title, len);
+} catch (...) {}
+
+void kova_win_sync_ui_tree(kova_win_shell_t* s, const kova_win_chrome_state_c_t* state) try {
+    if (!s || !state || !(state->logical_w > 0 && state->logical_h > 0) ||
+        !std::isfinite(state->logical_w) || !std::isfinite(state->logical_h) ||
+        !std::isfinite(state->titlebar_h) || !std::isfinite(state->drawer_w)) return;
+    auto next = chrome_key(*state);
+    if (s->chrome && s->last_chrome == next) return;
+    // host.apply invalidates the entire client. Preserve outstanding expose
+    // and framebuffer damage while replacing that implicit invalidation.
+    struct Region {
+        HRGN handle = CreateRectRgn(0, 0, 0, 0);
+        ~Region() { if (handle) DeleteObject(handle); }
+    } pending;
+    if (!pending.handle || GetUpdateRgn(s->hwnd, pending.handle, FALSE) == ERROR) return;
+    shell::layout(s->host, state->logical_w, state->logical_h, state, false, !s->chrome);
+    s->top = std::clamp(state->titlebar_h, 0.f, state->logical_h);
+    s->last_chrome = std::move(next);
+    s->chrome = true;
+    s->apply_appearance();
+    ValidateRect(s->hwnd, nullptr);
+    InvalidateRgn(s->hwnd, pending.handle, FALSE);
+    RECT band{0, 0, LONG(s->width), s->top_px()};
+    if (band.bottom) InvalidateRect(s->hwnd, &band, FALSE);
+    else if (s->frame_top) {
+        // Removing the title bar moves the canvas back to row zero.
+        band.bottom = s->frame_top;
+        InvalidateRect(s->hwnd, &band, FALSE);
+    }
+} catch (...) {}
+
+uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* s) try {
+    return s ? uint32_t(s->host.nodes().size()) : 0;
+} catch (...) { return 0; }
+
+bool kova_win_wake(kova_win_shell_t* s) {
+    return s && PostMessageW(s->hwnd, kWakeMsg, 0, 0);
+}
+
+bool kova_win_wait_events(kova_win_shell_t* s, uint32_t ms) try {
+    if (!s) return false;
+    if (s->queue.empty() && ms)
+        MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    int count = s->host.pump_messages(false);
+    // The subclass records normalized input in dispatch order. Consume the
+    // parallel native lifecycle stream so it cannot accumulate between frames.
+    while (s->host.next_desktop_event()) {}
+    if (count < 0) s->push({KOVA_WIN_EV_CLOSE});
+    return count || !s->queue.empty();
+} catch (...) { return false; }
+
+bool kova_win_poll_event(kova_win_shell_t* s, kova_win_event_c_t* out) {
+    if (!s || !out || s->queue.empty()) return false;
+    *out = s->queue.front();
+    s->queue.pop_front();
+    return true;
+}
+
+bool kova_win_poll_resize(kova_win_shell_t* s, uint32_t* w, uint32_t* h, float* scale) {
+    if (!s || !s->pending) return false;
+    if (w) *w = s->width;
+    if (h) *h = s->height;
+    if (scale) *scale = s->scale;
+    s->pending = false;
+    return true;
+}
+
+bool kova_win_present_subrect_dirty(kova_win_shell_t* s, const uint8_t* pixels, uint32_t fw,
+    uint32_t fh, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t start, uint32_t end) try {
+    if (!s || !pixels || !w || !h || fw > 16384 || fh > 16384 ||
+        x > fw || y > fh || w > fw-x || h > fh-y) return false;
+
+    if (s->canvas_width != LONG(w) || s->canvas_height != LONG(h) || s->origin_x != x || s->origin_y != y) {
+        s->pixels.resize(size_t(w)*h*4);
+        s->reset_frame = true;
+        s->origin_x = x;
+        s->origin_y = y;
+        s->canvas_width = LONG(w);
+        s->canvas_height = LONG(h);
+        start = y;
+        end = y+h;
+    }
+    start = std::max(start, y);
+    end = std::min(end, y+h);
+    if (end <= start) { start = y; end = y+h; }
+    kova_win_rgba_to_bgra_rows(pixels + (size_t(start)*fw+x)*4, fw*4,
+        s->pixels.data() + size_t(start-y)*w*4, w*4, w, end-start);
+    auto top = s->top_px();
+    RECT dirty{0, top+LONG(start-y), LONG(w), top+LONG(end-y)};
+    if (s->reset_frame || s->frame_top != top) dirty = {0, 0, LONG(s->width), LONG(s->height)};
+    if (dirty.top >= LONG(s->height)) return true;
+    // Minimized windows retain the backing pixels until the next exposed paint.
+    if (IsIconic(s->hwnd)) return true;
+    s->painted = false;
+    return RedrawWindow(s->hwnd, &dirty, nullptr, RDW_INVALIDATE | RDW_UPDATENOW) && s->painted;
+} catch (...) { return false; }
+
+void kova_win_set_ime_caret_rect(kova_win_shell_t* s, float x, float y, float w, float h) {
+    if (!s) return;
+    Ime ime{s->hwnd};
+    if (!ime.ctx) return;
+    RECT rect{LONG(x*s->scale), LONG(y*s->scale), LONG((x+w)*s->scale), LONG((y+h)*s->scale)};
+    COMPOSITIONFORM comp{CFS_POINT, {rect.left, rect.top}};
+    CANDIDATEFORM cand{0, CFS_EXCLUDE, {rect.left, rect.bottom}, rect};
+    ImmSetCompositionWindow(ime.ctx, &comp);
+    ImmSetCandidateWindow(ime.ctx, &cand);
+}
+
+void kova_win_clipboard_copy(const uint8_t* p, size_t len) try {
+    auto s = wide(p, len);
+    if (s.empty()) return;
+    size_t bytes = (s.size()+1)*sizeof(wchar_t);
+    auto mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return;
+    if (auto dst = GlobalLock(mem)) {
+        memcpy(dst, s.c_str(), bytes);
+        GlobalUnlock(mem);
+        HWND owner = GetActiveWindow();
+        HWND temporary = nullptr;
+        if (!owner) {
+            temporary = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0,
+                                        HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+            owner = temporary;
+        }
+        if (owner && OpenClipboard(owner)) {
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem)) mem = nullptr;
+            CloseClipboard();
+        }
+        if (temporary) DestroyWindow(temporary);
+    }
+    if (mem) GlobalFree(mem);
+} catch (...) {}
+
+size_t kova_win_clipboard_paste(uint8_t* out, size_t cap) try {
+    if (!OpenClipboard(nullptr)) return 0;
+    struct Close { ~Close() { CloseClipboard(); } } close;
+    auto mem = GetClipboardData(CF_UNICODETEXT);
+    if (!mem) return 0;
+    auto p = static_cast<const wchar_t*>(GlobalLock(mem));
+    if (!p) return 0;
+    struct Unlock { HANDLE mem; ~Unlock() { GlobalUnlock(mem); } } unlock{mem};
+    auto s = utf8({p, wcsnlen(p, GlobalSize(mem)/sizeof(wchar_t))});
+    if (!out) return s.size();
+    auto n = prefix(s, cap);
+    memcpy(out, s.data(), n);
+    return n;
+} catch (...) { return 0; }
+
+// Native tests link the static host. Keep these diagnostics out of the DLL ABI.
+unsigned shell_present_count(kova_win_shell_t* s) {
+    if (!s->gpu) return 0;
+    UINT count = 0;
+    if (FAILED(s->gpu->chain->GetLastPresentCount(&count))) return UINT_MAX;
+    return count;
+}
+
+COLORREF shell_gpu_pixel(kova_win_shell_t* s, UINT x, UINT y) {
+    if (!s->gpu) return CLR_INVALID;
+    auto& gpu = *s->gpu;
+    ComPtr<ID2D1Bitmap1> staging;
+    auto props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, gpu.source->GetPixelFormat());
+    auto rect = D2D1::RectU(x, y, x+1, y+1);
+    D2D1_MAPPED_RECT map{};
+    if (FAILED(gpu.context->CreateBitmap(D2D1::SizeU(1, 1), nullptr, 0, props, &staging)) ||
+        FAILED(staging->CopyFromBitmap(nullptr, gpu.source.Get(), &rect)) ||
+        FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &map))) return CLR_INVALID;
+    auto value = RGB(map.bits[2], map.bits[1], map.bits[0]);
+    staging->Unmap();
+    return value;
+}
+
+void shell_force_software(kova_win_shell_t* s) {
+    s->gpu.reset();
+    s->software = true;
+}

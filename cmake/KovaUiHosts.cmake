@@ -33,7 +33,7 @@ if(WIN32)
         "${PROJECT_SOURCE_DIR}/src/ui_host/os_caps_win32.cpp"
         "${PROJECT_SOURCE_DIR}/src/ui_host/win32/win32_accessibility.cpp")
     target_link_libraries(kova_ui_host_win32 PRIVATE
-        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 shell32 imm32 uiautomationcore)
+        comctl32 d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 shell32 imm32 uiautomationcore)
 endif()
 
 if(APPLE)
@@ -47,4 +47,21 @@ if(APPLE)
     target_link_libraries(kova_ui_host_macos PUBLIC kova_ui
         PRIVATE kova_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework CoreGraphics" "-framework IOSurface")
     kova_add_apple_public_api_gate(kova_ui_host_macos macosx)
+endif()
+
+# Keep the C shell in the exported platform archive (KovaUI::Desktop).
+if(WIN32)
+    target_sources(kova_ui_host_win32 PRIVATE src/ui_host/window_shell.cpp
+        src/ui_host/win32/window_shell_win32.cpp)
+    # Isolate private scene_core Kova symbols from downstream Kova executables.
+    add_library(kova_window_shell SHARED src/ui_host/win32/window_shell.def)
+    set_target_properties(kova_window_shell PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(kova_window_shell PRIVATE kova_ui_host_win32)
+    install(TARGETS kova_window_shell RUNTIME DESTINATION bin COMPONENT DesktopSDK
+        ARCHIVE DESTINATION lib COMPONENT DesktopSDK)
+elseif(APPLE)
+    target_sources(kova_ui_host_macos PRIVATE src/ui_host/window_shell.cpp
+        src/ui_host/macos/window_shell_macos.mm)
+elseif(UNIX AND NOT ANDROID)
+    target_sources(kova_ui_host_gtk4 PRIVATE src/ui_host/window_shell.cpp)
 endif()

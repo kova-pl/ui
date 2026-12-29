@@ -22,6 +22,110 @@ a slow-source `AsyncClipboardService` snapshot read, on-demand
 `AccessibilityState.project_on_demand` `VirtualAX` projection, and an ordered
 per-window event queue.
 
+## Run a desktop app with the prebuilt SDK
+
+Use [x.ui.desktop_app](../x/ui/desktop_app.kova) on the UI thread (the main
+thread on macOS). Use [x.ui.window_shell](window-shell.md) directly for a
+custom loop. The deprecated `x.ui.desktop_native` GDI facade stays closed.
+
+SDK maintainers can use the [Windows build configuration](window-shell.md#reproduce-the-windows-verification)
+and publish one prefix with the runner's Kova sources, headers, libraries
+and DLL. Build and install from the same revision.
+
+```bat
+cmake --build build/window --config Release --target kova_window_shell kova_pal_sys
+cmake --install build/window --config Release --component DesktopSDK --prefix build/window/p0
+```
+
+For a downstream Windows x64 project, unpack that prefix at the project
+root so `x/ui/desktop_app.kova`, `lib` and `bin` sit beside `main.kova`.
+Keep the installed `x` subtree together. For the broader UI library, merge
+the matching `kova-out/desktop-sdk/x` distribution with this subtree.
+Use the matching compiler and stdlib with `KOVA_SDK_DIR` set and its
+`bin` first on PATH in an x64 Visual Studio developer prompt.
+
+```bat
+kova build main.kova --release --link-lib=lib/kova_window_shell.lib --link-lib=lib/libkova_pal_sys.a -o bin/app.exe
+bin\app.exe
+```
+
+Ship `bin/kova_window_shell.dll` beside the executable. Its import library
+exposes both window operations and `kova_pal_render_tape_replay_rgba`.
+The sys archive supplies allocation and platform helpers. This link needs
+no local PAL C/C++ sources. Headless runs still use the renderer, clock
+and PNG functions. The current static `kova_ui` archive contains render
+and text backends. Separate render/text static targets are installed when
+defined. For static CMake consumers use `find_package(KovaDesktop CONFIG REQUIRED)`
+and `KovaUI::Desktop`. See [platform link dependencies](window-shell.md#native-linkage)
+for macOS and Linux. Linux currently supports headless runs only.
+
+### Two-frame smoke app
+
+Save this as `main.kova`. It writes frame zero from the headless run to
+`desktop-app.png`, then opens a window for two frames. Omit the second
+run on a headless machine.
+
+```kova
+package main
+
+import x.ui.desktop_app.{DesktopAppConfig, DesktopAppEvent, DesktopAppFrame, DesktopAppScene, run_desktop_app}
+import x.infra.render.tape.{RenderTape, PaintRect}
+
+fn receive(ev: DesktopAppEvent) -> void {
+    if ev.text != "" { println(ev.text) }
+}
+
+@io
+fn draw(frame: DesktopAppFrame) -> DesktopAppScene {
+    let mut tape = RenderTape.new()
+    assert(tape.fill_rect(PaintRect {
+        width: builtin.lossy_to[f32](frame.width_px),
+        height: builtin.lossy_to[f32](frame.height_px),
+        color_rgba: 0x336699ff,
+    }).is_ok())
+    return DesktopAppScene {
+        tape: tape, dirty_y0_px: 2, dirty_y1_px: 8, exit_after_present: frame.index == 1,
+    }
+}
+
+@io
+fn main() -> void {
+    let mut cfg = DesktopAppConfig {
+        width_px: 320, height_px: 200, dark_mode: true, headless: true,
+        screenshot_path: "desktop-app.png", auto_exit_ms: 5000,
+    }
+    let frames = run_desktop_app(cfg, receive, draw) catch { assert(false); return }
+    assert(frames == 2)
+    cfg.headless = false
+    cfg.screenshot_path = ""
+    let visible = run_desktop_app(cfg, receive, draw) catch { assert(false); return }
+    assert(visible == 2)
+    println("desktop app: PASS")
+}
+```
+
+`run_desktop_app(config, on_event, draw)` returns `Result[u64, DesktopAppError]`.
+The count includes successful headless replays. Close is delivered before
+shutdown. A zero timeout disables auto-exit and zero FPS disables pacing.
+Keep callbacks small by capturing handles to application state. The host
+frees the framebuffer and destroys the window on return, including errors.
+
+- `DesktopAppEvent.kind` uses shell constants. Read committed or preedit
+  UTF-8 from `text`, an optional path from `dropped_file`, and pointer,
+  key, modifier and IME cursor fields from `raw`. Mouse positions are logical.
+- `DesktopAppFrame` reports zero-based index, elapsed milliseconds, physical
+  extent, scale, resize and dark mode. Use `logical_width()` and
+  `logical_height()` for layout. Supply tape geometry in physical pixels.
+  The host requests native dark appearance where supported. The app chooses
+  its paint colors.
+- Return a complete retained `RenderTape` in `DesktopAppScene`. Each frame
+  replays from clear. Only presentation uses half-open dirty pixel rows.
+  The first frame, resize, DPI change or empty band forces a full copy.
+  Set `exit_after_present` to stop after a successful frame.
+- The encoder accepts up to 64 nested layers and multiplies opacity into
+  each draw. Backend support varies. The current Windows D2D replay switch
+  ignores path clips, so avoid relying on clips for content isolation.
+
 ## Application components
 
 Start with [typed state and events](binding.md), [view constructors](view.md)

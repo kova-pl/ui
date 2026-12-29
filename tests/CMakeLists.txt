@@ -239,9 +239,14 @@ else()
     list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
 
+if(WIN32)
+    set(window_contract_link "--link-lib=$<TARGET_LINKER_FILE:kova_window_shell>" "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+else()
+    set(window_contract_link "--link-lib=$<TARGET_FILE:kova_ui_host_win32>" ${kova_ui_pal_link_args})
+endif()
 add_test(NAME kova_win32_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_win32_host_contract.kova"
-    "--link-lib=$<TARGET_FILE:kova_ui_host_win32>" ${kova_ui_pal_link_args})
+    ${window_contract_link})
 set_tests_properties(kova_win32_host_contract_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
     ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
@@ -643,3 +648,16 @@ add_test(NAME kova_w27_kit_overlay_input_layout_purefix_tests COMMAND "${KOVA_UI
 set_tests_properties(kova_w27_kit_overlay_input_layout_purefix_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+if(DEFINED _desktop_host)
+    kova_ui_test(kova_window_shell_tests test_window_shell.cpp ${_desktop_host})
+endif()
+if(WIN32)
+    add_test(NAME kova_window_shell_kova_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_window_shell.kova" ${window_contract_link})
+    set_tests_properties(kova_window_shell_kova_tests PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+    set_property(TEST kova_window_shell_kova_tests kova_win32_host_contract_tests
+        APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:kova_window_shell>")
+endif()

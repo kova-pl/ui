@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -54,10 +55,324 @@ bool outline(ID2D1Factory* factory, Reader bytes, ID2D1PathGeometry** result) {
     if (active) sink->EndFigure(D2D1_FIGURE_END_OPEN);
     return SUCCEEDED(sink->Close());
 }
+using Point = D2D1_POINT_2F;
+
+float unit(float f) { return std::clamp(f, 0.f, 1.f); }
+D2D1_COLOR_F color(const float* v) { return {unit(v[0]), unit(v[1]), unit(v[2]), unit(v[3])}; }
+
+struct Segment {
+    unsigned op;
+    Matrix transform;
+    float v[7];
+
+    D2D1_ROUNDED_RECT rectangle() const {
+        const float r = std::clamp(v[4], 0.f, .5f * std::min(std::abs(v[2]), std::abs(v[3])));
+        return {{std::min(v[0],v[0]+v[2]), std::min(v[1],v[1]+v[3]),
+                 std::max(v[0],v[0]+v[2]), std::max(v[1],v[1]+v[3])}, r, r};
+    }
+};
+
+// The fill rule and stroke transform are only known at paint time. Replay the
+// retained figures in paint coordinates, preserving each verb's original CTM.
+struct Figures {
+    ID2D1GeometrySink* sink;
+    Point start{}, current{};
+    bool open = false, positioned = false;
+
+    void finish(bool close) {
+        if (open) sink->EndFigure(close ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        if (close && open) current = start;
+        open = false;
+    }
+    void move(Point p) {
+        finish(false);
+        sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+        current = start = p;
+        open = positioned = true;
+    }
+    void line(Point p) {
+        if (!positioned) return move(p);
+        if (!open) move(current);
+        sink->AddLine(p);
+        current = p;
+    }
+    void cubic(Point a, Point b, Point end) {
+        if (!open) move(positioned ? current : a);
+        sink->AddBezier(D2D1::BezierSegment(a,b,end));
+        current = end;
+    }
+    void rectangle(const D2D1_ROUNDED_RECT& rr, Matrix m) {
+        auto p = [&](float x, float y) { return m.TransformPoint({x,y}); };
+        const auto [l,t,r,b] = rr.rect;
+        const float a = rr.radiusX, d = a * .44771525f;
+        move(p(l+a,t)); line(p(r-a,t));
+        if (a) cubic(p(r-d,t),p(r,t+d),p(r,t+a));
+        line(p(r,b-a));
+        if (a) cubic(p(r,b-d),p(r-d,b),p(r-a,b));
+        line(p(l+a,b));
+        if (a) cubic(p(l+d,b),p(l,b-d),p(l,b-a));
+        line(p(l,t+a));
+        if (a) cubic(p(l,t+d),p(l+d,t),p(l+a,t));
+        finish(true);
+    }
+
+    // Use native endpoint arcs in paint space. For a change of coordinates
+    // (including shear or reflection), transform cubic control points instead.
+    void arc(const Segment& s, Matrix m) {
+        const auto* v = s.v;
+        Matrix inv = m;
+        Point end = s.op == 5 ? Point{v[0],v[1]} : Point{v[5],v[6]};
+        if (!positioned || !inv.Invert()) return line(m.TransformPoint(end));
+        Point from = inv.TransformPoint(current);
+        if (s.op == 6 && m.IsIdentity()) {
+            if (from.x == end.x && from.y == end.y) return;
+            if (!v[0] || !v[1]) return line(end);
+            if (!open) move(current);
+            sink->AddArc(D2D1::ArcSegment(end,{std::abs(v[0]),std::abs(v[1])},
+                v[2]*57.2957795f, v[4] ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                v[3] ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+            current = end;
+            return;
+        }
+        double rx, ry, angle, cx, cy, begin, sweep;
+        if (s.op == 5) {
+            double x = double(from.x)-v[0], y = double(from.y)-v[1];
+            double u = double(v[2])-v[0], w = double(v[3])-v[1];
+            const double a = std::hypot(x,y), b = std::hypot(u,w);
+            if (!a || !b || v[4] <= 0) return line(m.TransformPoint(end));
+            x /= a; y /= a; u /= b; w /= b;
+            const double cross = x*w-y*u, dot = x*u+y*w;
+            if (std::abs(cross) < 1e-12) return line(m.TransformPoint(end));
+            rx = ry = v[4]; angle = 0;
+            const double distance = rx*(1+dot)/std::abs(cross);
+            const double side = std::copysign(rx,cross);
+            cx = v[0]+x*distance-y*side; cy = v[1]+y*distance+x*side;
+            begin = std::atan2(-x*side,y*side);
+            sweep = std::atan2(-cross,-dot);
+            line(m.TransformPoint({float(v[0]+x*distance),float(v[1]+y*distance)}));
+        } else {
+            rx = std::abs(v[0]); ry = std::abs(v[1]); angle = v[2];
+            if (!rx || !ry) return line(m.TransformPoint(end));
+            double dx = (double(from.x)-end.x)*.5, dy = (double(from.y)-end.y)*.5;
+            double c = std::cos(angle), sn = std::sin(angle);
+            double x = (c*dx+sn*dy)/rx, y = (c*dy-sn*dx)/ry;
+            double len = std::hypot(x,y);
+            if (!len) return;
+            if (len > 1) { rx *= len; ry *= len; x /= len; y /= len; len = 1; }
+            const double sign = (v[3]!=0) == (v[4]!=0) ? -1 : 1;
+            const double k = sign*std::sqrt(1-len*len)/len;
+            double u = y*k, w = -x*k;
+            cx = end.x+dx+c*rx*u-sn*ry*w; cy = end.y+dy+sn*rx*u+c*ry*w;
+            begin = std::atan2(y-w,x-u);
+            sweep = std::atan2(-y-w,-x-u)-begin;
+            if (v[4] && sweep < 0) sweep += 2*std::numbers::pi;
+            if (!v[4] && sweep > 0) sweep -= 2*std::numbers::pi;
+        }
+        if (!std::isfinite(sweep)) return;
+        const int n = std::max(1, int(std::ceil(std::abs(sweep)/(std::numbers::pi/2))));
+        const double step = sweep/n, tangent = 4./3*std::tan(step/4);
+        auto point = [&](double a, double t) {
+            double x = rx*(std::cos(a)-t*std::sin(a)), y = ry*(std::sin(a)+t*std::cos(a));
+            return m.TransformPoint({float(cx+x*std::cos(angle)-y*std::sin(angle)),
+                                     float(cy+x*std::sin(angle)+y*std::cos(angle))});
+        };
+        for (int i=0; i<n; ++i, begin+=step)
+            cubic(point(begin,tangent),point(begin+step,-tangent),point(begin+step,0));
+    }
+};
+
+bool geometry(ID2D1Factory* factory, const std::vector<Segment>& path, Matrix inverse,
+              bool alternate, ComPtr<ID2D1PathGeometry>& result) {
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(factory->CreatePathGeometry(&result)) || FAILED(result->Open(&sink))) return false;
+    sink->SetFillMode(alternate ? D2D1_FILL_MODE_ALTERNATE : D2D1_FILL_MODE_WINDING);
+    Figures f{sink.Get()};
+    for (auto& s : path) {
+        Matrix m = s.transform * inverse;
+        auto p = [&](int i) { return m.TransformPoint({s.v[i],s.v[i+1]}); };
+        switch (s.op) {
+        case 1: f.move(p(0)); break;
+        case 2: f.line(p(0)); break;
+        case 3:
+            if (!f.open) f.move(f.positioned ? f.current : p(0));
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(p(0),p(2)));
+            f.current = p(2); break;
+        case 4: f.cubic(p(0),p(2),p(4)); break;
+        case 5: case 6: f.arc(s,m); break;
+        case 7: case 8: {
+            auto rect = s.rectangle();
+            // Signed dimensions determine winding for compound rectangles.
+            if (!rect.radiusX) rect.rect = {s.v[0],s.v[1],s.v[0]+s.v[2],s.v[1]+s.v[3]};
+            f.rectangle(rect,m);
+            break;
+        }
+        case 9: f.finish(true); break;
+        }
+    }
+    f.finish(false);
+    return SUCCEEDED(sink->Close());
+}
+struct Paint {
+    D2D1_COLOR_F solid = {0,0,0,1};
+    unsigned kind = 0;
+    Matrix transform = Matrix::Identity();
+    float args[6]{};
+    std::vector<D2D1_GRADIENT_STOP> stops;
+
+    void gradient(unsigned op, const float* v, Matrix m) {
+        kind = op;
+        transform = m;
+        std::copy_n(v, op == 19 ? 4 : 6, args);
+        stops.clear();
+    }
+    ComPtr<ID2D1Brush> make(ID2D1RenderTarget* rt, Matrix inverse) const {
+        if (!kind || stops.size() < 2) {
+            ComPtr<ID2D1SolidColorBrush> b;
+            auto c = !kind ? solid : stops.empty() ? D2D1_COLOR_F{} : stops.front().color;
+            if (FAILED(rt->CreateSolidColorBrush(c,&b))) return {};
+            return b;
+        }
+        auto sorted = stops;
+        Point a{args[0],args[1]}, b{args[2],args[3]};
+        float radius = 0;
+        if (kind == 20) {
+            b = {args[3],args[4]};
+            float inner = std::max(0.f,args[2]);
+            radius = std::max(0.f,args[5]);
+            if (inner > radius) {
+                std::swap(inner,radius); std::swap(a,b);
+                for (auto& stop : sorted) stop.position = 1-stop.position;
+            }
+            // D2D starts at a point. Extend the two circles back to radius
+            // zero and map the stops into the original annulus.
+            if (radius > inner) {
+                float scale = inner/(radius-inner);
+                a.x += (a.x-b.x)*scale; a.y += (a.y-b.y)*scale;
+                for (auto& stop : sorted) stop.position += (1-stop.position)*(inner/radius);
+            }
+        }
+        std::stable_sort(sorted.begin(),sorted.end(),[](auto& x, auto& y){ return x.position < y.position; });
+        ComPtr<ID2D1GradientStopCollection> collection;
+        if (sorted.size() > UINT32_MAX || FAILED(rt->CreateGradientStopCollection(
+            sorted.data(),UINT32(sorted.size()),&collection))) return {};
+        auto props = D2D1::BrushProperties(1,transform * inverse);
+        if (kind == 19) {
+            ComPtr<ID2D1LinearGradientBrush> brush;
+            if (FAILED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(a,b),
+                props,collection.Get(),&brush))) return {};
+            return brush;
+        }
+        ComPtr<ID2D1RadialGradientBrush> brush;
+        if (FAILED(rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(
+            b,{a.x-b.x,a.y-b.y},radius,radius),props,collection.Get(),&brush))) return {};
+        return brush;
+    }
+};
+
+struct Shadow {
+    D2D1_COLOR_F color{};
+    float dx{}, dy{}, blur{};
+};
+
+// The software WIC target has no D2D effect graph. Blur a bounded silhouette
+// with sliding box filters, then composite it through the current clips.
+bool blurred_shadow(IWICImagingFactory* wic, ID2D1Factory* factory, ID2D1RenderTarget* rt,
+                    ID2D1Geometry* shape, Matrix transform, float stroke, const Shadow& sh) {
+    transform = transform * Matrix::Translation(sh.dx,sh.dy);
+    D2D1_RECT_F bounds;
+    if (FAILED(stroke ? shape->GetWidenedBounds(stroke,nullptr,transform,&bounds)
+                      : shape->GetBounds(transform,&bounds))) return false;
+    if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) return true;
+    const auto size = rt->GetPixelSize();
+    const int radius = int(std::ceil(std::min(sh.blur*.5f,float(std::max(size.width,size.height)))));
+    const float pad = 2.f*radius;
+    const float x = std::max(-pad,std::floor(bounds.left)-pad);
+    const float y = std::max(-pad,std::floor(bounds.top)-pad);
+    const float right = std::min(size.width+pad,std::ceil(bounds.right)+pad);
+    const float bottom = std::min(size.height+pad,std::ceil(bounds.bottom)+pad);
+    if (right <= x || bottom <= y) return true;
+    const int w = int(right-x), h = int(bottom-y);
+    if (w > rt->GetMaximumBitmapSize() || h > rt->GetMaximumBitmapSize() ||
+        size_t(w)*h > UINT32_MAX/4) return false;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<ID2D1RenderTarget> target;
+    ComPtr<ID2D1SolidColorBrush> white;
+    auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,rt->GetPixelFormat(),96,96);
+    if (FAILED(wic->CreateBitmap(w,h,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bitmap)) ||
+        FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),props,&target)) ||
+        FAILED(target->CreateSolidColorBrush(D2D1::ColorF(1.f,1.f,1.f),&white))) return false;
+    target->BeginDraw();
+    target->Clear();
+    target->SetTransform(transform * Matrix::Translation(-x,-y));
+    if (stroke) target->DrawGeometry(shape,white.Get(),stroke);
+    else target->FillGeometry(shape,white.Get());
+    if (FAILED(target->EndDraw())) return false;
+    target.Reset();
+    std::vector<uint32_t> data(size_t(w)*h);
+    if (FAILED(bitmap->CopyPixels(nullptr,w*4,UINT(data.size()*4),reinterpret_cast<BYTE*>(data.data()))))
+        return false;
+    std::vector<uint8_t> alpha(data.size()), scratch(data.size());
+    for (size_t i=0; i<data.size(); ++i) alpha[i] = uint8_t(data[i] >> 24);
+    auto pass = [&](int columns, int rows) {
+        for (int row=0; row<rows; ++row) {
+            auto src = alpha.data()+size_t(row)*columns;
+            int sum = 0;
+            for (int i=-radius; i<columns; ++i) {
+                if (i+radius < columns) sum += src[i+radius];
+                if (i > radius) sum -= src[i-radius-1];
+                if (i >= 0) scratch[size_t(i)*rows+row] = uint8_t((sum+radius)/(2*radius+1));
+            }
+        }
+        alpha.swap(scratch);
+    };
+    for (int i=0; i<2; ++i) { pass(w,h); pass(h,w); }
+    uint8_t rgba[]{uint8_t(sh.color.r*255),uint8_t(sh.color.g*255),uint8_t(sh.color.b*255),0};
+    for (size_t i=0; i<data.size(); ++i) {
+        rgba[3] = uint8_t(alpha[i]*sh.color.a+.5f);
+        data[i] = premul(rgba);
+    }
+    ComPtr<ID2D1Bitmap> image;
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(w,h),data.data(),w*4,
+                                D2D1::BitmapProperties(rt->GetPixelFormat()),&image))) return false;
+    rt->SetTransform(Matrix::Identity());
+    rt->DrawBitmap(image.Get(),D2D1::RectF(x,y,right,bottom));
+    return true;
+}
+
 struct State {
     Matrix transform = Matrix::Identity();
-    D2D1_COLOR_F fill = {0,0,0,1}, stroke = {0,0,0,1};
+    Paint fill, stroke;
     float line_width = 1;
+    Shadow shadow;
+    size_t depth = 0;
+};
+struct Mask {
+    State saved;
+    size_t saves;
+    Paint paint;
+    bool pending = true;
+};
+
+// D2D requires strict LIFO across both kinds of clip, even on decode errors.
+struct Drawing {
+    ID2D1RenderTarget* rt;
+    std::vector<bool> layers;
+    void pop(size_t depth) {
+        while (layers.size() > depth) {
+            if (layers.back()) rt->PopLayer();
+            else rt->PopAxisAlignedClip();
+            layers.pop_back();
+        }
+    }
+    bool layer(ID2D1Geometry* path, ID2D1Brush* opacity) {
+        ComPtr<ID2D1Layer> layer;
+        if (FAILED(rt->CreateLayer(&layer))) return false;
+        layers.push_back(true);
+        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),path,
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,Matrix::Identity(),1,opacity),layer.Get());
+        return true;
+    }
+    ~Drawing() { if (rt) { pop(0); rt->EndDraw(); } }
 };
 } // namespace
 
@@ -65,7 +380,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) try {
     if (!rgba || !width || !height || width > stride / 4 || height > UINT32_MAX / stride ||
-        (!tape_bytes && tape_len) || (!clip_rects && clip_count)) return false;
+        (!anim_slots && slot_count) || (!tape_bytes && tape_len) || (!clip_rects && clip_count)) return false;
     Apartment com;
     if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) return false;
     ComPtr<IWICImagingFactory> wic; ComPtr<IWICBitmap> bitmap;
@@ -82,36 +397,137 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
         FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
         FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &rt)) ||
         FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f,1.f), &brush))) return false;
-    State st; std::vector<State> stack;
-    D2D1_ROUNDED_RECT rect{}; bool has_rect = false;
-    Matrix rect_transform = Matrix::Identity();
+    State st;
+    std::vector<State> stack;
+    std::vector<Mask> masks;
+    std::vector<Segment> path;
+    enum class Target { None, Fill, Stroke, Mask };
+    Target active = Target::None;
     Reader r{tape_bytes, tape_len};
-    rt->BeginDraw(); struct EndDrawGuard { ID2D1RenderTarget* t; ~EndDrawGuard() { if (t) t->EndDraw(); } } end_guard{rt.Get()};
+    rt->BeginDraw();
+    Drawing drawing{rt.Get()};
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // Subpixel ClearType requires an opaque destination. This WIC target
+    // preserves alpha and may subsequently be composited over any background.
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     while (r.left) {
         unsigned op, flags; float v[7]{};
         if (!r.command(op, flags, v, anim_slots, slot_count)) return false;
+        // A mask's stops immediately follow its header. Push the layer once
+        // its opacity brush is complete, before any enclosed drawing or save.
+        if (!masks.empty() && masks.back().pending && op != 21) {
+            auto opacity = masks.back().paint.make(rt.Get(),Matrix::Identity());
+            rt->SetTransform(Matrix::Identity());
+            if (!opacity || !drawing.layer(nullptr,opacity.Get())) return false;
+            st.depth = drawing.layers.size();
+            masks.back().pending = false;
+            active = Target::None;
+            rt->SetTransform(st.transform);
+        }
         switch (op) {
-        case 0: has_rect = false; break;
-        case 7: case 8:
-            rect_transform = st.transform;
-            rect = {{v[0], v[1], v[0]+v[2], v[1]+v[3]}, v[4], v[4]}; has_rect = true; break;
-        case 10: if (stack.size() >= 64) return false; stack.push_back(st); break;
-        case 11: if (!stack.empty()) { st = stack.back(); stack.pop_back(); } break;
+        case 0: path.clear(); break;
+        case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: {
+            Segment s{op,st.transform};
+            std::copy_n(v,7,s.v);
+            path.push_back(s);
+            break;
+        }
+        case 10:
+            if (stack.size() >= 64) return false;
+            stack.push_back(st); break;
+        case 11:
+            if (!masks.empty() && masks.back().saves == stack.size()) return false;
+            if (!stack.empty()) {
+                st = std::move(stack.back()); stack.pop_back();
+                drawing.pop(st.depth);
+            }
+            break;
         case 12: st.transform = Matrix::Translation(v[0],v[1]) * st.transform; break;
         case 13: st.transform = Matrix::Rotation(v[0] * 57.2957795f) * st.transform; break;
         case 14: st.transform = Matrix::Scale(v[0],v[1]) * st.transform; break;
         case 15: st.transform = Matrix(v[0],v[1],v[2],v[3],v[4],v[5]) * st.transform; break;
-        case 16: st.fill = {v[0],v[1],v[2],v[3]}; break;
-        case 17: st.stroke = {v[0],v[1],v[2],v[3]}; break;
+        case 16: st.fill = Paint{color(v)}; break;
+        case 17: st.stroke = Paint{color(v)}; break;
         case 18: st.line_width = std::max(0.f, v[0]); break;
-        case 24: case 25:
-            if (!has_rect) break;
-            rt->SetTransform(rect_transform);
-            brush->SetColor(op == 24 ? st.fill : st.stroke);
-            if (op == 24) rt->FillRoundedRectangle(rect, brush.Get());
-            else rt->DrawRoundedRectangle(rect, brush.Get(), st.line_width);
+        case 19: case 20:
+            active = v[0] ? Target::Stroke : Target::Fill;
+            (v[0] ? st.stroke : st.fill).gradient(op,v+1,st.transform);
             break;
+        case 21: {
+            if (active == Target::None) return false;
+            auto& paint = active == Target::Mask ? masks.back().paint :
+                          active == Target::Stroke ? st.stroke : st.fill;
+            if (!paint.kind) return false;
+            paint.stops.push_back({unit(v[0]),color(v+1)});
+            break;
+        }
+        case 22: st.shadow = {color(v),v[4],v[5],std::max(0.f,v[6])}; break;
+        case 23: {
+            const bool axis = path.size()==1 && path.front().op==7 &&
+                path.front().transform._12==0 && path.front().transform._21==0;
+            if (axis || path.empty()) {
+                D2D1_RECT_F rect{};
+                if (axis) {
+                    rt->SetTransform(path.front().transform);
+                    rect = path.front().rectangle().rect;
+                }
+                drawing.layers.push_back(false);
+                rt->PushAxisAlignedClip(rect,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            } else {
+                ComPtr<ID2D1PathGeometry> clip;
+                rt->SetTransform(Matrix::Identity());
+                if (!geometry(factory.Get(),path,Matrix::Identity(),(flags&1)||v[0],clip) ||
+                    !drawing.layer(clip.Get(),nullptr)) return false;
+            }
+            st.depth = drawing.layers.size();
+            break;
+        }
+        case 24: case 25: {
+            const bool stroke = op == 25;
+            if (path.empty() || (stroke && !st.line_width)) break;
+            Matrix inverse = st.transform;
+            if (!inverse.Invert()) break;
+            const bool simple = path.size()==1 && (path[0].op==7 || path[0].op==8) &&
+                std::memcmp(&path[0].transform,&st.transform,sizeof(Matrix))==0;
+            D2D1_ROUNDED_RECT rect{};
+            ComPtr<ID2D1PathGeometry> shape;
+            if (simple) rect = path[0].rectangle();
+            else if (!geometry(factory.Get(),path,inverse,(flags&1)||v[0],shape)) return false;
+            auto draw = [&](ID2D1Brush* b) {
+                if (simple) {
+                    if (stroke) rt->DrawRoundedRectangle(rect,b,st.line_width);
+                    else rt->FillRoundedRectangle(rect,b);
+                } else {
+                    if (stroke) rt->DrawGeometry(shape.Get(),b,st.line_width);
+                    else rt->FillGeometry(shape.Get(),b);
+                }
+            };
+            const auto& sh = st.shadow;
+            if (sh.color.a && sh.blur) {
+                ComPtr<ID2D1RoundedRectangleGeometry> rounded;
+                if (simple && FAILED(factory->CreateRoundedRectangleGeometry(rect,&rounded))) return false;
+                ID2D1Geometry* silhouette = shape.Get();
+                if (simple) silhouette = rounded.Get();
+                if (!blurred_shadow(wic.Get(),factory.Get(),rt.Get(),silhouette,st.transform,
+                                    stroke ? st.line_width : 0,sh)) return false;
+                rt->SetTransform(st.transform);
+            } else if (sh.color.a && (sh.dx || sh.dy)) {
+                rt->SetTransform(st.transform * Matrix::Translation(sh.dx,sh.dy));
+                brush->SetColor(sh.color);
+                draw(brush.Get());
+                rt->SetTransform(st.transform);
+            }
+            const auto& paint = stroke ? st.stroke : st.fill;
+            if (paint.kind) {
+                auto gradient = paint.make(rt.Get(),inverse);
+                if (!gradient) return false;
+                draw(gradient.Get());
+            } else {
+                brush->SetColor(paint.solid);
+                draw(brush.Get());
+            }
+            break;
+        }
         case 26: {
             uint32_t tl, fl; std::wstring text, family;
             if (!r.word(tl) || !r.word(fl) || !read_string(r,tl,text) || !read_string(r,fl,family)) return false;
@@ -136,8 +552,11 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
                 if (FAILED(layout->GetLineMetrics(lines.data(),n,&n))) return false;
                 line = lines.front();
             }
-            brush->SetColor(st.fill);
-            rt->DrawTextLayout({v[0],v[1]-line.baseline}, layout.Get(), brush.Get()); break;
+            Matrix inverse = st.transform;
+            if (!inverse.Invert()) break;
+            auto textBrush = st.fill.make(rt.Get(),inverse);
+            if (!textBrush) return false;
+            rt->DrawTextLayout({v[0],v[1]-line.baseline}, layout.Get(), textBrush.Get()); break;
         }
         case 27: {
             uint32_t len; if (!r.word(len)) return false;
@@ -145,7 +564,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             auto data = r.take(len); ComPtr<ID2D1PathGeometry> path;
             if (!data || !outline(factory.Get(), {data,len}, path.GetAddressOf())) return false;
             rt->SetTransform(Matrix::Translation(v[0],v[1]) * st.transform);
-            brush->SetColor(D2D1::ColorF(v[2],v[3],v[4],v[5]));
+            brush->SetColor(color(v+2));
             rt->FillGeometry(path.Get(), brush.Get()); break;
         }
         case 28: {
@@ -157,10 +576,26 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             if (v[2] > 0 && v[3] > 0) rt->DrawBitmap(image.Get(), D2D1::RectF(v[0],v[1],v[0]+v[2],v[1]+v[3]));
             break;
         }
+        case 29:
+            if (masks.size() >= 16) return false;
+            masks.push_back({st,stack.size()});
+            masks.back().paint.gradient(19,v,st.transform);
+            active = Target::Mask;
+            break;
+        case 30:
+            if (masks.empty() || masks.back().saves != stack.size()) return false;
+            st = std::move(masks.back().saved);
+            masks.pop_back();
+            drawing.pop(st.depth);
+            active = Target::None;
+            break;
         }
         rt->SetTransform(st.transform);
     }
-    end_guard.t = nullptr; if (FAILED(rt->EndDraw())) return false;
+    if (!masks.empty()) return false;
+    drawing.pop(0);
+    drawing.rt = nullptr;
+    if (FAILED(rt->EndDraw())) return false;
     rt.Reset();
     if (FAILED(bitmap->CopyPixels(nullptr, width*4, UINT(pixels.size()*4), reinterpret_cast<BYTE*>(pixels.data())))) return false;
     // Commit only damaged pixels, after successful decoding and rasterization.
