@@ -176,6 +176,16 @@ static void push_utf8_event(kova_win_shell_t* win, uint32_t kind, std::string_vi
         text.remove_prefix(ev.utf8_len);
     } while (kind == KOVA_WIN_EV_TEXT && !text.empty());
 }
+static void queue_resize(kova_win_shell_t* win) {
+    win->resize_pending = true;
+    kova_win_event_c_t ev{};
+    ev.kind = KOVA_WIN_EV_RESIZE;
+    ev.width_px = win->width_px;
+    ev.height_px = win->height_px;
+    ev.scale = win->scale;
+    win->queue.push(ev);
+}
+
 static bool ensure_iosurfaces(kova_win_shell_t* win, uint32_t w, uint32_t h) {
     if (w == 0 || h == 0 || w > 16384u || h > 16384u) return false;
     bool all_ready = (win->surf_w == w && win->surf_h == h);
@@ -468,7 +478,7 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
             win->width_px = (uint32_t)std::max(1L, std::lround(bounds.size.width * actual_sc));
             win->height_px = (uint32_t)std::max(1L, std::lround(bounds.size.height * actual_sc));
             win->scale = (float)actual_sc;
-            win->resize_pending = true;
+            queue_resize(win);
             auto changed = ^(NSNotification*) {
                 auto& q = win->queue;
                 for (auto i=q.tail; i!=q.head; i=(i+1)%kEvCap)
@@ -553,14 +563,8 @@ static void drain_host_events(kova_win_shell_t* win) {
             win->width_px = hev->backing_w;
             win->height_px = hev->backing_h;
             win->scale = hev->backing_scale > 0.1f ? hev->backing_scale : 1.0f;
-            win->resize_pending = true;
+            queue_resize(win);
             shell::layout(*win->host, win->width_px/win->scale, win->height_px/win->scale, false);
-            kova_win_event_c_t ev{};
-            ev.kind = KOVA_WIN_EV_RESIZE;
-            ev.width_px = hev->backing_w;
-            ev.height_px = hev->backing_h;
-            ev.scale = win->scale;
-            win->queue.push(ev);
         } else if (hev->kind == MacOsEventKind::Focus || hev->kind == MacOsEventKind::Blur) {
             kova_win_event_c_t ev{}; ev.kind = KOVA_WIN_EV_FOCUS;
             ev.key_code = hev->kind == MacOsEventKind::Focus;

@@ -676,9 +676,22 @@ elseif(DEFINED _desktop_host)
     kova_ui_test(kova_window_shell_tests test_window_shell.cpp ${_desktop_host})
 endif()
 if(WIN32)
+    set(window_shell_link "--link-lib=$<TARGET_FILE:kova_window_shell>" "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+    add_test(NAME kova_window_shell_win32_kova_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_window_shell_win32.kova" ${window_shell_link})
+    set_tests_properties(kova_window_shell_win32_kova_tests PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+elseif(APPLE)
+    set(window_shell_link "--link-lib=$<TARGET_FILE:kova_ui_host_macos>"
+        "--link-lib=$<TARGET_FILE:kova_apple_common>" ${kova_ui_pal_link_args})
+    foreach(framework IN ITEMS Cocoa QuartzCore IOSurface Metal)
+        list(APPEND window_shell_link "--link-lib=-framework" "--link-lib=${framework}")
+    endforeach()
+endif()
+if(WIN32 OR APPLE)
     add_test(NAME kova_window_shell_kova_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_window_shell.kova"
-        "--link-lib=$<TARGET_FILE:kova_window_shell>" "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_window_shell.kova" ${window_shell_link})
     set_tests_properties(kova_window_shell_kova_tests PROPERTIES
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
         ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
