@@ -145,7 +145,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
             const auto& b = boxes[c.box]; asc = b.asc; desc = b.desc;
             box_rects[c.box] = {std::min(lead, trail), lines.back().baseline - b.asc, b.w, b.asc + b.desc}; }
         cells.push_back({orig_off[c.u16s], orig_off[c.u16e], li, lead, trail, asc, desc}); }; if (!deterministic) {
-        PangoLayout* lay = tl_layout(); if (!lay) return false; cairo_t* cr = tl_outline_cr(); PangoAttrList* al = pango_attr_list_new();
+        PangoLayout* lay = tl_layout(); if (!lay) return false; cairo_t* cr = tl_outline_cr(); if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) { g_object_unref(lay); return false; } PangoAttrList* al = pango_attr_list_new();
         pango_layout_set_text(lay, u8.data(), static_cast<int>(u8.size()));
         pango_layout_set_width(lay, std::isfinite(max_w) ? pu(max_w) : -1); pango_layout_set_wrap(lay, PANGO_WRAP_WORD_CHAR);
         for (const auto& sg : segs) { add_pango_style(al, style_of(sg.span), sg.bs, sg.be); if (sg.box != kNo) {
@@ -173,7 +173,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                 cairo_rectangle(cr, lgr.x / kPS, base - pango_font_metrics_get_strikethrough_position(m) / kPS, lgr.width / kPS, pango_font_metrics_get_strikethrough_thickness(m) / kPS);
                 pango_font_metrics_unref(m); } capture_path_block(cr, sgit->span, 0.f, 0.f, 1.f, outlines);
         } while (pango_layout_iter_next_run(it)); pango_layout_iter_free(it); g_object_unref(lay); } else {
-        if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false;
+        if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false; cairo_t* cr = tl_outline_cr(); if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) return false;
         struct CM { float adv, asc, desc; uint32_t sb, se; }; std::vector<CM> cms; size_t sgi = 0; for (const auto& c : clus) {
             if (c.box != kNo) cms.push_back({boxes[c.box].w, boxes[c.box].asc, boxes[c.box].desc, 0, 0}); else {
                 const auto st = style_of(c.span); float adv = sim_adv(std::string_view(u8).substr(c.bs, c.be - c.bs), st.tok, st.sz);
@@ -193,7 +193,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                                          cstarts.data(), static_cast<uint32_t>(n), lv.data(), vo.data());
             size_t ve = e; while (ve > f && clus[ve - 1].sp) --ve;
             float x = 0.f; if (ve != f) for (int32_t lg : vo) { if (f + lg < ve) break; x -= cms[f + lg].adv; }
-            cairo_t* cr = tl_outline_cr(); for (int32_t lg : vo) {
+            for (int32_t lg : vo) {
                 const size_t i = f + static_cast<size_t>(lg); lefts[lg] = x; const bool rtl = (lv[lg] & 1) != 0;
                 const auto& cm = cms[i]; const auto& c = clus[i]; if (cm.adv > 0.f && cm.se > cm.sb) {
                     PangoLayout* gl = tl_layout(rtl ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR); if (!gl) { x += cm.adv; continue; }
@@ -213,8 +213,8 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                         int pw = 0; pango_layout_get_size(gl, &pw, nullptr); if (pw > 0) {
                             PangoLayoutIter* it = pango_layout_get_iter(gl); do {
                                 auto* run = pango_layout_iter_get_run_readonly(it); if (!run || !run->item->analysis.font) continue;
-                                auto eit = std::upper_bound(ends.begin(), ends.end(), static_cast<uint32_t>(run->item->offset));
-                                const uint32_t sp = segs[cm.sb + (eit - ends.begin())].span;
+                                if (run->item->offset < 0) continue; auto eit = std::upper_bound(ends.begin(), ends.end(), static_cast<uint32_t>(run->item->offset));
+                                if (eit == ends.end()) continue; const uint32_t sp = segs[cm.sb + (eit - ends.begin())].span;
                                 PangoRectangle ink{}, lg_r{}; pango_layout_iter_get_run_extents(it, &ink, &lg_r); float rx = lg_r.x / kPS;
                                 if (lg_r.width == 0 && ink.width > 0 && (ink.x >= pw || ink.x + ink.width <= 0)) rx += (pw * 0.5f - (ink.x + ink.width * 0.5f)) / kPS;
                                 cairo_move_to(cr, rx, 0); pango_cairo_glyph_string_path(cr, run->item->analysis.font, run->glyphs);

@@ -1,0 +1,548 @@
+//! Pure-Kova regression tests for w28 behaviors + PAL purefix:
+//! - SliderSpec large-domain float overflow guards (normalize, ratio, value_from_track_ratio, step_for_key, RTL)
+//! - SplitPaneGroup.create weight_sum +Inf overflow normalization and mixed invalid weight water-filling
+//! - render_pal.cpp eff_px overflow rejection, draw_mono_grid_rgba non-finite/large-finite guards
+//! - text_pal_pango.cpp multi-span RTL + combining marks + inline box shaping (deterministic and native paths)
+
+package main
+
+import std.collections.{Vec}
+import std.math.{abs_f64}
+import std.mem.{ArenaMgr, ByteSize, PinnedBuffer}
+import std.text.{byte_len}
+
+import x.infra.render.mono_grid_pal.{
+    MonoBgSpanC,
+    MonoGlyphInstC,
+    MonoGridBatchC,
+    MonoGridScrollC,
+    MonoImageQuadC,
+    PalMonoFont,
+    pal_draw_mono_grid_rgba,
+    pal_draw_mono_grid_rgba_scroll,
+}
+import x.pal.host_abi.{PalHostRectC}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.behaviors.slider.{SliderKey, SliderSpec}
+import x.ui.behaviors.splitter.{PaneConstraint, SplitPaneGroup}
+import x.ui.paragraph_shaper.{
+    ByteRange,
+    InlineBoxSpec,
+    ShapedParagraph,
+    TextBackend,
+    TextSpan,
+}
+
+fn is_nan_f64(v: f64) -> bool {
+    return v != v
+}
+
+fn is_inf_f64(v: f64) -> bool {
+    return !is_nan_f64(v) && is_nan_f64(v - v)
+}
+
+fn is_finite_f64(v: f64) -> bool {
+    return !is_nan_f64(v) && !is_inf_f64(v)
+}
+
+fn test_slider_large_domain_overflow_guards() -> void {
+    let spec = SliderSpec {
+        min: -1.0e308,
+        max: 1.0e308,
+        step: 0.0,
+        large_step: 0.0,
+        rtl: false,
+    }
+    assert(spec.ratio(1.0e308) == 1.0)
+    assert(spec.ratio(-1.0e308) == 0.0)
+    assert(abs_f64(spec.ratio(0.0) - 0.5) < 1.0e-12)
+    assert(abs_f64(spec.ratio(5.0e307) - 0.75) < 1.0e-12)
+    assert(abs_f64(spec.ratio(-5.0e307) - 0.25) < 1.0e-12)
+
+    assert(spec.value_from_track_ratio(0.5) == 0.0)
+    assert(spec.value_from_track_ratio(0.0) == -1.0e308)
+    assert(spec.value_from_track_ratio(1.0) == 1.0e308)
+
+    let step_r = spec.step_for_key(0.0, SliderKey.Right)
+    assert(is_finite_f64(step_r))
+    assert(step_r > 1.0e306 && step_r < 5.0e306)
+    assert(abs_f64(step_r - 2.0e306) < 1.0e298)
+
+    let step_l = spec.step_for_key(0.0, SliderKey.Left)
+    assert(is_finite_f64(step_l))
+    assert(abs_f64(step_l + 2.0e306) < 1.0e298)
+
+    let page_u = spec.step_for_key(0.0, SliderKey.PageUp)
+    assert(is_finite_f64(page_u))
+    assert(abs_f64(page_u - 2.0e307) < 1.0e299)
+
+    // RTL mirror on overflowing span
+    let rtl_spec = SliderSpec {
+        min: -1.0e308,
+        max: 1.0e308,
+        step: 0.0,
+        large_step: 0.0,
+        rtl: true,
+    }
+    assert(rtl_spec.value_from_track_ratio(0.0) == 1.0e308)
+    assert(rtl_spec.value_from_track_ratio(1.0) == -1.0e308)
+    assert(rtl_spec.value_from_track_ratio(0.5) == 0.0)
+    let rtl_r = rtl_spec.step_for_key(0.0, SliderKey.Right)
+    assert(is_finite_f64(rtl_r))
+    assert(abs_f64(rtl_r + 2.0e306) < 1.0e298)
+
+    // Huge domain with tiny step where (clamped - low) / step overflows +Inf
+    let tiny_step = SliderSpec {
+        min: 0.0,
+        max: 1.0e308,
+        step: 1.0e-308,
+        large_step: 0.0,
+        rtl: false,
+    }
+    assert(tiny_step.normalize(1.0e100) == 1.0e100)
+    assert(tiny_step.normalize(0.0) == 0.0)
+    assert(tiny_step.normalize(1.0e308) == 1.0e308)
+
+    // Normal [0.0, 100.0] range regression check
+    let normal = SliderSpec {
+        min: 0.0,
+        max: 100.0,
+        step: 5.0,
+        large_step: 20.0,
+        rtl: false,
+    }
+    assert(normal.normalize(12.6) == 15.0)
+    assert(abs_f64(normal.ratio(25.0) - 0.25) < 1.0e-12)
+    assert(normal.value_from_track_ratio(0.5) == 50.0)
+    assert(normal.step_for_key(20.0, SliderKey.Right) == 25.0)
+    assert(normal.step_for_key(20.0, SliderKey.PageUp) == 40.0)
+}
+
+fn test_splitter_weight_sum_overflow_normalization() -> void {
+    let split = SplitPaneGroup.create(
+        [1.0e308, 1.0e308, 1.0e307],
+        [
+            PaneConstraint { min_ratio: 0.0, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.0, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.0, max_ratio: 1.0 },
+        ],
+    )
+    defer split.destroy()
+
+    let exp_big = 10.0 / 21.0
+    let exp_small = 1.0 / 21.0
+    assert(abs_f64(split.ratio_at(0) - exp_big) < 1.0e-9)
+    assert(abs_f64(split.ratio_at(1) - exp_big) < 1.0e-9)
+    assert(abs_f64(split.ratio_at(2) - exp_small) < 1.0e-9)
+    assert(abs_f64(split.total_ratio() - 1.0) < 1.0e-9)
+
+    // Mixed NaN / +Inf / negative weights with large finite weights
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let split_nan = SplitPaneGroup.create(
+        [1.0e308, nan, 1.0e308],
+        [
+            PaneConstraint { min_ratio: 0.1, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.1, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.1, max_ratio: 1.0 },
+        ],
+    )
+    defer split_nan.destroy()
+    assert(abs_f64(split_nan.ratio_at(0) - 0.45) < 1.0e-9)
+    assert(abs_f64(split_nan.ratio_at(1) - 0.10) < 1.0e-9)
+    assert(abs_f64(split_nan.ratio_at(2) - 0.45) < 1.0e-9)
+    assert(abs_f64(split_nan.total_ratio() - 1.0) < 1.0e-9)
+
+    let split_mixed = SplitPaneGroup.create(
+        [1.0e308, pos_inf, -1.0, 1.0e308],
+        [
+            PaneConstraint { min_ratio: 0.05, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.05, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.05, max_ratio: 1.0 },
+            PaneConstraint { min_ratio: 0.05, max_ratio: 1.0 },
+        ],
+    )
+    defer split_mixed.destroy()
+    assert(abs_f64(split_mixed.ratio_at(0) - 0.45) < 1.0e-9)
+    assert(abs_f64(split_mixed.ratio_at(1) - 0.05) < 1.0e-9)
+    assert(abs_f64(split_mixed.ratio_at(2) - 0.05) < 1.0e-9)
+    assert(abs_f64(split_mixed.ratio_at(3) - 0.45) < 1.0e-9)
+    assert(abs_f64(split_mixed.total_ratio() - 1.0) < 1.0e-9)
+}
+
+@io
+fn test_render_pal_mono_font_and_grid_guards() -> void {
+    // Overflowing eff_px (+Inf) and huge finite eff_px (> 4096 px) must be rejected
+    let overflow_font = PalMonoFont.create("monospace", 1.0e30, 1.0e10)
+    assert(overflow_font.raw == 0)
+    let huge_finite_font = PalMonoFont.create("monospace", 1.0e20, 1.0)
+    assert(huge_finite_font.raw == 0)
+    let over_cap_font = PalMonoFont.create("monospace", 4097.0, 1.0)
+    assert(over_cap_font.raw == 0)
+    let scaled_over_cap_font = PalMonoFont.create("monospace", 2048.5, 2.0)
+    assert(scaled_over_cap_font.raw == 0)
+
+    let font = PalMonoFont.create("monospace", 14.0, 1.0)
+    assert(font.raw != 0)
+    defer font.destroy()
+
+    let w: u32 = 64
+    let h: u32 = 64
+    let stride: u32 = 64 * 4
+    let fb = unsafe { kova_pal_calloc(64 * 64, 4) }
+    assert(fb != 0)
+    defer unsafe { kova_pal_free(fb) }
+
+    let img_rgba = unsafe { kova_pal_calloc(16, 4) }
+    assert(img_rgba != 0)
+    defer unsafe { kova_pal_free(img_rgba) }
+
+    let nan_f32: f32 = 0.0 / 0.0
+    let inf_f32: f32 = 1.0 / 0.0
+
+    let batch_buf = PinnedBuffer[u8].try_zeroed(builtin.size_of[MonoGridBatchC](), 0) catch {
+        assert(false)
+        return
+    }
+    let batch_addr = batch_buf.ptr_addr()
+
+    // 1. padding_px = NaN -> must return false cleanly
+    let b_nan_pad = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: nan_f32,
+        cell_w_px: 8.0,
+        cell_h_px: 16.0,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x101010ff,
+        full_clear: true,
+        dirty_row_bitset: 0,
+        dirty_bitset_words: 0,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: 0,
+        glyph_count: 0,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_nan_pad) }
+    assert(!pal_draw_mono_grid_rgba(fb, w, h, stride, font, batch_addr))
+
+    // 2. padding_px = +Inf -> must return false cleanly
+    let b_inf_pad = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: inf_f32,
+        cell_w_px: 8.0,
+        cell_h_px: 16.0,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x101010ff,
+        full_clear: true,
+        dirty_row_bitset: 0,
+        dirty_bitset_words: 0,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: 0,
+        glyph_count: 0,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_inf_pad) }
+    assert(!pal_draw_mono_grid_rgba(fb, w, h, stride, font, batch_addr))
+
+    // 3. cell_h_px = +Inf + dirty row bitset + NaN/huge-finite image quads & NaN-radius bg_span
+    let bitset_buf = PinnedBuffer[u8].try_zeroed(8, 0) catch {
+        assert(false)
+        return
+    }
+    unsafe { ptr_store[u64](builtin.lossy_to[i64](bitset_buf.ptr_addr()), 0, 15) }
+
+    let imgs_buf = PinnedBuffer[u8].try_zeroed(2 * builtin.size_of[MonoImageQuadC](), 0) catch {
+        assert(false)
+        return
+    }
+    let img0 = MonoImageQuadC {
+        image_id: 1,
+        z_index: -1,
+        dst_px: PalHostRectC { x: nan_f32, y: 0.0, w: 10.0, h: 10.0 },
+        rgba_ptr: img_rgba,
+        width_px: 4,
+        height_px: 4,
+        generation: 1,
+    }
+    let img1 = MonoImageQuadC {
+        image_id: 2,
+        z_index: -1,
+        dst_px: PalHostRectC { x: -1.0e20, y: 0.0, w: 1.0e20, h: 10.0 },
+        rgba_ptr: img_rgba,
+        width_px: 4,
+        height_px: 4,
+        generation: 1,
+    }
+    unsafe {
+        ptr_store[MonoImageQuadC](builtin.lossy_to[i64](imgs_buf.ptr_addr()), 0, img0)
+        ptr_store[MonoImageQuadC](builtin.lossy_to[i64](imgs_buf.ptr_addr()), 1, img1)
+    }
+
+    let spans_buf = PinnedBuffer[u8].try_zeroed(builtin.size_of[MonoBgSpanC](), 0) catch {
+        assert(false)
+        return
+    }
+    let span0 = MonoBgSpanC {
+        row: 0,
+        start_col: 0,
+        span_cols: 4,
+        layer: 0,
+        rgba8: 0xff0000ff,
+        radius_px: nan_f32,
+    }
+    unsafe { ptr_store[MonoBgSpanC](builtin.lossy_to[i64](spans_buf.ptr_addr()), 0, span0) }
+
+    let b_mixed = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: 0.0,
+        cell_w_px: 8.0,
+        cell_h_px: inf_f32,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: spans_buf.ptr_addr(),
+        bg_span_count: 1,
+        glyphs: 0,
+        glyph_count: 0,
+        images: imgs_buf.ptr_addr(),
+        image_count: 2,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_mixed) }
+    assert(pal_draw_mono_grid_rgba(fb, w, h, stride, font, batch_addr))
+
+    // 4. Non-empty glyphs + underline with large finite padding_px and spanning huge cell/baseline
+    let glyphs_buf = PinnedBuffer[u8].try_zeroed(2 * builtin.size_of[MonoGlyphInstC](), 0) catch {
+        assert(false)
+        return
+    }
+    let glyph0 = MonoGlyphInstC {
+        codepoint: 65,
+        col: 0,
+        row: 0,
+        fg_rgba8: 0xffffffff,
+        cell_span: 1,
+        style_flags: 4,
+        ext_cluster_id: 0,
+    }
+    let glyph1 = MonoGlyphInstC {
+        codepoint: 66,
+        col: 60000,
+        row: 1,
+        fg_rgba8: 0xffffffff,
+        cell_span: 2,
+        style_flags: 4,
+        ext_cluster_id: 0,
+    }
+    unsafe {
+        ptr_store[MonoGlyphInstC](builtin.lossy_to[i64](glyphs_buf.ptr_addr()), 0, glyph0)
+        ptr_store[MonoGlyphInstC](builtin.lossy_to[i64](glyphs_buf.ptr_addr()), 1, glyph1)
+    }
+
+    let b_huge_pad_glyph = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: 1.0e20,
+        cell_w_px: 8.0,
+        cell_h_px: 16.0,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: glyphs_buf.ptr_addr(),
+        glyph_count: 2,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_huge_pad_glyph) }
+    assert(pal_draw_mono_grid_rgba(fb, w, h, stride, font, batch_addr))
+
+    let b_spanning_huge_glyph = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: -1.0e20,
+        cell_w_px: 2.0e20,
+        cell_h_px: 2.0e20,
+        baseline_px: 1.0e20,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: glyphs_buf.ptr_addr(),
+        glyph_count: 2,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_spanning_huge_glyph) }
+    assert(pal_draw_mono_grid_rgba(fb, w, h, stride, font, batch_addr))
+
+    // 5. Scroll pre-shift guards with non-zero scroll_delta_rows and +Inf/NaN/large-finite geometry
+    let scroll_buf = PinnedBuffer[u8].try_zeroed(builtin.size_of[MonoGridScrollC](), 0) catch {
+        assert(false)
+        return
+    }
+    let scroll_addr = scroll_buf.ptr_addr()
+    let sc = MonoGridScrollC {
+        scroll_delta_rows: 1,
+        viewport_row_start: 0,
+        viewport_rows: 4,
+        flags: 0,
+    }
+    unsafe { ptr_store[MonoGridScrollC](builtin.lossy_to[i64](scroll_addr), 0, sc) }
+
+    let b_scroll_inf_cell_h = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: 0.0,
+        cell_w_px: 8.0,
+        cell_h_px: inf_f32,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: glyphs_buf.ptr_addr(),
+        glyph_count: 2,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_scroll_inf_cell_h) }
+    assert(pal_draw_mono_grid_rgba_scroll(fb, w, h, stride, font, batch_addr, scroll_addr))
+
+    let b_scroll_nan_pad = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: nan_f32,
+        cell_w_px: 8.0,
+        cell_h_px: 16.0,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: glyphs_buf.ptr_addr(),
+        glyph_count: 2,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_scroll_nan_pad) }
+    assert(!pal_draw_mono_grid_rgba_scroll(fb, w, h, stride, font, batch_addr, scroll_addr))
+
+    let b_scroll_huge_finite = MonoGridBatchC {
+        cols: 8,
+        rows: 4,
+        padding_px: 1.0e20,
+        cell_w_px: 8.0,
+        cell_h_px: 1.0e20,
+        baseline_px: 12.0,
+        default_bg_rgba8: 0x202020ff,
+        full_clear: false,
+        dirty_row_bitset: bitset_buf.ptr_addr(),
+        dirty_bitset_words: 1,
+        bg_spans: 0,
+        bg_span_count: 0,
+        glyphs: glyphs_buf.ptr_addr(),
+        glyph_count: 2,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_addr), 0, b_scroll_huge_finite) }
+    assert(pal_draw_mono_grid_rgba_scroll(fb, w, h, stride, font, batch_addr, scroll_addr))
+}
+
+@io
+fn test_text_pal_pango_multispan_rtl_and_inline_box() -> void {
+    // Exercise both deterministic and native Pango paths with multi-span RTL + combining marks + inline box
+    let text = "Hello \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} e\u{0301} world"
+    let n_u32 = builtin.lossy_to[u32](byte_len(text))
+
+    let mut spans = Vec[TextSpan].new()
+    spans.push(TextSpan { byte_range: ByteRange { start: 0, end: 6 }, font_size: 14.0, weight: 700 })
+    spans.push(TextSpan { byte_range: ByteRange { start: 6, end: 17 }, font_size: 16.0, weight: 400 })
+    spans.push(TextSpan { byte_range: ByteRange { start: 17, end: 18 }, font_size: 14.0, weight: 700 })
+    spans.push(TextSpan { byte_range: ByteRange { start: 18, end: n_u32 }, font_size: 14.0, weight: 400 })
+
+    let mut boxes = Vec[InlineBoxSpec].new()
+    boxes.push(InlineBoxSpec {
+        byte_offset: 6,
+        width: 18.0,
+        ascent: 12.0,
+        descent: 4.0,
+    })
+
+    let det_res = ShapedParagraph.shape_with_backend(
+        text,
+        spans.as_slice(),
+        boxes.as_slice(),
+        180.0,
+        TextBackend.Deterministic,
+    )
+    assert(det_res.is_ok())
+    if let Ok(p_det) = det_res {
+        assert(p_det.line_count() >= 1)
+        assert(p_det.positioned_count() >= 1)
+        p_det.destroy()
+    }
+
+    let nat_res = ShapedParagraph.shape_with_backend(
+        text,
+        spans.as_slice(),
+        boxes.as_slice(),
+        180.0,
+        TextBackend.Native,
+    )
+    assert(nat_res.is_ok())
+    if let Ok(p_nat) = nat_res {
+        assert(p_nat.line_count() >= 1)
+        assert(p_nat.outline_bytes_len() > 0)
+        assert(p_nat.utf16_length() > 0)
+        p_nat.destroy()
+    }
+}
+
+@io
+fn main() -> void {
+    let memory = ArenaMgr.new(ByteSize.b(16777216))
+    defer memory.destroy()
+    with (mem: memory) {
+        test_slider_large_domain_overflow_guards()
+        test_splitter_weight_sum_overflow_normalization()
+        test_render_pal_mono_font_and_grid_guards()
+        test_text_pal_pango_multispan_rtl_and_inline_box()
+    }
+    println("test_w28_behaviors_pal_purefix: PASS")
+}
+
