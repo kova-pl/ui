@@ -5,6 +5,31 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Windows WIC, first frame, max 64 megapixels. WebP requires a WIC codec or
+// application-local libwebp.dll. Keep the returned handle live through replay. Zero indicates failure.
+uint64_t kova_pal_image_register_bytes(const uint8_t*, size_t, uint32_t* out_w, uint32_t* out_h);
+uint64_t kova_pal_image_register_file(const char* utf8_path, uint32_t* out_w, uint32_t* out_h);
+void kova_pal_image_release(uint64_t image_id);
+
+// UTF-8 byte ranges, sizes in points, geometry in DIPs. Zero size/weight
+// inherit defaults. Family is a borrowed NUL-terminated UTF-8 name or NULL.
+// Color and flags are reserved for painting. Returns 1 on success, 0 on error.
+typedef struct KovaTextRunC {
+    uint32_t start_byte, byte_len;
+    float font_size;
+    uint16_t font_weight;
+    uint8_t italic, underline, strikethrough, flags;
+    uint32_t color_rgba;
+    const char* font_family;
+} KovaTextRunC;
+int32_t kova_dwrite_rich_measure(const char*, size_t, const KovaTextRunC*, size_t,
+    float max_width, float line_height_mult, float* width, float* height, uint32_t* lines);
+// Returns the cluster start and whether the trailing half was hit.
+int32_t kova_dwrite_rich_hittest_point(const char*, size_t, const KovaTextRunC*, size_t,
+    float max_width, float x, float y, uint32_t* byte_offset, int32_t* trailing);
+int32_t kova_dwrite_rich_caret_rect(const char*, size_t, const KovaTextRunC*, size_t,
+    float max_width, uint32_t byte_offset, float* x, float* y, float* height);
+
 typedef struct kova_ui_host kova_ui_host_t;
 typedef struct { float x; float y; float w; float h; } kova_ui_rect_c_t;
 typedef struct { uint8_t r; uint8_t g; uint8_t b; uint8_t a; } kova_ui_rgba_c_t;

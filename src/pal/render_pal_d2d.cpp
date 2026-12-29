@@ -16,6 +16,17 @@
 #include <cmath>
 #include <cstring>
 #include <numbers>
+#include <array>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#ifdef _MSC_VER
+#pragma comment(lib, "windowscodecs")
+#pragma comment(lib, "dwrite")
+#pragma comment(lib, "d2d1")
+#pragma comment(lib, "ole32")
+#endif
 #include <string>
 #include <vector>
 
@@ -350,9 +361,9 @@ bool command(Reader& r, unsigned& op, unsigned& flags, float (&v)[7],
     if (!r.word(hdr)) return false;
     op = hdr & 255;
     flags = hdr >> 24;
-    const unsigned n = op == 32 ? 6 : op == 33 ? 7 : 3;
+    const unsigned n = op == 32 ? 6 : (op == 33 || op == 35) ? 7 : 3;
     unsigned mask = (hdr >> 16) & 255;
-    if (op > 34 || flags || ((hdr >> 8) & 255) != n || (mask >> n)) return false;
+    if (op > 35 || flags || ((hdr >> 8) & 255) != n || (mask >> n)) return false;
     for (unsigned i=0; i<n; ++i) {
         uint32_t w;
         if (!r.word(w)) return false;
@@ -408,6 +419,157 @@ struct Drawing {
         return true;
     }
     ~Drawing() { if (rt) { pop(0); rt->EndDraw(); } }
+};
+
+struct Image {
+    UINT w, h;
+    std::vector<BYTE> rgba;
+};
+std::mutex registry_mutex;
+std::unordered_map<uint64_t, std::shared_ptr<Image>> registry;
+uint64_t next_image = 1;
+
+std::wstring wide_string(const char* s, int len) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, len, nullptr, 0);
+    std::wstring result(n, 0);
+    if (n && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, len, result.data(), n) != n) return {};
+    if (len == -1 && n) result.pop_back();
+    return result;
+}
+
+// Some Windows installations lack the optional WIC WebP codec. Allow
+// applications already shipping libwebp to use it without a link dependency.
+bool decode_webp(IStream* stream, Image& image) {
+    BYTE header[12];
+    ULONG read = 0;
+    if (FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr)) ||
+        FAILED(stream->Read(header,sizeof header,&read)) || read != sizeof header ||
+        memcmp(header,"RIFF",4) || memcmp(header+8,"WEBP",4)) return false;
+    STATSTG stat{};
+    if (FAILED(stream->Stat(&stat,STATFLAG_NONAME)) || stat.cbSize.QuadPart > 256ull*1024*1024 ||
+        FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) return false;
+    struct Module {
+        HMODULE dll = LoadLibraryExW(L"libwebp.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~Module() { if (dll) FreeLibrary(dll); }
+    } webp;
+    if (!webp.dll) return false;
+    using Info = int (__cdecl*)(const BYTE*,size_t,int*,int*);
+    using Decode = BYTE* (__cdecl*)(const BYTE*,size_t,BYTE*,size_t,int);
+    auto info = reinterpret_cast<Info>(GetProcAddress(webp.dll,"WebPGetInfo"));
+    auto decode = reinterpret_cast<Decode>(GetProcAddress(webp.dll,"WebPDecodeRGBAInto"));
+    if (!info || !decode) return false;
+    std::vector<BYTE> input(stat.cbSize.LowPart);
+    int w, h;
+    if (FAILED(stream->Read(input.data(),ULONG(input.size()),&read)) || read != input.size() ||
+        !info(input.data(),input.size(),&w,&h) || w <= 0 || h <= 0 || uint64_t(w)*h > 64ull*1024*1024) return false;
+    image.w = w;
+    image.h = h;
+    image.rgba.resize(size_t(w)*h*4);
+    return decode(input.data(),input.size(),image.rgba.data(),image.rgba.size(),w*4) != nullptr;
+}
+
+uint64_t decode_image(const uint8_t* data, size_t len, const char* path, UINT* w, UINT* h) {
+    Apartment com;
+    if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) return 0;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream))) return 0;
+    if (path) {
+        auto file = wide_string(path, -1);
+        if (file.empty() || FAILED(stream->InitializeFromFilename(file.c_str(), GENERIC_READ))) return 0;
+    } else if (!data || !len || len > UINT_MAX ||
+               FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data), UINT(len)))) return 0;
+    auto image = std::make_shared<Image>();
+    auto& [width, height, rgba] = *image;
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
+        if (!decode_webp(stream.Get(), *image)) return 0;
+    } else {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&width, &height)) ||
+            !width || !height || uint64_t(width)*height > 64ull*1024*1024 ||
+            FAILED(factory->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                nullptr, 0, WICBitmapPaletteTypeCustom))) return 0;
+        rgba.resize(size_t(width)*height*4);
+        if (FAILED(converter->CopyPixels(nullptr, width*4, UINT(rgba.size()), rgba.data()))) return 0;
+    }
+    std::lock_guard lock(registry_mutex);
+    if (!next_image) return 0;
+    auto id = next_image++;
+    registry.emplace(id, image);
+    if (w) *w = width;
+    if (h) *h = height;
+    return id;
+}
+
+// A WIC replay owns exactly one target. Never reuse device resources on another.
+struct ImageCache {
+    struct Entry { uint64_t id; ComPtr<ID2D1Bitmap> bitmap; size_t bytes; };
+    std::list<Entry> entries;
+    size_t bytes = 0;
+
+    ID2D1Bitmap* get(ID2D1RenderTarget* rt, uint64_t id) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->id != id) continue;
+            entries.splice(entries.begin(), entries, it);
+            return entries.front().bitmap.Get();
+        }
+        std::shared_ptr<Image> image;
+        {
+            std::lock_guard lock(registry_mutex);
+            auto it = registry.find(id);
+            if (it == registry.end()) return nullptr;
+            image = it->second;
+        }
+        auto& [w, h, rgba] = *image;
+        if (std::max(w, h) > rt->GetMaximumBitmapSize()) return nullptr;
+        std::vector<uint32_t> pixels(rgba.size()/4);
+        for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = premul(&rgba[i*4]);
+        ComPtr<ID2D1Bitmap> bitmap;
+        if (FAILED(rt->CreateBitmap(D2D1::SizeU(w,h), pixels.data(), w*4,
+            D2D1::BitmapProperties(rt->GetPixelFormat()), &bitmap))) return nullptr;
+        entries.push_front({id, bitmap, rgba.size()});
+        bytes += rgba.size();
+        while (entries.size() > 1 && (entries.size() > 64 || bytes > 64*1024*1024)) {
+            bytes -= entries.back().bytes;
+            entries.pop_back();
+        }
+        return bitmap.Get();
+    }
+
+    bool draw(Reader& r, ID2D1Factory* factory, ID2D1RenderTarget* rt, const float* v) {
+        uint32_t lo, hi;
+        auto [x,y,w,h,opacity,fit,radius] = std::array{v[0],v[1],v[2],v[3],v[4],v[5],v[6]};
+        if (!r.word(lo) || !r.word(hi) || w <= 0 || h <= 0 || radius < 0 ||
+            opacity < 0 || opacity > 1 || (fit != 0 && fit != 1 && fit != 2)) return false;
+        auto bitmap = get(rt, (uint64_t(hi)<<32) | lo);
+        if (!bitmap) return false;
+        auto [sw,sh] = bitmap->GetSize();
+        auto src = D2D1::RectF(0,0,sw,sh);
+        if (fit == 1) {
+            float scale = std::min(w/sw,h/sh);
+            x += (w-sw*scale)/2; y += (h-sh*scale)/2;
+            w = sw*scale; h = sh*scale;
+        } else if (fit == 2) {
+            float scale = std::max(w/sw,h/sh);
+            src = D2D1::RectF((sw-w/scale)/2,(sh-h/scale)/2,(sw+w/scale)/2,(sh+h/scale)/2);
+        }
+        auto dst = D2D1::RectF(x,y,x+w,y+h);
+        ComPtr<ID2D1RoundedRectangleGeometry> clip;
+        ComPtr<ID2D1Layer> layer;
+        if (radius > 0) {
+            radius = std::min(radius, std::min(w,h)/2);
+            if (FAILED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(dst,radius,radius), &clip)) ||
+                FAILED(rt->CreateLayer(&layer))) return false;
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),clip.Get()), layer.Get());
+        }
+        rt->DrawBitmap(bitmap,dst,opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,src);
+        if (layer) rt->PopLayer();
+        return true;
+    }
 };
 
 bool material(Reader& r, ID2D1Factory* factory, Drawing& drawing,
@@ -559,6 +721,112 @@ struct Mask {
 // D2D requires strict LIFO across both kinds of clip, even on decode errors.
 } // namespace
 
+namespace {
+static_assert(offsetof(KovaTextRunC, color_rgba) == 20 && offsetof(KovaTextRunC, font_family) == 24);
+
+struct RichLayout {
+    ComPtr<IDWriteTextLayout> layout;
+    // One byte index per UTF-16 code unit, plus an end sentinel. Both halves
+    // of a surrogate pair point to the same leading byte.
+    std::vector<uint32_t> bytes;
+
+    bool position(uint32_t byte, UINT32& pos) const {
+        auto it = std::lower_bound(bytes.begin(), bytes.end(), byte);
+        if (it == bytes.end() || *it != byte) return false;
+        pos = UINT32(it - bytes.begin());
+        return true;
+    }
+
+    bool create(const char* text, size_t len, const KovaTextRunC* runs, size_t count, float width) {
+        if (!text || len > INT_MAX || (!runs && count) || !std::isfinite(width) || width <= 0) return false;
+        auto str = wide_string(text, int(len));
+        if (len && str.empty()) return false;
+        bytes.reserve(str.size()+1);
+        for (uint32_t i = 0; i < len; ++i) {
+            auto c = uint8_t(text[i]);
+            if ((c & 0xc0) == 0x80) continue;
+            bytes.push_back(i);
+            if (c >= 0xf0) bytes.push_back(i);
+        }
+        bytes.push_back(UINT32(len));
+        ComPtr<IDWriteFactory> factory;
+        ComPtr<IDWriteTextFormat> format;
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) ||
+            FAILED(factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16, L"", &format)) ||
+            FAILED(factory->CreateTextLayout(str.data(), UINT32(str.size()), format.Get(), width, 1e7f, &layout))) return false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& run = runs[i];
+            UINT32 start, end;
+            if (run.start_byte > len || run.byte_len > len-run.start_byte ||
+                !position(run.start_byte,start) || !position(run.start_byte+run.byte_len,end) ||
+                !std::isfinite(run.font_size) || run.font_size < 0 || run.font_weight > 999) return false;
+            if (start == end) continue;
+            DWRITE_TEXT_RANGE range{start,end-start};
+            if (run.font_family) {
+                auto name = wide_string(run.font_family,-1);
+                if (name.empty() || FAILED(layout->SetFontFamilyName(name.c_str(), range))) return false;
+            }
+            if ((run.font_size && FAILED(layout->SetFontSize(run.font_size*(96.f/72),range))) ||
+                (run.font_weight && FAILED(layout->SetFontWeight(DWRITE_FONT_WEIGHT(run.font_weight),range))) ||
+                FAILED(layout->SetFontStyle(run.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,range)) ||
+                FAILED(layout->SetUnderline(run.underline,range)) ||
+                FAILED(layout->SetStrikethrough(run.strikethrough,range))) return false;
+        }
+        return true;
+    }
+};
+}
+
+int32_t kova_dwrite_rich_measure(const char* text, size_t len, const KovaTextRunC* runs, size_t count,
+        float width, float mult, float* w, float* h, uint32_t* lines) try {
+    RichLayout rich;
+    DWRITE_TEXT_METRICS metrics{};
+    if (!w || !h || !lines || !std::isfinite(mult) || mult <= 0 || !rich.create(text,len,runs,count,width) ||
+        (mult != 1 && FAILED(rich.layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL,mult,mult))) ||
+        FAILED(rich.layout->GetMetrics(&metrics))) return 0;
+    *w = metrics.widthIncludingTrailingWhitespace;
+    *h = metrics.height;
+    *lines = metrics.lineCount;
+    return 1;
+} catch (...) { return 0; }
+
+int32_t kova_dwrite_rich_hittest_point(const char* text, size_t len, const KovaTextRunC* runs, size_t count,
+        float width, float x, float y, uint32_t* offset, int32_t* trailing) try {
+    RichLayout rich;
+    DWRITE_HIT_TEST_METRICS hit{};
+    BOOL tail, inside;
+    if (!offset || !trailing || !std::isfinite(x) || !std::isfinite(y) || !rich.create(text,len,runs,count,width) ||
+        FAILED(rich.layout->HitTestPoint(x,y,&tail,&inside,&hit)) || hit.textPosition >= rich.bytes.size()) return 0;
+    *offset = rich.bytes[hit.textPosition];
+    *trailing = tail != FALSE;
+    return 1;
+} catch (...) { return 0; }
+
+int32_t kova_dwrite_rich_caret_rect(const char* text, size_t len, const KovaTextRunC* runs, size_t count,
+        float width, uint32_t offset, float* x, float* y, float* height) try {
+    RichLayout rich;
+    DWRITE_HIT_TEST_METRICS hit{};
+    UINT32 pos;
+    if (!x || !y || !height || !rich.create(text,len,runs,count,width) || !rich.position(offset,pos) ||
+        FAILED(rich.layout->HitTestTextPosition(pos,FALSE,x,y,&hit))) return 0;
+    *height = hit.height;
+    return 1;
+} catch (...) { return 0; }
+
+uint64_t kova_pal_image_register_bytes(const uint8_t* data, size_t len, UINT* w, UINT* h) try {
+    return decode_image(data, len, nullptr, w, h);
+} catch (...) { return 0; }
+
+uint64_t kova_pal_image_register_file(const char* path, UINT* w, UINT* h) try {
+    return decode_image(nullptr, 0, path, w, h);
+} catch (...) { return 0; }
+
+void kova_pal_image_release(uint64_t id) {
+    std::lock_guard lock(registry_mutex);
+    registry.erase(id);
+}
+
 extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) try {
@@ -580,6 +848,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
         FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
         FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &rt)) ||
         FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f,1.f), &brush))) return false;
+    ImageCache images;
     State st;
     std::vector<State> stack;
     std::vector<Mask> masks;
@@ -761,6 +1030,9 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
         }
         case 32: case 33:
             if (!material(r,factory.Get(),drawing,st.transform,v,op==33)) return false;
+            break;
+        case 35:
+            if (!images.draw(r, factory.Get(), rt.Get(), v)) return false;
             break;
         case 34:
             if (!conic(r,rt.Get(),st.transform,v)) return false;

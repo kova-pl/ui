@@ -29,6 +29,26 @@ static int test_clipboard() {
     CHECK(station && SetProcessWindowStation(station));
     auto desktop = CreateDesktopW(L"ClipboardTest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
     CHECK(desktop && SetThreadDesktop(desktop));
+    const char* parts[] = {"\xe6\x96\x87", "<b>\xe6\x96\x87</b>", "a,\xe6\x96\x87\r\n"};
+    CHECK(kova_win_clipboard_set_rich(parts[0],strlen(parts[0]),parts[1],strlen(parts[1]),parts[2],strlen(parts[2])));
+    CHECK(OpenClipboard(nullptr));
+    auto html = GetClipboardData(RegisterClipboardFormatW(L"HTML Format"));
+    CHECK(html);
+    auto raw = static_cast<const char*>(GlobalLock(html));
+    size_t a,b,c,d;
+    CHECK(raw && sscanf_s(raw,"Version:0.9\r\nStartHTML:%zu\r\nEndHTML:%zu\r\nStartFragment:%zu\r\nEndFragment:%zu",
+                          &a,&b,&c,&d)==4);
+    CHECK(a<c && c<d && d<b && b==strlen(raw) && !strncmp(raw+a,"<html>",6));
+    CHECK(std::string(raw+c,d-c)==parts[1]);
+    GlobalUnlock(html);
+    CloseClipboard();
+    for (int i=0; i<3; ++i) {
+        size_t len;
+        CHECK(kova_win_clipboard_get_format(i,nullptr,0,&len) && len==strlen(parts[i]));
+        std::vector<char> buf(len);
+        CHECK(!kova_win_clipboard_get_format(i,buf.data(),len-1,&len) && !buf[0]);
+        CHECK(kova_win_clipboard_get_format(i,buf.data(),len,&len) && !memcmp(buf.data(),parts[i],len));
+    }
     const uint8_t paths[] = "C:\\a b.txt\0D:\\\xe6\x96\x87.txt";
     using Microsoft::WRL::ComPtr;
     ComPtr<IDataObject> data;

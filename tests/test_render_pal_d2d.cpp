@@ -187,5 +187,47 @@ int main() {
     CHECK(!replay() && pixels==sweep);
     tape.clear(); op(34,{0,0,0}); word(0xffffffff);
     CHECK(!replay() && pixels==sweep);
+    // 2x1 24-bit BMP: red and blue, padded to a DWORD.
+    const uint8_t bmp[] = {
+        'B','M',62,0,0,0,0,0,0,0,54,0,0,0,40,0,0,0,2,0,0,0,1,0,0,0,
+        1,0,24,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,255,255,0,0,0,0
+    };
+    uint32_t w=0,h=0;
+    CHECK(!kova_pal_image_register_bytes(bmp,8,&w,&h));
+    auto id = kova_pal_image_register_bytes(bmp,sizeof bmp,&w,&h);
+    CHECK(id && w == 2 && h == 1);
+    tape.clear();
+    for (int i=0; i<3; ++i) {
+        op(35,{float(i*40),0,40,40,i==0 ? .5f : 1.f,float(i),i==2 ? 12.f : 0.f});
+        word(uint32_t(id)); word(uint32_t(id>>32));
+    }
+    CHECK(replay());
+    CHECK(at(8,4)[0]>245 && std::abs(at(8,4)[3]-128)<=1);
+    CHECK(!at(48,9)[3] && !at(48,30)[3] && at(48,15)[0]>245 && at(72,15)[2]>245);
+    CHECK(!at(80,0)[3] && at(100,3)[3]>245 && at(100,20)[0]>90 && at(100,20)[2]>90);
+    CHECK(repeat_frame("registered-image"));
+    kova_pal_image_release(id);
+    CHECK(!replay());
+
+    const char mixed[] = "\xe4\xb8\xad\xe6\x96\x87" "Ab";
+    KovaTextRunC runs[] = {{0,6,22,700,0,1,0,0,0,"Microsoft YaHei"}, {6,2,12,400,1,0,1,0,0,"Arial"}};
+    float tw,th,x,y,ch,prev=-1;
+    uint32_t lines,offset;
+    int32_t trailing;
+    CHECK(kova_dwrite_rich_measure(mixed,8,runs,2,400,1,&tw,&th,&lines));
+    CHECK(tw>50 && th>22 && lines==1);
+    for (uint32_t byte : {0u,3u,6u,7u,8u}) {
+        CHECK(kova_dwrite_rich_caret_rect(mixed,8,runs,2,400,byte,&x,&y,&ch));
+        CHECK(x>prev && ch>0);
+        prev=x;
+    }
+    CHECK(kova_dwrite_rich_hittest_point(mixed,8,runs,2,400,tw/2,th/2,&offset,&trailing));
+    CHECK(offset==3 && (trailing==0 || trailing==1));
+    CHECK(!kova_dwrite_rich_caret_rect(mixed,8,runs,2,400,1,&x,&y,&ch));
+    CHECK(kova_dwrite_rich_measure(mixed,8,runs,2,40,1.5f,&tw,&ch,&lines) && lines>1 && ch>th);
+    CHECK(kova_dwrite_rich_caret_rect("\xf0\x9f\x98\x80" "a",5,nullptr,0,400,4,&x,&y,&ch) && x>0);
+    runs[0].byte_len=5;
+    CHECK(!kova_dwrite_rich_measure(mixed,8,runs,2,400,1,&tw,&th,&lines));
     std::puts("Direct2D RGBA checks passed");
 }

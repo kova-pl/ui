@@ -768,6 +768,44 @@ void kova_win_set_ime_caret_rect(kova_win_shell_t* win, float x, float y, float 
     }
 }
 
+static NSString* rich_type(int kind) {
+    if (kind == 0) return NSPasteboardTypeString;
+    if (kind == 1) return NSPasteboardTypeHTML;
+    return kind == 2 ? @"public.comma-separated-values-text" : nil;
+}
+
+int32_t kova_win_clipboard_set_rich(const char* plain, size_t pn, const char* html, size_t hn,
+                                    const char* csv, size_t cn) {
+    @autoreleasepool {
+        const char* values[] = {plain, html, csv};
+        size_t lengths[] = {pn, hn, cn};
+        NSPasteboardItem* item = [[NSPasteboardItem alloc] init];
+        for (int i = 0; i < 3; ++i) {
+            if (!values[i] && lengths[i]) return 0;
+            NSString* s = [[NSString alloc] initWithBytes:values[i] length:lengths[i] encoding:NSUTF8StringEncoding];
+            if (!s || ![item setString:s forType:rich_type(i)]) return 0;
+        }
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb writeObjects:@[item]];
+    }
+}
+
+int32_t kova_win_clipboard_get_format(int32_t kind, char* out, size_t cap, size_t* len) {
+    @autoreleasepool {
+        if (!len) return 0;
+        *len = 0;
+        if (!rich_type(kind)) return 0;
+        NSString* s = [[NSPasteboard generalPasteboard] stringForType:rich_type(kind)];
+        NSData* data = [s dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return 0;
+        *len = data.length;
+        if (out && cap < *len) return 0;
+        if (out && *len) memcpy(out,data.bytes,*len);
+        return 1;
+    }
+}
+
 void kova_win_clipboard_copy(const uint8_t* utf8, size_t len) {
     if (!utf8 || len == 0) return;
     @autoreleasepool {

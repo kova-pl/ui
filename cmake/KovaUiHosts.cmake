@@ -52,13 +52,14 @@ endif()
 # Keep the C shell in the exported platform archive (KovaUI::Desktop).
 if(WIN32)
     add_library(kova_window_shell STATIC src/ui_host/window_shell.cpp
+        src/pal/render_pal_d2d.cpp
         src/ui_host/win32/window_shell_win32.cpp
         src/ui_host/win32/window_files_win32.cpp)
     target_include_directories(kova_window_shell PUBLIC
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
     target_compile_features(kova_window_shell PRIVATE cxx_std_20)
     target_link_libraries(kova_window_shell PUBLIC kova_pal_sys user32 gdi32
-        d2d1 d3d11 dcomp dwmapi imm32 shell32 ole32 uuid)
+        d2d1 windowscodecs dwrite d3d11 dcomp dwmapi imm32 shell32 ole32 uuid)
     if(MSVC)
         set_property(TARGET kova_window_shell PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
         target_compile_options(kova_window_shell PRIVATE /Gy /Gw)

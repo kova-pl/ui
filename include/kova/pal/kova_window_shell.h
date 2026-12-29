@@ -177,6 +177,12 @@ bool kova_win_begin_file_drag(kova_win_shell_t* win, const uint8_t* paths_nul_se
                               size_t total_len, bool allow_move);
 bool kova_win_clipboard_set_files(const uint8_t* paths_nul_sep, size_t total_len, bool is_cut);
 size_t kova_win_clipboard_get_files(uint8_t* out_buf, size_t cap, bool* out_is_cut);
+// Returns 1 on success. Kinds 0/1/2 are plain text, HTML fragment and CSV.
+// A null output queries the UTF-8 byte count (no terminator). Short buffers
+// receive the required length but no partial data and return 0.
+int32_t kova_win_clipboard_set_rich(const char* plain, size_t plain_len,
+    const char* html, size_t html_len, const char* csv, size_t csv_len);
+int32_t kova_win_clipboard_get_format(int32_t kind, char* out, size_t cap, size_t* out_len);
 void kova_win_clipboard_copy(const uint8_t* utf8, size_t len);
 size_t kova_win_clipboard_paste(uint8_t* out_buf, size_t cap);
 

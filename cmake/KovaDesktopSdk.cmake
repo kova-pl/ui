@@ -30,7 +30,8 @@ foreach(_pal IN ITEMS render_pal text_pal kova_render_pal kova_text_pal kova_pal
     endif()
 endforeach()
 install(FILES x/ui/kit/hover_state.kova DESTINATION x/ui/kit COMPONENT DesktopSDK)
-install(FILES x/ui/desktop_app.kova x/ui/window_shell.kova DESTINATION x/ui COMPONENT DesktopSDK)
+install(FILES x/ui/desktop_app.kova x/ui/window_shell.kova x/ui/image_cache.kova x/ui/rich_text_layout.kova
+        DESTINATION x/ui COMPONENT DesktopSDK)
 install(FILES x/infra/render/tape.kova x/infra/render/tape_pal.kova x/infra/render/frame_arena.kova
         DESTINATION x/infra/render COMPONENT DesktopSDK)
 install(FILES x/pal/sys.kova x/pal/web_pal.kova x/pal/web_gpu_offscreen.kova x/pal/effects.kova

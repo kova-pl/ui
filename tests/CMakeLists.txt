@@ -668,6 +668,8 @@ set_tests_properties(kova_w27_kit_overlay_input_layout_purefix_tests PROPERTIES
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 if(WIN32)
+    kova_ui_test(test_render_pal_d2d test_render_pal_d2d.cpp kova_window_shell kova_ui)
+    target_compile_features(test_render_pal_d2d PRIVATE cxx_std_20)
     kova_ui_test(kova_window_shell_tests test_window_shell.cpp kova_window_shell)
     add_test(NAME kova_window_shell_clipboard COMMAND kova_window_shell_tests --clipboard)
 elseif(DEFINED _desktop_host)

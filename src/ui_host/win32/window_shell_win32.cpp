@@ -21,6 +21,8 @@
 #include <dcomp.h>
 #include <wrl/client.h>
 #include <cmath>
+#include <charconv>
+#include <cstdio>
 #include <deque>
 #include <cstring>
 
@@ -759,6 +761,114 @@ void kova_win_set_ime_caret_rect(kova_win_shell_t* s, float x, float y, float w,
     ImmSetCompositionWindow(ime.ctx, &comp);
     ImmSetCandidateWindow(ime.ctx, &cand);
 }
+
+namespace {
+UINT rich_format(int kind) {
+    if (!kind) return CF_UNICODETEXT;
+    if (kind == 1) return RegisterClipboardFormatW(L"HTML Format");
+    return kind == 2 ? RegisterClipboardFormatW(L"Csv") : 0;
+}
+
+std::string frame_html(std::string_view fragment) {
+    constexpr std::string_view prefix = "<html><body><!--StartFragment-->";
+    constexpr std::string_view suffix = "<!--EndFragment--></body></html>";
+    constexpr char fmt[] = "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\n"
+                           "StartFragment:%010zu\r\nEndFragment:%010zu\r\n";
+    char header[160];
+    size_t html = std::snprintf(header,sizeof(header),fmt,size_t{},size_t{},size_t{},size_t{});
+    size_t start = html + prefix.size(), end = start + fragment.size();
+    std::snprintf(header,sizeof(header),fmt,html,end+suffix.size(),start,end);
+    return std::string(header).append(prefix).append(fragment).append(suffix);
+}
+
+bool extract_fragment(std::string_view& data) {
+    auto field = [&](std::string_view name, size_t& value) {
+        auto p = data.find(name);
+        if (p == data.npos || (p && data[p-1] != '\n' && data[p-1] != '\r')) return false;
+        p += name.size();
+        while (p < data.size() && data[p] == ' ') ++p;
+        auto end = data.data()+data.size();
+        auto result = std::from_chars(data.data()+p,end,value);
+        return result.ec == std::errc{} && result.ptr != end && (*result.ptr == '\r' || *result.ptr == '\n');
+    };
+    size_t start, end;
+    if (!field("StartFragment:",start) || !field("EndFragment:",end) ||
+        start > end || end > data.size()) return false;
+    data = data.substr(start,end-start);
+    return true;
+}
+
+struct ClipboardBlock {
+    HGLOBAL mem = nullptr;
+    ~ClipboardBlock() { if (mem) GlobalFree(mem); }
+    bool prepare(const void* data, size_t bytes) {
+        mem = GlobalAlloc(GMEM_MOVEABLE,bytes);
+        auto dst = mem ? GlobalLock(mem) : nullptr;
+        if (!dst) return false;
+        memcpy(dst,data,bytes);
+        GlobalUnlock(mem);
+        return true;
+    }
+};
+}
+
+int32_t kova_win_clipboard_set_rich(const char* plain, size_t pn, const char* html, size_t hn,
+                                    const char* csv, size_t cn) try {
+    auto valid = [](const char* p, size_t n) {
+        return !n || (p && n <= INT_MAX && !memchr(p,0,n) &&
+            MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,p,int(n),nullptr,0));
+    };
+    if (!valid(plain,pn) || !valid(html,hn) || !valid(csv,cn)) return 0;
+    auto text = wide(reinterpret_cast<const uint8_t*>(plain),pn);
+    auto framed = frame_html({html ? html : "",hn});
+    std::string table(csv ? csv : "",cn);
+    ClipboardBlock blocks[3];
+    UINT formats[]{rich_format(0),rich_format(1),rich_format(2)};
+    if (!formats[1] || !formats[2] || !blocks[0].prepare(text.c_str(),(text.size()+1)*sizeof(wchar_t)) ||
+        !blocks[1].prepare(framed.c_str(),framed.size()+1) || !blocks[2].prepare(table.c_str(),cn+1)) return 0;
+    HWND owner = CreateWindowExW(0,L"STATIC",nullptr,0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if (!owner) return 0;
+    bool ok = false;
+    if (OpenClipboard(owner)) {
+        ok = EmptyClipboard() != FALSE;
+        for (int i = 0; ok && i < 3; ++i) {
+            ok = SetClipboardData(formats[i],blocks[i].mem) != nullptr;
+            if (ok) blocks[i].mem = nullptr;
+        }
+        CloseClipboard();
+    }
+    DestroyWindow(owner);
+    return ok;
+} catch (...) { return 0; }
+
+int32_t kova_win_clipboard_get_format(int32_t kind, char* out, size_t cap, size_t* len) try {
+    if (!len) return 0;
+    *len = 0;
+    UINT format = rich_format(kind);
+    if (!format || !OpenClipboard(nullptr)) return 0;
+    struct Close { ~Close() { CloseClipboard(); } } close;
+    auto mem = GetClipboardData(format);
+    auto p = mem ? static_cast<const char*>(GlobalLock(mem)) : nullptr;
+    if (!p) return 0;
+    struct Unlock { HANDLE mem; ~Unlock() { GlobalUnlock(mem); } } unlock{mem};
+    size_t size = GlobalSize(mem);
+    std::string plain;
+    std::string_view data;
+    if (!kind) {
+        auto w = reinterpret_cast<const wchar_t*>(p);
+        plain = utf8({w,wcsnlen(w,size/sizeof(wchar_t))});
+        data = plain;
+    } else {
+        data = {p,strnlen(p,size)};
+        if (kind == 1 && !extract_fragment(data)) return 0;
+        if (!data.empty() && (data.size() > INT_MAX ||
+            !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data.data(),int(data.size()),nullptr,0))) return 0;
+    }
+    *len = data.size();
+    if (out && cap < *len) return 0;
+    if (out && *len) memcpy(out,data.data(),*len);
+    return 1;
+} catch (...) { return 0; }
 
 void kova_win_clipboard_copy(const uint8_t* p, size_t len) try {
     auto s = wide(p, len);
