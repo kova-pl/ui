@@ -541,6 +541,17 @@ set_tests_properties(kova_component_sim_verify_tests PROPERTIES
 
 add_test(NAME kova_pure_shared_device_lifecycle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_shared_device_lifecycle.kova")
+
+set(_kova_w24_san_args "")
+if(UNIX)
+    list(APPEND _kova_w24_san_args "--sanitize=mem")
+endif()
+add_test(NAME kova_w24_runtime_pal_render_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_w24_san_args}
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_w24_runtime_pal_render_purefix.kova"
+    ${kova_ui_pal_link_args})
+set_tests_properties(kova_w24_runtime_pal_render_purefix_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 set_tests_properties(kova_pure_shared_device_lifecycle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

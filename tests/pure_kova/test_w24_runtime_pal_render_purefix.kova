@@ -1,0 +1,454 @@
+//! Wave-24 purefix regression suite:
+//! - FINDING-2: PalMonoFont @unique + Drop + idempotent destroy & advance_mono_grid_ring_scroll saturation
+//! - FINDING-4: Web/Desktop surface scaling, DPR finiteness & upper-bound guards
+//! - FINDING-6: kova_scene_agent_act_json deferred text cleanup & exact text preservation
+package tests.pure_kova.test_w24_runtime_pal_render_purefix
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.app.scope.{AppScopes}
+import x.infra.compositor.scene_core.{
+    SCENE_FLAG_NONE, SCENE_OK, kova_scene_agent_act_json, kova_scene_apply_mount_batch,
+    kova_scene_create, kova_scene_deferred_text_count, kova_scene_destroy,
+    kova_scene_flush_deferred_text, kova_scene_node_text, kova_scene_set_node_editing,
+}
+import x.infra.render.mono_grid_pal.{
+    MonoGridRingScrollC, PalMonoFont, advance_mono_grid_ring_scroll,
+}
+import x.pal.sys.{alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free}
+import x.pal.web_pal.{
+    CAP_FRACTIONAL_DPR, CAP_WEBGPU_SDF_PRIMARY, compute_web_backing_extent,
+    make_web_surface_slot, resize_web_surface_slot,
+}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.desktop.{
+    AppKitCoord, AppKitCoordSpace, Availability, Backend, DesktopWindow, HostReport,
+    WindowError, WindowEvent, WindowEventKind, appkit_to_backing_once, appkit_to_logical_once,
+}
+import x.ui.desktop_window_manager.{
+    DesktopWindowManager, DisplayMetrics, WindowBounds, WindowConfig,
+}
+import x.ui.hybrid.{Extent}
+
+// ---------------------------------------------------------------------------
+// FINDING-2: PalMonoFont lifecycle & advance_mono_grid_ring_scroll clamping
+// ---------------------------------------------------------------------------
+
+@io
+fn exercise_auto_drop_font() -> void {
+    let f = PalMonoFont.create("monospace", 14.0, 1.0)
+    let m = f.metrics()
+    assert(m.cell_w_px > 0.0 && m.cell_h_px > 0.0)
+    // Leaves scope without explicit destroy(): Drop must free cleanly (no leak under --sanitize=mem).
+}
+
+@io
+@test
+fn finding2_pal_mono_font_lifecycle_and_idempotent_destroy() -> void {
+    // 1. Explicit destroy() followed by duplicate destroy() and scope Drop (no double-free)
+    let mut f = PalMonoFont.create("monospace", 14.0, 1.0)
+    f.destroy()
+    assert(!f.is_valid())
+    f.destroy()
+    assert(!f.is_valid())
+    // Invalid / zero-handle metrics() returns deterministic fallback without crashing
+    let fallback = f.metrics()
+    assert(fallback.cell_w_px == 8.0)
+    assert(fallback.cell_h_px == 18.0)
+    assert(fallback.baseline_px == 14.0)
+
+    // 2. Direct scope exit auto-Drop order
+    exercise_auto_drop_font()
+}
+
+@test
+fn finding2_advance_mono_grid_ring_scroll_saturation_and_bounds() -> void {
+    let base = MonoGridRingScrollC {
+        band_y0_px: 36,
+        band_y1_px: 756,
+        ring_origin_y_px: 100,
+        scroll_delta_px: 0,
+        viewport_w_px: 1280,
+        viewport_h_px: 800,
+    }
+    let band_h: u32 = base.band_y1_px - base.band_y0_px
+
+    let pos = advance_mono_grid_ring_scroll(base, 200000000, 18)
+    assert_eq(pos.scroll_delta_px, 2147483647)
+    assert(pos.ring_origin_y_px < band_h)
+
+    let neg = advance_mono_grid_ring_scroll(base, -200000000, 18)
+    assert_eq(neg.scroll_delta_px, -2147483648)
+    assert(neg.ring_origin_y_px < band_h)
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-4: Web PAL, AppKit coords, DesktopWindow Resize & DWM scale/DPI
+// ---------------------------------------------------------------------------
+
+@test
+fn finding4_web_pal_backing_extent_and_surface_slot_guards() -> void {
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let neg_one: f32 = -1.0
+    let nan_f: f32 = z / z
+    let pos_inf: f32 = one / z
+    let neg_inf: f32 = neg_one / z
+
+    assert_eq(compute_web_backing_extent(nan_f, 2.0), 0)
+    assert_eq(compute_web_backing_extent(800.0, nan_f), 0)
+    assert_eq(compute_web_backing_extent(pos_inf, 1.0), 0)
+    assert_eq(compute_web_backing_extent(neg_inf, 1.0), 0)
+    assert_eq(compute_web_backing_extent(1.0e20, 1.0e20), 0)
+    assert_eq(compute_web_backing_extent(800.0, 2.0), 1600)
+
+    let caps_frac = CAP_WEBGPU_SDF_PRIMARY | CAP_FRACTIONAL_DPR
+    let caps_int = CAP_WEBGPU_SDF_PRIMARY
+
+    // NaN / +Inf / -1.0 DPR normalized to 1.0 for both fractional and non-fractional caps
+    let s1 = make_web_surface_slot(1, 1, caps_frac, 800.0, 600.0, nan_f)
+    assert(s1.dpr == 1.0 && s1.pixel_width == 800 && s1.pixel_height == 600)
+    let s2 = make_web_surface_slot(2, 1, caps_frac, 800.0, 600.0, pos_inf)
+    assert(s2.dpr == 1.0 && s2.pixel_width == 800 && s2.pixel_height == 600)
+    let s3 = make_web_surface_slot(3, 1, caps_frac, 800.0, 600.0, -1.0)
+    assert(s3.dpr == 1.0 && s3.pixel_width == 800 && s3.pixel_height == 600)
+
+    let s4 = make_web_surface_slot(4, 1, caps_int, 800.0, 600.0, nan_f)
+    assert(s4.dpr == 1.0 && s4.pixel_width == 800 && s4.pixel_height == 600)
+    let s5 = make_web_surface_slot(5, 1, caps_int, 800.0, 600.0, pos_inf)
+    assert(s5.dpr == 1.0 && s5.pixel_width == 800 && s5.pixel_height == 600)
+    let s6 = make_web_surface_slot(6, 1, caps_int, 800.0, 600.0, -1.0)
+    assert(s6.dpr == 1.0 && s6.pixel_width == 800 && s6.pixel_height == 600)
+
+    // resize_web_surface_slot normalizes non-finite/non-positive DPR as well
+    let r1 = resize_web_surface_slot(s1, 640.0, 480.0, nan_f)
+    assert(r1.dpr == 1.0 && r1.pixel_width == 640 && r1.pixel_height == 480)
+    let r2 = resize_web_surface_slot(s4, 640.0, 480.0, pos_inf)
+    assert(r2.dpr == 1.0 && r2.pixel_width == 640 && r2.pixel_height == 480)
+    let r3 = resize_web_surface_slot(s4, 640.0, 480.0, 1.0e30)
+    assert(r3.pixel_width == 0 && r3.pixel_height == 0)
+
+    // Small logical extents (< 256.0) with non-fractional DPR >= 2^32 must preserve
+    // safe_dpr (already exact integer in f32) and return 0 backing pixels rather than
+    // clamping down to 2^24 and overflowing past the guard.
+    let s7 = make_web_surface_slot(7, 1, caps_int, 100.0, 100.0, 1.0e30)
+    assert(s7.dpr == 1.0e30 && s7.pixel_width == 0 && s7.pixel_height == 0)
+    let s8 = make_web_surface_slot(8, 1, caps_int, 100.0, 100.0, 4294967296.0)
+    assert(s8.dpr == 4294967296.0 && s8.pixel_width == 0 && s8.pixel_height == 0)
+    let s9 = make_web_surface_slot(9, 1, caps_frac, 100.0, 100.0, 4294967296.0)
+    assert(s9.dpr == 4294967296.0 && s9.pixel_width == 0 && s9.pixel_height == 0)
+
+    let r4 = resize_web_surface_slot(s4, 100.0, 100.0, 1.0e30)
+    assert(r4.dpr == 1.0e30 && r4.pixel_width == 0 && r4.pixel_height == 0)
+    let r5 = resize_web_surface_slot(s4, 100.0, 100.0, 4294967296.0)
+    assert(r5.dpr == 4294967296.0 && r5.pixel_width == 0 && r5.pixel_height == 0)
+    let r6 = resize_web_surface_slot(s4, 255.0, 255.0, 4294967296.0)
+    assert(r6.dpr == 4294967296.0 && r6.pixel_width == 0 && r6.pixel_height == 0)
+}
+
+@test
+fn finding4_appkit_coord_finiteness_and_overflow() -> void {
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let neg_one: f32 = -1.0
+    let nan_f: f32 = z / z
+    let pos_inf: f32 = one / z
+
+    assert(appkit_to_backing_once(AppKitCoord {
+        space: AppKitCoordSpace.LogicalPoints, width: 800.0, height: 600.0, backing_scale: nan_f, converted: false,
+    }) == Err(WindowError.InvalidReport))
+    assert(appkit_to_backing_once(AppKitCoord {
+        space: AppKitCoordSpace.LogicalPoints, width: pos_inf, height: 600.0, backing_scale: 2.0, converted: false,
+    }) == Err(WindowError.InvalidReport))
+    assert(appkit_to_backing_once(AppKitCoord {
+        space: AppKitCoordSpace.LogicalPoints, width: 1.0e30, height: 600.0, backing_scale: 1.0e20, converted: false,
+    }) == Err(WindowError.InvalidReport))
+
+    assert(appkit_to_logical_once(AppKitCoord {
+        space: AppKitCoordSpace.BackingPixels, width: 800.0, height: 600.0, backing_scale: nan_f, converted: false,
+    }) == Err(WindowError.InvalidReport))
+    assert(appkit_to_logical_once(AppKitCoord {
+        space: AppKitCoordSpace.BackingPixels, width: 800.0, height: pos_inf, backing_scale: 2.0, converted: false,
+    }) == Err(WindowError.InvalidReport))
+    assert(appkit_to_logical_once(AppKitCoord {
+        space: AppKitCoordSpace.BackingPixels, width: 1.0e30, height: 600.0, backing_scale: 1.0e-20, converted: false,
+    }) == Err(WindowError.InvalidReport))
+}
+
+@io
+fn exercise_post_event_non_finite_resize(graph: WriteCtx, app: AppScopes) -> void {
+    let report = HostReport { backend: Backend.Headless, recording: Availability.Available }
+    let win = DesktopWindow.attach(app, graph, Backend.Headless, Some(report)) catch {
+        assert(false)
+        return
+    }
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let neg_one: f32 = -1.0
+    let nan_f: f32 = z / z
+    let pos_inf: f32 = one / z
+
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 1024, height: 768 },
+        physical_width: 2048,
+        physical_height: 1536,
+        scale: 2.0,
+    }).is_ok())
+
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 800, height: 600 },
+        physical_width: 800,
+        physical_height: 600,
+        scale: nan_f,
+    }) == Err(WindowError.InvalidReport))
+
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 800, height: 600 },
+        physical_width: 800,
+        physical_height: 600,
+        scale: pos_inf,
+    }) == Err(WindowError.InvalidReport))
+
+    // Tail valid Resize must remain intact and uncorrupted
+    assert_eq(win.pending_events(), 1)
+    let ev = win.next_event() ?? { assert(false); return }
+    assert(ev.kind == WindowEventKind.Resize)
+    assert(ev.logical_size.width == 1024 && ev.logical_size.height == 768 && ev.scale == 2.0)
+
+    assert(win.close() && win.detach().is_ok())
+}
+
+@io
+@test
+fn finding4_desktop_window_post_event_rejects_non_finite_resize_scale() -> void {
+    let app = AppScopes.create(4, 2) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| exercise_post_event_non_finite_resize(write, app))
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@test
+fn finding4_dwm_scale_and_dpi_upper_bound_consistency() -> void {
+    let mut displays_100 = Vec[DisplayMetrics].new()
+    displays_100.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 100.0, primary: true,
+    })
+    let mut dwm1 = DesktopWindowManager.new(move displays_100)
+    let id1 = dwm1.open_window(
+        "w100",
+        WindowConfig {
+            title: "W100",
+            bounds: WindowBounds { x: 10.0, y: 10.0, w: 800.0, h: 600.0, maximized: false },
+            min_w: 320.0, min_h: 240.0, resizable: true,
+        },
+        false,
+    ) catch { assert(false); return }
+    let m1 = dwm1.get_meta(id1) ?? { assert(false); return }
+    assert(m1.scale_factor == 10.0)
+    assert_eq(m1.dpi, 960)
+
+    let mut displays_huge = Vec[DisplayMetrics].new()
+    displays_huge.push(DisplayMetrics {
+        display_id: 2, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 1.0e37, primary: true,
+    })
+    let mut dwm2 = DesktopWindowManager.new(move displays_huge)
+    let id2 = dwm2.open_window(
+        "whuge",
+        WindowConfig {
+            title: "WHuge",
+            bounds: WindowBounds { x: 10.0, y: 10.0, w: 800.0, h: 600.0, maximized: false },
+            min_w: 320.0, min_h: 240.0, resizable: true,
+        },
+        false,
+    ) catch { assert(false); return }
+    let m2 = dwm2.get_meta(id2) ?? { assert(false); return }
+    assert(m2.scale_factor == 10.0)
+    assert_eq(m2.dpi, 960)
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-6: kova_scene_agent_act_json clears stale deferred text
+// ---------------------------------------------------------------------------
+
+struct RawOp {
+    opcode: u8,
+    res0: u8,
+    node_id: u32,
+    words: Vec[u32],
+    str0: String,
+    str1: String,
+}
+
+fn zero_words() -> Vec[u32] {
+    let mut w = Vec[u32].new()
+    let mut i = 0
+    while i < 9 {
+        w.push(0)
+        i = i + 1
+    }
+    return w
+}
+
+fn f32_bits(v: f32, scratch: usize) -> u32 {
+    unsafe { ptr_store[f32](builtin.lossy_to[i64](scratch), 0, v) }
+    return unsafe { ptr_load[u32](builtin.lossy_to[i64](scratch), 0) }
+}
+
+fn write_le16(base: usize, off: usize, v: u16) -> void {
+    unsafe {
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off)), 0, builtin.lossy_to[u8](v & 255))
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off.wrapping_add(1))), 0, builtin.lossy_to[u8]((v >> 8) & 255))
+    }
+}
+
+fn write_le32(base: usize, off: usize, v: u32) -> void {
+    unsafe {
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off)), 0, builtin.lossy_to[u8](v & 255))
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off.wrapping_add(1))), 0, builtin.lossy_to[u8]((v >> 8) & 255))
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off.wrapping_add(2))), 0, builtin.lossy_to[u8]((v >> 16) & 255))
+        ptr_store[u8](builtin.lossy_to[i64](base.wrapping_add(off.wrapping_add(3))), 0, builtin.lossy_to[u8]((v >> 24) & 255))
+    }
+}
+
+fn seal_ops(ops: []RawOp) -> (usize, usize) {
+    let op_cnt = builtin.lossy_to[usize](ops.len())
+    let table_start = (builtin.lossy_to[usize](16)).wrapping_add(op_cnt.wrapping_mul(44))
+    let mut tail_bytes = Vec[u8].new()
+    let mut s0_starts = Vec[usize].new()
+    let mut s0_lens = Vec[u32].new()
+    let mut s1_starts = Vec[usize].new()
+    let mut s1_lens = Vec[u32].new()
+
+    let mut i: i64 = 0
+    while i < ops.len() {
+        let l0 = byte_len(ops[i].str0)
+        s0_starts.push(builtin.lossy_to[usize](tail_bytes.len()))
+        s0_lens.push(builtin.lossy_to[u32](l0))
+        let mut k: i64 = 0
+        while k < l0 {
+            tail_bytes.push(builtin.lossy_to[u8](byte_at(ops[i].str0, k)))
+            k = k + 1
+        }
+        let l1 = byte_len(ops[i].str1)
+        s1_starts.push(builtin.lossy_to[usize](tail_bytes.len()))
+        s1_lens.push(builtin.lossy_to[u32](l1))
+        k = 0
+        while k < l1 {
+            tail_bytes.push(builtin.lossy_to[u8](byte_at(ops[i].str1, k)))
+            k = k + 1
+        }
+        i = i + 1
+    }
+
+    let total_len = table_start.wrapping_add(builtin.lossy_to[usize](tail_bytes.len()))
+    let buf = unsafe { kova_pal_calloc(total_len.wrapping_add(8), 1) }
+    write_le32(buf, 0, 0x31424d4b)
+    write_le16(buf, 4, 1)
+    write_le16(buf, 6, 0)
+    write_le32(buf, 8, builtin.lossy_to[u32](total_len))
+    write_le32(buf, 12, builtin.lossy_to[u32](op_cnt))
+
+    i = 0
+    while i < ops.len() {
+        let off = (builtin.lossy_to[usize](16)).wrapping_add((builtin.lossy_to[usize](i)).wrapping_mul(44))
+        let op_code = ops[i].opcode
+        unsafe {
+            ptr_store[u8](builtin.lossy_to[i64](buf.wrapping_add(off)), 0, op_code)
+            ptr_store[u8](builtin.lossy_to[i64](buf.wrapping_add(off.wrapping_add(1))), 0, ops[i].res0)
+        }
+        write_le16(buf, off.wrapping_add(2), 0)
+        write_le32(buf, off.wrapping_add(4), ops[i].node_id)
+
+        let mut words = Vec[u32].new()
+        let mut wi: i64 = 0
+        while wi < 9 {
+            words.push(ops[i].words.index_get(wi))
+            wi = wi + 1
+        }
+        let s0_len = s0_lens.index_get(i)
+        let s0_st = s0_starts.index_get(i)
+        let s0_end: u32 = if s0_len > 0 { builtin.lossy_to[u32](total_len.wrapping_sub(table_start.wrapping_add(s0_st))) } else { 0 }
+        let s1_len = s1_lens.index_get(i)
+        let s1_st = s1_starts.index_get(i)
+        let s1_end: u32 = if s1_len > 0 { builtin.lossy_to[u32](total_len.wrapping_sub(table_start.wrapping_add(s1_st))) } else { 0 }
+        if op_code == 0 {
+            let _ = words.set(4, s0_end)
+            let _ = words.set(5, s0_len)
+            let _ = words.set(6, s1_end)
+            let _ = words.set(7, s1_len)
+        } else if op_code == 6 {
+            let _ = words.set(0, s0_end)
+            let _ = words.set(1, s0_len)
+        }
+        wi = 0
+        while wi < 9 {
+            write_le32(buf, off.wrapping_add(8).wrapping_add((builtin.lossy_to[usize](wi)).wrapping_mul(4)), words.index_get(wi))
+            wi = wi + 1
+        }
+        i = i + 1
+    }
+
+    let mut ti: i64 = 0
+    while ti < tail_bytes.len() {
+        let tb = tail_bytes.index_get(ti)
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](buf.wrapping_add(table_start.wrapping_add(builtin.lossy_to[usize](ti)))), 0, tb) }
+        ti = ti + 1
+    }
+    return (buf, total_len)
+}
+
+@io
+@test
+fn finding6_agent_set_value_clears_deferred_text_without_rollback() -> void {
+    let scratch = unsafe { kova_pal_calloc(1, 8) }
+    defer unsafe { kova_pal_free(scratch) }
+    let scene = kova_scene_create(SCENE_FLAG_NONE)
+    defer kova_scene_destroy(scene)
+
+    // Create PRIM_INPUT (prim=5, role=10 TextBox) node n1
+    let mut create_ops = Vec[RawOp].new()
+    let mut cw = zero_words()
+    let _ = cw.set(2, 10)
+    let meta: u32 = (5 as u32) | ((10 as u32) << 8)
+    let _ = cw.set(3, { let __cp = meta; __cp })
+    create_ops.push(RawOp { opcode: 0, res0: 0, node_id: 1, words: move cw, str0: "Input1", str1: "" })
+    let (p0, l0) = seal_ops(create_ops.as_slice())
+    defer unsafe { kova_pal_free(p0) }
+    assert_eq(kova_scene_apply_mount_batch(scene, p0, l0, 0), SCENE_OK)
+
+    // Enter editing mode and apply OP_SET_TEXT("old_deferred") -> deferred count == 1
+    assert(kova_scene_set_node_editing(scene, 1, true, false))
+    let mut text_ops = Vec[RawOp].new()
+    let mut tw = zero_words()
+    let _ = tw.set(3, f32_bits(14.0, scratch))
+    text_ops.push(RawOp { opcode: 6, res0: 0, node_id: 1, words: move tw, str0: "old_deferred", str1: "" })
+    let (p1, l1) = seal_ops(text_ops.as_slice())
+    defer unsafe { kova_pal_free(p1) }
+    assert_eq(kova_scene_apply_mount_batch(scene, p1, l1, 0), SCENE_OK)
+    assert_eq(kova_scene_deferred_text_count(scene), 1)
+
+    // Exit editing mode WITHOUT flushing deferred text
+    assert(kova_scene_set_node_editing(scene, 1, false, false))
+
+    // Agent writes "new_agent_val" via set_value
+    let req = "{\"ref\":\"n1\",\"action\":\"set_value\",\"args\":\"new_agent_val\"}"
+    let req_ptr = alloc_cstr(req)
+    defer unsafe { kova_pal_free(req_ptr) }
+    let out_buf = unsafe { kova_pal_calloc(4096, 1) }
+    defer unsafe { kova_pal_free(out_buf) }
+    let _ = kova_scene_agent_act_json(scene, req_ptr, builtin.lossy_to[usize](byte_len(req)), out_buf, 4096)
+    let resp = cstr_to_string(out_buf)
+    assert_eq(resp, "{\"ok\":true,\"steps\":[{\"ref\":\"n1\",\"action\":\"set_value\"}]}")
+    assert_eq(kova_scene_deferred_text_count(scene), 0)
+
+    // Subsequent flush must be a no-op (returns 0) and must NOT roll back agent text
+    assert_eq(kova_scene_flush_deferred_text(scene), 0)
+    let actual_text = cstr_to_string(kova_scene_node_text(scene, 1, 0))
+    assert_eq(actual_text, "new_agent_val")
+}
