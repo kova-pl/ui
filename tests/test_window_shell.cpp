@@ -5,6 +5,13 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#ifdef __APPLE__
+#include <cstdlib>
+#include <iterator>
+#include <memory>
+#include <sstream>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -88,6 +95,135 @@ static int test_clipboard() {
     }
     CHECK(!kova_win_clipboard_set_files(nullptr, 0, false));
     CHECK(kova_win_clipboard_get_files(nullptr, 0, nullptr) == sizeof(paths));
+    return 0;
+}
+#endif
+
+#ifdef __APPLE__
+static bool has_ffmpeg() {
+    if (access("/opt/homebrew/bin/ffmpeg", X_OK) == 0) return true;
+    const char* path = std::getenv("PATH");
+    std::istringstream dirs(path ? path : "");
+    for (std::string dir; std::getline(dirs, dir, ':'); )
+        if (access(((dir.empty() ? "." : dir) + "/ffmpeg").c_str(), X_OK) == 0) return true;
+    return false;
+}
+
+static int test_macos_playback() {
+    char dir[] = "/tmp/kova-shell.XXXXXX";
+    CHECK(mkdtemp(dir));
+    struct Capture {
+        std::string root, script, movie;
+        ~Capture() {
+            unsetenv("KOVA_WIN_E2E_SCRIPT");
+            unsetenv("KOVA_WIN_RECORD_MP4");
+            unsetenv("KOVA_WIN_RECORD_FPS");
+            unsetenv("KOVA_WIN_RECORD_CURSOR");
+            unlink(script.c_str());
+            unlink(movie.c_str());
+            rmdir(root.c_str());
+        }
+    } files{dir, std::string(dir) + "/input", std::string(dir) + "/test video.mp4"};
+    std::ofstream script(files.script);
+    script << "  # top-left logical coordinates\r\n\n"
+              " move 0 120 4 6 0.5 0.25\r\n"
+              "click 150 12 14\n"
+              "click 280 0.25 0.5 right\n"
+              "wheel 400 560 25 30 -17 41\n"
+              "key 580 Page_Up CmD+Shift,OPT\n"
+              "key 590 / control\n"
+              "key 600 F12\n"
+              "text 610 12\tA  é文😀\r\n"
+              "text 700 0 ok\n"
+              "close 760\n";
+    script.close();
+    CHECK(script.good());
+    CHECK(!setenv("KOVA_WIN_E2E_SCRIPT", files.script.c_str(), 1));
+    CHECK(!setenv("KOVA_WIN_RECORD_MP4", files.movie.c_str(), 1));
+    CHECK(!setenv("KOVA_WIN_RECORD_FPS", "30", 1));
+    CHECK(!setenv("KOVA_WIN_RECORD_CURSOR", "1", 1));
+    std::unique_ptr<kova_win_shell_t, decltype(&kova_win_destroy)> window(
+        kova_win_create(nullptr, 0, 320, 200), kova_win_destroy);
+    auto* win = window.get();
+    uint32_t w, h;
+    float scale;
+    CHECK(win && kova_win_poll_resize(win, &w, &h, &scale) && scale > 0);
+    std::vector<uint8_t> pixels(w * h * 4, 255);
+    const uint64_t start = kova_win_monotonic_ms();
+    CHECK(kova_win_present_rgba(win, pixels.data(), w, h));
+    bool closed = false, endpoint = false, moved = false;
+    unsigned buttons = 0, keys = 0, chars = 0, presented = 0;
+    int dx = 0, dy = 0;
+    const char* expected[] = {"A", " ", " ", "é", "文", "😀", "o", "k"};
+    while (!closed && kova_win_monotonic_ms() - start < 4000) {
+        kova_win_wait_events(win, 100);
+        kova_win_event_c_t e{};
+        while (kova_win_poll_event(win, &e)) {
+            const bool right = buttons >= 2;
+            const bool at_click = e.mouse_x == (right ? w / scale / 4 : 12) &&
+                                  e.mouse_y == (right ? h / scale / 2 : 14);
+            switch (e.kind) {
+            case KOVA_WIN_EV_MOUSE_MOVE:
+                if (e.mouse_x == w / scale / 2 && e.mouse_y == h / scale / 4) {
+                    CHECK(!buttons);
+                    endpoint = true;
+                }
+                if (at_click) moved = true;
+                break;
+            case KOVA_WIN_EV_MOUSE_DOWN:
+            case KOVA_WIN_EV_MOUSE_UP:
+                CHECK(endpoint && moved && at_click && buttons < 4);
+                CHECK(e.kind == (buttons % 2 ? KOVA_WIN_EV_MOUSE_UP : KOVA_WIN_EV_MOUSE_DOWN));
+                CHECK(e.mouse_button == (right ? KOVA_WIN_MOUSE_RIGHT : KOVA_WIN_MOUSE_LEFT));
+                CHECK(e.click_count == 1);
+                if (++buttons % 2 == 0) moved = false;
+                break;
+            case KOVA_WIN_EV_WHEEL:
+                CHECK(buttons == 4 && keys == 0 && e.mouse_x == 25 && e.mouse_y == 30);
+                CHECK(e.delta_x <= 0 && e.delta_y >= 0);
+                dx += e.delta_x;
+                dy += e.delta_y;
+                break;
+            case KOVA_WIN_EV_KEYDOWN:
+                CHECK(dx == -17 && dy == 41 && keys < 3);
+                if (keys == 0) {
+                    CHECK(e.key_code == KOVA_WIN_VKEY_PAGE_UP);
+                    CHECK(e.mods == (KOVA_WIN_MOD_SUPER | KOVA_WIN_MOD_SHIFT | KOVA_WIN_MOD_ALT));
+                } else if (keys == 1) {
+                    CHECK(e.key_code == '/' && e.mods == KOVA_WIN_MOD_CTRL);
+                } else {
+                    CHECK(e.key_code == KOVA_WIN_VKEY_F12 && !e.mods);
+                }
+                ++keys;
+                break;
+            case KOVA_WIN_EV_TEXT:
+                CHECK(keys == 3 && chars < std::size(expected));
+                CHECK(e.utf8_len == strlen(expected[chars]));
+                CHECK(!memcmp(e.utf8_bytes, expected[chars], e.utf8_len));
+                ++chars;
+                break;
+            case KOVA_WIN_EV_CLOSE:
+                CHECK(!closed && chars == std::size(expected));
+                CHECK(kova_win_monotonic_ms() - start >= 760);
+                closed = true;
+                break;
+            }
+        }
+        const auto elapsed = kova_win_monotonic_ms() - start;
+        for (size_t i = 0; i < pixels.size(); i += 4) pixels[i] = uint8_t(elapsed);
+        // Exercise nonzero source offsets, a smaller capture, then a return to full size.
+        if (elapsed >= 300 && elapsed < 450)
+            presented += kova_win_present_subrect_dirty(win, pixels.data(), w, h, 5, 7, w-10, h-14, 8, 12);
+        else
+            presented += kova_win_present_rgba(win, pixels.data(), w, h);
+    }
+    CHECK(closed && presented);
+    window.reset();
+    if (has_ffmpeg()) {
+        std::ifstream mp4(files.movie, std::ios::binary);
+        char header[12];
+        CHECK(mp4.read(header, sizeof(header)) && !memcmp(header + 4, "ftyp", 4));
+    }
     return 0;
 }
 #endif
@@ -382,6 +518,9 @@ int main(int argc, char** argv) {
     kova_win_sync_generic_chrome(s, cw/scale, ch/scale, true, generic, sizeof(generic)-1);
     CHECK(kova_win_host_scene_node_count(s) == unsigned(kova_win_uses_kova_ui_host()));
     kova_win_destroy(s);
+#ifdef __APPLE__
+    CHECK(test_macos_playback() == 0);
+#endif
 #ifdef _WIN32
     CHECK(!IsWindow(hwnd));
 #endif
