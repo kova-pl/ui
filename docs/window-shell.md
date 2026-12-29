@@ -7,20 +7,20 @@ Keep all calls on the UI thread. On Apple this must be the main thread.
 ## Phase B integration
 
 Import the module in place of the app's window PAL and remove the app's shell implementation from its link.
-The event and chrome records and numeric constants match the supplied terminal bridge.
-Keep current-directory, Git and shell-integration discovery in the application.
-The optional scene contains a canvas, tab, status, drawer and palette query. The app owns commands,
-hit targets, option lists and styling. The shell does not interpret palette_idx or mode_tone.
+The shell maintains one full-client canvas. Use sync_generic_chrome to update its
+logical size, accessible name, caption and appearance. Draw app controls in the
+framebuffer and handle their input in the application.
+Windows maps F1 through F12 to WIN_VKEY_F1 through WIN_VKEY_F12 (0x110010–0x11001b).
 
 The typed helpers are supported, uses_kova_ui_host, create, set_title, destroy, wait_events,
-poll_event, poll_resize, sync_ui_tree, win_clipboard_copy, win_clipboard_paste and win_save_png.
+poll_event, poll_resize, sync_generic_chrome, win_clipboard_copy, win_clipboard_paste and win_save_png.
 A zero window handle means creation failed. Pump with wait_events and drain poll_event until
 WIN_EV_NONE. poll_resize returns an independent Option[WindowSize], including the initial size.
 Treat TEXT as committed text and KEYDOWN as a shortcut/navigation signal to avoid duplicate input.
 The IME cursor is a byte offset. WinEventC has a 96-byte UTF-8 field. Longer commits are split
 and preedit is bounded. The mouse origin is top left, with left button 0 and right button 1.
 
-All 21 raw functions are public Kova externs with the exact C names below. Handles, pointers
+The raw functions are public Kova externs with the exact C names below. Handles, pointers
 and byte lengths use usize. Input buffers must remain valid through the call.
 
 ```text
@@ -28,13 +28,15 @@ kova_win_supported                 kova_win_uses_kova_ui_host
 kova_win_create                    kova_win_destroy
 kova_win_set_title                 kova_win_wait_events
 kova_win_poll_event                kova_win_poll_resize
-kova_win_sync_ui_tree              kova_win_host_scene_node_count
+kova_win_sync_generic_chrome              kova_win_host_scene_node_count
 kova_win_present_rgba              kova_win_present_rgba_dirty
 kova_win_present_subrect_dirty     kova_win_rgba_to_bgra_rows
 kova_win_set_ime_caret_rect        kova_win_save_png_rgba
 kova_win_clipboard_copy            kova_win_clipboard_paste
 kova_win_monotonic_ms              kova_win_monotonic_ns
-kova_win_sleep_ms
+kova_win_sleep_ms                  kova_win_wake
+kova_win_set_appearance            kova_win_set_backdrop
+kova_win_poll_dropped_file
 ```
 
 Use tightly packed RGBA8, physical pixels and source-relative half-open dirty rows.

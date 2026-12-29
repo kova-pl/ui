@@ -26,7 +26,7 @@ per-window event queue.
 
 Use [x.ui.desktop_app](../x/ui/desktop_app.kova) on the UI thread (the main
 thread on macOS). Use [x.ui.window_shell](window-shell.md) directly for a
-custom loop. The deprecated `x.ui.desktop_native` GDI facade stays closed.
+custom loop.
 
 SDK maintainers can use the [Windows build configuration](window-shell.md#reproduce-the-windows-verification)
 and publish one prefix with the runner's Kova sources, headers, libraries

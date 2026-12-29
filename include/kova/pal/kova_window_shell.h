@@ -61,6 +61,18 @@ enum {
     KOVA_WIN_VKEY_RIGHT     = 0x11000bu,
     KOVA_WIN_VKEY_UP        = 0x11000cu,
     KOVA_WIN_VKEY_DOWN      = 0x11000du,
+    KOVA_WIN_VKEY_F1        = 0x110010u,
+    KOVA_WIN_VKEY_F2        = 0x110011u,
+    KOVA_WIN_VKEY_F3        = 0x110012u,
+    KOVA_WIN_VKEY_F4        = 0x110013u,
+    KOVA_WIN_VKEY_F5        = 0x110014u,
+    KOVA_WIN_VKEY_F6        = 0x110015u,
+    KOVA_WIN_VKEY_F7        = 0x110016u,
+    KOVA_WIN_VKEY_F8        = 0x110017u,
+    KOVA_WIN_VKEY_F9        = 0x110018u,
+    KOVA_WIN_VKEY_F10       = 0x110019u,
+    KOVA_WIN_VKEY_F11       = 0x11001au,
+    KOVA_WIN_VKEY_F12       = 0x11001bu,
 };
 
 typedef struct kova_win_event_c {
@@ -81,26 +93,6 @@ typedef struct kova_win_event_c {
     uint32_t click_count;
 } kova_win_event_c_t;
 
-typedef struct kova_win_chrome_state_c {
-    float logical_w;
-    float logical_h;
-    float titlebar_h;
-    float drawer_w;
-    bool is_dark;
-    bool drawer_open;
-    bool palette_open;
-    int32_t palette_idx;
-    uint32_t mode_tone; /* 0 = ok/idle, 1 = warn/live/tui, 2 = err/secret */
-    const uint8_t* tab_utf8;
-    size_t tab_len;
-    const uint8_t* badge_utf8;
-    size_t badge_len;
-    const uint8_t* palette_query_utf8;
-    size_t palette_query_len;
-    const uint8_t* drawer_body_utf8;
-    size_t drawer_body_len;
-} kova_win_chrome_state_c_t;
-
 bool kova_win_supported(void);
 kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                                   uint32_t width_px, uint32_t height_px);
@@ -109,13 +101,12 @@ void kova_win_set_title(kova_win_shell_t* win, const uint8_t* title_utf8, size_t
 /* Best effort on Windows. Backdrop alone preserves the current dark mode. */
 void kova_win_set_appearance(kova_win_shell_t* win, bool dark_mode, uint32_t backdrop_kind);
 void kova_win_set_backdrop(kova_win_shell_t* win, uint32_t backdrop_kind);
-/* Full client canvas with accessible name and native caption. Replaces terminal chrome. */
+/* Full client canvas with accessible name and native caption. */
 void kova_win_sync_generic_chrome(kova_win_shell_t* win, float logical_w, float logical_h,
                                   bool is_dark, const uint8_t* title_utf8, size_t title_len);
 /* FIFO. Returns UTF-8 bytes without NUL, zero if empty. NULL or insufficient
  * capacity returns required size without writing or consuming the path. */
 size_t kova_win_poll_dropped_file(kova_win_shell_t* win, uint8_t* out_utf8, size_t cap);
-void kova_win_sync_ui_tree(kova_win_shell_t* win, const kova_win_chrome_state_c_t* state);
 bool kova_win_wait_events(kova_win_shell_t* win, uint32_t timeout_ms);
 /* May be called from a worker to interrupt the UI wait without injecting input.
  * Stop and join all callers before destroying the window. */

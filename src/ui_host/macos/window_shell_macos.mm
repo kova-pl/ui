@@ -6,9 +6,6 @@
 #include "kova/ui_host/macos_host.hpp"
 #include "../window_scene.hpp"
 
-namespace kova::ui_host::shell {
-void generic_layout(ui::FrameArena&, bool, float, float, bool, const uint8_t*, size_t);
-}
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -149,7 +146,6 @@ struct kova_win_shell {
     float scale = 1.0f;
     bool resize_pending = false;
     uint32_t origin_x = 0, origin_y = 0, copy_w = 0, copy_h = 0;
-    bool chrome = false;
     kova::ui::Rect ime_caret = {16.0f, 16.0f, 2.0f, 16.0f};
     std::u16string marked_u16;
     Utf16Range marked_sel = {0, 0};
@@ -250,7 +246,7 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
 
             CGFloat actual_sc = win->window.backingScaleFactor > 0.0 ? win->window.backingScaleFactor : sc;
             NSRect bounds = win->window.contentView.bounds;
-            shell::layout(*win->host, bounds.size.width, bounds.size.height, nullptr, true, false);
+            shell::layout(*win->host, bounds.size.width, bounds.size.height, true);
 
 
             auto renderer = std::make_unique<ShellGpuRenderer>();
@@ -426,19 +422,10 @@ void kova_win_sync_generic_chrome(kova_win_shell_t* s, float w, float h, bool da
     if (!s || (!title && len) || len > INT_MAX || !(w > 0 && h > 0) ||
         !std::isfinite(w) || !std::isfinite(h)) return;
     kova::ui::FrameArena arena(4096 + len);
-    shell::generic_layout(arena, s->chrome, w, h, dark, title, len);
+    shell::generic_layout(arena, w, h, dark, title, len);
     @autoreleasepool {
         s->host->apply(arena.seal());
-        s->chrome = false;
         kova_win_set_title(s, title, len);
-    }
-} catch (...) {}
-
-void kova_win_sync_ui_tree(kova_win_shell_t* win, const kova_win_chrome_state_c_t* st) try {
-    if (!win || !st || !(st->logical_w > 0 && st->logical_h > 0)) return;
-    @autoreleasepool {
-        shell::layout(*win->host, st->logical_w, st->logical_h, st, false, !win->chrome);
-        win->chrome = true;
     }
 } catch (...) {}
 
@@ -454,9 +441,7 @@ static void drain_host_events(kova_win_shell_t* win) {
             win->height_px = hev->backing_h;
             win->scale = hev->backing_scale > 0.1f ? hev->backing_scale : 1.0f;
             win->resize_pending = true;
-            if (!win->chrome) {
-                shell::layout(*win->host, win->width_px/win->scale, win->height_px/win->scale, nullptr, false, false);
-            }
+            shell::layout(*win->host, win->width_px/win->scale, win->height_px/win->scale, false);
             kova_win_event_c_t ev{};
             ev.kind = KOVA_WIN_EV_RESIZE;
             ev.width_px = hev->backing_w;

@@ -3,9 +3,6 @@
 #include "kova/ui_host/win32_host.hpp"
 #include "../window_scene.hpp"
 
-namespace kova::ui_host::shell {
-void generic_layout(ui::FrameArena&, bool, float, float, bool, const uint8_t*, size_t);
-}
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -17,7 +14,6 @@ void generic_layout(ui::FrameArena&, bool, float, float, bool, const uint8_t*, s
 #include <d2d1_1.h>
 #include <dcomp.h>
 #include <wrl/client.h>
-#include <tuple>
 #include <cmath>
 #include <deque>
 #include <cstring>
@@ -57,6 +53,7 @@ uint32_t mods() {
 }
 
 uint32_t key(UINT vk) {
+    if (vk >= VK_F1 && vk <= VK_F12) return KOVA_WIN_VKEY_F1 + (vk - VK_F1);
     switch (vk) {
     case VK_RETURN: return KOVA_WIN_VKEY_ENTER;
     case VK_TAB: return KOVA_WIN_VKEY_TAB;
@@ -198,18 +195,6 @@ struct Presenter {
     }
 };
 
-std::string label(const uint8_t* p, size_t n) {
-    return p ? std::string(reinterpret_cast<const char*>(p), n) : std::string{};
-}
-
-// Compare values, including borrowed UTF-8 content, never ABI padding or addresses.
-auto chrome_key(const kova_win_chrome_state_c_t& c) {
-    return std::make_tuple(c.logical_w, c.logical_h, c.titlebar_h, c.drawer_w,
-        c.is_dark, c.drawer_open, c.palette_open, c.palette_idx, c.mode_tone,
-        label(c.tab_utf8, c.tab_len), label(c.badge_utf8, c.badge_len),
-        label(c.palette_query_utf8, c.palette_query_len), label(c.drawer_body_utf8, c.drawer_body_len));
-}
-
 struct Ime {
     HWND hwnd;
     HIMC ctx = ImmGetContext(hwnd);
@@ -232,8 +217,8 @@ struct kova_win_shell {
     std::vector<uint8_t> pixels;
     LONG canvas_width = 0, canvas_height = 0;
     uint32_t width = 0, height = 0;
-    float scale = 1, top = 0;
-    bool pending = false, composing = false, chrome = false;
+    float scale = 1;
+    bool pending = false, composing = false;
     // Host scene commits and DPI changes reapply the host defaults.
     // Leave those untouched until a caller explicitly overrides them.
     int dark_override = -1;
@@ -250,10 +235,8 @@ struct kova_win_shell {
     wchar_t high = 0;
     int wheel_x = 0, wheel_y = 0;
     uint32_t origin_x = 0, origin_y = 0;
-    Dib frame, header;
-    LONG frame_top = 0;
+    Dib frame;
     std::unique_ptr<Presenter> gpu;
-    decltype(chrome_key({})) last_chrome{};
     bool painted = false, software = false, reset_frame = true;
     POINT last_click{};
     DWORD last_time = 0;
@@ -299,26 +282,19 @@ struct kova_win_shell {
         } while (!s.empty() && kind == KOVA_WIN_EV_TEXT);
     }
 
-    LONG top_px() const { return LONG(std::lround(std::min(top*scale, float(height)))); }
 
     bool compose(RECT& dirty) {
-        const LONG w = LONG(width), h = LONG(height), offset = top_px();
+        const LONG w = LONG(width), h = LONG(height);
         if (!w || !h) return false;
-        if (frame.width != w || frame.height != h || offset != frame_top || reset_frame)
+        if (frame.width != w || frame.height != h || reset_frame)
             dirty = {0, 0, w, h};
         if (!frame.ensure(w, h)) return false;
-        // Even a host that clears its entire DC cannot touch the terminal.
-        if (dirty.top < offset) {
-            if (!header.ensure(w, offset)) return false;
-            DefSubclassProc(hwnd, WM_PRINTCLIENT, WPARAM(header.dc), PRF_CLIENT);
-            if (!BitBlt(frame.dc, 0, 0, w, offset, header.dc, 0, 0, SRCCOPY)) return false;
-        }
         GdiFlush();
 
-        for (LONG row = std::max(offset, dirty.top); row < dirty.bottom; ++row) {
+        for (LONG row = dirty.top; row < dirty.bottom; ++row) {
             auto dst = frame.data + size_t(row)*w*4;
-            LONG count = row-offset < canvas_height ? std::min(w, canvas_width) : 0;
-            if (count) memcpy(dst, pixels.data() + size_t(row-offset)*canvas_width*4, count*4);
+            LONG count = row < canvas_height ? std::min(w, canvas_width) : 0;
+            if (count) memcpy(dst, pixels.data() + size_t(row)*canvas_width*4, count*4);
             if (count < w) memset(dst + count*4, 0, (w-count)*4);
         }
 
@@ -328,7 +304,6 @@ struct kova_win_shell {
     bool paint(HDC dc, RECT dirty) {
         RECT requested = dirty;
         if (!dc || !compose(dirty)) return false;
-        frame_top = top_px();
         reset_frame = false;
         if (!software && !gpu) {
             gpu.reset(new (std::nothrow) Presenter);
@@ -513,7 +488,7 @@ kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, 
     SetWindowPos(s->hwnd, nullptr, 0, 0, r.right-r.left-c.right+int(w),
                  r.bottom-r.top-c.bottom+int(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     s->resize();
-    shell::layout(s->host, s->width/s->scale, s->height/s->scale, nullptr, true, false);
+    shell::layout(s->host, s->width/s->scale, s->height/s->scale, true);
     if (!s->host.show_window()) return nullptr;
     return s.release();
 } catch (...) { return nullptr; }
@@ -554,43 +529,12 @@ void kova_win_sync_generic_chrome(kova_win_shell_t* s, float w, float h, bool da
     if (!s || (!title && len) || len > INT_MAX || !(w > 0 && h > 0) ||
         !std::isfinite(w) || !std::isfinite(h)) return;
     kova::ui::FrameArena arena(4096 + len);
-    shell::generic_layout(arena, s->chrome, w, h, dark, title, len);
+    shell::generic_layout(arena, w, h, dark, title, len);
     s->host.apply(arena.seal());
-    s->chrome = false;
-    s->top = 0;
     s->dark_override = dark;
     s->apply_appearance();
     InvalidateRect(s->hwnd, nullptr, FALSE);
     kova_win_set_title(s, title, len);
-} catch (...) {}
-
-void kova_win_sync_ui_tree(kova_win_shell_t* s, const kova_win_chrome_state_c_t* state) try {
-    if (!s || !state || !(state->logical_w > 0 && state->logical_h > 0) ||
-        !std::isfinite(state->logical_w) || !std::isfinite(state->logical_h) ||
-        !std::isfinite(state->titlebar_h) || !std::isfinite(state->drawer_w)) return;
-    auto next = chrome_key(*state);
-    if (s->chrome && s->last_chrome == next) return;
-    // host.apply invalidates the entire client. Preserve outstanding expose
-    // and framebuffer damage while replacing that implicit invalidation.
-    struct Region {
-        HRGN handle = CreateRectRgn(0, 0, 0, 0);
-        ~Region() { if (handle) DeleteObject(handle); }
-    } pending;
-    if (!pending.handle || GetUpdateRgn(s->hwnd, pending.handle, FALSE) == ERROR) return;
-    shell::layout(s->host, state->logical_w, state->logical_h, state, false, !s->chrome);
-    s->top = std::clamp(state->titlebar_h, 0.f, state->logical_h);
-    s->last_chrome = std::move(next);
-    s->chrome = true;
-    s->apply_appearance();
-    ValidateRect(s->hwnd, nullptr);
-    InvalidateRgn(s->hwnd, pending.handle, FALSE);
-    RECT band{0, 0, LONG(s->width), s->top_px()};
-    if (band.bottom) InvalidateRect(s->hwnd, &band, FALSE);
-    else if (s->frame_top) {
-        // Removing the title bar moves the canvas back to row zero.
-        band.bottom = s->frame_top;
-        InvalidateRect(s->hwnd, &band, FALSE);
-    }
 } catch (...) {}
 
 uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* s) try {
@@ -649,9 +593,8 @@ bool kova_win_present_subrect_dirty(kova_win_shell_t* s, const uint8_t* pixels, 
     if (end <= start) { start = y; end = y+h; }
     kova_win_rgba_to_bgra_rows(pixels + (size_t(start)*fw+x)*4, fw*4,
         s->pixels.data() + size_t(start-y)*w*4, w*4, w, end-start);
-    auto top = s->top_px();
-    RECT dirty{0, top+LONG(start-y), LONG(w), top+LONG(end-y)};
-    if (s->reset_frame || s->frame_top != top) dirty = {0, 0, LONG(s->width), LONG(s->height)};
+    RECT dirty{0, LONG(start-y), LONG(w), LONG(end-y)};
+    if (s->reset_frame) dirty = {0, 0, LONG(s->width), LONG(s->height)};
     if (dirty.top >= LONG(s->height)) return true;
     // Minimized windows retain the backing pixels until the next exposed paint.
     if (IsIconic(s->hwnd)) return true;

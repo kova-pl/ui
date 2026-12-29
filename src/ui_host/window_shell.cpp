@@ -13,18 +13,9 @@
 #if defined(_WIN32) || defined(__APPLE__)
 #include "window_scene.hpp"
 
-// Keep the existing canvas and its GPU/IME bindings when changing shell modes.
 namespace kova::ui_host::shell {
-void generic_layout(ui::FrameArena& arena, bool chrome, float w, float h, bool dark,
+void generic_layout(ui::FrameArena& arena, float w, float h, bool dark,
                     const uint8_t* title, size_t len) {
-    if (chrome) {
-        for (uint32_t id = 2; id <= 5; ++id) {
-            KovaMountOp remove{};
-            remove.opcode = KOVA_MOUNT_REMOVE_NODE;
-            remove.node_id = id;
-            arena.push(remove);
-        }
-    }
     KovaMountOp bounds{};
     bounds.node_id = canvas;
     bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
@@ -120,7 +111,6 @@ kova_win_shell_t* kova_win_create(const uint8_t*, size_t, uint32_t, uint32_t) { 
 void kova_win_destroy(kova_win_shell_t*) {}
 void kova_win_set_title(kova_win_shell_t*, const uint8_t*, size_t) {}
 void kova_win_sync_generic_chrome(kova_win_shell_t*, float, float, bool, const uint8_t*, size_t) {}
-void kova_win_sync_ui_tree(kova_win_shell_t*, const kova_win_chrome_state_c_t*) {}
 uint32_t kova_win_host_scene_node_count(const kova_win_shell_t*) { return 0; }
 bool kova_win_wait_events(kova_win_shell_t*, uint32_t) { return false; }
 bool kova_win_wake(kova_win_shell_t*) { return false; }

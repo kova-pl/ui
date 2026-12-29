@@ -1,7 +1,5 @@
-#include "kova/ui_host/desktop_host_c_abi.h"
+#include <stdint.h>
 #include <mutex>
-static_assert(sizeof(kova_desktop_event_c_t) == 84);
-static_assert(offsetof(kova_desktop_event_c_t, utf8_bytes) == 52);
 
 extern "C" void kova_ui_hatch_clear(uintptr_t);
 struct HatchOwner { ~HatchOwner() { kova_ui_hatch_clear(reinterpret_cast<uintptr_t>(this)); } };

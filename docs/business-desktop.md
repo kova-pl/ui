@@ -12,7 +12,7 @@ swiftc -swift-version 5 examples/business_desktop/Inbox.swift examples/business_
 kova-out/bin/Inbox "$PWD/kova-out/bin/business_desktop"
 ```
 
-`-Dnative=false` 关闭 UI 仓库默认的 CMake 构建。窗口由上一条 `swiftc` 命令单独生成。业务进程只导入公开的 Kova 库。macOS 下 `x.ui.desktop_native` 的现成窗口实现仍然是占位入口，桌面示例采用独立 AppKit 适配器。这里验证的是 AppKit 显示与 Kova 状态之间的交互。C++ 宿主、KView VM、RenderTape、GPU、输入法合成及系统级按键路由需要各自验收。
+`-Dnative=false` 关闭 UI 仓库默认的 CMake 构建。窗口由上一条 `swiftc` 命令单独生成。业务进程只导入公开的 Kova 库。macOS 桌面示例采用独立 AppKit 适配器。这里验证的是 AppKit 显示与 Kova 状态之间的交互。C++ 宿主、KView VM、RenderTape、GPU、输入法合成及系统级按键路由需要各自验收。
 
 ## 操作
 

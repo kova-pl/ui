@@ -170,6 +170,8 @@ int main() {
     PostMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
     PostMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
     PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 1);
+    for (UINT vk = VK_F1; vk <= VK_F12; ++vk) PostMessageW(hwnd, WM_KEYDOWN, vk, 1);
+    unsigned function_keys = 0;
     PostMessageW(hwnd, WM_CHAR, 0xd83d, 1);
     PostMessageW(hwnd, WM_CHAR, 0xde00, 1);
     PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(9, 10));
@@ -181,6 +183,11 @@ int main() {
     unsigned seen = 0;
     kova_win_event_c_t ev{};
     while (kova_win_poll_event(s, &ev)) {
+        if (ev.kind == KOVA_WIN_EV_KEYDOWN && ev.key_code >= KOVA_WIN_VKEY_F1 &&
+            ev.key_code <= KOVA_WIN_VKEY_F12) {
+            CHECK(ev.key_code == 0x110010u + function_keys);
+            ++function_keys;
+        }
         if (ev.kind == KOVA_WIN_EV_KEYDOWN && ev.key_code == KOVA_WIN_VKEY_LEFT) seen |= 1;
         if (ev.kind == KOVA_WIN_EV_TEXT && ev.utf8_len == 4 && !memcmp(ev.utf8_bytes,"\xf0\x9f\x98\x80",4)) seen |= 2;
         if (ev.kind == KOVA_WIN_EV_MOUSE_DOWN) seen |= 4;
@@ -191,45 +198,15 @@ int main() {
         if (ev.kind == KOVA_WIN_EV_IME_PREEDIT && !ev.utf8_len) seen |= 128;
     }
     CHECK(seen == 255);
+    CHECK(function_keys == 12);
     (void)kova_win_clipboard_paste(nullptr, 0); // Never overwrite the user's clipboard.
 #endif
-    kova_win_chrome_state_c_t chrome{cw/scale, ch/scale, 30};
-    kova_win_sync_ui_tree(s, &chrome);
-    CHECK(kova_win_host_scene_node_count(s) == 5);
 #ifdef _WIN32
-    UpdateWindow(hwnd);
-    kova_win_sync_ui_tree(s, &chrome);
-    CHECK(!GetUpdateRect(hwnd, nullptr, FALSE));
-    const auto light = pixel(8, 8);
-    chrome.is_dark = true;
-    kova_win_sync_ui_tree(s, &chrome);
-    RECT damage{};
-    CHECK(GetUpdateRect(hwnd, &damage, FALSE));
-    CHECK(damage.top == 0 && damage.bottom == LONG(30*scale + .5f));
-    UpdateWindow(hwnd);
     CHECK(SendMessageW(hwnd, WM_ERASEBKGND, 0, 0) == 1);
-    CHECK(light != CLR_INVALID && light != pixel(8, 8));
-    CHECK(pixel(0, damage.bottom) == RGB(0,255,255));
-    if (presents) {
-        CHECK(shell_present_count(s) > presents);
-        CHECK(shell_gpu_pixel(s, 0, damage.bottom) == RGB(0,255,255));
-    }
-    RECT pending{2, 150, 30, 160};
-    InvalidateRect(hwnd, &pending, FALSE);
-    uint8_t tab[] = "A";
-    chrome.tab_utf8 = tab;
-    chrome.tab_len = 1;
-    kova_win_sync_ui_tree(s, &chrome);
-    CHECK(GetUpdateRect(hwnd, &damage, FALSE) && damage.bottom == 160);
-    UpdateWindow(hwnd);
-    tab[0] = 'B';
-    kova_win_sync_ui_tree(s, &chrome);
-    CHECK(GetUpdateRect(hwnd, &damage, FALSE) && damage.bottom == LONG(30*scale + .5f));
-    UpdateWindow(hwnd);
     shell_force_software(s);
     CHECK(kova_win_present_rgba(s, fb.data(), w, h));
     HDC screen = GetDC(hwnd);
-    CHECK(GetPixel(screen, 16, damage.bottom+1) == RGB(0,0,255));
+    CHECK(GetPixel(screen, 16, 1) == RGB(0,0,255));
     ReleaseDC(hwnd, screen);
 #endif
     kova_win_set_appearance(s, true, KOVA_WIN_BACKDROP_MICA);
@@ -241,8 +218,8 @@ int main() {
     wchar_t caption[32]{};
     CHECK(GetWindowTextW(hwnd, caption, 32) == 5 && !wcscmp(caption, L"Files"));
 #endif
-    kova_win_sync_ui_tree(s, &chrome);
-    CHECK(kova_win_host_scene_node_count(s) == 5);
+    kova_win_sync_generic_chrome(s, cw/scale, ch/scale, true, generic, sizeof(generic)-1);
+    CHECK(kova_win_host_scene_node_count(s) == 1);
     kova_win_destroy(s);
 #ifdef _WIN32
     CHECK(!IsWindow(hwnd));
