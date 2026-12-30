@@ -74,19 +74,33 @@ bool decode(const uint8_t* bytes, size_t n, std::wstring& dst) {
     return length > 0;
 }
 
+std::wstring current_locale_wide() {
+    char buf[64]{};
+    size_t n = kova_pal_text_get_locale(buf, sizeof(buf));
+    if (!n || n >= sizeof(buf)) return {};
+    std::wstring w(n, 0);
+    int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf, int(n), w.data(), int(n));
+    if (written <= 0) return {};
+    w.resize(written);
+    return w;
+}
+
 bool create_layout(const wchar_t* text, UINT32 n, const wchar_t* family, float size, float width,
                    ComPtr<IDWriteFactory>& factory, ComPtr<IDWriteTextLayout>& layout) {
     if (g_test_fail_font_create.load(std::memory_order_relaxed)) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return false;
+    std::wstring locale_w = current_locale_wide();
     ComPtr<IDWriteTextFormat> format;
     if (FAILED(factory->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &format))) return false;
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, locale_w.c_str(), &format))) return false;
     if (!std::isfinite(width)) {
         width = FLT_MAX;
         if (FAILED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP))) return false;
     }
-    return SUCCEEDED(factory->CreateTextLayout(n ? text : L"", n, format.Get(), width, FLT_MAX, &layout));
+    if (FAILED(factory->CreateTextLayout(n ? text : L"", n, format.Get(), width, FLT_MAX, &layout))) return false;
+    if (!locale_w.empty() && n > 0) (void)layout->SetLocaleName(locale_w.c_str(), {0, n});
+    return true;
 }
 
 bool tabular(IDWriteFactory* factory, IDWriteTextLayout* layout, DWRITE_TEXT_RANGE range) {
@@ -347,11 +361,12 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
                                             int(end-previous), nullptr, 0);
             if (units <= 0) return false;
             stop += units; previous = end;
+            std::wstring locale_w = current_locale_wide();
             ComPtr<IDWriteTextFormat> font;
             auto weight = DWRITE_FONT_WEIGHT(std::clamp(rd32(span+16),1u,999u));
             auto style = (rd32(span+20)&1) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
             if (FAILED(dw->CreateTextFormat(rd32(span+8)==4 ? L"Consolas" : L"Segoe UI", nullptr, weight,
-                style, DWRITE_FONT_STRETCH_NORMAL, rdf(span+12), L"", &font)) ||
+                style, DWRITE_FONT_STRETCH_NORMAL, rdf(span+12), locale_w.c_str(), &font)) ||
                 FAILED(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP))) return false;
             size_t header = outlines.size();
             wr32(outlines, uint32_t(si)); wr32(outlines, 0); sink.count = 0;
@@ -362,9 +377,11 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8, size_t utf8_len, const uint8_
                 while (ci < cells.size() && cells[ci].line_index == first.line_index &&
                        cells[ci].utf16_start < stop && cells[ci].utf16_end > cells[ci].utf16_start) ++ci;
                 const auto& last = cells[ci-1];
+                UINT32 seg_len = last.utf16_end-first.utf16_start;
                 ComPtr<IDWriteTextLayout> layout; DWRITE_TEXT_METRICS metrics{};
-                if (FAILED(dw->CreateTextLayout(wbuf.data()+first.utf16_start, last.utf16_end-first.utf16_start,
+                if (FAILED(dw->CreateTextLayout(wbuf.data()+first.utf16_start, seg_len,
                     font.Get(), 1e6f, 1e6f, &layout)) || FAILED(layout->GetMetrics(&metrics))) return false;
+                if (!locale_w.empty() && seg_len > 0) (void)layout->SetLocaleName(locale_w.c_str(), {0, seg_len});
                 if (metrics.widthIncludingTrailingWhitespace <= 0) continue;
                 sink.origin = first.leading_x; sink.baseline = lines[first.line_index].baseline;
                 sink.scale = (last.trailing_x-first.leading_x) / metrics.widthIncludingTrailingWhitespace;

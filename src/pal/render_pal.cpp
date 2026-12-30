@@ -272,6 +272,22 @@ PangoAttrList* al = pango_attr_list_new(); pango_attr_list_insert(al, pango_attr
 #endif
 }
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+std::wstring current_locale_wide_pal() {
+    char buf[64]{};
+    size_t n = kova_pal_text_get_locale(buf, sizeof(buf));
+    if (!n || n >= sizeof(buf)) return {};
+    std::wstring w(n, 0);
+    int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf, int(n), w.data(), int(n));
+    if (written <= 0) return {};
+    w.resize(written);
+    return w;
+}
+uint32_t current_locale_hash32_pal() {
+    char buf[64]{};
+    size_t n = kova_pal_text_get_locale(buf, sizeof(buf));
+    if (!n || n >= sizeof(buf)) return 0u;
+    return hash_str32(std::string_view(buf, n));
+}
 bool rasterize_color_emoji_d2d(kova_pal_mono_font_t* font, const char* utf8, size_t len, const wchar_t* emoji_family, MonoCachedGlyph& out) {
 if (!font || !font->dw_factory || !utf8 || len == 0) return false; if (!font->d2d_factory) {
 const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); if (hr_com == S_OK || hr_com == S_FALSE) font->com_initialized = true;
@@ -294,7 +310,7 @@ const wchar_t* fam = (emoji_family && emoji_family[0] != L'\0') ? emoji_family :
 if (!font->emoji_format || font->emoji_format_family != fam) { font->emoji_format.Reset(); const float eff_px = font->font_px * font->dpi_scale;
 const float emoji_em = std::max(8.0f, std::min(eff_px, font->cell_h_px * 0.88f));
 if (FAILED(font->dw_factory->CreateTextFormat(fam, nullptr, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-emoji_em, L"", font->emoji_format.GetAddressOf())) || !font->emoji_format) {
+emoji_em, current_locale_wide_pal().c_str(), font->emoji_format.GetAddressOf())) || !font->emoji_format) {
 return false; } font->emoji_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); font->emoji_format_family = fam; }
 int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), nullptr, 0); if (wlen <= 0) return false;
 std::wstring wbuf(static_cast<size_t>(wlen), L'\0');
@@ -380,7 +396,7 @@ if (rasterize_color_emoji_d2d(font, utf8, len, preferred_emoji_family, color_out
 if (!font->dw_formats[s]) { const wchar_t* fam = font->dw_family.empty() ? L"Consolas" : font->dw_family.c_str();
 const DWRITE_FONT_WEIGHT w = (s & 1u) ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_REGULAR;
 const DWRITE_FONT_STYLE st = (s & 2u) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-if (SUCCEEDED(font->dw_factory->CreateTextFormat(fam, nullptr, w, st, DWRITE_FONT_STRETCH_NORMAL, eff_px, L"", &font->dw_formats[s])) && font->dw_formats[s]) {
+if (SUCCEEDED(font->dw_factory->CreateTextFormat(fam, nullptr, w, st, DWRITE_FONT_STRETCH_NORMAL, eff_px, current_locale_wide_pal().c_str(), &font->dw_formats[s])) && font->dw_formats[s]) {
 font->dw_formats[s]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); } } if (font->dw_formats[s]) {
 int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), nullptr, 0); if (wlen > 0) {
 std::wstring wbuf(static_cast<size_t>(wlen), L'\0'); MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), wbuf.data(), wlen);
@@ -944,7 +960,8 @@ bool allow_reset = (attempt == 0);
 bool restart_after_reset = false;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 if (atlas->dw_factory) { const float effective_px = font_size_px * dpi_scale;
-const uint64_t fmt_key = (static_cast<uint64_t>(font_hash) << 32u) | quantize_q6(effective_px); Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
+const uint32_t locale_hash = current_locale_hash32_pal();
+const uint64_t fmt_key = (static_cast<uint64_t>(font_hash ^ (locale_hash * 0x9e3779b9u)) << 32u) | quantize_q6(effective_px); Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
 if (auto fit = atlas->dw_format_cache.find(fmt_key); fit != atlas->dw_format_cache.end()) { fmt = fit->second; } else {
 std::wstring wfam; if (fam_sv == "sans-serif" || fam_sv == "system-ui" || fam_sv == "ui-sans-serif") { wfam = L"Segoe UI";
 } else if (fam_sv == "serif" || fam_sv == "ui-serif") { wfam = L"Georgia"; } else if (fam_sv == "monospace" || fam_sv == "ui-monospace") {
@@ -952,9 +969,10 @@ wfam = atlas->dw_default_mono.empty() ? L"Consolas" : atlas->dw_default_mono; } 
 int wflen = MultiByteToWideChar(CP_UTF8, 0, fam_sv.data(), static_cast<int>(fam_sv.size()), nullptr, 0); if (wflen > 0) {
 wfam.resize(static_cast<size_t>(wflen));
 MultiByteToWideChar(CP_UTF8, 0, fam_sv.data(), static_cast<int>(fam_sv.size()), wfam.data(), wflen); } else {
-wfam = L"Segoe UI"; } } if (SUCCEEDED(atlas->dw_factory->CreateTextFormat(
+wfam = L"Segoe UI"; } } std::wstring locale_w = current_locale_wide_pal();
+if (SUCCEEDED(atlas->dw_factory->CreateTextFormat(
 wfam.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-DWRITE_FONT_STRETCH_NORMAL, effective_px, L"", &fmt)) && fmt) { fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+DWRITE_FONT_STRETCH_NORMAL, effective_px, locale_w.c_str(), &fmt)) && fmt) { fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 atlas->dw_format_cache.emplace(fmt_key, fmt); } } if (fmt) { std::wstring wtext; std::vector<uint32_t> u16_to_u8;
 wtext.reserve(utf8_len); u16_to_u8.reserve(utf8_len + 1); for (size_t pos = 0; pos < utf8_len; ) {
 const uint8_t c0 = static_cast<uint8_t>(utf8_text[pos]); uint32_t cp = 0xfffdu; size_t adv = 1; if (c0 < 0x80u) { cp = c0;

@@ -49,6 +49,8 @@ PangoLayout* tl_layout(PangoDirection dir = PANGO_DIRECTION_NEUTRAL) {
     auto& t = tl_pango(); if (!t.fm) t.fm = pango_cairo_font_map_new(); if (!t.fm) return nullptr;
     PangoContext* ctx = pango_font_map_create_context(t.fm); if (!ctx) return nullptr;
     pango_context_set_round_glyph_positions(ctx, FALSE); if (dir != PANGO_DIRECTION_NEUTRAL) pango_context_set_base_dir(ctx, dir);
+    { char loc[64]{}; size_t loc_len = kova_pal_text_get_locale(loc, sizeof(loc));
+      if (loc_len > 0 && loc_len < sizeof(loc)) pango_context_set_language(ctx, pango_language_from_string(loc)); }
     PangoLayout* lay = pango_layout_new(ctx); g_object_unref(ctx);
     if (dir != PANGO_DIRECTION_NEUTRAL) pango_layout_set_auto_dir(lay, FALSE); return lay; } cairo_t* tl_outline_cr() {
     auto& t = tl_pango(); if (!t.cr) { if (!t.surf) t.surf = cairo_recording_surface_create(CAIRO_CONTENT_ALPHA, nullptr);

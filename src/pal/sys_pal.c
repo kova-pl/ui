@@ -573,3 +573,53 @@ if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status); if (WIFSIGNALED(stat
 static uintptr_t g_kova_pal_global_slots[16] = {0}; uintptr_t* kova_pal_global_slot(uint32_t idx) { return &g_kova_pal_global_slots[idx & 15u]; }
 void kova_pal_call_void_i64(void* fn, int64_t a) { if (fn) ((void(*)(int64_t))fn)(a); }
 bool kova_pal_call_bool_i64(void* fn, int64_t a) { return fn ? ((bool(*)(int64_t))fn)(a) : false; }
+
+/* Thread-safe active BCP-47 locale for text shaping & Han glyph variants. */
+#if defined(_WIN32)
+static SRWLOCK g_kova_pal_locale_lock = SRWLOCK_INIT;
+#define KOVA_LOCALE_LOCK() AcquireSRWLockExclusive(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_UNLOCK() ReleaseSRWLockExclusive(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_RLOCK() AcquireSRWLockShared(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_RUNLOCK() ReleaseSRWLockShared(&g_kova_pal_locale_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_kova_pal_locale_lock = PTHREAD_MUTEX_INITIALIZER;
+#define KOVA_LOCALE_LOCK() pthread_mutex_lock(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_UNLOCK() pthread_mutex_unlock(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_RLOCK() pthread_mutex_lock(&g_kova_pal_locale_lock)
+#define KOVA_LOCALE_RUNLOCK() pthread_mutex_unlock(&g_kova_pal_locale_lock)
+#endif
+static char g_kova_pal_text_locale[64] = {0};
+static size_t g_kova_pal_text_locale_len = 0;
+
+void kova_pal_text_set_locale(const char* bcp47_utf8, size_t len) {
+    char tmp[64];
+    size_t out_len = 0;
+    if (bcp47_utf8 && len > 0) {
+        size_t max_in = len < 63u ? len : 63u;
+        for (size_t i = 0; i < max_in; ++i) {
+            unsigned char c = (unsigned char)bcp47_utf8[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                tmp[out_len++] = (char)(c == '_' ? '-' : c);
+            }
+        }
+    }
+    tmp[out_len] = '\0';
+    KOVA_LOCALE_LOCK();
+    memcpy(g_kova_pal_text_locale, tmp, out_len + 1u);
+    g_kova_pal_text_locale_len = out_len;
+    KOVA_LOCALE_UNLOCK();
+}
+
+size_t kova_pal_text_get_locale(char* out_utf8, size_t cap) {
+    KOVA_LOCALE_RLOCK();
+    size_t len = g_kova_pal_text_locale_len;
+    if (out_utf8 && cap > 0) {
+        size_t ncopy = len < cap ? len : (cap - 1u);
+        if (ncopy > 0) memcpy(out_utf8, g_kova_pal_text_locale, ncopy);
+        if (ncopy < cap) out_utf8[ncopy] = '\0';
+    }
+    KOVA_LOCALE_RUNLOCK();
+    return len;
+}

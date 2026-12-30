@@ -61,6 +61,15 @@ bool publish_shaped(kova_pal_shaped_paragraph_c_t* out, float bw, float bh,
 
 CTFontRef create_ui_font(CTFontUIFontType type, CGFloat size) {
     if (g_test_fail_font_create.load(std::memory_order_relaxed)) return nullptr;
+    char loc[64]{};
+    size_t loc_len = kova_pal_text_get_locale(loc, sizeof(loc));
+    if (loc_len > 0 && loc_len < sizeof(loc)) {
+        auto cf_loc = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(loc),
+            CFIndex(loc_len), kCFStringEncodingUTF8, false);
+        CTFontRef f = CTFontCreateUIFontForLanguage(type, size, cf_loc);
+        if (cf_loc) CFRelease(cf_loc);
+        if (f) return f;
+    }
     return CTFontCreateUIFontForLanguage(type, size, nullptr);
 }
 

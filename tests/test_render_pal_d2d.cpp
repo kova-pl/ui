@@ -229,5 +229,30 @@ int main() {
     CHECK(kova_dwrite_rich_caret_rect("\xf0\x9f\x98\x80" "a",5,nullptr,0,400,4,&x,&y,&ch) && x>0);
     runs[0].byte_len=5;
     CHECK(!kova_dwrite_rich_measure(mixed,8,runs,2,400,1,&tw,&th,&lines));
+
+    // BCP-47 locale Han-variant RenderTape + rich measure checks.
+    {
+        struct ScopedLocaleReset {
+            ~ScopedLocaleReset() { kova_pal_text_set_locale("", 0); }
+        } reset_loc;
+        const char han[] = "\xe7\x9b\xb4\xe9\xaa\xa8\xe6\xb5\xb7\xe5\xa4\x8d"; // 直骨海复
+        const size_t han_len = sizeof(han) - 1;
+        for (const char* tag : {"zh-CN", "ja-JP"}) {
+            kova_pal_text_set_locale(tag, 5);
+            tape.clear();
+            op(16,{1,1,1,1}); op(26,{4,40,20}); word(uint32_t(han_len)); word(0);
+            for (size_t i = 0; i < han_len; ++i) tape.push_back(uint8_t(han[i]));
+            CHECK(replay());
+            int han_ink = 0;
+            for (int py = 10; py < 60; ++py)
+                for (int px = 0; px < width; ++px)
+                    han_ink += at(px, py)[3] > 64;
+            CHECK(han_ink > 30);
+            float hw = 0, hh = 0;
+            uint32_t hlines = 0;
+            CHECK(kova_dwrite_rich_measure(han, han_len, nullptr, 0, 400, 1, &hw, &hh, &hlines));
+            CHECK(hw > 40.f && hh > 12.f && hlines == 1);
+        }
+    }
     std::puts("Direct2D RGBA checks passed");
 }

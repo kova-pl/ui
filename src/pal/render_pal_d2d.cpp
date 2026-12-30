@@ -724,6 +724,13 @@ struct Mask {
 namespace {
 static_assert(offsetof(KovaTextRunC, color_rgba) == 20 && offsetof(KovaTextRunC, font_family) == 24);
 
+std::wstring current_locale_wide() {
+    char buf[64]{};
+    size_t n = kova_pal_text_get_locale(buf, sizeof(buf));
+    if (!n || n >= sizeof(buf)) return {};
+    return wide_string(buf, int(n));
+}
+
 struct RichLayout {
     ComPtr<IDWriteTextLayout> layout;
     // One byte index per UTF-16 code unit, plus an end sentinel. Both halves
@@ -749,12 +756,14 @@ struct RichLayout {
             if (c >= 0xf0) bytes.push_back(i);
         }
         bytes.push_back(UINT32(len));
+        std::wstring locale_w = current_locale_wide();
         ComPtr<IDWriteFactory> factory;
         ComPtr<IDWriteTextFormat> format;
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) ||
             FAILED(factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16, L"", &format)) ||
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16, locale_w.c_str(), &format)) ||
             FAILED(factory->CreateTextLayout(str.data(), UINT32(str.size()), format.Get(), width, 1e7f, &layout))) return false;
+        if (!locale_w.empty() && !str.empty()) (void)layout->SetLocaleName(locale_w.c_str(), {0, UINT32(str.size())});
         for (size_t i = 0; i < count; ++i) {
             const auto& run = runs[i];
             UINT32 start, end;
@@ -986,11 +995,13 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             if (!tl || v[2] <= 0) break;
             if (!dw && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(dw.GetAddressOf())))) return false;
+            std::wstring locale_w = current_locale_wide();
             ComPtr<IDWriteTextFormat> font; ComPtr<IDWriteTextLayout> layout;
             if (FAILED(dw->CreateTextFormat(family.empty() ? L"Segoe UI" : family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, v[2], L"", &font)) ||
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, v[2], locale_w.c_str(), &font)) ||
                 FAILED(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
                 FAILED(dw->CreateTextLayout(text.data(), UINT32(text.size()), font.Get(), 1e6f, 1e6f, &layout))) return false;
+            if (!locale_w.empty() && !text.empty()) (void)layout->SetLocaleName(locale_w.c_str(), {0, UINT32(text.size())});
             if (flags & 1) {
                 ComPtr<IDWriteTypography> features;
                 if (FAILED(dw->CreateTypography(&features)) ||

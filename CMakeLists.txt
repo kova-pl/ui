@@ -34,11 +34,6 @@ if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/native/svg_backend/Cargo.
     set(_kova_svg_default ON)
 endif()
 option(KOVA_UI_ENABLE_SVG "Build and expose the Rust SVG rasterizer C ABI static library (kova_ui_svg_backend)" ${_kova_svg_default})
-set(_kova_i18n_native_default OFF)
-if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.toml")
-    set(_kova_i18n_native_default ON)
-endif()
-option(KOVA_UI_ENABLE_I18N_NATIVE "Build and expose the Rust i18n C ABI static library (kova_ui_i18n_backend)" ${_kova_i18n_native_default})
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -271,48 +266,6 @@ else()
     add_library(kova_ui_svg_backend STATIC pal/kova_ui_svg_stub.c)
     target_include_directories(kova_ui_svg_backend PUBLIC "${PROJECT_SOURCE_DIR}")
     set_target_properties(kova_ui_svg_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
-endif()
-
-# Tier 2B: Backend-agnostic modern i18n static library (`native/i18n_backend` or C99 stub).
-if(KOVA_UI_ENABLE_I18N_NATIVE)
-    if(NOT KOVA_UI_CARGO_BIN)
-        message(FATAL_ERROR "KOVA_UI_ENABLE_I18N_NATIVE is ON, but cargo was not found on PATH.")
-    endif()
-    set(KOVA_I18N_MANIFEST "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.toml")
-    if(MSVC)
-        set(KOVA_I18N_LIB_PATH "${PROJECT_SOURCE_DIR}/native/i18n_backend/target/release/kova_ui_i18n_backend.lib")
-    else()
-        set(KOVA_I18N_LIB_PATH "${PROJECT_SOURCE_DIR}/native/i18n_backend/target/release/libkova_ui_i18n_backend.a")
-    endif()
-    add_custom_command(
-        OUTPUT "${KOVA_I18N_LIB_PATH}"
-        COMMAND "${KOVA_UI_CARGO_BIN}" build --release --manifest-path "${KOVA_I18N_MANIFEST}"
-        DEPENDS
-            "${KOVA_I18N_MANIFEST}"
-            "${PROJECT_SOURCE_DIR}/native/i18n_backend/Cargo.lock"
-            "${PROJECT_SOURCE_DIR}/native/i18n_backend/src/lib.rs"
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-        COMMENT "Building Rust i18n C ABI static library (kova_ui_i18n_backend)"
-        VERBATIM)
-    add_custom_target(kova_ui_i18n_backend_build ALL DEPENDS "${KOVA_I18N_LIB_PATH}")
-    add_library(kova_ui_i18n_backend STATIC IMPORTED GLOBAL)
-    set_target_properties(kova_ui_i18n_backend PROPERTIES
-        IMPORTED_LOCATION "${KOVA_I18N_LIB_PATH}")
-    add_dependencies(kova_ui_i18n_backend kova_ui_i18n_backend_build)
-    if(WIN32)
-        set_target_properties(kova_ui_i18n_backend PROPERTIES
-            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
-    elseif(APPLE)
-        set_target_properties(kova_ui_i18n_backend PROPERTIES
-            INTERFACE_LINK_LIBRARIES "m;pthread")
-    elseif(UNIX)
-        set_target_properties(kova_ui_i18n_backend PROPERTIES
-            INTERFACE_LINK_LIBRARIES "m;pthread;dl")
-    endif()
-else()
-    add_library(kova_ui_i18n_backend STATIC pal/kova_ui_i18n_stub.c)
-    target_include_directories(kova_ui_i18n_backend PUBLIC "${PROJECT_SOURCE_DIR}")
-    set_target_properties(kova_ui_i18n_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")

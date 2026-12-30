@@ -423,4 +423,27 @@ int main() {
             kova_pal_text_test_fail_alloc_after(-1);
         }
     }
+
+    // Active BCP-47 locale roundtrip and Han-variant shaping checks.
+    {
+        struct ScopedLocaleReset {
+            ~ScopedLocaleReset() { kova_pal_text_set_locale("", 0); }
+        } reset_loc;
+        char loc_buf[64]{};
+        kova_pal_text_set_locale("zh_CN", 5);
+        CHECK(kova_pal_text_get_locale(loc_buf, sizeof(loc_buf)) == 5 && std::strcmp(loc_buf, "zh-CN") == 0);
+        kova_pal_text_set_locale("zh-TW", 5);
+        CHECK(kova_pal_text_get_locale(loc_buf, sizeof(loc_buf)) == 5 && std::strcmp(loc_buf, "zh-TW") == 0);
+        kova_pal_text_set_locale("ja-JP", 5);
+        CHECK(kova_pal_text_get_locale(loc_buf, sizeof(loc_buf)) == 5 && std::strcmp(loc_buf, "ja-JP") == 0);
+        const char han[] = "\xe7\x9b\xb4\xe9\xaa\xa8\xe6\xb5\xb7\xe5\xa4\x8d\xe7\x94\xbb"; // 直骨海复画
+        for (const char* tag : {"zh-CN", "ja-JP"}) {
+            kova_pal_text_set_locale(tag, std::strlen(tag));
+            Shape s(han);
+            CHECK(s.line_count >= 1 && s.cell_count == 5 && s.bounds_w > 0.f && s.bounds_h > 0.f);
+            CHECK(s.outline_byte_len > 0);
+        }
+        kova_pal_text_set_locale(nullptr, 0);
+        CHECK(kova_pal_text_get_locale(loc_buf, sizeof(loc_buf)) == 0 && loc_buf[0] == '\0');
+    }
 }

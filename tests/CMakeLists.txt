@@ -649,15 +649,24 @@ if(TARGET kova_ui_image_backend)
     endif()
 endif()
 
-if(KOVA_UI_ENABLE_I18N_NATIVE AND TARGET kova_ui_i18n_backend)
-    add_test(NAME kova_ui_i18n_modern_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
-        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_i18n_modern.kova"
-        "--link-lib=$<TARGET_FILE:kova_ui_i18n_backend>"
-        ${_kova_rust_sys_link_args})
-    set_tests_properties(kova_ui_i18n_modern_tests PROPERTIES
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
-        ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-endif()
+add_test(NAME kova_ui_i18n_modern_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_i18n_modern.kova")
+set_tests_properties(kova_ui_i18n_modern_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_i18n_shadcn_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+    "${PROJECT_SOURCE_DIR}/x/ui/shadcn/i18n.kova")
+set_tests_properties(kova_ui_i18n_shadcn_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_i18n_pal_bridge_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_i18n_pal_bridge.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+set_tests_properties(kova_ui_i18n_pal_bridge_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 # W27 pure-Kova hardening regressions (agent_views, kit, surfaces)
 add_test(NAME kova_w27_kit_overlay_input_layout_purefix_tests COMMAND "${KOVA_UI_KOVA_BIN}" test ${_kova_tier2b_san_args}
