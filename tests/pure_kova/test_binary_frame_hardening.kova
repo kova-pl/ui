@@ -1,0 +1,216 @@
+//! Regression tests for KBF1 binary frame decode hardening, per-column storage
+//! isolation, and ViewportWindow signed i64 overflow guards.
+
+package tests.pure_kova.test_binary_frame_hardening
+
+import std.collections.{Vec}
+import x.app.service.binary_frame.{
+    BinaryFrameHeader, BinaryFrameKind, ColumnBatch, ColumnEncoding, ColumnSlice,
+    CompressionCodec, KBF1_DEFAULT_MAX_WINDOW_ROWS, KBF1_HEADER_BYTES, KBF1_VERSION,
+    ViewportWindow, codec_to_u16, column_batch_read_i64, column_batch_read_utf8,
+    decode_column_batch_kbf1, encode_kbf1_frame, frame_kind_to_u16,
+}
+import x.app.service.runtime.{InvocationTrace, ServiceErrorKind}
+
+fn push_u32_le_test(mut buf: Vec[u8], v: u32) -> void {
+    buf.push(builtin.lossy_to[u8](v & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+fn push_u64_le_test(mut buf: Vec[u8], v: u64) -> void {
+    push_u32_le_test(mut buf, builtin.truncate[u32](v))
+    push_u32_le_test(mut buf, builtin.truncate[u32](v >> 32))
+}
+
+fn push_i64_le_test(mut buf: Vec[u8], v: i64) -> void {
+    push_u64_le_test(mut buf, builtin.bitcast[u64](v))
+}
+
+fn make_column_batch_frame(
+    row_start: i64,
+    row_count: i64,
+    total_rows: i64,
+    total_known: bool,
+    col_count: u32,
+    append_empty_storage: bool,
+) -> Vec[u8] {
+    let mut payload = Vec[u8].new()
+    push_i64_le_test(mut payload, row_start)
+    push_i64_le_test(mut payload, row_count)
+    push_i64_le_test(mut payload, total_rows)
+    payload.push(if total_known { 1 } else { 0 })
+    push_u64_le_test(mut payload, 1)
+    push_u32_le_test(mut payload, col_count)
+    if append_empty_storage {
+        push_u32_le_test(mut payload, 0)
+    }
+
+    let hdr = BinaryFrameHeader {
+        version: KBF1_VERSION,
+        flags: 0,
+        kind: frame_kind_to_u16(BinaryFrameKind.ColumnBatch),
+        codec: codec_to_u16(CompressionCodec.None),
+        header_bytes: builtin.truncate[u32](KBF1_HEADER_BYTES),
+        payload_bytes: builtin.truncate[u32](payload.len()),
+        raw_bytes: builtin.truncate[u32](payload.len()),
+        stream_id: 1,
+        request_id: 1,
+        seq: 1,
+        revision: 1,
+        checksum: 0,
+    }
+    return encode_kbf1_frame(hdr, payload.as_slice()) catch {
+        assert_msg(false, "encode_kbf1_frame should succeed")
+        return Vec[u8].new()
+    }
+}
+
+fn test_oom_col_count_rejected() -> void {
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+
+    // 64B header + 37B batch header = 101B frame with valid FNV-1a checksum and col_count = 0xFFFFFFFF.
+    let frame = make_column_batch_frame(0, 0, 0, false, 0xFFFFFFFF, false)
+    assert_eq(frame.len(), 101)
+
+    let res = decode_column_batch_kbf1(frame.as_slice(), trace)
+    match res {
+        Ok(_) => assert_msg(false, "expected InvalidArgument for oversized col_count"),
+        Err(e) => assert(e.kind == ServiceErrorKind.InvalidArgument),
+    }
+}
+
+fn test_negative_header_counts_rejected() -> void {
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+
+    let f_neg_rows = make_column_batch_frame(0, -1, 10, true, 0, true)
+    match decode_column_batch_kbf1(f_neg_rows.as_slice(), trace) {
+        Ok(_) => assert_msg(false, "expected InvalidArgument for negative row_count"),
+        Err(e) => assert(e.kind == ServiceErrorKind.InvalidArgument),
+    }
+
+    let f_neg_start = make_column_batch_frame(-5, 0, 10, true, 0, true)
+    match decode_column_batch_kbf1(f_neg_start.as_slice(), trace) {
+        Ok(_) => assert_msg(false, "expected InvalidArgument for negative row_start"),
+        Err(e) => assert(e.kind == ServiceErrorKind.InvalidArgument),
+    }
+
+    let f_neg_total = make_column_batch_frame(0, 0, -10, true, 0, true)
+    match decode_column_batch_kbf1(f_neg_total.as_slice(), trace) {
+        Ok(_) => assert_msg(false, "expected InvalidArgument for negative total_rows"),
+        Err(e) => assert(e.kind == ServiceErrorKind.InvalidArgument),
+    }
+}
+
+fn test_cross_column_isolation_and_overflow() -> void {
+    // Storage layout:
+    // [0..8]:   col0 utf8 offsets: s0=0, s1=8 (attempts to read 4B beyond col0's 4B data into col1!)
+    // [8..12]:  col0 utf8 data: "AAAA" (data_bytes = 4)
+    // [12..20]: col1 secret bytes: "SECRETS!" (also acts as 1 i64 slot for col1)
+    let mut storage = Vec[u8].new()
+    push_u32_le_test(mut storage, 0)
+    push_u32_le_test(mut storage, 8)
+    // "AAAA"
+    storage.push(65)
+    storage.push(65)
+    storage.push(65)
+    storage.push(65)
+    // "SECRETS!"
+    storage.push(83)
+    storage.push(69)
+    storage.push(67)
+    storage.push(82)
+    storage.push(69)
+    storage.push(84)
+    storage.push(83)
+    storage.push(33)
+
+    let mut cols = Vec[ColumnSlice].new()
+    cols.push(ColumnSlice {
+        column_id: 1,
+        name: "public_utf8",
+        encoding: ColumnEncoding.Utf8,
+        null_offset: 0,
+        null_bytes: 0,
+        offsets_offset: 0,
+        offsets_bytes: 8,
+        data_offset: 8,
+        data_bytes: 4,
+    })
+    cols.push(ColumnSlice {
+        column_id: 2,
+        name: "secret_i64",
+        encoding: ColumnEncoding.I64,
+        null_offset: 0,
+        null_bytes: 0,
+        offsets_offset: 0,
+        offsets_bytes: 0,
+        data_offset: 12,
+        data_bytes: 8,
+    })
+
+    // Deliberately set row_count huge to test local_row bounds and multiplication overflow.
+    let huge_rows: i64 = 4611686018427387900
+    let batch = ColumnBatch {
+        row_start: 0,
+        row_count: huge_rows,
+        total_rows: huge_rows,
+        total_known: true,
+        revision: 1,
+        columns: move cols,
+        storage: move storage,
+    }
+
+    // Col 0 row 0 tries s1=8 > data_bytes=4 -> must return "" (must NOT leak "SECR").
+    assert(column_batch_read_utf8(batch, 0, 0) == "")
+    // Col 0 row 1 exceeds offsets_bytes/4 - 2 -> must return "".
+    assert(column_batch_read_utf8(batch, 0, 1) == "")
+    // Col 0 huge local_row would overflow local_row * 4 without division guard -> must return "".
+    assert(column_batch_read_utf8(batch, 0, 2305843009213693952) == "")
+
+    // Col 1 row 0 is valid (within data_bytes=8).
+    assert(column_batch_read_i64(batch, 1, 0) != 0)
+    // Col 1 row 1 exceeds data_bytes/8 (1) -> must return 0.
+    assert_eq(column_batch_read_i64(batch, 1, 1), 0)
+    // Col 1 huge local_row would overflow local_row * 8 -> must return 0.
+    assert_eq(column_batch_read_i64(batch, 1, 1152921504606846976), 0)
+}
+
+fn test_viewport_window_i64_extremes() -> void {
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+
+    // Negative offset with large margin must not underflow i64::MIN - margin.
+    let w_min = ViewportWindow { offset: i64_min, limit: i64_max, prefetch_margin: i64_max }
+    assert_eq(w_min.fetch_start(), 0)
+    assert_eq(w_min.fetch_count(2048), 2048)
+
+    // Huge offset, limit, margin must saturate to cap without signed overflow.
+    let w_max = ViewportWindow { offset: i64_max, limit: i64_max, prefetch_margin: i64_max }
+    assert_eq(w_max.fetch_start(), 0)
+    assert_eq(w_max.fetch_count(2048), 2048)
+    assert_eq(w_max.fetch_count(0), KBF1_DEFAULT_MAX_WINDOW_ROWS)
+
+    // Clamp with offset near i64::MAX must not overflow off + lim.
+    let w_near = ViewportWindow { offset: i64_max - 7, limit: 100, prefetch_margin: 0 }
+    let clamped = w_near.clamp(i64_max, true, i64_max)
+    assert_eq(clamped.offset, i64_max - 7)
+    assert_eq(clamped.limit, 7)
+    assert_eq(clamped.prefetch_margin, 0)
+
+    // Clamp with negative inputs normalizes cleanly.
+    let clamped_neg = w_min.clamp(100, true, 50)
+    assert_eq(clamped_neg.offset, 0)
+    assert_eq(clamped_neg.limit, 50)
+}
+
+fn main() -> i64 {
+    test_oom_col_count_rejected()
+    test_negative_header_counts_rejected()
+    test_cross_column_isolation_and_overflow()
+    test_viewport_window_i64_extremes()
+    return 0
+}
