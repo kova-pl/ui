@@ -24,6 +24,7 @@ IDataObject* shell_file_data(const uint8_t*, size_t);
 unsigned shell_present_count(kova_win_shell_t*);
 COLORREF shell_gpu_pixel(kova_win_shell_t*, UINT, UINT);
 void shell_force_software(kova_win_shell_t*);
+size_t shell_ime_cursor_utf8(const wchar_t*, size_t, long);
 #endif
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
@@ -496,6 +497,37 @@ int main(int argc, char** argv) {
     }
     CHECK(seen == 255);
     CHECK(function_keys == 12);
+    // Win32 IME / printable key double-dispatch & cursor clamp regression checks.
+    while (kova_win_poll_event(s, &ev)) {}
+    SendMessageW(hwnd, WM_KEYDOWN, VK_PROCESSKEY, 1);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_PACKET, 1);
+    CHECK(!kova_win_poll_event(s, &ev));
+    SendMessageW(hwnd, WM_KEYDOWN, VK_OEM_1, 1);
+    SendMessageW(hwnd, WM_CHAR, L';', 1);
+    CHECK(SendMessageW(hwnd, WM_IME_CHAR, L';', 1) == 0);
+    unsigned semi_text = 0, semi_keydown = 0;
+    while (kova_win_poll_event(s, &ev)) {
+        if (ev.kind == KOVA_WIN_EV_KEYDOWN) ++semi_keydown;
+        if (ev.kind == KOVA_WIN_EV_TEXT && ev.utf8_len == 1 && ev.utf8_bytes[0] == ';') ++semi_text;
+    }
+    CHECK(semi_keydown == 0 && semi_text == 1);
+    CHECK(SendMessageW(hwnd, WM_SYSKEYDOWN, VK_LEFT, 1) == 0);
+    CHECK(kova_win_poll_event(s, &ev) && ev.kind == KOVA_WIN_EV_KEYDOWN && ev.key_code == KOVA_WIN_VKEY_LEFT);
+    CHECK(!kova_win_poll_event(s, &ev));
+    CHECK(shell_ime_cursor_utf8(L"\u4e2d\u6587", 2, -1) == 0);
+    CHECK(shell_ime_cursor_utf8(L"\u4e2d\u6587", 2, 1) == 3);
+    CHECK(shell_ime_cursor_utf8(L"\u4e2d\u6587", 2, 99) == 6);
+    {
+        auto big = kova_win_create(nullptr, 0, 10000, 10000);
+        CHECK(big);
+        uint32_t bw = 0, bh = 0;
+        float bs = 0;
+        CHECK(kova_win_poll_resize(big, &bw, &bh, &bs));
+        MONITORINFO mi{sizeof(mi)};
+        CHECK(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi));
+        CHECK(LONG(bw) <= mi.rcWork.right - mi.rcWork.left && LONG(bh) <= mi.rcWork.bottom - mi.rcWork.top);
+        kova_win_destroy(big);
+    }
     (void)kova_win_clipboard_paste(nullptr, 0); // Never overwrite the user's clipboard.
 #endif
 #ifdef _WIN32

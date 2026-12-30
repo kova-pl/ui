@@ -235,6 +235,11 @@ struct Ime {
         return s;
     }
 };
+
+size_t ime_cursor_utf8(std::wstring_view s, LONG pos) {
+    size_t cursor = pos > 0 ? std::min<size_t>(size_t(pos), s.size()) : 0;
+    return utf8(s.substr(0, cursor)).size();
+}
 }
 
 struct kova_win_shell {
@@ -464,11 +469,18 @@ struct kova_win_shell {
             }
             e.kind = KOVA_WIN_EV_KEYDOWN;
             break;
-        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+            if (wp == VK_PROCESSKEY || wp == VK_PACKET) return 0;
+            const uint32_t m = mods();
             e.key_code = key(UINT(wp));
-            if (!composing && e.key_code) e.kind = KOVA_WIN_EV_KEYDOWN;
+            const bool has_mod = (m & (KOVA_WIN_MOD_CTRL | KOVA_WIN_MOD_ALT | KOVA_WIN_MOD_SUPER)) != 0;
+            if (!composing && e.key_code && (e.key_code >= 0x110000 || has_mod))
+                e.kind = KOVA_WIN_EV_KEYDOWN;
             break;
+        }
         case WM_CHAR: {
+            const uint32_t m = mods();
+            if ((m & KOVA_WIN_MOD_CTRL) && !(m & KOVA_WIN_MOD_ALT)) { high = 0; return 0; }
             wchar_t c = wchar_t(wp);
             if (IS_HIGH_SURROGATE(c)) { high = c; return 0; }
             wchar_t pair[] = {high, c};
@@ -478,6 +490,7 @@ struct kova_win_shell {
             high = 0;
             return 0;
         }
+        case WM_IME_CHAR: return 0;
         case WM_IME_STARTCOMPOSITION: composing = true; return 0;
         case WM_IME_ENDCOMPOSITION:
             composing = false;
@@ -494,7 +507,7 @@ struct kova_win_shell {
             if (lp & (GCS_COMPSTR | GCS_CURSORPOS)) {
                 auto s = ime.read(GCS_COMPSTR);
                 auto pos = ImmGetCompositionStringW(ime.ctx, GCS_CURSORPOS, nullptr, 0);
-                text(KOVA_WIN_EV_IME_PREEDIT, utf8(s), utf8(s.substr(0, std::max(0L, pos))).size());
+                text(KOVA_WIN_EV_IME_PREEDIT, utf8(s), ime_cursor_utf8(s, pos));
             }
             return 0;
         }
@@ -559,6 +572,7 @@ struct kova_win_shell {
         if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_APPCOMMAND) return TRUE;
         if (e.key_code >= KOVA_WIN_VKEY_BROWSER_BACK && e.key_code <= KOVA_WIN_VKEY_MEDIA_PREV_TRACK)
             return 0;
+        if (msg == WM_SYSKEYDOWN && e.kind && wp != VK_F4) return 0;
         if (e.kind == KOVA_WIN_EV_WHEEL) return 0;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -619,12 +633,28 @@ kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, 
     if (!s->hwnd) return nullptr;
     SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, LONG_PTR(s.get()));
     DragAcceptFiles(s->hwnd, TRUE);
-    // Include the non-client frame at the actual monitor DPI.
+    // Include the non-client frame at the actual monitor DPI and clamp to monitor work area.
     RECT r{}, c{};
     GetWindowRect(s->hwnd, &r);
     GetClientRect(s->hwnd, &c);
-    SetWindowPos(s->hwnd, nullptr, 0, 0, r.right-r.left-c.right+int(w),
-                 r.bottom-r.top-c.bottom+int(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    LONG win_w = r.right - r.left - c.right + LONG(w);
+    LONG win_h = r.bottom - r.top - c.bottom + LONG(h);
+    LONG win_x = r.left;
+    LONG win_y = r.top;
+    UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(MonitorFromPoint({r.left, r.top}, MONITOR_DEFAULTTONEAREST), &mi)) {
+        const LONG work_w = mi.rcWork.right - mi.rcWork.left;
+        const LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
+        if (work_w > 0 && win_w > work_w) win_w = work_w;
+        if (work_h > 0 && win_h > work_h) win_h = work_h;
+        if (win_x + win_w > mi.rcWork.right) win_x = mi.rcWork.right - win_w;
+        if (win_y + win_h > mi.rcWork.bottom) win_y = mi.rcWork.bottom - win_h;
+        if (win_x < mi.rcWork.left) win_x = mi.rcWork.left;
+        if (win_y < mi.rcWork.top) win_y = mi.rcWork.top;
+        if (win_x != r.left || win_y != r.top) flags &= ~SWP_NOMOVE;
+    }
+    SetWindowPos(s->hwnd, nullptr, win_x, win_y, int(win_w), int(win_h), flags);
     s->resize();
     ShowWindow(s->hwnd, SW_SHOW);
     return s.release();
@@ -937,4 +967,9 @@ COLORREF shell_gpu_pixel(kova_win_shell_t* s, UINT x, UINT y) {
 void shell_force_software(kova_win_shell_t* s) {
     s->gpu.reset();
     s->software = true;
+}
+
+size_t shell_ime_cursor_utf8(const wchar_t* s, size_t len, long pos) {
+    if (!s || !len) return 0;
+    return ime_cursor_utf8({s, len}, pos);
 }

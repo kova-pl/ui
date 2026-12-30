@@ -687,11 +687,18 @@ const double u = ((static_cast<double>(x) + 0.5) - cx0) / dw; if (!(u >= 0.0 && 
 const uint32_t sx = std::min<uint32_t>(cached.w - 1u, static_cast<uint32_t>(u * static_cast<double>(cached.w)));
 const uint8_t* sp = srow + static_cast<size_t>(sx) * 4u; if (sp[3] != 0u) {
 blend_pixel_fast(drow + static_cast<size_t>(x) * 4u, {sp[0], sp[1], sp[2], sp[3]}, 255u); } } }
-} else { const double gx0_d = std::round(cell_x_d) + cached.bearing_x, gy0_d = std::round(cell_y_d + baseline) + cached.bearing_y;
-if (gx0_d + cached.w > 0.0 && gx0_d < static_cast<double>(width_px) && gy0_d + cached.h > static_cast<double>(row_y0) && gy0_d < static_cast<double>(row_y1)) {
+} else { const double gx0_d = std::round(cell_x_d) + cached.bearing_x;
+double gy0_d = std::round(cell_y_d + baseline) + cached.bearing_y;
+const bool row_unclipped = (std::floor(cell_y_d) >= 0.0 && std::ceil(cell_y_d + cell_h) <= static_cast<double>(height_px));
+if (row_unclipped && static_cast<int>(cached.h) <= (row_y1 - row_y0)) {
+const double max_gy0 = static_cast<double>(row_y1 - static_cast<int>(cached.h));
+if (gy0_d < static_cast<double>(row_y0)) gy0_d = static_cast<double>(row_y0);
+else if (gy0_d > max_gy0) gy0_d = max_gy0; }
+const int64_t cell_x1 = static_cast<int64_t>(clamp_dim_i(std::ceil(cell_x_d + span_w_d), width_px));
+if (gx0_d + cached.w > 0.0 && gx0_d < static_cast<double>(cell_x1) && gy0_d + cached.h > static_cast<double>(row_y0) && gy0_d < static_cast<double>(row_y1)) {
 const int64_t gx0 = static_cast<int64_t>(gx0_d), gy0 = static_cast<int64_t>(gy0_d);
 const int ry_begin = static_cast<int>(std::max<int64_t>(0, int64_t(row_y0) - gy0)), ry_end = static_cast<int>(std::min<int64_t>(cached.h, int64_t(row_y1) - gy0));
-const int rx_begin = static_cast<int>(std::max<int64_t>(0, -gx0)), rx_end = static_cast<int>(std::min<int64_t>(cached.w, int64_t(width_px) - gx0));
+const int rx_begin = static_cast<int>(std::max<int64_t>(0, -gx0)), rx_end = static_cast<int>(std::min<int64_t>(cached.w, cell_x1 - gx0));
 if (rx_begin < rx_end && ry_begin < ry_end) { const int dst_x0 = static_cast<int>(gx0 + rx_begin); const uint8_t* slab = font->alpha_slab.data() + cached.slab_offset; const uint32_t fg_a = fg.a;
 const uint32_t fg_r = fg.r, fg_g = fg.g, fg_b = fg.b; for (int ry = ry_begin; ry < ry_end; ++ry) {
 const int ly = static_cast<int>(gy0 + ry); const int py = ring.active ? ring.phys_y(ly) : ly; if (py < 0 || py >= static_cast<int>(height_px)) continue;
