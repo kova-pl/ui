@@ -4,7 +4,7 @@ package tests.pure_kova.test_r19_e_scene_spring_state
 
 import std.collections.{Vec}
 import x.infra.compositor.scene_core.{
-    SCENE_FLAG_SPRING_COMPOSITE, SCENE_OK, SceneNodeSnapshotC,
+    SCENE_ERR_INVALID, SCENE_FLAG_SPRING_COMPOSITE, SCENE_OK, SceneNodeSnapshotC,
     kova_scene_apply_mount_batch, kova_scene_configure_node_spring, kova_scene_create,
     kova_scene_destroy, kova_scene_get_node, kova_scene_springs_active,
     kova_scene_step_springs,
@@ -569,6 +569,151 @@ fn run_all() -> void {
     test_cross_mode_reconfigure_and_disable(scratch)
     test_affine_midflight_reconfigure_and_large_target(scratch)
     test_out_of_range_opacity_cross_mode_settled(scratch)
+    test_mode2_extreme_omega_decay_and_trajectory_regression(scratch)
+    test_mode2_non_finite_targets_and_presented_comp_sanitization(scratch)
+}
+
+fn is_finite_f32_local(v: f32) -> bool {
+    let d: f32 = v - v
+    return d == 0.0
+}
+
+// 7. Mode-2 huge omega / large dt (exp(-omega*dt)==0) short-circuits cleanly and normal trajectory is preserved.
+fn test_mode2_extreme_omega_decay_and_trajectory_regression(scratch: usize) -> void {
+    let snap_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](builtin.size_of[SceneNodeSnapshotC]())) }
+    defer unsafe { kova_pal_free(snap_ptr) }
+
+    let scene = create_two_child_scene()
+    defer kova_scene_destroy(scene)
+
+    // Huge omega = 1.0e38 with dt = 0.016 => exp(-omega * dt) == 0.0, must settle in 1 frame with finite fields.
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 0.0, 0.0, 1.0e38), "configure huge omega mode 2")
+    apply_affine_composite(scene, 2, 2.0, 0.0, 0.0, 2.0, 1.0e30, -1.0e30, 0.5, scratch)
+    assert_msg(kova_scene_springs_active(scene), "huge omega spring active before step")
+    let rem1 = kova_scene_step_springs(scene, 0.016)
+    assert_eq(rem1, builtin.lossy_to[u32](0))
+    assert_msg(!kova_scene_springs_active(scene), "huge omega spring settles in 1 frame")
+    let s2 = read_snap(scene, 2, snap_ptr)
+    assert_msg(is_finite_f32_local(s2.presented_composite.a) && s2.presented_composite.a == 2.0, "huge omega a settled")
+    assert_msg(is_finite_f32_local(s2.presented_composite.tx) && s2.presented_composite.tx == 1.0e30, "huge omega tx settled")
+    assert_msg(is_finite_f32_local(s2.presented_composite.ty) && s2.presented_composite.ty == -1.0e30, "huge omega ty settled")
+    assert_msg(is_finite_f32_local(s2.presented_composite.opacity) && s2.presented_composite.opacity == 0.5, "huge omega opacity settled")
+
+    // Large dt = 1000.0 with omega = 20.0 => exp(-20000.0) == 0.0, settles in 1 frame cleanly.
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 20.0), "configure normal omega mode 2")
+    apply_composite(scene, 3, 250.0, -120.0, 0.75, scratch)
+    assert_eq(kova_scene_step_springs(scene, 1000.0), builtin.lossy_to[u32](0))
+    assert_msg(!kova_scene_springs_active(scene), "large dt decay==0 settles in 1 frame")
+    let s3_big = read_snap(scene, 3, snap_ptr)
+    assert_msg(is_finite_f32_local(s3_big.presented_composite.tx) && s3_big.presented_composite.tx == 250.0, "large dt tx settled")
+    assert_msg(is_finite_f32_local(s3_big.presented_composite.ty) && s3_big.presented_composite.ty == -120.0, "large dt ty settled")
+
+    // Normal Mode-2 critically damped trajectory accuracy regression (omega = 20.0, dt = 0.05, omega*dt = 1.0).
+    // Closed-form: disp(t) = disp0 * (1 + omega*t) * exp(-omega*t) = -100 * 2 * e^-1 = -73.575888...
+    // presented tx = 350.0 - 73.575888 = 276.42411...
+    apply_composite(scene, 3, 350.0, -120.0, 0.75, scratch)
+    assert_eq(kova_scene_step_springs(scene, 0.05), builtin.lossy_to[u32](1))
+    let s3_mid = read_snap(scene, 3, snap_ptr)
+    assert_msg(abs_f32_local(s3_mid.presented_composite.tx - 276.4241) < 0.01, "mode 2 closed-form trajectory accuracy")
+}
+
+fn assert_presented_all_finite(s: SceneNodeSnapshotC) -> void {
+    assert_msg(is_finite_f32_local(s.presented_composite.a), "presented a finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.b), "presented b finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.c), "presented c finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.d), "presented d finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.tx), "presented tx finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.ty), "presented ty finite")
+    assert_msg(is_finite_f32_local(s.presented_composite.opacity), "presented opacity finite")
+}
+
+fn apply_affine_composite_raw(
+    scene: usize,
+    node_id: u32,
+    a: f32, mb: f32, c: f32, d: f32,
+    tx: f32, ty: f32, op: f32,
+    scratch: usize,
+) -> i32 {
+    let mut b = bb_new()
+    bb_composite(mut b, node_id, a, mb, c, d, tx, ty, op, 0.0, 0.0, scratch)
+    let (p, l) = bb_seal(b.ops.as_slice())
+    defer unsafe { kova_pal_free(p) }
+    return kova_scene_apply_mount_batch(scene, p, l, 0)
+}
+
+// 8. Public API Mode-2 non-finite wire rejection + extreme finite f32-overflow guard regression.
+fn test_mode2_non_finite_targets_and_presented_comp_sanitization(scratch: usize) -> void {
+    let snap_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](builtin.size_of[SceneNodeSnapshotC]())) }
+    defer unsafe { kova_pal_free(snap_ptr) }
+
+    let nan_f = f32_from_bits(0x7fc00000, scratch)
+    let pos_inf = f32_from_bits(0x7f800000, scratch)
+    let neg_inf = f32_from_bits(0xff800000, scratch)
+
+    let scene = create_two_child_scene()
+    defer kova_scene_destroy(scene)
+
+    // 8a. Wire boundary rejects non-finite composites (NaN/+Inf/-Inf) while preserving active Mode-2 spring state.
+    assert_msg(kova_scene_configure_node_spring(scene, 2, 0.0, 0.0, 20.0), "configure node 2 mode 2")
+    apply_composite(scene, 2, 120.0, 60.0, 0.5, scratch)
+    assert_msg(kova_scene_springs_active(scene), "valid target activates mode 2 spring")
+    assert_eq(kova_scene_step_springs(scene, 0.016), builtin.lossy_to[u32](1))
+    let before_bad = read_snap(scene, 2, snap_ptr)
+    assert_presented_all_finite(before_bad)
+
+    assert_eq(apply_affine_composite_raw(scene, 2, nan_f, 0.0, 0.0, 1.0, 120.0, 60.0, 0.5, scratch), SCENE_ERR_INVALID)
+    assert_eq(apply_affine_composite_raw(scene, 2, 1.0, 0.0, 0.0, 1.0, pos_inf, 60.0, 0.5, scratch), SCENE_ERR_INVALID)
+    assert_eq(apply_affine_composite_raw(scene, 2, 1.0, 0.0, 0.0, 1.0, 120.0, neg_inf, 0.5, scratch), SCENE_ERR_INVALID)
+    assert_eq(apply_affine_composite_raw(scene, 2, 1.0, 0.0, 0.0, 1.0, 120.0, 60.0, nan_f, scratch), SCENE_ERR_INVALID)
+    assert_eq(apply_affine_composite_raw(scene, 2, 1.0, 0.0, 0.0, 1.0, 120.0, 60.0, pos_inf, scratch), SCENE_ERR_INVALID)
+
+    let after_bad = read_snap(scene, 2, snap_ptr)
+    assert_composite_bits_eq(before_bad, after_bad, scratch)
+    assert_msg(kova_scene_springs_active(scene), "rejected non-finite batches preserve active spring")
+
+    let mut frame: i64 = 0
+    while frame < 240 {
+        if kova_scene_step_springs(scene, 0.016) == 0 {
+            break
+        }
+        let cur = read_snap(scene, 2, snap_ptr)
+        assert_presented_all_finite(cur)
+        frame = frame + 1
+    }
+    assert_msg(!kova_scene_springs_active(scene), "mode 2 spring still converges cleanly after rejected batches")
+    let settled = read_snap(scene, 2, snap_ptr)
+    assert_presented_all_finite(settled)
+    assert_msg(settled.presented_composite.tx == 120.0, "node 2 settles at finite tx=120.0")
+    assert_msg(settled.presented_composite.ty == 60.0, "node 2 settles at finite ty=60.0")
+
+    // 8b. Extreme finite targets (3.0e38 <-> -3.0e38) mid-flight reversal exercise safe_presented_channel f32-overflow guard.
+    assert_msg(kova_scene_configure_node_spring(scene, 3, 0.0, 0.0, 20.0), "configure node 3 mode 2")
+    apply_composite(scene, 3, 3.0e38, -3.0e38, 1.0, scratch)
+    assert_eq(kova_scene_step_springs(scene, 0.016), builtin.lossy_to[u32](1))
+    let s3_step1 = read_snap(scene, 3, snap_ptr)
+    assert_presented_all_finite(s3_step1)
+
+    // Reverse to opposite extreme while velocity is huge (~1e39) so target + disp can exceed f32::MAX.
+    apply_composite(scene, 3, -3.0e38, 3.0e38, 0.25, scratch)
+    let s3_rev = read_snap(scene, 3, snap_ptr)
+    assert_presented_all_finite(s3_rev)
+
+    let mut f2: i64 = 0
+    while f2 < 400 {
+        let rem = kova_scene_step_springs(scene, 0.016)
+        let cur3 = read_snap(scene, 3, snap_ptr)
+        assert_presented_all_finite(cur3)
+        if rem == 0 {
+            break
+        }
+        f2 = f2 + 1
+    }
+    assert_msg(!kova_scene_springs_active(scene), "extreme finite reversal settles without hanging active")
+    let s3_end = read_snap(scene, 3, snap_ptr)
+    assert_presented_all_finite(s3_end)
+    assert_msg(s3_end.presented_composite.tx == -3.0e38, "extreme finite reversal settles tx")
+    assert_msg(s3_end.presented_composite.ty == 3.0e38, "extreme finite reversal settles ty")
+    assert_msg(s3_end.presented_composite.opacity == 0.25, "extreme finite reversal settles opacity")
 }
 
 fn main() -> void {
