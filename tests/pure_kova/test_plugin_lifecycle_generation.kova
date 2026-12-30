@@ -1,0 +1,220 @@
+//! Regression tests for plugin lifecycle generation monotonicity on re-entry
+//! and direct `transition_state` host_compromised enforcement.
+
+package tests.pure_kova.test_plugin_lifecycle_generation
+
+import std.collections.{Vec}
+import x.app.plugin.lifecycle.{PluginInstance, PluginManifest, transition_state}
+import x.app.plugin.registry.{ContributionRegistry}
+import x.app.plugin.types.{
+    HostCompat,
+    IsolationMode,
+    LifecycleState,
+    PluginError,
+    RuntimeKind,
+    SemVer,
+    UpdateBudget,
+}
+
+fn sv(maj: i64, min: i64, pat: i64) -> SemVer {
+    return SemVer { major: maj, minor: min, patch: pat }
+}
+
+fn default_budget() -> UpdateBudget {
+    return UpdateBudget {
+        max_tree_depth: 4,
+        max_node_count: 8,
+        max_payload_bytes: 2048,
+        max_updates_per_window: 5,
+    }
+}
+
+fn default_compat() -> HostCompat {
+    return HostCompat {
+        min_host: sv(0, 4, 0),
+        max_host: sv(1, 0, 0),
+        abi_version: 1,
+    }
+}
+
+fn make_manifest(plugin_id: String, iso: IsolationMode, fate_shared: bool) -> PluginManifest {
+    let mut perms = Vec[String].new()
+    perms.push("ui.command.invoke")
+    return PluginManifest {
+        plugin_id: plugin_id,
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: default_compat(),
+        runtime_kind: RuntimeKind.JsScript,
+        isolation_mode: iso,
+        fate_shared: fate_shared,
+        declared_permissions: move perms,
+        declared_mcp_tools: Vec[String].new(),
+        budget: default_budget(),
+    }
+}
+
+fn is_err_code[T](res: Result[T, PluginError], expected: PluginError) -> bool {
+    return match res {
+        Ok(_) => false,
+        Err(e) => e == expected,
+    }
+}
+
+fn make_registry_with_active_plugin(plugin_id: String) -> ContributionRegistry {
+    let mut policy = Vec[String].new()
+    policy.push("ui.command.invoke")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy.clone(), Vec[String].new())
+    let m = make_manifest(plugin_id, IsolationMode.Isolated, false)
+    let g0 = reg.register_plugin(move m) catch {
+        assert_msg(false, "register_plugin failed")
+        return reg
+    }
+    assert_eq(g0, 1)
+    let g1 = reg.activate_plugin(plugin_id, policy.clone(), Vec[String].new()) catch {
+        assert_msg(false, "activate_plugin failed")
+        return reg
+    }
+    assert_eq(g1, 1)
+    return reg
+}
+
+fn assert_reentered_gen2(mut reg: ContributionRegistry, plugin_id: String) -> void {
+    assert_eq(reg.plugin_generation(plugin_id), 2)
+    let last_audit = reg.audit_log.as_slice()[reg.audit_log.len() - 1]
+    assert_eq(last_audit.generation, 2)
+    assert(is_err_code(
+        reg.deliver_callback(plugin_id, 1, "cb.stale"),
+        PluginError.StaleGeneration,
+    ))
+    let ok2 = reg.deliver_callback(plugin_id, 2, "cb.fresh") catch {
+        assert_msg(false, "expected generation 2 callback to succeed")
+        return
+    }
+    assert(ok2)
+}
+
+fn test_reentry_from_stopped_to_loaded() -> void {
+    let pid = "acme.reentry_stopped"
+    let mut reg = make_registry_with_active_plugin(pid)
+    let _ = reg.disable_plugin(pid) catch { assert_msg(false, "disable failed"); return }
+
+    let gen_loaded = reg.transition_plugin(pid, LifecycleState.Loaded) catch {
+        assert_msg(false, "Stopped -> Loaded failed")
+        return
+    }
+    assert_eq(gen_loaded, 2)
+    let audit_loaded = reg.audit_log.as_slice()[reg.audit_log.len() - 1]
+    assert_eq(audit_loaded.generation, 2)
+
+    let gen_active = reg.transition_plugin(pid, LifecycleState.Active) catch {
+        assert_msg(false, "Loaded -> Active failed")
+        return
+    }
+    assert_eq(gen_active, 2)
+    assert_reentered_gen2(mut reg, pid)
+}
+
+fn test_reentry_from_isolated_failed_to_loaded() -> void {
+    let pid = "acme.reentry_failed"
+    let mut reg = make_registry_with_active_plugin(pid)
+    let _ = reg.report_plugin_crash(pid, "isolated_fault") catch {
+        assert_msg(false, "isolated crash should return Ok")
+        return
+    }
+
+    let gen_loaded = reg.transition_plugin(pid, LifecycleState.Loaded) catch {
+        assert_msg(false, "Failed -> Loaded failed")
+        return
+    }
+    assert_eq(gen_loaded, 2)
+
+    let gen_active = reg.transition_plugin(pid, LifecycleState.Active) catch {
+        assert_msg(false, "Loaded -> Active failed")
+        return
+    }
+    assert_eq(gen_active, 2)
+    assert_reentered_gen2(mut reg, pid)
+}
+
+fn test_reentry_from_restart_required_to_loaded() -> void {
+    let pid = "acme.reentry_restart"
+    let mut reg = make_registry_with_active_plugin(pid)
+    let gen_rr = reg.transition_plugin(pid, LifecycleState.RestartRequired) catch {
+        assert_msg(false, "Active -> RestartRequired failed")
+        return
+    }
+    assert_eq(gen_rr, 1)
+
+    let gen_loaded = reg.transition_plugin(pid, LifecycleState.Loaded) catch {
+        assert_msg(false, "RestartRequired -> Loaded failed")
+        return
+    }
+    assert_eq(gen_loaded, 2)
+
+    let gen_active = reg.transition_plugin(pid, LifecycleState.Active) catch {
+        assert_msg(false, "Loaded -> Active failed")
+        return
+    }
+    assert_eq(gen_active, 2)
+    assert_reentered_gen2(mut reg, pid)
+}
+
+fn test_reentry_stopped_discovered_verified_loaded_single_bump() -> void {
+    let pid = "acme.reentry_rediscover"
+    let mut reg = make_registry_with_active_plugin(pid)
+    let _ = reg.disable_plugin(pid) catch { assert_msg(false, "disable failed"); return }
+
+    let g_disc = reg.transition_plugin(pid, LifecycleState.Discovered) catch {
+        assert_msg(false, "Stopped -> Discovered failed")
+        return
+    }
+    assert_eq(g_disc, 2)
+
+    let g_ver = reg.transition_plugin(pid, LifecycleState.Verified) catch {
+        assert_msg(false, "Discovered -> Verified failed")
+        return
+    }
+    assert_eq(g_ver, 2)
+
+    let g_load = reg.transition_plugin(pid, LifecycleState.Loaded) catch {
+        assert_msg(false, "Verified -> Loaded failed")
+        return
+    }
+    assert_eq(g_load, 2)
+
+    let g_act = reg.transition_plugin(pid, LifecycleState.Active) catch {
+        assert_msg(false, "Loaded -> Active failed")
+        return
+    }
+    assert_eq(g_act, 2)
+    assert_reentered_gen2(mut reg, pid)
+}
+
+fn test_direct_transition_state_blocks_host_compromised() -> void {
+    let mut instances = Vec[PluginInstance].new()
+    instances.push(PluginInstance {
+        manifest: make_manifest("acme.compromised", IsolationMode.TrustedInProcess, true),
+        generation: 1,
+        state: LifecycleState.Failed,
+        runtime_permissions: Vec[String].new(),
+        runtime_mcp_tools: Vec[String].new(),
+        updates_in_window: 0,
+        crash_count: 1,
+        host_compromised: true,
+    })
+
+    let res = transition_state(instances.as_mut_slice(), 0, LifecycleState.Loaded)
+    assert(is_err_code(res, PluginError.FateSharedHostTerminated))
+    assert(instances.as_slice()[0].state == LifecycleState.Failed)
+    assert_eq(instances.as_slice()[0].generation, 1)
+}
+
+fn main() -> i64 {
+    test_reentry_from_stopped_to_loaded()
+    test_reentry_from_isolated_failed_to_loaded()
+    test_reentry_from_restart_required_to_loaded()
+    test_reentry_stopped_discovered_verified_loaded_single_bump()
+    test_direct_transition_state_blocks_host_compromised()
+    return 0
+}
