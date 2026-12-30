@@ -148,10 +148,12 @@ struct Presenter {
     ComPtr<IDCompositionVisual> visual;
     ComPtr<ID2D1Bitmap1> source;
     bool fresh = true;
+    bool translucent = false;
 
     // A composition visual leaves the HWND's GDI redirection surface available
     // for an atomic software fallback, even after a successful flip.
-    bool init(HWND hwnd, UINT w, UINT h) {
+    bool init(HWND hwnd, UINT w, UINT h, bool use_translucent) {
+        translucent = use_translucent;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
@@ -173,7 +175,7 @@ struct Presenter {
         desc.BufferCount = 2;
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        desc.AlphaMode = translucent ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
         return SUCCEEDED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain)) &&
             SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition))) &&
             SUCCEEDED(composition->CreateTargetForHwnd(hwnd, TRUE, &target)) &&
@@ -192,7 +194,8 @@ struct Presenter {
         if (!source) {
             ComPtr<IDXGISurface> surface;
             ComPtr<ID2D1Bitmap1> back;
-            auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+            auto alpha_mode = translucent ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE;
+            auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha_mode);
             auto props = D2D1::BitmapProperties1(
                 D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format);
             if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&surface))) ||
@@ -209,6 +212,7 @@ struct Presenter {
         if (FAILED(source->CopyFromMemory(&band, pixels, w*4))) return false;
         auto rect = D2D1::RectF(float(dirty.left), float(dirty.top), float(dirty.right), float(dirty.bottom));
         context->BeginDraw();
+        if (translucent) context->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
         context->DrawBitmap(source.Get(), &rect, 1.f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &rect);
         if (FAILED(context->EndDraw())) return false;
         DXGI_PRESENT_PARAMETERS params{};
@@ -255,6 +259,7 @@ struct kova_win_shell {
     bool pending = false, composing = false;
     int dark_override = -1;
     int backdrop_override = -1;
+    bool is_translucent() const { return backdrop_override >= 2; }
     void apply_appearance() const {
         // DWMWA_USE_IMMERSIVE_DARK_MODE and DWMWA_SYSTEMBACKDROP_TYPE.
         // Unsupported attributes fail harmlessly on older versions.
@@ -262,6 +267,8 @@ struct kova_win_shell {
             (void)DwmSetWindowAttribute(hwnd, 20, &dark_override, sizeof(BOOL));
         if (backdrop_override >= 0)
             (void)DwmSetWindowAttribute(hwnd, 38, &backdrop_override, sizeof(int));
+        const MARGINS m = is_translucent() ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
+        (void)DwmExtendFrameIntoClientArea(hwnd, &m);
     }
 
     wchar_t high = 0;
@@ -340,7 +347,7 @@ struct kova_win_shell {
         reset_frame = false;
         if (!software && !gpu) {
             gpu.reset(new (std::nothrow) Presenter);
-            if (!gpu || !gpu->init(hwnd, width, height)) {
+            if (!gpu || !gpu->init(hwnd, width, height, is_translucent())) {
                 gpu.reset();
                 software = true;
             }
@@ -712,8 +719,14 @@ void kova_win_set_title(kova_win_shell_t* s, const uint8_t* title, size_t len) t
 void kova_win_set_backdrop(kova_win_shell_t* s, uint32_t kind) {
     constexpr int materials[] = {1, 2, 4, 3}; // DWMSBT_NONE, MAINWINDOW, TABBEDWINDOW, TRANSIENTWINDOW
     if (!s || kind >= std::size(materials)) return;
+    const bool was_translucent = s->is_translucent();
     s->backdrop_override = materials[kind];
     s->apply_appearance();
+    if (was_translucent != s->is_translucent()) {
+        s->gpu.reset();
+        s->reset_frame = true;
+        InvalidateRect(s->hwnd, nullptr, FALSE);
+    }
 }
 
 void kova_win_set_appearance(kova_win_shell_t* s, bool dark, uint32_t kind) {
@@ -795,6 +808,39 @@ bool kova_win_poll_resize(kova_win_shell_t* s, uint32_t* w, uint32_t* h, float* 
     return true;
 }
 
+static void rgba_to_pbgra_rows(const uint8_t* src, size_t ss, uint8_t* dst, size_t ds,
+                               uint32_t width, uint32_t rows) {
+    if (!src || !dst || !width || !rows || uint64_t(width)*4 > SIZE_MAX ||
+        ss < size_t(width)*4 || ds < size_t(width)*4 ||
+        ss > SIZE_MAX / rows || ds > SIZE_MAX / rows) return;
+    auto pm = [](uint32_t c, uint32_t a) -> uint8_t {
+        uint32_t t = c * a + 128u;
+        return uint8_t((t + (t >> 8)) >> 8);
+    };
+    for (size_t y = 0; y < rows; ++y) {
+        auto* d = dst + y * ds;
+        auto* s = src + y * ss;
+        for (size_t x = 0; x < size_t(width) * 4; x += 4) {
+            const uint32_t a = s[x + 3];
+            if (a == 255u) {
+                const uint8_t r = s[x];
+                d[x] = s[x + 2];
+                d[x + 1] = s[x + 1];
+                d[x + 2] = r;
+                d[x + 3] = 255u;
+            } else if (a == 0u) {
+                d[x] = d[x + 1] = d[x + 2] = d[x + 3] = 0u;
+            } else {
+                const uint32_t r = s[x], g = s[x + 1], b = s[x + 2];
+                d[x] = pm(b, a);
+                d[x + 1] = pm(g, a);
+                d[x + 2] = pm(r, a);
+                d[x + 3] = uint8_t(a);
+            }
+        }
+    }
+}
+
 bool kova_win_present_subrect_dirty(kova_win_shell_t* s, const uint8_t* pixels, uint32_t fw,
     uint32_t fh, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t start, uint32_t end) try {
     if (!s || !pixels || !w || !h || fw > 16384 || fh > 16384 ||
@@ -813,8 +859,12 @@ bool kova_win_present_subrect_dirty(kova_win_shell_t* s, const uint8_t* pixels, 
     start = std::max(start, y);
     end = std::min(end, y+h);
     if (end <= start) { start = y; end = y+h; }
-    kova_win_rgba_to_bgra_rows(pixels + (size_t(start)*fw+x)*4, fw*4,
-        s->pixels.data() + size_t(start-y)*w*4, w*4, w, end-start);
+    if (s->is_translucent())
+        rgba_to_pbgra_rows(pixels + (size_t(start)*fw+x)*4, fw*4,
+            s->pixels.data() + size_t(start-y)*w*4, w*4, w, end-start);
+    else
+        kova_win_rgba_to_bgra_rows(pixels + (size_t(start)*fw+x)*4, fw*4,
+            s->pixels.data() + size_t(start-y)*w*4, w*4, w, end-start);
     RECT dirty{0, LONG(start-y), LONG(w), LONG(end-y)};
     if (s->reset_frame) dirty = {0, 0, LONG(s->width), LONG(s->height)};
     if (dirty.top >= LONG(s->height)) return true;

@@ -114,7 +114,13 @@ const size_t count = static_cast<size_t>(x1 - x0); if (col.a == 255u) { const ui
 for (int y = y0; y < y1; ++y) { const int py = ring.phys_y(y); if (py < 0 || py >= static_cast<int>(height)) continue; auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(py) * stride) + x0;
 std::fill_n(row, count, word); } } else { for (int y = y0; y < y1; ++y) { const int py = ring.phys_y(y); if (py < 0 || py >= static_cast<int>(height)) continue;
 uint8_t* p = base + static_cast<size_t>(py) * stride + static_cast<size_t>(x0) * 4u; for (size_t i = 0; i < count; ++i, p += 4) {
-blend_pixel_fast(p, col, 255u); } } } } inline void fill_rect_span_fast(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride, int x0, int y0, int x1, int y1, kova_ui_rgba_c_t col) { RingRowMap identity{};
+blend_pixel_fast(p, col, 255u); } } } } inline void fill_rect_span_copy_ring(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride,
+int x0, int y0, int x1, int y1, kova_ui_rgba_c_t col, const RingRowMap& ring) { x0 = std::max(0, x0); y0 = std::max(0, y0);
+x1 = std::min(static_cast<int>(width), x1); y1 = std::min(static_cast<int>(height), y1); if (x1 <= x0 || y1 <= y0) return;
+const size_t count = static_cast<size_t>(x1 - x0); const uint32_t word = pack_rgba_native(col);
+for (int y = y0; y < y1; ++y) { const int py = ring.phys_y(y); if (py < 0 || py >= static_cast<int>(height)) continue;
+auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(py) * stride) + x0;
+std::fill_n(row, count, word); } } inline void fill_rect_span_fast(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride, int x0, int y0, int x1, int y1, kova_ui_rgba_c_t col) { RingRowMap identity{};
 fill_rect_span_ring(base, width, height, stride, x0, y0, x1, y1, col, identity); } float rounded_rect_sdf(float px, float py, kova_ui_rect_c_t r, float radius) {
 const float cx = r.x + r.w * 0.5f; const float cy = r.y + r.h * 0.5f; const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
 const float hx = std::max(0.0f, r.w * 0.5f - rad); const float hy = std::max(0.0f, r.h * 0.5f - rad);
@@ -654,11 +660,12 @@ const float cell_h = (std::isfinite(batch->cell_h_px) && batch->cell_h_px > 0.0f
 const float baseline = (std::isfinite(batch->baseline_px) && batch->baseline_px > 0.0f) ? batch->baseline_px : font->baseline_px; const float pad = batch->padding_px; if (!std::isfinite(pad) || !std::isfinite(cell_w) || !std::isfinite(cell_h) || !std::isfinite(baseline) || cell_w <= 0.0f || cell_h <= 0.0f) return false;
 const kova_ui_rgba_c_t def_bg = unpack_rgba8_be(batch->default_bg_rgba8);
 if (batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0) {
-fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, 0,
-static_cast<int>(width_px), static_cast<int>(height_px), def_bg); } else {
+RingRowMap identity{};
+fill_rect_span_copy_ring(rgba_pixels, width_px, height_px, stride_bytes, 0, 0,
+static_cast<int>(width_px), static_cast<int>(height_px), def_bg, identity); } else {
 for (uint32_t r = 0; r < batch->rows; ++r) { if (!row_is_dirty(batch, r)) continue;
 const int y0 = clamp_dim_i(std::floor(static_cast<double>(pad) + static_cast<double>(r) * cell_h), height_px); const int y1 = clamp_dim_i(std::ceil(static_cast<double>(pad) + static_cast<double>(r + 1u) * cell_h), height_px);
-fill_rect_span_ring(rgba_pixels, width_px, height_px, stride_bytes, 0, y0, static_cast<int>(width_px), y1, def_bg, ring); } }
+fill_rect_span_copy_ring(rgba_pixels, width_px, height_px, stride_bytes, 0, y0, static_cast<int>(width_px), y1, def_bg, ring); } }
 /* Single-pass bg_spans: draw layer 0 immediately, collect tiny index lists for layers 1 and 2. */
 uint32_t l1_stack[64], l2_stack[64]; uint32_t l1_count = 0, l2_count = 0; std::vector<uint32_t> l1_heap, l2_heap;
 auto draw_one_span = [&](const kova_mono_bg_span_c_t& sp) { const float raw_y = pad + static_cast<float>(sp.row) * cell_h;

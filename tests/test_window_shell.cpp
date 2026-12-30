@@ -98,6 +98,51 @@ static int test_clipboard() {
     CHECK(kova_win_clipboard_get_files(nullptr, 0, nullptr) == sizeof(paths));
     return 0;
 }
+
+static int test_backdrop_alpha_mode_toggle() {
+    constexpr uint32_t w = 160, h = 96;
+    const uint8_t title[] = "Kova Backdrop Test";
+    auto win = kova_win_create(title, sizeof(title)-1, w, h);
+    CHECK(win);
+    std::vector<uint8_t> buf(size_t(w) * h * 4);
+    auto fill_rows = [&](uint32_t y0, uint32_t y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t i = (size_t(y) * w + x) * 4;
+                buf[i] = r; buf[i+1] = g; buf[i+2] = b; buf[i+3] = a;
+            }
+        }
+    };
+    const uint32_t modes[] = {
+        KOVA_WIN_BACKDROP_NONE,
+        KOVA_WIN_BACKDROP_MICA,
+        KOVA_WIN_BACKDROP_ACRYLIC,
+        KOVA_WIN_BACKDROP_MICA_ALT,
+        KOVA_WIN_BACKDROP_NONE,
+    };
+    for (uint32_t mode : modes) {
+        const bool is_translucent = mode != KOVA_WIN_BACKDROP_NONE;
+        kova_win_set_appearance(win, true, mode);
+        fill_rows(0, h, 32, 64, 128, 0xcc);
+        CHECK(kova_win_present_subrect_dirty(win, buf.data(), w, h, 0, 0, w, h, 0, h));
+        if (shell_present_count(win)) {
+            const COLORREF expected_full = is_translucent ? RGB(26, 51, 102) : RGB(32, 64, 128);
+            CHECK(shell_gpu_pixel(win, 16, 20) == expected_full);
+        }
+        // Dirty-band partial present overwrites cleanly (PRIMITIVE_BLEND_COPY, zero alpha creep).
+        fill_rows(16, 48, 0, 255, 0, 0x80);
+        CHECK(kova_win_present_subrect_dirty(win, buf.data(), w, h, 0, 0, w, h, 16, 48));
+        CHECK(kova_win_present_subrect_dirty(win, buf.data(), w, h, 0, 0, w, h, 16, 48));
+        if (shell_present_count(win)) {
+            const COLORREF expected_full = is_translucent ? RGB(26, 51, 102) : RGB(32, 64, 128);
+            const COLORREF expected_band = is_translucent ? RGB(0, 128, 0) : RGB(0, 255, 0);
+            CHECK(shell_gpu_pixel(win, 16, 8) == expected_full);
+            CHECK(shell_gpu_pixel(win, 16, 24) == expected_band);
+        }
+    }
+    kova_win_destroy(win);
+    return 0;
+}
 #endif
 
 #ifdef __APPLE__
@@ -601,6 +646,9 @@ int main(int argc, char** argv) {
     }
 #endif
     kova_win_destroy(s);
+#ifdef _WIN32
+    CHECK(test_backdrop_alpha_mode_toggle() == 0);
+#endif
 #ifdef __APPLE__
     CHECK(test_macos_playback() == 0);
 #endif
