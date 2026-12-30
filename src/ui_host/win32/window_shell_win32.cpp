@@ -105,6 +105,64 @@ uint32_t key(UINT vk) {
 
 using Microsoft::WRL::ComPtr;
 constexpr UINT kWakeMsg = WM_APP + 0x531;
+constexpr UINT kTrayCallbackMsg = WM_APP + 0x4B56;
+constexpr UINT kTrayIconId = 1u;
+
+UINT taskbar_created_msg() {
+    static const UINT msg = RegisterWindowMessageW(L"TaskbarCreated");
+    return msg;
+}
+
+void copy_tray_tooltip(wchar_t dst[128], const std::wstring& src) {
+    size_t n = std::min<size_t>(src.size(), 127u);
+    if (n > 0 && IS_HIGH_SURROGATE(src[n - 1])) --n;
+    if (n) memcpy(dst, src.data(), n * sizeof(wchar_t));
+    dst[n] = L'\0';
+}
+
+HICON create_hicon_from_rgba(const uint8_t* rgba, uint32_t w, uint32_t h) {
+    if (!rgba || !w || !h || w > 256u || h > 256u) return nullptr;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = LONG(w);
+    bi.bmiHeader.biHeight = -LONG(h);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color || !bits) {
+        if (color) DeleteObject(color);
+        return nullptr;
+    }
+    auto* dst = static_cast<uint8_t*>(bits);
+    const size_t count = size_t(w) * size_t(h);
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t r = rgba[i * 4 + 0];
+        const uint8_t g = rgba[i * 4 + 1];
+        const uint8_t b = rgba[i * 4 + 2];
+        const uint8_t a = rgba[i * 4 + 3];
+        dst[i * 4 + 0] = b;
+        dst[i * 4 + 1] = g;
+        dst[i * 4 + 2] = r;
+        dst[i * 4 + 3] = a;
+    }
+    const size_t mask_stride = ((size_t(w) + 15u) / 16u) * 2u;
+    std::vector<uint8_t> mask_bits(mask_stride * size_t(h), 0u);
+    HBITMAP mask = CreateBitmap(int(w), int(h), 1, 1, mask_bits.data());
+    if (!mask) {
+        DeleteObject(color);
+        return nullptr;
+    }
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask;
+    ii.hbmColor = color;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return icon;
+}
 
 struct Dib {
     HDC dc = nullptr;
@@ -259,16 +317,56 @@ struct kova_win_shell {
     bool pending = false, composing = false;
     int dark_override = -1;
     int backdrop_override = -1;
+    bool borderless = false;
+    bool tray_active = false;
+    HICON tray_icon = nullptr;
+    bool tray_icon_owned = false;
+    std::wstring tray_tip;
     bool is_translucent() const { return backdrop_override >= 2; }
     void apply_appearance() const {
-        // DWMWA_USE_IMMERSIVE_DARK_MODE and DWMWA_SYSTEMBACKDROP_TYPE.
-        // Unsupported attributes fail harmlessly on older versions.
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (20), DWMWA_WINDOW_CORNER_PREFERENCE (33),
+        // and DWMWA_SYSTEMBACKDROP_TYPE (38). Unsupported attributes fail harmlessly.
         if (dark_override >= 0)
             (void)DwmSetWindowAttribute(hwnd, 20, &dark_override, sizeof(BOOL));
+        if (borderless) {
+            constexpr int round_pref = 2; // DWMWCP_ROUND
+            (void)DwmSetWindowAttribute(hwnd, 33, &round_pref, sizeof(round_pref));
+        }
         if (backdrop_override >= 0)
             (void)DwmSetWindowAttribute(hwnd, 38, &backdrop_override, sizeof(int));
         const MARGINS m = is_translucent() ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
         (void)DwmExtendFrameIntoClientArea(hwnd, &m);
+    }
+    void fill_notify_icon_data(NOTIFYICONDATAW& nid, UINT flags) const {
+        nid = {};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayIconId;
+        nid.uFlags = flags;
+        if (flags & NIF_MESSAGE) nid.uCallbackMessage = kTrayCallbackMsg;
+        if (flags & NIF_ICON) nid.hIcon = tray_icon;
+        if (flags & NIF_TIP) copy_tray_tooltip(nid.szTip, tray_tip);
+    }
+    void free_tray_icon() {
+        if (tray_icon_owned && tray_icon) DestroyIcon(tray_icon);
+        tray_icon = nullptr;
+        tray_icon_owned = false;
+    }
+    bool restore_tray_icon() const {
+        if (!tray_active || !hwnd) return false;
+        NOTIFYICONDATAW nid{};
+        fill_notify_icon_data(nid, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    }
+    void destroy_tray() {
+        if (tray_active && hwnd) {
+            NOTIFYICONDATAW nid{};
+            fill_notify_icon_data(nid, 0);
+            (void)Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        tray_active = false;
+        free_tray_icon();
+        tray_tip.clear();
     }
 
     wchar_t high = 0;
@@ -284,6 +382,7 @@ struct kova_win_shell {
     LONG side_message_time = 0;
 
     ~kova_win_shell() {
+        destroy_tray();
         gpu.reset();
         if (hwnd) DestroyWindow(hwnd);
     }
@@ -375,8 +474,41 @@ struct kova_win_shell {
     }
 
     LRESULT dispatch(UINT msg, WPARAM wp, LPARAM lp) {
+        if (tray_active && msg != 0 && msg == taskbar_created_msg()) {
+            restore_tray_icon();
+            return 0;
+        }
         kova_win_event_c_t e{};
         switch (msg) {
+        case WM_NCCALCSIZE:
+            if (borderless && wp == TRUE) return 0;
+            break;
+        case WM_ACTIVATE:
+            if (borderless && LOWORD(wp) == WA_INACTIVE) {
+                if (queue.empty() || queue.back().kind != KOVA_WIN_EV_FOCUS || queue.back().key_code != 0) {
+                    kova_win_event_c_t fe{};
+                    fe.kind = KOVA_WIN_EV_FOCUS;
+                    fe.key_code = 0;
+                    push(fe);
+                }
+                return 0;
+            }
+            break;
+        case kTrayCallbackMsg: {
+            const UINT ev_msg = LOWORD(lp);
+            if (ev_msg == WM_LBUTTONUP) e.kind = KOVA_WIN_EV_TRAY_CLICK;
+            else if (ev_msg == WM_RBUTTONUP || ev_msg == WM_CONTEXTMENU) e.kind = KOVA_WIN_EV_TRAY_RCLICK;
+            else if (ev_msg == WM_LBUTTONDBLCLK) e.kind = KOVA_WIN_EV_TRAY_DBLCLICK;
+            else return 0;
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                e.delta_x = pt.x;
+                e.delta_y = pt.y;
+            }
+            e.mods = mods();
+            push(e);
+            return 0;
+        }
         case WM_SETTINGCHANGE:
             if (wp != SPI_SETCLIENTAREAANIMATION && wp != SPI_GETCLIENTAREAANIMATION &&
                 wp != SPI_SETHIGHCONTRAST && wp != SPI_GETHIGHCONTRAST &&
@@ -630,20 +762,28 @@ static kova_win_shell_t* create_window_impl(kova_win_shell_t* owner, const uint8
                                             uint32_t popup_flags) try {
     if (!w || !h || w > 16384 || h > 16384 || (!title && len)) return nullptr;
     auto s = std::make_unique<kova_win_shell>();
+    const bool borderless = (popup_flags & KOVA_WIN_POPUP_BORDERLESS) != 0;
+    const bool toolwindow = (popup_flags & KOVA_WIN_POPUP_TOOLWINDOW) != 0;
+    const bool start_hidden = (popup_flags & KOVA_WIN_POPUP_START_HIDDEN) != 0;
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = kova_win_shell::proc;
-    wc.lpszClassName = L"Kova.WindowShell";
+    wc.lpszClassName = borderless ? L"Kova.WindowShell.Borderless" : L"Kova.WindowShell";
+    if (borderless) wc.style = CS_DROPSHADOW;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     auto caption = wide(title, len);
     HWND parent = (owner && owner->hwnd && (popup_flags & KOVA_WIN_POPUP_OWNED)) ? owner->hwnd : nullptr;
-    DWORD ex_style = (popup_flags & KOVA_WIN_POPUP_TOPMOST) ? WS_EX_TOPMOST : 0;
-    s->hwnd = CreateWindowExW(ex_style, wc.lpszClassName, caption.c_str(), WS_OVERLAPPEDWINDOW,
+    DWORD style = borderless ? (WS_POPUP | WS_CLIPCHILDREN) : WS_OVERLAPPEDWINDOW;
+    DWORD ex_style = ((popup_flags & KOVA_WIN_POPUP_TOPMOST) ? WS_EX_TOPMOST : 0) |
+                     (toolwindow ? WS_EX_TOOLWINDOW : 0);
+    s->borderless = borderless;
+    s->hwnd = CreateWindowExW(ex_style, wc.lpszClassName, caption.c_str(), style,
         CW_USEDEFAULT, CW_USEDEFAULT, int(w), int(h), parent, nullptr, wc.hInstance, nullptr);
     if (!s->hwnd) return nullptr;
     SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, LONG_PTR(s.get()));
     DragAcceptFiles(s->hwnd, TRUE);
+    if (borderless) s->apply_appearance();
     // Include the non-client frame at the actual monitor DPI and clamp to monitor work area.
     RECT r{}, c{};
     GetWindowRect(s->hwnd, &r);
@@ -680,7 +820,7 @@ static kova_win_shell_t* create_window_impl(kova_win_shell_t* owner, const uint8
     if (win_x != r.left || win_y != r.top) flags &= ~SWP_NOMOVE;
     SetWindowPos(s->hwnd, nullptr, win_x, win_y, int(win_w), int(win_h), flags);
     s->resize();
-    ShowWindow(s->hwnd, SW_SHOW);
+    if (!start_hidden) ShowWindow(s->hwnd, SW_SHOW);
     return s.release();
 } catch (...) { return nullptr; }
 
@@ -704,6 +844,171 @@ void kova_win_set_topmost(kova_win_shell_t* s, bool topmost) {
     if (!s || !s->hwnd) return;
     SetWindowPos(s->hwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void kova_win_set_visible(kova_win_shell_t* s, bool visible) {
+    if (!s || !s->hwnd) return;
+    if (visible) {
+        ShowWindow(s->hwnd, SW_SHOW);
+        if (s->borderless) {
+            BringWindowToTop(s->hwnd);
+            SetForegroundWindow(s->hwnd);
+            SetFocus(s->hwnd);
+        }
+        InvalidateRect(s->hwnd, nullptr, FALSE);
+    } else {
+        ShowWindow(s->hwnd, SW_HIDE);
+    }
+}
+
+bool kova_win_is_visible(const kova_win_shell_t* s) {
+    return s && s->hwnd && IsWindowVisible(s->hwnd) != FALSE;
+}
+
+void kova_win_set_pos(kova_win_shell_t* s, int32_t x_px, int32_t y_px) {
+    if (!s || !s->hwnd) return;
+    SetWindowPos(s->hwnd, nullptr, x_px, y_px, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+bool kova_win_get_work_area(kova_win_shell_t* s, int32_t* out_x, int32_t* out_y,
+                            int32_t* out_w, int32_t* out_h) {
+    if (!out_x && !out_y && !out_w && !out_h) return false;
+    HMONITOR mon = (s && s->hwnd)
+        ? MonitorFromWindow(s->hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    if (out_x) *out_x = mi.rcWork.left;
+    if (out_y) *out_y = mi.rcWork.top;
+    if (out_w) *out_w = mi.rcWork.right - mi.rcWork.left;
+    if (out_h) *out_h = mi.rcWork.bottom - mi.rcWork.top;
+    return true;
+}
+
+bool kova_win_tray_create(kova_win_shell_t* owner, const uint8_t* tooltip_utf8, size_t tooltip_len,
+                          const uint8_t* icon_rgba, uint32_t icon_w, uint32_t icon_h) try {
+    if (!owner || !owner->hwnd || (!tooltip_utf8 && tooltip_len)) return false;
+    HICON next_icon = nullptr;
+    bool next_owned = false;
+    if (icon_rgba && icon_w > 0 && icon_h > 0) {
+        next_icon = create_hicon_from_rgba(icon_rgba, icon_w, icon_h);
+        if (!next_icon) return false;
+        next_owned = true;
+    } else {
+        next_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    auto next_tip = wide(tooltip_utf8, tooltip_len);
+    const bool already_active = owner->tray_active;
+    HICON prev_icon = owner->tray_icon;
+    const bool prev_owned = owner->tray_icon_owned;
+    std::wstring prev_tip = owner->tray_tip;
+
+    owner->tray_icon = next_icon;
+    owner->tray_icon_owned = next_owned;
+    owner->tray_tip = std::move(next_tip);
+
+    NOTIFYICONDATAW nid{};
+    owner->fill_notify_icon_data(nid, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+    const BOOL ok = Shell_NotifyIconW(already_active ? NIM_MODIFY : NIM_ADD, &nid);
+    if (!ok) {
+        if (next_owned && next_icon) DestroyIcon(next_icon);
+        owner->tray_icon = prev_icon;
+        owner->tray_icon_owned = prev_owned;
+        owner->tray_tip = std::move(prev_tip);
+        return false;
+    }
+    if (prev_owned && prev_icon) DestroyIcon(prev_icon);
+    owner->tray_active = true;
+    return true;
+} catch (...) { return false; }
+
+bool kova_win_tray_set_tooltip(kova_win_shell_t* owner, const uint8_t* tooltip_utf8, size_t tooltip_len) try {
+    if (!owner || !owner->hwnd || !owner->tray_active || (!tooltip_utf8 && tooltip_len)) return false;
+    auto next_tip = wide(tooltip_utf8, tooltip_len);
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = owner->hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_TIP;
+    copy_tray_tooltip(nid.szTip, next_tip);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) return false;
+    owner->tray_tip = std::move(next_tip);
+    return true;
+} catch (...) { return false; }
+
+bool kova_win_tray_set_icon_rgba(kova_win_shell_t* owner, const uint8_t* icon_rgba,
+                                 uint32_t icon_w, uint32_t icon_h) try {
+    if (!owner || !owner->hwnd || !owner->tray_active || !icon_rgba || !icon_w || !icon_h) return false;
+    HICON next_icon = create_hicon_from_rgba(icon_rgba, icon_w, icon_h);
+    if (!next_icon) return false;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = owner->hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = next_icon;
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        DestroyIcon(next_icon);
+        return false;
+    }
+    owner->free_tray_icon();
+    owner->tray_icon = next_icon;
+    owner->tray_icon_owned = true;
+    return true;
+} catch (...) { return false; }
+
+bool kova_win_tray_get_anchor_rect(kova_win_shell_t* owner, int32_t* out_x, int32_t* out_y,
+                                   int32_t* out_w, int32_t* out_h) {
+    if (!owner || !owner->hwnd) return false;
+    int32_t ax = 0, ay = 0, aw = 0, ah = 0;
+    bool ok = false;
+    if (owner->tray_active) {
+        NOTIFYICONIDENTIFIER nii{};
+        nii.cbSize = sizeof(nii);
+        nii.hWnd = owner->hwnd;
+        nii.uID = kTrayIconId;
+        RECT rc{};
+        if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc)) && rc.right > rc.left && rc.bottom > rc.top) {
+            ax = rc.left;
+            ay = rc.top;
+            aw = rc.right - rc.left;
+            ah = rc.bottom - rc.top;
+            ok = true;
+        }
+    }
+    if (!ok) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(owner->hwnd, MONITOR_DEFAULTTONEAREST);
+        const bool has_mon = mon && GetMonitorInfoW(mon, &mi);
+        POINT pt{};
+        if (GetCursorPos(&pt) && (!has_mon || PtInRect(&mi.rcMonitor, pt))) {
+            ax = pt.x;
+            ay = pt.y;
+            aw = 1;
+            ah = 1;
+            ok = true;
+        } else if (has_mon) {
+            ax = mi.rcWork.right - 24;
+            ay = mi.rcWork.bottom;
+            aw = 24;
+            ah = 1;
+            ok = true;
+        }
+    }
+    if (!ok) return false;
+    if (out_x) *out_x = ax;
+    if (out_y) *out_y = ay;
+    if (out_w) *out_w = aw;
+    if (out_h) *out_h = ah;
+    return true;
+}
+
+void kova_win_tray_destroy(kova_win_shell_t* owner) {
+    if (!owner) return;
+    owner->destroy_tray();
 }
 
 bool kova_win_has_events(const kova_win_shell_t* s) {

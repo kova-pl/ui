@@ -280,6 +280,13 @@ int main(int argc, char** argv) {
 #endif
     static_assert(sizeof(kova_win_event_c_t) == 152);
     static_assert(KOVA_WIN_EV_THEME_CHANGE == 13);
+    static_assert(KOVA_WIN_EV_TRAY_CLICK == 14);
+    static_assert(KOVA_WIN_EV_TRAY_RCLICK == 15);
+    static_assert(KOVA_WIN_EV_TRAY_DBLCLICK == 16);
+    static_assert(KOVA_WIN_POPUP_BORDERLESS == 4u);
+    static_assert(KOVA_WIN_POPUP_TOOLWINDOW == 8u);
+    static_assert(KOVA_WIN_POPUP_START_HIDDEN == 16u);
+    static_assert(KOVA_WIN_POPUP_FLYOUT == (KOVA_WIN_POPUP_BORDERLESS | KOVA_WIN_POPUP_TOOLWINDOW | KOVA_WIN_POPUP_TOPMOST));
     uint8_t a[] = {1, 2, 3, 4, 0, 5, 6, 7, 8};
     kova_win_rgba_to_bgra_rows(a, 5, a, 5, 1, 2);
     CHECK(a[0] == 3 && a[2] == 1 && a[4] == 0 && a[5] == 7 && a[8] == 8);
@@ -291,6 +298,14 @@ int main(int argc, char** argv) {
     CHECK(!kova_win_has_events(nullptr));
     kova_win_focus(nullptr);
     kova_win_set_topmost(nullptr, true);
+    kova_win_set_visible(nullptr, false);
+    CHECK(!kova_win_is_visible(nullptr));
+    kova_win_set_pos(nullptr, 10, 20);
+    CHECK(!kova_win_tray_create(nullptr, nullptr, 0, nullptr, 0, 0));
+    CHECK(!kova_win_tray_set_tooltip(nullptr, nullptr, 0));
+    CHECK(!kova_win_tray_set_icon_rgba(nullptr, nullptr, 0, 0));
+    CHECK(!kova_win_tray_get_anchor_rect(nullptr, nullptr, nullptr, nullptr, nullptr));
+    kova_win_tray_destroy(nullptr);
     constexpr uint32_t w = 320, h = 200;
     std::vector<uint8_t> fb(w*h*4, 255);
     for (size_t i = 0; i < fb.size(); i += 4) fb[i+1] = fb[i+2] = 0;
@@ -643,6 +658,73 @@ int main(int argc, char** argv) {
         kova_win_destroy(popup);
         CHECK(!IsWindow(popup_hwnd));
         CHECK(IsWindow(hwnd));
+    }
+    // Flyout (borderless toolwindow, start hidden) + visibility + positioning + work area + system tray.
+    {
+        const uint8_t flyout_title[] = "Kova Flyout Test";
+        auto flyout = kova_win_create_owned(s, flyout_title, sizeof(flyout_title)-1, 320, 420,
+                                            KOVA_WIN_POPUP_FLYOUT | KOVA_WIN_POPUP_START_HIDDEN);
+        CHECK(flyout);
+        HWND flyout_hwnd = FindWindowW(L"Kova.WindowShell.Borderless", L"Kova Flyout Test");
+        CHECK(flyout_hwnd && flyout_hwnd != hwnd);
+        CHECK(!kova_win_is_visible(flyout));
+        const LONG_PTR fstyle = GetWindowLongPtrW(flyout_hwnd, GWL_STYLE);
+        const LONG_PTR fex = GetWindowLongPtrW(flyout_hwnd, GWL_EXSTYLE);
+        CHECK((fstyle & WS_POPUP) != 0);
+        CHECK((fstyle & WS_CAPTION) == 0);
+        CHECK((fex & WS_EX_TOOLWINDOW) != 0);
+        CHECK((fex & WS_EX_TOPMOST) != 0);
+
+        int32_t wx = 0, wy = 0, ww = 0, wh = 0;
+        CHECK(kova_win_get_work_area(s, &wx, &wy, &ww, &wh));
+        CHECK(ww > 0 && wh > 0);
+        kova_win_set_pos(flyout, wx + 40, wy + 50);
+        RECT fr{};
+        CHECK(GetWindowRect(flyout_hwnd, &fr));
+        CHECK(fr.left == wx + 40 && fr.top == wy + 50);
+        CHECK(fr.right - fr.left == 320 && fr.bottom - fr.top == 420);
+
+        kova_win_set_appearance(flyout, true, KOVA_WIN_BACKDROP_ACRYLIC);
+        kova_win_set_visible(flyout, true);
+        CHECK(kova_win_is_visible(flyout));
+        while (kova_win_poll_event(flyout, &ev)) {}
+        SendMessageW(flyout_hwnd, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+        CHECK(kova_win_poll_event(flyout, &ev) && ev.kind == KOVA_WIN_EV_FOCUS && ev.key_code == 0);
+        kova_win_set_visible(flyout, false);
+        CHECK(!kova_win_is_visible(flyout));
+        kova_win_destroy(flyout);
+        CHECK(!IsWindow(flyout_hwnd));
+
+        // Tray icon creation, RGBA icon update, tooltip update, anchor rect, callback messages, cleanup.
+        const uint8_t tip1[] = "Kova Tray One";
+        const uint8_t tip2[] = "Kova Tray Two";
+        std::vector<uint8_t> icon(16u * 16u * 4u, 0);
+        for (size_t i = 0; i < icon.size(); i += 4) {
+            icon[i + 0] = 56;
+            icon[i + 1] = 189;
+            icon[i + 2] = 248;
+            icon[i + 3] = 255;
+        }
+        const bool tray_ok = kova_win_tray_create(s, tip1, sizeof(tip1)-1, icon.data(), 16, 16);
+        // Tray icon registration can return false only in non-interactive WindowStations without Explorer.
+        if (tray_ok) {
+            CHECK(kova_win_tray_set_tooltip(s, tip2, sizeof(tip2)-1));
+            for (size_t i = 0; i < icon.size(); i += 4) { icon[i] = 244; icon[i + 1] = 63; icon[i + 2] = 94; }
+            CHECK(kova_win_tray_set_icon_rgba(s, icon.data(), 16, 16));
+            int32_t ax = 0, ay = 0, aw = 0, ah = 0;
+            CHECK(kova_win_tray_get_anchor_rect(s, &ax, &ay, &aw, &ah));
+            CHECK(aw > 0 && ah > 0);
+        }
+        while (kova_win_poll_event(s, &ev)) {}
+        SendMessageW(hwnd, WM_APP + 0x4B56, 1, WM_LBUTTONUP);
+        SendMessageW(hwnd, WM_APP + 0x4B56, 1, WM_RBUTTONUP);
+        SendMessageW(hwnd, WM_APP + 0x4B56, 1, WM_LBUTTONDBLCLK);
+        CHECK(kova_win_poll_event(s, &ev) && ev.kind == KOVA_WIN_EV_TRAY_CLICK);
+        CHECK(kova_win_poll_event(s, &ev) && ev.kind == KOVA_WIN_EV_TRAY_RCLICK);
+        CHECK(kova_win_poll_event(s, &ev) && ev.kind == KOVA_WIN_EV_TRAY_DBLCLICK);
+        kova_win_tray_destroy(s);
+        // Second destroy must be a safe no-op.
+        kova_win_tray_destroy(s);
     }
 #endif
     kova_win_destroy(s);

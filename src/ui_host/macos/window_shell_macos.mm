@@ -1028,6 +1028,46 @@ void kova_win_set_topmost(kova_win_shell_t* win, bool topmost) {
     }
 }
 
+void kova_win_set_visible(kova_win_shell_t* win, bool visible) {
+    if (!win || !win->window) return;
+    @autoreleasepool {
+        if (visible) {
+            [win->window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        } else {
+            [win->window orderOut:nil];
+        }
+    }
+}
+
+bool kova_win_is_visible(const kova_win_shell_t* win) {
+    return win && win->window && win->window.visible;
+}
+
+void kova_win_set_pos(kova_win_shell_t*, int32_t, int32_t) {}
+
+bool kova_win_get_work_area(kova_win_shell_t* win, int32_t* out_x, int32_t* out_y,
+                            int32_t* out_w, int32_t* out_h) {
+    @autoreleasepool {
+        NSScreen* screen = (win && win->window && win->window.screen)
+            ? win->window.screen : NSScreen.mainScreen;
+        if (!screen) return false;
+        NSRect vis = screen.visibleFrame;
+        CGFloat sc = screen.backingScaleFactor > 0.0 ? screen.backingScaleFactor : 1.0;
+        if (out_x) *out_x = (int32_t)std::lround(vis.origin.x * sc);
+        if (out_y) *out_y = (int32_t)std::lround(vis.origin.y * sc);
+        if (out_w) *out_w = (int32_t)std::lround(vis.size.width * sc);
+        if (out_h) *out_h = (int32_t)std::lround(vis.size.height * sc);
+        return true;
+    }
+}
+
+bool kova_win_tray_create(kova_win_shell_t*, const uint8_t*, size_t, const uint8_t*, uint32_t, uint32_t) { return false; }
+bool kova_win_tray_set_tooltip(kova_win_shell_t*, const uint8_t*, size_t) { return false; }
+bool kova_win_tray_set_icon_rgba(kova_win_shell_t*, const uint8_t*, uint32_t, uint32_t) { return false; }
+bool kova_win_tray_get_anchor_rect(kova_win_shell_t*, int32_t*, int32_t*, int32_t*, int32_t*) { return false; }
+void kova_win_tray_destroy(kova_win_shell_t*) {}
+
 bool kova_win_has_events(const kova_win_shell_t* win) {
     return win && (win->queue.head != win->queue.tail || win->resize_pending);
 }

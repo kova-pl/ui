@@ -1,0 +1,402 @@
+//! Reusable native System Tray + borderless anchored floating flyout framework.
+//!
+//! Provides pure geometry placement (`compute_flyout_position`), blur-debounce
+//! state machine (`TrayFlyoutState`) solving the Windows tray blur-click reopen
+//! race, and a thin OS driver (`TrayFlyoutHost`) over `x.ui.window_shell`.
+package x.ui.tray_flyout
+
+import x.ui.window_shell.{
+    WinEventC,
+    WIN_BACKDROP_ACRYLIC,
+    WIN_EV_CLOSE,
+    WIN_EV_FOCUS,
+    WIN_EV_KEYDOWN,
+    WIN_EV_TRAY_CLICK,
+    WIN_EV_TRAY_DBLCLICK,
+    WIN_EV_TRAY_RCLICK,
+    WIN_POPUP_FLYOUT,
+    WIN_POPUP_START_HIDDEN,
+    WIN_VKEY_ESC,
+    create_owned,
+    destroy,
+    focus,
+    get_work_area,
+    kova_win_monotonic_ms,
+    set_appearance,
+    set_pos,
+    set_visible,
+    tray_create,
+    tray_destroy,
+    tray_get_anchor_rect,
+    tray_set_icon_rgba,
+    tray_set_tooltip,
+}
+
+pub struct RectI32 {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+}
+
+pub struct PointI32 {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+}
+
+pub enum FlyoutPlacement {
+    AutoTaskbar,
+    AboveAnchor,
+    BelowAnchor,
+    BottomRightWorkArea,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+/// Computes the physical top-left screen position for a floating flyout anchored
+/// to a system tray icon rect, strictly clamped inside `work_area` with `gap_px` margin.
+///
+/// With `FlyoutPlacement.AutoTaskbar`:
+/// - Bottom taskbar (`anchor.y >= work_area.y + work_area.h`): places above anchor.
+/// - Top taskbar (`anchor.y + anchor.h <= work_area.y`): places below anchor.
+/// - Right taskbar (`anchor.x >= work_area.x + work_area.w`): places left of anchor.
+/// - Left taskbar (`anchor.x + anchor.w <= work_area.x`): places right of anchor.
+/// - Fallback (anchor inside work area): above if lower half, below if upper half.
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_flyout_position(
+    anchor: RectI32,
+    work_area: RectI32,
+    flyout_w: i32,
+    flyout_h: i32,
+    gap_px: i32,
+    placement: FlyoutPlacement,
+) -> PointI32 {
+    let zero: i32 = 0
+    let two: i32 = 2
+    let gap = if gap_px < zero { zero } else { gap_px }
+    let cx = anchor.x + anchor.w / two
+    let cy = anchor.y + anchor.h / two
+    let work_right = work_area.x + work_area.w
+    let work_bottom = work_area.y + work_area.h
+    let mut raw_x = work_right - flyout_w - gap
+    let mut raw_y = work_bottom - flyout_h - gap
+
+    match placement {
+        .BottomRightWorkArea => {
+            raw_x = work_right - flyout_w - gap
+            raw_y = work_bottom - flyout_h - gap
+        },
+        .AboveAnchor => {
+            raw_x = cx - flyout_w / two
+            raw_y = anchor.y - flyout_h - gap
+        },
+        .BelowAnchor => {
+            raw_x = cx - flyout_w / two
+            raw_y = anchor.y + anchor.h + gap
+        },
+        .AutoTaskbar => {
+            if anchor.y >= work_bottom {
+                raw_x = cx - flyout_w / two
+                raw_y = anchor.y - flyout_h - gap
+            } else if anchor.y + anchor.h <= work_area.y {
+                raw_x = cx - flyout_w / two
+                raw_y = anchor.y + anchor.h + gap
+            } else if anchor.x >= work_right {
+                raw_x = anchor.x - flyout_w - gap
+                raw_y = cy - flyout_h / two
+            } else if anchor.x + anchor.w <= work_area.x {
+                raw_x = anchor.x + anchor.w + gap
+                raw_y = cy - flyout_h / two
+            } else if cy >= work_area.y + work_area.h / two {
+                raw_x = cx - flyout_w / two
+                raw_y = anchor.y - flyout_h - gap
+            } else {
+                raw_x = cx - flyout_w / two
+                raw_y = anchor.y + anchor.h + gap
+            }
+        },
+    }
+
+    let min_x = work_area.x + gap
+    let max_x = work_right - flyout_w - gap
+    let x = if max_x >= min_x { clamp_i32(raw_x, min_x, max_x) } else { work_area.x }
+
+    let min_y = work_area.y + gap
+    let max_y = work_bottom - flyout_h - gap
+    let y = if max_y >= min_y { clamp_i32(raw_y, min_y, max_y) } else { work_area.y }
+
+    return PointI32{x: x, y: y}
+}
+
+pub struct TrayFlyoutConfig {
+    pub tooltip: String = "Kova App",
+    pub flyout_title: String = "Quick Controls",
+    pub flyout_width_px: i32 = 360,
+    pub flyout_height_px: i32 = 520,
+    pub gap_px: i32 = 12,
+    pub placement: FlyoutPlacement = FlyoutPlacement.AutoTaskbar,
+    pub close_to_tray: bool = true,
+    pub auto_hide_on_blur: bool = true,
+    pub blur_debounce_ms: u64 = 220,
+    pub backdrop_kind: u32 = WIN_BACKDROP_ACRYLIC,
+    pub dark_mode: bool = true,
+}
+
+pub enum TrayFlyoutAction {
+    Noop,
+    ShowFlyout(PointI32),
+    HideFlyout,
+    ShowMainWindow,
+    HideMainWindow,
+    ContextMenu(i32, i32),
+    Quit,
+}
+
+pub struct TrayFlyoutState {
+    pub config: TrayFlyoutConfig,
+    pub main_visible: bool = true,
+    pub flyout_visible: bool = false,
+    pub last_blur_hide_ms: u64 = 0,
+    pub has_blur_hide: bool = false,
+}
+
+impl TrayFlyoutState {
+    pub fn new(config: TrayFlyoutConfig) -> TrayFlyoutState {
+        return TrayFlyoutState{config: config}
+    }
+
+    pub fn on_main_close_requested(mut self) -> TrayFlyoutAction {
+        if self.config.close_to_tray {
+            self.main_visible = false
+            self.flyout_visible = false
+            self.has_blur_hide = false
+            return TrayFlyoutAction.HideMainWindow
+        }
+        return TrayFlyoutAction.Quit
+    }
+
+    pub fn on_tray_click(mut self, now_ms: u64, anchor: RectI32, work_area: RectI32) -> TrayFlyoutAction {
+        if self.flyout_visible {
+            self.flyout_visible = false
+            self.has_blur_hide = false
+            return TrayFlyoutAction.HideFlyout
+        }
+        // Guard against Windows sending WA_INACTIVE / blur just before TRAY_CLICK
+        // when the user clicks the tray icon to dismiss an already-open flyout.
+        if self.has_blur_hide && now_ms >= self.last_blur_hide_ms &&
+            (now_ms - self.last_blur_hide_ms) <= self.config.blur_debounce_ms {
+            self.has_blur_hide = false
+            return TrayFlyoutAction.Noop
+        }
+        self.has_blur_hide = false
+        let pos = compute_flyout_position(
+            anchor,
+            work_area,
+            self.config.flyout_width_px,
+            self.config.flyout_height_px,
+            self.config.gap_px,
+            self.config.placement,
+        )
+        self.flyout_visible = true
+        return TrayFlyoutAction.ShowFlyout(pos)
+    }
+
+    pub fn on_tray_rclick(self, screen_x: i32, screen_y: i32) -> TrayFlyoutAction {
+        return TrayFlyoutAction.ContextMenu(screen_x, screen_y)
+    }
+
+    pub fn on_tray_dblclick(mut self) -> TrayFlyoutAction {
+        self.flyout_visible = false
+        self.has_blur_hide = false
+        self.main_visible = true
+        return TrayFlyoutAction.ShowMainWindow
+    }
+
+    pub fn on_flyout_blur(mut self, now_ms: u64) -> TrayFlyoutAction {
+        if !self.config.auto_hide_on_blur || !self.flyout_visible {
+            return TrayFlyoutAction.Noop
+        }
+        self.flyout_visible = false
+        self.has_blur_hide = true
+        self.last_blur_hide_ms = now_ms
+        return TrayFlyoutAction.HideFlyout
+    }
+
+    pub fn on_flyout_escape(mut self, now_ms: u64) -> TrayFlyoutAction {
+        let _ = now_ms
+        if !self.flyout_visible {
+            return TrayFlyoutAction.Noop
+        }
+        self.flyout_visible = false
+        self.has_blur_hide = false
+        return TrayFlyoutAction.HideFlyout
+    }
+
+    pub fn on_open_main_requested(mut self) -> TrayFlyoutAction {
+        self.flyout_visible = false
+        self.has_blur_hide = false
+        self.main_visible = true
+        return TrayFlyoutAction.ShowMainWindow
+    }
+}
+
+/// Thin live OS driver binding a main window, a hidden borderless flyout window,
+/// a system tray icon, and `TrayFlyoutState`.
+pub struct TrayFlyoutHost {
+    pub main_win: usize = 0,
+    pub flyout_win: usize = 0,
+    pub state: TrayFlyoutState,
+    pub tray_installed: bool = false,
+}
+
+impl TrayFlyoutHost {
+    @io
+    pub fn create(
+        main_win: usize,
+        config: TrayFlyoutConfig,
+        icon_rgba: usize,
+        icon_w: u32,
+        icon_h: u32,
+    ) -> TrayFlyoutHost {
+        let zero: i32 = 0
+        let fw: u32 = if config.flyout_width_px > zero { builtin.lossy_to[u32](config.flyout_width_px) } else { 360 }
+        let fh: u32 = if config.flyout_height_px > zero { builtin.lossy_to[u32](config.flyout_height_px) } else { 520 }
+        let flags = WIN_POPUP_FLYOUT | WIN_POPUP_START_HIDDEN
+        let flyout_win = if main_win != 0 {
+            create_owned(main_win, config.flyout_title, fw, fh, flags)
+        } else {
+            0
+        }
+        if flyout_win != 0 {
+            set_appearance(flyout_win, config.dark_mode, config.backdrop_kind)
+        }
+        let tray_ok = if main_win != 0 {
+            tray_create(main_win, config.tooltip, icon_rgba, icon_w, icon_h)
+        } else {
+            false
+        }
+        return TrayFlyoutHost{
+            main_win: main_win,
+            flyout_win: flyout_win,
+            state: TrayFlyoutState.new(config),
+            tray_installed: tray_ok,
+        }
+    }
+
+    @io
+    pub fn set_tooltip(self, tooltip: String) -> bool {
+        if self.main_win == 0 { return false }
+        return tray_set_tooltip(self.main_win, tooltip)
+    }
+
+    @io
+    pub fn set_icon_rgba(self, icon_rgba: usize, icon_w: u32, icon_h: u32) -> bool {
+        if self.main_win == 0 { return false }
+        return tray_set_icon_rgba(self.main_win, icon_rgba, icon_w, icon_h)
+    }
+
+    @io
+    pub fn apply_action(self, action: TrayFlyoutAction) -> void {
+        match action {
+            .Noop => {},
+            .ShowFlyout(pos) => {
+                if self.flyout_win != 0 {
+                    set_pos(self.flyout_win, pos.x, pos.y)
+                    set_visible(self.flyout_win, true)
+                }
+            },
+            .HideFlyout => {
+                if self.flyout_win != 0 {
+                    set_visible(self.flyout_win, false)
+                }
+            },
+            .ShowMainWindow => {
+                if self.flyout_win != 0 {
+                    set_visible(self.flyout_win, false)
+                }
+                if self.main_win != 0 {
+                    set_visible(self.main_win, true)
+                    focus(self.main_win)
+                }
+            },
+            .HideMainWindow => {
+                if self.flyout_win != 0 {
+                    set_visible(self.flyout_win, false)
+                }
+                if self.main_win != 0 {
+                    set_visible(self.main_win, false)
+                }
+            },
+            .ContextMenu(_, _) => {},
+            .Quit => {},
+        }
+    }
+
+    @io
+    pub fn handle_main_event(mut self, ev: WinEventC) -> TrayFlyoutAction {
+        let mut action = TrayFlyoutAction.Noop
+        if ev.kind == WIN_EV_CLOSE {
+            action = self.state.on_main_close_requested()
+        } else if ev.kind == WIN_EV_TRAY_CLICK {
+            let anchor = match tray_get_anchor_rect(self.main_win) {
+                Some(r) => RectI32{x: r.x, y: r.y, w: r.w, h: r.h},
+                None => RectI32{x: ev.delta_x, y: ev.delta_y, w: 1, h: 1},
+            }
+            let work_area = match get_work_area(self.main_win) {
+                Some(r) => RectI32{x: r.x, y: r.y, w: r.w, h: r.h},
+                None => RectI32{x: 0, y: 0, w: 1920, h: 1080},
+            }
+            let now_ms = unsafe { kova_win_monotonic_ms() }
+            action = self.state.on_tray_click(now_ms, anchor, work_area)
+        } else if ev.kind == WIN_EV_TRAY_RCLICK {
+            action = self.state.on_tray_rclick(ev.delta_x, ev.delta_y)
+        } else if ev.kind == WIN_EV_TRAY_DBLCLICK {
+            action = self.state.on_tray_dblclick()
+        }
+        self.apply_action(action)
+        return action
+    }
+
+    @io
+    pub fn handle_flyout_event(mut self, ev: WinEventC) -> TrayFlyoutAction {
+        let mut action = TrayFlyoutAction.Noop
+        let now_ms = unsafe { kova_win_monotonic_ms() }
+        if ev.kind == WIN_EV_FOCUS && ev.key_code == 0 {
+            action = self.state.on_flyout_blur(now_ms)
+        } else if ev.kind == WIN_EV_KEYDOWN && ev.key_code == WIN_VKEY_ESC {
+            action = self.state.on_flyout_escape(now_ms)
+        } else if ev.kind == WIN_EV_CLOSE {
+            action = self.state.on_flyout_escape(now_ms)
+        }
+        self.apply_action(action)
+        return action
+    }
+
+    @io
+    pub fn open_main(mut self) -> TrayFlyoutAction {
+        let action = self.state.on_open_main_requested()
+        self.apply_action(action)
+        return action
+    }
+
+    @io
+    pub fn destroy(mut self) -> void {
+        if self.tray_installed && self.main_win != 0 {
+            tray_destroy(self.main_win)
+            self.tray_installed = false
+        }
+        if self.flyout_win != 0 {
+            destroy(self.flyout_win)
+            self.flyout_win = 0
+        }
+    }
+}

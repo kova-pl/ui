@@ -21,6 +21,9 @@ typedef struct kova_win_shell kova_win_shell_t;
 enum {
     KOVA_WIN_EV_MOUSE_LEAVE = 12,
     KOVA_WIN_EV_THEME_CHANGE = 13, /* re-read system preferences */
+    KOVA_WIN_EV_TRAY_CLICK = 14,   /* left-click on tray icon; screen x,y in delta_x/delta_y */
+    KOVA_WIN_EV_TRAY_RCLICK = 15,  /* right-click on tray icon; screen x,y in delta_x/delta_y */
+    KOVA_WIN_EV_TRAY_DBLCLICK = 16, /* double-click on tray icon; screen x,y in delta_x/delta_y */
     KOVA_WIN_MOUSE_LEFT = 0,
     KOVA_WIN_MOUSE_RIGHT = 1,
     KOVA_WIN_MOUSE_MIDDLE = 2,
@@ -61,6 +64,10 @@ enum {
 enum {
     KOVA_WIN_POPUP_OWNED = 1u << 0,
     KOVA_WIN_POPUP_TOPMOST = 1u << 1,
+    KOVA_WIN_POPUP_BORDERLESS = 1u << 2,
+    KOVA_WIN_POPUP_TOOLWINDOW = 1u << 3,
+    KOVA_WIN_POPUP_START_HIDDEN = 1u << 4,
+    KOVA_WIN_POPUP_FLYOUT = KOVA_WIN_POPUP_BORDERLESS | KOVA_WIN_POPUP_TOOLWINDOW | KOVA_WIN_POPUP_TOPMOST,
 };
 
 enum {
@@ -138,8 +145,22 @@ kova_win_shell_t* kova_win_create_owned(kova_win_shell_t* owner, const uint8_t* 
                                         uint32_t flags);
 void kova_win_focus(kova_win_shell_t* win);
 void kova_win_set_topmost(kova_win_shell_t* win, bool topmost);
+void kova_win_set_visible(kova_win_shell_t* win, bool visible);
+bool kova_win_is_visible(const kova_win_shell_t* win);
+void kova_win_set_pos(kova_win_shell_t* win, int32_t x_px, int32_t y_px);
+bool kova_win_get_work_area(kova_win_shell_t* win, int32_t* out_x, int32_t* out_y,
+                            int32_t* out_w, int32_t* out_h);
 bool kova_win_has_events(const kova_win_shell_t* win);
 void kova_win_destroy(kova_win_shell_t* win);
+/* System tray icon attached to owner's event queue (auto-destroyed with owner). */
+bool kova_win_tray_create(kova_win_shell_t* owner, const uint8_t* tooltip_utf8, size_t tooltip_len,
+                          const uint8_t* icon_rgba, uint32_t icon_w, uint32_t icon_h);
+bool kova_win_tray_set_tooltip(kova_win_shell_t* owner, const uint8_t* tooltip_utf8, size_t tooltip_len);
+bool kova_win_tray_set_icon_rgba(kova_win_shell_t* owner, const uint8_t* icon_rgba,
+                                 uint32_t icon_w, uint32_t icon_h);
+bool kova_win_tray_get_anchor_rect(kova_win_shell_t* owner, int32_t* out_x, int32_t* out_y,
+                                   int32_t* out_w, int32_t* out_h);
+void kova_win_tray_destroy(kova_win_shell_t* owner);
 void kova_win_set_title(kova_win_shell_t* win, const uint8_t* title_utf8, size_t title_len);
 /* Best effort on Windows. Backdrop alone preserves the current dark mode. */
 void kova_win_set_appearance(kova_win_shell_t* win, bool dark_mode, uint32_t backdrop_kind);
