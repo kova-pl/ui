@@ -1,0 +1,654 @@
+//! Flash-Free Stale-While-Revalidate (SWR) flat data window store (ADR-006 / ADR-008).
+//!
+//! Pure Kova: zero nested Vec-in-Vec (all cells live in a single flat pool),
+//! zero white-flash during background revalidation (`begin_revalidate` preserves
+//! active rows until `commit_window` atomically swaps), and deterministic LRU
+//! row/byte budget enforcement with prefetch margins.
+
+package x.ui.surfaces.data_window_store
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+pub enum WindowCacheStatus { Hit, Stale, Miss }
+
+pub struct SwrBudgetConfig {
+    pub max_cached_rows: i64 = 512,
+    pub max_cached_bytes: i64 = 16777216,
+    pub page_size: i64 = 256,
+    pub prefetch_margin: i64 = 128,
+}
+
+pub struct SwrFetchPlan {
+    pub status: WindowCacheStatus,
+    pub needs_rpc: bool,
+    pub fetch_offset: i64,
+    pub fetch_limit: i64,
+    pub is_prefetch: bool,
+}
+
+/// Flat row descriptor — zero Vec-in-Vec.
+pub struct SwrRowSlot {
+    pub row_index: i64,
+    pub cell_start: i64,
+    pub col_count: i64,
+    pub approx_bytes: i64,
+    pub last_touch_tick: u64,
+}
+
+/// Flat page payload accepted from Direct or KBF1 ColumnBatch adapter.
+pub struct SwrPagePayload {
+    pub row_start: i64,
+    pub row_count: i64,
+    pub col_count: i64,
+    pub total_rows: i64,
+    pub total_known: bool,
+    pub revision: u64,
+    pub cells: Vec[String],
+    pub null_flags: Vec[u8],
+}
+
+pub struct SwrStats {
+    pub cache_hits: u64 = 0,
+    pub stale_hits: u64 = 0,
+    pub cache_misses: u64 = 0,
+    pub rpcs_triggered: u64 = 0,
+    pub atomic_swaps: u64 = 0,
+    pub white_flash_frames: u64 = 0,
+    pub evictions: u64 = 0,
+    pub cached_rows: i64 = 0,
+    pub cached_bytes: i64 = 0,
+}
+
+pub struct SwrDataWindowStore {
+    pub budget: SwrBudgetConfig,
+    pub cache_key: String,
+    pub active_revision: u64 = 0,
+    pub pending_revision: u64 = 0,
+    pub revalidating: bool = false,
+    pub total_rows: i64 = 0,
+    pub total_known: bool = false,
+    pub stats: SwrStats = SwrStats {},
+    pending_gen: u64 = 0,
+    pending_total_rows: i64 = 0,
+    pending_total_known: bool = false,
+    touch_clock: u64 = 0,
+    active_slots: Vec[SwrRowSlot],
+    active_cells: Vec[String],
+    active_nulls: Vec[u8],
+    pending_slots: Vec[SwrRowSlot],
+    pending_cells: Vec[String],
+    pending_nulls: Vec[u8],
+}
+
+fn find_slot_index(slots: []SwrRowSlot, row_index: i64) -> i64 {
+    let n = slots.len()
+    let mut i: i64 = 0
+    while i < n {
+        if slots[i].row_index == row_index {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn compute_pool_bytes(slots: []SwrRowSlot) -> i64 {
+    let n = slots.len()
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        total = total + slots[i].approx_bytes
+        i = i + 1
+    }
+    return total
+}
+
+fn row_approx_bytes(cells: []String, start: i64, col_count: i64) -> i64 {
+    let mut total: i64 = 64
+    let mut c: i64 = 0
+    while c < col_count {
+        let idx = start + c
+        if idx >= 0 && idx < cells.len() {
+            total = total + byte_len(cells[idx]) + 24
+        }
+        c = c + 1
+    }
+    return total
+}
+
+fn upsert_row_into_pool(
+    mut slots: Vec[SwrRowSlot],
+    mut cells: Vec[String],
+    mut nulls: Vec[u8],
+    row_index: i64,
+    page_cells: []String,
+    page_nulls: []u8,
+    src_start: i64,
+    col_count: i64,
+    touch_tick: u64,
+) -> void {
+    let approx = row_approx_bytes(page_cells, src_start, col_count)
+    let existing = find_slot_index(slots.as_slice(), row_index)
+    if existing >= 0 {
+        let slot = slots[existing]
+        if slot.col_count == col_count && slot.cell_start >= 0 && slot.cell_start + col_count <= cells.len() {
+            let mut c: i64 = 0
+            while c < col_count {
+                let si = src_start + c
+                let di = slot.cell_start + c
+                let v = if si < page_cells.len() { page_cells[si] } else { "" }
+                let nf: u8 = if si < page_nulls.len() { page_nulls[si] } else { 0 }
+                cells[di] = v
+                nulls[di] = nf
+                c = c + 1
+            }
+            slots[existing] = SwrRowSlot {
+                row_index: row_index,
+                cell_start: slot.cell_start,
+                col_count: col_count,
+                approx_bytes: approx,
+                last_touch_tick: touch_tick,
+            }
+            return
+        }
+        // Shape changed: append new slice and retarget descriptor.
+        let new_start = cells.len()
+        let mut c2: i64 = 0
+        while c2 < col_count {
+            let si2 = src_start + c2
+            cells.push(if si2 < page_cells.len() { page_cells[si2] } else { "" })
+            nulls.push(if si2 < page_nulls.len() { page_nulls[si2] } else { 0 })
+            c2 = c2 + 1
+        }
+        slots[existing] = SwrRowSlot {
+            row_index: row_index,
+            cell_start: new_start,
+            col_count: col_count,
+            approx_bytes: approx,
+            last_touch_tick: touch_tick,
+        }
+        return
+    }
+
+    let cell_start = cells.len()
+    let mut c3: i64 = 0
+    while c3 < col_count {
+        let si3 = src_start + c3
+        cells.push(if si3 < page_cells.len() { page_cells[si3] } else { "" })
+        nulls.push(if si3 < page_nulls.len() { page_nulls[si3] } else { 0 })
+        c3 = c3 + 1
+    }
+    slots.push(SwrRowSlot {
+        row_index: row_index,
+        cell_start: cell_start,
+        col_count: col_count,
+        approx_bytes: approx,
+        last_touch_tick: touch_tick,
+    })
+}
+
+fn compact_pool(
+    mut slots: Vec[SwrRowSlot],
+    mut cells: Vec[String],
+    mut nulls: Vec[u8],
+) -> void {
+    let n = slots.len()
+    let mut new_cells: Vec[String] = Vec.new()
+    let mut new_nulls: Vec[u8] = Vec.new()
+    let mut i: i64 = 0
+    while i < n {
+        let s = slots[i]
+        let new_start = new_cells.len()
+        let mut c: i64 = 0
+        while c < s.col_count {
+            let oi = s.cell_start + c
+            if oi >= 0 && oi < cells.len() {
+                new_cells.push(cells[oi])
+            } else {
+                new_cells.push("")
+            }
+            if oi >= 0 && oi < nulls.len() {
+                new_nulls.push(nulls[oi])
+            } else {
+                new_nulls.push(0)
+            }
+            c = c + 1
+        }
+        slots[i] = SwrRowSlot {
+            row_index: s.row_index,
+            cell_start: new_start,
+            col_count: s.col_count,
+            approx_bytes: s.approx_bytes,
+            last_touch_tick: s.last_touch_tick,
+        }
+        i = i + 1
+    }
+    cells.clear()
+    nulls.clear()
+    let mut j: i64 = 0
+    while j < new_cells.len() {
+        cells.push(new_cells[j])
+        nulls.push(new_nulls[j])
+        j = j + 1
+    }
+}
+
+fn enforce_pool_budget(
+    mut slots: Vec[SwrRowSlot],
+    mut cells: Vec[String],
+    mut nulls: Vec[u8],
+    budget: SwrBudgetConfig,
+    protect_start: i64,
+    protect_end: i64,
+) -> u64 {
+    let max_rows = if budget.max_cached_rows > 0 { budget.max_cached_rows } else { 1 }
+    let max_bytes = if budget.max_cached_bytes > 0 { budget.max_cached_bytes } else { 1024 }
+    let mut evicted: u64 = 0
+    let mut total_bytes = compute_pool_bytes(slots.as_slice())
+
+    while slots.len() > max_rows || (total_bytes > max_bytes && slots.len() > 1) {
+        let n = slots.len()
+        let mut victim: i64 = -1
+        let mut victim_tick: u64 = 0xFFFFFFFFFFFFFFFF
+        let mut i: i64 = 0
+        while i < n {
+            let s = slots[i]
+            let is_protected = s.row_index >= protect_start && s.row_index < protect_end
+            if !is_protected && s.last_touch_tick <= victim_tick {
+                victim = i
+                victim_tick = s.last_touch_tick
+            }
+            i = i + 1
+        }
+        if victim < 0 {
+            // Fallback: all rows are in the protected viewport; evict oldest overall.
+            let mut k: i64 = 0
+            while k < n {
+                let s2 = slots[k]
+                if s2.last_touch_tick <= victim_tick {
+                    victim = k
+                    victim_tick = s2.last_touch_tick
+                }
+                k = k + 1
+            }
+        }
+        if victim < 0 { break }
+        let removed_bytes = slots[victim].approx_bytes
+        let last_idx = n - 1
+        if victim != last_idx {
+            slots[victim] = slots[last_idx]
+        }
+        let _ = slots.pop()
+        total_bytes = total_bytes - removed_bytes
+        if total_bytes < 0 { total_bytes = 0 }
+        evicted = evicted + 1
+    }
+
+    if evicted > 0 {
+        compact_pool(mut slots, mut cells, mut nulls)
+    }
+    return evicted
+}
+
+fn range_covered(slots: []SwrRowSlot, start: i64, end_excl: i64) -> bool {
+    if end_excl <= start { return true }
+    let mut r: i64 = start
+    while r < end_excl {
+        if find_slot_index(slots, r) < 0 {
+            return false
+        }
+        r = r + 1
+    }
+    return true
+}
+
+fn first_missing_in_range(slots: []SwrRowSlot, start: i64, end_excl: i64) -> i64 {
+    let mut r: i64 = start
+    while r < end_excl {
+        if find_slot_index(slots, r) < 0 {
+            return r
+        }
+        r = r + 1
+    }
+    return -1
+}
+
+impl SwrDataWindowStore {
+    pub fn create(cache_key: String, budget: SwrBudgetConfig) -> SwrDataWindowStore {
+        return SwrDataWindowStore {
+            budget: budget,
+            cache_key: cache_key,
+            active_slots: Vec.new(),
+            active_cells: Vec.new(),
+            active_nulls: Vec.new(),
+            pending_slots: Vec.new(),
+            pending_cells: Vec.new(),
+            pending_nulls: Vec.new(),
+        }
+    }
+
+    /// Begins background revalidation WITHOUT clearing active rows (0 white flash!).
+    /// Returns the generation token that must be passed to `commit_window` or `discard_revalidation`.
+    pub fn begin_revalidate(mut self, next_revision: u64) -> u64 {
+        self.pending_gen = self.pending_gen + 1
+        self.pending_revision = next_revision
+        self.pending_total_rows = self.total_rows
+        self.pending_total_known = self.total_known
+        self.revalidating = true
+        self.pending_slots.clear()
+        self.pending_cells.clear()
+        self.pending_nulls.clear()
+        return self.pending_gen
+    }
+
+    /// Commits a page into either the active pool (initial/scroll load) or the pending
+    /// pool (background revalidation). During revalidation, active rows stay readable
+    /// until `[visible_start, visible_start + visible_count)` is fully covered, at which
+    /// point active and pending snapshots are atomically swapped.
+    /// Returns true if an atomic swap (or initial commit) made the data live.
+    pub fn commit_window(
+        mut self,
+        generation: u64,
+        move page: SwrPagePayload,
+        visible_start: i64,
+        visible_count: i64,
+    ) -> bool {
+        if page.row_count < 0 || page.col_count < 0 { return false }
+        let vis_start = if visible_start < 0 { 0 } else { visible_start }
+        let vis_count = if visible_count < 0 { 0 } else { visible_count }
+        let vis_end = vis_start + vis_count
+
+        if self.revalidating {
+            if generation != self.pending_gen {
+                return false
+            }
+            if page.total_known {
+                self.pending_total_rows = if page.total_rows < 0 { 0 } else { page.total_rows }
+                self.pending_total_known = true
+            }
+            if page.revision > self.pending_revision {
+                self.pending_revision = page.revision
+            }
+            let page_cells = page.cells.as_slice()
+            let page_nulls = page.null_flags.as_slice()
+            let mut r: i64 = 0
+            while r < page.row_count {
+                self.touch_clock = self.touch_clock + 1
+                let src_start = r * page.col_count
+                upsert_row_into_pool(
+                    mut self.pending_slots,
+                    mut self.pending_cells,
+                    mut self.pending_nulls,
+                    page.row_start + r,
+                    page_cells,
+                    page_nulls,
+                    src_start,
+                    page.col_count,
+                    self.touch_clock,
+                )
+                r = r + 1
+            }
+            let clamped_end = if self.pending_total_known && vis_end > self.pending_total_rows {
+                self.pending_total_rows
+            } else {
+                vis_end
+            }
+            let ready = page.row_count == 0
+                || clamped_end <= vis_start
+                || range_covered(self.pending_slots.as_slice(), vis_start, clamped_end)
+            if !ready {
+                return false
+            }
+            let ev = enforce_pool_budget(
+                mut self.pending_slots,
+                mut self.pending_cells,
+                mut self.pending_nulls,
+                self.budget,
+                vis_start,
+                clamped_end,
+            )
+            // Atomic swap pending -> active (0 white-flash frames).
+            self.active_slots.clear()
+            self.active_cells.clear()
+            self.active_nulls.clear()
+            let mut si: i64 = 0
+            while si < self.pending_slots.len() {
+                self.active_slots.push(self.pending_slots[si])
+                si = si + 1
+            }
+            let mut ci: i64 = 0
+            while ci < self.pending_cells.len() {
+                self.active_cells.push(self.pending_cells[ci])
+                ci = ci + 1
+            }
+            let mut ni: i64 = 0
+            while ni < self.pending_nulls.len() {
+                self.active_nulls.push(self.pending_nulls[ni])
+                ni = ni + 1
+            }
+            self.pending_slots.clear()
+            self.pending_cells.clear()
+            self.pending_nulls.clear()
+            self.active_revision = self.pending_revision
+            self.total_rows = self.pending_total_rows
+            self.total_known = self.pending_total_known
+            self.revalidating = false
+            self.stats.atomic_swaps = self.stats.atomic_swaps + 1
+            self.stats.evictions = self.stats.evictions + ev
+            self.stats.cached_rows = self.active_slots.len()
+            self.stats.cached_bytes = compute_pool_bytes(self.active_slots.as_slice())
+            return true
+        }
+
+        // Normal (non-revalidating) commit into active store.
+        if page.total_known {
+            self.total_rows = if page.total_rows < 0 { 0 } else { page.total_rows }
+            self.total_known = true
+        }
+        if page.revision > self.active_revision {
+            self.active_revision = page.revision
+        }
+        let page_cells = page.cells.as_slice()
+        let page_nulls = page.null_flags.as_slice()
+        let mut r2: i64 = 0
+        while r2 < page.row_count {
+            self.touch_clock = self.touch_clock + 1
+            let src_start = r2 * page.col_count
+            upsert_row_into_pool(
+                mut self.active_slots,
+                mut self.active_cells,
+                mut self.active_nulls,
+                page.row_start + r2,
+                page_cells,
+                page_nulls,
+                src_start,
+                page.col_count,
+                self.touch_clock,
+            )
+            r2 = r2 + 1
+        }
+        let ev2 = enforce_pool_budget(
+            mut self.active_slots,
+            mut self.active_cells,
+            mut self.active_nulls,
+            self.budget,
+            vis_start,
+            vis_end,
+        )
+        self.stats.evictions = self.stats.evictions + ev2
+        self.stats.cached_rows = self.active_slots.len()
+        self.stats.cached_bytes = compute_pool_bytes(self.active_slots.as_slice())
+        return true
+    }
+
+    pub fn discard_revalidation(mut self, generation: u64) -> void {
+        if self.revalidating && generation == self.pending_gen {
+            self.revalidating = false
+            self.pending_slots.clear()
+            self.pending_cells.clear()
+            self.pending_nulls.clear()
+        }
+    }
+
+    /// Hard-clears cache ONLY on identity/query/permission change (never on routine refresh).
+    pub fn invalidate_for_scope_change(mut self, new_cache_key: String) -> void {
+        self.cache_key = new_cache_key
+        self.active_revision = 0
+        self.pending_revision = 0
+        self.pending_gen = self.pending_gen + 1
+        self.revalidating = false
+        self.total_rows = 0
+        self.total_known = false
+        self.active_slots.clear()
+        self.active_cells.clear()
+        self.active_nulls.clear()
+        self.pending_slots.clear()
+        self.pending_cells.clear()
+        self.pending_nulls.clear()
+        self.stats.cached_rows = 0
+        self.stats.cached_bytes = 0
+    }
+
+    /// Plans whether scrolling to `[visible_start, visible_start + visible_count)` hits
+    /// cache (0 RPC!), triggers a margin prefetch, or misses.
+    pub fn plan_scroll_fetch(mut self, visible_start: i64, visible_count: i64) -> SwrFetchPlan {
+        let vis_start = if visible_start < 0 { 0 } else { visible_start }
+        let vis_count = if visible_count < 0 { 0 } else { visible_count }
+        let raw_end = vis_start + vis_count
+        let vis_end = if self.total_known && raw_end > self.total_rows {
+            self.total_rows
+        } else {
+            raw_end
+        }
+        let page_sz = if self.budget.page_size > 0 { self.budget.page_size } else { 64 }
+        let margin = if self.budget.prefetch_margin > 0 { self.budget.prefetch_margin } else { 0 }
+
+        let all_visible_cached = range_covered(self.active_slots.as_slice(), vis_start, vis_end)
+        if all_visible_cached {
+            // Touch visible rows to protect them from LRU eviction.
+            let mut r: i64 = vis_start
+            while r < vis_end {
+                let idx = find_slot_index(self.active_slots.as_slice(), r)
+                if idx >= 0 {
+                    self.touch_clock = self.touch_clock + 1
+                    let s = self.active_slots[idx]
+                    self.active_slots[idx] = SwrRowSlot {
+                        row_index: s.row_index,
+                        cell_start: s.cell_start,
+                        col_count: s.col_count,
+                        approx_bytes: s.approx_bytes,
+                        last_touch_tick: self.touch_clock,
+                    }
+                }
+                r = r + 1
+            }
+
+            if self.revalidating {
+                self.stats.stale_hits = self.stats.stale_hits + 1
+                return SwrFetchPlan {
+                    status: WindowCacheStatus.Stale,
+                    needs_rpc: false,
+                    fetch_offset: 0,
+                    fetch_limit: 0,
+                    is_prefetch: false,
+                }
+            }
+
+            self.stats.cache_hits = self.stats.cache_hits + 1
+
+            // Check forward prefetch margin first, then backward prefetch margin.
+            let fwd_end_raw = vis_end + margin
+            let fwd_end = if self.total_known && fwd_end_raw > self.total_rows {
+                self.total_rows
+            } else {
+                fwd_end_raw
+            }
+            let fwd_miss = first_missing_in_range(self.active_slots.as_slice(), vis_end, fwd_end)
+            if fwd_miss >= 0 {
+                let limit = if self.total_known && fwd_miss + page_sz > self.total_rows {
+                    self.total_rows - fwd_miss
+                } else {
+                    page_sz
+                }
+                if limit > 0 {
+                    self.stats.rpcs_triggered = self.stats.rpcs_triggered + 1
+                    return SwrFetchPlan {
+                        status: WindowCacheStatus.Hit,
+                        needs_rpc: true,
+                        fetch_offset: fwd_miss,
+                        fetch_limit: limit,
+                        is_prefetch: true,
+                    }
+                }
+            }
+
+            let bwd_start = if vis_start - margin < 0 { 0 } else { vis_start - margin }
+            let bwd_miss = first_missing_in_range(self.active_slots.as_slice(), bwd_start, vis_start)
+            if bwd_miss >= 0 {
+                let raw_fetch_start = vis_start - page_sz
+                let fetch_start = if raw_fetch_start < 0 { 0 } else { raw_fetch_start }
+                let fetch_limit = vis_start - fetch_start
+                if fetch_limit > 0 {
+                    self.stats.rpcs_triggered = self.stats.rpcs_triggered + 1
+                    return SwrFetchPlan {
+                        status: WindowCacheStatus.Hit,
+                        needs_rpc: true,
+                        fetch_offset: fetch_start,
+                        fetch_limit: fetch_limit,
+                        is_prefetch: true,
+                    }
+                }
+            }
+
+            return SwrFetchPlan {
+                status: WindowCacheStatus.Hit,
+                needs_rpc: false,
+                fetch_offset: 0,
+                fetch_limit: 0,
+                is_prefetch: false,
+            }
+        }
+
+        // Cache miss on visible viewport.
+        self.stats.cache_misses = self.stats.cache_misses + 1
+        self.stats.rpcs_triggered = self.stats.rpcs_triggered + 1
+        let half_margin = margin / 2
+        let fetch_offset = if vis_start - half_margin < 0 { 0 } else { vis_start - half_margin }
+        let desired_limit = if vis_count + margin > page_sz { vis_count + margin } else { page_sz }
+        let fetch_limit = if self.total_known && fetch_offset + desired_limit > self.total_rows {
+            let rem = self.total_rows - fetch_offset
+            if rem > 0 { rem } else { 0 }
+        } else {
+            desired_limit
+        }
+        return SwrFetchPlan {
+            status: WindowCacheStatus.Miss,
+            needs_rpc: true,
+            fetch_offset: fetch_offset,
+            fetch_limit: fetch_limit,
+            is_prefetch: false,
+        }
+    }
+
+    pub fn has_row(self, row_index: i64) -> bool {
+        return find_slot_index(self.active_slots.as_slice(), row_index) >= 0
+    }
+
+    /// Reads `(is_null, text)` ALWAYS from the active snapshot (never flashes empty during revalidate).
+    pub fn read_cell(self, row_index: i64, col_index: i64) -> (bool, String) {
+        if col_index < 0 { return (true, "") }
+        let idx = find_slot_index(self.active_slots.as_slice(), row_index)
+        if idx < 0 { return (true, "") }
+        let slot = self.active_slots[idx]
+        if col_index >= slot.col_count { return (true, "") }
+        let pos = slot.cell_start + col_index
+        if pos < 0 || pos >= self.active_cells.len() { return (true, "") }
+        let is_null = if pos < self.active_nulls.len() { self.active_nulls[pos] != 0 } else { false }
+        return (is_null, self.active_cells[pos])
+    }
+
+    pub fn active_row_count(self) -> i64 {
+        return self.active_slots.len()
+    }
+}

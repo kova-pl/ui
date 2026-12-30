@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the unidirectional dependency DAG and 5-package workspace partition for Kova UI."""
+"""Check the unidirectional dependency DAG and 6-package workspace partition for Kova UI."""
 
 from __future__ import annotations
 
@@ -24,10 +24,11 @@ PACKAGE_DECL = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z_0-9.]*)", re.MULTILI
 IDENT_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)\s*:")
 STRING_LIT_RE = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
 
-# Canonical 5-package workspace DAG (strict left-to-right dependency order).
+# Canonical 6-package workspace DAG (app-transport is parallel sibling to ui-core at rank 2).
 WORKSPACE_PACKAGES: tuple[tuple[str, str, int], ...] = (
     ("ui-pal", "ui_pal", 0),
     ("app-sdk", "app_sdk", 1),
+    ("app-transport", "app_transport", 2),
     ("ui-core", "ui_core", 2),
     ("ui-kit", "ui_kit", 3),
     ("ui-dev", "ui_dev", 4),
@@ -64,7 +65,10 @@ UI_DEV_PREFIXES = (
     "x.ui.incremental_oracle",
     "x.ui.obs_bridge",
     "x.app.mcp",
-    "x.app.plugin",
+    "x.app.service.ir",
+    "x.app.service.compat",
+    "x.app.service.codegen",
+    "x.app.service.mcp_export",
     "x.app.service",
 )
 
@@ -80,8 +84,11 @@ def is_ui_dev_source(repo: Path, path: Path) -> bool:
         "x/ui/devtools/",
         "x/infra/headless/",
         "x/app/mcp/",
-        "x/app/plugin/",
-        "x/app/service/",
+        "x/app/service/codegen.kova",
+        "x/app/service/compat.kova",
+        "x/app/service/ir.kova",
+        "x/app/service/mcp_export.kova",
+        "x/app/service/service.kova",
         "x/ui/cdp_",
         "x/ui/dev_fast_refresh.kova",
         "x/ui/dev_isolation.kova",
@@ -94,6 +101,9 @@ def is_ui_dev_import(target: str) -> bool:
     for prefix in UI_DEV_PREFIXES:
         if prefix.endswith("_"):
             if target.startswith(prefix):
+                return True
+        elif prefix == "x.app.service":
+            if target == "x.app.service" or target == "x.app.service.service":
                 return True
         elif target == prefix or target.startswith(prefix + "."):
             return True
@@ -712,7 +722,7 @@ def audit(repo: Path) -> int:
         violations += file_violations
 
     print(
-        f"UI layer boundaries & 5-package DAG: {len(all_x_paths)} file(s), "
+        f"UI layer boundaries & 6-package DAG: {len(all_x_paths)} file(s), "
         f"{imports} import(s), {violations} violation(s)"
     )
     return 1 if violations else 0

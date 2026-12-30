@@ -1,0 +1,339 @@
+//! ADR-010 Wasm Chunked Lazy Loading manifest, budget validator, and DAG sorter.
+//!
+//! Pure Kova (zero nested Vec-in-Vec, zero String += loops, zero native PAL imports).
+//! Enforces `kova.wasm.chunks.v1` compressed budgets:
+//!   - boot chunk       <= 250 KiB (256,000 B)
+//!   - each lazy chunk  <= 150 KiB (153,600 B)
+//!   - boot + glue      <= 550 KiB (563,200 B)
+
+package x.tooling.wasm_chunks
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_bytes}
+import std.encoding.{ByteString}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub const WASM_CHUNKS_FORMAT: String = "kova.wasm.chunks.v1"
+pub const CHUNK_BOOT_MAX_BYTES: i64 = 256000
+pub const CHUNK_LAZY_MAX_BYTES: i64 = 153600
+pub const CHUNK_BOOT_PLUS_GLUE_MAX_BYTES: i64 = 563200
+
+pub enum LoadPriority { Boot, IdlePrefetch, OnDemand }
+
+pub struct WasmChunkSpec {
+    pub id: String,
+    pub file_name: String,
+    pub url: String,
+    pub sha256_hex: String,
+    pub sri_integrity: String,
+    pub raw_bytes: i64,
+    pub compressed_bytes: i64,
+    pub priority: LoadPriority,
+    pub route_slot: String,
+}
+
+pub struct ChunkDepEdge {
+    pub chunk_id: String,
+    pub depends_on_id: String,
+}
+
+pub struct WasmChunkManifest {
+    pub format: String = "kova.wasm.chunks.v1",
+    pub app_id: String,
+    pub glue_compressed_bytes: i64,
+    pub chunks: Vec[WasmChunkSpec],
+    pub deps: Vec[ChunkDepEdge],
+}
+
+pub struct ChunkValidationError {
+    pub code: String,
+    pub chunk_id: String,
+    pub message: String,
+}
+
+fn priority_label(p: LoadPriority) -> String {
+    match p {
+        LoadPriority.Boot => { return "boot" }
+        LoadPriority.IdlePrefetch => { return "idle" }
+        LoadPriority.OnDemand => { return "on-demand" }
+    }
+}
+
+fn find_chunk_idx(chunks: []WasmChunkSpec, id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < chunks.len() {
+        if chunks[i].id == id { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Builds an immutable content-hashed `.wasm` filename + full 64-char SHA-256 hex digest.
+pub fn build_immutable_chunk_filename(chunk_id: String, payload_bytes: []u8) -> (String, String) {
+    let hex64 = sha256_hex_bytes(ByteString.from_slice(payload_bytes))
+    let short12 = if byte_len(hex64) > 12 { byte_slice(hex64, 0, 12) } else { hex64 }
+    let mut b = Buf.new()
+    b.push_str(chunk_id)
+    b.push_str(".")
+    b.push_str(short12)
+    b.push_str(".wasm")
+    return (b.finish(), hex64)
+}
+
+/// Kahn's topological sort over flat `ChunkDepEdge` list (dependencies appear BEFORE dependents).
+/// Returns `Err` with `code = "cycle_detected"` or `"missing_dep"` on invalid DAGs.
+pub fn topo_sort_chunks(m: WasmChunkManifest) -> Result[Vec[String], ChunkValidationError] {
+    let chunks = m.chunks.as_slice()
+    let deps = m.deps.as_slice()
+    let n = chunks.len()
+    let mut indeg: Vec[i64] = Vec.with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        indeg.push(0)
+        i = i + 1
+    }
+
+    let mut d: i64 = 0
+    while d < deps.len() {
+        let edge = deps[d]
+        let from_idx = find_chunk_idx(chunks, edge.chunk_id)
+        let dep_idx = find_chunk_idx(chunks, edge.depends_on_id)
+        if from_idx < 0 {
+            return Err(ChunkValidationError {
+                code: "missing_dep_source",
+                chunk_id: edge.chunk_id,
+                message: "dependency edge references unknown chunk",
+            })
+        }
+        if dep_idx < 0 {
+            return Err(ChunkValidationError {
+                code: "missing_dep_target",
+                chunk_id: edge.chunk_id,
+                message: "chunk depends on unknown chunk id",
+            })
+        }
+        if from_idx == dep_idx {
+            return Err(ChunkValidationError {
+                code: "cycle_detected",
+                chunk_id: edge.chunk_id,
+                message: "self-dependency cycle detected",
+            })
+        }
+        indeg[from_idx] = indeg[from_idx] + 1
+        d = d + 1
+    }
+
+    let mut emitted: Vec[u8] = Vec.with_capacity(n)
+    let mut k: i64 = 0
+    while k < n {
+        emitted.push(0)
+        k = k + 1
+    }
+
+    let mut order: Vec[String] = Vec.with_capacity(n)
+    while order.len() < n {
+        let mut picked: i64 = -1
+        let mut j: i64 = 0
+        while j < n {
+            if emitted[j] == 0 && indeg[j] == 0 {
+                picked = j
+                break
+            }
+            j = j + 1
+        }
+        if picked < 0 {
+            return Err(ChunkValidationError {
+                code: "cycle_detected",
+                chunk_id: "",
+                message: "chunk dependency graph contains a cycle",
+            })
+        }
+        emitted[picked] = 1
+        let picked_id = chunks[picked].id
+        order.push(picked_id)
+
+        let mut e: i64 = 0
+        while e < deps.len() {
+            if deps[e].depends_on_id == picked_id {
+                let target_idx = find_chunk_idx(chunks, deps[e].chunk_id)
+                if target_idx >= 0 {
+                    indeg[target_idx] = indeg[target_idx] - 1
+                }
+            }
+            e = e + 1
+        }
+    }
+    return Ok(move order)
+}
+
+pub fn validate_chunk_manifest(m: WasmChunkManifest) -> Vec[ChunkValidationError] {
+    let mut errs: Vec[ChunkValidationError] = Vec.new()
+    if m.format != WASM_CHUNKS_FORMAT {
+        errs.push(ChunkValidationError {
+            code: "bad_format",
+            chunk_id: "",
+            message: "manifest format must be kova.wasm.chunks.v1",
+        })
+    }
+
+    let chunks = m.chunks.as_slice()
+    let mut boot_bytes_total: i64 = 0
+    let mut boot_count: i64 = 0
+    let mut i: i64 = 0
+    while i < chunks.len() {
+        let c = chunks[i]
+        if c.id == "" {
+            errs.push(ChunkValidationError {
+                code: "empty_chunk_id",
+                chunk_id: "",
+                message: "chunk id cannot be empty",
+            })
+        }
+        let mut j: i64 = i + 1
+        while j < chunks.len() {
+            if chunks[j].id == c.id {
+                errs.push(ChunkValidationError {
+                    code: "duplicate_chunk_id",
+                    chunk_id: c.id,
+                    message: "duplicate chunk id in manifest",
+                })
+            }
+            j = j + 1
+        }
+        if c.compressed_bytes < 0 {
+            errs.push(ChunkValidationError {
+                code: "negative_size",
+                chunk_id: c.id,
+                message: "compressed_bytes cannot be negative",
+            })
+        }
+        match c.priority {
+            LoadPriority.Boot => {
+                boot_count = boot_count + 1
+                boot_bytes_total = boot_bytes_total + c.compressed_bytes
+                if c.compressed_bytes > CHUNK_BOOT_MAX_BYTES {
+                    errs.push(ChunkValidationError {
+                        code: "boot_budget_exceeded",
+                        chunk_id: c.id,
+                        message: "boot chunk exceeds 250 KiB compressed budget",
+                    })
+                }
+            }
+            _ => {
+                if c.compressed_bytes > CHUNK_LAZY_MAX_BYTES {
+                    errs.push(ChunkValidationError {
+                        code: "lazy_budget_exceeded",
+                        chunk_id: c.id,
+                        message: "lazy chunk exceeds 150 KiB compressed budget",
+                    })
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    if boot_count == 0 {
+        errs.push(ChunkValidationError {
+            code: "missing_boot_chunk",
+            chunk_id: "",
+            message: "manifest must declare at least one Boot chunk",
+        })
+    }
+    if boot_bytes_total + m.glue_compressed_bytes > CHUNK_BOOT_PLUS_GLUE_MAX_BYTES {
+        errs.push(ChunkValidationError {
+            code: "boot_plus_glue_exceeded",
+            chunk_id: "",
+            message: "boot + glue exceeds 550 KiB compressed budget",
+        })
+    }
+
+    match topo_sort_chunks(m) {
+        Ok(_) => {}
+        Err(e) => { errs.push(e) }
+    }
+    return move errs
+}
+
+fn push_json_str(mut b: Buf, s: String) -> void {
+    b.push_str("\"")
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else {
+            b.push_str(byte_slice(s, i, i + 1))
+        }
+        i = i + 1
+    }
+    b.push_str("\"")
+}
+
+/// Encodes `WasmChunkManifest` to deterministic `kova.wasm.chunks.v1` JSON via `Buf`.
+pub fn encode_chunk_manifest_json(m: WasmChunkManifest) -> String {
+    let mut b = Buf.new()
+    b.push_str("{\"format\":")
+    push_json_str(mut b, m.format)
+    b.push_str(",\"app_id\":")
+    push_json_str(mut b, m.app_id)
+    b.push_str(",\"glue_compressed_bytes\":")
+    b.push_str(fmt_i64(m.glue_compressed_bytes))
+    b.push_str(",\"budgets\":{\"boot_max_bytes\":")
+    b.push_str(fmt_i64(CHUNK_BOOT_MAX_BYTES))
+    b.push_str(",\"lazy_max_bytes\":")
+    b.push_str(fmt_i64(CHUNK_LAZY_MAX_BYTES))
+    b.push_str(",\"boot_plus_glue_max_bytes\":")
+    b.push_str(fmt_i64(CHUNK_BOOT_PLUS_GLUE_MAX_BYTES))
+    b.push_str("},\"chunks\":[")
+
+    let chunks = m.chunks.as_slice()
+    let deps = m.deps.as_slice()
+    let mut i: i64 = 0
+    while i < chunks.len() {
+        if i > 0 { b.push_str(",") }
+        let c = chunks[i]
+        b.push_str("{\"id\":")
+        push_json_str(mut b, c.id)
+        b.push_str(",\"file_name\":")
+        push_json_str(mut b, c.file_name)
+        b.push_str(",\"url\":")
+        push_json_str(mut b, c.url)
+        b.push_str(",\"sha256\":")
+        push_json_str(mut b, c.sha256_hex)
+        b.push_str(",\"integrity\":")
+        push_json_str(mut b, c.sri_integrity)
+        b.push_str(",\"raw_bytes\":")
+        b.push_str(fmt_i64(c.raw_bytes))
+        b.push_str(",\"compressed_bytes\":")
+        b.push_str(fmt_i64(c.compressed_bytes))
+        b.push_str(",\"priority\":")
+        push_json_str(mut b, priority_label(c.priority))
+        b.push_str(",\"route_slot\":")
+        push_json_str(mut b, c.route_slot)
+        b.push_str(",\"depends_on\":[")
+        let mut first_dep = true
+        let mut d: i64 = 0
+        while d < deps.len() {
+            if deps[d].chunk_id == c.id {
+                if !first_dep { b.push_str(",") }
+                push_json_str(mut b, deps[d].depends_on_id)
+                first_dep = false
+            }
+            d = d + 1
+        }
+        b.push_str("]}")
+        i = i + 1
+    }
+    b.push_str("]}")
+    return b.finish()
+}

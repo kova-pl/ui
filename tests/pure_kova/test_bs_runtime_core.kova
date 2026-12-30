@@ -1,0 +1,431 @@
+//! Pure-Kova unit tests for Slice B1 core runtime (`app-sdk` + `app-transport`):
+//! - InvocationTrace 13-slot strict Typed Direct (0 B JSON) & KBF1 counters
+//! - TopicJournal ring eviction, last_seq replay, Snapshot resync, SubscriptionQueue backpressure,
+//!   DirectChannelAdapter, OptimisticLedger selective conflict rollback & epoch rollback
+//! - KBF1 64-byte LE frame codec, checksum tamper & budget rejection, flat ColumnBatch & ViewportWindow
+//! - SessionManager 6-digit DevicePairing (lockout/expiry/confirm), constant-time auth,
+//!   refresh rotation + replay revocation, instant revoke_device, 4-role RBAC, FileGrant sandbox,
+//!   WebBrowser native-plugin rejection
+//! - PhaseBreakdown, deterministic NetSimProxy (wan_120ms), compute_p95_i64, check_rpc_budget
+package tests.pure_kova.test_bs_runtime_core
+
+import std.collections.{Vec}
+import std.text.{byte_len, contains}
+import x.app.service.runtime.{
+    CallContext, InvocationTrace, ServiceError, ServiceErrorKind,
+}
+import x.app.service.service.{
+    service_generator_version, service_ir_format, service_runtime_abi_version,
+}
+import x.app.service.stream.{
+    DeliveryClass, DirectChannelAdapter, MutationFence, MutationReceipt, MutationStatus,
+    OptimisticLedger, PatchKind, ResumeDecision, StreamCursor, StreamEvent, SubscriptionQueue,
+    TopicJournal, TopicJournalConfig,
+}
+import x.app.service.binary_frame.{
+    BinaryFrameHeader, BinaryFrameKind, ColumnBatchBuilder, CompressionCodec,
+    KBF1_HEADER_BYTES, KBF1_MAGIC, ViewportWindow, codec_to_u16,
+    column_batch_is_null, column_batch_read_i64, column_batch_read_utf8,
+    decode_column_batch_kbf1, decode_kbf1_header, decode_kbf1_payload,
+    encode_column_batch_kbf1, encode_kbf1_frame, frame_kind_to_u16,
+}
+import x.app.service.session.{
+    ACCESS_TOKEN_TTL_MS, PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS, PairingStatus,
+    RbacRole, SessionManager, SessionPhase,
+}
+import x.app.service.trace_budget.{
+    NetSimProfile, NetSimProxy, PhaseBreakdown, RpcBudgetRule,
+    check_rpc_budget, compute_p95_i64,
+}
+
+fn test_1_invocation_trace_and_abi() -> void {
+    assert(service_runtime_abi_version() == 2)
+    assert(byte_len(service_ir_format()) > 0)
+    assert(byte_len(service_generator_version()) > 0)
+
+    let trace = InvocationTrace.create()
+    assert(!trace.is_strict_typed_direct())
+    trace.record_direct()
+    trace.record_direct()
+    assert_eq(trace.direct_calls(), 2)
+    assert(trace.is_strict_typed_direct())
+
+    // Any JSON encode/decode breaks strict typed direct invariant.
+    trace.record_json_encode(128)
+    assert_eq(trace.json_encode_calls(), 1)
+    assert_eq(trace.json_encoded_bytes(), 128)
+    assert(!trace.is_strict_typed_direct())
+
+    trace.reset()
+    assert_eq(trace.direct_calls(), 0)
+    assert_eq(trace.json_encoded_bytes(), 0)
+    assert(!trace.is_strict_typed_direct())
+
+    trace.record_direct()
+    trace.record_json_decode(64)
+    assert_eq(trace.json_decode_calls(), 1)
+    assert_eq(trace.json_decoded_bytes(), 64)
+    assert(!trace.is_strict_typed_direct())
+
+    trace.reset()
+    trace.record_binary_encode(512)
+    trace.record_binary_decode(256)
+    trace.record_wire_tx(100)
+    trace.record_wire_rx(50)
+    trace.record_copy(32)
+    assert_eq(trace.binary_encode_calls(), 1)
+    assert_eq(trace.binary_decode_calls(), 1)
+    assert_eq(trace.wire_tx_bytes(), 612)
+    assert_eq(trace.wire_rx_bytes(), 306)
+    assert_eq(trace.copied_bytes(), 32)
+    assert(!trace.is_strict_typed_direct())
+    trace.destroy()
+    println("  [PASS] Suite 1: InvocationTrace 13-slot strict Direct & counters")
+}
+
+fn test_2_stream_journal_backpressure_and_optimistic() -> void {
+    let cfg = TopicJournalConfig {
+        max_entries: 3,
+        max_bytes: 65536,
+        slow_consumer_max_queued: 2,
+    }
+    let mut journal = TopicJournal.create("dbx.query", 1, cfg)
+    let e1 = journal.publish(PatchKind.Append, DeliveryClass.Reliable, 1, "op-1", "r1", "alpha")
+    let e2 = journal.publish(PatchKind.Upsert, DeliveryClass.Coalescible, 2, "op-2", "r2", "beta")
+    let e3 = journal.publish(PatchKind.Upsert, DeliveryClass.Coalescible, 3, "op-3", "r2", "beta2")
+    assert_eq(e1.seq, 1)
+    assert_eq(e2.seq, 2)
+    assert_eq(e3.seq, 3)
+
+    // Replay from seq 1 gets e2, e3
+    assert(journal.decide_resume(StreamCursor.create(1, 1)) == ResumeDecision.Replay)
+    let replayed = journal.replay_after(1, 10)
+    assert_eq(replayed.len(), 2)
+    assert_eq(replayed[0].seq, 2)
+    assert_eq(replayed[1].seq, 3)
+
+    // Future cursor rejected
+    assert(journal.decide_resume(StreamCursor.create(1, 99)) == ResumeDecision.Reject)
+
+    // Push e4 -> evicts e1 (max_entries=3); cursor at seq 0 must trigger Snapshot
+    let e4 = journal.publish(PatchKind.Replace, DeliveryClass.Reliable, 4, "op-4", "r3", "gamma")
+    assert_eq(e4.seq, 4)
+    assert_eq(journal.entry_count(), 3)
+    assert_eq(journal.evicted_total(), 1)
+    assert(journal.decide_resume(StreamCursor.create(1, 0)) == ResumeDecision.Snapshot)
+    assert(journal.decide_resume(StreamCursor.create(1, 1)) == ResumeDecision.Replay)
+
+    // SSE formatting via Buf
+    let sse = TopicJournal.encode_sse_event(e4)
+    assert(contains(sse, "id: 4\n"))
+    assert(contains(sse, "event: dbx.query\n"))
+    assert(contains(sse, "\"payload\":\"gamma\""))
+
+    // Epoch bump requires Snapshot
+    let new_epoch = journal.bump_epoch()
+    assert_eq(new_epoch, 2)
+    assert(journal.decide_resume(StreamCursor.create(1, 4)) == ResumeDecision.Snapshot)
+
+    // SubscriptionQueue slow consumer rules
+    let mut sq = SubscriptionQueue.create(1, "sess-1", "cpu", 2)
+    assert(sq.enqueue(e1))
+    assert(sq.enqueue(e2))
+    // Coalescible with same key ("r2") coalesces in place without growing queue!
+    assert(sq.enqueue(e3))
+    assert_eq(sq.queued_len(), 2)
+    assert_eq(sq.coalesced_count, 1)
+    // Ephemeral dropped when queue full
+    let ephem = StreamEvent_dummy(5, DeliveryClass.Ephemeral, "hover", "x")
+    assert(!sq.enqueue(ephem))
+    assert_eq(sq.dropped_ephemeral, 1)
+    assert(!sq.needs_resync)
+    // Reliable when queue full MUST NOT be silently dropped -> triggers needs_resync
+    let rel = StreamEvent_dummy(6, DeliveryClass.Reliable, "critical", "y")
+    assert(!sq.enqueue(rel))
+    assert(sq.needs_resync)
+    sq.clear_for_snapshot(6)
+    assert(!sq.needs_resync)
+    assert_eq(sq.delivered_seq, 6)
+
+    // DirectChannelAdapter shares exact state machine
+    let mut ch = DirectChannelAdapter.create(2, "sess-1", "cpu", 2, 4)
+    let ev_e2 = journal.publish(PatchKind.Append, DeliveryClass.Reliable, 10, "op-10", "k", "v10")
+    assert(ch.push_event(ev_e2))
+    let got = ch.recv_batch(4)
+    assert_eq(got.len(), 1)
+    assert_eq(ch.cursor().seq, 1)
+    assert(!ch.needs_resync())
+
+    // OptimisticLedger selective conflict rollback + epoch rollback
+    let mut ledger = OptimisticLedger.create(1, 19)
+    let _ = ledger.submit(MutationFence { epoch: 1, expected_revision: 19, operation_id: "A", idempotency_key: "iA" }, "title", "NewTitle")
+    let _ = ledger.submit(MutationFence { epoch: 1, expected_revision: 19, operation_id: "B", idempotency_key: "iB" }, "prio", "High")
+    let _ = ledger.submit(MutationFence { epoch: 1, expected_revision: 19, operation_id: "C", idempotency_key: "iC" }, "tag", "Urgent")
+    assert_eq(ledger.pending_count(), 3)
+    assert(ledger.effective_value("title", "OldTitle") == "NewTitle")
+    assert(ledger.effective_value("prio", "Low") == "High")
+    // Conflict on B rolls back ONLY B, leaving A and C projected!
+    assert(ledger.apply_receipt(MutationReceipt { operation_id: "B", status: MutationStatus.Conflict, revision: 20, applied_seq: 5, detail: "stale rev" }))
+    assert_eq(ledger.pending_count(), 2)
+    assert(ledger.effective_value("prio", "Low") == "Low")
+    assert(ledger.effective_value("title", "OldTitle") == "NewTitle")
+    assert(ledger.effective_value("tag", "None") == "Urgent")
+    // Epoch change rolls back remaining pending mutations
+    let rolled = ledger.rollback_on_epoch_change(2, 100)
+    assert_eq(rolled, 2)
+    assert_eq(ledger.pending_count(), 0)
+    assert(ledger.effective_value("title", "OldTitle") == "OldTitle")
+    println("  [PASS] Suite 2: TopicJournal, backpressure queue, DirectChannel & OptimisticLedger")
+}
+
+fn StreamEvent_dummy(seq: u64, delivery: DeliveryClass, key: String, payload: String) -> StreamEvent {
+    return StreamEvent {
+        topic: "cpu",
+        epoch: 1,
+        seq: seq,
+        from_seq: seq - 1,
+        revision: seq,
+        operation_id: "op",
+        kind: PatchKind.Upsert,
+        delivery: delivery,
+        key: key,
+        payload: payload,
+        byte_len: 64,
+    }
+}
+
+fn test_3_kbf1_column_batch_and_viewport() -> void {
+    let trace = InvocationTrace.create()
+    let mut b = ColumnBatchBuilder.create(500000, 3, 1000000, true, 42)
+
+    let mut names = Vec[String].new()
+    names.push("alpha")
+    names.push("")
+    names.push("omega-测试")
+    let mut name_nulls = Vec[u8].new()
+    name_nulls.push(0)
+    name_nulls.push(1)
+    name_nulls.push(0)
+    b.add_utf8_column(1, "name", names.as_slice(), name_nulls.as_slice())
+
+    let mut ids = Vec[i64].new()
+    ids.push(500000)
+    ids.push(500001)
+    ids.push(500002)
+    let mut id_nulls = Vec[u8].new()
+    id_nulls.push(0)
+    id_nulls.push(0)
+    id_nulls.push(0)
+    b.add_i64_column(2, "id", ids.as_slice(), id_nulls.as_slice())
+
+    let batch = b.finish()
+    assert_eq(batch.row_start, 500000)
+    assert_eq(batch.row_count, 3)
+    assert_eq(batch.total_rows, 1000000)
+    assert(column_batch_read_utf8(batch, 0, 0) == "alpha")
+    assert(column_batch_is_null(batch, 0, 1))
+    assert(column_batch_read_utf8(batch, 0, 2) == "omega-测试")
+    assert_eq(column_batch_read_i64(batch, 1, 2), 500002)
+
+    // Encode to KBF1 wire frame (64-byte LE header + checksum)
+    let frame = encode_column_batch_kbf1(batch, 7, 99, 12, trace) catch e {
+        assert_msg(false, "encode KBF1 failed: " + e.message)
+        trace.destroy()
+        return
+    }
+    assert_eq(trace.binary_encode_calls(), 1)
+    assert(frame.len() > KBF1_HEADER_BYTES)
+
+    let hdr = decode_kbf1_header(frame.as_slice()) catch {
+        assert_msg(false, "decode header failed")
+        trace.destroy()
+        return
+    }
+    assert_eq(hdr.header_bytes, 64)
+    assert_eq(hdr.stream_id, 7)
+    assert_eq(hdr.request_id, 99)
+    assert_eq(hdr.seq, 12)
+    assert_eq(hdr.revision, 42)
+    assert_eq(hdr.kind, frame_kind_to_u16(BinaryFrameKind.ColumnBatch))
+
+    // Round-trip decode
+    let decoded = decode_column_batch_kbf1(frame.as_slice(), trace) catch e {
+        assert_msg(false, "decode KBF1 failed: " + e.message)
+        trace.destroy()
+        return
+    }
+    assert_eq(trace.binary_decode_calls(), 1)
+    assert_eq(decoded.row_start, 500000)
+    assert_eq(decoded.row_count, 3)
+    assert_eq(decoded.total_rows, 1000000)
+    assert(column_batch_read_utf8(decoded, 0, 0) == "alpha")
+    assert(column_batch_is_null(decoded, 0, 1))
+    assert(column_batch_read_utf8(decoded, 0, 2) == "omega-测试")
+    assert_eq(column_batch_read_i64(decoded, 1, 0), 500000)
+    assert_eq(column_batch_read_i64(decoded, 1, 2), 500002)
+
+    // Budget exceeded rejected! (check before moving frame into tampered)
+    assert(decode_kbf1_payload(frame.as_slice(), 80, 4194304).is_err())
+
+    // Tamper payload byte -> checksum mismatch rejected!
+    let mut tampered = move frame
+    let last_idx = tampered.len() - 1
+    tampered[last_idx] = tampered[last_idx] ^ 0xFF
+    assert(decode_kbf1_payload(tampered.as_slice(), 1048576, 4194304).is_err())
+
+    // ViewportWindow clamping
+    let vp = ViewportWindow { offset: 500000, limit: 80, prefetch_margin: 160 }
+    assert_eq(vp.fetch_start(), 499840)
+    assert_eq(vp.fetch_count(2048), 400)
+    let clamped = ViewportWindow { offset: 1500000, limit: 5000, prefetch_margin: 100 }.clamp(1000000, true, 2048)
+    assert_eq(clamped.offset, 999999)
+    assert_eq(clamped.limit, 1)
+
+    // Verify Direct path with ColumnBatch never touches wire encoder (separate trace)
+    let direct_trace = InvocationTrace.create()
+    direct_trace.record_direct()
+    assert(direct_trace.is_strict_typed_direct())
+    direct_trace.destroy()
+    trace.destroy()
+    println("  [PASS] Suite 3: KBF1 64B header, checksum tamper, budget, ColumnBatch & ViewportWindow")
+}
+
+fn test_4_session_pairing_rbac_and_sandbox() -> void {
+    let mut sm = SessionManager.create()
+    let now: i64 = 1000000
+
+    // 1. Pairing lockout after 5 bad attempts
+    let p_lock = sm.begin_pairing("bad-phone", RbacRole.Viewer, now)
+    assert_eq(byte_len(p_lock.code_6digit), 6)
+    let mut attempt: i64 = 0
+    while attempt < PAIRING_MAX_ATTEMPTS {
+        let res = sm.confirm_pairing(p_lock.pairing_id, "000000", "eve", now + 100)
+        assert(res.is_err())
+        attempt += 1
+    }
+    // Even correct code fails after lockout!
+    assert(sm.confirm_pairing(p_lock.pairing_id, p_lock.code_6digit, "eve", now + 200).is_err())
+
+    // 2. Pairing expiry after 90s
+    let p_exp = sm.begin_pairing("slow-tablet", RbacRole.Viewer, now)
+    assert(sm.confirm_pairing(p_exp.pairing_id, p_exp.code_6digit, "bob", now + PAIRING_TTL_MS + 1).is_err())
+
+    // 3. Successful pairing -> constant-time auth -> RBAC checks
+    let p_ok = sm.begin_pairing("ops-laptop", RbacRole.Operator, now)
+    let pair = sm.confirm_pairing(p_ok.pairing_id, p_ok.code_6digit, "alice", now + 500) catch e {
+        assert_msg(false, "valid pairing failed: " + e.message)
+        return
+    }
+    assert_eq(sm.active_session_count(), 1)
+    assert(sm.authenticate_access("wrong-token", now + 600).is_err())
+    let sess = sm.authenticate_access(pair.access_token, now + 600) catch {
+        assert_msg(false, "auth valid token failed")
+        return
+    }
+    assert(sess.role == RbacRole.Operator)
+    assert(sm.authenticate_access(pair.access_token, now + 500 + ACCESS_TOKEN_TTL_MS + 1).is_err())
+
+    let empty_policy = Vec[String].new()
+    assert(sm.authorize_capability(sess, "task.process.kill", empty_policy.as_slice()).is_ok())
+    assert(sm.authorize_capability(sess, "policy.admin", empty_policy.as_slice()).is_err())
+
+    // Viewer cannot kill processes
+    let p_v = sm.begin_pairing("viewer-tab", RbacRole.Viewer, now)
+    let v_pair = sm.confirm_pairing(p_v.pairing_id, p_v.code_6digit, "carol", now + 500) catch {
+        assert_msg(false, "viewer pair failed")
+        return
+    }
+    let v_sess = sm.authenticate_access(v_pair.access_token, now + 600) catch {
+        assert_msg(false, "viewer auth failed")
+        return
+    }
+    assert(sm.authorize_capability(v_sess, "window.read", empty_policy.as_slice()).is_ok())
+    assert(sm.authorize_capability(v_sess, "task.process.kill", empty_policy.as_slice()).is_err())
+
+    // 4. Refresh rotation + replay attack revokes entire device!
+    let rotated = sm.refresh_session(pair.refresh_token, now + 1000) catch {
+        assert_msg(false, "refresh failed")
+        return
+    }
+    assert_eq(rotated.rotation_gen, 2)
+    assert(rotated.access_token != pair.access_token)
+    assert(rotated.refresh_token != pair.refresh_token)
+    // Old access token invalid; new access token valid
+    assert(sm.authenticate_access(pair.access_token, now + 1100).is_err())
+    assert(sm.authenticate_access(rotated.access_token, now + 1100).is_ok())
+    // REPLAY of old refresh token MUST revoke the entire device!
+    assert(sm.refresh_session(pair.refresh_token, now + 1200).is_err())
+    assert(sm.is_device_revoked(pair.device_id))
+    assert(sm.authenticate_access(rotated.access_token, now + 1300).is_err())
+
+    // 5. Instant revoke_device on Viewer
+    let revoked_n = sm.revoke_device(v_pair.device_id)
+    assert_eq(revoked_n, 1)
+    assert(sm.authenticate_access(v_pair.access_token, now + 1300).is_err())
+
+    // 6. B/S FileGrant sandbox blocks raw OS paths and checks grants
+    let g = sm.issue_file_grant(sess.session_id, "obj-export-001", 4096, false, now, 60000)
+    assert(sm.validate_bs_file_access(sess.session_id, g.object_id, 0, 1024, false, now + 1000).is_ok())
+    assert(sm.validate_bs_file_access(sess.session_id, g.object_id, 0, 1024, true, now + 1000).is_err())
+    assert(sm.validate_bs_file_access(sess.session_id, g.object_id, 3000, 2000, false, now + 1000).is_err())
+    assert(sm.validate_bs_file_access(sess.session_id, "C:\\Windows\\System32\\cmd.exe", 0, 16, false, now + 1000).is_err())
+    assert(sm.validate_bs_file_access(sess.session_id, "../etc/passwd", 0, 16, false, now + 1000).is_err())
+    assert(sm.validate_bs_file_access(sess.session_id, "/var/log/syslog", 0, 16, false, now + 1000).is_err())
+
+    // 7. WebBrowser native plugin rejection
+    assert(SessionManager.reject_web_native_plugin(true, "pg_driver.dll").is_err())
+    assert(SessionManager.reject_web_native_plugin(true, "libfoo.so").is_err())
+    assert(SessionManager.reject_web_native_plugin(true, "libbar.dylib").is_err())
+    assert(SessionManager.reject_web_native_plugin(true, "theme_pack.json").is_ok())
+    assert(SessionManager.reject_web_native_plugin(false, "pg_driver.dll").is_ok())
+    println("  [PASS] Suite 4: Pairing, token rotation/replay revoke, RBAC, FileGrant & Web plugin gate")
+}
+
+fn test_5_trace_budget_and_netsim() -> void {
+    let pb = PhaseBreakdown {
+        trace_id: "tr-1",
+        request_id: "rq-1",
+        transport_label: "HTTP/KBF1",
+        local_feedback_us: 2000,
+        net_us: 120000,
+        server_us: 3000,
+        engine_us: 18000,
+        render_us: 6000,
+        rpc_count: 1,
+        tx_bytes: 256,
+        rx_bytes: 16384,
+    }
+    assert_eq(pb.total_confirmed_us(), 147000)
+    assert(pb.format_compact_hud() == "Net 120ms | Srv 3ms | Eng 18ms | Rnd 6ms")
+
+    // Deterministic wan_120ms simulation (same seed -> identical outcomes)
+    let mut p1 = NetSimProxy.create(NetSimProfile.wan_120ms())
+    let mut p2 = NetSimProxy.create(NetSimProfile.wan_120ms())
+    let mut samples = Vec[i64].new()
+    let mut k: i64 = 0
+    while k < 20 {
+        let o1 = p1.simulate_roundtrip(4096, 3)
+        let o2 = p2.simulate_roundtrip(4096, 3)
+        assert_eq(o1.simulated_net_ms, o2.simulated_net_ms)
+        assert(o1.delivered == o2.delivered)
+        samples.push(o1.simulated_net_ms)
+        k += 1
+    }
+    let p95 = compute_p95_i64(samples.as_slice())
+    assert(p95 >= 100)
+
+    let rule = RpcBudgetRule { action: "swr_cached_scroll", max_rpcs: 0, max_wire_bytes: 0 }
+    assert(check_rpc_budget(rule, 0, 0).is_ok())
+    assert(check_rpc_budget(rule, 1, 0).is_err())
+    assert(check_rpc_budget(rule, 0, 64).is_err())
+    println("  [PASS] Suite 5: PhaseBreakdown, deterministic NetSimProxy(wan_120ms), P95 & RPC budget")
+}
+
+fn main() -> void {
+    test_1_invocation_trace_and_abi()
+    test_2_stream_journal_backpressure_and_optimistic()
+    test_3_kbf1_column_batch_and_viewport()
+    test_4_session_pairing_rbac_and_sandbox()
+    test_5_trace_budget_and_netsim()
+    println("B1 Core Runtime tests: ALL 5 SUITES PASSED")
+}

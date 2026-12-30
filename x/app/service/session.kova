@@ -1,0 +1,614 @@
+//! Session, 6-digit DevicePairing, short-lived token + refresh rotation with
+//! replay revocation, instant device revocation, 4-role RBAC, B/S FileGrant
+//! sandbox, and WebBrowser native-plugin rejection (ADR-005).
+package x.app.service.session
+
+import std.collections.{Vec}
+import std.crypto.{ct_eq, sha256_hex}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, to_lower}
+import x.app.plugin.permission.{intersect_scopes}
+import x.app.scope.{AppScopes, ScopeId, ScopeKind}
+import x.app.service.runtime.{ServiceError}
+
+pub const PAIRING_TTL_MS: i64 = 90000
+pub const PAIRING_MAX_ATTEMPTS: i64 = 5
+pub const ACCESS_TOKEN_TTL_MS: i64 = 600000     // 10 minutes
+pub const REFRESH_TOKEN_TTL_MS: i64 = 604800000 // 7 days
+
+pub enum RbacRole {
+    Viewer,
+    Approver,
+    Operator,
+    Admin,
+}
+
+pub enum SessionPhase {
+    Active,
+    Detached,
+    Revoked,
+    Expired,
+    Closing,
+}
+
+pub enum PairingStatus {
+    Pending,
+    Confirmed,
+    Expired,
+    LockedOut,
+    Consumed,
+}
+
+pub fn rbac_role_name(r: RbacRole) -> String {
+    return match r {
+        .Viewer => "Viewer",
+        .Approver => "Approver",
+        .Operator => "Operator",
+        .Admin => "Admin",
+    }
+}
+
+pub fn session_phase_name(p: SessionPhase) -> String {
+    return match p {
+        .Active => "Active",
+        .Detached => "Detached",
+        .Revoked => "Revoked",
+        .Expired => "Expired",
+        .Closing => "Closing",
+    }
+}
+
+pub struct DevicePairing {
+    pub pairing_id: String,
+    pub code_6digit: String,
+    pub device_name: String,
+    pub requested_role: RbacRole,
+    pub status: PairingStatus,
+    pub attempts: i64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+pub struct SessionTokenPair {
+    pub session_id: String,
+    pub device_id: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_expires_ms: i64,
+    pub refresh_expires_ms: i64,
+    pub rotation_gen: u64,
+}
+
+pub struct ServiceSession {
+    pub session_id: String,
+    pub device_id: String,
+    pub principal: String,
+    pub role: RbacRole,
+    pub phase: SessionPhase,
+    pub scope_token: u64, // Internal AppScopes ScopeId.token() ONLY — NEVER used as auth token!
+    pub policy_revision: u64,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub prev_refresh_token: String,
+    pub access_expires_ms: i64,
+    pub refresh_expires_ms: i64,
+    pub rotation_gen: u64,
+}
+
+pub struct FileGrant {
+    pub object_id: String,
+    pub session_id: String,
+    pub allowed_bytes: i64,
+    pub expires_at_ms: i64,
+    pub writable: bool,
+}
+
+fn contains_str(list: []String, target: String) -> bool {
+    let n = list.len()
+    let mut i: i64 = 0
+    while i < n {
+        if list[i] == target {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn format_6digit(val: u64) -> String {
+    let mut rem = val % 1000000
+    let mut digits = Vec[u8].with_capacity(6)
+    let mut k: i64 = 0
+    while k < 6 {
+        digits.push(builtin.lossy_to[u8](48 + (rem % 10)))
+        rem = rem / 10
+        k += 1
+    }
+    let mut b = Buf.with_capacity(6)
+    let mut i: i64 = 5
+    while i >= 0 {
+        let ch = builtin.to[i64](digits[i])
+        b.push_str(byte_slice("0123456789", ch - 48, ch - 47))
+        i -= 1
+    }
+    return b.finish()
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    return x
+}
+
+fn is_raw_os_path(candidate: String) -> bool {
+    let n = byte_len(candidate)
+    if n == 0 {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(candidate, i)
+        // Reject '/', '\', ':', NUL/controls
+        if c == 47 || c == 92 || c == 58 || c < 32 || c == 127 {
+            return true
+        }
+        // Reject ".." path traversal segments
+        if c == 46 && i + 1 < n && byte_at(candidate, i + 1) == 46 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Manages pairing, rotating tokens, instant device revocation, RBAC capability
+/// checks, and B/S FileGrant sandboxing. All collections are flat (zero Vec-in-Vec).
+pub struct SessionManager {
+    pairings: Vec[DevicePairing],
+    sessions: Vec[ServiceSession],
+    revoked_devices: Vec[String],
+    file_grants: Vec[FileGrant],
+    pub policy_rev: u64,
+    next_id: u64,
+    entropy_state: u64,
+}
+
+impl SessionManager {
+    pub fn create() -> SessionManager {
+        return SessionManager {
+            pairings: Vec[DevicePairing].new(),
+            sessions: Vec[ServiceSession].new(),
+            revoked_devices: Vec[String].new(),
+            file_grants: Vec[FileGrant].new(),
+            policy_rev: 1,
+            next_id: 1,
+            entropy_state: 0x9E3779B97F4A7C15,
+        }
+    }
+
+    pub fn active_session_count(self) -> i64 {
+        let mut cnt: i64 = 0
+        let n = self.sessions.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.sessions[i].phase == SessionPhase.Active {
+                cnt += 1
+            }
+            i += 1
+        }
+        return cnt
+    }
+
+    pub fn is_device_revoked(self, device_id: String) -> bool {
+        return contains_str(self.revoked_devices.as_slice(), device_id)
+    }
+
+    /// Canonical 4-role capability template.
+    pub fn role_capabilities(role: RbacRole) -> Vec[String] {
+        let mut caps = Vec[String].new()
+        // All roles get read capabilities.
+        caps.push("read")
+        caps.push("window.read")
+        caps.push("stream.subscribe")
+        caps.push("plugin.read")
+        match role {
+            .Viewer => {},
+            .Approver => {
+                caps.push("approval.decide")
+                caps.push("session.pair")
+                caps.push("task.process.kill")
+                caps.push("query.execute")
+            },
+            .Operator => {
+                caps.push("query.execute")
+                caps.push("query.write")
+                caps.push("task.process.kill")
+                caps.push("task.service.control")
+                caps.push("file.transfer")
+                caps.push("plugin.invoke")
+            },
+            .Admin => {
+                caps.push("query.execute")
+                caps.push("query.write")
+                caps.push("ddl.execute")
+                caps.push("task.process.kill")
+                caps.push("task.service.control")
+                caps.push("file.transfer")
+                caps.push("plugin.invoke")
+                caps.push("plugin.manage")
+                caps.push("approval.decide")
+                caps.push("session.pair")
+                caps.push("device.revoke")
+                caps.push("policy.admin")
+            },
+        }
+        return caps
+    }
+
+    fn mint_token(mut self, label: String, session_id: String, gen: u64) -> String {
+        self.entropy_state = mix_u64(self.entropy_state ^ gen ^ self.next_id.wrapping_mul(0xBF58476D1CE4E5B9))
+        let mut seed = Buf.with_capacity(96)
+        seed.push_str(label)
+        seed.push_str("|")
+        seed.push_str(session_id)
+        seed.push_str("|")
+        seed.push_str(fmt_u64(gen))
+        seed.push_str("|")
+        seed.push_str(fmt_u64(self.entropy_state))
+        let digest = sha256_hex(seed.finish())
+        let mut tok = Buf.with_capacity(48)
+        tok.push_str(label)
+        tok.push_str("_")
+        tok.push_str(byte_slice(digest, 0, 32))
+        return tok.finish()
+    }
+
+    pub fn begin_pairing(
+        mut self,
+        device_name: String,
+        requested_role: RbacRole,
+        now_ms: i64,
+    ) -> DevicePairing {
+        let id_num = self.next_id
+        self.next_id = self.next_id + 1
+        self.entropy_state = mix_u64(self.entropy_state ^ builtin.bitcast[u64](now_ms) ^ id_num)
+        let pairing_id = "pair-" + fmt_u64(id_num)
+        let code = format_6digit(self.entropy_state)
+        let rec = DevicePairing {
+            pairing_id: pairing_id,
+            code_6digit: code,
+            device_name: device_name,
+            requested_role: requested_role,
+            status: PairingStatus.Pending,
+            attempts: 0,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + PAIRING_TTL_MS,
+        }
+        self.pairings.push(rec)
+        return rec
+    }
+
+    pub fn confirm_pairing(
+        mut self,
+        pairing_id: String,
+        code_6digit: String,
+        principal: String,
+        now_ms: i64,
+    ) -> Result[SessionTokenPair, ServiceError] {
+        let n = self.pairings.len()
+        let mut idx: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if self.pairings[i].pairing_id == pairing_id {
+                idx = i
+                break
+            }
+            i += 1
+        }
+        if idx < 0 {
+            return Err(ServiceError.not_found("pairing_id not found"))
+        }
+        let mut p = self.pairings[idx]
+        if p.status == PairingStatus.Consumed {
+            return Err(ServiceError.conflict("pairing code already consumed"))
+        }
+        if p.status == PairingStatus.LockedOut {
+            return Err(ServiceError.permission_denied("pairing locked out after max attempts"))
+        }
+        if now_ms > p.expires_at_ms {
+            p.status = PairingStatus.Expired
+            self.pairings[idx] = p
+            return Err(ServiceError.resource_expired("pairing code expired"))
+        }
+        if p.status != PairingStatus.Pending {
+            return Err(ServiceError.conflict("pairing is not pending"))
+        }
+        if !ct_eq(p.code_6digit, code_6digit) {
+            p.attempts = p.attempts + 1
+            if p.attempts >= PAIRING_MAX_ATTEMPTS {
+                p.status = PairingStatus.LockedOut
+                self.pairings[idx] = p
+                return Err(ServiceError.permission_denied("pairing locked out: too many failed attempts"))
+            }
+            self.pairings[idx] = p
+            return Err(ServiceError.permission_denied("invalid 6-digit pairing code"))
+        }
+        p.status = PairingStatus.Consumed
+        self.pairings[idx] = p
+
+        let id_num = self.next_id
+        self.next_id = self.next_id + 1
+        let session_id = "sess-" + fmt_u64(id_num)
+        let device_id = "dev-" + fmt_u64(id_num)
+        let access_tok = self.mint_token("kva", session_id, 1)
+        let refresh_tok = self.mint_token("kvr", session_id, 1)
+        let access_exp = now_ms + ACCESS_TOKEN_TTL_MS
+        let refresh_exp = now_ms + REFRESH_TOKEN_TTL_MS
+        let scope_tok = id_num << 16
+
+        self.sessions.push(ServiceSession {
+            session_id: session_id,
+            device_id: device_id,
+            principal: principal,
+            role: p.requested_role,
+            phase: SessionPhase.Active,
+            scope_token: scope_tok,
+            policy_revision: self.policy_rev,
+            access_token: access_tok,
+            refresh_token: refresh_tok,
+            prev_refresh_token: "",
+            access_expires_ms: access_exp,
+            refresh_expires_ms: refresh_exp,
+            rotation_gen: 1,
+        })
+        return Ok(SessionTokenPair {
+            session_id: session_id,
+            device_id: device_id,
+            access_token: access_tok,
+            refresh_token: refresh_tok,
+            access_expires_ms: access_exp,
+            refresh_expires_ms: refresh_exp,
+            rotation_gen: 1,
+        })
+    }
+
+    /// Associates an AppScopes ScopeId token (internal lifecycle only, never auth) with a session.
+    pub fn bind_scope_token(mut self, session_id: String, scope_id: ScopeId) -> bool {
+        let n = self.sessions.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.sessions[i].session_id == session_id {
+                self.sessions[i].scope_token = scope_id.token()
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Constant-time access token validation. Always scans all sessions.
+    pub fn authenticate_access(self, bearer_token: String, now_ms: i64) -> Result[ServiceSession, ServiceError] {
+        if byte_len(bearer_token) == 0 {
+            return Err(ServiceError.permission_denied("missing access token"))
+        }
+        let n = self.sessions.len()
+        let mut found_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if ct_eq(self.sessions[i].access_token, bearer_token) {
+                found_idx = i
+            }
+            i += 1
+        }
+        if found_idx < 0 {
+            return Err(ServiceError.permission_denied("invalid access token"))
+        }
+        let s = self.sessions[found_idx]
+        if self.is_device_revoked(s.device_id) || s.phase == SessionPhase.Revoked {
+            return Err(ServiceError.permission_denied("device or session revoked"))
+        }
+        if s.phase != SessionPhase.Active {
+            return Err(ServiceError.permission_denied("session is not active"))
+        }
+        if now_ms > s.access_expires_ms {
+            return Err(ServiceError.resource_expired("access token expired"))
+        }
+        return Ok(s)
+    }
+
+    /// Rotates refresh token. Presenting an already-rotated previous refresh token
+    /// triggers RFC 9700 replay revocation of the entire device!
+    pub fn refresh_session(mut self, refresh_token: String, now_ms: i64) -> Result[SessionTokenPair, ServiceError] {
+        if byte_len(refresh_token) == 0 {
+            return Err(ServiceError.permission_denied("missing refresh token"))
+        }
+        let n = self.sessions.len()
+        let mut replay_idx: i64 = -1
+        let mut active_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if byte_len(self.sessions[i].prev_refresh_token) > 0
+                && ct_eq(self.sessions[i].prev_refresh_token, refresh_token) {
+                replay_idx = i
+            }
+            if ct_eq(self.sessions[i].refresh_token, refresh_token) {
+                active_idx = i
+            }
+            i += 1
+        }
+        if replay_idx >= 0 {
+            let bad_dev = self.sessions[replay_idx].device_id
+            let _ = self.revoke_device(bad_dev)
+            return Err(ServiceError.permission_denied("refresh token replay detected; device revoked"))
+        }
+        if active_idx < 0 {
+            return Err(ServiceError.permission_denied("invalid refresh token"))
+        }
+        let mut s = self.sessions[active_idx]
+        if self.is_device_revoked(s.device_id) || s.phase == SessionPhase.Revoked {
+            return Err(ServiceError.permission_denied("device revoked"))
+        }
+        if now_ms > s.refresh_expires_ms {
+            s.phase = SessionPhase.Expired
+            self.sessions[active_idx] = s
+            return Err(ServiceError.resource_expired("refresh token expired"))
+        }
+        let next_gen = s.rotation_gen + 1
+        let old_refresh = s.refresh_token
+        let new_access = self.mint_token("kva", s.session_id, next_gen)
+        let new_refresh = self.mint_token("kvr", s.session_id, next_gen)
+        let access_exp = now_ms + ACCESS_TOKEN_TTL_MS
+        let refresh_exp = now_ms + REFRESH_TOKEN_TTL_MS
+
+        s.prev_refresh_token = old_refresh
+        s.access_token = new_access
+        s.refresh_token = new_refresh
+        s.access_expires_ms = access_exp
+        s.refresh_expires_ms = refresh_exp
+        s.rotation_gen = next_gen
+        s.policy_revision = self.policy_rev
+        self.sessions[active_idx] = s
+
+        return Ok(SessionTokenPair {
+            session_id: s.session_id,
+            device_id: s.device_id,
+            access_token: new_access,
+            refresh_token: new_refresh,
+            access_expires_ms: access_exp,
+            refresh_expires_ms: refresh_exp,
+            rotation_gen: next_gen,
+        })
+    }
+
+    /// Instantly revokes all sessions belonging to device_id and bumps policy_rev.
+    pub fn revoke_device(mut self, device_id: String) -> i64 {
+        if !self.is_device_revoked(device_id) {
+            self.revoked_devices.push(device_id)
+        }
+        let mut count: i64 = 0
+        let n = self.sessions.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.sessions[i].device_id == device_id && self.sessions[i].phase != SessionPhase.Revoked {
+                self.sessions[i].phase = SessionPhase.Revoked
+                count += 1
+            }
+            i += 1
+        }
+        self.policy_rev = self.policy_rev + 1
+        return count
+    }
+
+    /// Authorizes required_cap against role_capabilities(session.role) intersected with host_policy.
+    pub fn authorize_capability(
+        self,
+        session: ServiceSession,
+        required_cap: String,
+        host_policy: []String,
+    ) -> Result[void, ServiceError] {
+        if self.is_device_revoked(session.device_id) || session.phase != SessionPhase.Active {
+            return Err(ServiceError.permission_denied("session is revoked or inactive"))
+        }
+        let role_caps = SessionManager.role_capabilities(session.role)
+        let effective = if host_policy.len() > 0 {
+            intersect_scopes(role_caps.as_slice(), host_policy)
+        } else {
+            role_caps
+        }
+        if contains_str(effective.as_slice(), required_cap) {
+            return Ok(void)
+        }
+        return Err(ServiceError.permission_denied(
+            "role " + rbac_role_name(session.role) + " lacks capability: " + required_cap
+        ))
+    }
+
+    pub fn issue_file_grant(
+        mut self,
+        session_id: String,
+        object_id: String,
+        allowed_bytes: i64,
+        writable: bool,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> FileGrant {
+        let g = FileGrant {
+            object_id: object_id,
+            session_id: session_id,
+            allowed_bytes: if allowed_bytes > 0 { allowed_bytes } else { 0 },
+            expires_at_ms: now_ms + (if ttl_ms > 0 { ttl_ms } else { 60000 }),
+            writable: writable,
+        }
+        self.file_grants.push(g)
+        return g
+    }
+
+    /// B/S sandbox gate: rejects ANY raw OS path (/, \, .., drive letters, controls)
+    /// and requires a valid, unexpired, byte-bounded FileGrant scoped to session_id.
+    pub fn validate_bs_file_access(
+        self,
+        session_id: String,
+        object_id_or_path: String,
+        offset: i64,
+        length: i64,
+        write_req: bool,
+        now_ms: i64,
+    ) -> Result[void, ServiceError] {
+        if is_raw_os_path(object_id_or_path) {
+            return Err(ServiceError.permission_denied("raw OS file paths are forbidden in B/S mode"))
+        }
+        if offset < 0 || length < 0 {
+            return Err(ServiceError.invalid_argument("negative file range"))
+        }
+        let n = self.file_grants.len()
+        let mut i: i64 = 0
+        while i < n {
+            let g = self.file_grants[i]
+            if g.session_id == session_id && g.object_id == object_id_or_path {
+                if now_ms > g.expires_at_ms {
+                    return Err(ServiceError.resource_expired("FileGrant expired"))
+                }
+                if write_req && !g.writable {
+                    return Err(ServiceError.permission_denied("FileGrant is read-only"))
+                }
+                if offset + length > g.allowed_bytes {
+                    return Err(ServiceError.budget_exceeded("requested range exceeds FileGrant byte limit"))
+                }
+                return Ok(void)
+            }
+            i += 1
+        }
+        return Err(ServiceError.permission_denied("no matching FileGrant for object_id"))
+    }
+
+    /// Rejects native shared-library plugins when targeting WebBrowser.
+    pub fn reject_web_native_plugin(target_is_web: bool, artifact_name: String) -> Result[void, ServiceError] {
+        if !target_is_web {
+            return Ok(void)
+        }
+        let lower = to_lower(artifact_name)
+        if ends_with(lower, ".dll")
+            || ends_with(lower, ".so")
+            || ends_with(lower, ".dylib")
+            || ends_with(lower, ".node")
+            || ends_with(lower, ".exe") {
+            return Err(ServiceError.permission_denied(
+                "WebNativeLoaderForbidden: cannot load native binary on WebBrowser: " + artifact_name
+            ))
+        }
+        return Ok(void)
+    }
+
+    /// Returns a human-readable snapshot of active session count & policy revision.
+    pub fn status_summary(self) -> String {
+        let mut b = Buf.with_capacity(64)
+        b.push_str("active=")
+        b.push_str(fmt_i64(self.active_session_count()))
+        b.push_str(" revoked_devs=")
+        b.push_str(fmt_i64(self.revoked_devices.len()))
+        b.push_str(" policy_rev=")
+        b.push_str(fmt_u64(self.policy_rev))
+        return b.finish()
+    }
+}

@@ -1,0 +1,406 @@
+//! Pure-Kova test suite for B2: SwrDataWindowStore, browser_adapt, remote_cast (KRTE1),
+//! TraceBreakdown HUD, wasm_chunks (ADR-010), and chunk_loader.
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+import x.tooling.wasm_chunks.{
+    CHUNK_BOOT_MAX_BYTES, CHUNK_BOOT_PLUS_GLUE_MAX_BYTES, CHUNK_LAZY_MAX_BYTES, ChunkDepEdge,
+    LoadPriority, WASM_CHUNKS_FORMAT, WasmChunkManifest, WasmChunkSpec,
+    build_immutable_chunk_filename, encode_chunk_manifest_json, topo_sort_chunks,
+    validate_chunk_manifest,
+}
+import x.ui.android_tape.{KRT_FLAG_DARK_MODE, KrtEncoder, decode_krt1_summary}
+import x.ui.browser_adapt.{
+    ADAPT_KEY_F, ADAPT_KEY_K, ADAPT_MOD_ALT, ADAPT_MOD_CTRL, ADAPT_VKEY_F5, ADAPT_VKEY_LEFT,
+    ADAPT_VKEY_TAB, FloatingPortalHost, HybridInputBoundary, InputIslandKind, KeymapProfile,
+    ShortcutPolicy, WindowIntent, WindowPresentation, evaluate_shortcut, profile_shortcut_label,
+}
+import x.ui.chunk_loader.{ChunkLoadState, ChunkLoaderState}
+import x.ui.onboarding.flow.{TraceBreakdown, format_trace_breakdown_compact, paint_trace_breakdown_badge}
+import x.ui.paint.{Painter}
+import x.ui.remote_cast.{
+    KRTE1_HEADER_BYTES, KRTE1_MAGIC, DamageRect, KrteHeader, RedactionMaskRect, RemoteAssetCache,
+    RemoteFrameKind, RemoteInputLease, RemoteResourceKind, apply_redaction_masks_to_krt1,
+    decode_krte1_envelope, encode_krte1_envelope, should_force_keyframe,
+}
+import x.ui.shadcn.theme.{ShadcnTheme}
+import x.ui.surfaces.data_window_store.{
+    SwrBudgetConfig, SwrDataWindowStore, SwrPagePayload, WindowCacheStatus,
+}
+
+fn make_page(start: i64, count: i64, total: i64, rev: u64, prefix: String) -> SwrPagePayload {
+    let mut cells: Vec[String] = Vec.new()
+    let mut nulls: Vec[u8] = Vec.new()
+    let mut r: i64 = 0
+    while r < count {
+        let row_id = start + r
+        cells.push(prefix + "_r" + fmt_i64(row_id))
+        if row_id % 5 == 0 {
+            cells.push("")
+            nulls.push(0)
+            nulls.push(1)
+        } else {
+            cells.push("v" + fmt_i64(row_id))
+            nulls.push(0)
+            nulls.push(0)
+        }
+        r = r + 1
+    }
+    return SwrPagePayload {
+        row_start: start,
+        row_count: count,
+        col_count: 2,
+        total_rows: total,
+        total_known: true,
+        revision: rev,
+        cells: move cells,
+        null_flags: move nulls,
+    }
+}
+
+@test("SwrDataWindowStore flash-free revalidate, 0-RPC cached scroll, prefetch, and scope invalidate")
+fn test_swr_data_window_store() -> void {
+    let budget = SwrBudgetConfig {
+        max_cached_rows: 512,
+        max_cached_bytes: 4194304,
+        page_size: 256,
+        prefetch_margin: 128,
+    }
+    let mut store = SwrDataWindowStore.create("sess1|users|v1", budget)
+
+    // Initial miss triggers RPC.
+    let p0 = store.plan_scroll_fetch(0, 40)
+    assert(p0.status == WindowCacheStatus.Miss && p0.needs_rpc && !p0.is_prefetch)
+
+    let ok = store.commit_window(0, move make_page(0, 512, 1000, 1, "old"), 0, 40)
+    assert(ok && store.active_row_count() == 512)
+
+    // Cached scroll comfortably inside [0, 512) triggers 0 RPC.
+    let hit = store.plan_scroll_fetch(160, 40)
+    assert(hit.status == WindowCacheStatus.Hit && !hit.needs_rpc && !hit.is_prefetch)
+    let (is_n, val0) = store.read_cell(160, 0)
+    assert(!is_n && val0 == "old_r160")
+    let (is_null5, _) = store.read_cell(5, 1)
+    assert(is_null5)
+
+    // Scrolling near forward prefetch_margin triggers background prefetch.
+    let pf = store.plan_scroll_fetch(420, 40)
+    assert(pf.status == WindowCacheStatus.Hit && pf.needs_rpc && pf.is_prefetch && pf.fetch_offset == 512)
+
+    // Begin background revalidation: old active rows MUST remain readable (0 white flash!).
+    let gen = store.begin_revalidate(2)
+    assert(store.revalidating && store.stats.white_flash_frames == 0)
+    let stale = store.plan_scroll_fetch(160, 40)
+    assert(stale.status == WindowCacheStatus.Stale && !stale.needs_rpc)
+    let (still_ok, still_old) = store.read_cell(160, 0)
+    assert(!still_ok && still_old == "old_r160")
+
+    // Commit partial page that doesn't yet cover visible range -> still shows old rows!
+    let swapped1 = store.commit_window(gen, move make_page(0, 64, 1000, 2, "new"), 160, 40)
+    assert(!swapped1 && store.revalidating)
+    let (_, still_old2) = store.read_cell(160, 0)
+    assert(still_old2 == "old_r160")
+
+    // Commit covering page -> atomic swap completes cleanly.
+    let swapped2 = store.commit_window(gen, move make_page(64, 200, 1000, 2, "new"), 160, 40)
+    assert(swapped2 && !store.revalidating && store.stats.atomic_swaps == 1)
+    assert(store.active_revision == 2 && store.stats.white_flash_frames == 0)
+    let (_, fresh) = store.read_cell(160, 0)
+    assert(fresh == "new_r160")
+
+    // Scope change hard-clears cache.
+    store.invalidate_for_scope_change("sess1|orders|v1")
+    assert(store.active_row_count() == 0 && !store.has_row(160))
+}
+
+@test("browser_adapt Desktop vs BrowserSafe keymap, FloatingPortalHost, and HybridInputBoundary IME")
+fn test_browser_adapt() -> void {
+    // Desktop claims F5 / Ctrl+Tab / Alt+Left.
+    let d_f5 = evaluate_shortcut(KeymapProfile.Desktop, ADAPT_VKEY_F5, 0, false, false)
+    assert(d_f5.policy == ShortcutPolicy.Application && d_f5.prevent_default && d_f5.capability == "nav.refresh")
+
+    // BrowserSafe leaves host-reserved shortcuts to the browser.
+    let b_f5 = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_VKEY_F5, 0, false, false)
+    assert(b_f5.policy == ShortcutPolicy.HostReserved && !b_f5.prevent_default && b_f5.fallback_hint == "Alt+Shift+R")
+    let b_tab = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_VKEY_TAB, ADAPT_MOD_CTRL, false, false)
+    assert(b_tab.policy == ShortcutPolicy.HostReserved && !b_tab.prevent_default && b_tab.fallback_hint == "Alt+]")
+    let b_back = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_VKEY_LEFT, ADAPT_MOD_ALT, false, false)
+    assert(b_back.policy == ShortcutPolicy.HostReserved && !b_back.prevent_default)
+
+    // ContextOnly honors in_editor_ctx.
+    let b_f_out = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_KEY_F, ADAPT_MOD_CTRL, false, false)
+    assert(b_f_out.policy == ShortcutPolicy.ContextOnly && !b_f_out.prevent_default)
+    let b_f_in = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_KEY_F, ADAPT_MOD_CTRL, false, true)
+    assert(b_f_in.policy == ShortcutPolicy.ContextOnly && b_f_in.prevent_default)
+    let b_k = evaluate_shortcut(KeymapProfile.BrowserSafe, ADAPT_KEY_K, ADAPT_MOD_CTRL, false, false)
+    assert(b_k.policy == ShortcutPolicy.ContextOnly && b_k.fallback_hint == "Ctrl+Shift+K")
+
+    // Active IME composition suppresses all shortcuts.
+    let ime_d = evaluate_shortcut(KeymapProfile.Desktop, ADAPT_VKEY_F5, 0, true, true)
+    assert(ime_d.policy == ShortcutPolicy.Disabled && !ime_d.prevent_default)
+    assert(profile_shortcut_label(KeymapProfile.BrowserSafe, "nav.refresh") == "Alt+Shift+R")
+
+    // FloatingPortalHost fallback on WebBrowser.
+    let mut host = FloatingPortalHost.create(1280.0, 720.0)
+    assert(FloatingPortalHost.resolve_presentation(false, false, WindowIntent.Detach) == WindowPresentation.NativeOwned)
+    assert(FloatingPortalHost.resolve_presentation(true, false, WindowIntent.Detach) == WindowPresentation.FloatingPortal)
+    assert(FloatingPortalHost.resolve_presentation(true, true, WindowIntent.Detach) == WindowPresentation.MobileSheet)
+    let pres = host.open_or_focus(10, "SQL Inspector", 420.0, 300.0, true, false)
+    assert(pres == WindowPresentation.FloatingPortal && host.active_count() == 1)
+    assert(host.drag_move(10, -9999.0, 9999.0))
+    let Some(pane) = host.get_pane(10) else { assert(false); return }
+    assert(pane.x == 0.0 && pane.y == 420.0)
+    assert(host.resize(10, 500.0, 320.0))
+    assert(host.set_minimized(10, true))
+    assert(host.dock_close(10) && host.active_count() == 0)
+
+    // HybridInputBoundary CJK IME: preedit = 0 network sync, compositionend = 1 sync + dedup.
+    let mut input = HybridInputBoundary.create(77, InputIslandKind.Text)
+    assert(!input.requires_native_dom_island())
+    let pw = HybridInputBoundary.create(78, InputIslandKind.Password)
+    assert(pw.requires_native_dom_island())
+    let fg = input.focus()
+    assert(input.on_composition_start(fg))
+    assert(input.on_composition_update(fg, "ni"))
+    assert(input.on_composition_update(fg, "nihao"))
+    assert(input.network_sync_count == 0)
+    assert(input.on_composition_end(fg, "你好"))
+    assert(input.network_sync_count == 1 && input.committed_text == "你好")
+    assert(!input.on_composition_end(fg, "你好"))
+    assert(input.duplicate_commits_blocked == 1 && input.network_sync_count == 1)
+}
+
+@test("remote_cast KRTE1 envelope preserving KRT1, 8B asset ACK cache, delta savings, redaction, and lease")
+fn test_remote_cast() -> void {
+    // Build a realistic multi-row keyframe KRT1 tape.
+    let mut kf_enc = KrtEncoder.new()
+    kf_enc.begin_frame(1280.0, 720.0, 1.0, KRT_FLAG_DARK_MODE, 0x09090BFF)
+    let mut row: i32 = 0
+    while row < 25 {
+        let y = builtin.lossy_to[f32](row * 24 + 40)
+        kf_enc.draw_rect(12.0, y, 1256.0, 22.0, 0x18181BFF, 0.0, false)
+        kf_enc.draw_text(24.0, y + 15.0, 600.0, 13.0, 0xFAFAFAFF, 400, 0, "SELECT * FROM bench_events WHERE id = 500000")
+        row = row + 1
+    }
+    let masks: [1]RedactionMaskRect = [RedactionMaskRect { x: 20, y: 40, w: 180, h: 24, label: "SECRET" }]
+    assert(apply_redaction_masks_to_krt1(mut kf_enc, masks[0..1]) == 1)
+    let kf_tape = kf_enc.finish()
+    let kf_sum = decode_krt1_summary(kf_tape.as_slice())
+    assert(kf_sum.valid && kf_sum.op_count == 53)
+
+    // 8B content-addressed asset ACK cache -> 0 B duplicate resend!
+    let mut cache = RemoteAssetCache.create(1024 * 1024)
+    let asset: [6]u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]
+    let (r1, wire1) = cache.prepare_send(RemoteResourceKind.Image, asset[0..6])
+    assert(wire1 == 6)
+    assert(cache.ack_resource(r1.short_id))
+    let (r2, wire2) = cache.prepare_send(RemoteResourceKind.Image, asset[0..6])
+    assert(r1.short_id == r2.short_id && wire2 == 0 && cache.duplicate_bytes_saved == 6)
+
+    let kf_hdr = KrteHeader {
+        surface_id: 42,
+        generation: 1,
+        frame_id: 1,
+        base_frame_id: 0,
+        resource_epoch: 9001,
+        kind: RemoteFrameKind.KeyFrame,
+        damage_count: 0,
+        resource_ref_count: 1,
+        tape_bytes: builtin.lossy_to[u32](kf_tape.len()),
+    }
+    let refs: [1]RemoteResourceRef = [r1]
+    let empty_dmg: [0]DamageRect = []
+    let Ok(kf_wire) = encode_krte1_envelope(kf_hdr, empty_dmg[0..0], refs[0..1], kf_tape.as_slice()) else {
+        assert(false)
+        return
+    }
+    let Ok((dh, dd, dr, dt)) = decode_krte1_envelope(kf_wire.as_slice()) else {
+        assert(false)
+        return
+    }
+    assert(KRTE1_HEADER_BYTES == 48 && KRTE1_MAGIC == 0x4554524B)
+    assert(dh.surface_id == 42 && dh.resource_epoch == 9001 && dr.len() == 1 && dd.len() == 0)
+    assert(decode_krt1_summary(dt.as_slice()).valid)
+
+    // DeltaFrame for single-row update achieves >= 80% byte reduction!
+    let small_dmg: [1]DamageRect = [DamageRect { x: 12, y: 88, w: 400, h: 24 }]
+    assert(!should_force_keyframe(1280, 720, small_dmg[0..1], false, false))
+    let big_dmg: [1]DamageRect = [DamageRect { x: 0, y: 0, w: 1280, h: 400 }]
+    assert(should_force_keyframe(1280, 720, big_dmg[0..1], false, false))
+
+    let mut df_enc = KrtEncoder.new()
+    df_enc.begin_frame(1280.0, 720.0, 1.0, KRT_FLAG_DARK_MODE, 0x09090BFF)
+    df_enc.draw_rect(12.0, 88.0, 400.0, 24.0, 0x27272AFF, 0.0, false)
+    let df_tape = df_enc.finish()
+    let df_hdr = KrteHeader {
+        surface_id: 42,
+        generation: 1,
+        frame_id: 2,
+        base_frame_id: 1,
+        resource_epoch: 9001,
+        kind: RemoteFrameKind.DeltaFrame,
+        damage_count: 1,
+        resource_ref_count: 0,
+        tape_bytes: builtin.lossy_to[u32](df_tape.len()),
+    }
+    let no_refs: [0]RemoteResourceRef = []
+    let Ok(df_wire) = encode_krte1_envelope(df_hdr, small_dmg[0..1], no_refs[0..0], df_tape.as_slice()) else {
+        assert(false)
+        return
+    }
+    assert(df_wire.len() * 5 <= kf_wire.len()) // >= 80% savings
+
+    // RemoteInputLease: unauthorized blocked, revoke releases all held keys (0 stuck keys!).
+    let mut lease = RemoteInputLease.create(1)
+    assert(!lease.accept_key_event("s1", 100, 1, 65, true))
+    lease.grant("s1", 100)
+    assert(!lease.accept_key_event("s2", 100, 1, 65, true))
+    assert(lease.accept_key_event("s1", 100, 1, 17, true)) // Ctrl down
+    assert(lease.accept_key_event("s1", 100, 2, 65, true)) // A down
+    assert(lease.accept_pointer_button("s1", 100, 3, 0, true))
+    assert(lease.held_key_count() == 2 && lease.held_button_count() == 1)
+    let released = lease.revoke_and_release_all()
+    assert(released.len() == 2 && lease.held_key_count() == 0 && lease.held_button_count() == 0 && !lease.active)
+
+    cache.clear_on_revoke()
+    assert(cache.used_bytes == 0)
+}
+
+@test("TraceBreakdown additive HUD paints cleanly onto Painter")
+fn test_trace_breakdown_hud() -> void {
+    let tb = TraceBreakdown {
+        transport_label: "HTTP/KBF1",
+        local_feedback_ms: 2,
+        net_ms: 120,
+        server_ms: 3,
+        engine_ms: 18,
+        render_ms: 6,
+        rpc_count: 1,
+        tx_bytes: 128,
+        rx_bytes: 4096,
+        pending_ops: 1,
+    }
+    let s = format_trace_breakdown_compact(tb)
+    assert(byte_len(s) > 20)
+    let mut p = Painter.create(1440.0, 900.0) catch { assert(false); return }
+    let t = ShadcnTheme.from_dark(true)
+    let w = paint_trace_breakdown_badge(mut p, t, 1412.0, 16.0, tb, 1.0)
+    assert(w > 120.0)
+}
+
+@test("wasm_chunks ADR-010 budget gates, cycle detection, topo sort, JSON, and chunk_loader state machine")
+fn test_wasm_chunks_and_loader() -> void {
+    let sample_wasm: [8]u8 = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    let (fname, hex64) = build_immutable_chunk_filename("boot-core", sample_wasm[0..8])
+    assert(byte_len(hex64) == 64 && byte_len(fname) == 27)
+
+    let mut chunks: Vec[WasmChunkSpec] = Vec.new()
+    chunks.push(WasmChunkSpec {
+        id: "boot-core",
+        file_name: fname,
+        url: "/assets/chunks/" + fname,
+        sha256_hex: hex64,
+        sri_integrity: "sha256-" + hex64,
+        raw_bytes: 400000,
+        compressed_bytes: 200000,
+        priority: LoadPriority.Boot,
+        route_slot: "",
+    })
+    chunks.push(WasmChunkSpec {
+        id: "chunk-er",
+        file_name: "chunk-er.abc.wasm",
+        url: "/assets/chunks/chunk-er.abc.wasm",
+        sha256_hex: hex64,
+        sri_integrity: "sha256-" + hex64,
+        raw_bytes: 220000,
+        compressed_bytes: 120000,
+        priority: LoadPriority.IdlePrefetch,
+        route_slot: "er",
+    })
+    let mut deps: Vec[ChunkDepEdge] = Vec.new()
+    deps.push(ChunkDepEdge { chunk_id: "chunk-er", depends_on_id: "boot-core" })
+
+    let manifest = WasmChunkManifest {
+        format: WASM_CHUNKS_FORMAT,
+        app_id: "kova-dbx",
+        glue_compressed_bytes: 24000,
+        chunks: move chunks,
+        deps: move deps,
+    }
+    let errs = validate_chunk_manifest(manifest)
+    assert(errs.len() == 0)
+    let Ok(order) = topo_sort_chunks(manifest) else { assert(false); return }
+    assert(order.len() == 2 && order[0] == "boot-core" && order[1] == "chunk-er")
+    let json = encode_chunk_manifest_json(manifest)
+    assert(byte_len(json) > 80)
+
+    // Budget violation check (boot > 250 KiB, lazy > 150 KiB, boot+glue > 550 KiB).
+    let mut bad_chunks: Vec[WasmChunkSpec] = Vec.new()
+    bad_chunks.push(WasmChunkSpec {
+        id: "boot-big",
+        file_name: "b.wasm",
+        url: "/b.wasm",
+        sha256_hex: hex64,
+        sri_integrity: "",
+        raw_bytes: 900000,
+        compressed_bytes: CHUNK_BOOT_MAX_BYTES + 1,
+        priority: LoadPriority.Boot,
+        route_slot: "",
+    })
+    bad_chunks.push(WasmChunkSpec {
+        id: "lazy-big",
+        file_name: "l.wasm",
+        url: "/l.wasm",
+        sha256_hex: hex64,
+        sri_integrity: "",
+        raw_bytes: 500000,
+        compressed_bytes: CHUNK_LAZY_MAX_BYTES + 1,
+        priority: LoadPriority.OnDemand,
+        route_slot: "chart",
+    })
+    let mut bad_deps: Vec[ChunkDepEdge] = Vec.new()
+    bad_deps.push(ChunkDepEdge { chunk_id: "boot-big", depends_on_id: "lazy-big" })
+    bad_deps.push(ChunkDepEdge { chunk_id: "lazy-big", depends_on_id: "boot-big" })
+    let bad_manifest = WasmChunkManifest {
+        format: WASM_CHUNKS_FORMAT,
+        app_id: "kova-bad",
+        glue_compressed_bytes: CHUNK_BOOT_PLUS_GLUE_MAX_BYTES,
+        chunks: move bad_chunks,
+        deps: move bad_deps,
+    }
+    let bad_errs = validate_chunk_manifest(bad_manifest)
+    assert(bad_errs.len() >= 4)
+    let cyc = topo_sort_chunks(bad_manifest)
+    match cyc {
+        Ok(_) => { assert(false) }
+        Err(e) => { assert(e.code == "cycle_detected") }
+    }
+
+    // chunk_loader state machine: route map, idle queue, dedup, backoff.
+    let mut loader = ChunkLoaderState.create()
+    loader.register_chunk("chunk-er", "er", "/assets/chunks/er.wasm", hex64, 1)
+    loader.register_chunk("chunk-charts", "chart", "/assets/chunks/charts.wasm", hex64, 2)
+    let Some(r_id) = loader.chunk_for_route("er") else { assert(false); return }
+    assert(r_id == "chunk-er")
+    assert(loader.request_chunk("chunk-charts", 1000))
+    assert(!loader.request_chunk("chunk-charts", 1001))
+    assert(loader.dedup_hits == 1 && loader.fetch_starts == 1)
+    assert(loader.state_of("chunk-charts") == ChunkLoadState.Loading)
+    let b1 = loader.mark_failed("chunk-charts", 1000, 250)
+    assert(b1 == 250 && loader.state_of("chunk-charts") == ChunkLoadState.Failed)
+    assert(!loader.request_chunk("chunk-charts", 1100))
+    assert(loader.request_chunk("chunk-charts", 1300))
+    assert(loader.mark_ready("chunk-charts"))
+    assert(loader.state_of("chunk-charts") == ChunkLoadState.Ready)
+    assert(!loader.request_chunk("chunk-charts", 2000))
+
+    let Some(pref) = loader.pop_next_idle_prefetch() else { assert(false); return }
+    assert(pref == "chunk-er" && loader.state_of("chunk-er") == ChunkLoadState.Prefetching)
+    let empty_idle = loader.pop_next_idle_prefetch()
+    match empty_idle {
+        Some(_) => { assert(false) }
+        None => {}
+    }
+}

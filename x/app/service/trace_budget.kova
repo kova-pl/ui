@@ -1,0 +1,229 @@
+//! Full-chain trace breakdown, deterministic weak-network simulator (NetSimProxy),
+//! P95 latency helper, and RPC call/byte budget gates (ADR-008).
+package x.app.service.trace_budget
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import x.app.service.runtime.{ServiceError}
+
+pub struct PhaseBreakdown {
+    pub trace_id: String,
+    pub request_id: String,
+    pub transport_label: String, // "Direct" | "HTTP/KBF1" | "SSE" | "WS"
+    pub local_feedback_us: u64,
+    pub net_us: u64,
+    pub server_us: u64,
+    pub engine_us: u64,
+    pub render_us: u64,
+    pub rpc_count: u32,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+impl PhaseBreakdown {
+    pub fn total_confirmed_us(self) -> u64 {
+        return self.net_us + self.server_us + self.engine_us + self.render_us
+    }
+
+    /// Compact HUD line: "Net 120ms | Srv 3ms | Eng 18ms | Rnd 6ms"
+    pub fn format_compact_hud(self) -> String {
+        let mut b = Buf.with_capacity(64)
+        b.push_str("Net ")
+        b.push_str(fmt_u64(self.net_us / 1000))
+        b.push_str("ms | Srv ")
+        b.push_str(fmt_u64(self.server_us / 1000))
+        b.push_str("ms | Eng ")
+        b.push_str(fmt_u64(self.engine_us / 1000))
+        b.push_str("ms | Rnd ")
+        b.push_str(fmt_u64(self.render_us / 1000))
+        b.push_str("ms")
+        return b.finish()
+    }
+}
+
+pub struct NetSimProfile {
+    pub name: String,
+    pub rtt_ms: i64,
+    pub drop_pct: i64,
+    pub jitter_ms: i64,
+    pub seed: u64,
+}
+
+impl NetSimProfile {
+    pub fn direct() -> NetSimProfile {
+        return NetSimProfile {
+            name: "direct",
+            rtt_ms: 0,
+            drop_pct: 0,
+            jitter_ms: 0,
+            seed: 0x1020304050607080,
+        }
+    }
+
+    pub fn lan() -> NetSimProfile {
+        return NetSimProfile {
+            name: "lan",
+            rtt_ms: 10,
+            drop_pct: 0,
+            jitter_ms: 2,
+            seed: 0x2233445566778899,
+        }
+    }
+
+    pub fn wan_120ms() -> NetSimProfile {
+        return NetSimProfile {
+            name: "wan_120ms",
+            rtt_ms: 120,
+            drop_pct: 2,
+            jitter_ms: 15,
+            seed: 0xCAFEBABE12345678,
+        }
+    }
+
+    pub fn mobile_250ms() -> NetSimProfile {
+        return NetSimProfile {
+            name: "mobile_250ms",
+            rtt_ms: 250,
+            drop_pct: 5,
+            jitter_ms: 40,
+            seed: 0xDEADBEEF87654321,
+        }
+    }
+}
+
+pub struct NetSimOutcome {
+    pub delivered: bool,
+    pub retries: i64,
+    pub simulated_net_ms: i64,
+}
+
+/// Deterministic xorshift64 weak-network simulator (zero sleep, reproducible in CI).
+pub struct NetSimProxy {
+    pub profile: NetSimProfile,
+    rng_state: u64,
+    pub sent: u64,
+    pub dropped: u64,
+    pub total_net_ms: u64,
+}
+
+impl NetSimProxy {
+    pub fn create(profile: NetSimProfile) -> NetSimProxy {
+        let seed = if profile.seed != 0 { profile.seed } else { 0x9E3779B97F4A7C15 }
+        return NetSimProxy {
+            profile: profile,
+            rng_state: seed,
+            sent: 0,
+            dropped: 0,
+            total_net_ms: 0,
+        }
+    }
+
+    fn next_u64(mut self) -> u64 {
+        let mut x = self.rng_state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.rng_state = x
+        return x
+    }
+
+    pub fn simulate_roundtrip(mut self, payload_bytes: i64, max_retries: i64) -> NetSimOutcome {
+        let safe_retries = if max_retries >= 0 { max_retries } else { 0 }
+        let mut total_ms: i64 = 0
+        let mut attempt: i64 = 0
+        // Minor serialization delay model for large payloads on constrained links (~1ms per 64KiB when rtt > 0)
+        let size_ms: i64 = if self.profile.rtt_ms > 0 && payload_bytes > 0 {
+            payload_bytes / 65536
+        } else {
+            0
+        }
+
+        while attempt <= safe_retries {
+            self.sent = self.sent + 1
+            let r_drop = builtin.bitcast[i64](self.next_u64() % 100)
+            let r_jit = self.next_u64()
+            let jitter: i64 = if self.profile.jitter_ms > 0 {
+                let span = self.profile.jitter_ms * 2 + 1
+                builtin.bitcast[i64](r_jit % builtin.bitcast[u64](span)) - self.profile.jitter_ms
+            } else {
+                0
+            }
+            let mut hop_ms = self.profile.rtt_ms + jitter + size_ms
+            if hop_ms < 0 { hop_ms = 0 }
+            total_ms = total_ms + hop_ms
+
+            if self.profile.drop_pct > 0 && r_drop < self.profile.drop_pct {
+                self.dropped = self.dropped + 1
+                attempt += 1
+                continue
+            }
+            self.total_net_ms = self.total_net_ms + builtin.bitcast[u64](total_ms)
+            return NetSimOutcome {
+                delivered: true,
+                retries: attempt,
+                simulated_net_ms: total_ms,
+            }
+        }
+        self.total_net_ms = self.total_net_ms + builtin.bitcast[u64](total_ms)
+        return NetSimOutcome {
+            delivered: false,
+            retries: safe_retries,
+            simulated_net_ms: total_ms,
+        }
+    }
+}
+
+pub struct RpcBudgetRule {
+    pub action: String,
+    pub max_rpcs: i64,
+    pub max_wire_bytes: i64,
+}
+
+pub fn check_rpc_budget(
+    rule: RpcBudgetRule,
+    actual_rpcs: i64,
+    actual_wire_bytes: i64,
+) -> Result[void, ServiceError] {
+    if rule.max_rpcs >= 0 && actual_rpcs > rule.max_rpcs {
+        return Err(ServiceError.budget_exceeded(
+            "RPC count budget exceeded for " + rule.action + ": got " + fmt_i64(actual_rpcs) + ", max " + fmt_i64(rule.max_rpcs)
+        ))
+    }
+    if rule.max_wire_bytes >= 0 && actual_wire_bytes > rule.max_wire_bytes {
+        return Err(ServiceError.budget_exceeded(
+            "wire byte budget exceeded for " + rule.action + ": got " + fmt_i64(actual_wire_bytes) + ", max " + fmt_i64(rule.max_wire_bytes)
+        ))
+    }
+    return Ok(void)
+}
+
+/// Computes nearest-rank P95 over an i64 sample slice without mutating the caller's slice.
+pub fn compute_p95_i64(samples: []i64) -> i64 {
+    let n = samples.len()
+    if n == 0 {
+        return 0
+    }
+    let mut sorted = Vec[i64].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        sorted.push(samples[i])
+        i += 1
+    }
+    // Insertion sort (deterministic, zero recursion, zero extra allocation).
+    let mut a: i64 = 1
+    while a < n {
+        let key = sorted[a]
+        let mut b = a - 1
+        while b >= 0 && sorted[b] > key {
+            sorted[b + 1] = sorted[b]
+            b -= 1
+        }
+        sorted[b + 1] = key
+        a += 1
+    }
+    // Nearest-rank index: ceil(0.95 * n) - 1 = (95 * n + 99) / 100 - 1
+    let mut idx = (95 * n + 99) / 100 - 1
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return sorted[idx]
+}

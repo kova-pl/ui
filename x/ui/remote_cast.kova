@@ -1,0 +1,597 @@
+//! KRTE1 outer envelope for remote vector UI casting (ADR-007).
+//!
+//! Keeps base `x.ui.android_tape` (`KRT1`) ABI 100% untouched. Adds:
+//! - 48-byte `KRTE1` outer envelope header + payload directory
+//! - 8-byte content-addressed asset ACK cache (0 B duplicate resends)
+//! - `DamageRect` delta decision helper (>= 50% area forces KeyFrame)
+//! - Pre-transmit redaction mask overlay onto `KrtEncoder`
+//! - Exclusive `RemoteInputLease` with guaranteed 0 stuck keys on revoke
+
+package x.ui.remote_cast
+
+import std.collections.{Vec}
+import x.ui.android_tape.{KrtEncoder}
+
+pub const KRTE1_MAGIC: u32 = 0x4554524B
+pub const KRTE1_VERSION: u16 = 1
+pub const KRTE1_HEADER_BYTES: i64 = 48
+const KRTE1_DIR_BYTES: i64 = 12
+const KRTE1_DAMAGE_BYTES: i64 = 16
+const KRTE1_REF_BYTES: i64 = 36
+
+pub enum RemoteFrameKind { KeyFrame, DeltaFrame, ResourceOnly, Reset }
+pub enum RemoteResourceKind { Image, FontSubset, GlyphAtlas, RasterTile }
+pub enum TextPrecisionMode { HostFont, PositionedGlyph, RasterTextRun }
+
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub struct RedactionMaskRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub label: String,
+}
+
+pub struct RemoteResourceRef {
+    pub short_id: u64,
+    pub content_hash_hi: u64,
+    pub content_hash_lo: u64,
+    pub kind: RemoteResourceKind,
+    pub byte_size: u64,
+}
+
+pub struct KrteHeader {
+    pub surface_id: u64,
+    pub generation: u64,
+    pub frame_id: u64,
+    pub base_frame_id: u64,
+    pub resource_epoch: u64,
+    pub kind: RemoteFrameKind,
+    pub damage_count: u32,
+    pub resource_ref_count: u32,
+    pub tape_bytes: u32,
+}
+
+struct RemoteAssetEntry {
+    short_id: u64,
+    content_hash_hi: u64,
+    content_hash_lo: u64,
+    kind: RemoteResourceKind,
+    byte_size: u64,
+    acked: bool,
+}
+
+/// Content-addressed 8-byte asset ACK cache: already-ACKed asset -> 0 bytes resent!
+pub struct RemoteAssetCache {
+    entries: Vec[RemoteAssetEntry],
+    pub budget_bytes: u64,
+    pub used_bytes: u64 = 0,
+    pub total_bytes_sent: u64 = 0,
+    pub duplicate_bytes_saved: u64 = 0,
+}
+
+fn push_u16_le(mut buf: Vec[u8], v: u16) -> void {
+    buf.push(builtin.lossy_to[u8](v & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+}
+
+fn push_u32_le(mut buf: Vec[u8], v: u32) -> void {
+    buf.push(builtin.lossy_to[u8](v & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+fn push_i32_le(mut buf: Vec[u8], v: i32) -> void {
+    push_u32_le(mut buf, builtin.bitcast[u32](v))
+}
+
+fn push_u64_le(mut buf: Vec[u8], v: u64) -> void {
+    push_u32_le(mut buf, builtin.truncate[u32](v))
+    push_u32_le(mut buf, builtin.truncate[u32](v >> 32))
+}
+
+fn read_u16_le(bytes: []u8, pos: i64) -> u16 {
+    let b0 = builtin.to[u16](bytes[pos])
+    let b1 = builtin.to[u16](bytes[pos + 1])
+    return b0 | (b1 << 8)
+}
+
+fn read_u32_le(bytes: []u8, pos: i64) -> u32 {
+    let b0 = builtin.to[u32](bytes[pos])
+    let b1 = builtin.to[u32](bytes[pos + 1])
+    let b2 = builtin.to[u32](bytes[pos + 2])
+    let b3 = builtin.to[u32](bytes[pos + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_i32_le(bytes: []u8, pos: i64) -> i32 {
+    return builtin.bitcast[i32](read_u32_le(bytes, pos))
+}
+
+fn read_u64_le(bytes: []u8, pos: i64) -> u64 {
+    let lo = builtin.to[u64](read_u32_le(bytes, pos))
+    let hi = builtin.to[u64](read_u32_le(bytes, pos + 4))
+    return lo | (hi << 32)
+}
+
+fn frame_kind_to_u16(k: RemoteFrameKind) -> u16 {
+    match k {
+        RemoteFrameKind.KeyFrame => { return 0 }
+        RemoteFrameKind.DeltaFrame => { return 1 }
+        RemoteFrameKind.ResourceOnly => { return 2 }
+        RemoteFrameKind.Reset => { return 3 }
+    }
+}
+
+fn u16_to_frame_kind(v: u16) -> Option[RemoteFrameKind] {
+    if v == 0 { return Some(RemoteFrameKind.KeyFrame) }
+    if v == 1 { return Some(RemoteFrameKind.DeltaFrame) }
+    if v == 2 { return Some(RemoteFrameKind.ResourceOnly) }
+    if v == 3 { return Some(RemoteFrameKind.Reset) }
+    return None
+}
+
+fn res_kind_to_u32(k: RemoteResourceKind) -> u32 {
+    match k {
+        RemoteResourceKind.Image => { return 0 }
+        RemoteResourceKind.FontSubset => { return 1 }
+        RemoteResourceKind.GlyphAtlas => { return 2 }
+        RemoteResourceKind.RasterTile => { return 3 }
+    }
+}
+
+fn u32_to_res_kind(v: u32) -> Option[RemoteResourceKind] {
+    if v == 0 { return Some(RemoteResourceKind.Image) }
+    if v == 1 { return Some(RemoteResourceKind.FontSubset) }
+    if v == 2 { return Some(RemoteResourceKind.GlyphAtlas) }
+    if v == 3 { return Some(RemoteResourceKind.RasterTile) }
+    return None
+}
+
+fn fnv1a_64_seeded(data: []u8, seed: u64, prime: u64) -> u64 {
+    let mut h: u64 = seed
+    let mut i: i64 = 0
+    while i < data.len() {
+        h = (h ^ builtin.to[u64](data[i])).wrapping_mul(prime)
+        i = i + 1
+    }
+    return h
+}
+
+impl RemoteAssetCache {
+    pub fn create(budget_bytes: u64) -> RemoteAssetCache {
+        return RemoteAssetCache {
+            entries: Vec.new(),
+            budget_bytes: budget_bytes,
+        }
+    }
+
+    /// Computes `(short_id, content_hash_hi, content_hash_lo)` using dual 64-bit hashes.
+    pub fn content_short_id(data: []u8) -> (u64, u64, u64) {
+        let hi = fnv1a_64_seeded(data, 0xcbf29ce484222325, 0x00000100000001b3)
+        let lo = fnv1a_64_seeded(data, 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9)
+        let short_id = hi ^ ((lo << 17) | (lo >> 47))
+        return (short_id, hi, lo)
+    }
+
+    /// Returns `(RemoteResourceRef, wire_bytes_to_send)`.
+    /// Already-ACKed content-identical asset returns `0` wire bytes!
+    pub fn prepare_send(mut self, kind: RemoteResourceKind, data: []u8) -> (RemoteResourceRef, i64) {
+        let (short_id, hash_hi, hash_lo) = RemoteAssetCache.content_short_id(data)
+        let byte_size = builtin.lossy_to[u64](data.len())
+        let ref_item = RemoteResourceRef {
+            short_id: short_id,
+            content_hash_hi: hash_hi,
+            content_hash_lo: hash_lo,
+            kind: kind,
+            byte_size: byte_size,
+        }
+
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries[i]
+            if e.short_id == short_id && e.content_hash_hi == hash_hi && e.content_hash_lo == hash_lo {
+                if e.acked {
+                    self.duplicate_bytes_saved = self.duplicate_bytes_saved + byte_size
+                    return (ref_item, 0)
+                }
+                self.total_bytes_sent = self.total_bytes_sent + byte_size
+                return (ref_item, data.len())
+            }
+            i = i + 1
+        }
+
+        // Evict oldest entries if over budget.
+        while self.budget_bytes > 0 && self.used_bytes + byte_size > self.budget_bytes && self.entries.len() > 0 {
+            let old_sz = self.entries[0].byte_size
+            let last = self.entries.len() - 1
+            let mut j: i64 = 0
+            while j < last {
+                self.entries[j] = self.entries[j + 1]
+                j = j + 1
+            }
+            let _ = self.entries.pop()
+            self.used_bytes = if self.used_bytes > old_sz { self.used_bytes - old_sz } else { 0 }
+        }
+
+        self.entries.push(RemoteAssetEntry {
+            short_id: short_id,
+            content_hash_hi: hash_hi,
+            content_hash_lo: hash_lo,
+            kind: kind,
+            byte_size: byte_size,
+            acked: false,
+        })
+        self.used_bytes = self.used_bytes + byte_size
+        self.total_bytes_sent = self.total_bytes_sent + byte_size
+        return (ref_item, data.len())
+    }
+
+    pub fn ack_resource(mut self, short_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let mut e = self.entries[i]
+            if e.short_id == short_id {
+                e.acked = true
+                self.entries[i] = e
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn evict_resource(mut self, short_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].short_id == short_id {
+                let sz = self.entries[i].byte_size
+                let last = self.entries.len() - 1
+                if i != last {
+                    self.entries[i] = self.entries[last]
+                }
+                let _ = self.entries.pop()
+                self.used_bytes = if self.used_bytes > sz { self.used_bytes - sz } else { 0 }
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn clear_on_revoke(mut self) -> void {
+        self.entries.clear()
+        self.used_bytes = 0
+    }
+}
+
+/// Returns true if a full KeyFrame must be emitted instead of a DeltaFrame.
+/// Forces KeyFrame when generation changed, base frame missing, or damage area > 50%.
+pub fn should_force_keyframe(
+    surface_w: i32,
+    surface_h: i32,
+    damages: []DamageRect,
+    generation_changed: bool,
+    base_missing: bool,
+) -> bool {
+    if generation_changed || base_missing { return true }
+    let w64 = builtin.to[i64](surface_w)
+    let h64 = builtin.to[i64](surface_h)
+    if w64 <= 0 || h64 <= 0 { return true }
+    let total_area = w64 * h64
+    let mut damaged_area: i64 = 0
+    let mut i: i64 = 0
+    while i < damages.len() {
+        let d = damages[i]
+        if d.w > 0 && d.h > 0 {
+            damaged_area = damaged_area + builtin.to[i64](d.w) * builtin.to[i64](d.h)
+        }
+        i = i + 1
+    }
+    return damaged_area * 2 > total_area
+}
+
+/// Draws opaque dark redaction cover rects + subtle border + lock badge BEFORE wire transmit.
+pub fn apply_redaction_masks_to_krt1(mut enc: KrtEncoder, masks: []RedactionMaskRect) -> i64 {
+    let mut applied: i64 = 0
+    let mut i: i64 = 0
+    while i < masks.len() {
+        let m = masks[i]
+        if m.w > 0 && m.h > 0 {
+            let fx = builtin.lossy_to[f32](m.x)
+            let fy = builtin.lossy_to[f32](m.y)
+            let fw = builtin.lossy_to[f32](m.w)
+            let fh = builtin.lossy_to[f32](m.h)
+            enc.draw_rect(fx, fy, fw, fh, 0x09090BFF, 0.0, false)
+            enc.draw_rect(fx, fy, fw, fh, 0x3F3F46FF, 1.0, true)
+            let badge = if m.label != "" { m.label } else { "REDACTED" }
+            enc.draw_text(fx + 8.0, fy + fh * 0.5 + 4.0, fw - 16.0, 11.0, 0xA1A1AAFF, 600, 0, badge)
+            applied = applied + 1
+        }
+        i = i + 1
+    }
+    return applied
+}
+
+pub fn encode_krte1_envelope(
+    hdr: KrteHeader,
+    damages: []DamageRect,
+    refs: []RemoteResourceRef,
+    krt1_tape: []u8,
+) -> Result[Vec[u8], String] {
+    let dc = damages.len()
+    let rc = refs.len()
+    let tc = krt1_tape.len()
+    let total = KRTE1_HEADER_BYTES + KRTE1_DIR_BYTES + dc * KRTE1_DAMAGE_BYTES + rc * KRTE1_REF_BYTES + tc
+    let mut buf: Vec[u8] = Vec.with_capacity(total)
+
+    // 48-byte fixed KRTE1 header
+    push_u32_le(mut buf, KRTE1_MAGIC)
+    push_u16_le(mut buf, KRTE1_VERSION)
+    push_u16_le(mut buf, frame_kind_to_u16(hdr.kind))
+    push_u64_le(mut buf, hdr.surface_id)
+    push_u64_le(mut buf, hdr.generation)
+    push_u64_le(mut buf, hdr.frame_id)
+    push_u64_le(mut buf, hdr.base_frame_id)
+    push_u64_le(mut buf, hdr.resource_epoch)
+
+    // 12-byte section directory
+    push_u32_le(mut buf, builtin.lossy_to[u32](dc))
+    push_u32_le(mut buf, builtin.lossy_to[u32](rc))
+    push_u32_le(mut buf, builtin.lossy_to[u32](tc))
+
+    let mut i: i64 = 0
+    while i < dc {
+        let d = damages[i]
+        push_i32_le(mut buf, d.x)
+        push_i32_le(mut buf, d.y)
+        push_i32_le(mut buf, d.w)
+        push_i32_le(mut buf, d.h)
+        i = i + 1
+    }
+
+    let mut j: i64 = 0
+    while j < rc {
+        let r = refs[j]
+        push_u64_le(mut buf, r.short_id)
+        push_u64_le(mut buf, r.content_hash_hi)
+        push_u64_le(mut buf, r.content_hash_lo)
+        push_u32_le(mut buf, res_kind_to_u32(r.kind))
+        push_u64_le(mut buf, r.byte_size)
+        j = j + 1
+    }
+
+    let mut k: i64 = 0
+    while k < tc {
+        buf.push(krt1_tape[k])
+        k = k + 1
+    }
+    return Ok(move buf)
+}
+
+pub fn decode_krte1_envelope(
+    bytes: []u8,
+) -> Result[(KrteHeader, Vec[DamageRect], Vec[RemoteResourceRef], Vec[u8]), String] {
+    if bytes.len() < KRTE1_HEADER_BYTES + KRTE1_DIR_BYTES {
+        return Err("krte1_truncated_header")
+    }
+    let magic = read_u32_le(bytes, 0)
+    if magic != KRTE1_MAGIC {
+        return Err("krte1_bad_magic")
+    }
+    let version = read_u16_le(bytes, 4)
+    if version != KRTE1_VERSION {
+        return Err("krte1_bad_version")
+    }
+    let Some(kind) = u16_to_frame_kind(read_u16_le(bytes, 6)) else {
+        return Err("krte1_bad_kind")
+    }
+    let surface_id = read_u64_le(bytes, 8)
+    let generation = read_u64_le(bytes, 16)
+    let frame_id = read_u64_le(bytes, 24)
+    let base_frame_id = read_u64_le(bytes, 32)
+    let resource_epoch = read_u64_le(bytes, 40)
+
+    let damage_count = read_u32_le(bytes, 48)
+    let ref_count = read_u32_le(bytes, 52)
+    let tape_bytes = read_u32_le(bytes, 56)
+
+    let dc = builtin.to[i64](damage_count)
+    let rc = builtin.to[i64](ref_count)
+    let tc = builtin.to[i64](tape_bytes)
+    let expected = KRTE1_HEADER_BYTES + KRTE1_DIR_BYTES + dc * KRTE1_DAMAGE_BYTES + rc * KRTE1_REF_BYTES + tc
+    if expected != bytes.len() {
+        return Err("krte1_length_mismatch")
+    }
+
+    let mut pos: i64 = KRTE1_HEADER_BYTES + KRTE1_DIR_BYTES
+    let mut damages: Vec[DamageRect] = Vec.new()
+    let mut i: i64 = 0
+    while i < dc {
+        damages.push(DamageRect {
+            x: read_i32_le(bytes, pos),
+            y: read_i32_le(bytes, pos + 4),
+            w: read_i32_le(bytes, pos + 8),
+            h: read_i32_le(bytes, pos + 12),
+        })
+        pos = pos + KRTE1_DAMAGE_BYTES
+        i = i + 1
+    }
+
+    let mut refs: Vec[RemoteResourceRef] = Vec.new()
+    let mut j: i64 = 0
+    while j < rc {
+        let short_id = read_u64_le(bytes, pos)
+        let hash_hi = read_u64_le(bytes, pos + 8)
+        let hash_lo = read_u64_le(bytes, pos + 16)
+        let Some(rk) = u32_to_res_kind(read_u32_le(bytes, pos + 24)) else {
+            return Err("krte1_bad_resource_kind")
+        }
+        let byte_size = read_u64_le(bytes, pos + 28)
+        refs.push(RemoteResourceRef {
+            short_id: short_id,
+            content_hash_hi: hash_hi,
+            content_hash_lo: hash_lo,
+            kind: rk,
+            byte_size: byte_size,
+        })
+        pos = pos + KRTE1_REF_BYTES
+        j = j + 1
+    }
+
+    let mut tape: Vec[u8] = Vec.new()
+    let mut k: i64 = 0
+    while k < tc {
+        tape.push(bytes[pos + k])
+        k = k + 1
+    }
+
+    let hdr = KrteHeader {
+        surface_id: surface_id,
+        generation: generation,
+        frame_id: frame_id,
+        base_frame_id: base_frame_id,
+        resource_epoch: resource_epoch,
+        kind: kind,
+        damage_count: damage_count,
+        resource_ref_count: ref_count,
+        tape_bytes: tape_bytes,
+    }
+    return Ok((hdr, move damages, move refs, move tape))
+}
+
+/// Exclusive RemoteInputLease — default view-only; revoke/disconnect auto-releases
+/// ALL held keys & pointer buttons (guaranteed 0 stuck keys!).
+pub struct RemoteInputLease {
+    pub lease_id: u64 = 0,
+    pub holder_session_id: String = "",
+    pub active: bool = false,
+    pub surface_generation: u64 = 0,
+    pub last_input_seq: u64 = 0,
+    held_keys: Vec[u32],
+    held_buttons: Vec[u32],
+}
+
+fn vec_contains_u32(items: []u32, v: u32) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == v { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn vec_remove_u32(mut items: Vec[u32], v: u32) -> void {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == v {
+            let last = items.len() - 1
+            if i != last {
+                items[i] = items[last]
+            }
+            let _ = items.pop()
+            return
+        }
+        i = i + 1
+    }
+}
+
+impl RemoteInputLease {
+    pub fn create(surface_generation: u64) -> RemoteInputLease {
+        return RemoteInputLease {
+            surface_generation: surface_generation,
+            held_keys: Vec.new(),
+            held_buttons: Vec.new(),
+        }
+    }
+
+    pub fn grant(mut self, session_id: String, lease_id: u64) -> void {
+        self.holder_session_id = session_id
+        self.lease_id = lease_id
+        self.active = true
+        self.last_input_seq = 0
+        self.held_keys.clear()
+        self.held_buttons.clear()
+    }
+
+    pub fn accept_key_event(
+        mut self,
+        session_id: String,
+        lease_id: u64,
+        seq: u64,
+        vkey: u32,
+        is_down: bool,
+    ) -> bool {
+        if !self.active || self.lease_id != lease_id || self.holder_session_id != session_id {
+            return false
+        }
+        if seq <= self.last_input_seq && self.last_input_seq > 0 {
+            return false
+        }
+        self.last_input_seq = seq
+        if is_down {
+            if !vec_contains_u32(self.held_keys.as_slice(), vkey) {
+                self.held_keys.push(vkey)
+            }
+        } else {
+            vec_remove_u32(mut self.held_keys, vkey)
+        }
+        return true
+    }
+
+    pub fn accept_pointer_button(
+        mut self,
+        session_id: String,
+        lease_id: u64,
+        seq: u64,
+        btn: u32,
+        is_down: bool,
+    ) -> bool {
+        if !self.active || self.lease_id != lease_id || self.holder_session_id != session_id {
+            return false
+        }
+        if seq <= self.last_input_seq && self.last_input_seq > 0 {
+            return false
+        }
+        self.last_input_seq = seq
+        if is_down {
+            if !vec_contains_u32(self.held_buttons.as_slice(), btn) {
+                self.held_buttons.push(btn)
+            }
+        } else {
+            vec_remove_u32(mut self.held_buttons, btn)
+        }
+        return true
+    }
+
+    /// Revokes lease and returns synthetic key-up vkeys while clearing ALL held keys & buttons.
+    pub fn revoke_and_release_all(mut self) -> Vec[u32] {
+        let mut released: Vec[u32] = Vec.new()
+        let mut i: i64 = 0
+        while i < self.held_keys.len() {
+            released.push(self.held_keys[i])
+            i = i + 1
+        }
+        self.held_keys.clear()
+        self.held_buttons.clear()
+        self.active = false
+        self.holder_session_id = ""
+        self.lease_id = 0
+        return released
+    }
+
+    pub fn held_key_count(self) -> i64 {
+        return self.held_keys.len()
+    }
+
+    pub fn held_button_count(self) -> i64 {
+        return self.held_buttons.len()
+    }
+}

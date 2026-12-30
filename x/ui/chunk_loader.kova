@@ -1,0 +1,209 @@
+//! Event-driven Wasm chunk loader state machine (ADR-010).
+//!
+//! Pure Kova (zero nested Vecs, zero native imports, zero polling timers / 0% idle CPU).
+//! Supports in-flight request deduplication, route-slot mapping, idle prefetch queue,
+//! and capped exponential retry backoff.
+
+package x.ui.chunk_loader
+
+import std.collections.{Vec}
+
+pub const CHUNK_RETRY_MAX_BACKOFF_MS: i64 = 30000
+
+pub enum ChunkLoadState { NotLoaded, Prefetching, Loading, Ready, Failed }
+
+pub struct ChunkEntry {
+    pub id: String,
+    pub route_slot: String,
+    pub url: String,
+    pub sha256_hex: String,
+    pub priority: i32,
+    pub state: ChunkLoadState,
+    pub retry_count: i32 = 0,
+    pub next_retry_ms: i64 = 0,
+    pub inflight_ticket: u64 = 0,
+}
+
+pub struct ChunkLoaderState {
+    entries: Vec[ChunkEntry],
+    idle_queue: Vec[String],
+    pub dedup_hits: u64 = 0,
+    pub fetch_starts: u64 = 0,
+    next_ticket: u64 = 1,
+}
+
+fn find_entry_idx(entries: []ChunkEntry, id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < entries.len() {
+        if entries[i].id == id { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+impl ChunkLoaderState {
+    pub fn create() -> ChunkLoaderState {
+        return ChunkLoaderState {
+            entries: Vec.new(),
+            idle_queue: Vec.new(),
+        }
+    }
+
+    pub fn register_chunk(
+        mut self,
+        id: String,
+        route_slot: String,
+        url: String,
+        sha256_hex: String,
+        priority: i32,
+    ) -> void {
+        let existing = find_entry_idx(self.entries.as_slice(), id)
+        if existing >= 0 {
+            let mut e = self.entries[existing]
+            e.route_slot = route_slot
+            e.url = url
+            e.sha256_hex = sha256_hex
+            e.priority = priority
+            self.entries[existing] = e
+            return
+        }
+        self.entries.push(ChunkEntry {
+            id: id,
+            route_slot: route_slot,
+            url: url,
+            sha256_hex: sha256_hex,
+            priority: priority,
+            state: ChunkLoadState.NotLoaded,
+        })
+        if priority == 1 {
+            self.idle_queue.push(id)
+        }
+    }
+
+    pub fn chunk_for_route(self, route_slot: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].route_slot == route_slot && route_slot != "" {
+                return Some(self.entries[i].id)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// Requests a chunk on demand:
+    /// - Already `Loading` or `Prefetching`: deduplicates (`dedup_hits += 1`, returns `false`).
+    /// - Already `Ready`: returns `false`.
+    /// - `Failed` before `next_retry_ms`: returns `false`.
+    /// - Otherwise transitions to `Loading` (`fetch_starts += 1`, returns `true`).
+    pub fn request_chunk(mut self, id: String, now_ms: i64) -> bool {
+        let idx = find_entry_idx(self.entries.as_slice(), id)
+        if idx < 0 { return false }
+        let mut e = self.entries[idx]
+        match e.state {
+            ChunkLoadState.Ready => {
+                return false
+            }
+            ChunkLoadState.Loading => {
+                self.dedup_hits = self.dedup_hits + 1
+                return false
+            }
+            ChunkLoadState.Prefetching => {
+                e.state = ChunkLoadState.Loading
+                self.entries[idx] = e
+                self.dedup_hits = self.dedup_hits + 1
+                return false
+            }
+            ChunkLoadState.Failed => {
+                if now_ms < e.next_retry_ms {
+                    return false
+                }
+            }
+            ChunkLoadState.NotLoaded => {}
+        }
+        e.state = ChunkLoadState.Loading
+        e.inflight_ticket = self.next_ticket
+        self.next_ticket = self.next_ticket + 1
+        self.entries[idx] = e
+        self.fetch_starts = self.fetch_starts + 1
+        return true
+    }
+
+    /// Pops the next queued idle-prefetch chunk ID (event-driven only; empty = 0 idle work).
+    pub fn pop_next_idle_prefetch(mut self) -> Option[String] {
+        while self.idle_queue.len() > 0 {
+            let id = self.idle_queue[0]
+            let last = self.idle_queue.len() - 1
+            let mut i: i64 = 0
+            while i < last {
+                self.idle_queue[i] = self.idle_queue[i + 1]
+                i = i + 1
+            }
+            let _ = self.idle_queue.pop()
+
+            let idx = find_entry_idx(self.entries.as_slice(), id)
+            if idx >= 0 {
+                let mut e = self.entries[idx]
+                match e.state {
+                    ChunkLoadState.NotLoaded => {
+                        e.state = ChunkLoadState.Prefetching
+                        e.inflight_ticket = self.next_ticket
+                        self.next_ticket = self.next_ticket + 1
+                        self.entries[idx] = e
+                        self.fetch_starts = self.fetch_starts + 1
+                        return Some(id)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return None
+    }
+
+    pub fn mark_ready(mut self, id: String) -> bool {
+        let idx = find_entry_idx(self.entries.as_slice(), id)
+        if idx < 0 { return false }
+        let mut e = self.entries[idx]
+        e.state = ChunkLoadState.Ready
+        e.retry_count = 0
+        e.next_retry_ms = 0
+        e.inflight_ticket = 0
+        self.entries[idx] = e
+        return true
+    }
+
+    /// Marks chunk failed and computes exponential backoff delay capped at 30,000 ms.
+    pub fn mark_failed(mut self, id: String, now_ms: i64, base_backoff_ms: i64) -> i64 {
+        let idx = find_entry_idx(self.entries.as_slice(), id)
+        if idx < 0 { return 0 }
+        let mut e = self.entries[idx]
+        let base = if base_backoff_ms > 0 { base_backoff_ms } else { 250 }
+        let max_shift: i32 = 10
+        let shift: i32 = if e.retry_count > max_shift { max_shift } else { e.retry_count }
+        let mut delay: i64 = base
+        let mut s: i32 = 0
+        while s < shift {
+            if delay >= CHUNK_RETRY_MAX_BACKOFF_MS {
+                delay = CHUNK_RETRY_MAX_BACKOFF_MS
+                break
+            }
+            delay = delay * 2
+            s = s + 1
+        }
+        if delay > CHUNK_RETRY_MAX_BACKOFF_MS {
+            delay = CHUNK_RETRY_MAX_BACKOFF_MS
+        }
+        e.state = ChunkLoadState.Failed
+        e.retry_count = e.retry_count + 1
+        e.next_retry_ms = now_ms + delay
+        e.inflight_ticket = 0
+        self.entries[idx] = e
+        return delay
+    }
+
+    pub fn state_of(self, id: String) -> ChunkLoadState {
+        let idx = find_entry_idx(self.entries.as_slice(), id)
+        if idx < 0 { return ChunkLoadState.NotLoaded }
+        return self.entries[idx].state
+    }
+}

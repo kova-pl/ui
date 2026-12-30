@@ -1,0 +1,771 @@
+//! KBF1 64-byte Little-Endian Binary Frame codec + flat ColumnBatch (zero Vec-in-Vec)
+//! + ViewportWindow clamping (ADR-003). Direct calls pass ColumnBatch by value with
+//! zero wire serialization; B/S endpoints invoke encode_column_batch_kbf1 / decode_column_batch_kbf1.
+package x.app.service.binary_frame
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.app.service.runtime.{InvocationTrace, ServiceError}
+
+pub const KBF1_MAGIC: u32 = 0x3146424B // "KBF1" in Little Endian
+pub const KBF1_VERSION: u16 = 1
+pub const KBF1_HEADER_BYTES: i64 = 64
+pub const KBF1_DEFAULT_MAX_WIRE_BYTES: i64 = 1048576 // 1 MiB
+pub const KBF1_DEFAULT_MAX_RAW_BYTES: i64 = 4194304  // 4 MiB
+pub const KBF1_DEFAULT_MAX_WINDOW_ROWS: i64 = 2048
+
+pub enum BinaryFrameKind {
+    ColumnBatch,
+    LogChunk,
+    FileChunk,
+    SnapshotChunk,
+    ResourceChunk,
+    RenderTape,
+}
+
+pub enum CompressionCodec {
+    None,
+    Deflate,
+    Zstd,
+}
+
+pub fn frame_kind_to_u16(k: BinaryFrameKind) -> u16 {
+    return match k {
+        .ColumnBatch => 0,
+        .LogChunk => 1,
+        .FileChunk => 2,
+        .SnapshotChunk => 3,
+        .ResourceChunk => 4,
+        .RenderTape => 5,
+    }
+}
+
+pub fn codec_to_u16(c: CompressionCodec) -> u16 {
+    return match c {
+        .None => 0,
+        .Deflate => 1,
+        .Zstd => 2,
+    }
+}
+
+pub struct BinaryFrameHeader {
+    pub version: u16 = 1,
+    pub flags: u16 = 0,
+    pub kind: u16 = 0,
+    pub codec: u16 = 0,
+    pub header_bytes: u32 = 64,
+    pub payload_bytes: u32 = 0,
+    pub raw_bytes: u32 = 0,
+    pub stream_id: u64 = 0,
+    pub request_id: u64 = 0,
+    pub seq: u64 = 0,
+    pub revision: u64 = 0,
+    pub checksum: u32 = 0,
+}
+
+pub enum ColumnEncoding {
+    I64,
+    F64,
+    BoolBitmap,
+    Utf8,
+    DictionaryUtf8,
+    Timestamp,
+    DecimalText,
+    Binary,
+}
+
+fn col_encoding_to_u32(e: ColumnEncoding) -> u32 {
+    return match e {
+        .I64 => 0,
+        .F64 => 1,
+        .BoolBitmap => 2,
+        .Utf8 => 3,
+        .DictionaryUtf8 => 4,
+        .Timestamp => 5,
+        .DecimalText => 6,
+        .Binary => 7,
+    }
+}
+
+fn col_encoding_from_u32(v: u32) -> Result[ColumnEncoding, ServiceError] {
+    return match v {
+        0 => Ok(ColumnEncoding.I64),
+        1 => Ok(ColumnEncoding.F64),
+        2 => Ok(ColumnEncoding.BoolBitmap),
+        3 => Ok(ColumnEncoding.Utf8),
+        4 => Ok(ColumnEncoding.DictionaryUtf8),
+        5 => Ok(ColumnEncoding.Timestamp),
+        6 => Ok(ColumnEncoding.DecimalText),
+        7 => Ok(ColumnEncoding.Binary),
+        _ => Err(ServiceError.invalid_argument("unknown ColumnEncoding tag")),
+    }
+}
+
+pub struct ColumnSlice {
+    pub column_id: u32,
+    pub name: String,
+    pub encoding: ColumnEncoding,
+    pub null_offset: u32,
+    pub null_bytes: u32,
+    pub offsets_offset: u32,
+    pub offsets_bytes: u32,
+    pub data_offset: u32,
+    pub data_bytes: u32,
+}
+
+/// Flat columnar batch — ZERO Vec-in-Vec! All cell bytes live in single contiguous `storage: Vec[u8]`.
+pub struct ColumnBatch {
+    pub row_start: i64,
+    pub row_count: i64,
+    pub total_rows: i64,
+    pub total_known: bool,
+    pub revision: u64,
+    pub columns: Vec[ColumnSlice],
+    pub storage: Vec[u8],
+}
+
+pub struct ViewportWindow {
+    pub offset: i64,
+    pub limit: i64,
+    pub prefetch_margin: i64,
+}
+
+impl ViewportWindow {
+    pub fn fetch_start(self) -> i64 {
+        let start = self.offset - (if self.prefetch_margin > 0 { self.prefetch_margin } else { 0 })
+        return if start > 0 { start } else { 0 }
+    }
+
+    pub fn fetch_count(self, max_window_rows: i64) -> i64 {
+        let cap = if max_window_rows > 0 { max_window_rows } else { KBF1_DEFAULT_MAX_WINDOW_ROWS }
+        let safe_limit = if self.limit > 0 { self.limit } else { 0 }
+        let safe_margin = if self.prefetch_margin > 0 { self.prefetch_margin } else { 0 }
+        let lead = self.offset - self.fetch_start()
+        let desired = lead + safe_limit + safe_margin
+        return if desired > cap { cap } else { desired }
+    }
+
+    pub fn clamp(self, total_rows: i64, total_known: bool, max_window_rows: i64) -> ViewportWindow {
+        let cap = if max_window_rows > 0 { max_window_rows } else { KBF1_DEFAULT_MAX_WINDOW_ROWS }
+        let mut off = if self.offset > 0 { self.offset } else { 0 }
+        let mut lim = if self.limit > 0 { self.limit } else { 0 }
+        let margin = if self.prefetch_margin > 0 { self.prefetch_margin } else { 0 }
+        if lim > cap {
+            lim = cap
+        }
+        if total_known {
+            if total_rows <= 0 {
+                off = 0
+                lim = 0
+            } else {
+                if off >= total_rows {
+                    off = total_rows - 1
+                }
+                if off + lim > total_rows {
+                    lim = total_rows - off
+                }
+            }
+        }
+        return ViewportWindow {
+            offset: off,
+            limit: lim,
+            prefetch_margin: margin,
+        }
+    }
+}
+
+// --- Little-endian binary helpers ---
+
+fn push_u8(mut buf: Vec[u8], v: u8) -> void {
+    buf.push(v)
+}
+
+fn push_u16_le(mut buf: Vec[u8], v: u16) -> void {
+    buf.push(builtin.lossy_to[u8](v & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+}
+
+fn push_u32_le(mut buf: Vec[u8], v: u32) -> void {
+    buf.push(builtin.lossy_to[u8](v & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    buf.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+fn push_u64_le(mut buf: Vec[u8], v: u64) -> void {
+    push_u32_le(mut buf, builtin.truncate[u32](v))
+    push_u32_le(mut buf, builtin.truncate[u32](v >> 32))
+}
+
+fn push_i64_le(mut buf: Vec[u8], v: i64) -> void {
+    push_u64_le(mut buf, builtin.bitcast[u64](v))
+}
+
+fn read_u16_le(input: []u8, pos: i64) -> u16 {
+    let b0 = builtin.to[u16](input[pos])
+    let b1 = builtin.to[u16](input[pos + 1])
+    return b0 | (b1 << 8)
+}
+
+fn read_u32_le(input: []u8, pos: i64) -> u32 {
+    let b0 = builtin.to[u32](input[pos])
+    let b1 = builtin.to[u32](input[pos + 1])
+    let b2 = builtin.to[u32](input[pos + 2])
+    let b3 = builtin.to[u32](input[pos + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_u64_le(input: []u8, pos: i64) -> u64 {
+    let lo = builtin.to[u64](read_u32_le(input, pos))
+    let hi = builtin.to[u64](read_u32_le(input, pos + 4))
+    return lo | (hi << 32)
+}
+
+fn read_i64_le(input: []u8, pos: i64) -> i64 {
+    return builtin.bitcast[i64](read_u64_le(input, pos))
+}
+
+fn push_str_bytes(mut buf: Vec[u8], s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        buf.push(builtin.lossy_to[u8](b))
+        i += 1
+    }
+}
+
+/// FNV-1a 32-bit checksum over payload bytes.
+pub fn kbf1_checksum(payload: []u8) -> u32 {
+    let mut hash: u32 = 0x811C9DC5
+    let n = payload.len()
+    let mut i: i64 = 0
+    while i < n {
+        hash = hash ^ builtin.to[u32](payload[i])
+        hash = hash.wrapping_mul(0x01000193)
+        i += 1
+    }
+    return hash
+}
+
+pub fn validate_kbf1_budget(
+    header: BinaryFrameHeader,
+    max_wire_bytes: i64,
+    max_raw_bytes: i64,
+) -> Result[void, ServiceError] {
+    if header.version != KBF1_VERSION {
+        return Err(ServiceError.invalid_argument("unsupported KBF1 version"))
+    }
+    if builtin.to[i64](header.header_bytes) != KBF1_HEADER_BYTES {
+        return Err(ServiceError.invalid_argument("invalid KBF1 header_bytes"))
+    }
+    let payload_i = builtin.to[i64](header.payload_bytes)
+    let raw_i = builtin.to[i64](header.raw_bytes)
+    if max_wire_bytes > 0 && (KBF1_HEADER_BYTES + payload_i) > max_wire_bytes {
+        return Err(ServiceError.budget_exceeded("KBF1 frame exceeds max_wire_bytes"))
+    }
+    if max_raw_bytes > 0 && raw_i > max_raw_bytes {
+        return Err(ServiceError.budget_exceeded("KBF1 frame exceeds max_raw_bytes"))
+    }
+    return Ok(void)
+}
+
+pub fn encode_kbf1_frame(header: BinaryFrameHeader, payload: []u8) -> Result[Vec[u8], ServiceError] {
+    if header.version != KBF1_VERSION {
+        return Err(ServiceError.invalid_argument("unsupported KBF1 version"))
+    }
+    let p_len = payload.len()
+    if p_len > 0xFFFFFFFF {
+        return Err(ServiceError.budget_exceeded("KBF1 payload exceeds u32 max"))
+    }
+    let p_u32 = builtin.truncate[u32](p_len)
+    let raw_u32 = if header.raw_bytes > 0 { header.raw_bytes } else { p_u32 }
+    let csum = kbf1_checksum(payload)
+
+    let mut out = Vec[u8].with_capacity(KBF1_HEADER_BYTES + p_len)
+    // Offset 0..4: Magic "KBF1" LE
+    push_u32_le(mut out, KBF1_MAGIC)
+    // Offset 4..12: version, flags, kind, codec
+    push_u16_le(mut out, header.version)
+    push_u16_le(mut out, header.flags)
+    push_u16_le(mut out, header.kind)
+    push_u16_le(mut out, header.codec)
+    // Offset 12..24: header_bytes, payload_bytes, raw_bytes
+    push_u32_le(mut out, builtin.truncate[u32](KBF1_HEADER_BYTES))
+    push_u32_le(mut out, p_u32)
+    push_u32_le(mut out, raw_u32)
+    // Offset 24..56: stream_id, request_id, seq, revision
+    push_u64_le(mut out, header.stream_id)
+    push_u64_le(mut out, header.request_id)
+    push_u64_le(mut out, header.seq)
+    push_u64_le(mut out, header.revision)
+    // Offset 56..64: checksum, reserved
+    push_u32_le(mut out, csum)
+    push_u32_le(mut out, 0)
+
+    let mut i: i64 = 0
+    while i < p_len {
+        out.push(payload[i])
+        i += 1
+    }
+    return Ok(out)
+}
+
+pub fn decode_kbf1_header(input: []u8) -> Result[BinaryFrameHeader, ServiceError] {
+    if input.len() < KBF1_HEADER_BYTES {
+        return Err(ServiceError.invalid_argument("KBF1 buffer shorter than 64-byte header"))
+    }
+    let magic = read_u32_le(input, 0)
+    if magic != KBF1_MAGIC {
+        return Err(ServiceError.invalid_argument("invalid KBF1 magic"))
+    }
+    let version = read_u16_le(input, 4)
+    if version != KBF1_VERSION {
+        return Err(ServiceError.invalid_argument("unsupported KBF1 version"))
+    }
+    let flags = read_u16_le(input, 6)
+    let kind = read_u16_le(input, 8)
+    let codec = read_u16_le(input, 10)
+    let header_bytes = read_u32_le(input, 12)
+    if builtin.to[i64](header_bytes) != KBF1_HEADER_BYTES {
+        return Err(ServiceError.invalid_argument("invalid KBF1 header_bytes"))
+    }
+    let payload_bytes = read_u32_le(input, 16)
+    let raw_bytes = read_u32_le(input, 20)
+    let stream_id = read_u64_le(input, 24)
+    let request_id = read_u64_le(input, 32)
+    let seq = read_u64_le(input, 40)
+    let revision = read_u64_le(input, 48)
+    let checksum = read_u32_le(input, 56)
+    return Ok(BinaryFrameHeader {
+        version: version,
+        flags: flags,
+        kind: kind,
+        codec: codec,
+        header_bytes: header_bytes,
+        payload_bytes: payload_bytes,
+        raw_bytes: raw_bytes,
+        stream_id: stream_id,
+        request_id: request_id,
+        seq: seq,
+        revision: revision,
+        checksum: checksum,
+    })
+}
+
+pub fn decode_kbf1_payload(
+    input: []u8,
+    max_wire_bytes: i64,
+    max_raw_bytes: i64,
+) -> Result[(BinaryFrameHeader, Vec[u8]), ServiceError] {
+    let header = decode_kbf1_header(input) catch e { return Err(e) }
+    validate_kbf1_budget(header, max_wire_bytes, max_raw_bytes) catch e { return Err(e) }
+    let p_len = builtin.to[i64](header.payload_bytes)
+    let expected_total = KBF1_HEADER_BYTES + p_len
+    if input.len() < expected_total {
+        return Err(ServiceError.invalid_argument("KBF1 frame truncated"))
+    }
+    let mut payload = Vec[u8].with_capacity(p_len)
+    let mut i: i64 = 0
+    while i < p_len {
+        payload.push(input[KBF1_HEADER_BYTES + i])
+        i += 1
+    }
+    let actual_csum = kbf1_checksum(payload.as_slice())
+    if actual_csum != header.checksum {
+        return Err(ServiceError.invalid_argument("KBF1 checksum mismatch"))
+    }
+    return Ok((header, payload))
+}
+
+// --- Flat ColumnBatch builder & reader ---
+
+pub struct ColumnBatchBuilder {
+    row_start: i64,
+    row_count: i64,
+    total_rows: i64,
+    total_known: bool,
+    revision: u64,
+    columns: Vec[ColumnSlice],
+    storage: Vec[u8],
+}
+
+fn null_bitmap_bytes(row_count: i64) -> i64 {
+    if row_count <= 0 { return 0 }
+    return (row_count + 7) / 8
+}
+
+fn append_null_bitmap(mut storage: Vec[u8], row_count: i64, null_flags: []u8) -> (u32, u32) {
+    let off = builtin.truncate[u32](storage.len())
+    let nb = null_bitmap_bytes(row_count)
+    let mut b_idx: i64 = 0
+    while b_idx < nb {
+        let mut mask: u8 = 0
+        let mut bit: i64 = 0
+        while bit < 8 {
+            let r = b_idx * 8 + bit
+            if r < row_count && r < null_flags.len() && null_flags[r] != 0 {
+                mask = mask | builtin.lossy_to[u8](1 << bit)
+            }
+            bit += 1
+        }
+        storage.push(mask)
+        b_idx += 1
+    }
+    return (off, builtin.truncate[u32](nb))
+}
+
+impl ColumnBatchBuilder {
+    pub fn create(
+        row_start: i64,
+        row_count: i64,
+        total_rows: i64,
+        total_known: bool,
+        revision: u64,
+    ) -> ColumnBatchBuilder {
+        let safe_rows = if row_count > 0 { row_count } else { 0 }
+        return ColumnBatchBuilder {
+            row_start: row_start,
+            row_count: safe_rows,
+            total_rows: total_rows,
+            total_known: total_known,
+            revision: revision,
+            columns: Vec[ColumnSlice].new(),
+            storage: Vec[u8].new(),
+        }
+    }
+
+    pub fn add_utf8_column(
+        mut self,
+        col_id: u32,
+        name: String,
+        values: []String,
+        null_flags: []u8,
+    ) -> void {
+        let (null_off, null_len) = append_null_bitmap(mut self.storage, self.row_count, null_flags)
+        let offsets_off = builtin.truncate[u32](self.storage.len())
+        let offsets_len_i = (self.row_count + 1) * 4
+        let mut cursor: u32 = 0
+        push_u32_le(mut self.storage, 0)
+        let mut r: i64 = 0
+        while r < self.row_count {
+            let is_null = r < null_flags.len() && null_flags[r] != 0
+            if !is_null && r < values.len() {
+                cursor = cursor + builtin.truncate[u32](byte_len(values[r]))
+            }
+            push_u32_le(mut self.storage, cursor)
+            r += 1
+        }
+        let data_off = builtin.truncate[u32](self.storage.len())
+        r = 0
+        while r < self.row_count {
+            let is_null = r < null_flags.len() && null_flags[r] != 0
+            if !is_null && r < values.len() {
+                push_str_bytes(mut self.storage, values[r])
+            }
+            r += 1
+        }
+        let data_len = builtin.truncate[u32](self.storage.len()) - data_off
+        self.columns.push(ColumnSlice {
+            column_id: col_id,
+            name: name,
+            encoding: ColumnEncoding.Utf8,
+            null_offset: null_off,
+            null_bytes: null_len,
+            offsets_offset: offsets_off,
+            offsets_bytes: builtin.truncate[u32](offsets_len_i),
+            data_offset: data_off,
+            data_bytes: data_len,
+        })
+    }
+
+    pub fn add_i64_column(
+        mut self,
+        col_id: u32,
+        name: String,
+        values: []i64,
+        null_flags: []u8,
+    ) -> void {
+        let (null_off, null_len) = append_null_bitmap(mut self.storage, self.row_count, null_flags)
+        let data_off = builtin.truncate[u32](self.storage.len())
+        let mut r: i64 = 0
+        while r < self.row_count {
+            let v: i64 = if r < values.len() { values[r] } else { 0 }
+            push_i64_le(mut self.storage, v)
+            r += 1
+        }
+        let data_len = builtin.truncate[u32](self.storage.len()) - data_off
+        self.columns.push(ColumnSlice {
+            column_id: col_id,
+            name: name,
+            encoding: ColumnEncoding.I64,
+            null_offset: null_off,
+            null_bytes: null_len,
+            offsets_offset: 0,
+            offsets_bytes: 0,
+            data_offset: data_off,
+            data_bytes: data_len,
+        })
+    }
+
+    pub fn finish(move self) -> ColumnBatch {
+        return ColumnBatch {
+            row_start: self.row_start,
+            row_count: self.row_count,
+            total_rows: self.total_rows,
+            total_known: self.total_known,
+            revision: self.revision,
+            columns: move self.columns,
+            storage: move self.storage,
+        }
+    }
+}
+
+pub fn column_batch_is_null(batch: ColumnBatch, col_idx: i64, local_row: i64) -> bool {
+    if col_idx < 0 || col_idx >= batch.columns.len() || local_row < 0 || local_row >= batch.row_count {
+        return true
+    }
+    let col = batch.columns[col_idx]
+    let byte_idx = local_row / 8
+    let bit_idx = local_row % 8
+    if byte_idx >= builtin.to[i64](col.null_bytes) {
+        return false
+    }
+    let pos = builtin.to[i64](col.null_offset) + byte_idx
+    if pos >= batch.storage.len() {
+        return false
+    }
+    let mask = batch.storage[pos]
+    return (mask & builtin.lossy_to[u8](1 << bit_idx)) != 0
+}
+
+pub fn column_batch_read_utf8(batch: ColumnBatch, col_idx: i64, local_row: i64) -> String {
+    if column_batch_is_null(batch, col_idx, local_row) {
+        return ""
+    }
+    let col = batch.columns[col_idx]
+    if col.encoding != ColumnEncoding.Utf8 {
+        return ""
+    }
+    let off_base = builtin.to[i64](col.offsets_offset)
+    let p0 = off_base + local_row * 4
+    let p1 = p0 + 4
+    if p1 + 4 > batch.storage.len() {
+        return ""
+    }
+    let s0 = builtin.to[i64](read_u32_le(batch.storage.as_slice(), p0))
+    let s1 = builtin.to[i64](read_u32_le(batch.storage.as_slice(), p1))
+    if s1 <= s0 {
+        return ""
+    }
+    let abs0 = builtin.to[i64](col.data_offset) + s0
+    let abs1 = builtin.to[i64](col.data_offset) + s1
+    if abs1 > batch.storage.len() {
+        return ""
+    }
+    // Decode UTF-8 slice cleanly via Bytes
+    let mut raw = Bytes.new()
+    let mut k = abs0
+    while k < abs1 {
+        let _ = raw.push_byte(batch.storage[k])
+        k += 1
+    }
+    return raw.to_str() catch { return "" }
+}
+
+pub fn column_batch_read_i64(batch: ColumnBatch, col_idx: i64, local_row: i64) -> i64 {
+    if column_batch_is_null(batch, col_idx, local_row) {
+        return 0
+    }
+    let col = batch.columns[col_idx]
+    if col.encoding != ColumnEncoding.I64 {
+        return 0
+    }
+    let pos = builtin.to[i64](col.data_offset) + local_row * 8
+    if pos + 8 > batch.storage.len() {
+        return 0
+    }
+    return read_i64_le(batch.storage.as_slice(), pos)
+}
+
+/// Serializes a ColumnBatch into a KBF1 wire frame and records binary encode / tx on trace.
+/// NEVER call this on the Native Direct path!
+pub fn encode_column_batch_kbf1(
+    batch: ColumnBatch,
+    stream_id: u64,
+    request_id: u64,
+    seq: u64,
+    trace: InvocationTrace,
+) -> Result[Vec[u8], ServiceError] {
+    let mut payload = Vec[u8].with_capacity(64 + batch.columns.len() * 48 + batch.storage.len())
+    push_i64_le(mut payload, batch.row_start)
+    push_i64_le(mut payload, batch.row_count)
+    push_i64_le(mut payload, batch.total_rows)
+    push_u8(mut payload, if batch.total_known { 1 } else { 0 })
+    push_u64_le(mut payload, batch.revision)
+    let col_count = batch.columns.len()
+    push_u32_le(mut payload, builtin.truncate[u32](col_count))
+
+    let mut ci: i64 = 0
+    while ci < col_count {
+        let col = batch.columns[ci]
+        push_u32_le(mut payload, col.column_id)
+        push_u32_le(mut payload, builtin.truncate[u32](byte_len(col.name)))
+        push_str_bytes(mut payload, col.name)
+        push_u32_le(mut payload, col_encoding_to_u32(col.encoding))
+        push_u32_le(mut payload, col.null_offset)
+        push_u32_le(mut payload, col.null_bytes)
+        push_u32_le(mut payload, col.offsets_offset)
+        push_u32_le(mut payload, col.offsets_bytes)
+        push_u32_le(mut payload, col.data_offset)
+        push_u32_le(mut payload, col.data_bytes)
+        ci += 1
+    }
+
+    let st_len = batch.storage.len()
+    push_u32_le(mut payload, builtin.truncate[u32](st_len))
+    let mut si: i64 = 0
+    while si < st_len {
+        payload.push(batch.storage[si])
+        si += 1
+    }
+
+    let header = BinaryFrameHeader {
+        version: KBF1_VERSION,
+        flags: 0,
+        kind: frame_kind_to_u16(BinaryFrameKind.ColumnBatch),
+        codec: codec_to_u16(CompressionCodec.None),
+        header_bytes: builtin.truncate[u32](KBF1_HEADER_BYTES),
+        payload_bytes: builtin.truncate[u32](payload.len()),
+        raw_bytes: builtin.truncate[u32](payload.len()),
+        stream_id: stream_id,
+        request_id: request_id,
+        seq: seq,
+        revision: batch.revision,
+        checksum: 0,
+    }
+    let frame = encode_kbf1_frame(header, payload.as_slice()) catch e { return Err(e) }
+    trace.record_binary_encode(frame.len())
+    trace.record_wire_codec()
+    return Ok(frame)
+}
+
+/// Decodes a KBF1 wire frame back into a flat ColumnBatch and records binary decode / rx on trace.
+pub fn decode_column_batch_kbf1(frame: []u8, trace: InvocationTrace) -> Result[ColumnBatch, ServiceError] {
+    trace.record_binary_decode(frame.len())
+    trace.record_wire_codec()
+    let (header, payload) = decode_kbf1_payload(
+        frame, KBF1_DEFAULT_MAX_WIRE_BYTES, KBF1_DEFAULT_MAX_RAW_BYTES
+    ) catch e { return Err(e) }
+    if header.kind != frame_kind_to_u16(BinaryFrameKind.ColumnBatch) {
+        return Err(ServiceError.invalid_argument("KBF1 frame kind is not ColumnBatch"))
+    }
+    let p = payload.as_slice()
+    let pn = p.len()
+    let mut pos: i64 = 0
+    if pos + 37 > pn {
+        return Err(ServiceError.invalid_argument("truncated ColumnBatch header"))
+    }
+    let row_start = read_i64_le(p, pos)
+    pos += 8
+    let row_count = read_i64_le(p, pos)
+    pos += 8
+    let total_rows = read_i64_le(p, pos)
+    pos += 8
+    let total_known = p[pos] != 0
+    pos += 1
+    let revision = read_u64_le(p, pos)
+    pos += 8
+    let col_count = builtin.to[i64](read_u32_le(p, pos))
+    pos += 4
+
+    let mut columns = Vec[ColumnSlice].with_capacity(col_count)
+    let mut ci: i64 = 0
+    while ci < col_count {
+        if pos + 8 > pn {
+            return Err(ServiceError.invalid_argument("truncated ColumnSlice prefix"))
+        }
+        let col_id = read_u32_le(p, pos)
+        pos += 4
+        let name_len = builtin.to[i64](read_u32_le(p, pos))
+        pos += 4
+        if pos + name_len + 28 > pn {
+            return Err(ServiceError.invalid_argument("truncated ColumnSlice body"))
+        }
+        let mut name_bytes = Bytes.new()
+        let mut ni: i64 = 0
+        while ni < name_len {
+            let _ = name_bytes.push_byte(p[pos + ni])
+            ni += 1
+        }
+        let name = name_bytes.to_str() catch {
+            return Err(ServiceError.invalid_argument("invalid UTF-8 in column name"))
+        }
+        pos += name_len
+        let enc_tag = read_u32_le(p, pos)
+        pos += 4
+        let encoding = col_encoding_from_u32(enc_tag) catch e { return Err(e) }
+        let null_offset = read_u32_le(p, pos)
+        pos += 4
+        let null_bytes = read_u32_le(p, pos)
+        pos += 4
+        let offsets_offset = read_u32_le(p, pos)
+        pos += 4
+        let offsets_bytes = read_u32_le(p, pos)
+        pos += 4
+        let data_offset = read_u32_le(p, pos)
+        pos += 4
+        let data_bytes = read_u32_le(p, pos)
+        pos += 4
+        columns.push(ColumnSlice {
+            column_id: col_id,
+            name: name,
+            encoding: encoding,
+            null_offset: null_offset,
+            null_bytes: null_bytes,
+            offsets_offset: offsets_offset,
+            offsets_bytes: offsets_bytes,
+            data_offset: data_offset,
+            data_bytes: data_bytes,
+        })
+        ci += 1
+    }
+
+    if pos + 4 > pn {
+        return Err(ServiceError.invalid_argument("truncated ColumnBatch storage length"))
+    }
+    let st_len = builtin.to[i64](read_u32_le(p, pos))
+    pos += 4
+    if pos + st_len > pn {
+        return Err(ServiceError.invalid_argument("truncated ColumnBatch storage bytes"))
+    }
+    let mut storage = Vec[u8].with_capacity(st_len)
+    let mut si: i64 = 0
+    while si < st_len {
+        storage.push(p[pos + si])
+        si += 1
+    }
+
+    // Validate all column slice ranges lie strictly within storage.
+    let mut vi: i64 = 0
+    while vi < col_count {
+        let c = columns[vi]
+        if builtin.to[i64](c.null_offset) + builtin.to[i64](c.null_bytes) > st_len
+            || builtin.to[i64](c.offsets_offset) + builtin.to[i64](c.offsets_bytes) > st_len
+            || builtin.to[i64](c.data_offset) + builtin.to[i64](c.data_bytes) > st_len {
+            return Err(ServiceError.invalid_argument("ColumnSlice range out of bounds"))
+        }
+        vi += 1
+    }
+
+    return Ok(ColumnBatch {
+        row_start: row_start,
+        row_count: row_count,
+        total_rows: total_rows,
+        total_known: total_known,
+        revision: revision,
+        columns: move columns,
+        storage: move storage,
+    })
+}

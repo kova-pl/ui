@@ -1,0 +1,653 @@
+//! Transport-agnostic delta stream runtime (ADR-004): TopicJournal ring buffer,
+//! cursor resume / snapshot resync decisions, slow-consumer backpressure queue
+//! (drop Ephemeral / coalesce Coalescible / flag needs_resync on Reliable),
+//! OptimisticLedger with revision fence & epoch rollback, SSE formatter, and
+//! DirectChannelAdapter sharing the exact same StreamEvent state machine.
+package x.app.service.stream
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub enum PatchKind {
+    Replace,
+    Upsert,
+    Remove,
+    Append,
+    Invalidate,
+}
+
+pub enum DeliveryClass {
+    Reliable,
+    Coalescible,
+    Ephemeral,
+}
+
+pub enum ResumeDecision {
+    Replay,
+    Snapshot,
+    Reject,
+}
+
+pub enum MutationStatus {
+    Pending,
+    Confirmed,
+    Rejected,
+    Conflict,
+    UnknownOutcome,
+}
+
+pub fn patch_kind_name(k: PatchKind) -> String {
+    return match k {
+        .Replace => "Replace",
+        .Upsert => "Upsert",
+        .Remove => "Remove",
+        .Append => "Append",
+        .Invalidate => "Invalidate",
+    }
+}
+
+pub fn delivery_class_name(d: DeliveryClass) -> String {
+    return match d {
+        .Reliable => "Reliable",
+        .Coalescible => "Coalescible",
+        .Ephemeral => "Ephemeral",
+    }
+}
+
+pub fn mutation_status_name(s: MutationStatus) -> String {
+    return match s {
+        .Pending => "Pending",
+        .Confirmed => "Confirmed",
+        .Rejected => "Rejected",
+        .Conflict => "Conflict",
+        .UnknownOutcome => "UnknownOutcome",
+    }
+}
+
+pub struct StreamCursor {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+impl StreamCursor {
+    pub fn create(epoch: u64, seq: u64) -> StreamCursor {
+        return StreamCursor { epoch: epoch, seq: seq }
+    }
+}
+
+pub struct StreamEvent {
+    pub topic: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub from_seq: u64,
+    pub revision: u64,
+    pub operation_id: String,
+    pub kind: PatchKind,
+    pub delivery: DeliveryClass,
+    pub key: String,
+    pub payload: String,
+    pub byte_len: i64,
+}
+
+pub struct SubscribeRequest {
+    pub topic: String,
+    pub cursor: StreamCursor,
+    pub credit_bytes: i64,
+    pub session_id: String,
+}
+
+pub struct StreamAck {
+    pub subscription_id: u64,
+    pub applied_seq: u64,
+    pub credit_bytes: i64,
+}
+
+pub struct TopicJournalConfig {
+    pub max_entries: i64 = 1024,
+    pub max_bytes: i64 = 8388608,
+    pub slow_consumer_max_queued: i64 = 64,
+}
+
+impl TopicJournalConfig {
+    pub fn default_config() -> TopicJournalConfig {
+        return TopicJournalConfig {
+            max_entries: 1024,
+            max_bytes: 8388608,
+            slow_consumer_max_queued: 64,
+        }
+    }
+}
+
+fn push_json_escaped(mut b: Buf, s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch >= 32 {
+            b.push_str(byte_slice(s, i, i + 1))
+        } else {
+            b.push_str(" ")
+        }
+        i += 1
+    }
+}
+
+/// Bounded ring-style delta journal per topic. Uses a flat Vec[StreamEvent] (zero nested Vec).
+pub struct TopicJournal {
+    pub topic: String,
+    pub epoch: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub current_bytes: i64,
+    pub cfg: TopicJournalConfig,
+    entries: Vec[StreamEvent],
+    evicted_count: u64,
+}
+
+impl TopicJournal {
+    pub fn create(topic: String, epoch: u64, cfg: TopicJournalConfig) -> TopicJournal {
+        let safe_max_entries = if cfg.max_entries > 0 { cfg.max_entries } else { 1 }
+        let safe_max_bytes = if cfg.max_bytes > 0 { cfg.max_bytes } else { 1024 }
+        let safe_slow = if cfg.slow_consumer_max_queued > 0 { cfg.slow_consumer_max_queued } else { 1 }
+        return TopicJournal {
+            topic: topic,
+            epoch: epoch,
+            first_seq: 1,
+            last_seq: 0,
+            current_bytes: 0,
+            cfg: TopicJournalConfig {
+                max_entries: safe_max_entries,
+                max_bytes: safe_max_bytes,
+                slow_consumer_max_queued: safe_slow,
+            },
+            entries: Vec[StreamEvent].new(),
+            evicted_count: 0,
+        }
+    }
+
+    pub fn entry_count(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn evicted_total(self) -> u64 {
+        return self.evicted_count
+    }
+
+    pub fn current_cursor(self) -> StreamCursor {
+        return StreamCursor { epoch: self.epoch, seq: self.last_seq }
+    }
+
+    pub fn publish(
+        mut self,
+        kind: PatchKind,
+        delivery: DeliveryClass,
+        revision: u64,
+        op_id: String,
+        key: String,
+        payload: String,
+    ) -> StreamEvent {
+        let prev_seq = self.last_seq
+        let next_seq = prev_seq + 1
+        let ev_bytes = byte_len(self.topic) + byte_len(op_id) + byte_len(key) + byte_len(payload) + 64
+        let ev = StreamEvent {
+            topic: self.topic,
+            epoch: self.epoch,
+            seq: next_seq,
+            from_seq: prev_seq,
+            revision: revision,
+            operation_id: op_id,
+            kind: kind,
+            delivery: delivery,
+            key: key,
+            payload: payload,
+            byte_len: ev_bytes,
+        }
+        self.last_seq = next_seq
+        if self.entries.len() == 0 {
+            self.first_seq = next_seq
+        }
+        self.entries.push(ev)
+        self.current_bytes = self.current_bytes + ev_bytes
+
+        // Evict oldest entries while over entry or byte cap.
+        while self.entries.len() > self.cfg.max_entries
+            || (self.entries.len() > 1 && self.current_bytes > self.cfg.max_bytes) {
+            if let Some(dropped) = self.entries.remove(0) {
+                self.current_bytes = self.current_bytes - dropped.byte_len
+                if self.current_bytes < 0 {
+                    self.current_bytes = 0
+                }
+                self.evicted_count = self.evicted_count + 1
+            } else {
+                break
+            }
+        }
+        if self.entries.len() > 0 {
+            self.first_seq = self.entries[0].seq
+        } else {
+            self.first_seq = self.last_seq + 1
+        }
+        return ev
+    }
+
+    pub fn decide_resume(self, cursor: StreamCursor) -> ResumeDecision {
+        if cursor.epoch != self.epoch {
+            return ResumeDecision.Snapshot
+        }
+        if cursor.seq > self.last_seq {
+            return ResumeDecision.Reject
+        }
+        if cursor.seq == self.last_seq {
+            return ResumeDecision.Replay
+        }
+        if self.entries.len() == 0 {
+            return ResumeDecision.Snapshot
+        }
+        // Client needs seq >= cursor.seq + 1. If oldest retained entry is strictly
+        // greater than cursor.seq + 1, a gap exists -> Snapshot resync required.
+        if cursor.seq + 1 < self.first_seq {
+            return ResumeDecision.Snapshot
+        }
+        return ResumeDecision.Replay
+    }
+
+    pub fn replay_after(self, last_seq: u64, max_items: i64) -> Vec[StreamEvent] {
+        let mut out = Vec[StreamEvent].new()
+        if max_items <= 0 || last_seq >= self.last_seq {
+            return out
+        }
+        let n = self.entries.len()
+        let mut i: i64 = 0
+        while i < n && out.len() < max_items {
+            let ev = self.entries[i]
+            if ev.seq > last_seq {
+                out.push(ev)
+            }
+            i += 1
+        }
+        return out
+    }
+
+    pub fn bump_epoch(mut self) -> u64 {
+        self.epoch = self.epoch + 1
+        self.entries.clear()
+        self.current_bytes = 0
+        self.first_seq = 1
+        self.last_seq = 0
+        return self.epoch
+    }
+
+    /// Encodes one StreamEvent as RFC/WHATWG SSE wire text using std.fmt.Buf.
+    pub fn encode_sse_event(ev: StreamEvent) -> String {
+        let mut b = Buf.with_capacity(builtin.lossy_to[usize](ev.byte_len + 128))
+        b.push_str("id: ")
+        b.push_str(fmt_u64(ev.seq))
+        b.push_str("\nevent: ")
+        b.push_str(ev.topic)
+        b.push_str("\ndata: {\"epoch\":")
+        b.push_str(fmt_u64(ev.epoch))
+        b.push_str(",\"seq\":")
+        b.push_str(fmt_u64(ev.seq))
+        b.push_str(",\"from_seq\":")
+        b.push_str(fmt_u64(ev.from_seq))
+        b.push_str(",\"revision\":")
+        b.push_str(fmt_u64(ev.revision))
+        b.push_str(",\"kind\":\"")
+        b.push_str(patch_kind_name(ev.kind))
+        b.push_str("\",\"delivery\":\"")
+        b.push_str(delivery_class_name(ev.delivery))
+        b.push_str("\",\"op_id\":\"")
+        push_json_escaped(mut b, ev.operation_id)
+        b.push_str("\",\"key\":\"")
+        push_json_escaped(mut b, ev.key)
+        b.push_str("\",\"payload\":\"")
+        push_json_escaped(mut b, ev.payload)
+        b.push_str("\"}\n\n")
+        return b.finish()
+    }
+}
+
+/// Slow-consumer bounded queue with backpressure rules per DeliveryClass:
+/// - Ephemeral: silently dropped when full (increments dropped_ephemeral).
+/// - Coalescible: overwrites an existing queued event with the same key (increments coalesced_count).
+/// - Reliable: never silently dropped; if queue is full, sets needs_resync = true and returns false.
+pub struct SubscriptionQueue {
+    pub id: u64,
+    pub session_id: String,
+    pub topic: String,
+    pub delivered_seq: u64,
+    pub max_queued: i64,
+    pub dropped_ephemeral: u64,
+    pub coalesced_count: u64,
+    pub needs_resync: bool,
+    pending: Vec[StreamEvent],
+}
+
+impl SubscriptionQueue {
+    pub fn create(id: u64, session_id: String, topic: String, max_queued: i64) -> SubscriptionQueue {
+        let cap = if max_queued > 0 { max_queued } else { 1 }
+        return SubscriptionQueue {
+            id: id,
+            session_id: session_id,
+            topic: topic,
+            delivered_seq: 0,
+            max_queued: cap,
+            dropped_ephemeral: 0,
+            coalesced_count: 0,
+            needs_resync: false,
+            pending: Vec[StreamEvent].new(),
+        }
+    }
+
+    pub fn queued_len(self) -> i64 {
+        return self.pending.len()
+    }
+
+    pub fn enqueue(mut self, ev: StreamEvent) -> bool {
+        if self.needs_resync {
+            return false
+        }
+        // Coalescible updates replace any pending entry with the same key even before full.
+        if ev.delivery == DeliveryClass.Coalescible {
+            let n = self.pending.len()
+            let mut i: i64 = 0
+            while i < n {
+                if self.pending[i].key == ev.key && self.pending[i].delivery == DeliveryClass.Coalescible {
+                    self.pending[i] = ev
+                    self.coalesced_count = self.coalesced_count + 1
+                    return true
+                }
+                i += 1
+            }
+        }
+        if self.pending.len() < self.max_queued {
+            self.pending.push(ev)
+            return true
+        }
+        // Queue is full: apply DeliveryClass policy.
+        return match ev.delivery {
+            .Ephemeral => {
+                self.dropped_ephemeral = self.dropped_ephemeral + 1
+                false
+            },
+            .Coalescible => {
+                // Drop oldest Ephemeral first if present to make room for Coalescible.
+                let n = self.pending.len()
+                let mut i: i64 = 0
+                while i < n {
+                    if self.pending[i].delivery == DeliveryClass.Ephemeral {
+                        let _ = self.pending.remove(i)
+                        self.dropped_ephemeral = self.dropped_ephemeral + 1
+                        self.pending.push(ev)
+                        return true
+                    }
+                    i += 1
+                }
+                // Otherwise coalesce against oldest Coalescible slot if available.
+                i = 0
+                while i < n {
+                    if self.pending[i].delivery == DeliveryClass.Coalescible {
+                        self.pending[i] = ev
+                        self.coalesced_count = self.coalesced_count + 1
+                        return true
+                    }
+                    i += 1
+                }
+                self.needs_resync = true
+                false
+            },
+            .Reliable => {
+                // Never silently drop a Reliable event: signal snapshot resync required.
+                self.needs_resync = true
+                false
+            },
+        }
+    }
+
+    pub fn drain_up_to(mut self, limit: i64) -> Vec[StreamEvent] {
+        let mut out = Vec[StreamEvent].new()
+        while out.len() < limit && self.pending.len() > 0 {
+            if let Some(ev) = self.pending.remove(0) {
+                out.push(ev)
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    pub fn ack(mut self, applied_seq: u64) -> void {
+        if applied_seq > self.delivered_seq {
+            self.delivered_seq = applied_seq
+        }
+    }
+
+    pub fn clear_for_snapshot(mut self, snapshot_seq: u64) -> void {
+        self.pending.clear()
+        self.delivered_seq = snapshot_seq
+        self.needs_resync = false
+    }
+}
+
+/// Transport-neutral typed in-process channel adapter for Native Direct streams,
+/// sharing the exact same StreamEvent / StreamCursor / ResumeDecision state machine as SSE.
+pub struct DirectChannelAdapter {
+    pub topic: String,
+    pub epoch: u64,
+    pub last_cursor_seq: u64,
+    queue: SubscriptionQueue,
+}
+
+impl DirectChannelAdapter {
+    pub fn create(id: u64, session_id: String, topic: String, epoch: u64, max_queued: i64) -> DirectChannelAdapter {
+        return DirectChannelAdapter {
+            topic: topic,
+            epoch: epoch,
+            last_cursor_seq: 0,
+            queue: SubscriptionQueue.create(id, session_id, topic, max_queued),
+        }
+    }
+
+    pub fn push_event(mut self, ev: StreamEvent) -> bool {
+        if ev.epoch != self.epoch {
+            self.queue.needs_resync = true
+            return false
+        }
+        return self.queue.enqueue(ev)
+    }
+
+    pub fn recv_batch(mut self, limit: i64) -> Vec[StreamEvent] {
+        let batch = self.queue.drain_up_to(limit)
+        if batch.len() > 0 {
+            let last = batch[batch.len() - 1]
+            if last.seq > self.last_cursor_seq {
+                self.last_cursor_seq = last.seq
+            }
+            self.queue.ack(last.seq)
+        }
+        return batch
+    }
+
+    pub fn cursor(self) -> StreamCursor {
+        return StreamCursor { epoch: self.epoch, seq: self.last_cursor_seq }
+    }
+
+    pub fn needs_resync(self) -> bool {
+        return self.queue.needs_resync
+    }
+
+    pub fn reset_snapshot(mut self, new_epoch: u64, snapshot_seq: u64) -> void {
+        self.epoch = new_epoch
+        self.last_cursor_seq = snapshot_seq
+        self.queue.clear_for_snapshot(snapshot_seq)
+    }
+}
+
+pub struct MutationFence {
+    pub epoch: u64,
+    pub expected_revision: u64,
+    pub operation_id: String,
+    pub idempotency_key: String,
+}
+
+pub struct MutationReceipt {
+    pub operation_id: String,
+    pub status: MutationStatus,
+    pub revision: u64,
+    pub applied_seq: u64,
+    pub detail: String,
+}
+
+pub struct PendingMutation {
+    pub fence: MutationFence,
+    pub target_key: String,
+    pub optimistic_value: String,
+    pub status: MutationStatus,
+}
+
+/// Optimistic UI mutation ledger with revision fencing and selective conflict/epoch rollback.
+/// When mutation B conflicts, unrelated valid pending mutations A and C remain projected.
+pub struct OptimisticLedger {
+    pub confirmed_epoch: u64,
+    pub confirmed_revision: u64,
+    pub last_applied_seq: u64,
+    pending: Vec[PendingMutation],
+}
+
+impl OptimisticLedger {
+    pub fn create(epoch: u64, revision: u64) -> OptimisticLedger {
+        return OptimisticLedger {
+            confirmed_epoch: epoch,
+            confirmed_revision: revision,
+            last_applied_seq: 0,
+            pending: Vec[PendingMutation].new(),
+        }
+    }
+
+    pub fn pending_count(self) -> i64 {
+        return self.pending.len()
+    }
+
+    pub fn submit(
+        mut self,
+        fence: MutationFence,
+        target_key: String,
+        optimistic_value: String,
+    ) -> MutationReceipt {
+        // Deduplicate by operation_id if already in-flight.
+        let n = self.pending.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.pending[i].fence.operation_id == fence.operation_id {
+                return MutationReceipt {
+                    operation_id: fence.operation_id,
+                    status: self.pending[i].status,
+                    revision: self.confirmed_revision,
+                    applied_seq: self.last_applied_seq,
+                    detail: "duplicate pending operation_id",
+                }
+            }
+            i += 1
+        }
+        if fence.epoch != self.confirmed_epoch {
+            return MutationReceipt {
+                operation_id: fence.operation_id,
+                status: MutationStatus.Conflict,
+                revision: self.confirmed_revision,
+                applied_seq: self.last_applied_seq,
+                detail: "epoch mismatch on submit",
+            }
+        }
+        self.pending.push(PendingMutation {
+            fence: fence,
+            target_key: target_key,
+            optimistic_value: optimistic_value,
+            status: MutationStatus.Pending,
+        })
+        return MutationReceipt {
+            operation_id: fence.operation_id,
+            status: MutationStatus.Pending,
+            revision: self.confirmed_revision,
+            applied_seq: self.last_applied_seq,
+            detail: "queued optimistically",
+        }
+    }
+
+    /// Applies an authoritative receipt: removes confirmed or rolled-back entry while
+    /// preserving unrelated valid pending mutations. Returns true if an entry matched.
+    pub fn apply_receipt(mut self, receipt: MutationReceipt) -> bool {
+        if receipt.applied_seq > self.last_applied_seq {
+            self.last_applied_seq = receipt.applied_seq
+        }
+        if receipt.revision > self.confirmed_revision {
+            self.confirmed_revision = receipt.revision
+        }
+        let n = self.pending.len()
+        let mut i: i64 = 0
+        while i < n {
+            if self.pending[i].fence.operation_id == receipt.operation_id {
+                if receipt.status == MutationStatus.UnknownOutcome {
+                    self.pending[i].status = MutationStatus.UnknownOutcome
+                } else {
+                    let _ = self.pending.remove(i)
+                }
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Rolls back all pending mutations whose epoch does not match new_epoch.
+    /// Returns count of rolled-back mutations.
+    pub fn rollback_on_epoch_change(mut self, new_epoch: u64, new_revision: u64) -> i64 {
+        if new_epoch == self.confirmed_epoch {
+            if new_revision > self.confirmed_revision {
+                self.confirmed_revision = new_revision
+            }
+            return 0
+        }
+        let rolled = self.pending.len()
+        self.pending.clear()
+        self.confirmed_epoch = new_epoch
+        self.confirmed_revision = new_revision
+        return rolled
+    }
+
+    /// Projects the latest pending optimistic value for target_key on top of confirmed_value.
+    pub fn effective_value(self, target_key: String, confirmed_value: String) -> String {
+        let mut out = confirmed_value
+        let n = self.pending.len()
+        let mut i: i64 = 0
+        while i < n {
+            let p = self.pending[i]
+            if p.target_key == target_key && p.status == MutationStatus.Pending {
+                out = p.optimistic_value
+            }
+            i += 1
+        }
+        return out
+    }
+
+    pub fn format_summary(self) -> String {
+        let mut b = Buf.with_capacity(64)
+        b.push_str("epoch=")
+        b.push_str(fmt_u64(self.confirmed_epoch))
+        b.push_str(" rev=")
+        b.push_str(fmt_u64(self.confirmed_revision))
+        b.push_str(" pending=")
+        b.push_str(fmt_i64(self.pending.len()))
+        return b.finish()
+    }
+}
