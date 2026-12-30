@@ -59,6 +59,11 @@ enum {
 };
 
 enum {
+    KOVA_WIN_POPUP_OWNED = 1u << 0,
+    KOVA_WIN_POPUP_TOPMOST = 1u << 1,
+};
+
+enum {
     KOVA_WIN_MOD_SHIFT = 1u << 0,
     KOVA_WIN_MOD_CTRL  = 1u << 1,
     KOVA_WIN_MOD_ALT   = 1u << 2,
@@ -128,6 +133,12 @@ uint32_t kova_win_refresh_rate_hz(kova_win_shell_t* win); /* fallback 60 */
 bool kova_win_wait_vblank(kova_win_shell_t* win);
 kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                                   uint32_t width_px, uint32_t height_px);
+kova_win_shell_t* kova_win_create_owned(kova_win_shell_t* owner, const uint8_t* title_utf8,
+                                        size_t title_len, uint32_t width_px, uint32_t height_px,
+                                        uint32_t flags);
+void kova_win_focus(kova_win_shell_t* win);
+void kova_win_set_topmost(kova_win_shell_t* win, bool topmost);
+bool kova_win_has_events(const kova_win_shell_t* win);
 void kova_win_destroy(kova_win_shell_t* win);
 void kova_win_set_title(kova_win_shell_t* win, const uint8_t* title_utf8, size_t title_len);
 /* Best effort on Windows. Backdrop alone preserves the current dark mode. */

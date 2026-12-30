@@ -743,12 +743,18 @@ uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* win) {
     return (uint32_t)win->host->node_count();
 }
 
-kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
-                                  uint32_t width_px, uint32_t height_px) {
+static kova_win_shell_t* create_window_impl(kova_win_shell_t* owner,
+                                            const uint8_t* title_utf8, size_t title_len,
+                                            uint32_t width_px, uint32_t height_px,
+                                            uint32_t popup_flags) {
     if (width_px == 0 || height_px == 0 || width_px > 16384u || height_px > 16384u) return NULL;
     @autoreleasepool {
         [NSApplication sharedApplication];
-        CGFloat sc = NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 2.0;
+        NSScreen* target_screen = (owner && owner->window && owner->window.screen)
+            ? owner->window.screen : NSScreen.mainScreen;
+        CGFloat sc = (owner && owner->window && owner->window.backingScaleFactor > 0.0)
+            ? owner->window.backingScaleFactor
+            : (target_screen ? target_screen.backingScaleFactor : 2.0);
         if (sc <= 0.0) sc = 1.0;
         uint32_t log_w = (uint32_t)std::max<long>(1L, std::lround((double)width_px / sc));
         uint32_t log_h = (uint32_t)std::max<long>(1L, std::lround((double)height_px / sc));
@@ -778,7 +784,34 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
             if (!raw_win) { delete win; return NULL; }
             win->window = (__bridge NSWindow*)raw_win;
             win->window.acceptsMouseMovedEvents = YES;
-            [win->window center];
+            if (owner && owner->window) {
+                NSRect parentFrame = owner->window.frame;
+                NSRect frame = win->window.frame;
+                NSScreen* screen = owner->window.screen ?: target_screen;
+                if (screen) {
+                    NSRect vis = screen.visibleFrame;
+                    if (frame.size.width > vis.size.width) frame.size.width = vis.size.width;
+                    if (frame.size.height > vis.size.height) frame.size.height = vis.size.height;
+                    frame.origin.x = parentFrame.origin.x + (parentFrame.size.width - frame.size.width) * 0.5;
+                    frame.origin.y = parentFrame.origin.y + (parentFrame.size.height - frame.size.height) * 0.5;
+                    if (NSMaxX(frame) > NSMaxX(vis)) frame.origin.x = NSMaxX(vis) - frame.size.width;
+                    if (NSMaxY(frame) > NSMaxY(vis)) frame.origin.y = NSMaxY(vis) - frame.size.height;
+                    if (frame.origin.x < vis.origin.x) frame.origin.x = vis.origin.x;
+                    if (frame.origin.y < vis.origin.y) frame.origin.y = vis.origin.y;
+                } else {
+                    frame.origin.x = parentFrame.origin.x + (parentFrame.size.width - frame.size.width) * 0.5;
+                    frame.origin.y = parentFrame.origin.y + (parentFrame.size.height - frame.size.height) * 0.5;
+                }
+                [win->window setFrame:frame display:NO];
+                if (popup_flags & KOVA_WIN_POPUP_OWNED) {
+                    [owner->window addChildWindow:win->window ordered:NSWindowAbove];
+                }
+            } else {
+                [win->window center];
+            }
+            if (popup_flags & KOVA_WIN_POPUP_TOPMOST) {
+                win->window.level = NSFloatingWindowLevel;
+            }
             [NSApp activateIgnoringOtherApps:YES];
 
             CGFloat actual_sc = win->window.backingScaleFactor > 0.0 ? win->window.backingScaleFactor : sc;
@@ -968,10 +1001,44 @@ kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
     }
 }
 
+kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
+                                  uint32_t width_px, uint32_t height_px) {
+    return create_window_impl(nullptr, title_utf8, title_len, width_px, height_px, 0);
+}
+
+kova_win_shell_t* kova_win_create_owned(kova_win_shell_t* owner, const uint8_t* title_utf8,
+                                        size_t title_len, uint32_t width_px, uint32_t height_px,
+                                        uint32_t flags) {
+    return create_window_impl(owner, title_utf8, title_len, width_px, height_px, flags);
+}
+
+void kova_win_focus(kova_win_shell_t* win) {
+    if (!win || !win->window) return;
+    @autoreleasepool {
+        if (win->window.miniaturized) [win->window deminiaturize:nil];
+        [win->window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+void kova_win_set_topmost(kova_win_shell_t* win, bool topmost) {
+    if (!win || !win->window) return;
+    @autoreleasepool {
+        win->window.level = topmost ? NSFloatingWindowLevel : NSNormalWindowLevel;
+    }
+}
+
+bool kova_win_has_events(const kova_win_shell_t* win) {
+    return win && (win->queue.head != win->queue.tail || win->resize_pending);
+}
+
 void kova_win_destroy(kova_win_shell_t* win) {
     if (!win) return;
     if (win->automation) win->automation->flush(win->scale);
     @autoreleasepool {
+        if (win->window && win->window.parentWindow) {
+            [win->window.parentWindow removeChildWindow:win->window];
+        }
         if (win->colors_monitor) [NSNotificationCenter.defaultCenter removeObserver:win->colors_monitor];
         if (win->accessibility_monitor)
             [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:win->accessibility_monitor];

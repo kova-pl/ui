@@ -618,7 +618,9 @@ bool kova_win_wait_vblank(kova_win_shell_t* win) {
 
 bool kova_win_uses_kova_ui_host() { return false; }
 
-kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, uint32_t h) try {
+static kova_win_shell_t* create_window_impl(kova_win_shell_t* owner, const uint8_t* title,
+                                            size_t len, uint32_t w, uint32_t h,
+                                            uint32_t popup_flags) try {
     if (!w || !h || w > 16384 || h > 16384 || (!title && len)) return nullptr;
     auto s = std::make_unique<kova_win_shell>();
     WNDCLASSW wc{};
@@ -628,8 +630,10 @@ kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, 
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     auto caption = wide(title, len);
-    s->hwnd = CreateWindowExW(0, wc.lpszClassName, caption.c_str(), WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, int(w), int(h), nullptr, nullptr, wc.hInstance, nullptr);
+    HWND parent = (owner && owner->hwnd && (popup_flags & KOVA_WIN_POPUP_OWNED)) ? owner->hwnd : nullptr;
+    DWORD ex_style = (popup_flags & KOVA_WIN_POPUP_TOPMOST) ? WS_EX_TOPMOST : 0;
+    s->hwnd = CreateWindowExW(ex_style, wc.lpszClassName, caption.c_str(), WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, int(w), int(h), parent, nullptr, wc.hInstance, nullptr);
     if (!s->hwnd) return nullptr;
     SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, LONG_PTR(s.get()));
     DragAcceptFiles(s->hwnd, TRUE);
@@ -643,22 +647,61 @@ kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, 
     LONG win_y = r.top;
     UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
     MONITORINFO mi{sizeof(mi)};
-    if (GetMonitorInfoW(MonitorFromPoint({r.left, r.top}, MONITOR_DEFAULTTONEAREST), &mi)) {
+    HMONITOR mon = (owner && owner->hwnd)
+        ? MonitorFromWindow(owner->hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint({r.left, r.top}, MONITOR_DEFAULTTONEAREST);
+    const bool has_mon = GetMonitorInfoW(mon, &mi) != FALSE;
+    if (has_mon) {
         const LONG work_w = mi.rcWork.right - mi.rcWork.left;
         const LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
         if (work_w > 0 && win_w > work_w) win_w = work_w;
         if (work_h > 0 && win_h > work_h) win_h = work_h;
+    }
+    if (owner && owner->hwnd) {
+        RECT owner_r{};
+        if (GetWindowRect(owner->hwnd, &owner_r)) {
+            win_x = owner_r.left + ((owner_r.right - owner_r.left) - win_w) / 2;
+            win_y = owner_r.top + ((owner_r.bottom - owner_r.top) - win_h) / 2;
+        }
+    }
+    if (has_mon) {
         if (win_x + win_w > mi.rcWork.right) win_x = mi.rcWork.right - win_w;
         if (win_y + win_h > mi.rcWork.bottom) win_y = mi.rcWork.bottom - win_h;
         if (win_x < mi.rcWork.left) win_x = mi.rcWork.left;
         if (win_y < mi.rcWork.top) win_y = mi.rcWork.top;
-        if (win_x != r.left || win_y != r.top) flags &= ~SWP_NOMOVE;
     }
+    if (win_x != r.left || win_y != r.top) flags &= ~SWP_NOMOVE;
     SetWindowPos(s->hwnd, nullptr, win_x, win_y, int(win_w), int(win_h), flags);
     s->resize();
     ShowWindow(s->hwnd, SW_SHOW);
     return s.release();
 } catch (...) { return nullptr; }
+
+kova_win_shell_t* kova_win_create(const uint8_t* title, size_t len, uint32_t w, uint32_t h) {
+    return create_window_impl(nullptr, title, len, w, h, 0);
+}
+
+kova_win_shell_t* kova_win_create_owned(kova_win_shell_t* owner, const uint8_t* title, size_t len,
+                                        uint32_t w, uint32_t h, uint32_t flags) {
+    return create_window_impl(owner, title, len, w, h, flags);
+}
+
+void kova_win_focus(kova_win_shell_t* s) {
+    if (!s || !s->hwnd) return;
+    if (IsIconic(s->hwnd)) ShowWindow(s->hwnd, SW_RESTORE);
+    BringWindowToTop(s->hwnd);
+    SetForegroundWindow(s->hwnd);
+}
+
+void kova_win_set_topmost(kova_win_shell_t* s, bool topmost) {
+    if (!s || !s->hwnd) return;
+    SetWindowPos(s->hwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+bool kova_win_has_events(const kova_win_shell_t* s) {
+    return s && (!s->queue.empty() || s->pending || !s->dropped.empty());
+}
 
 void kova_win_destroy(kova_win_shell_t* s) { delete s; }
 

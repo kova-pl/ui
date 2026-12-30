@@ -117,6 +117,10 @@ void kova_win_sleep_ms(uint32_t ms) {
 bool kova_win_supported() { return false; }
 bool kova_win_uses_kova_ui_host() { return false; }
 kova_win_shell_t* kova_win_create(const uint8_t*, size_t, uint32_t, uint32_t) { return nullptr; }
+kova_win_shell_t* kova_win_create_owned(kova_win_shell_t*, const uint8_t*, size_t, uint32_t, uint32_t, uint32_t) { return nullptr; }
+void kova_win_focus(kova_win_shell_t*) {}
+void kova_win_set_topmost(kova_win_shell_t*, bool) {}
+bool kova_win_has_events(const kova_win_shell_t*) { return false; }
 void kova_win_destroy(kova_win_shell_t*) {}
 void kova_win_set_title(kova_win_shell_t*, const uint8_t*, size_t) {}
 void kova_win_sync_generic_chrome(kova_win_shell_t*, float, float, bool, const uint8_t*, size_t) {}

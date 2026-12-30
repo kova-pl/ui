@@ -243,6 +243,9 @@ int main(int argc, char** argv) {
     CHECK(kova_win_monotonic_ns() > before);
     CHECK(!kova_win_create(nullptr, 0, 0, 1));
     CHECK(!kova_win_wake(nullptr));
+    CHECK(!kova_win_has_events(nullptr));
+    kova_win_focus(nullptr);
+    kova_win_set_topmost(nullptr, true);
     constexpr uint32_t w = 320, h = 200;
     std::vector<uint8_t> fb(w*h*4, 255);
     for (size_t i = 0; i < fb.size(); i += 4) fb[i+1] = fb[i+2] = 0;
@@ -549,6 +552,54 @@ int main(int argc, char** argv) {
 #endif
     kova_win_sync_generic_chrome(s, cw/scale, ch/scale, true, generic, sizeof(generic)-1);
     CHECK(kova_win_host_scene_node_count(s) == unsigned(kova_win_uses_kova_ui_host()));
+#ifdef _WIN32
+    {
+        const uint8_t popup_title[] = "Kova Popup Test";
+        auto popup = kova_win_create_owned(s, popup_title, sizeof(popup_title)-1, 240, 160,
+                                           KOVA_WIN_POPUP_OWNED | KOVA_WIN_POPUP_TOPMOST);
+        CHECK(popup);
+        HWND popup_hwnd = FindWindowW(L"Kova.WindowShell", L"Kova Popup Test");
+        CHECK(popup_hwnd && popup_hwnd != hwnd && IsWindowVisible(popup_hwnd));
+        CHECK(GetWindow(popup_hwnd, GW_OWNER) == hwnd);
+        CHECK((GetWindowLongPtrW(popup_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+        RECT pr{};
+        CHECK(GetWindowRect(popup_hwnd, &pr));
+        MONITORINFO pmi{sizeof(pmi)};
+        CHECK(GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &pmi));
+        CHECK(pr.left >= pmi.rcWork.left && pr.top >= pmi.rcWork.top &&
+              pr.right <= pmi.rcWork.right && pr.bottom <= pmi.rcWork.bottom);
+
+        kova_win_set_topmost(popup, false);
+        CHECK((GetWindowLongPtrW(popup_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
+        kova_win_set_topmost(popup, true);
+        CHECK((GetWindowLongPtrW(popup_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+
+        ShowWindow(popup_hwnd, SW_MINIMIZE);
+        kova_win_focus(popup);
+        CHECK(!IsIconic(popup_hwnd));
+
+        kova_win_wait_events(s, 0);
+        uint32_t tmp_w = 0, tmp_h = 0;
+        float tmp_s = 0;
+        (void)kova_win_poll_resize(s, &tmp_w, &tmp_h, &tmp_s);
+        (void)kova_win_poll_resize(popup, &tmp_w, &tmp_h, &tmp_s);
+        while (kova_win_poll_event(s, &ev)) {}
+        while (kova_win_poll_event(popup, &ev)) {}
+        CHECK(!kova_win_has_events(s));
+        CHECK(!kova_win_has_events(popup));
+
+        SendMessageW(popup_hwnd, WM_CLOSE, 0, 0);
+        CHECK(kova_win_has_events(popup));
+        CHECK(!kova_win_has_events(s));
+        CHECK(kova_win_poll_event(popup, &ev) && ev.kind == KOVA_WIN_EV_CLOSE);
+        CHECK(!kova_win_has_events(popup));
+        CHECK(IsWindow(hwnd));
+
+        kova_win_destroy(popup);
+        CHECK(!IsWindow(popup_hwnd));
+        CHECK(IsWindow(hwnd));
+    }
+#endif
     kova_win_destroy(s);
 #ifdef __APPLE__
     CHECK(test_macos_playback() == 0);
