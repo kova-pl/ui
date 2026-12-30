@@ -16,6 +16,7 @@ if (kovaBuildDir.isPresent) layout.buildDirectory.set(file(kovaBuildDir.get()))
 android {
     namespace = "org.kova.ui"
     compileSdk = 36
+    buildToolsVersion = providers.gradleProperty("kovaBuildToolsVersion").getOrElse("36.0.0")
     ndkVersion = providers.gradleProperty("kovaNdkVersion").getOrElse("27.2.12479018")
 
     defaultConfig {
@@ -56,6 +57,9 @@ kotlin.compilerOptions.jvmTarget = JvmTarget.JVM_17
 
 dependencies {
     api("com.google.android.material:material:1.13.0")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-ktx:1.9.3")
+    testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }

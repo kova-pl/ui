@@ -44,6 +44,12 @@ add_test(NAME kova_desktop_shell_mixed_dpi_tests COMMAND kova_desktop_shell_mixe
 add_executable(kova_rtp2_decoder_tests test_rtp2_decoder.cpp)
 target_include_directories(kova_rtp2_decoder_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/ui_host/macos")
 add_test(NAME kova_rtp2_decoder_tests COMMAND kova_rtp2_decoder_tests)
+add_executable(kova_android_wire_tests
+    test_android_wire_cpp.cpp
+    "${PROJECT_SOURCE_DIR}/src/ui_host/android/window_shell_android.cpp")
+target_include_directories(kova_android_wire_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_compile_features(kova_android_wire_tests PRIVATE cxx_std_20)
+add_test(NAME kova_android_wire_tests COMMAND kova_android_wire_tests)
 if(KOVA_UI_ENABLE_GTK4)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_gtk4)
 endif()
