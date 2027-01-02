@@ -10,7 +10,7 @@
 #include <windows.h>
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(KOVA_UI_HAS_GTK4_WINDOW_SHELL)
 #include "window_scene.hpp"
 
 namespace kova::ui_host::shell {
@@ -38,6 +38,7 @@ void generic_layout(ui::FrameArena& arena, float w, float h, bool dark,
 
 #ifndef _WIN32
 bool kova_win_begin_file_drag(kova_win_shell_t*, const uint8_t*, size_t, bool) { return false; }
+#ifndef KOVA_UI_HAS_GTK4_WINDOW_SHELL
 bool kova_win_clipboard_set_files(const uint8_t*, size_t, bool) { return false; }
 size_t kova_win_clipboard_get_files(uint8_t*, size_t, bool* cut) {
     if (cut) *cut = false;
@@ -49,6 +50,7 @@ void kova_win_set_cursor(kova_win_shell_t*, uint32_t) {}
 void kova_win_set_appearance(kova_win_shell_t*, bool, uint32_t) {}
 void kova_win_set_backdrop(kova_win_shell_t*, uint32_t) {}
 size_t kova_win_poll_dropped_file(kova_win_shell_t*, uint8_t*, size_t) { return 0; }
+#endif
 #endif
 
 void kova_win_rgba_to_bgra_rows(const uint8_t* src, size_t ss, uint8_t* dst, size_t ds,
@@ -113,8 +115,13 @@ void kova_win_sleep_ms(uint32_t ms) {
 #endif
 }
 
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(KOVA_UI_HAS_GTK4_WINDOW_SHELL)
 bool kova_win_supported() { return false; }
+bool kova_win_system_dark_mode() { return false; }
+bool kova_win_system_reduced_motion() { return false; }
+uint32_t kova_win_system_accent_rgba() { return 0x3B82F6FFu; }
+uint32_t kova_win_refresh_rate_hz(kova_win_shell_t*) { return 60u; }
+bool kova_win_wait_vblank(kova_win_shell_t*) { return false; }
 bool kova_win_uses_kova_ui_host() { return false; }
 kova_win_shell_t* kova_win_create(const uint8_t*, size_t, uint32_t, uint32_t) { return nullptr; }
 kova_win_shell_t* kova_win_create_owned(kova_win_shell_t*, const uint8_t*, size_t, uint32_t, uint32_t, uint32_t) { return nullptr; }
@@ -141,6 +148,11 @@ bool kova_win_poll_resize(kova_win_shell_t*, uint32_t*, uint32_t*, float*) { ret
 bool kova_win_present_subrect_dirty(kova_win_shell_t*, const uint8_t*, uint32_t, uint32_t,
     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 void kova_win_set_ime_caret_rect(kova_win_shell_t*, float, float, float, float) {}
+int32_t kova_win_clipboard_set_rich(const char*, size_t, const char*, size_t, const char*, size_t) { return 0; }
+int32_t kova_win_clipboard_get_format(int32_t, char*, size_t, size_t* out_len) {
+    if (out_len) *out_len = 0;
+    return 0;
+}
 void kova_win_clipboard_copy(const uint8_t*, size_t) {}
 size_t kova_win_clipboard_paste(uint8_t*, size_t) { return 0; }
 #endif

@@ -315,7 +315,13 @@ int main(int argc, char** argv) {
     uint8_t sig[8];
     CHECK(f.read(reinterpret_cast<char*>(sig), 8) && !std::memcmp(sig, "\211PNG\r\n\032\n", 8));
     f.close();
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(KOVA_UI_HAS_GTK4_WINDOW_SHELL)
+#if defined(KOVA_UI_HAS_GTK4_WINDOW_SHELL)
+    if (!kova_win_supported()) {
+        CHECK(!kova_win_create(nullptr, 0, w, h));
+        return 0;
+    }
+#endif
     CHECK(kova_win_supported());
     auto s = kova_win_create(nullptr, 0, w, h);
     CHECK(s);
@@ -725,6 +731,74 @@ int main(int argc, char** argv) {
         kova_win_tray_destroy(s);
         // Second destroy must be a safe no-op.
         kova_win_tray_destroy(s);
+    }
+#endif
+#ifdef KOVA_UI_HAS_GTK4_WINDOW_SHELL
+    // GTK4 partial/subrect present, cursor, owned popup/flyout, work area & clipboard checks.
+    {
+        for (size_t i = 0; i < fb.size(); i += 4) { fb[i] = 0; fb[i+1] = 128; fb[i+2] = 255; fb[i+3] = 255; }
+        CHECK(kova_win_present_rgba_dirty(s, fb.data(), w, h, 16, 48));
+        CHECK(kova_win_present_subrect_dirty(s, fb.data(), w, h, 8, 8, 120, 80, 12, 32));
+        for (uint32_t c = 0; c <= KOVA_WIN_CURSOR_NOT_ALLOWED; ++c) {
+            kova_win_set_cursor(s, c);
+        }
+        kova_win_set_cursor(s, KOVA_WIN_CURSOR_DEFAULT);
+        int32_t wx = 0, wy = 0, ww = 0, wh = 0;
+        CHECK(kova_win_get_work_area(s, &wx, &wy, &ww, &wh) && ww > 0 && wh > 0);
+
+        const uint8_t popup_title[] = "Kova GTK4 Popup";
+        auto popup = kova_win_create_owned(s, popup_title, sizeof(popup_title)-1, 240, 160,
+                                           KOVA_WIN_POPUP_OWNED | KOVA_WIN_POPUP_TOPMOST);
+        CHECK(popup && kova_win_is_visible(popup));
+        kova_win_focus(popup);
+        kova_win_set_topmost(popup, false);
+        kova_win_set_visible(popup, false);
+        CHECK(!kova_win_is_visible(popup));
+        kova_win_set_visible(popup, true);
+        CHECK(kova_win_is_visible(popup));
+        kova_win_destroy(popup);
+
+        const uint8_t flyout_title[] = "Kova GTK4 Flyout";
+        auto flyout = kova_win_create_owned(s, flyout_title, sizeof(flyout_title)-1, 280, 320,
+                                            KOVA_WIN_POPUP_FLYOUT | KOVA_WIN_POPUP_START_HIDDEN);
+        CHECK(flyout && !kova_win_is_visible(flyout));
+        kova_win_set_visible(flyout, true);
+        CHECK(kova_win_is_visible(flyout));
+        kova_win_destroy(flyout);
+
+        // Plain, rich (UTF-8 / HTML / CSV), and file clipboard round-trips.
+        const uint8_t clip_txt[] = "hello \xe6\x96\x87 GTK4";
+        kova_win_clipboard_copy(clip_txt, sizeof(clip_txt) - 1);
+        const size_t clip_len = kova_win_clipboard_paste(nullptr, 0);
+        CHECK(clip_len == sizeof(clip_txt) - 1);
+        std::vector<uint8_t> clip_buf(clip_len, 0);
+        CHECK(kova_win_clipboard_paste(clip_buf.data(), clip_buf.size()) == clip_len);
+        CHECK(!std::memcmp(clip_buf.data(), clip_txt, clip_len));
+
+        const char* parts[] = {"\xe6\x96\x87", "<b>\xe6\x96\x87</b>", "a,\xe6\x96\x87\r\n"};
+        CHECK(kova_win_clipboard_set_rich(parts[0], std::strlen(parts[0]),
+                                          parts[1], std::strlen(parts[1]),
+                                          parts[2], std::strlen(parts[2])) == 1);
+        for (int i = 0; i < 3; ++i) {
+            size_t flen = 0;
+            CHECK(kova_win_clipboard_get_format(i, nullptr, 0, &flen) == 1 && flen == std::strlen(parts[i]));
+            std::vector<char> rbuf(flen, 0);
+            CHECK(kova_win_clipboard_get_format(i, rbuf.data(), flen - 1, &flen) == 0 && rbuf[0] == 0);
+            CHECK(kova_win_clipboard_get_format(i, rbuf.data(), flen, &flen) == 1);
+            CHECK(!std::memcmp(rbuf.data(), parts[i], flen));
+        }
+
+        const uint8_t paths[] = "/tmp/a b.txt\0/tmp/\xe6\x96\x87.txt";
+        for (bool cut : {false, true}) {
+            CHECK(kova_win_clipboard_set_files(paths, sizeof(paths) - 1, cut));
+            bool actual_cut = !cut;
+            CHECK(kova_win_clipboard_get_files(nullptr, 0, &actual_cut) == sizeof(paths) && actual_cut == cut);
+            uint8_t fbuf[sizeof(paths)]{};
+            CHECK(kova_win_clipboard_get_files(fbuf, sizeof(fbuf) - 1, nullptr) == sizeof(paths) && fbuf[0] == 0);
+            CHECK(kova_win_clipboard_get_files(fbuf, sizeof(fbuf), &actual_cut) == sizeof(paths));
+            CHECK(!std::memcmp(fbuf, paths, sizeof(paths)) && actual_cut == cut);
+        }
+        CHECK(!kova_win_clipboard_set_files(nullptr, 0, false));
     }
 #endif
     kova_win_destroy(s);

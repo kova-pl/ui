@@ -165,15 +165,56 @@ if(NOT KOVA_UI_KOVA_BIN)
     message(FATAL_ERROR "Set KOVA_BIN or put the Kova compiler on PATH for SDK tests.")
 endif()
 
-# The Kova project owns all .kova compilation. CMake only consumes its products.
-set(KOVA_UI_OUT "${PROJECT_SOURCE_DIR}/kova-out")
-function(kova_import_object variable filename)
-    set(obj "${KOVA_UI_OUT}/obj/${filename}")
-    if(NOT EXISTS "${obj}")
-        message(FATAL_ERROR "Missing ${obj}. Run kova build from the UI repository root.")
+# The Kova project owns all .kova compilation by default; if the shared
+# kova-out/obj objects are missing or belong to a different OS (e.g. Linux
+# inside Docker sharing a macOS checkout), compile exported C ABI objects into
+# ${PROJECT_BINARY_DIR}/obj without overwriting ${PROJECT_SOURCE_DIR}/kova-out.
+if(NOT DEFINED KOVA_UI_OUT OR "${KOVA_UI_OUT}" STREQUAL "")
+    set(KOVA_UI_OUT "${PROJECT_SOURCE_DIR}/kova-out" CACHE PATH "Directory containing Kova build outputs (bin/, obj/)")
+endif()
+option(KOVA_UI_BUILD_OBJECTS "Compile exported Kova C ABI objects into PROJECT_BINARY_DIR/obj" OFF)
+
+set(_kova_build_objects_in_binary_dir ${KOVA_UI_BUILD_OBJECTS})
+if(NOT _kova_build_objects_in_binary_dir)
+    set(_kova_probe_obj "${KOVA_UI_OUT}/obj/kova_scene_core.o")
+    if(NOT EXISTS "${_kova_probe_obj}")
+        set(_kova_build_objects_in_binary_dir ON)
+    else()
+        file(READ "${_kova_probe_obj}" _kova_obj_magic LIMIT 4 HEX)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _kova_obj_magic STREQUAL "7f454c46")
+            set(_kova_build_objects_in_binary_dir ON)
+        elseif(APPLE AND _kova_obj_magic STREQUAL "7f454c46")
+            set(_kova_build_objects_in_binary_dir ON)
+        endif()
     endif()
-    set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE)
-    set(${variable} "${obj}" PARENT_SCOPE)
+endif()
+
+if(_kova_build_objects_in_binary_dir)
+    file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/obj")
+endif()
+
+function(kova_import_object variable filename source_kova)
+    if(_kova_build_objects_in_binary_dir)
+        set(obj "${PROJECT_BINARY_DIR}/obj/${filename}")
+        add_custom_command(
+            OUTPUT "${obj}"
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-obj-cache"
+                "${KOVA_UI_KOVA_BIN}" build "${source_kova}" --emit-obj --export-only --release -o "${obj}"
+            DEPENDS "${PROJECT_SOURCE_DIR}/${source_kova}"
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            COMMENT "Building exported Kova C ABI object ${filename} into ${PROJECT_BINARY_DIR}/obj"
+            VERBATIM)
+        set_source_files_properties("${obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        set(${variable} "${obj}" PARENT_SCOPE)
+    else()
+        set(obj "${KOVA_UI_OUT}/obj/${filename}")
+        if(NOT EXISTS "${obj}")
+            message(FATAL_ERROR "Missing ${obj}. Run kova build from the UI repository root.")
+        endif()
+        set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE)
+        set(${variable} "${obj}" PARENT_SCOPE)
+    endif()
 endfunction()
 
 # Thin C11 OS/socket/process/PNG PAL consumed by Pure-Kova CLI, dev host, and runtime libraries.
@@ -303,11 +344,11 @@ if(KOVA_UI_ENABLE_WEBP)
 endif()
 
 # Pure-Kova objects linked into kova_ui (SceneCore + TextLayout + Pure-Kova UAX #9/#14/#29).
-kova_import_object(KOVA_SCENE_CORE_OBJ "kova_scene_core.o")
+kova_import_object(KOVA_SCENE_CORE_OBJ "kova_scene_core.o" "x/infra/compositor/scene_core.kova")
 
-kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
+kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o" "x/ui/paragraph_shaper.kova")
 
-kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
+kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o" "x/infra/text/unicode_exports.kova")
 
 add_library(kova_ui STATIC
     src/ui_host/os_caps_host.c
@@ -428,7 +469,9 @@ set(KOVA_UI_EXE "${KOVA_UI_OUT}/bin/kova-ui${CMAKE_EXECUTABLE_SUFFIX}")
 set(KOVA_UI_SIM_EXE "${KOVA_UI_OUT}/bin/kova_ui_sim${CMAKE_EXECUTABLE_SUFFIX}")
 set(KOVA_UI_DEV_HOST_EXE "${KOVA_UI_OUT}/bin/kova_ui_dev_host${CMAKE_EXECUTABLE_SUFFIX}")
 file(COPY "${PROJECT_SOURCE_DIR}/conformance/fixtures" DESTINATION "${PROJECT_BINARY_DIR}/share/kova-ui/conformance")
-install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" "${KOVA_UI_DEV_HOST_EXE}" DESTINATION bin)
+if(NOT _kova_build_objects_in_binary_dir)
+    install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" "${KOVA_UI_DEV_HOST_EXE}" DESTINATION bin OPTIONAL)
+endif()
 
 add_subdirectory(benchmarks)
 

@@ -703,11 +703,16 @@ elseif(APPLE)
     foreach(framework IN ITEMS Cocoa QuartzCore IOSurface Metal)
         list(APPEND window_shell_link "--link-lib=-framework" "--link-lib=${framework}")
     endforeach()
+elseif(KOVA_UI_ENABLE_GTK4)
+    set(window_shell_link "--link-lib=$<TARGET_FILE:kova_ui_host_gtk4>" ${kova_ui_pal_link_args})
+    foreach(_lib IN LISTS KOVA_GTK4_LINK_LIBRARIES)
+        list(APPEND window_shell_link "--link-lib=${_lib}")
+    endforeach()
 endif()
-if(WIN32 OR APPLE)
+if(WIN32 OR APPLE OR KOVA_UI_ENABLE_GTK4)
     add_test(NAME kova_window_shell_kova_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_window_shell.kova" ${window_shell_link})
     set_tests_properties(kova_window_shell_kova_tests PROPERTIES
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
-        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache-window-shell")
 endif()
