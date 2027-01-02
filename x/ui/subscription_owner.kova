@@ -51,6 +51,7 @@
 package x.ui.subscription_owner
 
 import std.mem.{UnsafeCell}
+import std.text.{copy_string}
 import x.ui.{
     BindingHandle,
     BindingSlot,
@@ -221,8 +222,45 @@ fn cleanup_active_subscription(write: WriteCtx, active: ActiveSubscription) -> b
 /// consumer on `snap`, verifies graph liveness via `snap.peek_epoch`, and attaches the
 /// reactive `bind_i64` listener. On ANY failure, rolls back ONLY candidate resources and
 /// leaves any previously committed binding completely untouched.
+struct SnapshotBindCbCtx[S, D] {
+    graph_for_cb: WriteCtx,
+    cleanup: BindingCleanup,
+    fenced_sig: SignalHandle,
+    armed_sig: SignalHandle,
+    initial_word: i64,
+    snap: SnapshotSignal[S, D],
+    cid: SnapshotConsumerId,
+    on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
+}
+
+fn snapshot_bind_trampoline[S: Copy, D: Copy](_slot: BindingSlot, new_word: i64, raw_ctx: i64) -> void {
+    let p = unsafe { ptr.from_addr[*const SnapshotBindCbCtx[S, D]](builtin.to[usize](builtin.lossy_to[u64](raw_ctx))) }
+    let mut w_cb = unsafe { (*p).graph_for_cb }
+    let cleanup = unsafe { (*p).cleanup }
+    let fenced_sig = unsafe { (*p).fenced_sig }
+    let armed_sig = unsafe { (*p).armed_sig }
+    let initial_word = unsafe { (*p).initial_word }
+    let snap = unsafe { (*p).snap }
+    let cid = unsafe { (*p).cid }
+    let on_pull = unsafe { (*p).on_pull }
+    if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
+        return
+    }
+    let is_armed = w_cb.peek_bool(armed_sig) ?? true
+    if !is_armed {
+        let _ = w_cb.set_bool(armed_sig, true)
+        if new_word == initial_word {
+            return
+        }
+    }
+    let pulled = snap.pull_for_write(w_cb, cid) catch { return }
+    if let SubscriptionCallbackAction.CloseSubscription = on_pull(pulled) {
+        let _ = execute_binding_cleanup(w_cb, cleanup)
+    }
+}
+
 @io
-fn prepare_snapshot_binding[S, D](
+fn prepare_snapshot_binding[S: Copy, D: Copy](
     parent_owner: OwnerHandle,
     next_generation: u64,
     write: WriteCtx,
@@ -268,33 +306,27 @@ fn prepare_snapshot_binding[S, D](
         wm.graph_instance(),
         child_owner,
         fenced_sig,
-        Some(|| snap.unregister_consumer(cid)),
+        Some(move || snap.unregister_consumer(cid)),
     )
 
-    let graph_for_cb = wm
+    let cb_box = new SnapshotBindCbCtx[S, D] {
+        graph_for_cb: wm,
+        cleanup: cleanup,
+        fenced_sig: fenced_sig,
+        armed_sig: armed_sig,
+        initial_word: initial_word,
+        snap: snap,
+        cid: cid,
+        on_pull: on_pull,
+    }
+    let cb_ctx = builtin.lossy_to[i64](builtin.addr(cb_box))
     let binding_opt = wm.bind_i64_suspending(
         BindingSource.Signal(epoch_sig),
         target_ui_node,
         prop_id,
         dirty_tier,
-        |_slot: BindingSlot, new_word: i64, _ctx: i64| {
-            let mut w_cb = graph_for_cb
-            if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
-                return
-            }
-            let is_armed = w_cb.peek_bool(armed_sig) ?? true
-            if !is_armed {
-                let _ = w_cb.set_bool(armed_sig, true)
-                if new_word == initial_word {
-                    return
-                }
-            }
-            let pulled = snap.pull_for_write(w_cb, cid) catch { return }
-            if let SubscriptionCallbackAction.CloseSubscription = on_pull(pulled) {
-                let _ = execute_binding_cleanup(w_cb, cleanup)
-            }
-        },
-        0,
+        snapshot_bind_trampoline[S, D],
+        cb_ctx,
     )
     wm.restore_owner(prev_owner)
 
@@ -310,6 +342,70 @@ fn prepare_snapshot_binding[S, D](
         generation: next_generation,
         cleanup: cleanup,
     })
+}
+
+struct SignalI64BindCbCtx {
+    graph_for_cb: WriteCtx,
+    cleanup: BindingCleanup,
+    fenced_sig: SignalHandle,
+    armed_sig: SignalHandle,
+    initial_val: i64,
+    on_value: fn(i64) -> SubscriptionCallbackAction,
+}
+
+fn signal_i64_bind_trampoline(_slot: BindingSlot, new_val: i64, raw_ctx: i64) -> void {
+    let p = unsafe { ptr.from_addr[*const SignalI64BindCbCtx](builtin.to[usize](builtin.lossy_to[u64](raw_ctx))) }
+    let mut w_cb = unsafe { (*p).graph_for_cb }
+    let cleanup = unsafe { (*p).cleanup }
+    let fenced_sig = unsafe { (*p).fenced_sig }
+    let armed_sig = unsafe { (*p).armed_sig }
+    let initial_val = unsafe { (*p).initial_val }
+    let on_value = unsafe { (*p).on_value }
+    if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
+        return
+    }
+    let is_armed = w_cb.peek_bool(armed_sig) ?? true
+    if !is_armed {
+        let _ = w_cb.set_bool(armed_sig, true)
+        if new_val == initial_val {
+            return
+        }
+    }
+    if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
+        let _ = execute_binding_cleanup(w_cb, cleanup)
+    }
+}
+
+struct SignalStrBindCbCtx {
+    graph_for_cb: WriteCtx,
+    cleanup: BindingCleanup,
+    fenced_sig: SignalHandle,
+    armed_sig: SignalHandle,
+    initial_val: String,
+    on_value: fn(String) -> SubscriptionCallbackAction,
+}
+
+fn signal_str_bind_trampoline(_slot: BindingSlot, new_val: String, raw_ctx: i64) -> void {
+    let p = unsafe { ptr.from_addr[*const SignalStrBindCbCtx](builtin.to[usize](builtin.lossy_to[u64](raw_ctx))) }
+    let mut w_cb = unsafe { (*p).graph_for_cb }
+    let cleanup = unsafe { (*p).cleanup }
+    let fenced_sig = unsafe { (*p).fenced_sig }
+    let armed_sig = unsafe { (*p).armed_sig }
+    let initial_val = unsafe { copy_string((*p).initial_val) }
+    let on_value = unsafe { (*p).on_value }
+    if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
+        return
+    }
+    let is_armed = w_cb.peek_bool(armed_sig) ?? true
+    if !is_armed {
+        let _ = w_cb.set_bool(armed_sig, true)
+        if new_val == initial_val {
+            return
+        }
+    }
+    if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
+        let _ = execute_binding_cleanup(w_cb, cleanup)
+    }
 }
 
 /// Phase 1 (Prepare) for a plain `i64` `SignalHandle` subscription.
@@ -378,29 +474,22 @@ fn prepare_signal_i64_binding_with_cleanup(
         on_cleanup,
     )
 
-    let graph_for_cb = wm
+    let cb_box = new SignalI64BindCbCtx {
+        graph_for_cb: wm,
+        cleanup: cleanup,
+        fenced_sig: fenced_sig,
+        armed_sig: armed_sig,
+        initial_val: initial_val,
+        on_value: on_value,
+    }
+    let cb_ctx = builtin.lossy_to[i64](builtin.addr(cb_box))
     let binding_opt = wm.bind_i64_suspending(
         BindingSource.Signal(signal),
         target_ui_node,
         prop_id,
         dirty_tier,
-        |_slot: BindingSlot, new_val: i64, _ctx: i64| {
-            let mut w_cb = graph_for_cb
-            if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
-                return
-            }
-            let is_armed = w_cb.peek_bool(armed_sig) ?? true
-            if !is_armed {
-                let _ = w_cb.set_bool(armed_sig, true)
-                if new_val == initial_val {
-                    return
-                }
-            }
-            if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
-                let _ = execute_binding_cleanup(w_cb, cleanup)
-            }
-        },
-        0,
+        signal_i64_bind_trampoline,
+        cb_ctx,
     )
     wm.restore_owner(prev_owner)
 
@@ -458,29 +547,22 @@ fn prepare_signal_str_binding_with_cleanup(
         on_cleanup,
     )
 
-    let graph_for_cb = wm
+    let cb_box = new SignalStrBindCbCtx {
+        graph_for_cb: wm,
+        cleanup: cleanup,
+        fenced_sig: fenced_sig,
+        armed_sig: armed_sig,
+        initial_val: initial_val,
+        on_value: on_value,
+    }
+    let cb_ctx = builtin.lossy_to[i64](builtin.addr(cb_box))
     let binding_opt = wm.bind_str_suspending(
         BindingSource.Signal(signal),
         target_ui_node,
         prop_id,
         dirty_tier,
-        |_slot: BindingSlot, new_val: String, _ctx: i64| {
-            let mut w_cb = graph_for_cb
-            if cleanup.phase.get() != CleanupPhase.Live || (w_cb.peek_bool(fenced_sig) ?? true) {
-                return
-            }
-            let is_armed = w_cb.peek_bool(armed_sig) ?? true
-            if !is_armed {
-                let _ = w_cb.set_bool(armed_sig, true)
-                if new_val == initial_val {
-                    return
-                }
-            }
-            if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
-                let _ = execute_binding_cleanup(w_cb, cleanup)
-            }
-        },
-        0,
+        signal_str_bind_trampoline,
+        cb_ctx,
     )
     wm.restore_owner(prev_owner)
 
@@ -651,7 +733,8 @@ impl SubscriptionOwnerGroup {
     /// Fails with `AlreadyBound` if a live binding is already active (use `replace_snapshot`).
     /// On any preparation failure, candidate resources are rolled back and the group stays unbound.
     @io
-    pub fn bind_snapshot[S, D](
+    @callback_send(on_pull)
+    pub fn bind_snapshot[S: Copy, D: Copy](
         mut self,
         write: WriteCtx,
         snap: SnapshotSignal[S, D],
@@ -700,7 +783,8 @@ impl SubscriptionOwnerGroup {
     ///
     /// Also works when currently unbound (acting as an initial bind with no old cleanup).
     @io
-    pub fn replace_snapshot[S, D](
+    @callback_send(on_pull)
+    pub fn replace_snapshot[S: Copy, D: Copy](
         mut self,
         write: WriteCtx,
         snap: SnapshotSignal[S, D],
@@ -744,6 +828,7 @@ impl SubscriptionOwnerGroup {
 
     /// Binds an initial `i64` `SignalHandle` subscription under a fresh child `OwnerHandle`.
     @io
+    @callback_send(on_value)
     pub fn bind_signal_i64(
         mut self,
         write: WriteCtx,

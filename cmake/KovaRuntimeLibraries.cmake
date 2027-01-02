@@ -1,5 +1,5 @@
 find_library(KOVA_SDK_RUNTIME_LIB
-    NAMES kova_rt keel_rt
+    NAMES libkova_rt.a kova_rt.lib libkeel_rt.a keel_rt.lib kova_rt keel_rt
     PATHS "${KOVA_SDK_DIR}/lib"
     NO_DEFAULT_PATH)
 if(NOT KOVA_SDK_RUNTIME_LIB)
@@ -7,7 +7,7 @@ if(NOT KOVA_SDK_RUNTIME_LIB)
         "Could not find libkova_rt.a or libkeel_rt.a under ${KOVA_SDK_DIR}/lib.")
 endif()
 find_library(KOVA_SDK_RUNTIME_CORE_LIB
-    NAMES kova_rt_core keel_rt_core
+    NAMES libkova_rt_core.a kova_rt_core.lib libkeel_rt_core.a keel_rt_core.lib kova_rt_core keel_rt_core
     PATHS "${KOVA_SDK_DIR}/lib"
     NO_DEFAULT_PATH)
 set(KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_RUNTIME_LIB}")
@@ -26,7 +26,7 @@ endif()
 # SDKs with the native crypto provider ship its dependencies as a separate
 # archive. Keep it after the runtime archives, as in kova print-link-args.
 find_library(KOVA_SDK_CRYPTO_RUNTIME
-    NAMES kova_crypto_rt keel_crypto_rt
+    NAMES libkova_crypto_rt.a kova_crypto_rt.lib libkeel_crypto_rt.a keel_crypto_rt.lib kova_crypto_rt keel_crypto_rt
     PATHS "${KOVA_SDK_DIR}/lib"
     NO_DEFAULT_PATH)
 if(KOVA_SDK_CRYPTO_RUNTIME)
